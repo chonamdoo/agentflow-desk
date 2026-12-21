@@ -4,10 +4,23 @@ use std::path::{Component, Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlVal, types::ValueRef};
 use serde_json::{Map, Value, json};
 
+use crate::af_delegations::{
+    AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
+    AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_NEEDS_YOU, AF_DELEGATION_STATUS_PENDING,
+    AfDelegationApprovalConsume, AfDelegationRecord, AfRunSeal, CreateAfDelegationInput,
+    af_delegate_payload_sha256, submit_af_delegation_on_conn,
+};
+use crate::bot_policy::{AutonomyLevel, DecisionEffect};
 use crate::migrate::{DbError, DeskDb};
-use crate::read_bots::{get_bot_on_conn, row_to_workflow_run_json};
+use crate::read_bots::{
+    attach_workflow_delegation_progress_on_conn, get_bot_on_conn, row_to_workflow_run_json,
+};
+use crate::rooms::evaluate_af_delegation_policy_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
-use crate::write_bots::estop_epoch_on_conn;
+use crate::write_bots::{
+    CreateBotApprovalBoundInput, approve_bot_approval_only_on_tx, create_bot_approval_bound_on_tx,
+    estop_epoch_on_conn,
+};
 
 pub mod personal;
 
@@ -498,10 +511,722 @@ fn invalidate_pending_handoffs_on_def_change(
     )?;
     tx.execute(
         "UPDATE workflow_runs SET status='NEEDS_YOU',state_seq=state_seq+1,updated_at=?3 \
-         WHERE bot_id=?1 AND workflow_id=?2 AND status='WAITING_HANDOFF'",
+         WHERE bot_id=?1 AND workflow_id=?2 AND ( \
+             status='WAITING_HANDOFF' OR ( \
+                 status='RUNNING' AND EXISTS ( \
+                     SELECT 1 FROM workflow_af_delegations AS l \
+                     WHERE l.workflow_run_id=workflow_runs.workflow_run_id \
+                       AND l.step_index=workflow_runs.current_step_index \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM workflow_handoffs AS newer \
+                           WHERE newer.workflow_run_id=l.workflow_run_id \
+                             AND newer.step_index=l.step_index \
+                             AND newer.generation>l.generation \
+                       ) \
+                 ) \
+             ) \
+         )",
         params![bot_id, wf_id, now],
     )?;
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowAfDelegationInput {
+    pub workflow_run_id: String,
+    pub handoff_id: String,
+    pub generation: i64,
+    pub actor: String,
+    pub create: CreateAfDelegationInput,
+    pub submit_json: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowAfDelegationLink {
+    pub workflow_run_id: String,
+    pub step_index: i64,
+    pub generation: i64,
+    pub definition_sha256: String,
+    pub handoff_id: String,
+    pub delegation_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowAfDelegationStarted {
+    pub delegation: AfDelegationRecord,
+    pub workflow_run: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowDelegationAdvance {
+    Unlinked,
+    Ignored,
+    Advanced {
+        workflow_run_id: String,
+        state_seq: i64,
+    },
+    Succeeded,
+    Failed,
+    NeedsYou,
+}
+
+pub(crate) fn load_workflow_af_delegation_link_on_conn(
+    conn: &Connection,
+    delegation_id: &str,
+) -> Result<Option<WorkflowAfDelegationLink>, DbError> {
+    conn.query_row(
+        "SELECT workflow_run_id, step_index, generation, definition_sha256, handoff_id, delegation_id \
+         FROM workflow_af_delegations \
+         WHERE delegation_id = ?1 LIMIT 1",
+        [delegation_id],
+        |r| {
+            Ok(WorkflowAfDelegationLink {
+                workflow_run_id: r.get(0)?,
+                step_index: r.get(1)?,
+                generation: r.get(2)?,
+                definition_sha256: r.get(3)?,
+                handoff_id: r.get(4)?,
+                delegation_id: r.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+pub(crate) fn has_workflow_af_delegation_link_on_conn(
+    conn: &Connection,
+    delegation_id: &str,
+) -> Result<bool, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM workflow_af_delegations WHERE delegation_id = ?1 LIMIT 1",
+            [delegation_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn latest_handoff_generation_on_conn(
+    conn: &Connection,
+    workflow_run_id: &str,
+    step_index: i64,
+) -> Result<i64, DbError> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(generation),0) FROM workflow_handoffs WHERE workflow_run_id=?1 AND step_index=?2",
+        params![workflow_run_id, step_index],
+        |r| r.get(0),
+    )
+    .map_err(DbError::from)
+}
+
+fn mark_workflow_needs_you_raw_on_conn(
+    tx: &Connection,
+    workflow_run_id: &str,
+    expected_state_seq: i64,
+    reason: &str,
+    delegation_id: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    let changed = tx.execute(
+        "UPDATE workflow_runs \
+         SET status='NEEDS_YOU', state_seq=state_seq+1, updated_at=?3 \
+         WHERE workflow_run_id=?1 AND status='RUNNING' AND state_seq=?2",
+        params![workflow_run_id, expected_state_seq, now],
+    )?;
+    if changed == 1 {
+        append_event_on_conn(
+            tx,
+            None,
+            "workflow.run.needs_you",
+            &json!({
+                "workflowRunId": workflow_run_id,
+                "delegationId": delegation_id,
+                "reason": reason,
+            }),
+        )?;
+    }
+    Ok(changed == 1)
+}
+
+fn record_workflow_step_raw_on_conn(
+    tx: &Connection,
+    workflow_run_id: &str,
+    step_index: i64,
+    kind: &str,
+    status: &str,
+    out: &Value,
+    now: i64,
+) -> Result<(), DbError> {
+    let os = serde_json::to_string(out)?;
+    let oh = sha256_lower_hex(os.as_bytes());
+    let att: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(attempt),0)+1 FROM workflow_step_executions WHERE workflow_run_id=?1 AND step_index=?2",
+        params![workflow_run_id, step_index],
+        |x| x.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO workflow_step_executions \
+         (workflow_run_id,step_index,attempt,kind,status,input_sha256,output_sha256,output_json,llm_calls,started_at,ended_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?9)",
+        params![workflow_run_id, step_index, att, kind, status, oh, oh, os, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn fail_workflow_delegation_on_conn(
+    tx: &Connection,
+    link: &WorkflowAfDelegationLink,
+    delegation_id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<WorkflowDelegationAdvance, DbError> {
+    let row: Option<(String, i64, i64, String)> = tx
+        .query_row(
+            "SELECT status, current_step_index, state_seq, definition_sha256 \
+             FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
+            [&link.workflow_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((status, cur_idx, state_seq, def_sha)) = row else {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    };
+    if matches!(status.as_str(), "SUCCEEDED" | "FAILED" | "CANCELLED") {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    if cur_idx != link.step_index {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    let latest_gen = latest_handoff_generation_on_conn(tx, &link.workflow_run_id, link.step_index)?;
+    if link.generation != latest_gen {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    if def_sha != link.definition_sha256 {
+        if status == "RUNNING" {
+            let _ = mark_workflow_needs_you_raw_on_conn(
+                tx,
+                &link.workflow_run_id,
+                state_seq,
+                "definition_changed",
+                delegation_id,
+                now,
+            )?;
+            return Ok(WorkflowDelegationAdvance::NeedsYou);
+        }
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    let loaded = RunState::load(tx, &link.workflow_run_id);
+    if loaded.is_err() {
+        if status == "RUNNING" {
+            let _ = mark_workflow_needs_you_raw_on_conn(
+                tx,
+                &link.workflow_run_id,
+                state_seq,
+                "workflow_state_corrupt",
+                delegation_id,
+                now,
+            )?;
+            return Ok(WorkflowDelegationAdvance::NeedsYou);
+        }
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    if status != "RUNNING" && status != "NEEDS_YOU" {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    if status == "NEEDS_YOU" {
+        let Ok((run, rs)) = loaded else {
+            return Ok(WorkflowDelegationAdvance::Ignored);
+        };
+        if load_pinned_workflow_steps_on_conn(tx, &run, &rs).is_err() {
+            return Ok(WorkflowDelegationAdvance::Ignored);
+        }
+    }
+    let changed = tx.execute(
+        "UPDATE workflow_runs \
+         SET status='FAILED', state_seq=state_seq+1, updated_at=?3 \
+         WHERE workflow_run_id=?1 AND status=?4 AND current_step_index=?5 \
+           AND state_seq=?2 AND definition_sha256=?6",
+        params![
+            link.workflow_run_id,
+            state_seq,
+            now,
+            status,
+            link.step_index,
+            link.definition_sha256
+        ],
+    )?;
+    if changed != 1 {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    record_workflow_step_raw_on_conn(
+        tx,
+        &link.workflow_run_id,
+        link.step_index,
+        "delegate_af",
+        "failed",
+        &json!({
+            "delegationId": delegation_id,
+            "errorCode": reason,
+        }),
+        now,
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "workflow.run.failed",
+        &json!({
+            "workflowRunId": link.workflow_run_id,
+            "delegationId": delegation_id,
+            "stepIndex": link.step_index,
+            "reason": reason,
+        }),
+    )?;
+    Ok(WorkflowDelegationAdvance::Failed)
+}
+
+pub(crate) fn needs_you_workflow_delegation_on_conn(
+    tx: &Connection,
+    link: &WorkflowAfDelegationLink,
+    delegation_id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<WorkflowDelegationAdvance, DbError> {
+    let row: Option<(String, i64, i64)> = tx
+        .query_row(
+            "SELECT status, current_step_index, state_seq \
+             FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
+            [&link.workflow_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((status, cur_idx, state_seq)) = row else {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    };
+    if status != "RUNNING" || cur_idx != link.step_index {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    let latest_gen = latest_handoff_generation_on_conn(tx, &link.workflow_run_id, link.step_index)?;
+    if link.generation != latest_gen {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    let updated = mark_workflow_needs_you_raw_on_conn(
+        tx,
+        &link.workflow_run_id,
+        state_seq,
+        reason,
+        delegation_id,
+        now,
+    )?;
+    if updated {
+        Ok(WorkflowDelegationAdvance::NeedsYou)
+    } else {
+        Ok(WorkflowDelegationAdvance::Ignored)
+    }
+}
+
+pub(crate) fn ensure_workflow_run_ready_for_delegation_completion_on_conn(
+    tx: &Connection,
+    link: &WorkflowAfDelegationLink,
+    delegation_id: &str,
+    expected_repo_id: &str,
+    goal_json: &str,
+    now: i64,
+) -> Result<Option<WorkflowDelegationAdvance>, DbError> {
+    let state_seq_raw: i64 = tx.query_row(
+        "SELECT state_seq FROM workflow_runs WHERE workflow_run_id=?1",
+        [&link.workflow_run_id],
+        |r| r.get(0),
+    )?;
+    let (run, rs) = match RunState::load(tx, &link.workflow_run_id) {
+        Ok(loaded) => loaded,
+        Err(_) => {
+            let _ = mark_workflow_needs_you_raw_on_conn(
+                tx,
+                &link.workflow_run_id,
+                state_seq_raw,
+                "workflow_state_corrupt",
+                delegation_id,
+                now,
+            )?;
+            return Ok(Some(WorkflowDelegationAdvance::NeedsYou));
+        }
+    };
+    let steps = match load_pinned_workflow_steps_on_conn(tx, &run, &rs) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = mark_workflow_needs_you_raw_on_conn(
+                tx,
+                &link.workflow_run_id,
+                rs.seq,
+                "definition_changed",
+                delegation_id,
+                now,
+            )?;
+            return Ok(Some(WorkflowDelegationAdvance::NeedsYou));
+        }
+    };
+    if validate_handoff_matches_step(&steps, rs.cur, "delegate_af", goal_json).is_err()
+        || steps[rs.cur].get("repoId").and_then(Value::as_str) != Some(expected_repo_id)
+    {
+        let _ = mark_workflow_needs_you_raw_on_conn(
+            tx,
+            &link.workflow_run_id,
+            rs.seq,
+            "definition_changed",
+            delegation_id,
+            now,
+        )?;
+        return Ok(Some(WorkflowDelegationAdvance::NeedsYou));
+    }
+    Ok(None)
+}
+
+pub(crate) fn complete_workflow_delegation_step_on_conn(
+    tx: &Connection,
+    record: &AfDelegationRecord,
+    seal: &AfRunSeal,
+    now: i64,
+) -> Result<WorkflowDelegationAdvance, DbError> {
+    let Some(link) = load_workflow_af_delegation_link_on_conn(tx, &record.delegation_id)? else {
+        return Ok(WorkflowDelegationAdvance::Unlinked);
+    };
+    let row: Option<(String, i64, String, String)> = tx
+        .query_row(
+            "SELECT status, current_step_index, definition_sha256, bot_id \
+             FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
+            [&link.workflow_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((run_status, cur_idx, run_def_sha, run_bot_id)) = row else {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    };
+    if run_status != "RUNNING" || cur_idx != link.step_index || run_bot_id != record.bot_id {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    let handoff: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT kind, state, goal_json FROM workflow_handoffs \
+             WHERE handoff_id=?1 AND workflow_run_id=?2 AND step_index=?3 AND generation=?4 LIMIT 1",
+            params![
+                link.handoff_id,
+                link.workflow_run_id,
+                link.step_index,
+                link.generation
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((h_kind, h_state, goal_json)) = handoff else {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    };
+    let latest_gen = latest_handoff_generation_on_conn(tx, &link.workflow_run_id, link.step_index)?;
+    if h_kind != "delegate_af" || h_state != "consumed" || link.generation != latest_gen {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    if seal.repo_id != record.repo_id
+        || seal.step_id != record.step_id
+        || record.af_run_id.as_deref() != Some(seal.af_run_id.as_str())
+    {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    if record.status != AF_DELEGATION_STATUS_DONE_VERIFIED
+        || record.run_done_event_sha256.as_deref() != Some(seal.run_done_event_sha256.as_str())
+        || record.tamper_verdict_sha256.as_deref() != Some(seal.tamper_verdict_sha256.as_str())
+    {
+        return Err(cf(
+            "af_delegation_seal_mismatch",
+            "Delegation record does not match verified seal".into(),
+        ));
+    }
+    let state_seq_raw: i64 = tx.query_row(
+        "SELECT state_seq FROM workflow_runs WHERE workflow_run_id=?1",
+        [&link.workflow_run_id],
+        |r| r.get(0),
+    )?;
+    if run_def_sha != link.definition_sha256 {
+        let _ = mark_workflow_needs_you_raw_on_conn(
+            tx,
+            &link.workflow_run_id,
+            state_seq_raw,
+            "definition_changed",
+            &record.delegation_id,
+            now,
+        )?;
+        return Ok(WorkflowDelegationAdvance::NeedsYou);
+    }
+    let (run, mut rs) = match RunState::load(tx, &link.workflow_run_id) {
+        Ok(loaded) => loaded,
+        Err(_) => {
+            let _ = mark_workflow_needs_you_raw_on_conn(
+                tx,
+                &link.workflow_run_id,
+                state_seq_raw,
+                "workflow_state_corrupt",
+                &record.delegation_id,
+                now,
+            )?;
+            return Ok(WorkflowDelegationAdvance::NeedsYou);
+        }
+    };
+    let steps = match load_pinned_workflow_steps_on_conn(tx, &run, &rs) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = mark_workflow_needs_you_raw_on_conn(
+                tx,
+                &link.workflow_run_id,
+                rs.seq,
+                "definition_changed",
+                &record.delegation_id,
+                now,
+            )?;
+            return Ok(WorkflowDelegationAdvance::NeedsYou);
+        }
+    };
+    if validate_handoff_matches_step(&steps, rs.cur, "delegate_af", &goal_json).is_err() {
+        let _ = mark_workflow_needs_you_raw_on_conn(
+            tx,
+            &link.workflow_run_id,
+            rs.seq,
+            "definition_changed",
+            &record.delegation_id,
+            now,
+        )?;
+        return Ok(WorkflowDelegationAdvance::NeedsYou);
+    }
+    let step = &steps[rs.cur];
+    if step.get("repoId").and_then(Value::as_str) != Some(seal.repo_id.as_str()) {
+        let _ = mark_workflow_needs_you_raw_on_conn(
+            tx,
+            &link.workflow_run_id,
+            rs.seq,
+            "definition_changed",
+            &record.delegation_id,
+            now,
+        )?;
+        return Ok(WorkflowDelegationAdvance::NeedsYou);
+    }
+    let already_succeeded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_step_executions \
+         WHERE workflow_run_id=?1 AND step_index=?2 AND status='succeeded')",
+        params![link.workflow_run_id, link.step_index],
+        |r| r.get(0),
+    )?;
+    if already_succeeded {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    let sname = jstr(step, "stepName");
+    let okey = step
+        .get("outputKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let verified_out = json!({
+        "stepName": sname,
+        "outputKey": okey,
+        "verified": true,
+        "delegationId": record.delegation_id,
+        "afRunId": seal.af_run_id,
+        "repoId": seal.repo_id,
+        "headCommitSha": seal.head_commit_sha,
+        "runDoneEventSha256": seal.run_done_event_sha256,
+        "tamperVerdictSha256": seal.tamper_verdict_sha256,
+        "scopeExecOutputSha256": seal.scope_exec_output_sha256,
+        "compositeArtifactSha256": seal.composite_artifact_sha256,
+        "artifactSha256": seal.artifact_sha256,
+    });
+    if let Some(ok) = okey {
+        rs.state.insert(ok.to_string(), verified_out.clone());
+    }
+    let state_str = serde_json::to_string(&rs.state)?;
+    let state_sha = sha256_lower_hex(state_str.as_bytes());
+    let next_cur = rs.cur + 1;
+    let next_comp = (rs.comp + 1).min(steps.len());
+    let done = next_cur >= steps.len() && next_comp == steps.len();
+    let next_status = if done { "SUCCEEDED" } else { "RUNNING" };
+    let updated = tx.execute(
+        "UPDATE workflow_runs \
+         SET status=?2, completed_steps=?3, current_step_index=?4, \
+             state_seq=state_seq+1, state_json=?5, state_sha256=?6, updated_at=?7 \
+         WHERE workflow_run_id=?1 AND status='RUNNING' \
+           AND current_step_index=?8 AND completed_steps=?9 \
+           AND state_seq=?10 AND definition_sha256=?11",
+        params![
+            link.workflow_run_id,
+            next_status,
+            next_comp as i64,
+            next_cur as i64,
+            state_str,
+            state_sha,
+            now,
+            rs.cur as i64,
+            rs.comp as i64,
+            rs.seq,
+            link.definition_sha256,
+        ],
+    )?;
+    if updated != 1 {
+        return Err(cf(
+            "workflow_state_conflict",
+            format!("Workflow run {} state conflicted", link.workflow_run_id),
+        ));
+    }
+    rs.rec(
+        tx,
+        rs.cur,
+        "delegate_af",
+        "succeeded",
+        &verified_out,
+        (0, now, now),
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "workflow.delegation.verified",
+        &json!({
+            "workflowRunId": link.workflow_run_id,
+            "stepIndex": link.step_index,
+            "generation": link.generation,
+            "delegationId": record.delegation_id,
+            "afRunId": seal.af_run_id,
+            "status": next_status,
+        }),
+    )?;
+    if done {
+        Ok(WorkflowDelegationAdvance::Succeeded)
+    } else {
+        Ok(WorkflowDelegationAdvance::Advanced {
+            workflow_run_id: link.workflow_run_id,
+            state_seq: rs.seq + 1,
+        })
+    }
+}
+
+pub(crate) fn propagate_workflow_delegation_status_on_conn(
+    tx: &Connection,
+    record: &AfDelegationRecord,
+    now: i64,
+) -> Result<WorkflowDelegationAdvance, DbError> {
+    let Some(link) = load_workflow_af_delegation_link_on_conn(tx, &record.delegation_id)? else {
+        return Ok(WorkflowDelegationAdvance::Unlinked);
+    };
+    if !matches!(
+        record.status.as_str(),
+        AF_DELEGATION_STATUS_NEEDS_YOU
+            | AF_DELEGATION_STATUS_FAILED
+            | AF_DELEGATION_STATUS_CANCELLED
+    ) {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    let row: Option<(String, i64, i64, String, String)> = tx
+        .query_row(
+            "SELECT status, current_step_index, state_seq, definition_sha256, bot_id \
+             FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
+            [&link.workflow_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((run_status, cur_idx, state_seq, run_def_sha, run_bot_id)) = row else {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    };
+    if matches!(run_status.as_str(), "SUCCEEDED" | "FAILED" | "CANCELLED") {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    if run_bot_id != record.bot_id || cur_idx != link.step_index {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    let handoff: Option<(String, String)> = tx
+        .query_row(
+            "SELECT kind, state FROM workflow_handoffs \
+             WHERE handoff_id=?1 AND workflow_run_id=?2 AND step_index=?3 AND generation=?4 LIMIT 1",
+            params![
+                link.handoff_id,
+                link.workflow_run_id,
+                link.step_index,
+                link.generation
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let latest_gen = latest_handoff_generation_on_conn(tx, &link.workflow_run_id, link.step_index)?;
+    let Some((h_kind, h_state)) = handoff else {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    };
+    if h_kind != "delegate_af" || h_state != "consumed" || link.generation != latest_gen {
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    if run_def_sha != link.definition_sha256 {
+        if run_status == "RUNNING" {
+            let _ = mark_workflow_needs_you_raw_on_conn(
+                tx,
+                &link.workflow_run_id,
+                state_seq,
+                "definition_changed",
+                &record.delegation_id,
+                now,
+            )?;
+            return Ok(WorkflowDelegationAdvance::NeedsYou);
+        }
+        return Ok(WorkflowDelegationAdvance::Ignored);
+    }
+    match record.status.as_str() {
+        AF_DELEGATION_STATUS_NEEDS_YOU => needs_you_workflow_delegation_on_conn(
+            tx,
+            &link,
+            &record.delegation_id,
+            "delegation_needs_you",
+            now,
+        ),
+        AF_DELEGATION_STATUS_FAILED => fail_workflow_delegation_on_conn(
+            tx,
+            &link,
+            &record.delegation_id,
+            "delegation_failed",
+            now,
+        ),
+        AF_DELEGATION_STATUS_CANCELLED => {
+            if run_status != "RUNNING" && run_status != "NEEDS_YOU" {
+                return Ok(WorkflowDelegationAdvance::Ignored);
+            }
+            if run_status == "NEEDS_YOU" {
+                let Ok((run, rs)) = RunState::load(tx, &link.workflow_run_id) else {
+                    return Ok(WorkflowDelegationAdvance::Ignored);
+                };
+                if load_pinned_workflow_steps_on_conn(tx, &run, &rs).is_err() {
+                    return Ok(WorkflowDelegationAdvance::Ignored);
+                }
+            }
+            let changed = tx.execute(
+                "UPDATE workflow_runs \
+                 SET status='CANCELLED', state_seq=state_seq+1, updated_at=?3 \
+                 WHERE workflow_run_id=?1 AND status=?4 AND current_step_index=?5 \
+                   AND state_seq=?2 AND definition_sha256=?6",
+                params![
+                    link.workflow_run_id,
+                    state_seq,
+                    now,
+                    run_status,
+                    link.step_index,
+                    link.definition_sha256,
+                ],
+            )?;
+            if changed == 1 {
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "workflow.run.cancelled",
+                    &json!({
+                        "workflowRunId": link.workflow_run_id,
+                        "delegationId": record.delegation_id,
+                        "stepIndex": link.step_index,
+                    }),
+                )?;
+            }
+            Ok(WorkflowDelegationAdvance::Ignored)
+        }
+        _ => Ok(WorkflowDelegationAdvance::Ignored),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1093,6 +1818,7 @@ fn execute_steps(
     rid: &str,
     steps: &[Value],
     now: i64,
+    allow_delegate_af_handoff: bool,
 ) -> Result<(Value, Option<Value>, Option<String>), DbError> {
     let max_t = (steps.len() * 4).max(4) as i64;
     loop {
@@ -1114,7 +1840,7 @@ fn execute_steps(
         let step = &steps[rs.cur];
         let (kind, sname) = (jstr(step, "kind"), jstr(step, "stepName").to_string());
         let okey = step["outputKey"].as_str().map(str::to_string);
-        if kind == "delegate_af" && rs.taint == 0 && rs.ceil > 1 {
+        if kind == "delegate_af" && !allow_delegate_af_handoff && rs.taint == 0 && rs.ceil > 1 {
             return Err(delegate_af_unavailable());
         }
         if matches!(kind, "ai" | "review" | "ask_owner" | "delegate_af")
@@ -1549,7 +2275,7 @@ impl DeskDb {
             let (ver, sha, ish, sc) = (def["version"].as_i64().unwrap_or(1), jstr(&def, "definitionSha256"), sha256_lower_hex(is.as_bytes()), steps.len() as i64);
             let q = "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'PENDING',?6,0,0,0,?7,?8,?9,?10,?11,?12,?12)";
             tx.execute(q, params![rid, wf_id, ver, sha, bid, sc, is, ish, taint, ceil, ep, now])?;
-            let (rj, pending, fail_code) = execute_steps(tx, dir.as_deref(), &rid, &steps, now)?;
+            let (rj, pending, fail_code) = execute_steps(tx, dir.as_deref(), &rid, &steps, now, false)?;
             let llm: i64 = tx.query_row("SELECT COALESCE(SUM(llm_calls),0) FROM workflow_step_executions WHERE workflow_run_id=?1", [&rid], |r| r.get(0))?;
             let ev = json!({ "workflowRunId": rid, "botId": bid, "workflowId": wf_id, "status": rj["status"] });
             append_event_on_conn(tx, None, "workflow.run.created", &ev)?;
@@ -1775,7 +2501,7 @@ impl DeskDb {
                 let done = ni >= steps.len() && nc == steps.len();
                 rs.save(tx, if done { "SUCCEEDED" } else { "RUNNING" }, nc, ni, now)?;
                 if !done {
-                    execute_steps(tx, dir, run_id, &steps, now)?;
+                    execute_steps(tx, dir, run_id, &steps, now, false)?;
                 }
             }
             let ev = json!({
@@ -1791,6 +2517,477 @@ impl DeskDb {
             Ok(())
         }))?;
         self.list_workflow_steps(run_id)
+    }
+
+    pub fn approve_workflow_af_delegation(
+        &self,
+        input: &WorkflowAfDelegationInput,
+    ) -> Result<WorkflowAfDelegationStarted, DbError> {
+        let actor = input.actor.trim();
+        if actor.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_workflow_handoff",
+                message: "actor is required".into(),
+            });
+        }
+        if input.generation < 1 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_workflow_handoff",
+                message: "Field `generation` must be a positive integer".into(),
+            });
+        }
+        let create_run_id = input.create.run_id.trim();
+        let create_step_id = input.create.step_id.trim();
+        if create_run_id.is_empty()
+            || create_step_id.is_empty()
+            || create_run_id == input.workflow_run_id.trim()
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation",
+                message:
+                    "Delegation requires a dedicated runId and stepId distinct from workflowRunId"
+                        .into(),
+            });
+        }
+        if input.create.status.trim() != AF_DELEGATION_STATUS_PENDING
+            || input.create.af_run_id.is_some()
+            || input.create.taint
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation",
+                message: "Workflow delegation must start PENDING, untainted, and without afRunId"
+                    .into(),
+            });
+        }
+        let expected_req_id = af_protocol::af_delegation_request_id(create_run_id, create_step_id);
+        if input.create.request_id.trim() != expected_req_id {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation_request_id",
+                message: "requestId must be the UUIDv5 of runId and stepId".into(),
+            });
+        }
+        let wf_run_id = input.workflow_run_id.trim();
+        let handoff_id = input.handoff_id.trim();
+        self.with_conn(|c| {
+            with_write_tx(c, |tx| {
+                let now = now_millis();
+                check_estop(tx)?;
+                let q = "SELECT state,step_index,generation,kind,goal_json,deadline_at \
+                         FROM workflow_handoffs WHERE handoff_id=?1 AND workflow_run_id=?2 LIMIT 1";
+                let row: Option<(String, i64, i64, String, String, i64)> = tx
+                    .query_row(q, params![handoff_id, wf_run_id], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })
+                    .optional()?;
+                let Some((h_st, s_idx, gen_n, kind, goal_json, deadline_at)) = row else {
+                    return Err(nf(
+                        "handoff_not_found",
+                        format!("Handoff {handoff_id} not found"),
+                    ));
+                };
+                let (run, rs) = RunState::load(tx, wf_run_id)?;
+                let run_status = jstr(&run, "status");
+                if matches!(run_status, "SUCCEEDED" | "FAILED" | "CANCELLED") {
+                    return Err(cf(
+                        "workflow_run_terminal",
+                        format!("Run {wf_run_id} terminal"),
+                    ));
+                }
+                match h_st.as_str() {
+                    "queued" | "dispatched" => {}
+                    "superseded" => {
+                        return Err(cf(
+                            "handoff_stale_generation",
+                            format!("Handoff {handoff_id} is superseded"),
+                        ));
+                    }
+                    "expired" => {
+                        return Err(cf(
+                            "handoff_expired",
+                            format!("Handoff {handoff_id} is expired"),
+                        ));
+                    }
+                    _ => {
+                        return Err(cf(
+                            "handoff_already_completed",
+                            format!("Handoff {handoff_id} is {h_st}"),
+                        ));
+                    }
+                }
+                if run_status != "WAITING_HANDOFF" {
+                    return Err(cf(
+                        "workflow_run_not_waiting_handoff",
+                        format!("Run {wf_run_id} is {run_status}"),
+                    ));
+                }
+                if deadline_at <= now {
+                    return Err(cf(
+                        "handoff_expired",
+                        format!("Handoff {handoff_id} expired"),
+                    ));
+                }
+                if usize::try_from(s_idx).ok() != Some(rs.cur) {
+                    return Err(cf(
+                        "handoff_stale_step",
+                        format!(
+                            "Handoff {handoff_id} step {s_idx} does not match current step {}",
+                            rs.cur
+                        ),
+                    ));
+                }
+                let latest_gen = latest_handoff_generation_on_conn(tx, wf_run_id, s_idx)?;
+                if gen_n < latest_gen || input.generation != gen_n {
+                    return Err(cf(
+                        "handoff_stale_generation",
+                        format!(
+                            "Handoff {handoff_id} generation {gen_n} does not match expected {} / latest {latest_gen}",
+                            input.generation
+                        ),
+                    ));
+                }
+                if kind != "delegate_af" {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_workflow_handoff",
+                        message: format!("Expected delegate_af handoff, got {kind}"),
+                    });
+                }
+                let bot = get_bot_on_conn(tx, &rs.bot_id)?;
+                let bot_state = jstr(&bot, "state");
+                if bot_state == "estopped" {
+                    return Err(DbError::Forbidden {
+                        code: "estop_active",
+                        message: "Bot is estopped".into(),
+                    });
+                }
+                if bot_state == "archived" {
+                    return Err(cf("bot_archived", format!("Bot {} is archived", rs.bot_id)));
+                }
+                if bot_state.eq_ignore_ascii_case("paused") {
+                    return Err(cf("scope_paused", format!("Bot {} is paused", rs.bot_id)));
+                }
+                let bot_epoch = bot["policyEpoch"].as_i64().unwrap_or(1).max(1);
+                let current_epoch = effective_policy_epoch(tx, bot_epoch)?;
+                if current_epoch != rs.policy_epoch {
+                    return Err(cf(
+                        "stale_policy_epoch",
+                        format!(
+                            "Run {wf_run_id} policy epoch {} does not match effective policy epoch {current_epoch}",
+                            rs.policy_epoch
+                        ),
+                    ));
+                }
+                let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
+                validate_handoff_matches_step(&steps, rs.cur, &kind, &goal_json)?;
+                if rs.taint != 0 || rs.ceil <= 1 {
+                    return Err(cf(
+                        "E_POLICY_ASK_CEILING",
+                        "Workflow run authority ceiling forbids coding delegation".into(),
+                    ));
+                }
+                let step = &steps[rs.cur];
+                let pinned_repo = step
+                    .get("repoId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| cf("handoff_stale_step", "Pinned step missing repoId".into()))?;
+                let pinned_task = step
+                    .get("taskSummary")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        cf("handoff_stale_step", "Pinned step missing taskSummary".into())
+                    })?;
+                if input.create.bot_id.trim() != rs.bot_id
+                    || input.create.repo_id.trim() != pinned_repo
+                    || input.create.task != pinned_task
+                {
+                    return Err(cf(
+                        "handoff_stale_step",
+                        "Delegation input does not match pinned workflow step".into(),
+                    ));
+                }
+                let ceiling = AutonomyLevel::from_u8(rs.ceil.clamp(0, 3) as u8);
+                let policy = evaluate_af_delegation_policy_on_conn(
+                    tx,
+                    &rs.bot_id,
+                    pinned_repo,
+                    false,
+                    ceiling,
+                )?;
+                if matches!(policy.effect, DecisionEffect::Deny) {
+                    return Err(DbError::Forbidden {
+                        code: "af_delegation_policy_denied",
+                        message: "Coding delegation is denied by bot policy".into(),
+                    });
+                }
+                let payload_sha256 = af_delegate_payload_sha256(pinned_repo, pinned_task);
+                let created_approval = create_bot_approval_bound_on_tx(
+                    tx,
+                    &CreateBotApprovalBoundInput {
+                        bot_id: &rs.bot_id,
+                        run_id: create_run_id,
+                        action_id: create_step_id,
+                        action_class: "af_delegate",
+                        reversible: false,
+                        tainted: false,
+                        payload_sha256: &payload_sha256,
+                        ttl_sec: 600,
+                        channel: None,
+                    },
+                    now,
+                )?;
+                let approval_id = created_approval["approvalId"]
+                    .as_str()
+                    .ok_or_else(|| cf("workflow_state_conflict", "Missing approvalId".into()))?
+                    .to_string();
+                let approval_epoch = created_approval["policyEpoch"].as_i64().unwrap_or(bot_epoch);
+                approve_bot_approval_only_on_tx(tx, &rs.bot_id, &approval_id, actor, now)?;
+                let consume = AfDelegationApprovalConsume {
+                    approval_id,
+                    actor: actor.to_string(),
+                    payload_sha256,
+                    policy_epoch: approval_epoch,
+                };
+                let delegation = submit_af_delegation_on_conn(
+                    tx,
+                    &input.create,
+                    Some(&input.submit_json),
+                    Some(&consume),
+                )??;
+                let def_sha = jstr(&run, "definitionSha256");
+                tx.execute(
+                    "INSERT INTO workflow_af_delegations \
+                     (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
+                    params![
+                        wf_run_id,
+                        s_idx,
+                        gen_n,
+                        def_sha,
+                        handoff_id,
+                        delegation.delegation_id,
+                        now
+                    ],
+                )?;
+                let result_json = serde_json::to_string(&json!({
+                    "approved": true,
+                    "delegationId": delegation.delegation_id,
+                    "requestId": delegation.request_id,
+                }))?;
+                let consumed = tx.execute(
+                    "UPDATE workflow_handoffs \
+                     SET state='consumed', result_json=?3, updated_at=?4 \
+                     WHERE handoff_id=?1 AND workflow_run_id=?2 AND step_index=?5 \
+                       AND generation=?6 AND deadline_at>?4 AND state IN ('queued','dispatched')",
+                    params![handoff_id, wf_run_id, result_json, now, s_idx, gen_n],
+                )?;
+                if consumed != 1 {
+                    return Err(cf(
+                        "handoff_already_completed",
+                        format!("Handoff {handoff_id} already consumed"),
+                    ));
+                }
+                tx.execute(
+                    "UPDATE workflow_handoffs SET state='superseded', updated_at=?3 \
+                     WHERE workflow_run_id=?1 AND step_index=?2 AND state IN ('queued','dispatched')",
+                    params![wf_run_id, s_idx, now],
+                )?;
+                let updated_run = tx.execute(
+                    "UPDATE workflow_runs \
+                     SET status='RUNNING', state_seq=state_seq+1, updated_at=?2 \
+                     WHERE workflow_run_id=?1 AND status='WAITING_HANDOFF' \
+                       AND current_step_index=?3 AND completed_steps=?4 \
+                       AND state_seq=?5 AND definition_sha256=?6",
+                    params![
+                        wf_run_id,
+                        now,
+                        rs.cur as i64,
+                        rs.comp as i64,
+                        rs.seq,
+                        def_sha
+                    ],
+                )?;
+                if updated_run != 1 {
+                    return Err(cf(
+                        "workflow_state_conflict",
+                        format!("Run {wf_run_id} state conflicted during delegation approval"),
+                    ));
+                }
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "workflow.handoff.completed",
+                    &json!({
+                        "workflowRunId": wf_run_id,
+                        "handoffId": handoff_id,
+                        "stepIndex": s_idx,
+                        "generation": gen_n,
+                        "kind": "delegate_af",
+                        "approved": true,
+                        "delegationId": delegation.delegation_id,
+                    }),
+                )?;
+                let mut wf_run = tx.query_row(
+                    "SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, \
+                     status, step_count, completed_steps, current_step_index, state_seq, state_json, \
+                     state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at \
+                     FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
+                    [wf_run_id],
+                    row_to_workflow_run_json,
+                )?;
+                attach_workflow_delegation_progress_on_conn(tx, std::slice::from_mut(&mut wf_run))?;
+                Ok(WorkflowAfDelegationStarted {
+                    delegation,
+                    workflow_run: wf_run,
+                })
+            })
+        })
+    }
+
+    pub fn resume_workflow_after_verified_delegation(
+        &self,
+        workflow_run_id: &str,
+        expected_state_seq: i64,
+    ) -> Result<Value, DbError> {
+        let dir = self.data_dir().map(Path::to_path_buf);
+        self.with_conn(|c| {
+            with_write_tx(c, |tx| {
+                let now = now_millis();
+                check_estop(tx)?;
+                let (run, rs) = RunState::load(tx, workflow_run_id)?;
+                if jstr(&run, "status") != "RUNNING" || rs.seq != expected_state_seq {
+                    return Err(cf(
+                        "workflow_state_conflict",
+                        format!("Workflow run {workflow_run_id} is not awaiting resume at seq {expected_state_seq}"),
+                    ));
+                }
+                if rs.cur == 0 || rs.cur as i64 >= rs.count {
+                    return Err(cf(
+                        "workflow_state_conflict",
+                        format!("Workflow run {workflow_run_id} has no resumable step"),
+                    ));
+                }
+                let prev_step = (rs.cur - 1) as i64;
+                let has_verified_prev: bool = tx.query_row(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM workflow_af_delegations AS l \
+                        JOIN af_delegations AS d ON d.delegation_id = l.delegation_id \
+                        JOIN af_run_seals AS s ON s.delegation_id = l.delegation_id \
+                        JOIN workflow_step_executions AS e \
+                          ON e.workflow_run_id = l.workflow_run_id \
+                         AND e.step_index = l.step_index \
+                         AND e.kind = 'delegate_af' \
+                         AND e.status = 'succeeded' \
+                        WHERE l.workflow_run_id = ?1 \
+                          AND l.step_index = ?2 \
+                          AND d.status = 'DONE_VERIFIED' \
+                          AND s.step_id = d.step_id \
+                          AND s.repo_id = d.repo_id \
+                          AND s.af_run_id = d.af_run_id \
+                          AND s.run_done_event_sha256 = d.run_done_event_sha256 \
+                          AND s.tamper_verdict_sha256 = d.tamper_verdict_sha256 \
+                    )",
+                    params![workflow_run_id, prev_step],
+                    |r| r.get(0),
+                )?;
+                if !has_verified_prev {
+                    return Err(cf(
+                        "workflow_state_conflict",
+                        format!("Previous step {prev_step} is not a verified delegation"),
+                    ));
+                }
+                let cur_started: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_step_executions WHERE workflow_run_id=?1 AND step_index=?2) \
+                     OR EXISTS(SELECT 1 FROM workflow_handoffs WHERE workflow_run_id=?1 AND step_index=?2)",
+                    params![workflow_run_id, rs.cur as i64],
+                    |r| r.get(0),
+                )?;
+                if cur_started {
+                    return Err(cf(
+                        "workflow_state_conflict",
+                        format!("Current step {} has already started", rs.cur),
+                    ));
+                }
+                let bot = get_bot_on_conn(tx, &rs.bot_id)?;
+                let bot_state = jstr(&bot, "state");
+                if bot_state == "estopped" {
+                    return Err(DbError::Forbidden {
+                        code: "estop_active",
+                        message: "Bot is estopped".into(),
+                    });
+                }
+                if bot_state != "active" {
+                    return Err(cf("bot_not_active", format!("Bot {} is {bot_state}", rs.bot_id)));
+                }
+                let bot_epoch = bot["policyEpoch"].as_i64().unwrap_or(1).max(1);
+                let current_epoch = effective_policy_epoch(tx, bot_epoch)?;
+                if current_epoch != rs.policy_epoch {
+                    return Err(cf(
+                        "stale_policy_epoch",
+                        format!(
+                            "Run {workflow_run_id} policy epoch {} does not match effective policy epoch {current_epoch}",
+                            rs.policy_epoch
+                        ),
+                    ));
+                }
+                let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
+                execute_steps(tx, dir.as_deref(), workflow_run_id, &steps, now, true)?;
+                Ok(())
+            })
+        })?;
+        self.list_workflow_steps(workflow_run_id)
+    }
+
+    pub fn list_workflows_awaiting_verified_step_resume(
+        &self,
+    ) -> Result<Vec<(String, i64)>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.workflow_run_id, r.state_seq \
+                 FROM workflow_runs AS r \
+                 WHERE r.status = 'RUNNING' \
+                   AND r.current_step_index >= 1 \
+                   AND r.current_step_index < r.step_count \
+                   AND EXISTS ( \
+                       SELECT 1 FROM workflow_af_delegations AS l \
+                       JOIN af_delegations AS d ON d.delegation_id = l.delegation_id \
+                       JOIN af_run_seals AS s ON s.delegation_id = l.delegation_id \
+                       JOIN workflow_step_executions AS e \
+                         ON e.workflow_run_id = l.workflow_run_id \
+                        AND e.step_index = l.step_index \
+                        AND e.kind = 'delegate_af' \
+                        AND e.status = 'succeeded' \
+                       WHERE l.workflow_run_id = r.workflow_run_id \
+                         AND l.step_index = r.current_step_index - 1 \
+                         AND d.status = 'DONE_VERIFIED' \
+                         AND s.step_id = d.step_id \
+                         AND s.repo_id = d.repo_id \
+                         AND s.af_run_id = d.af_run_id \
+                         AND s.run_done_event_sha256 = d.run_done_event_sha256 \
+                         AND s.tamper_verdict_sha256 = d.tamper_verdict_sha256 \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM workflow_step_executions AS e2 \
+                       WHERE e2.workflow_run_id = r.workflow_run_id \
+                         AND e2.step_index = r.current_step_index \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM workflow_handoffs AS h \
+                       WHERE h.workflow_run_id = r.workflow_run_id \
+                         AND h.step_index = r.current_step_index \
+                   ) \
+                 ORDER BY r.updated_at ASC, r.workflow_run_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 }
 
@@ -3504,7 +4701,7 @@ mod handoff_guard_tests {
                      VALUES ('b10-skip-run','b10-skip-legacy',1,?1,'b10-skip-bot','PENDING',3,0,0,0,?2,?3,1,1,1,?4,?4)",
                     params![sha256_lower_hex(b"legacy"), state_str, state_sha, now],
                 )?;
-                execute_steps(c, None, "b10-skip-run", &steps, now)
+                execute_steps(c, None, "b10-skip-run", &steps, now, false)
             })
             .expect("execute legacy skip run");
         assert_eq!(run["status"], "FAILED");
@@ -4482,6 +5679,1292 @@ mod handoff_guard_tests {
                 ));
             }
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn seed_waiting_delegate_multi_step_run(
+        db: &DeskDb,
+        bot_id: &str,
+        wf_id: &str,
+        run_id: &str,
+        handoff_id: &str,
+        steps: Value,
+    ) -> (String, String, String, i64) {
+        let def = db
+            .create_bot_workflow_definition(
+                bot_id,
+                &json!({
+                    "workflowId": wf_id,
+                    "name": "Delegate Flow",
+                    "enabled": true,
+                    "steps": steps,
+                }),
+            )
+            .expect("create delegate def");
+        let ver = def["version"].as_i64().expect("ver");
+        let sha = jstr(&def, "definitionSha256").to_string();
+        let step0 = def["definition"]["steps"][0].clone();
+        let step_count = def["definition"]["steps"].as_array().expect("steps").len() as i64;
+        let state_str = r#"{"seed":"ok"}"#.to_string();
+        let state_sha = sha256_lower_hex(state_str.as_bytes());
+        let now = now_millis();
+        let goal = serde_json::to_string(&json!({
+            "stepIndex": 0,
+            "stepName": step0["stepName"],
+            "kind": "delegate_af",
+            "outputKey": step0["outputKey"],
+            "repoId": step0["repoId"],
+            "taskSummary": step0["taskSummary"],
+            "handedState": { "seed": "ok" },
+        }))
+        .expect("goal json");
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) \
+                 VALUES (?1,?2,?3,?4,?5,'WAITING_HANDOFF',?6,0,0,1,?7,?8,0,3,1,?9,?9)",
+                params![run_id, wf_id, ver, sha, bot_id, step_count, state_str, state_sha, now],
+            )?;
+            c.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) \
+                 VALUES (?1,?2,0,1,'delegate_af',?3,?4,?5,'dispatched',NULL,NULL,?6,?6)",
+                params![handoff_id, run_id, sha256_lower_hex(b"tok"), goal, now + 60_000, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed waiting delegate run");
+        (sha, state_str, state_sha, now)
+    }
+
+    fn make_delegation_input(
+        wf_run_id: &str,
+        handoff_id: &str,
+        generation: i64,
+        bot_id: &str,
+        del_run_id: &str,
+        step_id: &str,
+        repo_id: &str,
+        task: &str,
+    ) -> WorkflowAfDelegationInput {
+        WorkflowAfDelegationInput {
+            workflow_run_id: wf_run_id.to_string(),
+            handoff_id: handoff_id.to_string(),
+            generation,
+            actor: "local-human".to_string(),
+            create: CreateAfDelegationInput {
+                delegation_id: None,
+                request_id: af_protocol::af_delegation_request_id(del_run_id, step_id),
+                bot_id: bot_id.to_string(),
+                run_id: del_run_id.to_string(),
+                step_id: step_id.to_string(),
+                repo_id: repo_id.to_string(),
+                task: task.to_string(),
+                taint: false,
+                af_run_id: None,
+                status: AF_DELEGATION_STATUS_PENDING.to_string(),
+                receipt_json: None,
+            },
+            submit_json: json!({ "startBody": { "repoId": repo_id } }),
+        }
+    }
+
+    fn build_valid_evidence(
+        delegation_id: &str,
+        step_id: &str,
+        af_run_id: &str,
+        repo_id: &str,
+    ) -> crate::af_delegations::WorkflowAfCompletionEvidence {
+        let base_commit = "a".repeat(40);
+        let head_commit = "b".repeat(40);
+        let run_done_line = format!(
+            "{{\"schema\":\"af-events/1\",\"name\":\"run.done\",\"attributes\":{{\"agent_flow.run_id\":\"{af_run_id}\",\"agent_flow.seq\":4}}}}"
+        );
+        let summary_verify_json = r#"[{"name":"test","ok":true}]"#.to_string();
+        let tamper_verdict_json = format!(
+            "{{\"ruleVersion\":\"2026.12.p1\",\"baseCommit\":\"{base_commit}\",\"headCommit\":\"{head_commit}\",\"passed\":true,\"inspectedFiles\":[\"src/lib.rs\"],\"violations\":[],\"ownerOverride\":null}}"
+        );
+        let run_done_sha = sha256_lower_hex(run_done_line.as_bytes());
+        let tamper_sha = sha256_lower_hex(tamper_verdict_json.as_bytes());
+        let scope_sha = sha256_lower_hex(summary_verify_json.as_bytes());
+        let composite_sha = sha256_lower_hex(
+            json!([af_run_id, head_commit, run_done_sha, scope_sha])
+                .to_string()
+                .as_bytes(),
+        );
+        let artifact_sha = sha256_lower_hex(
+            json!([
+                step_id,
+                af_run_id,
+                repo_id,
+                head_commit,
+                run_done_sha,
+                tamper_sha,
+                scope_sha,
+                composite_sha
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        let seal = AfRunSeal {
+            step_id: step_id.to_string(),
+            af_run_id: af_run_id.to_string(),
+            repo_id: repo_id.to_string(),
+            head_commit_sha: head_commit.clone(),
+            run_done_event_sha256: run_done_sha.clone(),
+            tamper_verdict_sha256: tamper_sha.clone(),
+            scope_exec_output_sha256: scope_sha.clone(),
+            composite_artifact_sha256: composite_sha.clone(),
+            artifact_sha256: artifact_sha,
+        };
+        let receipt_json = json!({
+            "type": "af_run",
+            "delegationId": delegation_id,
+            "stepId": step_id,
+            "afRunId": af_run_id,
+            "repoId": repo_id,
+            "headCommitSha": head_commit,
+            "runDoneEventSha256": run_done_sha,
+            "tamperVerdictSha256": tamper_sha,
+            "scopeExecOutputSha256": scope_sha,
+            "compositeArtifactSha256": composite_sha,
+        });
+        crate::af_delegations::WorkflowAfCompletionEvidence {
+            completion: crate::af_delegations::AfDelegationCompletion {
+                delegation_id: delegation_id.to_string(),
+                receipt_json,
+                seal,
+            },
+            run_done_line,
+            summary_verify_json,
+            tamper_verdict_json,
+        }
+    }
+
+    fn bind_delegation_running(db: &DeskDb, delegation_id: &str, af_run_id: &str) {
+        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
+            delegation_id: delegation_id.to_string(),
+            status: crate::af_delegations::AF_DELEGATION_STATUS_RUNNING.to_string(),
+            af_run_id: Some(af_run_id.to_string()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: None,
+        })
+        .expect("bind delegation running");
+    }
+
+    #[test]
+    fn workflow_af_delegations_migration_enforces_constraints() {
+        let (root, db) = open_test_db("d1-migration-chk");
+        seed_bot_only(&db, "d1-mig-bot");
+        let (def_sha, _, _, now) = seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-mig-bot",
+            "d1-mig-wf",
+            "d1-mig-run",
+            "d1-mig-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let del1 = db
+            .create_af_delegation(&CreateAfDelegationInput {
+                delegation_id: Some("d1-mig-del-1".into()),
+                request_id: af_protocol::af_delegation_request_id("r1", "s1"),
+                bot_id: "d1-mig-bot".into(),
+                run_id: "r1".into(),
+                step_id: "s1".into(),
+                repo_id: "repo-1".into(),
+                task: "Fix bug".into(),
+                taint: false,
+                af_run_id: None,
+                status: AF_DELEGATION_STATUS_PENDING.into(),
+                receipt_json: None,
+            })
+            .expect("del1");
+        let del2 = db
+            .create_af_delegation(&CreateAfDelegationInput {
+                delegation_id: Some("d1-mig-del-2".into()),
+                request_id: af_protocol::af_delegation_request_id("r2", "s2"),
+                bot_id: "d1-mig-bot".into(),
+                run_id: "r2".into(),
+                step_id: "s2".into(),
+                repo_id: "repo-1".into(),
+                task: "Fix bug".into(),
+                taint: false,
+                af_run_id: None,
+                status: AF_DELEGATION_STATUS_PENDING.into(),
+                receipt_json: None,
+            })
+            .expect("del2");
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO workflow_af_delegations (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
+                 VALUES ('d1-mig-run',0,1,?1,'d1-mig-hoff',?2,?3,?3)",
+                params![def_sha, del1.delegation_id, now],
+            )?;
+            let dup = c.execute(
+                "INSERT INTO workflow_af_delegations (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
+                 VALUES ('d1-mig-run',0,1,?1,'d1-mig-hoff',?2,?3,?3)",
+                params![def_sha, del2.delegation_id, now],
+            );
+            assert!(dup.is_err());
+            let bad_fk = c.execute(
+                "INSERT INTO workflow_af_delegations (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
+                 VALUES ('d1-mig-run',1,1,?1,'d1-mig-hoff',?2,?3,?3)",
+                params![def_sha, del2.delegation_id, now],
+            );
+            assert!(bad_fk.is_err());
+            let upper_sha = def_sha.to_ascii_uppercase();
+            let bad_sha = c.execute(
+                "INSERT INTO workflow_af_delegations (workflow_run_id,step_index,generation,definition_sha256,handoff_id,delegation_id,created_at,updated_at) \
+                 VALUES ('d1-mig-run',0,1,?1,'d1-mig-hoff',?2,?3,?3)",
+                params![upper_sha, del2.delegation_id, now],
+            );
+            assert!(bad_sha.is_err());
+            let fk_rows: i64 = c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            assert_eq!(fk_rows, 0);
+            Ok(())
+        })
+        .expect("check migration constraints");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegate_af_approval_links_pending_without_advancing() {
+        let (root, db) = open_test_db("d1-approve-links");
+        seed_bot_only(&db, "d1-app-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-app-bot",
+            "d1-app-wf",
+            "d1-app-run",
+            "d1-app-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let input = make_delegation_input(
+            "d1-app-run",
+            "d1-app-hoff",
+            1,
+            "d1-app-bot",
+            "delrun-app-1",
+            "step-app-1",
+            "repo-1",
+            "Fix bug",
+        );
+        let started = db
+            .approve_workflow_af_delegation(&input)
+            .expect("approve workflow delegation");
+        assert_eq!(started.delegation.status, AF_DELEGATION_STATUS_PENDING);
+        assert_eq!(started.workflow_run["status"], "RUNNING");
+        assert_eq!(started.workflow_run["completedSteps"], 0);
+        assert_eq!(started.workflow_run["currentStepIndex"], 0);
+        assert_eq!(
+            started.workflow_run["delegation"]["delegationStatus"],
+            "PENDING"
+        );
+        assert_eq!(
+            started.workflow_run["delegation"]["verificationPending"],
+            false
+        );
+        assert!(started.workflow_run["delegation"].get("afRunId").is_none());
+        assert_eq!(started.workflow_run["verifiedStepIndexes"], json!([]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegate_af_duplicate_approval_consumes_once() {
+        let (root, db) = open_test_db("d1-dup-approve");
+        seed_bot_only(&db, "d1-dup-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-dup-bot",
+            "d1-dup-wf",
+            "d1-dup-run",
+            "d1-dup-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let input1 = make_delegation_input(
+            "d1-dup-run",
+            "d1-dup-hoff",
+            1,
+            "d1-dup-bot",
+            "delrun-dup-1",
+            "step-dup-1",
+            "repo-1",
+            "Fix bug",
+        );
+        let input2 = make_delegation_input(
+            "d1-dup-run",
+            "d1-dup-hoff",
+            1,
+            "d1-dup-bot",
+            "delrun-dup-2",
+            "step-dup-2",
+            "repo-1",
+            "Fix bug",
+        );
+        db.approve_workflow_af_delegation(&input1)
+            .expect("first approval");
+        let err = db
+            .approve_workflow_af_delegation(&input2)
+            .expect_err("duplicate approval must fail");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "handoff_already_completed",
+                ..
+            }
+        ));
+        let count: i64 = db
+            .with_conn(|c| {
+                c.query_row("SELECT COUNT(*) FROM workflow_af_delegations", [], |r| {
+                    r.get(0)
+                })
+                .map_err(DbError::from)
+            })
+            .expect("count");
+        assert_eq!(count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegate_af_link_failure_rolls_back_approval() {
+        let (root, db) = open_test_db("d1-rollback-link");
+        seed_bot_only(&db, "d1-rb-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-rb-bot",
+            "d1-rb-wf",
+            "d1-rb-run",
+            "d1-rb-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER fail_wf_del_link BEFORE INSERT ON workflow_af_delegations \
+                 BEGIN SELECT RAISE(ABORT, 'forced_link_failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install trigger");
+        let input = make_delegation_input(
+            "d1-rb-run",
+            "d1-rb-hoff",
+            1,
+            "d1-rb-bot",
+            "delrun-rb-1",
+            "step-rb-1",
+            "repo-1",
+            "Fix bug",
+        );
+        assert!(db.approve_workflow_af_delegation(&input).is_err());
+        db.with_conn(|c| {
+            let dels: i64 = c.query_row("SELECT COUNT(*) FROM af_delegations", [], |r| r.get(0))?;
+            let apps: i64 = c.query_row("SELECT COUNT(*) FROM bot_approvals", [], |r| r.get(0))?;
+            let wf_st: String = c.query_row(
+                "SELECT status FROM workflow_runs WHERE workflow_run_id='d1-rb-run'",
+                [],
+                |r| r.get(0),
+            )?;
+            let h_st: String = c.query_row(
+                "SELECT state FROM workflow_handoffs WHERE handoff_id='d1-rb-hoff'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(dels, 0);
+            assert_eq!(apps, 0);
+            assert_eq!(wf_st, "WAITING_HANDOFF");
+            assert_eq!(h_st, "dispatched");
+            Ok(())
+        })
+        .expect("verify full rollback");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_delegation_advances_exactly_once() {
+        let (root, db) = open_test_db("d1-verify-once");
+        seed_bot_only(&db, "d1-vo-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-vo-bot",
+            "d1-vo-wf",
+            "d1-vo-run",
+            "d1-vo-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let input = make_delegation_input(
+            "d1-vo-run",
+            "d1-vo-hoff",
+            1,
+            "d1-vo-bot",
+            "delrun-vo-1",
+            "step-vo-1",
+            "repo-1",
+            "Fix bug",
+        );
+        let started = db.approve_workflow_af_delegation(&input).expect("approve");
+        let bypass_err = db
+            .complete_af_delegation_verified(&crate::af_delegations::AfDelegationCompletion {
+                delegation_id: started.delegation.delegation_id.clone(),
+                receipt_json: json!({}),
+                seal: build_valid_evidence(
+                    &started.delegation.delegation_id,
+                    "step-vo-1",
+                    "af-vo-1",
+                    "repo-1",
+                )
+                .completion
+                .seal,
+            })
+            .expect_err("legacy completion bypass must be blocked");
+        assert!(matches!(
+            bypass_err,
+            DbError::Conflict {
+                code: "workflow_delegation_requires_evidence",
+                ..
+            }
+        ));
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-vo-1");
+        let evidence = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-vo-1",
+            "af-vo-1",
+            "repo-1",
+        );
+        let (done, adv1) = db
+            .complete_workflow_af_delegation_verified(&evidence)
+            .expect("verified complete");
+        assert_eq!(done.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+        assert_eq!(adv1, WorkflowDelegationAdvance::Succeeded);
+        let (_, adv2) = db
+            .complete_workflow_af_delegation_verified(&evidence)
+            .expect("duplicate complete ignored");
+        assert_eq!(adv2, WorkflowDelegationAdvance::Ignored);
+        let detail = db.list_workflow_steps("d1-vo-run").expect("detail");
+        assert_eq!(detail["workflowRun"]["status"], "SUCCEEDED");
+        assert_eq!(detail["workflowRun"]["completedSteps"], 1);
+        assert_eq!(detail["workflowRun"]["verifiedStepIndexes"], json!([0]));
+        assert!(detail["workflowRun"].get("delegation").is_none());
+        let (seals, succ_steps): (i64, i64) = db
+            .with_conn(|c| {
+                Ok((
+                    c.query_row("SELECT COUNT(*) FROM af_run_seals", [], |r| r.get(0))?,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM workflow_step_executions WHERE workflow_run_id='d1-vo-run' AND status='succeeded'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .expect("counts");
+        assert_eq!(seals, 1);
+        assert_eq!(succ_steps, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_intermediate_step_resumes_once() {
+        let (root, db) = open_test_db("d1-mid-resume");
+        seed_bot_only(&db, "d1-mr-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-mr-bot",
+            "d1-mr-wf",
+            "d1-mr-run",
+            "d1-mr-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                },
+                {
+                    "stepName": "verify_out",
+                    "kind": "check",
+                    "predicate": { "stateKey": "af_out", "op": "exists" }
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-mr-run",
+                "d1-mr-hoff",
+                1,
+                "d1-mr-bot",
+                "delrun-mr-1",
+                "step-mr-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-mr-1");
+        let evidence = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-mr-1",
+            "af-mr-1",
+            "repo-1",
+        );
+        let (_, adv) = db
+            .complete_workflow_af_delegation_verified(&evidence)
+            .expect("complete step 0");
+        let WorkflowDelegationAdvance::Advanced {
+            workflow_run_id,
+            state_seq,
+        } = adv
+        else {
+            panic!("expected Advanced, got {adv:?}");
+        };
+        assert_eq!(workflow_run_id, "d1-mr-run");
+        let pending = db
+            .list_workflows_awaiting_verified_step_resume()
+            .expect("list awaiting resume");
+        assert_eq!(pending, vec![("d1-mr-run".to_string(), state_seq)]);
+        let resumed = db
+            .resume_workflow_after_verified_delegation("d1-mr-run", state_seq)
+            .expect("resume once");
+        assert_eq!(resumed["workflowRun"]["status"], "SUCCEEDED");
+        assert_eq!(resumed["workflowRun"]["completedSteps"], 2);
+        assert_eq!(resumed["workflowRun"]["verifiedStepIndexes"], json!([0]));
+        assert!(
+            db.resume_workflow_after_verified_delegation("d1-mr-run", state_seq)
+                .is_err()
+        );
+        assert!(
+            db.list_workflows_awaiting_verified_step_resume()
+                .expect("empty after resume")
+                .is_empty()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreign_run_or_generation_never_advances() {
+        let (root, db) = open_test_db("d1-foreign");
+        seed_bot_only(&db, "d1-fg-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-fg-bot",
+            "d1-fg-wf",
+            "d1-fg-run",
+            "d1-fg-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-fg-run",
+                "d1-fg-hoff",
+                1,
+                "d1-fg-bot",
+                "delrun-fg-1",
+                "step-fg-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-fg-owned");
+        let foreign_run = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-fg-1",
+            "af-fg-foreign",
+            "repo-1",
+        );
+        let foreign_repo = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-fg-1",
+            "af-fg-owned",
+            "repo-other",
+        );
+        let foreign_step = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-other",
+            "af-fg-owned",
+            "repo-1",
+        );
+        for ev in [foreign_run, foreign_repo, foreign_step] {
+            let (_, adv) = db
+                .complete_workflow_af_delegation_verified(&ev)
+                .expect("foreign ignored");
+            assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
+        }
+        assert_eq!(
+            db.list_workflow_steps("d1-fg-run").expect("still running")["workflowRun"]["status"],
+            "RUNNING"
+        );
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) \
+                 VALUES ('d1-fg-hoff-2','d1-fg-run',0,2,'delegate_af',?1,'{}',?2,'dispatched',NULL,NULL,?3,?3)",
+                params![sha256_lower_hex(b"t2"), now_millis() + 60_000, now_millis()],
+            )?;
+            Ok(())
+        })
+        .expect("insert newer generation");
+        let valid_ev = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-fg-1",
+            "af-fg-owned",
+            "repo-1",
+        );
+        let (_, adv) = db
+            .complete_workflow_af_delegation_verified(&valid_ev)
+            .expect("stale gen ignored");
+        assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
+        assert_eq!(
+            db.list_workflow_steps("d1-fg-run").expect("still running")["workflowRun"]["status"],
+            "RUNNING"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_bound_run_id_rejects_completion() {
+        let (root, db) = open_test_db("d1-missing-runid");
+        seed_bot_only(&db, "d1-mr2-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-mr2-bot",
+            "d1-mr2-wf",
+            "d1-mr2-run",
+            "d1-mr2-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-mr2-run",
+                "d1-mr2-hoff",
+                1,
+                "d1-mr2-bot",
+                "delrun-mr2-1",
+                "step-mr2-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        let ev = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-mr2-1",
+            "af-mr2-1",
+            "repo-1",
+        );
+        let err = db
+            .complete_workflow_af_delegation_verified(&ev)
+            .expect_err("unbound af_run_id must be rejected");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "af_delegation_run_mismatch",
+                ..
+            }
+        ));
+        assert!(
+            db.get_af_run_seal(&started.delegation.delegation_id)
+                .expect("seal")
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_current_seal_fails_workflow() {
+        let (root, db) = open_test_db("d1-bad-seal");
+        seed_bot_only(&db, "d1-bs-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-bs-bot",
+            "d1-bs-wf",
+            "d1-bs-run",
+            "d1-bs-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-bs-run",
+                "d1-bs-hoff",
+                1,
+                "d1-bs-bot",
+                "delrun-bs-1",
+                "step-bs-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-bs-1");
+        let mut ev = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-bs-1",
+            "af-bs-1",
+            "repo-1",
+        );
+        ev.completion.seal.artifact_sha256 = "f".repeat(64);
+        let (failed_del, adv) = db
+            .complete_workflow_af_delegation_verified(&ev)
+            .expect("invalid seal fails workflow");
+        assert_eq!(failed_del.status, AF_DELEGATION_STATUS_FAILED);
+        assert_eq!(adv, WorkflowDelegationAdvance::Failed);
+        assert_eq!(
+            db.list_workflow_steps("d1-bs-run").expect("failed")["workflowRun"]["status"],
+            "FAILED"
+        );
+        assert!(
+            db.get_af_run_seal(&started.delegation.delegation_id)
+                .expect("no seal")
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tampered_verify_or_verdict_fails_closed() {
+        for case in [
+            "verify_changed",
+            "verdict_false",
+            "verdict_string_true",
+            "verdict_uncanonical",
+        ] {
+            let (root, db) = open_test_db(&format!("d1-tamper-{case}"));
+            seed_bot_only(&db, "d1-tp-bot");
+            seed_waiting_delegate_multi_step_run(
+                &db,
+                "d1-tp-bot",
+                "d1-tp-wf",
+                "d1-tp-run",
+                "d1-tp-hoff",
+                json!([
+                    {
+                        "stepName": "impl",
+                        "kind": "delegate_af",
+                        "repoId": "repo-1",
+                        "taskSummary": "Fix bug",
+                        "outputKey": "af_out"
+                    }
+                ]),
+            );
+            let started = db
+                .approve_workflow_af_delegation(&make_delegation_input(
+                    "d1-tp-run",
+                    "d1-tp-hoff",
+                    1,
+                    "d1-tp-bot",
+                    "delrun-tp-1",
+                    "step-tp-1",
+                    "repo-1",
+                    "Fix bug",
+                ))
+                .expect("approve");
+            bind_delegation_running(&db, &started.delegation.delegation_id, "af-tp-1");
+            let mut ev = build_valid_evidence(
+                &started.delegation.delegation_id,
+                "step-tp-1",
+                "af-tp-1",
+                "repo-1",
+            );
+            match case {
+                "verify_changed" => {
+                    ev.summary_verify_json = r#"[{"name":"test","ok":false}]"#.to_string();
+                }
+                "verdict_false" => {
+                    ev.tamper_verdict_json = ev
+                        .tamper_verdict_json
+                        .replace("\"passed\":true", "\"passed\":false");
+                    let new_sha = sha256_lower_hex(ev.tamper_verdict_json.as_bytes());
+                    ev.completion.seal.tamper_verdict_sha256 = new_sha.clone();
+                    ev.completion.receipt_json["tamperVerdictSha256"] = json!(new_sha);
+                }
+                "verdict_string_true" => {
+                    ev.tamper_verdict_json = ev
+                        .tamper_verdict_json
+                        .replace("\"passed\":true", "\"passed\":\"true\"");
+                    let new_sha = sha256_lower_hex(ev.tamper_verdict_json.as_bytes());
+                    ev.completion.seal.tamper_verdict_sha256 = new_sha.clone();
+                    ev.completion.receipt_json["tamperVerdictSha256"] = json!(new_sha);
+                }
+                "verdict_uncanonical" => {
+                    ev.tamper_verdict_json = ev.tamper_verdict_json.replace("true,", "true, ");
+                    let new_sha = sha256_lower_hex(ev.tamper_verdict_json.as_bytes());
+                    ev.completion.seal.tamper_verdict_sha256 = new_sha.clone();
+                    ev.completion.receipt_json["tamperVerdictSha256"] = json!(new_sha);
+                }
+                _ => unreachable!(),
+            }
+            let (rec, adv) = db
+                .complete_workflow_af_delegation_verified(&ev)
+                .expect("tampered evidence closes failed");
+            assert_eq!(rec.status, AF_DELEGATION_STATUS_FAILED, "{case}");
+            assert_eq!(adv, WorkflowDelegationAdvance::Failed, "{case}");
+            assert_eq!(
+                db.list_workflow_steps("d1-tp-run").expect("run")["workflowRun"]["status"],
+                "FAILED",
+                "{case}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn late_done_after_cancel_or_failure_is_ignored() {
+        let (root, db) = open_test_db("d1-late-done");
+        seed_bot_only(&db, "d1-ld-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-ld-bot",
+            "d1-ld-wf",
+            "d1-ld-run",
+            "d1-ld-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-ld-run",
+                "d1-ld-hoff",
+                1,
+                "d1-ld-bot",
+                "delrun-ld-1",
+                "step-ld-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-ld-1");
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_runs SET status='CANCELLED' WHERE workflow_run_id='d1-ld-run'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("cancel workflow");
+        let ev = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-ld-1",
+            "af-ld-1",
+            "repo-1",
+        );
+        let (_, adv) = db
+            .complete_workflow_af_delegation_verified(&ev)
+            .expect("late done ignored");
+        assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
+        let after = db.list_workflow_steps("d1-ld-run").expect("after");
+        assert_eq!(after["workflowRun"]["status"], "CANCELLED");
+        assert_eq!(after["workflowRun"]["completedSteps"], 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn definition_change_after_submit_requires_owner() {
+        let (root, db) = open_test_db("d1-def-change");
+        seed_bot_only(&db, "d1-dc-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-dc-bot",
+            "d1-dc-wf",
+            "d1-dc-run",
+            "d1-dc-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-dc-run",
+                "d1-dc-hoff",
+                1,
+                "d1-dc-bot",
+                "delrun-dc-1",
+                "step-dc-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-dc-1");
+        db.update_bot_workflow_definition(
+            "d1-dc-bot",
+            "d1-dc-wf",
+            &json!({
+                "steps": [
+                    {
+                        "stepName": "impl",
+                        "kind": "delegate_af",
+                        "repoId": "repo-1",
+                        "taskSummary": "Different task",
+                        "outputKey": "af_out"
+                    }
+                ]
+            }),
+        )
+        .expect("change definition");
+        let after_change = db.list_workflow_steps("d1-dc-run").expect("needs you");
+        assert_eq!(after_change["workflowRun"]["status"], "NEEDS_YOU");
+        let ev = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-dc-1",
+            "af-dc-1",
+            "repo-1",
+        );
+        let (_, adv) = db
+            .complete_workflow_af_delegation_verified(&ev)
+            .expect("late done after def change ignored");
+        assert_eq!(adv, WorkflowDelegationAdvance::Ignored);
+        assert_eq!(
+            db.list_workflow_steps("d1-dc-run")
+                .expect("still needs you")["workflowRun"]["status"],
+            "NEEDS_YOU"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_state_is_never_rehashed_on_completion() {
+        let (root, db) = open_test_db("d1-corrupt-state");
+        seed_bot_only(&db, "d1-cs-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-cs-bot",
+            "d1-cs-wf",
+            "d1-cs-run",
+            "d1-cs-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-cs-run",
+                "d1-cs-hoff",
+                1,
+                "d1-cs-bot",
+                "delrun-cs-1",
+                "step-cs-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        bind_delegation_running(&db, &started.delegation.delegation_id, "af-cs-1");
+        let bad_state = "{corrupt";
+        let bad_sha = "0".repeat(64);
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_runs SET state_json=?1, state_sha256=?2 WHERE workflow_run_id='d1-cs-run'",
+                params![bad_state, bad_sha],
+            )?;
+            Ok(())
+        })
+        .expect("corrupt state");
+        let ev = build_valid_evidence(
+            &started.delegation.delegation_id,
+            "step-cs-1",
+            "af-cs-1",
+            "repo-1",
+        );
+        let (del_after, adv) = db
+            .complete_workflow_af_delegation_verified(&ev)
+            .expect("corrupt state routes to NEEDS_YOU");
+        assert_eq!(adv, WorkflowDelegationAdvance::NeedsYou);
+        assert_eq!(
+            del_after.status,
+            crate::af_delegations::AF_DELEGATION_STATUS_RUNNING
+        );
+        let after = db.list_workflow_steps("d1-cs-run").expect("read");
+        assert_eq!(after["workflowRun"]["status"], "NEEDS_YOU");
+        assert_eq!(after["workflowRun"]["stateJson"], bad_state);
+        assert_eq!(after["workflowRun"]["stateSha256"], bad_sha);
+        assert!(
+            db.get_af_run_seal(&started.delegation.delegation_id)
+                .expect("no seal")
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_success_is_never_backfilled() {
+        let (root, db) = open_test_db("d1-legacy-ok");
+        seed_bot_only(&db, "d1-lo-bot");
+        let (def_sha, _, _, now) = seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-lo-bot",
+            "d1-lo-wf",
+            "d1-lo-run",
+            "d1-lo-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let state = r#"{"legacy":true}"#;
+        let state_sha = sha256_lower_hex(state.as_bytes());
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_runs SET status='SUCCEEDED', completed_steps=1, current_step_index=1, state_seq=2, state_json=?1, state_sha256=?2, updated_at=?3 WHERE workflow_run_id='d1-lo-run'",
+                params![state, state_sha, now],
+            )?;
+            Ok(())
+        })
+        .expect("mark legacy succeeded");
+        let list = db.list_workflow_runs(Some("d1-lo-bot")).expect("list");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["status"], "SUCCEEDED");
+        assert_eq!(list[0]["definitionSha256"], def_sha);
+        assert!(list[0].get("delegation").is_none());
+        assert!(list[0].get("verifiedStepIndexes").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recoverable_links_exclude_terminal_and_stale_runs() {
+        let (root, db) = open_test_db("d1-recoverable");
+        seed_bot_only(&db, "d1-rc-bot");
+        for (wf, run, hoff, del_run, step_id) in [
+            ("rc-wf-1", "rc-run-1", "rc-hoff-1", "rc-dr-1", "rc-st-1"),
+            ("rc-wf-2", "rc-run-2", "rc-hoff-2", "rc-dr-2", "rc-st-2"),
+            ("rc-wf-3", "rc-run-3", "rc-hoff-3", "rc-dr-3", "rc-st-3"),
+        ] {
+            seed_waiting_delegate_multi_step_run(
+                &db,
+                "d1-rc-bot",
+                wf,
+                run,
+                hoff,
+                json!([
+                    {
+                        "stepName": "impl",
+                        "kind": "delegate_af",
+                        "repoId": "repo-1",
+                        "taskSummary": "Fix bug",
+                        "outputKey": "af_out"
+                    }
+                ]),
+            );
+            db.approve_workflow_af_delegation(&make_delegation_input(
+                run,
+                hoff,
+                1,
+                "d1-rc-bot",
+                del_run,
+                step_id,
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        }
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_runs SET status='CANCELLED' WHERE workflow_run_id='rc-run-2'",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) \
+                 VALUES ('rc-hoff-3-gen2','rc-run-3',0,2,'delegate_af',?1,'{}',?2,'dispatched',NULL,NULL,?3,?3)",
+                params![sha256_lower_hex(b"g2"), now_millis() + 60_000, now_millis()],
+            )?;
+            Ok(())
+        })
+        .expect("mark terminal and stale");
+        let rec = db
+            .list_recoverable_workflow_af_delegations()
+            .expect("recoverable");
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].step_id, "rc-st-1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_bots_projection_sanitizes_reason_and_exposes_verification_pending() {
+        let (root, db) = open_test_db("d1-proj");
+        seed_bot_only(&db, "d1-pr-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-pr-bot",
+            "d1-pr-wf",
+            "d1-pr-run",
+            "d1-pr-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-pr-run",
+                "d1-pr-hoff",
+                1,
+                "d1-pr-bot",
+                "delrun-pr-1",
+                "step-pr-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
+            delegation_id: started.delegation.delegation_id.clone(),
+            status: crate::af_delegations::AF_DELEGATION_STATUS_RUNNING.to_string(),
+            af_run_id: Some("af-pr-1".into()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({
+                "verificationPending": true,
+                "reason": "/secret/path/with spaces"
+            })),
+        })
+        .expect("update receipt");
+        let runs = db.list_workflow_runs(Some("d1-pr-bot")).expect("runs");
+        assert_eq!(runs[0]["delegation"]["verificationPending"], true);
+        assert_eq!(runs[0]["delegation"]["afRunId"], "af-pr-1");
+        assert!(runs[0]["delegation"].get("reason").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failure_and_needs_you_propagate_to_workflow_run() {
+        let (root, db) = open_test_db("d1-propagate");
+        seed_bot_only(&db, "d1-pg-bot");
+        seed_waiting_delegate_multi_step_run(
+            &db,
+            "d1-pg-bot",
+            "d1-pg-wf",
+            "d1-pg-run",
+            "d1-pg-hoff",
+            json!([
+                {
+                    "stepName": "impl",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Fix bug",
+                    "outputKey": "af_out"
+                }
+            ]),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                "d1-pg-run",
+                "d1-pg-hoff",
+                1,
+                "d1-pg-bot",
+                "delrun-pg-1",
+                "step-pg-1",
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve");
+        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
+            delegation_id: started.delegation.delegation_id.clone(),
+            status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
+            af_run_id: Some("af-pg-1".into()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "reason": "observation_unavailable" })),
+        })
+        .expect("needs you");
+        let mid = db.list_workflow_steps("d1-pg-run").expect("mid");
+        assert_eq!(mid["workflowRun"]["status"], "NEEDS_YOU");
+        assert_eq!(
+            mid["workflowRun"]["delegation"]["reason"],
+            "observation_unavailable"
+        );
+        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
+            delegation_id: started.delegation.delegation_id.clone(),
+            status: AF_DELEGATION_STATUS_FAILED.to_string(),
+            af_run_id: Some("af-pg-1".into()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "reason": "af_start_failed" })),
+        })
+        .expect("failed");
+        let end = db.list_workflow_steps("d1-pg-run").expect("end");
+        assert_eq!(end["workflowRun"]["status"], "FAILED");
         let _ = fs::remove_dir_all(&root);
     }
 }

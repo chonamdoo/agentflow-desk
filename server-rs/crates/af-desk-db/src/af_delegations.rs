@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bot_approvals::{DeniedApproval, deny_bot_approval_on_tx};
+use crate::bot_workflows::{
+    WorkflowDelegationAdvance, complete_workflow_delegation_step_on_conn,
+    ensure_workflow_run_ready_for_delegation_completion_on_conn, fail_workflow_delegation_on_conn,
+    has_workflow_af_delegation_link_on_conn, load_workflow_af_delegation_link_on_conn,
+    propagate_workflow_delegation_status_on_conn,
+};
 use crate::migrate::{DbError, DeskDb};
 use crate::types::BotMessagePhase;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
@@ -94,6 +100,376 @@ pub struct AfDelegationCompletion {
     pub delegation_id: String,
     pub receipt_json: Value,
     pub seal: AfRunSeal,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowAfCompletionEvidence {
+    pub completion: AfDelegationCompletion,
+    pub run_done_line: String,
+    pub summary_verify_json: String,
+    pub tamper_verdict_json: String,
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_af_run_seal_fields(seal: &AfRunSeal) -> Result<(), DbError> {
+    if seal.step_id.trim().is_empty()
+        || seal.af_run_id.trim().is_empty()
+        || seal.repo_id.trim().is_empty()
+        || seal.head_commit_sha.trim().is_empty()
+        || seal.run_done_event_sha256.trim().is_empty()
+        || seal.tamper_verdict_sha256.trim().is_empty()
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_af_run_seal",
+            message:
+                "AfRunSeal requires non-empty stepId, afRunId, repoId, and verification hashes"
+                    .to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn push_json_str(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn verify_canonical_tamper_verdict(
+    raw: &str,
+    expected_head_commit: &str,
+) -> Result<(), &'static str> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|_| "invalid_tamper_verdict_json")?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("invalid_tamper_verdict_json");
+    };
+    const EXPECTED_KEYS: [&str; 7] = [
+        "ruleVersion",
+        "baseCommit",
+        "headCommit",
+        "passed",
+        "inspectedFiles",
+        "violations",
+        "ownerOverride",
+    ];
+    if obj.len() != EXPECTED_KEYS.len() || EXPECTED_KEYS.iter().any(|k| !obj.contains_key(*k)) {
+        return Err("invalid_tamper_verdict_schema");
+    }
+    let Some(rule_version) = obj.get("ruleVersion").and_then(Value::as_str) else {
+        return Err("invalid_tamper_verdict_schema");
+    };
+    if rule_version.trim().is_empty() {
+        return Err("invalid_tamper_verdict_schema");
+    }
+    let Some(base_commit) = obj.get("baseCommit").and_then(Value::as_str) else {
+        return Err("tamper_base_unavailable");
+    };
+    if !is_lower_hex(base_commit, 40) {
+        return Err("tamper_base_unavailable");
+    }
+    let Some(head_commit) = obj.get("headCommit").and_then(Value::as_str) else {
+        return Err("tamper_head_mismatch");
+    };
+    if !is_lower_hex(head_commit, 40) || head_commit != expected_head_commit {
+        return Err("tamper_head_mismatch");
+    }
+    if obj.get("passed") != Some(&Value::Bool(true)) {
+        return Err("tamper_verdict_failed");
+    }
+    let Some(inspected) = obj.get("inspectedFiles").and_then(Value::as_array) else {
+        return Err("invalid_tamper_verdict_schema");
+    };
+    let mut canonical = String::with_capacity(raw.len());
+    canonical.push_str("{\"ruleVersion\":");
+    push_json_str(&mut canonical, rule_version);
+    canonical.push_str(",\"baseCommit\":");
+    push_json_str(&mut canonical, base_commit);
+    canonical.push_str(",\"headCommit\":");
+    push_json_str(&mut canonical, head_commit);
+    canonical.push_str(",\"passed\":true,\"inspectedFiles\":[");
+    for (idx, item) in inspected.iter().enumerate() {
+        let Some(file) = item.as_str() else {
+            return Err("invalid_tamper_verdict_schema");
+        };
+        if idx > 0 {
+            canonical.push(',');
+        }
+        push_json_str(&mut canonical, file);
+    }
+    canonical.push_str("],\"violations\":[");
+    let Some(violations) = obj.get("violations").and_then(Value::as_array) else {
+        return Err("invalid_tamper_verdict_schema");
+    };
+    for (idx, item) in violations.iter().enumerate() {
+        let Some(vobj) = item.as_object() else {
+            return Err("invalid_tamper_verdict_schema");
+        };
+        let has_snippet = vobj.contains_key("snippet");
+        let expected_len = if has_snippet { 5 } else { 4 };
+        if vobj.len() != expected_len {
+            return Err("invalid_tamper_verdict_schema");
+        }
+        let Some(rule_id) = vobj.get("ruleId").and_then(Value::as_str) else {
+            return Err("invalid_tamper_verdict_schema");
+        };
+        let Some(file) = vobj.get("file").and_then(Value::as_str) else {
+            return Err("invalid_tamper_verdict_schema");
+        };
+        let Some(line) = vobj.get("line").filter(|v| v.is_number()) else {
+            return Err("invalid_tamper_verdict_schema");
+        };
+        let Some(message) = vobj.get("message").and_then(Value::as_str) else {
+            return Err("invalid_tamper_verdict_schema");
+        };
+        if idx > 0 {
+            canonical.push(',');
+        }
+        canonical.push_str("{\"ruleId\":");
+        push_json_str(&mut canonical, rule_id);
+        canonical.push_str(",\"file\":");
+        push_json_str(&mut canonical, file);
+        canonical.push_str(",\"line\":");
+        canonical.push_str(&line.to_string());
+        canonical.push_str(",\"message\":");
+        push_json_str(&mut canonical, message);
+        if has_snippet {
+            let Some(snippet) = vobj.get("snippet").and_then(Value::as_str) else {
+                return Err("invalid_tamper_verdict_schema");
+            };
+            canonical.push_str(",\"snippet\":");
+            push_json_str(&mut canonical, snippet);
+        }
+        canonical.push('}');
+    }
+    canonical.push_str("],\"ownerOverride\":");
+    match obj.get("ownerOverride") {
+        Some(Value::Null) => canonical.push_str("null"),
+        Some(Value::Object(ov)) => {
+            if ov.len() != 4 {
+                return Err("invalid_tamper_verdict_schema");
+            }
+            let Some(approval_id) = ov
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err("invalid_tamper_verdict_schema");
+            };
+            let Some(owner_id) = ov
+                .get("ownerId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err("invalid_tamper_verdict_schema");
+            };
+            let Some(decided_at) = ov.get("decidedAt").and_then(Value::as_i64) else {
+                return Err("invalid_tamper_verdict_schema");
+            };
+            let Some(reason) = ov
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err("invalid_tamper_verdict_schema");
+            };
+            canonical.push_str("{\"approvalId\":");
+            push_json_str(&mut canonical, approval_id);
+            canonical.push_str(",\"ownerId\":");
+            push_json_str(&mut canonical, owner_id);
+            canonical.push_str(",\"decidedAt\":");
+            canonical.push_str(&decided_at.to_string());
+            canonical.push_str(",\"reason\":");
+            push_json_str(&mut canonical, reason);
+            canonical.push('}');
+        }
+        _ => return Err("invalid_tamper_verdict_schema"),
+    }
+    canonical.push('}');
+    if canonical != raw {
+        return Err("tamper_verdict_not_canonical");
+    }
+    Ok(())
+}
+
+fn verify_workflow_completion_evidence(
+    delegation: &AfDelegationRecord,
+    evidence: &WorkflowAfCompletionEvidence,
+) -> Result<(), &'static str> {
+    let seal = &evidence.completion.seal;
+    if seal.step_id.trim() != seal.step_id
+        || seal.af_run_id.trim() != seal.af_run_id
+        || seal.repo_id.trim() != seal.repo_id
+        || seal.step_id.is_empty()
+        || seal.af_run_id.is_empty()
+        || seal.repo_id.is_empty()
+    {
+        return Err("invalid_af_run_seal");
+    }
+    if !is_lower_hex(&seal.head_commit_sha, 40)
+        || !is_lower_hex(&seal.run_done_event_sha256, 64)
+        || !is_lower_hex(&seal.tamper_verdict_sha256, 64)
+        || !is_lower_hex(&seal.scope_exec_output_sha256, 64)
+        || !is_lower_hex(&seal.composite_artifact_sha256, 64)
+        || !is_lower_hex(&seal.artifact_sha256, 64)
+    {
+        return Err("invalid_af_run_seal");
+    }
+    let raw_done = evidence.run_done_line.as_str();
+    if raw_done.is_empty() || raw_done.contains(['\n', '\r']) {
+        return Err("invalid_run_done_line");
+    }
+    let done_val: Value = serde_json::from_str(raw_done).map_err(|_| "invalid_run_done_line")?;
+    let Some(done_obj) = done_val.as_object() else {
+        return Err("invalid_run_done_line");
+    };
+    let event_name = done_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| done_obj.get("type").and_then(Value::as_str));
+    if event_name != Some("run.done") {
+        return Err("invalid_run_done_line");
+    }
+    let done_run_id = done_obj
+        .get("attributes")
+        .and_then(Value::as_object)
+        .and_then(|a| a.get("agent_flow.run_id"))
+        .and_then(Value::as_str)
+        .or_else(|| done_obj.get("run").and_then(Value::as_str))
+        .or_else(|| done_obj.get("runId").and_then(Value::as_str));
+    if done_run_id.is_some_and(|rid| rid != seal.af_run_id) {
+        return Err("run_done_run_mismatch");
+    }
+    if sha256_lower_hex(raw_done.as_bytes()) != seal.run_done_event_sha256 {
+        return Err("run_done_hash_mismatch");
+    }
+    let verify_val: Value = serde_json::from_str(&evidence.summary_verify_json)
+        .map_err(|_| "invalid_summary_verify_json")?;
+    if !verify_val.is_array() {
+        return Err("invalid_summary_verify_json");
+    }
+    if sha256_lower_hex(evidence.summary_verify_json.as_bytes()) != seal.scope_exec_output_sha256 {
+        return Err("scope_exec_hash_mismatch");
+    }
+    verify_canonical_tamper_verdict(&evidence.tamper_verdict_json, &seal.head_commit_sha)?;
+    if sha256_lower_hex(evidence.tamper_verdict_json.as_bytes()) != seal.tamper_verdict_sha256 {
+        return Err("tamper_verdict_hash_mismatch");
+    }
+    let expected_composite = sha256_lower_hex(
+        json!([
+            seal.af_run_id,
+            seal.head_commit_sha,
+            seal.run_done_event_sha256,
+            seal.scope_exec_output_sha256
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    if expected_composite != seal.composite_artifact_sha256 {
+        return Err("composite_artifact_hash_mismatch");
+    }
+    let expected_artifact = sha256_lower_hex(
+        json!([
+            seal.step_id,
+            seal.af_run_id,
+            seal.repo_id,
+            seal.head_commit_sha,
+            seal.run_done_event_sha256,
+            seal.tamper_verdict_sha256,
+            seal.scope_exec_output_sha256,
+            seal.composite_artifact_sha256
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    if expected_artifact != seal.artifact_sha256 {
+        return Err("artifact_hash_mismatch");
+    }
+    let Some(receipt_obj) = evidence.completion.receipt_json.as_object() else {
+        return Err("invalid_af_run_receipt");
+    };
+    if receipt_obj.get("type").and_then(Value::as_str) != Some("af_run")
+        || receipt_obj.get("delegationId").and_then(Value::as_str)
+            != Some(delegation.delegation_id.as_str())
+        || receipt_obj.get("stepId").and_then(Value::as_str) != Some(seal.step_id.as_str())
+        || receipt_obj.get("afRunId").and_then(Value::as_str) != Some(seal.af_run_id.as_str())
+        || receipt_obj.get("repoId").and_then(Value::as_str) != Some(seal.repo_id.as_str())
+        || receipt_obj.get("headCommitSha").and_then(Value::as_str)
+            != Some(seal.head_commit_sha.as_str())
+        || receipt_obj
+            .get("runDoneEventSha256")
+            .and_then(Value::as_str)
+            != Some(seal.run_done_event_sha256.as_str())
+        || receipt_obj
+            .get("tamperVerdictSha256")
+            .and_then(Value::as_str)
+            != Some(seal.tamper_verdict_sha256.as_str())
+        || receipt_obj
+            .get("scopeExecOutputSha256")
+            .and_then(Value::as_str)
+            != Some(seal.scope_exec_output_sha256.as_str())
+        || receipt_obj
+            .get("compositeArtifactSha256")
+            .and_then(Value::as_str)
+            != Some(seal.composite_artifact_sha256.as_str())
+    {
+        return Err("af_run_receipt_mismatch");
+    }
+    if let Some(proj) = receipt_obj.get("projectId")
+        && proj.as_str() != Some(seal.repo_id.as_str())
+    {
+        return Err("af_run_receipt_mismatch");
+    }
+    Ok(())
+}
+
+fn insert_af_run_seal_on_tx(
+    tx: &rusqlite::Connection,
+    delegation_id: &str,
+    seal: &AfRunSeal,
+    now: i64,
+) -> Result<(), DbError> {
+    tx.execute(
+        "INSERT INTO af_run_seals (
+            delegation_id, step_id, af_run_id, repo_id, head_commit_sha,
+            run_done_event_sha256, tamper_verdict_sha256,
+            scope_exec_output_sha256, composite_artifact_sha256,
+            artifact_sha256, sealed_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            delegation_id,
+            seal.step_id,
+            seal.af_run_id,
+            seal.repo_id,
+            seal.head_commit_sha,
+            seal.run_done_event_sha256,
+            seal.tamper_verdict_sha256,
+            seal.scope_exec_output_sha256,
+            seal.composite_artifact_sha256,
+            seal.artifact_sha256,
+            now,
+        ],
+    )?;
+    Ok(())
 }
 
 struct NormalizedStatusUpdate {
@@ -319,6 +695,210 @@ fn load_submit_state(
     })
 }
 
+pub(crate) fn submit_af_delegation_on_conn(
+    tx: &rusqlite::Connection,
+    input: &CreateAfDelegationInput,
+    submit_json: Option<&Value>,
+    approval: Option<&AfDelegationApprovalConsume>,
+) -> Result<Result<AfDelegationRecord, DbError>, DbError> {
+    let request_id = input.request_id.trim();
+    let bot_id = input.bot_id.trim();
+    let run_id = input.run_id.trim();
+    let step_id = input.step_id.trim();
+    let repo_id = input.repo_id.trim();
+    let status = input.status.trim();
+    if request_id.is_empty()
+        || bot_id.is_empty()
+        || run_id.is_empty()
+        || step_id.is_empty()
+        || repo_id.is_empty()
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_af_delegation",
+            message: "requestId, botId, runId, stepId, and repoId are required".to_string(),
+        });
+    }
+    if submit_json.is_some() && request_id != af_protocol::af_delegation_request_id(run_id, step_id)
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_af_delegation_request_id",
+            message: "requestId must be the UUIDv5 of runId and stepId".to_string(),
+        });
+    }
+    if !is_valid_af_delegation_status(status) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_af_delegation_status",
+            message: format!("Unsupported af_delegations status: {status}"),
+        });
+    }
+    if status == AF_DELEGATION_STATUS_DONE_VERIFIED {
+        return Err(DbError::InvalidInput {
+            code: "done_verified_requires_seal",
+            message: "DONE_VERIFIED is written only by complete_af_delegation_verified".to_string(),
+        });
+    }
+    let delegation_id = input
+        .delegation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("del_{}", new_uuid()));
+    let task_sha256 = sha256_lower_hex(input.task.trim().as_bytes());
+    let repeat_failed_task_key = sha256_lower_hex(format!("{repo_id}:{task_sha256}").as_bytes());
+    let taint = if input.taint { 1_i64 } else { 0_i64 };
+    let af_run_id = input
+        .af_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let receipt_raw = input
+        .receipt_json
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let submit_raw = submit_json.map(serde_json::to_string).transpose()?;
+    let now = now_millis();
+
+    if is_estop_on_conn(tx)? {
+        return Err(DbError::Forbidden {
+            code: "estop_active",
+            message: "Emergency stop is active".to_string(),
+        });
+    }
+    if submit_json.is_some()
+        && let Some(bot_state) = tx
+            .query_row(
+                "SELECT state FROM bots WHERE bot_id = ?1 LIMIT 1",
+                [bot_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        && bot_state != "active"
+    {
+        return Err(DbError::Conflict {
+            code: "bot_not_active",
+            message: format!("Bot {bot_id} is not active (state={bot_state})"),
+        });
+    }
+    let estop_epoch = estop_epoch_on_conn(tx)?;
+    if let Some(consume) = approval {
+        let owner: Option<(String, String)> = tx
+            .query_row(
+                "SELECT bot_id, action_class FROM bot_approvals WHERE approval_id = ?1",
+                [&consume.approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((approval_bot, approval_class)) = owner else {
+            return Err(DbError::NotFound {
+                code: "approval_not_found",
+                message: format!("Approval {} not found", consume.approval_id),
+            });
+        };
+        if approval_bot != bot_id || approval_class != "af_delegate" {
+            return Err(DbError::Conflict {
+                code: "approval_not_bound_to_delegation",
+                message: "Approval is not an af_delegate approval of this bot".to_string(),
+            });
+        }
+        match DeskDb::consume_bot_approval_on_tx(
+            tx,
+            &ConsumeBotApprovalInput {
+                bot_id,
+                approval_id: &consume.approval_id,
+                decision: "approve",
+                run_id: Some(run_id),
+                step_id: Some(step_id),
+                expected_payload_sha256: Some(&consume.payload_sha256),
+                expected_policy_epoch: Some(consume.policy_epoch),
+                channel: None,
+                actor: &consume.actor,
+            },
+            None,
+            true,
+        ) {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Ok(Err(err)),
+            Err(DbError::Conflict {
+                code: code @ ("approval_already_consumed_or_mismatched" | "approval_epoch_mismatch"),
+                message,
+            }) => {
+                let live: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT run_id, action_id FROM bot_approvals \
+                         WHERE approval_id = ?1 AND status = 'approved' \
+                         AND consumed_at IS NULL AND expires_at > ?2",
+                        params![consume.approval_id, now],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((approval_run, approval_step)) = live else {
+                    return Err(DbError::Conflict { code, message });
+                };
+                deny_bot_approval_on_tx(
+                    tx,
+                    &DeniedApproval {
+                        approval_id: &consume.approval_id,
+                        bot_id,
+                        run_id: &approval_run,
+                        action_id: &approval_step,
+                        actor: &consume.actor,
+                        reason: Some("delegation_binding_mismatch"),
+                    },
+                    now,
+                )?;
+                return Ok(Err(DbError::Conflict {
+                    code: "approval_binding_mismatch",
+                    message: "Approval is bound to another run, step, payload or policy epoch"
+                        .to_string(),
+                }));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    tx.execute(
+        "INSERT INTO af_delegations (
+            delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+            task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+            observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json,
+            estop_epoch, submit_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?15)",
+        params![
+            delegation_id,
+            request_id,
+            bot_id,
+            run_id,
+            step_id,
+            repo_id,
+            task_sha256,
+            repeat_failed_task_key,
+            taint,
+            af_run_id,
+            status,
+            now,
+            receipt_raw,
+            estop_epoch,
+            submit_raw,
+        ],
+    )?;
+    append_event_on_conn(
+        tx,
+        Some(repo_id),
+        "af.delegation.created",
+        &json!({
+            "delegationId": delegation_id,
+            "requestId": request_id,
+            "botId": bot_id,
+            "repoId": repo_id,
+            "afRunId": af_run_id,
+            "status": status,
+        }),
+    )?;
+    Ok(Ok(load_af_delegation_by_id(tx, &delegation_id)?))
+}
+
 impl DeskDb {
     pub fn create_af_delegation(
         &self,
@@ -350,202 +930,9 @@ impl DeskDb {
         submit_json: Option<&Value>,
         approval: Option<&AfDelegationApprovalConsume>,
     ) -> Result<AfDelegationRecord, DbError> {
-        let request_id = input.request_id.trim();
-        let bot_id = input.bot_id.trim();
-        let run_id = input.run_id.trim();
-        let step_id = input.step_id.trim();
-        let repo_id = input.repo_id.trim();
-        let status = input.status.trim();
-        if request_id.is_empty()
-            || bot_id.is_empty()
-            || run_id.is_empty()
-            || step_id.is_empty()
-            || repo_id.is_empty()
-        {
-            return Err(DbError::InvalidInput {
-                code: "invalid_af_delegation",
-                message: "requestId, botId, runId, stepId, and repoId are required".to_string(),
-            });
-        }
-        if !is_valid_af_delegation_status(status) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_af_delegation_status",
-                message: format!("Unsupported af_delegations status: {status}"),
-            });
-        }
-        if status == AF_DELEGATION_STATUS_DONE_VERIFIED {
-            return Err(DbError::InvalidInput {
-                code: "done_verified_requires_seal",
-                message: "DONE_VERIFIED is written only by complete_af_delegation_verified"
-                    .to_string(),
-            });
-        }
-        let delegation_id = input
-            .delegation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("del_{}", new_uuid()));
-        let task_sha256 = sha256_lower_hex(input.task.trim().as_bytes());
-        let repeat_failed_task_key =
-            sha256_lower_hex(format!("{repo_id}:{task_sha256}").as_bytes());
-        let taint = if input.taint { 1_i64 } else { 0_i64 };
-        let af_run_id = input
-            .af_run_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let receipt_raw = input
-            .receipt_json
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        let submit_raw = submit_json.map(serde_json::to_string).transpose()?;
-        let now = now_millis();
-
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                if is_estop_on_conn(tx)? {
-                    return Err(DbError::Forbidden {
-                        code: "estop_active",
-                        message: "Emergency stop is active".to_string(),
-                    });
-                }
-                if submit_json.is_some()
-                    && let Some(bot_state) = tx
-                        .query_row(
-                            "SELECT state FROM bots WHERE bot_id = ?1 LIMIT 1",
-                            [bot_id],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()?
-                    && bot_state != "active"
-                {
-                    return Err(DbError::Conflict {
-                        code: "bot_not_active",
-                        message: format!("Bot {bot_id} is not active (state={bot_state})"),
-                    });
-                }
-                let estop_epoch = estop_epoch_on_conn(tx)?;
-                if let Some(consume) = approval {
-                    let owner: Option<(String, String)> = tx
-                        .query_row(
-                            "SELECT bot_id, action_class FROM bot_approvals WHERE approval_id = ?1",
-                            [&consume.approval_id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?;
-                    let Some((approval_bot, approval_class)) = owner else {
-                        return Err(DbError::NotFound {
-                            code: "approval_not_found",
-                            message: format!("Approval {} not found", consume.approval_id),
-                        });
-                    };
-                    if approval_bot != bot_id || approval_class != "af_delegate" {
-                        return Err(DbError::Conflict {
-                            code: "approval_not_bound_to_delegation",
-                            message: "Approval is not an af_delegate approval of this bot"
-                                .to_string(),
-                        });
-                    }
-                    match DeskDb::consume_bot_approval_on_tx(
-                        tx,
-                        &ConsumeBotApprovalInput {
-                            bot_id,
-                            approval_id: &consume.approval_id,
-                            decision: "approve",
-                            run_id: Some(run_id),
-                            step_id: Some(step_id),
-                            expected_payload_sha256: Some(&consume.payload_sha256),
-                            expected_policy_epoch: Some(consume.policy_epoch),
-                            channel: None,
-                            actor: &consume.actor,
-                        },
-                        None,
-                        true,
-                    ) {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(err)) => return Ok(Err(err)),
-                        Err(DbError::Conflict {
-                            code:
-                                code @ ("approval_already_consumed_or_mismatched"
-                                | "approval_epoch_mismatch"),
-                            message,
-                        }) => {
-                            let live: Option<(String, String)> = tx
-                                .query_row(
-                                    "SELECT run_id, action_id FROM bot_approvals \
-                                     WHERE approval_id = ?1 AND status = 'approved' \
-                                     AND consumed_at IS NULL AND expires_at > ?2",
-                                    params![consume.approval_id, now],
-                                    |r| Ok((r.get(0)?, r.get(1)?)),
-                                )
-                                .optional()?;
-                            let Some((approval_run, approval_step)) = live else {
-                                return Err(DbError::Conflict { code, message });
-                            };
-                            deny_bot_approval_on_tx(
-                                tx,
-                                &DeniedApproval {
-                                    approval_id: &consume.approval_id,
-                                    bot_id,
-                                    run_id: &approval_run,
-                                    action_id: &approval_step,
-                                    actor: &consume.actor,
-                                    reason: Some("delegation_binding_mismatch"),
-                                },
-                                now,
-                            )?;
-                            return Ok(Err(DbError::Conflict {
-                                code: "approval_binding_mismatch",
-                                message: "Approval is bound to another run, step, payload or policy epoch"
-                                    .to_string(),
-                            }));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                tx.execute(
-                    "INSERT INTO af_delegations (
-                        delegation_id, request_id, bot_id, run_id, step_id, repo_id,
-                        task_sha256, repeat_failed_task_key, taint, af_run_id, status,
-                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json,
-                        estop_epoch, submit_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?15)",
-                    params![
-                        delegation_id,
-                        request_id,
-                        bot_id,
-                        run_id,
-                        step_id,
-                        repo_id,
-                        task_sha256,
-                        repeat_failed_task_key,
-                        taint,
-                        af_run_id,
-                        status,
-                        now,
-                        receipt_raw,
-                        estop_epoch,
-                        submit_raw,
-                    ],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    Some(repo_id),
-                    "af.delegation.created",
-                    &json!({
-                        "delegationId": delegation_id,
-                        "requestId": request_id,
-                        "botId": bot_id,
-                        "repoId": repo_id,
-                        "afRunId": af_run_id,
-                        "status": status,
-                    }),
-                )?;
-                Ok(Ok(load_af_delegation_by_id(tx, &delegation_id)?))
+                submit_af_delegation_on_conn(tx, input, submit_json, approval)
             })?
         })
     }
@@ -592,7 +979,16 @@ impl DeskDb {
             });
         }
         let normalized = NormalizedStatusUpdate::new(input)?;
-        self.with_conn(|conn| with_write_tx(conn, |tx| apply_status_update_on_tx(tx, &normalized)))
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (record, transitioned) = apply_status_update_on_tx(tx, &normalized)?;
+                if transitioned {
+                    let _ =
+                        propagate_workflow_delegation_status_on_conn(tx, &record, now_millis())?;
+                }
+                Ok((record, transitioned))
+            })
+        })
     }
 
     pub fn complete_af_delegation_verified(
@@ -600,20 +996,7 @@ impl DeskDb {
         input: &AfDelegationCompletion,
     ) -> Result<(AfDelegationRecord, bool), DbError> {
         let seal = &input.seal;
-        if seal.step_id.trim().is_empty()
-            || seal.af_run_id.trim().is_empty()
-            || seal.repo_id.trim().is_empty()
-            || seal.head_commit_sha.trim().is_empty()
-            || seal.run_done_event_sha256.trim().is_empty()
-            || seal.tamper_verdict_sha256.trim().is_empty()
-        {
-            return Err(DbError::InvalidInput {
-                code: "invalid_af_run_seal",
-                message:
-                    "AfRunSeal requires non-empty stepId, afRunId, repoId, and verification hashes"
-                        .to_string(),
-            });
-        }
+        validate_af_run_seal_fields(seal)?;
         let status_update = UpdateAfDelegationStatusInput {
             delegation_id: input.delegation_id.clone(),
             status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
@@ -625,6 +1008,13 @@ impl DeskDb {
         let normalized = NormalizedStatusUpdate::new(&status_update)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if has_workflow_af_delegation_link_on_conn(tx, &input.delegation_id)? {
+                    return Err(DbError::Conflict {
+                        code: "workflow_delegation_requires_evidence",
+                        message: "Workflow-linked delegations require complete_workflow_af_delegation_verified"
+                            .to_string(),
+                    });
+                }
                 let existing = load_af_delegation_by_id(tx, &input.delegation_id)?;
                 if is_terminal_af_delegation_status(&existing.status) {
                     return Ok((existing, false));
@@ -655,29 +1045,211 @@ impl DeskDb {
                 }
                 let (record, transitioned) = apply_status_update_on_tx(tx, &normalized)?;
                 if transitioned {
-                    tx.execute(
-                        "INSERT INTO af_run_seals (
-                            delegation_id, step_id, af_run_id, repo_id, head_commit_sha,
-                            run_done_event_sha256, tamper_verdict_sha256,
-                            scope_exec_output_sha256, composite_artifact_sha256,
-                            artifact_sha256, sealed_at
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                        params![
-                            record.delegation_id,
-                            seal.step_id,
-                            seal.af_run_id,
-                            seal.repo_id,
-                            seal.head_commit_sha,
-                            seal.run_done_event_sha256,
-                            seal.tamper_verdict_sha256,
-                            seal.scope_exec_output_sha256,
-                            seal.composite_artifact_sha256,
-                            seal.artifact_sha256,
-                            now_millis(),
-                        ],
-                    )?;
+                    insert_af_run_seal_on_tx(tx, &record.delegation_id, seal, now_millis())?;
                 }
                 Ok((record, transitioned))
+            })
+        })
+    }
+
+    pub fn complete_workflow_af_delegation_verified(
+        &self,
+        evidence: &WorkflowAfCompletionEvidence,
+    ) -> Result<(AfDelegationRecord, WorkflowDelegationAdvance), DbError> {
+        let input = &evidence.completion;
+        let seal = &input.seal;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let now = now_millis();
+                let existing = load_af_delegation_by_id(tx, &input.delegation_id)?;
+                if is_terminal_af_delegation_status(&existing.status) {
+                    return Ok((existing, WorkflowDelegationAdvance::Ignored));
+                }
+                let Some(link) =
+                    load_workflow_af_delegation_link_on_conn(tx, &existing.delegation_id)?
+                else {
+                    validate_af_run_seal_fields(seal)?;
+                    if seal.repo_id.trim() != existing.repo_id
+                        || seal.step_id.trim() != existing.step_id
+                    {
+                        return Err(DbError::Conflict {
+                            code: "af_delegation_seal_mismatch",
+                            message: format!(
+                                "AfRunSeal does not match delegation {} repo or step",
+                                existing.delegation_id
+                            ),
+                        });
+                    }
+                    if existing
+                        .af_run_id
+                        .as_deref()
+                        .is_some_and(|bound| bound != seal.af_run_id.trim())
+                    {
+                        return Err(DbError::Conflict {
+                            code: "af_delegation_run_mismatch",
+                            message: format!(
+                                "AfRunSeal afRunId does not match delegation {}",
+                                existing.delegation_id
+                            ),
+                        });
+                    }
+                    verify_workflow_completion_evidence(&existing, evidence).map_err(|code| {
+                        DbError::InvalidInput {
+                            code,
+                            message: "Workflow completion evidence verification failed".to_string(),
+                        }
+                    })?;
+                    let normalized = NormalizedStatusUpdate::new(&UpdateAfDelegationStatusInput {
+                        delegation_id: input.delegation_id.clone(),
+                        status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+                        af_run_id: Some(seal.af_run_id.clone()),
+                        run_done_event_sha256: Some(seal.run_done_event_sha256.clone()),
+                        tamper_verdict_sha256: Some(seal.tamper_verdict_sha256.clone()),
+                        receipt_json: Some(input.receipt_json.clone()),
+                    })?;
+                    let (record, transitioned) = apply_status_update_on_tx(tx, &normalized)?;
+                    if transitioned {
+                        insert_af_run_seal_on_tx(tx, &record.delegation_id, seal, now)?;
+                    }
+                    return Ok((record, WorkflowDelegationAdvance::Unlinked));
+                };
+
+                let wf_row: Option<(String, i64, String, String, i64)> = tx
+                    .query_row(
+                        "SELECT status, current_step_index, definition_sha256, bot_id, state_seq \
+                         FROM workflow_runs WHERE workflow_run_id = ?1 LIMIT 1",
+                        [&link.workflow_run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?;
+                let Some((wf_status, wf_cur_idx, wf_def_sha, wf_bot_id, wf_seq)) = wf_row else {
+                    return Ok((existing, WorkflowDelegationAdvance::Ignored));
+                };
+                if wf_status != "RUNNING"
+                    || wf_cur_idx != link.step_index
+                    || wf_bot_id != existing.bot_id
+                {
+                    return Ok((existing, WorkflowDelegationAdvance::Ignored));
+                }
+                let latest_gen: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(generation), 0) FROM workflow_handoffs \
+                     WHERE workflow_run_id = ?1 AND step_index = ?2",
+                    params![link.workflow_run_id, link.step_index],
+                    |r| r.get(0),
+                )?;
+                let handoff_goal: Option<String> = tx
+                    .query_row(
+                        "SELECT goal_json FROM workflow_handoffs \
+                         WHERE handoff_id = ?1 AND workflow_run_id = ?2 \
+                           AND step_index = ?3 AND generation = ?4 \
+                           AND kind = 'delegate_af' AND state = 'consumed' LIMIT 1",
+                        params![
+                            link.handoff_id,
+                            link.workflow_run_id,
+                            link.step_index,
+                            link.generation
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(goal_json) = handoff_goal else {
+                    return Ok((existing, WorkflowDelegationAdvance::Ignored));
+                };
+                if link.generation != latest_gen {
+                    return Ok((existing, WorkflowDelegationAdvance::Ignored));
+                }
+                if seal.repo_id.trim() != existing.repo_id
+                    || seal.step_id.trim() != existing.step_id
+                {
+                    return Ok((existing, WorkflowDelegationAdvance::Ignored));
+                }
+                let Some(bound_af_run_id) = existing.af_run_id.as_deref() else {
+                    return Err(DbError::Conflict {
+                        code: "af_delegation_run_mismatch",
+                        message: "Bound af_run_id is required before workflow completion"
+                            .to_string(),
+                    });
+                };
+                if bound_af_run_id != seal.af_run_id.trim() {
+                    return Ok((existing, WorkflowDelegationAdvance::Ignored));
+                }
+                if wf_def_sha != link.definition_sha256 {
+                    let changed = tx.execute(
+                        "UPDATE workflow_runs SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?3 \
+                         WHERE workflow_run_id = ?1 AND status = 'RUNNING' AND state_seq = ?2",
+                        params![link.workflow_run_id, wf_seq, now],
+                    )?;
+                    if changed == 1 {
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "workflow.run.needs_you",
+                            &json!({
+                                "workflowRunId": link.workflow_run_id,
+                                "delegationId": existing.delegation_id,
+                                "reason": "definition_changed",
+                            }),
+                        )?;
+                    }
+                    return Ok((existing, WorkflowDelegationAdvance::NeedsYou));
+                }
+                if let Some(advance) = ensure_workflow_run_ready_for_delegation_completion_on_conn(
+                    tx,
+                    &link,
+                    &existing.delegation_id,
+                    &existing.repo_id,
+                    &goal_json,
+                    now,
+                )? {
+                    return Ok((existing, advance));
+                }
+                if let Err(err_code) = validate_af_run_seal_fields(seal)
+                    .map_err(|_| "invalid_af_run_seal")
+                    .and_then(|()| verify_workflow_completion_evidence(&existing, evidence))
+                {
+                    let failed_update = NormalizedStatusUpdate::new(&UpdateAfDelegationStatusInput {
+                        delegation_id: existing.delegation_id.clone(),
+                        status: AF_DELEGATION_STATUS_FAILED.to_string(),
+                        af_run_id: Some(bound_af_run_id.to_string()),
+                        run_done_event_sha256: None,
+                        tamper_verdict_sha256: None,
+                        receipt_json: Some(json!({
+                            "errorCode": err_code,
+                            "reason": err_code,
+                        })),
+                    })?;
+                    let (failed_record, _) = apply_status_update_on_tx(tx, &failed_update)?;
+                    let advance = fail_workflow_delegation_on_conn(
+                        tx,
+                        &link,
+                        &existing.delegation_id,
+                        err_code,
+                        now,
+                    )?;
+                    return Ok((failed_record, advance));
+                }
+                let normalized = NormalizedStatusUpdate::new(&UpdateAfDelegationStatusInput {
+                    delegation_id: input.delegation_id.clone(),
+                    status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+                    af_run_id: Some(seal.af_run_id.clone()),
+                    run_done_event_sha256: Some(seal.run_done_event_sha256.clone()),
+                    tamper_verdict_sha256: Some(seal.tamper_verdict_sha256.clone()),
+                    receipt_json: Some(input.receipt_json.clone()),
+                })?;
+                let (record, transitioned) = apply_status_update_on_tx(tx, &normalized)?;
+                if transitioned {
+                    insert_af_run_seal_on_tx(tx, &record.delegation_id, seal, now)?;
+                }
+                let advance =
+                    complete_workflow_delegation_step_on_conn(tx, &record, seal, now)?;
+                if matches!(advance, WorkflowDelegationAdvance::NeedsYou) {
+                    return Err(DbError::Conflict {
+                        code: "workflow_needs_you",
+                        message: "Workflow definition or state changed during completion"
+                            .to_string(),
+                    });
+                }
+                Ok((record, advance))
             })
         })
     }
@@ -758,6 +1330,48 @@ impl DeskDb {
 
     pub fn get_af_delegation(&self, delegation_id: &str) -> Result<AfDelegationRecord, DbError> {
         self.with_conn(|conn| load_af_delegation_by_id(conn, delegation_id))
+    }
+
+    pub fn list_recoverable_workflow_af_delegations(
+        &self,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.delegation_id, d.request_id, d.bot_id, d.run_id,
+                        d.step_id, d.repo_id, d.task_sha256,
+                        d.repeat_failed_task_key, d.taint, d.af_run_id,
+                        d.status, d.observed_at, d.run_done_event_sha256,
+                        d.tamper_verdict_sha256, d.receipt_json
+                 FROM workflow_af_delegations AS l
+                 JOIN workflow_runs AS r
+                   ON r.workflow_run_id = l.workflow_run_id
+                 JOIN workflow_handoffs AS h
+                   ON h.handoff_id = l.handoff_id
+                  AND h.workflow_run_id = l.workflow_run_id
+                  AND h.step_index = l.step_index
+                  AND h.generation = l.generation
+                 JOIN af_delegations AS d
+                   ON d.delegation_id = l.delegation_id
+                  AND d.bot_id = r.bot_id
+                 WHERE r.status = 'RUNNING'
+                   AND r.current_step_index = l.step_index
+                   AND r.definition_sha256 = l.definition_sha256
+                   AND h.kind = 'delegate_af'
+                   AND h.state = 'consumed'
+                   AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM workflow_handoffs AS newer
+                     WHERE newer.workflow_run_id = l.workflow_run_id
+                       AND newer.step_index = l.step_index
+                       AND newer.generation > l.generation
+                   )
+                 ORDER BY l.created_at ASC, l.delegation_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_af_delegation_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     pub fn list_active_af_delegations_for_resume(
