@@ -258,6 +258,34 @@ function ProjectSwitcherHarness() {
   );
 }
 
+function ProjectReentryHarness() {
+  const [currentProjectId, setCurrentProjectId] = useState("proj-1");
+  return (
+    <div>
+      <button
+        type="button"
+        data-testid="reentry-proj-1-btn"
+        onClick={() => setCurrentProjectId("proj-1")}
+      >
+        proj-1
+      </button>
+      <button
+        type="button"
+        data-testid="reentry-proj-2-btn"
+        onClick={() => setCurrentProjectId("proj-2")}
+      >
+        proj-2
+      </button>
+      <TaskQaTab
+        projectId={currentProjectId}
+        afRun="run-91c4"
+        prs={[makePr()]}
+        sessionScope="local_owner"
+      />
+    </div>
+  );
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -1369,5 +1397,149 @@ describe("TaskQaTab UI", () => {
         platforms: ["android"],
       })?.label,
     ).toBe("취소 요청됨 · 노드 오프라인");
+  });
+
+  it("does not resurrect cached online readiness on QA → overview → QA re-entry while listNodes is pending", async () => {
+    const run: AfRun = {
+      run: "run-91c4",
+      project: "proj-1",
+      card_state: "WORKING",
+      worktree: "/tmp/wt/run-91c4",
+    };
+    const staleNodes = makeNodeListResponse([makeQaNode({ label: "Stale QA Runner" })]);
+    const reentryNodes = Promise.withResolvers<QaNodeListResponse>();
+    let nodeCalls = 0;
+    const client = makeClientWithQa([], {
+      listNodes: vi.fn(() => {
+        nodeCalls += 1;
+        if (nodeCalls === 1) return Promise.resolve(staleNodes);
+        return reentryNodes.promise;
+      }),
+    });
+    renderWithClient(
+      <AfRunPanel run={run} projectId="proj-1" prs={[makePr()]} onClose={() => {}} />,
+      client,
+    );
+
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("Stale QA Runner");
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLButtonElement>("qa-create-btn").disabled).toBe(false);
+    });
+
+    fireEvent.click(screen.getByTestId("af-run-tab-overview"));
+    expect(screen.queryByTestId("task-qa-tab")).toBeNull();
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+
+    const reentryStatus = screen.getByTestId("qa-node-status-bar");
+    expect(reentryStatus.getAttribute("data-node-status")).toBe("loading");
+    expect(reentryStatus.textContent).not.toContain("Stale QA Runner");
+    await waitFor(() => {
+      expect(client.qa.listNodes).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+      "loading",
+    );
+    expect(screen.getByTestId("qa-node-status-bar").textContent).not.toContain("Stale QA Runner");
+    const pendingCreate = await screen.findByTestId<HTMLButtonElement>("qa-create-btn");
+    expect(pendingCreate.disabled).toBe(true);
+    fireEvent.click(pendingCreate);
+    expect(client.qa.createRequest).not.toHaveBeenCalled();
+
+    reentryNodes.resolve(makeNodeListResponse([makeQaNode({ label: "Fresh QA Runner" })]));
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("Fresh QA Runner");
+    expect(screen.getByTestId("qa-node-status-bar").textContent).not.toContain("Stale QA Runner");
+    const freshCreate = screen.getByTestId<HTMLButtonElement>("qa-create-btn");
+    await waitFor(() => {
+      expect(freshCreate.disabled).toBe(false);
+    });
+    fireEvent.click(freshCreate);
+    await waitFor(() => {
+      expect(client.qa.createRequest).toHaveBeenCalledTimes(1);
+    });
+    const callArg = vi.mocked(client.qa.createRequest).mock.calls[0]?.[0];
+    expect(callArg?.projectId).toBe("proj-1");
+  });
+
+  it("does not resurrect cached online readiness when switching projects away and back in the same mount", async () => {
+    const staleNodes = makeNodeListResponse([
+      makeQaNode({ label: "Stale QA Runner", projectIds: ["proj-1"] }),
+    ]);
+    const reentryNodes = Promise.withResolvers<QaNodeListResponse>();
+    let nodeCalls = 0;
+    const client = makeClientWithQa([], {
+      listNodes: vi.fn(() => {
+        nodeCalls += 1;
+        if (nodeCalls === 1) return Promise.resolve(staleNodes);
+        if (nodeCalls === 2) return Promise.resolve(makeNodeListResponse([]));
+        return reentryNodes.promise;
+      }),
+    });
+    renderWithClient(<ProjectReentryHarness />, client);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("Stale QA Runner");
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLButtonElement>("qa-create-btn").disabled).toBe(false);
+    });
+
+    fireEvent.click(screen.getByTestId("reentry-proj-2-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
+    expect(client.qa.listNodes).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByTestId("reentry-proj-1-btn"));
+    expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+      "loading",
+    );
+    expect(screen.getByTestId("qa-node-status-bar").textContent).not.toContain("Stale QA Runner");
+    await waitFor(() => {
+      expect(client.qa.listNodes).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+      "loading",
+    );
+    expect(screen.getByTestId("qa-node-status-bar").textContent).not.toContain("Stale QA Runner");
+    const pendingCreate = await screen.findByTestId<HTMLButtonElement>("qa-create-btn");
+    expect(pendingCreate.disabled).toBe(true);
+    fireEvent.click(pendingCreate);
+    expect(client.qa.createRequest).not.toHaveBeenCalled();
+
+    reentryNodes.resolve(
+      makeNodeListResponse([makeQaNode({ label: "Fresh QA Runner", projectIds: ["proj-1"] })]),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("Fresh QA Runner");
+    const freshCreate = screen.getByTestId<HTMLButtonElement>("qa-create-btn");
+    await waitFor(() => {
+      expect(freshCreate.disabled).toBe(false);
+    });
+    fireEvent.click(freshCreate);
+    await waitFor(() => {
+      expect(client.qa.createRequest).toHaveBeenCalledTimes(1);
+    });
+    const callArg = vi.mocked(client.qa.createRequest).mock.calls[0]?.[0];
+    expect(callArg?.projectId).toBe("proj-1");
   });
 });

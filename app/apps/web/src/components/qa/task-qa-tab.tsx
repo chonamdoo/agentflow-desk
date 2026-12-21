@@ -96,6 +96,8 @@ function OverallVerdictIcon({ verdict }: { readonly verdict: QaOverallVerdict })
 
 const QA_ACTIVE_POLL_INTERVAL_MS = 2_000;
 const QA_NODE_POLL_INTERVAL_MS = 15_000;
+const QA_NODE_REQUEST_TIMEOUT_MS = 8_000;
+const QA_NODE_FRESH_MS = QA_NODE_POLL_INTERVAL_MS + 5_000;
 
 function isAttemptActive(attempt: QaAttempt): boolean {
   return attempt.state === "queued" || attempt.state === "leased" || attempt.state === "running";
@@ -265,15 +267,22 @@ export function TaskQaTab({
 
   const nodesQuery = useQuery({
     queryKey: ["qa", "nodes", normalizedProjectId, authEpoch] as const,
-    queryFn: () => client.qa.listNodes(),
+    queryFn: ({ signal }) =>
+      client.qa.listNodes({
+        signal: AbortSignal.any([signal, AbortSignal.timeout(QA_NODE_REQUEST_TIMEOUT_MS)]),
+      }),
     enabled: Boolean(normalizedProjectId),
-    staleTime: 0,
+    staleTime: QA_NODE_FRESH_MS,
+    gcTime: 0,
     retry: false,
     refetchInterval: QA_NODE_POLL_INTERVAL_MS,
     refetchIntervalInBackground: false,
+    refetchOnMount: "always",
     refetchOnWindowFocus: "always",
     refetchOnReconnect: "always",
   });
+
+  const nodesDataFresh = nodesQuery.dataUpdatedAt > 0 && !nodesQuery.isStale;
 
   const nodeAvailability: QaNodeAvailability = useMemo(() => {
     if (!normalizedProjectId) {
@@ -286,13 +295,18 @@ export function TaskQaTab({
       const errorMessage =
         nodesQuery.error instanceof Error && nodesQuery.error.name === "ZodError"
           ? "QA 노드 응답 형식을 확인하지 못했습니다"
-          : nodesQuery.error instanceof Error
-            ? nodesQuery.error.message
-            : "QA 노드 상태를 확인하지 못했습니다";
+          : nodesQuery.error instanceof Error && nodesQuery.error.name === "TimeoutError"
+            ? "QA 노드 응답이 8초 안에 오지 않았습니다"
+            : nodesQuery.error instanceof Error
+              ? nodesQuery.error.message
+              : "QA 노드 상태를 확인하지 못했습니다";
       return {
         kind: "error",
         message: errorMessage,
       };
+    }
+    if (!nodesQuery.isFetchedAfterMount || nodesQuery.isPaused || !nodesDataFresh) {
+      return { kind: "loading" };
     }
     const matched = matchingQaNodes(nodesQuery.data?.nodes ?? [], normalizedProjectId);
     if (matched.length === 0) {
@@ -309,6 +323,9 @@ export function TaskQaTab({
     nodesQuery.isFetching,
     nodesQuery.isError,
     nodesQuery.error,
+    nodesQuery.isFetchedAfterMount,
+    nodesQuery.isPaused,
+    nodesDataFresh,
     nodesQuery.data,
   ]);
 

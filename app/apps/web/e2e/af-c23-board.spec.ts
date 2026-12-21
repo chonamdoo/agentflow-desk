@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page, type Route, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -860,6 +860,53 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
       page.waitForResponse((res) => res.url().endsWith("/api/qa/nodes") && res.status() === 200),
       runPanel.getByTestId("af-run-tab-qa").click(),
     ]);
+    await expect(nodeStatusBar).toHaveAttribute("data-node-status", "online");
+    await expect(nodeStatusBar).toContainText("E2E QA Runner");
+    await expect(nodeStatusBar).toContainText("Android · iOS");
+    await expect(runPanel.getByTestId("qa-create-btn")).toBeEnabled();
+
+    await runPanel.getByTestId("af-run-tab-overview").click();
+    let releaseHeldNodes!: () => void;
+    const heldNodesReleased = new Promise<void>((resolve) => {
+      releaseHeldNodes = resolve;
+    });
+    let markNodesHeld!: (request: ReturnType<Route["request"]>) => void;
+    const nodesHeld = new Promise<ReturnType<Route["request"]>>((resolve) => {
+      markNodesHeld = resolve;
+    });
+    let holdPending = true;
+    const isQaNodesUrl = (url: URL) => url.pathname === "/api/qa/nodes";
+    const holdNextQaNodesGet = async (route: Route) => {
+      if (!holdPending || route.request().method() !== "GET") {
+        await route.fallback();
+        return;
+      }
+      holdPending = false;
+      markNodesHeld(route.request());
+      try {
+        await heldNodesReleased;
+      } finally {
+        await route.continue();
+      }
+    };
+    await page.route(isQaNodesUrl, holdNextQaNodesGet);
+    try {
+      await runPanel.getByTestId("af-run-tab-qa").click();
+      const heldNodesRequest = await nodesHeld;
+      await expect(runPanel.getByTestId("qa-create-btn")).toBeDisabled();
+      await expect(
+        runPanel.locator('[data-testid="qa-node-status-bar"][data-node-status="online"]'),
+      ).toHaveCount(0);
+
+      const freshNodesResponse = page.waitForResponse((res) => res.request() === heldNodesRequest);
+      releaseHeldNodes();
+      const freshNodesRes = await freshNodesResponse;
+      expect(freshNodesRes.status()).toBe(200);
+      expect((await freshNodesRes.json()).anyOnline).toBe(true);
+    } finally {
+      releaseHeldNodes();
+      await page.unroute(isQaNodesUrl, holdNextQaNodesGet);
+    }
     await expect(nodeStatusBar).toHaveAttribute("data-node-status", "online");
     await expect(nodeStatusBar).toContainText("E2E QA Runner");
     await expect(nodeStatusBar).toContainText("Android · iOS");
