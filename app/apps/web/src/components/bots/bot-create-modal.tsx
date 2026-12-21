@@ -350,7 +350,7 @@ export function BotCreateModal({
               value={nlSentence}
               onChange={(e) => setNlSentence(e.target.value)}
               placeholder="예: 매일 아침 열린 PR과 놓친 알림을 정리해줘"
-              className={AF_INPUT_CLASS}
+              className={`${AF_INPUT_CLASS} min-w-0 flex-1`}
             />
             <button
               type="button"
