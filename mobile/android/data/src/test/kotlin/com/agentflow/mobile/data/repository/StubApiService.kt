@@ -41,6 +41,7 @@ import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotConversationStopResponseDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
 import com.agentflow.mobile.core.network.dto.BotPinnedSkillsDto
@@ -196,6 +197,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSessionChatModels(sessionId: String): Response<ChatModelsResponseDto> = unused()
     override suspend fun getBotMessages(botId: String, conversationId: String?, afterSeq: Int?, limit: Int?): Response<BotChatMessagesResponseDto> = unused()
     override suspend fun sendBotMessage(botId: String, request: BotChatSendRequestDto): Response<BotChatSendResponseDto> = unused()
+    override suspend fun stopBotConversation(botId: String, conversationId: String, binding: HostBinding, body: EmptyJsonBodyDto): Response<BotConversationStopResponseDto> = unused()
     override suspend fun startBotRun(botId: String, request: BotRunPromptRequestDto): Response<BotRunPromptResponseDto> = unused()
     override suspend fun registerBiometricKey(request: BiometricKeyRequestDto): Response<Unit> = unused()
     override suspend fun getMobileDevices(): Response<MobileDevicesResponseDto> = unused()

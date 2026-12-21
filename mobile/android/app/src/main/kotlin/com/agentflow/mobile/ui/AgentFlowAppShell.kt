@@ -1212,6 +1212,9 @@ fun AgentFlowAppShell(
                     val onToggleBotPaused = remember(botLiveViewModel, key.botId) {
                         { paused: Boolean -> botLiveViewModel.toggleBotPaused(key.botId, paused) }
                     }
+                    val onStopConversation = remember(botLiveViewModel) {
+                        botLiveViewModel::stopConversation
+                    }
                     val onDeleteBot = remember(botLiveViewModel, key.botId) {
                         { botLiveViewModel.deleteBot(key.botId) }
                     }
@@ -1281,6 +1284,7 @@ fun AgentFlowAppShell(
                         onLoadBrowserScreenshot = onLoadBrowserShot,
                         onResolveBrowserWall = onResolveBrowserWall,
                         onToggleBotPaused = onToggleBotPaused,
+                        onStopConversation = onStopConversation,
                         onDeleteBot = onDeleteBot,
                         onToggleRoutinePaused = onToggleRoutinePaused,
                         onCreateRoutine = onCreateRoutine,

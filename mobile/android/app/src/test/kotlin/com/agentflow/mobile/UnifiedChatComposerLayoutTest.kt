@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
@@ -55,6 +56,9 @@ import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.BotStopPhase
+import com.agentflow.mobile.domain.mvi.BotStopState
+import com.agentflow.mobile.domain.mvi.BotStopTarget
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
@@ -429,7 +433,11 @@ class UnifiedChatComposerLayoutTest {
     fun botThreadRunningHasSingleStopButtonStrictlyInComposerAt360dp() {
         composeRule.mainClock.autoAdvance = false
         val bot = sampleBot("bot-1", "Alpha", CardState.WORKING)
+        val target = BotStopTarget(botId = "bot-1", conversationId = "conv-1", messageId = "m-1")
         val live = BotLiveUiState(
+            bot = bot,
+            conversationId = "conv-1",
+            activeStopTarget = target,
             streamState = AgUiStreamState(
                 connectionStatus = AgUiConnectionStatus.LIVE,
                 isRunning = true,
@@ -441,6 +449,7 @@ class UnifiedChatComposerLayoutTest {
         val composerFlow = MutableStateFlow(BotChatComposerState())
         var darkTheme by mutableStateOf(true)
         var pausedClicks = 0
+        val stopTargets = mutableListOf<BotStopTarget>()
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
                 Box(modifier = Modifier.width(360.dp).height(760.dp)) {
@@ -459,6 +468,7 @@ class UnifiedChatComposerLayoutTest {
                         onBack = {},
                         scope = MobileScope.MOBILE_STANDARD.wire,
                         onToggleBotPaused = { paused -> if (paused) pausedClicks += 1 },
+                        onStopConversation = { stopTargets += it },
                     )
                 }
             }
@@ -481,7 +491,71 @@ class UnifiedChatComposerLayoutTest {
             stopNode.performClick()
             pumpFrames()
         }
-        assertEquals(2, pausedClicks)
+        assertEquals(0, pausedClicks)
+        assertEquals(listOf(target, target), stopTargets)
+    }
+
+    @Test
+    fun botThreadComposerDisablesStopWhenLockedOrMissingConversationAndShowsUnconfirmedError() {
+        composeRule.mainClock.autoAdvance = false
+        val bot = sampleBot("bot-1", "Alpha", CardState.WORKING)
+        val target = BotStopTarget(botId = "bot-1", conversationId = "conv-1", messageId = "m-1")
+        var live by mutableStateOf(
+            BotLiveUiState(
+                bot = bot,
+                streamState = AgUiStreamState(
+                    connectionStatus = AgUiConnectionStatus.LIVE,
+                    isRunning = true,
+                    activeRunId = "run-1",
+                ),
+            ),
+        )
+        var pausedClicks = 0
+        var stopClicks = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(modifier = Modifier.width(360.dp).height(760.dp)) {
+                    BotThreadScreen(
+                        bot = bot,
+                        live = live,
+                        composerStateFlow = MutableStateFlow(BotChatComposerState()),
+                        inbox = InboxUiState(),
+                        nowMs = 12_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        onToggleBotPaused = { paused -> if (paused) pausedClicks += 1 },
+                        onStopConversation = { stopClicks += 1 },
+                    )
+                }
+            }
+        }
+
+        pumpFrames()
+        composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+        composeRule.onNodeWithContentDescription("보내기, 입력 필요").assertIsNotEnabled()
+
+        live = live.copy(
+            conversationId = "conv-1",
+            activeStopTarget = target,
+            conversationStop = BotStopState(
+                target = target,
+                phase = BotStopPhase.UNCONFIRMED,
+                error = "서버가 응답하지 않았습니다",
+            ),
+        )
+        pumpFrames()
+        composeRule.onNodeWithText("답변 중지 확인 실패").assertIsDisplayed()
+        composeRule.onNodeWithText("서버가 응답하지 않았습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+        composeRule.onNodeWithContentDescription("멈추는 중…").assertIsDisplayed()
+        assertEquals(0, pausedClicks)
+        assertEquals(0, stopClicks)
     }
 
     @Test

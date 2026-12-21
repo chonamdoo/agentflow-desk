@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.model.DurationLabel
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.ExternalConnectorKind
 import com.agentflow.mobile.core.model.ExternalConnectorState
+import com.agentflow.mobile.core.model.DesktopConnectionState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostResumeResult
 import com.agentflow.mobile.core.model.HostStatus
@@ -1217,7 +1218,8 @@ object DeskMappers {
         headlessHost = dto.headlessHost,
         canResume = dto.canResume,
         instanceId = dto.instanceId,
-        desktopConnected = dto.desktopConnected ?: true,
+        desktopConnected = dto.desktopConnected ?: false,
+        desktopConnectionState = DesktopConnectionState.fromNullable(dto.desktopConnected),
     )
 
     fun mapHostResume(dto: HostResumeResponseDto): HostResumeResult = HostResumeResult(

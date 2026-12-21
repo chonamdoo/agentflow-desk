@@ -153,6 +153,10 @@ interface BotChatRepository {
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
         deepDrill: Boolean?,
     ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection, attachments)
+    suspend fun stopConversation(
+        botId: String,
+        conversationId: String,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException("Conversation stop is not configured"))
     suspend fun loadMcpInstalls(): Result<List<com.agentflow.mobile.core.model.McpInstallSummary>> = Result.success(emptyList())
     suspend fun toggleBotMcpInstall(
         installId: String,

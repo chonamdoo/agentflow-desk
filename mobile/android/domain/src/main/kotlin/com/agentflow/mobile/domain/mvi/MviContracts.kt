@@ -379,6 +379,26 @@ enum class McpFailureSource {
 }
 
 @Immutable
+data class BotStopTarget(
+    val botId: String,
+    val conversationId: String,
+    val messageId: String,
+)
+
+enum class BotStopPhase {
+    IN_FLIGHT,
+    REQUESTED,
+    UNCONFIRMED,
+}
+
+@Immutable
+data class BotStopState(
+    val target: BotStopTarget,
+    val phase: BotStopPhase,
+    val error: String? = null,
+)
+
+@Immutable
 data class BotLiveUiState(
     val bot: BotSummary? = null,
     val streamState: AgUiStreamState = AgUiStreamState(),
@@ -407,6 +427,8 @@ data class BotLiveUiState(
     val isResolvingBrowserWall: Boolean = false,
     val dismissedWallKeys: ImmutableSet<String> = persistentSetOf(),
     val detailError: String? = null,
+    val activeStopTarget: BotStopTarget? = null,
+    val conversationStop: BotStopState? = null,
 )
 
 @Immutable

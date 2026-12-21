@@ -23,6 +23,8 @@ import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.domain.mvi.BotStopPhase
+import com.agentflow.mobile.domain.mvi.BotStopTarget
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
@@ -973,5 +975,182 @@ class BotLivePhaseAndFilterViewModelTest {
         assertFalse(vm.composerState.value.isSending)
         assertEquals("", vm.composerState.value.input)
         vm.resetConnection()
+    }
+
+    private class GatedStopRepository(
+        private val pendingMessagesByBot: MutableMap<String, List<BotChatMessage>>,
+    ) : BotChatRepository {
+        val stopGates = mutableListOf<CompletableDeferred<Result<Unit>>>()
+        val stopCalls = mutableListOf<Pair<String, String>>()
+
+        override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
+        override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(
+            BotChatThread(
+                conversationId = "conv-$botId",
+                messages = pendingMessagesByBot[botId].orEmpty(),
+            ),
+        )
+        override suspend fun sendMessage(
+            botId: String,
+            prompt: String,
+            conversationId: String?,
+            selection: ChatModelOption?,
+        ) = Result.failure<BotChatSendResult>(UnsupportedOperationException())
+        override suspend fun stopConversation(botId: String, conversationId: String): Result<Unit> {
+            stopCalls += botId to conversationId
+            val gate = CompletableDeferred<Result<Unit>>()
+            stopGates += gate
+            return gate.await()
+        }
+    }
+
+    private fun pendingAssistant(botId: String, messageId: String, seq: Int = 2) = BotChatMessage(
+        messageId = messageId,
+        conversationId = "conv-$botId",
+        seq = seq,
+        role = BotChatRole.ASSISTANT,
+        content = "진행 중",
+        contentRevision = 1L,
+        phase = BotMessagePhase.PENDING,
+        isFinal = false,
+    )
+
+    @Test
+    fun conversationStopLockSurvivesABAReturnAndDelayedResponseWithoutBotPause() = runTest(mainDispatcher) {
+        val messagesByBot = mutableMapOf(
+            "bot-a" to listOf(pendingAssistant("bot-a", "m-a-1")),
+            "bot-b" to emptyList(),
+        )
+        val repo = GatedStopRepository(messagesByBot)
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 32)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
+        var pauseCalls = 0
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(object : BotStreamRepository {
+                override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = signals
+            }),
+            genUi = object : GenUiRepository {
+                override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
+                    Result.failure<GenUiSubmission>(UnsupportedOperationException())
+            },
+            botChat = repo,
+            botBrowser = object : BotBrowserRepository {
+                override suspend fun loadScreenshot(botId: String, artifactId: String) =
+                    Result.failure<ByteArray>(UnsupportedOperationException())
+                override suspend fun resolveWall(botId: String, action: String, runId: String?) = Result.success(Unit)
+            },
+            botOperations = object : BotOperationsRepository {
+                override suspend fun loadBotDetail(botId: String) =
+                    Result.failure<BotDetailSummary>(UnsupportedOperationException())
+                override suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary> {
+                    pauseCalls += 1
+                    return Result.failure(UnsupportedOperationException())
+                }
+                override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) =
+                    Result.failure<BotRoutineSummary>(UnsupportedOperationException())
+                override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?) =
+                    Result.failure<WorkflowRunSummary>(UnsupportedOperationException())
+                override suspend fun loadTemplates() =
+                    Result.failure<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>>(UnsupportedOperationException())
+                override suspend fun loadConnectors() =
+                    Result.failure<List<ConnectorHealthSummary>>(UnsupportedOperationException())
+            },
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+            },
+        )
+
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        val targetA1 = BotStopTarget(botId = "bot-a", conversationId = "conv-bot-a", messageId = "m-a-1")
+        assertEquals(targetA1, vm.state.value.activeStopTarget)
+
+        vm.stopConversation(targetA1)
+        vm.stopConversation(targetA1)
+        runCurrent()
+        assertEquals(listOf("bot-a" to "conv-bot-a"), repo.stopCalls)
+        assertEquals(BotStopPhase.IN_FLIGHT, vm.state.value.conversationStop?.phase)
+
+        vm.attach(sampleBot("bot-b"))
+        runCurrent()
+        assertEquals(null, vm.state.value.conversationStop)
+
+        repo.stopGates[0].complete(Result.success(Unit))
+        runCurrent()
+        assertEquals(null, vm.state.value.conversationStop)
+
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        assertEquals(targetA1, vm.state.value.activeStopTarget)
+        assertEquals(BotStopPhase.REQUESTED, vm.state.value.conversationStop?.phase)
+
+        vm.stopConversation(targetA1)
+        runCurrent()
+        assertEquals(1, repo.stopCalls.size)
+
+        events.emit(
+            DeskRealtimeEvent.BotChatMessageTerminal(
+                botId = "bot-a",
+                conversationId = "conv-bot-a",
+                messageId = "m-a-1",
+                phase = BotMessagePhase.PENDING,
+                timestampEpochMs = 10_000L,
+                contentRevision = 2L,
+                isFinal = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(null, vm.state.value.conversationStop)
+
+        messagesByBot["bot-a"] = listOf(
+            pendingAssistant("bot-a", "m-a-1").copy(phase = BotMessagePhase.DONE, isFinal = true),
+            pendingAssistant("bot-a", "m-a-2", seq = 4),
+        )
+        vm.refreshHistory("bot-a")
+        runCurrent()
+        val targetA2 = BotStopTarget(botId = "bot-a", conversationId = "conv-bot-a", messageId = "m-a-2")
+        assertEquals(targetA2, vm.state.value.activeStopTarget)
+        vm.stopConversation(targetA2)
+        runCurrent()
+        assertEquals(2, repo.stopCalls.size)
+        assertEquals(0, pauseCalls)
+        vm.resetConnection()
+    }
+
+    @Test
+    fun conversationStopFailureLocksAsUnconfirmedAndResetConnectionIgnoresLateResponse() = runTest(mainDispatcher) {
+        val messagesByBot = mutableMapOf(
+            "bot-a" to listOf(pendingAssistant("bot-a", "m-a-err")),
+        )
+        val repo = GatedStopRepository(messagesByBot)
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 32)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
+        val vm = createViewModel(repo, signals, events)
+
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        val target = BotStopTarget(botId = "bot-a", conversationId = "conv-bot-a", messageId = "m-a-err")
+        vm.stopConversation(target)
+        runCurrent()
+        repo.stopGates[0].complete(Result.failure(IllegalStateException("중지 실패")))
+        runCurrent()
+
+        assertEquals(BotStopPhase.UNCONFIRMED, vm.state.value.conversationStop?.phase)
+        assertEquals("중지 실패", vm.state.value.conversationStop?.error)
+        vm.stopConversation(target)
+        runCurrent()
+        assertEquals(1, repo.stopCalls.size)
+
+        vm.resetConnection()
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        assertEquals(null, vm.state.value.conversationStop)
+        vm.stopConversation(target)
+        runCurrent()
+        assertEquals(2, repo.stopCalls.size)
+        vm.resetConnection()
+        repo.stopGates[1].complete(Result.failure(IllegalStateException("이전 응답")))
+        runCurrent()
+        assertEquals(null, vm.state.value.conversationStop)
     }
 }

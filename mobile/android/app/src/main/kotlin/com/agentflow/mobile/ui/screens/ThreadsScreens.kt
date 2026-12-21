@@ -143,6 +143,8 @@ import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.BotStopPhase
+import com.agentflow.mobile.domain.mvi.BotStopTarget
 import com.agentflow.mobile.domain.mvi.FormSubmitState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
@@ -487,6 +489,7 @@ fun BotThreadScreen(
     onLoadBrowserScreenshot: (String, String) -> Unit = { _, _ -> },
     onResolveBrowserWall: (String, String?, String) -> Unit = { _, _, _ -> },
     onToggleBotPaused: (Boolean) -> Unit = {},
+    onStopConversation: ((BotStopTarget) -> Unit)? = null,
     onDeleteBot: () -> Unit = {},
     onToggleRoutinePaused: (String, Boolean) -> Unit = { _, _ -> },
     onCreateRoutine: (RoutineWriteSpec, () -> Unit) -> Unit = { _, _ -> },
@@ -549,7 +552,38 @@ fun BotThreadScreen(
             sheetFormId = null
         }
     }
-    val isTurnActive = stream.isRunning || bot?.cardState == CardState.WORKING
+    val stopTarget = live.activeStopTarget
+        ?.takeIf { target ->
+            bot != null &&
+                target.botId == bot.botId &&
+                target.conversationId.isNotBlank() &&
+                target.messageId.isNotBlank()
+        }
+        ?: run {
+            val activeBotId = bot?.botId?.trim().orEmpty()
+            val activeConvId = live.conversationId?.trim().orEmpty()
+            if (activeBotId.isEmpty() || activeConvId.isEmpty()) {
+                null
+            } else {
+                live.chatMessages.lastOrNull { message ->
+                    message.role == BotChatRole.ASSISTANT &&
+                        message.conversationId == activeConvId &&
+                        message.messageId.isNotBlank() &&
+                        message.messageId !in stream.terminalMessageIds &&
+                        (message.phase.isActiveProgress || (!message.phase.isFinal && message.isFinal == false))
+                }?.let { message ->
+                    BotStopTarget(
+                        botId = activeBotId,
+                        conversationId = activeConvId,
+                        messageId = message.messageId,
+                    )
+                }
+            }
+        }
+    val activeConversationStop = live.conversationStop?.takeIf { stop ->
+        stopTarget != null && stop.target == stopTarget
+    }
+    val isTurnActive = stream.isRunning || bot?.cardState == CardState.WORKING || stopTarget != null
     var liveNowMs by remember(bot?.botId, stream.activeRunId, bot?.activeRunId) {
         mutableStateOf(maxOf(nowMs, System.currentTimeMillis()))
     }
@@ -615,8 +649,15 @@ fun BotThreadScreen(
     }
     val onOpenFormSheet = remember(bot?.botId) { { id: String -> sheetFormId = id } }
 
-    val onStopWorking: (() -> Unit)? = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == false) {
-        { onToggleBotPaused(true) }
+    val onStopWorking: (() -> Unit)? = if (
+        canTogglePause &&
+        onStopConversation != null &&
+        stopTarget != null &&
+        !live.isTogglingBotState &&
+        bot?.isPaused == false &&
+        activeConversationStop == null
+    ) {
+        { onStopConversation(stopTarget) }
     } else {
         null
     }
@@ -749,6 +790,18 @@ fun BotThreadScreen(
             )
         }
         if (bot != null) {
+            val stopError = activeConversationStop
+                ?.takeIf { it.phase == BotStopPhase.UNCONFIRMED }
+                ?.error
+                ?.takeIf { it.isNotBlank() }
+            if (stopError != null) {
+                NoticeBox(
+                    title = "답변 중지 확인 실패",
+                    body = stopError,
+                    tone = NoticeTone.DANGER,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u),
+                )
+            }
             if (timelineRows.isEmpty() && live.mcpPreviewServers.isNotEmpty()) {
                 McpPreSendPreviewTray(servers = live.mcpPreviewServers)
             }
@@ -773,7 +826,7 @@ fun BotThreadScreen(
                 onToggleDeepDrill = onToggleDeepDrill,
                 onSend = onSendChatMessage,
                 isRunning = isBotWorkingCardStoppable(workingCard, isTurnActive),
-                isStopping = live.isTogglingBotState && isBotWorkingCardStoppable(workingCard, isTurnActive) && !bot.isPaused,
+                isStopping = activeConversationStop != null,
                 onStop = onStopWorking,
             )
         }
