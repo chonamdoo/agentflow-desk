@@ -107,6 +107,12 @@ fn lsp_bridge_state(probe: &ProbeCtx<'_>) -> State {
     lsp_manager_state(probe)
 }
 
+pub(crate) const AF_INCIDENT_PUBLISH_STATE: State = State::Unavailable(Reason::Disabled);
+
+fn af_incident_publish_state(_probe: &ProbeCtx<'_>) -> State {
+    AF_INCIDENT_PUBLISH_STATE
+}
+
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::FactorySetType,
@@ -246,6 +252,11 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::AfGcRun,
         routes: &[route(Verb::Post, "/api/af/gc")],
         state: missing_dependency,
+    },
+    Row {
+        capability: Capability::AfIncidentPublish,
+        routes: &[],
+        state: af_incident_publish_state,
     },
     Row {
         capability: Capability::ProvidersAgyReadOnly,

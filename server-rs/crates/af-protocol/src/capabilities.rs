@@ -71,6 +71,7 @@ define_capability_ids!(
     QaIosSimulatorInput => "qa.ios_simulator_input",
     OncallRepro => "oncall.repro",
     AfGcRun => "af.gc_run",
+    AfIncidentPublish => "af.incident_publish",
     ProvidersAgyReadOnly => "providers.agy_read_only",
     BotsWorkflowHandoffSteps => "bots.workflow_handoff_steps",
     BotsWorkflowTriggersSkills => "bots.workflow_triggers_skills",
