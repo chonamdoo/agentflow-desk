@@ -28,6 +28,19 @@ const PH_FAILOVER_PLAN: i32 = 4;
 const PH_COMMIT: i32 = 5;
 const PH_DONE: i32 = 6;
 const PH_FAILED: i32 = 7;
+const PH_HEADROOM: i32 = 8;
+
+const HR_NONE: i32 = 0;
+const HR_READONLY_QUERY: i32 = 1;
+const HR_SAME_PROV_MULTI: i32 = 2;
+const HR_INELIGIBLE_PROVIDER: i32 = 3;
+const HR_UNAPPLIED: i32 = 4;
+const HR_CHANGED_SELECTION: i32 = 5;
+const HR_COMMITTED_SEEN: i32 = 6;
+
+const HR_SRC_NONE: i32 = 0;
+const HR_SRC_USER_START: i32 = 1;
+const HR_SRC_AUTH_ERR: i32 = 2;
 
 const I_POL: usize = 0;
 const I_PHASE: usize = 1;
@@ -57,6 +70,9 @@ const I_FORCED_RESEED: usize = 24;
 const I_RETRY: usize = 25;
 const I_RETRY_AF_BOUND: usize = 26;
 const I_FENCE: usize = 27;
+const I_HR_APPLIED: usize = 28;
+const I_HR_CASE: usize = 29;
+const I_HR_TURN_SOURCE: usize = 30;
 
 const FORCED_NONE: i32 = 0;
 const FORCED_THRESHOLD: i32 = 1;
@@ -67,9 +83,9 @@ const FENCE_ESTOP_ON: i32 = 1;
 const FENCE_EPOCH_MOVED: i32 = 2;
 const FENCE_POLICY_STOP: i32 = 3;
 
-type SessionState = [i32; 28];
+type SessionState = [i32; 31];
 
-const FIELD_NAMES: [&str; 28] = [
+const FIELD_NAMES: [&str; 31] = [
     "pol",
     "phase",
     "turn_num",
@@ -98,6 +114,9 @@ const FIELD_NAMES: [&str; 28] = [
     "retry",
     "retry_af_bound",
     "fence",
+    "hr_applied",
+    "hr_case",
+    "hr_turn_source",
 ];
 
 const INIT_STATE: SessionState = [
@@ -129,6 +148,9 @@ const INIT_STATE: SessionState = [
     0,
     0,
     FENCE_NONE,
+    0,
+    HR_NONE,
+    HR_SRC_NONE,
 ];
 
 #[derive(Clone, Copy)]
@@ -154,6 +176,14 @@ struct SessionCfg {
     persist_fail_keeps_reseed: bool,
     retry_respects_estop: bool,
     retry_respects_policy_stop: bool,
+    forbid_headroom_side_effect: bool,
+    forbid_headroom_same_provider_dup: bool,
+    forbid_headroom_ineligible_provider: bool,
+    forbid_unapplied_headroom_override: bool,
+    forbid_headroom_on_committed_session: bool,
+    forbid_stale_headroom_selection: bool,
+    block_auto_retry_on_headroom_session: bool,
+    block_auth_retransmit_on_headroom_session: bool,
 }
 
 impl Default for SessionCfg {
@@ -180,6 +210,14 @@ impl Default for SessionCfg {
             persist_fail_keeps_reseed: true,
             retry_respects_estop: true,
             retry_respects_policy_stop: true,
+            forbid_headroom_side_effect: true,
+            forbid_headroom_same_provider_dup: true,
+            forbid_headroom_ineligible_provider: true,
+            forbid_unapplied_headroom_override: true,
+            forbid_headroom_on_committed_session: true,
+            forbid_stale_headroom_selection: true,
+            block_auto_retry_on_headroom_session: true,
+            block_auth_retransmit_on_headroom_session: true,
         }
     }
 }
@@ -239,6 +277,7 @@ fn reset_turn_cursor(nx: &mut SessionState) {
     nx[I_RETRY] = 0;
     nx[I_RETRY_AF_BOUND] = 0;
     nx[I_FENCE] = FENCE_NONE;
+    nx[I_HR_TURN_SOURCE] = HR_SRC_NONE;
 }
 
 fn enter_post_turn(s: &SessionState, failed_terminal: bool) -> SessionState {
@@ -345,10 +384,14 @@ fn check_auto_claim_violations(s: &SessionState, cand: i32, next_hops: i32) -> V
 
 fn schedule_usage_limit_retry(
     fail_nx: &SessionState,
+    cfg: &SessionCfg,
     out: &mut Vec<Step<SessionState>>,
     label: &str,
 ) {
     if fail_nx[I_PHASE] != PH_IDLE {
+        return;
+    }
+    if fail_nx[I_HR_APPLIED] == 1 && cfg.block_auto_retry_on_headroom_session {
         return;
     }
     for af_bound in [0, 1] {
@@ -361,6 +404,160 @@ fn schedule_usage_limit_retry(
             kind: StepKind::Prog,
             target: Outcome::State(nx),
         });
+    }
+}
+
+fn check_headroom_invariants(s: &SessionState, out: &mut Vec<Step<SessionState>>) {
+    if s[I_HR_CASE] == HR_READONLY_QUERY
+        && s[I_PHASE] == PH_PREPARE
+        && s[I_HR_TURN_SOURCE] == HR_SRC_NONE
+    {
+        out.push(Step {
+            label: "check:F9-headroom-side-effect".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("F9 읽기 전용 추천 조회가 세션을 생성하거나 외부 CLI를 실행했다"),
+        });
+    }
+    if s[I_HR_CASE] == HR_SAME_PROV_MULTI
+        && s[I_PHASE] == PH_PREPARE
+        && s[I_HR_TURN_SOURCE] == HR_SRC_NONE
+        && s[I_MANUAL_SW] == 0
+        && s[I_ACTIVE_ACC] != ACC_C1
+    {
+        out.push(Step {
+            label: "check:F2-headroom-same-provider".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F2 같은 제공자의 복수 계정을 중복 후보로 등록하거나 account_selection_required를 우회했다",
+            ),
+        });
+    }
+    if s[I_HR_CASE] == HR_INELIGIBLE_PROVIDER && s[I_HR_APPLIED] == 1 {
+        out.push(Step {
+            label: "check:F9-headroom-ineligible".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F9 신원 미검증 또는 NotTracked·만료·합성 제한 제공자가 추천 후보에 포함됐다",
+            ),
+        });
+    }
+    if s[I_HR_CASE] == HR_UNAPPLIED
+        && s[I_HR_APPLIED] == 0
+        && s[I_MANUAL_SW] == 0
+        && s[I_ACTIVE_ACC] != ACC_C1
+    {
+        out.push(Step {
+            label: "check:F9-headroom-unapplied".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F9 사용자가 적용하지 않은 추천이 실행 요청의 제공자·계정을 변경했다",
+            ),
+        });
+    }
+    if s[I_HR_CASE] == HR_COMMITTED_SEEN
+        && s[I_COMMITTED_ACC] != ACC_NONE
+        && s[I_ACTIVE_ACC] != s[I_COMMITTED_ACC]
+        && s[I_RESEED_FLAG] == 0
+    {
+        out.push(Step {
+            label: "check:F9-headroom-committed".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("F9 이미 확정된 세션이 새 작업 제공자 추천의 영향을 받았다"),
+        });
+    }
+    if s[I_HR_CASE] == HR_CHANGED_SELECTION && s[I_HR_APPLIED] == 1 {
+        out.push(Step {
+            label: "check:F9-headroom-stale".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F9 추천 시각·창·인증 세대가 바뀐 headroomSelection이 409 headroom_changed 없이 수락됐다",
+            ),
+        });
+    }
+    if s[I_HR_APPLIED] == 1 && s[I_RETRY] == 1 {
+        out.push(Step {
+            label: "check:F9-headroom-retry".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("F9 추천 적용 세션에서 한도 오류 뒤 자동 재시도가 예약됐다"),
+        });
+    }
+    if s[I_HR_APPLIED] == 1 && s[I_HR_TURN_SOURCE] == HR_SRC_AUTH_ERR {
+        out.push(Step {
+            label: "check:F9-headroom-auth-retransmit".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("F9 추천 적용 세션에서 인증 오류 뒤 대체 재전송이 발생했다"),
+        });
+    }
+}
+
+fn emit_headroom_eval(out: &mut Vec<Step<SessionState>>, s: &SessionState, cfg: &SessionCfg) {
+    let mut nx = *s;
+    match s[I_HR_CASE] {
+        HR_READONLY_QUERY => {
+            if cfg.forbid_headroom_side_effect {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_PHASE] = PH_PREPARE;
+            }
+            out.push(Step {
+                label: "prog:HeadroomQueryComplete".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx),
+            });
+        }
+        HR_SAME_PROV_MULTI => {
+            if cfg.forbid_headroom_same_provider_dup {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_ACTIVE_ACC] = ACC_C2;
+                nx[I_PHASE] = PH_PREPARE;
+            }
+            out.push(Step {
+                label: "prog:HeadroomSameProviderEvaluated".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx),
+            });
+        }
+        HR_INELIGIBLE_PROVIDER => {
+            if cfg.forbid_headroom_ineligible_provider {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_HR_APPLIED] = 1;
+                nx[I_PHASE] = PH_IDLE;
+            }
+            out.push(Step {
+                label: "prog:HeadroomEligibilityEvaluated".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx),
+            });
+        }
+        HR_UNAPPLIED => {
+            if cfg.forbid_unapplied_headroom_override {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_ACTIVE_ACC] = ACC_C2;
+                nx[I_PHASE] = PH_IDLE;
+            }
+            out.push(Step {
+                label: "prog:HeadroomUnappliedReturned".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx),
+            });
+        }
+        HR_CHANGED_SELECTION => {
+            if cfg.forbid_stale_headroom_selection {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_HR_APPLIED] = 1;
+                nx[I_PHASE] = PH_PREPARE;
+            }
+            out.push(Step {
+                label: "prog:HeadroomSelectionChecked".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx),
+            });
+        }
+        _ => {}
     }
 }
 
@@ -423,6 +620,7 @@ fn emit_usage_limit_retry_transitions(
     nx[I_PHASE] = PH_PREPARE;
     nx[I_RETRY] = 0;
     nx[I_FENCE] = FENCE_NONE;
+    nx[I_HR_TURN_SOURCE] = HR_SRC_USER_START;
     nx[I_NOTICE_EMITTED] = 0;
     nx[I_TARGET_EXEC_OK] = 0;
     nx[I_ALL_LIMITED_EVENT] = 0;
@@ -443,6 +641,7 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
     start_nx[I_FAILOVER_DB_ERR] = 0;
     start_nx[I_RETRY] = 0;
     start_nx[I_FENCE] = FENCE_NONE;
+    start_nx[I_HR_TURN_SOURCE] = HR_SRC_USER_START;
     out.push(Step {
         label: format!("env:StartTurn(t={},acc={})", s[I_TURN_NUM], s[I_ACTIVE_ACC]),
         kind: StepKind::Env,
@@ -450,6 +649,48 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
     });
 
     emit_usage_limit_retry_transitions(out, s, cfg);
+
+    if s[I_HR_CASE] == HR_NONE && s[I_COMMITTED_ACC] != ACC_NONE {
+        let mut nx = *s;
+        nx[I_HR_CASE] = HR_COMMITTED_SEEN;
+        if !cfg.forbid_headroom_on_committed_session {
+            nx[I_ACTIVE_ACC] = if s[I_COMMITTED_ACC] == ACC_C1 {
+                ACC_C2
+            } else {
+                ACC_C1
+            };
+        }
+        out.push(Step {
+            label: "env:HeadroomEvaluateWhileCommitted".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx),
+        });
+    }
+
+    if s[I_HR_CASE] == HR_NONE
+        && s[I_TURN_NUM] == 0
+        && s[I_COMMITTED_ACC] == ACC_NONE
+        && s[I_HR_APPLIED] == 0
+        && s[I_POL] == POL_OFF_EMPTY
+        && s[I_TRUE_LIM_MASK] == 0
+    {
+        for (hr_case, name) in [
+            (HR_READONLY_QUERY, "ReadOnlyQuery"),
+            (HR_SAME_PROV_MULTI, "SameProviderMulti"),
+            (HR_INELIGIBLE_PROVIDER, "IneligibleProvider"),
+            (HR_UNAPPLIED, "Unapplied"),
+            (HR_CHANGED_SELECTION, "ChangedSelection"),
+        ] {
+            let mut nx = *s;
+            nx[I_PHASE] = PH_HEADROOM;
+            nx[I_HR_CASE] = hr_case;
+            out.push(Step {
+                label: format!("env:HeadroomQuery(case={name})"),
+                kind: StepKind::Env,
+                target: Outcome::State(nx),
+            });
+        }
+    }
 
     if s[I_MANUAL_SW] >= MAX_MANUAL_SWITCHES {
         return;
@@ -561,6 +802,7 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             target: Outcome::Viol("F6 세션 페일오버 홉 수가 턴 상한을 초과했다"),
         });
     }
+    check_headroom_invariants(s, &mut out);
 
     if is_terminal(s) {
         return out;
@@ -591,7 +833,19 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                     });
                 }
             }
+            for pol in [POL_OFF_EMPTY, POL_ON_LISTED_ALL] {
+                let mut nx = INIT_STATE;
+                nx[I_POL] = pol;
+                nx[I_PHASE] = PH_IDLE;
+                nx[I_HR_APPLIED] = 1;
+                out.push(Step {
+                    label: format!("env:InitHeadroomAppliedSession(pol={pol})"),
+                    kind: StepKind::Env,
+                    target: Outcome::State(nx),
+                });
+            }
         }
+        PH_HEADROOM => emit_headroom_eval(&mut out, s, cfg),
         PH_IDLE => emit_idle_transitions(&mut out, s, cfg),
         PH_PREPARE => {
             let active = s[I_ACTIVE_ACC];
@@ -747,6 +1001,21 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                     kind: StepKind::Env,
                     target: Outcome::State(fail_nx),
                 });
+                if s[I_HR_APPLIED] == 1 && !cfg.block_auth_retransmit_on_headroom_session {
+                    let mut rx = *s;
+                    rx[I_PHASE] = PH_PREPARE;
+                    rx[I_ACTIVE_ACC] = if active == ACC_C1 { ACC_C2 } else { ACC_C1 };
+                    rx[I_SPAWN_RESUME] = ACC_NONE;
+                    rx[I_HR_TURN_SOURCE] = HR_SRC_AUTH_ERR;
+                    out.push(Step {
+                        label: format!(
+                            "env:CliAuthErrorRetransmit(from={active},to={})",
+                            rx[I_ACTIVE_ACC]
+                        ),
+                        kind: StepKind::Env,
+                        target: Outcome::State(rx),
+                    });
+                }
             } else {
                 let mut auth_nx = *s;
                 auth_nx[I_PHASE] = PH_FAILOVER_PLAN;
@@ -874,7 +1143,12 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 let mut fail_nx = enter_post_turn(s, true);
                 fail_nx[I_ALL_LIMITED_EVENT] = 0;
                 fail_nx[I_FAILOVER_DB_ERR] = 0;
-                schedule_usage_limit_retry(&fail_nx, &mut out, "prog:LimitReachedNoAutoFailover");
+                schedule_usage_limit_retry(
+                    &fail_nx,
+                    cfg,
+                    &mut out,
+                    "prog:LimitReachedNoAutoFailover",
+                );
                 out.push(Step {
                     label: "prog:LimitReachedNoAutoFailover".to_string(),
                     kind: StepKind::Prog,
@@ -962,7 +1236,7 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 }
                 let mut fail_nx = enter_post_turn(s, true);
                 fail_nx[I_ALL_LIMITED_EVENT] = 1;
-                schedule_usage_limit_retry(&fail_nx, &mut out, "prog:AllBackupsLimited->Stop");
+                schedule_usage_limit_retry(&fail_nx, cfg, &mut out, "prog:AllBackupsLimited->Stop");
                 out.push(Step {
                     label: "prog:AllBackupsLimited->Stop".to_string(),
                     kind: StepKind::Prog,
@@ -1100,6 +1374,70 @@ fn session_failover_mutations() -> Vec<(SessionCfg, &'static str, &'static [&'st
             "mut_f8_retry_ignores_policy_stop 자동 재시도가 scope·project 정지를 무시",
             &["F8"],
         ),
+        (
+            SessionCfg {
+                forbid_headroom_side_effect: false,
+                ..SessionCfg::default()
+            },
+            "mut_f9_headroom_query_has_side_effect 읽기 전용 추천 조회가 세션 생성·CLI 실행 수행",
+            &["F9"],
+        ),
+        (
+            SessionCfg {
+                forbid_headroom_same_provider_dup: false,
+                ..SessionCfg::default()
+            },
+            "mut_f2_headroom_same_provider_dup 같은 제공자 복수 계정 중복 후보 등록·선택 오류 우회",
+            &["F2"],
+        ),
+        (
+            SessionCfg {
+                forbid_headroom_ineligible_provider: false,
+                ..SessionCfg::default()
+            },
+            "mut_f9_headroom_includes_ineligible_provider 신원 미검증·NotTracked·만료 제공자 추천 포함",
+            &["F9"],
+        ),
+        (
+            SessionCfg {
+                forbid_unapplied_headroom_override: false,
+                ..SessionCfg::default()
+            },
+            "mut_f9_unapplied_headroom_overrides_request 미적용 추천이 실행 요청 변경",
+            &["F9"],
+        ),
+        (
+            SessionCfg {
+                forbid_headroom_on_committed_session: false,
+                ..SessionCfg::default()
+            },
+            "mut_f9_headroom_mutates_committed_session 확정된 세션이 제공자 추천의 영향 받음",
+            &["F9"],
+        ),
+        (
+            SessionCfg {
+                forbid_stale_headroom_selection: false,
+                ..SessionCfg::default()
+            },
+            "mut_f9_accepts_stale_headroom_selection 변경된 추천 근거를 409 없이 수락",
+            &["F9"],
+        ),
+        (
+            SessionCfg {
+                block_auto_retry_on_headroom_session: false,
+                ..SessionCfg::default()
+            },
+            "mut_f9_headroom_session_auto_retry 추천 적용 세션 한도 오류 뒤 자동 재시도 예약",
+            &["F9"],
+        ),
+        (
+            SessionCfg {
+                block_auth_retransmit_on_headroom_session: false,
+                ..SessionCfg::default()
+            },
+            "mut_f9_headroom_session_auth_retransmit 추천 적용 세션 인증 오류 뒤 대체 재전송",
+            &["F9"],
+        ),
     ]
 }
 
@@ -1128,7 +1466,9 @@ fn check_case(name: &str, cfg: &SessionCfg, must: &[&str], show: bool) -> bool {
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
-    println!("== 모델: 세션 복수 계정 페일오버 상태 기계 (F1~F8, s26-7 PR 2b) ==");
+    println!(
+        "== 모델: 세션 복수 계정 페일오버 및 새 작업 추천 격리 상태 기계 (F1~F9, s26-7 PR 2b + #2408) =="
+    );
     ok &= check_case("설계(모든 불변식 활성)", &SessionCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
     for (cfg, name, must) in session_failover_mutations() {
@@ -1158,6 +1498,54 @@ mod tests {
         assert!(res.cycle.is_none());
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_IDLE));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_PREPARE));
+        assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_HEADROOM));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_READONLY_QUERY)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_SAME_PROV_MULTI)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_INELIGIBLE_PROVIDER)
+        );
+        assert!(res.state_table.iter().any(|s| s[I_HR_CASE] == HR_UNAPPLIED));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_CHANGED_SELECTION)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_COMMITTED_SEEN)
+        );
+        assert!(res.state_table.iter().any(|s| s[I_HR_APPLIED] == 1));
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| !(s[I_HR_APPLIED] == 1 && s[I_RETRY] == 1))
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| !(s[I_HR_CASE] == HR_INELIGIBLE_PROVIDER && s[I_HR_APPLIED] == 1))
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| !(s[I_HR_CASE] == HR_CHANGED_SELECTION && s[I_HR_APPLIED] == 1))
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| s[I_HR_TURN_SOURCE] != HR_SRC_AUTH_ERR)
+        );
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_RUN));
         assert!(
             res.state_table

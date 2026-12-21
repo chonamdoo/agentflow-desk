@@ -66,10 +66,15 @@ const I_HOPS: usize = 25;
 const I_NON_LIMIT: usize = 26;
 const I_NOTICE_EMITTED: usize = 27;
 const I_TARGET_EXEC_OK: usize = 28;
+const I_HEADROOM_REC: usize = 29;
 
-type FailoverState = [i32; 29];
+const HR_REC_NONE: i32 = 0;
+const HR_REC_CODEX: i32 = 1;
+const HR_REC_CLAUDE_BACKUP: i32 = 2;
 
-const FIELD_NAMES: [&str; 29] = [
+type FailoverState = [i32; 30];
+
+const FIELD_NAMES: [&str; 30] = [
     "pol",
     "deep",
     "prim_lim",
@@ -99,6 +104,7 @@ const FIELD_NAMES: [&str; 29] = [
     "non_limit",
     "notice_emitted",
     "target_exec_ok",
+    "headroom_rec",
 ];
 
 const INIT_STATE: FailoverState = [
@@ -131,6 +137,7 @@ const INIT_STATE: FailoverState = [
     0,
     0,
     0,
+    HR_REC_NONE,
 ];
 
 #[derive(Clone, Copy)]
@@ -145,6 +152,8 @@ struct FailoverCfg {
     defer_reactive_notice: bool,
     forbid_account_reuse: bool,
     forbid_cross_provider_hop: bool,
+    forbid_headroom_runtime_switch: bool,
+    forbid_headroom_same_provider_fallback: bool,
     stop_on_exhausted: bool,
     subagent_inherits_policy: bool,
 }
@@ -162,6 +171,8 @@ impl Default for FailoverCfg {
             defer_reactive_notice: true,
             forbid_account_reuse: true,
             forbid_cross_provider_hop: true,
+            forbid_headroom_runtime_switch: true,
+            forbid_headroom_same_provider_fallback: true,
             stop_on_exhausted: true,
             subagent_inherits_policy: true,
         }
@@ -219,6 +230,7 @@ fn candidate_allowed_impl(
     from_acc: i32,
     cur_acc: i32,
     cur_prov: i32,
+    headroom_rec: i32,
     cand: i32,
     cfg: &FailoverCfg,
 ) -> bool {
@@ -232,15 +244,26 @@ fn candidate_allowed_impl(
             return false;
         }
     }
-    if cfg.forbid_cross_provider_hop && from_prov != cand_prov {
-        return false;
+    if from_prov != cand_prov {
+        let headroom_runtime_bypass = !cfg.forbid_headroom_runtime_switch
+            && headroom_rec == HR_REC_CODEX
+            && cand_prov == PROV_CODEX;
+        if cfg.forbid_cross_provider_hop && !headroom_runtime_bypass {
+            return false;
+        }
     }
     let same_provider_hop = from_prov == cand_prov || (cur_prov & bit(cand_prov)) != 0;
     if !same_provider_hop {
         return true;
     }
-    if cfg.ban_subscription_auto_failover {
+    let headroom_same_prov_bypass = !cfg.forbid_headroom_same_provider_fallback
+        && headroom_rec == HR_REC_CLAUDE_BACKUP
+        && from_prov == cand_prov;
+    if cfg.ban_subscription_auto_failover && !headroom_same_prov_bypass {
         return false;
+    }
+    if headroom_same_prov_bypass {
+        return true;
     }
     if cfg.enforce_class_b_off && pol_class_b_off(pol) {
         return false;
@@ -260,12 +283,13 @@ fn compute_eligible_mask(
     from_acc: i32,
     cur_acc: i32,
     cur_prov: i32,
+    headroom_rec: i32,
     cfg: &FailoverCfg,
 ) -> i32 {
     let mut mask = 0;
     for cand in CAND_ORDER {
         if pool_has_candidate(prim_lim, cand)
-            && candidate_allowed_impl(pol, from_acc, cur_acc, cur_prov, cand, cfg)
+            && candidate_allowed_impl(pol, from_acc, cur_acc, cur_prov, headroom_rec, cand, cfg)
         {
             mask |= bit(cand);
         }
@@ -504,7 +528,15 @@ fn begin_parent_failover(s: &FailoverState, non_limit: bool, cfg: &FailoverCfg) 
     nx[I_CUR_FROM] = from;
     nx[I_CUR_ACC] = cur_acc;
     nx[I_CUR_PROV] = cur_prov;
-    nx[I_CAND_MASK] = compute_eligible_mask(s[I_POL], s[I_PRIM_LIM], from, cur_acc, cur_prov, cfg);
+    nx[I_CAND_MASK] = compute_eligible_mask(
+        s[I_POL],
+        s[I_PRIM_LIM],
+        from,
+        cur_acc,
+        cur_prov,
+        s[I_HEADROOM_REC],
+        cfg,
+    );
     nx[I_CAND_IDX] = 0;
     nx[I_SUBSTEP] = SUB_FAILOVER;
     nx[I_NON_LIMIT] = i32::from(non_limit);
@@ -526,8 +558,15 @@ fn begin_subagent_failover(s: &FailoverState, non_limit: bool, cfg: &FailoverCfg
     nx[I_CUR_FROM] = from;
     nx[I_CUR_ACC] = cur_acc;
     nx[I_CUR_PROV] = cur_prov;
-    nx[I_CAND_MASK] =
-        compute_eligible_mask(s[I_SUB_POL], s[I_PRIM_LIM], from, cur_acc, cur_prov, cfg);
+    nx[I_CAND_MASK] = compute_eligible_mask(
+        s[I_SUB_POL],
+        s[I_PRIM_LIM],
+        from,
+        cur_acc,
+        cur_prov,
+        s[I_HEADROOM_REC],
+        cfg,
+    );
     nx[I_CAND_IDX] = 0;
     nx[I_SUBSTEP] = SUB_FAILOVER;
     nx[I_NON_LIMIT] = i32::from(non_limit);
@@ -578,7 +617,15 @@ fn step_failover_loop(
         if (mask & bit(cand)) == 0 {
             continue;
         }
-        if !candidate_allowed_impl(eff_pol, from_acc, s[I_CUR_ACC], s[I_CUR_PROV], cand, cfg) {
+        if !candidate_allowed_impl(
+            eff_pol,
+            from_acc,
+            s[I_CUR_ACC],
+            s[I_CUR_PROV],
+            s[I_HEADROOM_REC],
+            cand,
+            cfg,
+        ) {
             continue;
         }
         let cand_prov = acc_provider(cand);
@@ -735,7 +782,15 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
         let chosen = if can_failover {
             CAND_ORDER.into_iter().find(|&cand| {
                 pool_has_candidate(s[I_PRIM_LIM], cand)
-                    && candidate_allowed_impl(s[I_POL], ACC_C1, cur_acc, cur_prov, cand, cfg)
+                    && candidate_allowed_impl(
+                        s[I_POL],
+                        ACC_C1,
+                        cur_acc,
+                        cur_prov,
+                        s[I_HEADROOM_REC],
+                        cand,
+                        cfg,
+                    )
             })
         } else {
             None
@@ -790,6 +845,21 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
         match s[I_SUBSTEP] {
             SUB_READY => {
                 transition_after_parent_pass_ok(&mut out, s, cfg);
+
+                if s[I_HEADROOM_REC] == HR_REC_NONE && phase == PH_PASS1 {
+                    for (rec, name) in [
+                        (HR_REC_CODEX, "codex"),
+                        (HR_REC_CLAUDE_BACKUP, "claude_backup"),
+                    ] {
+                        let mut rx = *s;
+                        rx[I_HEADROOM_REC] = rec;
+                        out.push(Step {
+                            label: format!("env:HeadroomSignalArrives(rec={name})"),
+                            kind: StepKind::Env,
+                            target: Outcome::State(rx),
+                        });
+                    }
+                }
 
                 if phase == PH_PASS1 && s[I_DEEP] == 0 && s[I_RESEEDED] == 0 {
                     let mut reseed = *s;
@@ -1070,6 +1140,22 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
             "mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반)",
             &["F8"],
         ),
+        (
+            FailoverCfg {
+                forbid_headroom_runtime_switch: false,
+                ..FailoverCfg::default()
+            },
+            "mut_headroom_triggers_runtime_switch 제공자 추천이 실행 중 교차 프로바이더 자동 전환 유발 (#2408)",
+            &["F8"],
+        ),
+        (
+            FailoverCfg {
+                forbid_headroom_same_provider_fallback: false,
+                ..FailoverCfg::default()
+            },
+            "mut_headroom_triggers_same_provider_switch 제공자 추천이 같은 제공자 계정 자동 선택 유발 (#2408)",
+            &["F2"],
+        ),
     ]
 }
 
@@ -1098,7 +1184,9 @@ fn check_case(name: &str, cfg: &FailoverCfg, must: &[&str], show: bool) -> bool 
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
-    println!("== 모델: 복수 계정 페일오버 안 B 상태 기계 (F1~F8, #322 + ADR-0035 P3/P5) ==");
+    println!(
+        "== 모델: 복수 계정 페일오버 안 B 및 추천 비전환 상태 기계 (F1~F8, #322 + ADR-0035 + #2408) =="
+    );
     ok &= check_case("설계(모든 불변식 활성)", &FailoverCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
     for (cfg, name, must) in failover_mutations() {
