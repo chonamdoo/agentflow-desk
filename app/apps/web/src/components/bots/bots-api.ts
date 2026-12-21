@@ -1,6 +1,7 @@
 import {
   type Attachment,
   BotResultChecklistResponse,
+  type BrowserDecisionModel,
   type MaterialRef,
   type ParsedBotMessagePhase,
   PatchBotResultChecklistItemRequest,
@@ -1094,6 +1095,8 @@ export interface BotUpload {
   readonly clientMessageId: string;
 }
 
+export type BotModelSelection = Pick<BrowserDecisionModel, "provider" | "accountId" | "model">;
+
 export async function postBotMessage(
   botId: string,
   payload: {
@@ -1103,6 +1106,7 @@ export async function postBotMessage(
     readonly clientMessageId: string;
     readonly projectId?: string;
     readonly materialRef?: MaterialRef;
+    readonly modelSelection?: BotModelSelection | null;
   },
 ): Promise<
   | BotSendMessageResult
@@ -1128,6 +1132,15 @@ export async function postBotMessage(
         ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
         ...(payload.projectId ? { projectId: payload.projectId } : {}),
         ...(payload.materialRef ? { materialRef: payload.materialRef } : {}),
+        ...(payload.modelSelection
+          ? {
+              modelSelection: {
+                provider: payload.modelSelection.provider,
+                accountId: payload.modelSelection.accountId,
+                model: payload.modelSelection.model,
+              },
+            }
+          : {}),
       }),
     });
     if (res.status === 404 || res.status === 405) {

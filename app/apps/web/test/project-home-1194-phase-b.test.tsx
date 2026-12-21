@@ -1212,6 +1212,43 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     }
   });
 
+  it.each([404, 405] as const)(
+    "forwards explicit modelSelection to POST /api/bots/:id/messages and blocks /runs fallback on %i",
+    async (status) => {
+      const modelSelection = { provider: "claude", model: "claude-test", accountId: "host:claude" };
+      const code = status === 404 ? "not_found" : "method_not_allowed";
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async () =>
+          Response.json({ error: { code, message: "messages route unavailable" } }, { status }),
+        );
+      try {
+        const out = await dispatchBotMessageOrFallback("bot-event", "모델 선택 봇 요청", {
+          clientMessageId: `cm-model-${status}`,
+          modelSelection,
+        });
+        expect(out).toMatchObject({
+          kind: "error",
+          code: "route_unsupported",
+          statusCode: status,
+          fromChat: true,
+        });
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [input, init] = fetchSpy.mock.calls[0] ?? [];
+        const url = input instanceof Request ? input.url : String(input ?? "");
+        expect(new URL(url, "http://localhost").pathname).toBe("/api/bots/bot-event/messages");
+        expect(init?.method).toBe("POST");
+        expect(JSON.parse(typeof init?.body === "string" ? init.body : "{}")).toMatchObject({
+          content: "모델 선택 봇 요청",
+          clientMessageId: `cm-model-${status}`,
+          modelSelection,
+        });
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    },
+  );
+
   it("wires HomePage useHomeProjectRequestController with existing orchestrator session draftKey", async () => {
     const base = createMockClient();
     const baseSnap = await base.getSnapshot();
