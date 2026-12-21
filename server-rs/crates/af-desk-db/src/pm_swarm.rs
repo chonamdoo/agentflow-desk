@@ -986,6 +986,7 @@ impl DeskDb {
         self.with_conn(|conn| load_plan(conn, plan_id))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_pm_plan(
         &self,
         project_id: &str,
@@ -998,6 +999,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn revise_pm_plan(
         &self,
         plan_id: &str,
@@ -1111,6 +1113,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn approve_pm_plan(&self, plan_id: &str, plan_sha: &str) -> Result<PmSwarmPlan, DbError> {
         self.with_write_tx(|conn| {
             let plan = require_plan(conn, plan_id)?;
@@ -1189,6 +1192,7 @@ impl DeskDb {
         }))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn consume_pm_plan_approval(
         &self,
         plan_id: &str,
