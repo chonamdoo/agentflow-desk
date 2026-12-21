@@ -12,6 +12,11 @@ use af_protocol::capabilities::{
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 use af_protocol::delegation::AF_DELEGATION_REQUEST_ID_NAMESPACE;
+use af_protocol::feature_discovery::{
+    DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
+    FEATURE_STATUS_SCHEMA, FeatureSettingReason, FeatureSettingSource, FeatureSettingStatus,
+    FeatureStatusResponse, LspInstallMode, LspServerAvailability, LspUnavailableCode,
+};
 use af_protocol::host_mode::{
     HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
 };
@@ -218,6 +223,16 @@ pub fn build_default_registry() -> ContractRegistry {
     r.register_type::<CapabilityUnavailableError>("capabilities.ts");
     r.register_type::<CapabilityUnavailableErrorBody>("capabilities.ts");
     r.register_type::<CapabilityUnavailableReason>("capabilities.ts");
+    r.register_type::<DeviceDiscoveryRequest>("feature-discovery.ts");
+    r.register_type::<DeviceDiscoveryResponse>("feature-discovery.ts");
+    r.register_type::<DeviceQueryKind>("feature-discovery.ts");
+    r.register_type::<FeatureSettingReason>("feature-discovery.ts");
+    r.register_type::<FeatureSettingSource>("feature-discovery.ts");
+    r.register_type::<FeatureSettingStatus>("feature-discovery.ts");
+    r.register_type::<FeatureStatusResponse>("feature-discovery.ts");
+    r.register_type::<LspInstallMode>("feature-discovery.ts");
+    r.register_type::<LspServerAvailability>("feature-discovery.ts");
+    r.register_type::<LspUnavailableCode>("feature-discovery.ts");
     r.register_type::<HostMode>("host-mode.ts");
     r.register_type::<HostModeChangedPayload>("host-mode.ts");
     r.register_type::<HostResumeResponse>("host-mode.ts");
@@ -228,8 +243,10 @@ pub fn build_default_registry() -> ContractRegistry {
     r.register_type::<ReadAloudContent>("settings.ts");
     r.register_type::<ResponseStylePreset>("settings.ts");
     r.register_type::<UiLanguage>("settings.ts");
-    let uint_consts: [(&str, u64); 7] = [
+    let uint_consts: [(&str, u64); 9] = [
         ("CAPABILITIES_SCHEMA", CAPABILITIES_SCHEMA.into()),
+        ("DEVICE_DISCOVERY_SCHEMA", DEVICE_DISCOVERY_SCHEMA.into()),
+        ("FEATURE_STATUS_SCHEMA", FEATURE_STATUS_SCHEMA.into()),
         (
             "MAX_ATTACHMENTS_PER_MESSAGE",
             MAX_ATTACHMENTS_PER_MESSAGE as u64,
