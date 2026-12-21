@@ -17,6 +17,7 @@ import { ApiRequestError } from "../http";
 import { mockIncidentsApi } from "../incidents-api";
 import { createMockProviderAccountsApi } from "../provider-accounts-api";
 import { mockQaApi } from "../qa-api";
+import { mockStudiosApi } from "../studios-api";
 import { mockAfCompositionsApi } from "./af-compositions";
 import { startAmbient } from "./ambient";
 import { mockArchivedPage } from "./archived";
@@ -864,6 +865,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     },
     incidents: mockIncidentsApi(),
     qa: mockQaApi(),
+    studios: mockStudiosApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
     ...mockAfCompositionsApi(world),

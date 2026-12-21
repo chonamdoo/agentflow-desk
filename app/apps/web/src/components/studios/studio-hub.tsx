@@ -1,6 +1,19 @@
 import { cn } from "cn";
-import { Bot, Clock, Copy, Globe, Layers, Plus, Search, Sparkles } from "lucide-react";
+import {
+  Bot,
+  Clock,
+  Copy,
+  Globe,
+  HardDrive,
+  Layers,
+  Plus,
+  Search,
+  Sparkles,
+  Terminal,
+  Upload,
+} from "lucide-react";
 import { type KeyboardEvent, useMemo, useRef, useState } from "react";
+import { useI18n } from "@/lib/i18n";
 import { Button } from "../ui/button";
 import {
   type StudioCategory,
@@ -54,9 +67,14 @@ export interface StudioHubProps {
   initialTab?: StudioHubTab;
   defaultReviewer?: string;
   readOnly?: boolean;
+  allowRecheck?: boolean;
+  canRunBotCommand?: boolean;
   now?: Date;
   onSelectStudio?: (studioId: string) => void;
   onCreateStudio?: () => void;
+  onOpenBackup?: () => void;
+  onOpenBotCommand?: () => void;
+  onImportRecipe?: () => void;
   onCreateFromRecipe?: (recipeId: string) => void;
   onCloneRecipe?: (recipeId: string) => void;
   onSendMessage?: (
@@ -143,9 +161,14 @@ export function StudioHub({
   initialTab = "studios",
   defaultReviewer = "",
   readOnly = false,
+  allowRecheck = true,
+  canRunBotCommand = true,
   now = new Date(),
   onSelectStudio,
   onCreateStudio,
+  onOpenBackup,
+  onOpenBotCommand,
+  onImportRecipe,
   onCreateFromRecipe,
   onCloneRecipe,
   onSendMessage,
@@ -153,6 +176,7 @@ export function StudioHub({
   onAttachImage,
   onSignOff,
 }: StudioHubProps) {
+  const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<StudioHubTab>(initialTab);
   const [activeFilter, setActiveFilter] = useState<StudioFilterKey>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -346,7 +370,33 @@ export function StudioHub({
           })}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenBackup && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="studio-open-backup-btn"
+              onClick={onOpenBackup}
+            >
+              <HardDrive className="size-3.5" />
+              {t("studios.backup.title")}
+            </Button>
+          )}
+          {onOpenBotCommand && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="studio-open-command-btn"
+              disabled={!canRunBotCommand}
+              title={!canRunBotCommand ? t("studios.unavailable") : undefined}
+              onClick={onOpenBotCommand}
+            >
+              <Terminal className="size-3.5" />
+              {t("studios.command.title")}
+            </Button>
+          )}
           {onCreateStudio && (
             <Button type="button" size="sm" disabled={readOnly} onClick={onCreateStudio}>
               <Plus className="size-3.5" />새 스튜디오
@@ -510,17 +560,32 @@ export function StudioHub({
                   봇 레시피 카탈로그 ({filteredRecipes.length})
                 </h2>
               </div>
-              <label className="relative flex w-full items-center sm:w-72">
-                <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
-                <input
-                  type="search"
-                  aria-label="레시피 검색"
-                  value={recipeSearch}
-                  onChange={(e) => setRecipeSearch(e.target.value)}
-                  placeholder="레시피·플랫폼·로캘로 찾기"
-                  className="h-8 w-full rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
-                />
-              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                {onImportRecipe && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="studio-import-recipe-btn"
+                    disabled={readOnly}
+                    onClick={onImportRecipe}
+                  >
+                    <Upload className="size-3.5" />
+                    {t("studios.recipes.import")}
+                  </Button>
+                )}
+                <label className="relative flex w-full items-center sm:w-72">
+                  <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
+                  <input
+                    type="search"
+                    aria-label="레시피 검색"
+                    value={recipeSearch}
+                    onChange={(e) => setRecipeSearch(e.target.value)}
+                    placeholder="레시피·플랫폼·로캘로 찾기"
+                    className="h-8 w-full rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -705,6 +770,7 @@ export function StudioHub({
               deliverables={activeStudioDeliverables}
               defaultReviewer={defaultReviewer}
               readOnly={readOnly}
+              allowRecheck={allowRecheck}
               onSendMessage={(payload) =>
                 onSendMessage?.(selectedStudio.id, activeSession.id, payload)
               }
@@ -728,6 +794,7 @@ export function StudioHub({
             entries={deliverables}
             defaultReviewer={defaultReviewer}
             readOnly={readOnly}
+            allowRecheck={allowRecheck}
             onSignOff={onSignOff}
           />
         </div>

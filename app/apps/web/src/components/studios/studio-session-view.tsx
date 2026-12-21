@@ -114,6 +114,7 @@ export interface StudioSessionViewProps {
   availableModels?: readonly StudioModelOption[];
   defaultReviewer?: string;
   readOnly?: boolean;
+  allowRecheck?: boolean;
   onSendMessage?: (payload: { text: string; model: string; effort: StudioEffortLevel }) => void;
   onStopSession?: (sessionId: string) => void;
   onAttachImage?: (file: File) => void;
@@ -182,6 +183,7 @@ export function StudioSessionView({
   availableModels = DEFAULT_MODELS,
   defaultReviewer = "",
   readOnly = false,
+  allowRecheck = true,
   onSendMessage,
   onStopSession,
   onAttachImage,
@@ -356,16 +358,18 @@ export function StudioSessionView({
                     <CheckCircle2 className="size-3" />
                     확인 완료
                   </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    disabled={readOnly || submittingSignOff}
-                    onClick={() => beginSignOff(item, "recheck_requested")}
-                  >
-                    <RotateCcw className="size-3" />
-                    재검수 요청
-                  </Button>
+                  {allowRecheck && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={readOnly || submittingSignOff}
+                      onClick={() => beginSignOff(item, "recheck_requested")}
+                    >
+                      <RotateCcw className="size-3" />
+                      재검수 요청
+                    </Button>
+                  )}
                 </div>
               </li>
             ))}

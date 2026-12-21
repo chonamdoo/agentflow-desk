@@ -176,6 +176,15 @@ export function resolveShellRoute(
     };
   }
 
+  if (path === "/studios" || path.startsWith("/studios/")) {
+    return {
+      titleKey: "nav.studios",
+      customTitle: null,
+      showMobileBottomNav: true,
+      mobileTab: null,
+    };
+  }
+
   if (path === "/health-studio" || path.startsWith("/health-studio/")) {
     return {
       titleKey: "nav.healthStudio",

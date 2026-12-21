@@ -106,6 +106,7 @@ import { providerBindingRequestBody } from "./provider-binding-body";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
+import { httpStudiosApi } from "./studios-api";
 import { openTerminalSocket } from "./terminal-channel";
 import type { MentionCandidate } from "./types";
 import { httpUpdatesApi } from "./updates-api";
@@ -631,6 +632,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post("/af/diagnostics/toggle", { enabled }, AfDiagnosticsToggle.parse),
     incidents: httpIncidentsApi(http),
     qa: httpQaApi(http, origin),
+    studios: httpStudiosApi(http),
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),

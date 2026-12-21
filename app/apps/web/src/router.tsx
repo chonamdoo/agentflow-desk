@@ -17,6 +17,7 @@ import { FactoryGuideSheet } from "@/components/factory/factory-guide";
 import { AppShell } from "@/components/shell/app-shell";
 import { AppToaster } from "@/components/shell/app-toaster";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
+import type { StudioHubTab } from "@/components/studios/studio-hub";
 import { isChunkLoadError } from "@/lib/chunk-error";
 import { AGENT_TABS, type AgentTab } from "@/routes/agent-tabs";
 import type { AutomationsTab } from "@/routes/automations";
@@ -63,6 +64,7 @@ const SearchPage = lazyRouteComponent(() => import("@/routes/search"), "SearchPa
 const SessionPage = lazyRouteComponent(() => import("@/routes/session"), "SessionPage");
 const SettingsPage = lazyRouteComponent(() => import("@/routes/settings"), "SettingsPage");
 const SetupPage = lazyRouteComponent(() => import("@/routes/setup"), "SetupPage");
+const StudiosPage = lazyRouteComponent(() => import("@/routes/studios"), "StudiosPage");
 const ThinkPage = lazyRouteComponent(() => import("@/routes/think"), "ThinkPage");
 const ProjectReviewPage = lazyRouteComponent(
   () => import("@/routes/project-review"),
@@ -377,6 +379,18 @@ const botDetailRoute = createRoute({
   }),
 });
 
+const STUDIO_TABS: readonly StudioHubTab[] = ["studios", "recipes", "sessions", "vault", "hq"];
+const studiosRoute = createRoute({
+  getParentRoute: () => shell,
+  path: "/studios",
+  validateSearch: (s: Record<string, unknown>): { tab?: StudioHubTab } =>
+    STUDIO_TABS.includes(s.tab as StudioHubTab) ? { tab: s.tab as StudioHubTab } : {},
+  component: withPage(StudiosPage, function Studios() {
+    const { tab } = studiosRoute.useSearch();
+    return <StudiosPage initialTab={tab ?? "studios"} />;
+  }),
+});
+
 const HEALTH_STUDIO_TABS: readonly HealthStudioTab[] = ["health", "repro", "hill-climb"];
 const healthStudioRoute = createRoute({
   getParentRoute: () => shell,
@@ -418,6 +432,7 @@ const routeTree = rootRoute.addChildren([
     agentsRoute,
     botsRoute,
     botDetailRoute,
+    studiosRoute,
     healthStudioRoute,
     createRoute({ getParentRoute: () => shell, path: "/channels", component: ChannelsPage }),
     createRoute({ getParentRoute: () => shell, path: "/schedules", component: SchedulesPage }),

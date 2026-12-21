@@ -121,6 +121,7 @@ export interface Fetcher {
       body?: BodyInit;
       contentType?: string;
       acceptConflict?: boolean;
+      acceptUnprocessable?: boolean;
       signal?: AbortSignal;
     },
   ): Promise<Response>;
@@ -177,9 +178,10 @@ export function createFetcher(
     path: string,
     headers: Record<string, string>,
     body: BodyInit | undefined,
-    opts?: { acceptConflict?: boolean; signal?: AbortSignal },
+    opts?: { acceptConflict?: boolean; acceptUnprocessable?: boolean; signal?: AbortSignal },
   ): Promise<Response> {
     const acceptConflict = opts?.acceptConflict ?? false;
+    const acceptUnprocessable = opts?.acceptUnprocessable ?? false;
     const signal = opts?.signal;
     const epoch = getComposerDraftAuthEpoch();
     const connectionId = isUnauthenticatedApiPath(path)
@@ -202,7 +204,11 @@ export function createFetcher(
       if (signal?.aborted) throw err;
       throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
     }
-    if (!res.ok && !(acceptConflict && res.status === 409)) {
+    if (
+      !res.ok &&
+      !(acceptConflict && res.status === 409) &&
+      !(acceptUnprocessable && res.status === 422)
+    ) {
       let lockedEpoch: number | undefined;
       if (res.status === 401 && epoch === getComposerDraftAuthEpoch()) {
         useConnectionStore.getState().setAuth("unauthorized");
@@ -371,9 +377,12 @@ export function createFetcher(
         path,
         init?.contentType ? { "content-type": init.contentType } : {},
         init?.body,
-        init?.acceptConflict || init?.signal
+        init?.acceptConflict || init?.acceptUnprocessable || init?.signal
           ? {
               ...(init.acceptConflict ? { acceptConflict: init.acceptConflict } : {}),
+              ...(init.acceptUnprocessable
+                ? { acceptUnprocessable: init.acceptUnprocessable }
+                : {}),
               ...(init.signal ? { signal: init.signal } : {}),
             }
           : undefined,

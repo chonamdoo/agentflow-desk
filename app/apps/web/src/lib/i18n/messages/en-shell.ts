@@ -20,6 +20,7 @@ export const enShell = {
   "nav.orchestrator": "Home",
   "nav.think": "Think / Ideas",
   "nav.bots": "Bots",
+  "nav.studios": "Studios",
   "nav.healthStudio": "Health Studio",
   "nav.schedules": "Schedules",
   "nav.inbox": "Confirm",

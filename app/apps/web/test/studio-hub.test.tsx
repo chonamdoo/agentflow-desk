@@ -532,4 +532,37 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     expect(inspector.textContent).toContain("3".repeat(64));
     expect(onSignOff).not.toHaveBeenCalled();
   });
+
+  it("wires backup, bot command, recipe import actions, keyboard tab navigation, and fail-closed bot command disabling", () => {
+    const onOpenBackup = vi.fn();
+    const onOpenBotCommand = vi.fn();
+    const onImportRecipe = vi.fn();
+
+    render(
+      <StudioHub
+        studios={SAMPLE_STUDIOS}
+        recipes={SAMPLE_RECIPES}
+        canRunBotCommand={false}
+        onOpenBackup={onOpenBackup}
+        onOpenBotCommand={onOpenBotCommand}
+        onImportRecipe={onImportRecipe}
+      />,
+    );
+
+    const backupBtn = screen.getByTestId("studio-open-backup-btn");
+    const commandBtn = screen.getByTestId("studio-open-command-btn") as HTMLButtonElement;
+    expect(commandBtn.disabled).toBe(true);
+
+    fireEvent.click(backupBtn);
+    expect(onOpenBackup).toHaveBeenCalledTimes(1);
+    fireEvent.click(commandBtn);
+    expect(onOpenBotCommand).not.toHaveBeenCalled();
+
+    const studiosTab = screen.getByRole("tab", { name: "스튜디오" });
+    fireEvent.keyDown(studiosTab, { key: "ArrowRight" });
+    expect(screen.getByTestId("studio-recipes-tab")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("studio-import-recipe-btn"));
+    expect(onImportRecipe).toHaveBeenCalledTimes(1);
+  });
 });
