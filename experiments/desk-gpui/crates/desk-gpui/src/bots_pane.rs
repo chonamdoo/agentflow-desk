@@ -78,7 +78,7 @@ use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiLayoutProbe,
     GenUiRenderContext, GenUiToggleHandler, RoomActionProposalClick,
     RoomActionProposalClickHandler, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
-    render_genui_block,
+    render_genui_block, resolve_inline_card_fallback_state,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -2900,6 +2900,19 @@ pub struct BotsPane {
     page_viewer: Option<bot_pages_view::Viewer>,
     page_serial: u64,
     pub(crate) on_pages: Option<bot_pages_view::PageHandler>,
+    pub(crate) on_pages_revoke: Option<bot_pages_view::PageRevokeHandler>,
+    pub(crate) on_load_bot_dashboard: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_load_bot_memory: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_load_project_materials: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_load_harness_progress: Option<Arc<dyn Fn(Option<String>, u64) + Send + Sync>>,
+    pub(crate) on_patch_result_checklist:
+        Option<Arc<dyn Fn(String, String, String, bool, Option<String>) + Send + Sync>>,
+    pub(crate) dashboard_panel: crate::parity_panels::BotDashboardPanelState,
+    pub(crate) memory_panel: crate::parity_panels::BotMemoryPanelState,
+    pub(crate) materials_panel: crate::parity_panels::ProjectMaterialsPanelState,
+    pub(crate) harness_panel: crate::parity_panels::HarnessProgressPanelState,
+    pub(crate) result_checklists:
+        std::collections::BTreeMap<String, crate::parity_panels::BotResultChecklistState>,
     pub on_import_bot_skill_zip: Option<BotFileUploadHandler>,
     pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_upload_bot_tone: Option<BotFileUploadHandler>,
@@ -3110,6 +3123,17 @@ impl BotsPane {
             page_viewer: None,
             page_serial: 0,
             on_pages: None,
+            on_pages_revoke: None,
+            on_load_bot_dashboard: None,
+            on_load_bot_memory: None,
+            on_load_project_materials: None,
+            on_load_harness_progress: None,
+            on_patch_result_checklist: None,
+            dashboard_panel: crate::parity_panels::BotDashboardPanelState::default(),
+            memory_panel: crate::parity_panels::BotMemoryPanelState::default(),
+            materials_panel: crate::parity_panels::ProjectMaterialsPanelState::default(),
+            harness_panel: crate::parity_panels::HarnessProgressPanelState::default(),
+            result_checklists: std::collections::BTreeMap::new(),
             on_import_bot_skill_zip: None,
             on_unpin_bot_skill: None,
             on_upload_bot_tone: None,
@@ -18784,8 +18808,11 @@ fn render_assistant_markdown_blocks_with_params(
                 if is_inline_fence {
                     let block_id = format!("{}:a2ui:{b_ix}", params.message_id);
                     if params.is_streaming_msg && !closed {
+                        let card_state = resolve_inline_card_fallback_state(
+                            true, false, false, false, false, false,
+                        );
                         container = container
-                            .child(render_muted_note_panel(palette).child("선택 카드 준비 중…"));
+                            .child(render_muted_note_panel(palette).child(card_state.label_ko()));
                         continue;
                     }
                     if let Some(label) = params.submitted_a2ui_labels.get(&block_id) {
@@ -18901,8 +18928,11 @@ fn render_assistant_markdown_blocks_with_params(
                         continue;
                     }
                     if params.is_streaming_msg {
+                        let card_state = resolve_inline_card_fallback_state(
+                            true, closed, false, false, false, false,
+                        );
                         container = container
-                            .child(render_muted_note_panel(palette).child("선택 카드 준비 중…"));
+                            .child(render_muted_note_panel(palette).child(card_state.label_ko()));
                         continue;
                     }
                 }

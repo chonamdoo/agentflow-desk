@@ -621,6 +621,9 @@ pub enum AfStageKind {
     Review,
     SpecCheck,
     Done,
+    CiWatch,
+    Exec,
+    Subgraph,
     BuiltinOnly(String),
 }
 
@@ -648,6 +651,9 @@ impl AfStageKind {
             "review" => Self::Review,
             "spec_check" => Self::SpecCheck,
             "done" => Self::Done,
+            "ci_watch" => Self::CiWatch,
+            "exec" => Self::Exec,
+            "subgraph" => Self::Subgraph,
             other => Self::BuiltinOnly(other.to_string()),
         }
     }
@@ -663,8 +669,15 @@ impl AfStageKind {
             Self::Review => "review",
             Self::SpecCheck => "spec_check",
             Self::Done => "done",
+            Self::CiWatch => "ci_watch",
+            Self::Exec => "exec",
+            Self::Subgraph => "subgraph",
             Self::BuiltinOnly(raw) => raw.as_str(),
         }
+    }
+
+    pub fn is_reserved_core_kind(&self) -> bool {
+        matches!(self, Self::CiWatch | Self::Exec | Self::Subgraph)
     }
 
     pub fn label_ko(&self) -> &'static str {
@@ -678,15 +691,15 @@ impl AfStageKind {
             Self::Review => "코드 리뷰",
             Self::SpecCheck => "요구사항 충족 확인",
             Self::Done => "완료",
+            Self::CiWatch => "CI 감시 (코어 실행 미지원)",
+            Self::Exec => "명령 실행 (코어 실행 미지원)",
+            Self::Subgraph => "하위 흐름 (코어 실행 미지원)",
             Self::BuiltinOnly(raw) => match raw.as_str() {
                 "findings" => "조사 보고서 확인 (내장 전용)",
                 "approval" => "사람 승인 (내장 전용)",
                 "fan_out" => "병렬 분기 (내장 전용)",
                 "integrate" => "결과 통합 (내장 전용)",
                 "exit" => "분기 종료 (내장 전용)",
-                "ci_watch" => "CI 감시 (미지원)",
-                "exec" => "명령 실행 (미지원)",
-                "subgraph" => "하위 흐름 (미지원)",
                 _ => "내장 전용 단계",
             },
         }
@@ -700,7 +713,7 @@ impl AfStageKind {
             Self::TestFirst | Self::Contract | Self::Verify | Self::Review | Self::SpecCheck => {
                 Some("verifying")
             }
-            Self::Done | Self::BuiltinOnly(_) => None,
+            Self::Done | Self::CiWatch | Self::Exec | Self::Subgraph | Self::BuiltinOnly(_) => None,
         }
     }
 
@@ -731,7 +744,22 @@ impl AfStageKind {
                 ("met", "다음 단계 (충족)", false),
                 ("unmet", "다시 하기 (미충족)", true),
             ],
-            Self::Done | Self::BuiltinOnly(_) => &[],
+            Self::CiWatch => &[
+                ("green", "통과", false),
+                ("merged", "병합됨", false),
+                ("skipped", "건너뜀", false),
+                ("closed", "닫힘", false),
+                ("error", "오류 시 멈춤", true),
+                ("comments", "리뷰 코멘트 있음", true),
+                ("ci-failed", "CI 실패", true),
+            ],
+            Self::Exec => &[
+                ("ok", "성공", false),
+                ("unavailable", "도구 없음", true),
+                ("fail", "실패", true),
+                ("error", "오류 시 멈춤", true),
+            ],
+            Self::Done | Self::Subgraph | Self::BuiltinOnly(_) => &[],
         }
     }
 
@@ -1108,6 +1136,14 @@ pub fn clone_template_yaml_with_id(raw: &str, new_id: &str) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+pub fn stage1_has_reserved_core_kind(draft: &AfV2GraphDraft) -> bool {
+    draft.nodes.iter().any(|n| n.kind.is_reserved_core_kind())
+}
+
+pub fn finding_blocks_custom_start(code: &str) -> bool {
+    code.trim().eq_ignore_ascii_case("V12")
 }
 
 pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
@@ -2558,5 +2594,84 @@ routes:
             .find(|line| line.trim_start().starts_with("review_2:"))
             .expect("serialized new review node line");
         assert!(added_line.contains("kind: review") && added_line.contains("min_approvals: 2"));
+    }
+
+    #[test]
+    fn reserved_kinds_roundtrip_without_loss() {
+        let yaml = "\
+id: reserved-check
+version: 1
+kind: graph
+entry: watch
+nodes:
+  watch: {kind: ci_watch, timeout_sec: 120}
+  shell: {kind: exec, tool: lint}
+  sub:   {kind: subgraph, target: inner}
+  done:  {kind: done, disposition: pr}
+routes:
+  watch: {green: shell, ci-failed: done, comments: done, error: done}
+  shell: {ok: sub, fail: done, unavailable: done, error: done}
+  sub:   {done: done}
+";
+        let draft = parse_v2_composition_yaml(yaml).expect("parse reserved yaml");
+        assert_eq!(draft.nodes[0].kind, AfStageKind::CiWatch);
+        assert_eq!(draft.nodes[1].kind, AfStageKind::Exec);
+        assert_eq!(draft.nodes[2].kind, AfStageKind::Subgraph);
+        assert!(draft.nodes[0].kind.is_reserved_core_kind());
+        assert!(draft.nodes[1].kind.is_reserved_core_kind());
+        assert!(draft.nodes[2].kind.is_reserved_core_kind());
+        assert!(
+            !AfStageKind::CUSTOM_STAGE1_ALL.contains(&AfStageKind::CiWatch)
+                && !AfStageKind::CUSTOM_STAGE1_ALL.contains(&AfStageKind::Exec)
+                && !AfStageKind::CUSTOM_STAGE1_ALL.contains(&AfStageKind::Subgraph)
+        );
+        assert_eq!(AfStageKind::CiWatch.outcome_specs().len(), 7);
+        assert_eq!(AfStageKind::Exec.outcome_specs().len(), 4);
+        assert_eq!(AfStageKind::Subgraph.outcome_specs().len(), 0);
+        let serialized = serialize_v2_composition_yaml(&draft);
+        assert!(serialized.contains("kind: ci_watch"));
+        assert!(serialized.contains("timeout_sec: 120"));
+        assert!(serialized.contains("kind: exec"));
+        assert!(serialized.contains("tool: lint"));
+        assert!(serialized.contains("kind: subgraph"));
+        assert!(serialized.contains("target: inner"));
+    }
+
+    #[test]
+    fn stage1_v12_blocks_start() {
+        let yaml = "\
+id: v12-check
+version: 1
+kind: graph
+entry: watch
+nodes:
+  watch: {kind: ci_watch}
+  done:  {kind: done, disposition: pr}
+routes:
+  watch: {green: done}
+";
+        let draft = parse_v2_composition_yaml(yaml).expect("parse v12 draft");
+        assert!(stage1_has_reserved_core_kind(&draft));
+        assert!(finding_blocks_custom_start("V12"));
+        assert!(!finding_blocks_custom_start("W01"));
+    }
+
+    #[test]
+    fn fan_out_each_preserves_subgraph() {
+        let yaml = "\
+id: fan-out-check
+version: 1
+kind: graph
+entry: scatter
+nodes:
+  scatter: {kind: fan_out, each: {subgraph: worker}}
+  done:    {kind: done, disposition: pr}
+routes:
+  scatter: {done: done}
+";
+        let draft = parse_v2_composition_yaml(yaml).expect("parse fan_out yaml");
+        assert_eq!(draft.nodes[0].kind.wire_name(), "fan_out");
+        let serialized = serialize_v2_composition_yaml(&draft);
+        assert!(serialized.contains("each: {subgraph: worker}"));
     }
 }

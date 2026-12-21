@@ -91,6 +91,8 @@ pub struct PersonalConnectionsView {
     selected_mail_target: Option<PersonalMailTarget>,
     confirm_disconnect: bool,
     revoke_preview: Option<PersonalRevokePreviewResponse>,
+    personal_action_cap_allowed: bool,
+    actions_panel: crate::parity_panels::PersonalActionsPanelState,
 }
 
 impl Focusable for PersonalConnectionsView {
@@ -204,6 +206,8 @@ impl PersonalConnectionsView {
             selected_mail_target: None,
             confirm_disconnect: false,
             revoke_preview: None,
+            personal_action_cap_allowed: false,
+            actions_panel: crate::parity_panels::PersonalActionsPanelState::default(),
         }
     }
 
@@ -226,6 +230,183 @@ impl PersonalConnectionsView {
             }
             cx.notify();
         }
+    }
+
+    pub fn set_personal_action_capability(
+        &mut self,
+        caps: Option<&desk_protocol::Capabilities>,
+        cx: &mut Context<Self>,
+    ) {
+        let allowed = desk_protocol::parity::is_personal_action_available(caps);
+        if self.personal_action_cap_allowed != allowed {
+            self.personal_action_cap_allowed = allowed;
+            if !allowed {
+                self.actions_panel.actions.clear();
+                self.actions_panel.state = crate::parity_panels::ParityLoadState::Forbidden(
+                    "개인 작업 실행 권한이 확인되지 않았습니다.".to_string(),
+                );
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn reload_personal_actions(&mut self, cx: &mut Context<Self>) {
+        if !self.personal_action_cap_allowed {
+            self.actions_panel.actions.clear();
+            self.actions_panel.state = crate::parity_panels::ParityLoadState::Forbidden(
+                "개인 작업 실행 권한이 확인되지 않았습니다.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.actions_panel.state = crate::parity_panels::ParityLoadState::Failed(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.actions_panel.state = crate::parity_panels::ParityLoadState::Loading;
+        self.spawn_task(
+            cx,
+            async move { client.list_personal_actions().await },
+            move |view, result, _| match result {
+                Ok(actions) => {
+                    view.actions_panel.state = if actions.is_empty() {
+                        crate::parity_panels::ParityLoadState::Empty
+                    } else {
+                        crate::parity_panels::ParityLoadState::Ready
+                    };
+                    view.actions_panel.actions = actions;
+                }
+                Err(err) => {
+                    view.actions_panel.state = if err.is_forbidden() {
+                        crate::parity_panels::ParityLoadState::Forbidden(err.to_string())
+                    } else {
+                        crate::parity_panels::ParityLoadState::Failed(err.to_string())
+                    };
+                }
+            },
+        );
+    }
+
+    pub fn execute_personal_action(&mut self, action_id: String, cx: &mut Context<Self>) {
+        if !self.personal_action_cap_allowed || self.gate_blocked {
+            self.error_message =
+                Some("개인 작업 실행 권한이 없거나 안전 게이트가 닫혀 있습니다.".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(cached) = self
+            .actions_panel
+            .actions
+            .iter()
+            .find(|a| a.action_id == action_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !cached.can_execute() {
+            self.error_message = Some("승인 완료된 대기 작업만 실행할 수 있습니다.".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(expected_decision) = cached.decision() else {
+            self.error_message = Some("승인 결속 정보가 부족합니다.".to_string());
+            cx.notify();
+            return;
+        };
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.actions_panel.busy_action_id = Some(action_id.clone());
+        self.spawn_task(
+            cx,
+            async move {
+                let latest = client.get_personal_action(&action_id).await?;
+                if !latest.can_execute() || latest.decision().as_ref() != Some(&expected_decision) {
+                    return Err(desk_protocol::DeskError::Protocol(
+                        "permission_changed".to_string(),
+                    ));
+                }
+                client
+                    .execute_personal_action(&action_id, &expected_decision)
+                    .await
+            },
+            move |view, result, _| {
+                view.actions_panel.busy_action_id = None;
+                match result {
+                    Ok(outcome) => view.actions_panel.apply_outcome(outcome),
+                    Err(err) => {
+                        let code = personal_error_reason(&err);
+                        view.error_message = Some(personal_error_label_ko(&code).to_string());
+                    }
+                }
+            },
+        );
+    }
+
+    pub fn reconcile_personal_action(&mut self, action_id: String, cx: &mut Context<Self>) {
+        if !self.personal_action_cap_allowed {
+            return;
+        }
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.actions_panel.busy_action_id = Some(action_id.clone());
+        self.spawn_task(
+            cx,
+            async move { client.reconcile_personal_action(&action_id, None).await },
+            move |view, result, _| {
+                view.actions_panel.busy_action_id = None;
+                match result {
+                    Ok(outcome) => view.actions_panel.apply_outcome(outcome),
+                    Err(err) => {
+                        let code = personal_error_reason(&err);
+                        view.error_message = Some(personal_error_label_ko(&code).to_string());
+                    }
+                }
+            },
+        );
+    }
+
+    pub fn load_personal_action_audit(&mut self, action_id: String, cx: &mut Context<Self>) {
+        if !self.personal_action_cap_allowed {
+            return;
+        }
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.spawn_task(
+            cx,
+            async move {
+                let entries = client.get_personal_action_audit(&action_id).await?;
+                Ok((action_id, entries))
+            },
+            move |view, result, _| match result {
+                Ok((id, entries)) => view.actions_panel.apply_audit(id, entries),
+                Err(err) => {
+                    let code = personal_error_reason(&err);
+                    view.error_message = Some(personal_error_label_ko(&code).to_string());
+                }
+            },
+        );
     }
 
     fn current_client(&self) -> Result<DeskClient, String> {
@@ -2055,6 +2236,135 @@ impl Render for PersonalConnectionsView {
                         detail = detail.child(result_box);
                     }
                 }
+
+                let mut actions_card = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .p(px(space::S3U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("승인된 개인 작업"),
+                            )
+                            .child(self.render_pill_button(
+                                "personal-actions-refresh".into(),
+                                "목록 새로고침".to_string(),
+                                !self.busy && self.personal_action_cap_allowed,
+                                false,
+                                false,
+                                palette,
+                                |this, _, cx| this.reload_personal_actions(cx),
+                                cx,
+                            )),
+                    );
+                if let Some(notice) = &self.actions_panel.notice {
+                    actions_card = actions_card.child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg2))
+                            .child(notice.clone()),
+                    );
+                }
+                if let Some(banner) = crate::parity_panels::render_parity_state_banner(
+                    &self.actions_panel.state,
+                    palette,
+                ) {
+                    actions_card = actions_card.child(banner);
+                }
+                for action in &self.actions_panel.actions {
+                    if action.connection_id != conn.connection_id {
+                        continue;
+                    }
+                    let is_busy = self.actions_panel.busy_action_id.as_deref()
+                        == Some(action.action_id.as_str());
+                    let can_use = self.personal_action_cap_allowed && !self.gate_blocked;
+                    let mut action_btns = div().flex().flex_wrap().gap(px(space::S2U));
+                    if can_use && action.can_execute() && !is_busy {
+                        let aid_exec = action.action_id.clone();
+                        action_btns = action_btns.child(self.render_pill_button(
+                            format!("pa-exec-{}", action.action_id).into(),
+                            "실행".to_string(),
+                            true,
+                            false,
+                            true,
+                            palette,
+                            move |this, _, cx| this.execute_personal_action(aid_exec.clone(), cx),
+                            cx,
+                        ));
+                    }
+                    if can_use && action.requires_reconcile() && !is_busy {
+                        let aid_rec = action.action_id.clone();
+                        action_btns = action_btns.child(self.render_pill_button(
+                            format!("pa-reconcile-{}", action.action_id).into(),
+                            "실행 결과 확인".to_string(),
+                            true,
+                            false,
+                            false,
+                            palette,
+                            move |this, _, cx| this.reconcile_personal_action(aid_rec.clone(), cx),
+                            cx,
+                        ));
+                    }
+                    if can_use {
+                        let aid_aud = action.action_id.clone();
+                        action_btns = action_btns.child(self.render_pill_button(
+                            format!("pa-audit-{}", action.action_id).into(),
+                            "변경 기록".to_string(),
+                            true,
+                            false,
+                            false,
+                            palette,
+                            move |this, _, cx| this.load_personal_action_audit(aid_aud.clone(), cx),
+                            cx,
+                        ));
+                    }
+                    let mut action_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .p(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .text_color(rgb(palette.fg))
+                                .child(format!(
+                                    "{} · {} ({})",
+                                    action.action_kind, action.target_ref, action.state
+                                )),
+                        )
+                        .child(action_btns);
+                    if let Some(entries) = self.actions_panel.audit_by_action.get(&action.action_id)
+                    {
+                        for entry in entries {
+                            action_row = action_row.child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!(
+                                        "{} · {} · {}",
+                                        entry.event_kind, entry.actor, entry.outcome_code
+                                    )),
+                            );
+                        }
+                    }
+                    actions_card = actions_card.child(action_row);
+                }
+                detail = detail.child(actions_card);
 
                 detail = detail.child(self.render_pill_button(
                     "personal-disconnect-toggle".into(),

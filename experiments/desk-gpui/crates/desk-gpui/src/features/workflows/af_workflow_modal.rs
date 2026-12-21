@@ -34,10 +34,12 @@ use super::af_workflow_codec::{
     EffectiveStepModel, MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO,
     af_provider_display_name, af_provider_scope_hint_ko, available_af_efforts_for_model,
     builtin_flow_label_ko, clamp_af_effort_for_model, clone_template_yaml_with_id,
-    fallback_builtin_template_yaml, format_finding_diagnostic_line, format_finding_summary_ko,
-    format_route_key_ko, format_route_target_ko, lookup_workflow_default, normalize_af_provider_id,
-    normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
+    fallback_builtin_template_yaml, finding_blocks_custom_start, format_finding_diagnostic_line,
+    format_finding_summary_ko, format_route_key_ko, format_route_target_ko,
+    lookup_workflow_default, normalize_af_provider_id, normalize_workflow_default_key,
+    parse_v2_composition_yaml, resolve_af_models_for_provider,
     resolve_effective_step_model_with_registry, serialize_v2_composition_yaml,
+    stage1_has_reserved_core_kind,
 };
 use super::review_slots_panel::{ReviewPanelCallbacks, ReviewSlotsState, render_review_panel};
 
@@ -3660,7 +3662,14 @@ impl Render for AfWorkflowModal {
             body_col,
         );
 
-        let can_save = !self.state.selected_is_builtin && !self.state.busy;
+        let has_v12_block = self.state.check_result.as_ref().is_some_and(|c| {
+            c.errors
+                .iter()
+                .any(|f| finding_blocks_custom_start(&f.code))
+        }) || parse_v2_composition_yaml(self.state.yaml_composer.text())
+            .ok()
+            .is_some_and(|draft| stage1_has_reserved_core_kind(&draft));
+        let can_save = !self.state.selected_is_builtin && !self.state.busy && !has_v12_block;
         let can_delete = !self.state.selected_is_builtin
             && !self.state.selected_is_new_draft
             && !self.state.busy;

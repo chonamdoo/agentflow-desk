@@ -17,6 +17,7 @@ pub(super) fn page_button(
 }
 
 pub(super) type PageHandler = Arc<dyn Fn(String, Option<String>, u64) + Send + Sync>;
+pub(super) type PageRevokeHandler = Arc<dyn Fn(String, String, u64) + Send + Sync>;
 
 pub(super) struct Viewer {
     pub(super) serial: u64,
@@ -133,7 +134,21 @@ impl BotsPane {
             timer: None,
             slides: SlideSelection::default(),
         });
-        load(bot, page_id, self.page_serial);
+        load(bot.clone(), page_id.clone(), self.page_serial);
+        if page_id.is_none() {
+            if let Some(load_dash) = self.on_load_bot_dashboard.as_ref() {
+                let serial = self.dashboard_panel.begin_load(bot.clone());
+                load_dash(bot.clone(), serial);
+            }
+            if let Some(load_mem) = self.on_load_bot_memory.as_ref() {
+                let serial = self.memory_panel.begin_load(bot.clone());
+                load_mem(bot, serial);
+            }
+            if let Some(load_harness) = self.on_load_harness_progress.as_ref() {
+                let serial = self.harness_panel.begin_load();
+                load_harness(None, serial);
+            }
+        }
         cx.notify();
     }
 
@@ -180,6 +195,53 @@ impl BotsPane {
             }));
         }
         cx.notify();
+    }
+
+    pub(crate) fn receive_page_revoked(
+        &mut self,
+        bot: &str,
+        page_id: &str,
+        serial: u64,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_bot_id() != Some(bot) {
+            return;
+        }
+        let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
+            return;
+        };
+        if viewer.page_id.as_deref() != Some(page_id) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                viewer.result = Some(PageView::Expired);
+                viewer.timer = None;
+            }
+            Err(err) => {
+                self.error_message = Some(format!("자료 철회 실패 · {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn revoke_active_page(&mut self, serial: u64, cx: &mut Context<Self>) {
+        let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
+            return;
+        };
+        let Some(page_id) = self
+            .page_viewer
+            .as_ref()
+            .filter(|v| v.serial == serial)
+            .and_then(|v| v.page_id.clone())
+        else {
+            return;
+        };
+        if let Some(revoke) = self.on_pages_revoke.as_ref() {
+            revoke(bot, page_id, serial);
+            cx.notify();
+        }
     }
 
     fn step_slide(&mut self, serial: u64, index: usize, forward: bool, cx: &mut Context<Self>) {
@@ -235,6 +297,15 @@ impl BotsPane {
                     }),
                 });
             }
+        }
+        if matches!(&view.result, Some(PageView::Preview(_))) && view.page_id.is_some() {
+            let pane = cx.weak_entity();
+            items.push(Entry {
+                label: "자료 철회".into(),
+                action: std::rc::Rc::new(move |_, cx| {
+                    let _ = pane.update(cx, |this, cx| this.revoke_active_page(serial, cx));
+                }),
+            });
         }
         ChoiceMenu {
             id: "pages-more-menu",
@@ -307,6 +378,22 @@ impl BotsPane {
                             })),
                     );
                 }
+                body =
+                    body.child(crate::parity_panels::render_bot_dashboard_panel(
+                        &self.dashboard_panel,
+                        p,
+                    ))
+                    .child(crate::parity_panels::render_bot_memory_panel(
+                        &self.memory_panel,
+                        p,
+                    ))
+                    .child(crate::parity_panels::render_project_materials_panel(
+                        &self.materials_panel,
+                        p,
+                    ))
+                    .child(
+                        crate::parity_panels::render_harness_progress_panel(&self.harness_panel, p),
+                    );
             }
             Some(PageView::Expired | PageView::Failed(_)) => {
                 let expired = matches!(view.result, Some(PageView::Expired));

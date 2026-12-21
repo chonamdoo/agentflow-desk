@@ -132,6 +132,51 @@ impl DeskClient {
             .collect();
         Ok(PageView::Library(pages))
     }
+
+    pub async fn upsert_bot_page(&self, bot_id: &str, body: &Value) -> Result<Value, DeskError> {
+        let invalid = |msg: &str| DeskError::InvalidConfig(msg.to_owned());
+        if !safe_id(bot_id) {
+            return Err(invalid("invalid bot_id"));
+        }
+        if let Some(source_kind) = body.get("sourceKind").and_then(Value::as_str)
+            && !matches!(source_kind, "page_blocks_v1" | "html_subset")
+        {
+            return Err(invalid("unsupported sourceKind"));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("pages"))?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .header("Cache-Control", "no-store")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| DeskError::Transport(e.to_string()))?;
+        let raw: Value = decode_json_response(response).await?;
+        if raw["botId"] != bot_id {
+            return Err(DeskError::Protocol("bot_id_mismatch".to_owned()));
+        }
+        Ok(raw)
+    }
+
+    pub async fn revoke_bot_page(&self, bot_id: &str, page_id: &str) -> Result<Value, DeskError> {
+        if !safe_id(bot_id) || !safe_id(page_id) {
+            return Err(DeskError::InvalidConfig("invalid page target".to_owned()));
+        }
+        let tail = format!("pages/{page_id}/revoke");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .header("Cache-Control", "no-store")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| DeskError::Transport(e.to_string()))?;
+        let raw: Value = decode_json_response(response).await?;
+        if raw["ok"] != true || raw["revoked"] != true {
+            return Err(DeskError::Protocol("invalid_revoke_receipt".to_owned()));
+        }
+        Ok(raw)
+    }
 }
 
 fn parse_bundle(

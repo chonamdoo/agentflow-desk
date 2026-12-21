@@ -272,6 +272,16 @@ impl ConnectionsPane {
         cx.notify();
     }
 
+    pub fn set_personal_action_capability(
+        &mut self,
+        caps: Option<&desk_protocol::Capabilities>,
+        cx: &mut Context<Self>,
+    ) {
+        self.personal_view.update(cx, |personal, cx| {
+            personal.set_personal_action_capability(caps, cx);
+        });
+    }
+
     pub fn set_runtime_safety(
         &mut self,
         host_mode: HostMode,

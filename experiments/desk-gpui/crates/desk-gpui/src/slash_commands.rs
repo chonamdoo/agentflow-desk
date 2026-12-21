@@ -14,7 +14,7 @@ use crate::theme::{ThemePalette, radius, space, thread_layout, type_scale};
 
 pub const SIDE_CHAT_NEEDS_REPLY_REASON_KO: &str = "첫 응답 이후에 사용할 수 있습니다.";
 pub const SIDE_CHAT_NESTED_REASON_KO: &str = "사이드 채팅 안에서는 사용할 수 없습니다.";
-pub const SIDE_CHAT_NO_ATTACHMENTS_KO: &str = "사이드 채팅은 아직 첨부 파일을 지원하지 않습니다.";
+pub const SIDE_CHAT_ATTACHMENTS_RETRY_KO: &str = "사이드 채팅은 생성됐지만 첨부 메시지 전송에 실패했습니다. 초안과 첨부를 유지한 채 다시 시도해 주세요.";
 pub const COMPACT_RUNNING_REASON_KO: &str = "진행 중인 응답이 끝난 뒤 사용할 수 있습니다.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

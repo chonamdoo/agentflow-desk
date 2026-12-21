@@ -864,6 +864,62 @@ async fn verify_wave2_2368_live_server(client: &DeskClient, session_id: &str) {
     assert_eq!(net_after.enabled, net_before.enabled);
 }
 
+async fn verify_wave3_2373_live_server(client: &DeskClient) {
+    let progress = client
+        .list_harness_progress(None, None)
+        .await
+        .expect("list_harness_progress");
+    assert_eq!(progress.schema, 1);
+
+    let materials = client
+        .list_project_materials("proj-nav-1", None, Some(10))
+        .await
+        .expect("list_project_materials");
+    assert_eq!(materials.project_id, "proj-nav-1");
+
+    let actions = client
+        .list_personal_actions()
+        .await
+        .expect("list_personal_actions");
+    assert!(actions.is_empty());
+
+    let dash_err = client
+        .get_bot_dashboard("missing-bot-2373")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            dash_err,
+            desk_protocol::DeskError::HttpStatus { status: 404, .. }
+        ),
+        "expected 404 for missing bot dashboard, got {dash_err:?}"
+    );
+
+    let mem_err = client
+        .list_bot_memory("missing-bot-2373", true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            mem_err,
+            desk_protocol::DeskError::HttpStatus { status: 404, .. }
+        ),
+        "expected 404 for missing bot memory, got {mem_err:?}"
+    );
+
+    let chk_err = client
+        .get_bot_result_checklist("missing-bot-2373", "blk-1")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            chk_err,
+            desk_protocol::DeskError::HttpStatus { status: 404, .. }
+        ),
+        "expected 404 for missing bot checklist, got {chk_err:?}"
+    );
+}
+
 async fn verify_factory_readouts(
     cx: &mut gpui::AsyncApp,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -1357,6 +1413,7 @@ pub fn run() {
                     }).unwrap()
                 }).await;
                 verify_wave2_2368_live_server(&client, &oldest_archive).await;
+                verify_wave3_2373_live_server(&client).await;
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

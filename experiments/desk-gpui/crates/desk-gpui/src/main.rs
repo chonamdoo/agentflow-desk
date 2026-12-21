@@ -44,6 +44,7 @@ pub(crate) mod media_preview;
 pub(crate) mod mobile_pairing_view;
 pub(crate) mod model_picker;
 pub(crate) mod new_session_modal;
+pub(crate) mod parity_panels;
 pub(crate) mod personal_connections_view;
 pub(crate) mod project_header_bar;
 #[cfg(feature = "test-support")]
@@ -3892,9 +3893,16 @@ impl DeskApp {
                 }),
                 Arc::new(|_| {}),
             );
-            pane.set_on_side_chat(Arc::new(move |sid, question| {
-                backend_for_side_chat.start_side_chat(sid, question);
-            }));
+            pane.set_on_side_chat(Arc::new(
+                move |sid, question, attachments, existing_child_id| {
+                    backend_for_side_chat.start_side_chat(
+                        sid,
+                        question,
+                        attachments,
+                        existing_child_id,
+                    );
+                },
+            ));
             let backend_for_compaction_policy = backend_for_compact.clone();
             let compaction_policy_connection = model_connection.clone();
             pane.set_on_compact_session(Arc::new(move |sid| {
@@ -4514,6 +4522,38 @@ impl DeskApp {
             pane.on_pages = Some(Arc::new(move |bot, page, serial| {
                 pages.load_bot_pages(bot, page, serial)
             }));
+            let pages_revoke = backend.clone();
+            pane.on_pages_revoke = Some(Arc::new(move |bot, page_id, serial| {
+                pages_revoke.revoke_bot_page(bot, page_id, serial);
+            }));
+            let dash_backend = backend.clone();
+            pane.on_load_bot_dashboard = Some(Arc::new(move |bot, serial| {
+                dash_backend.load_bot_dashboard(bot, serial);
+            }));
+            let mem_backend = backend.clone();
+            pane.on_load_bot_memory = Some(Arc::new(move |bot, serial| {
+                mem_backend.load_bot_memory(bot, true, serial);
+            }));
+            let mat_backend = backend.clone();
+            pane.on_load_project_materials = Some(Arc::new(move |project_id, serial| {
+                mat_backend.load_project_materials(project_id, None, None, serial);
+            }));
+            let harness_backend = backend.clone();
+            pane.on_load_harness_progress = Some(Arc::new(move |project_id, serial| {
+                harness_backend.load_harness_progress(project_id, None, serial);
+            }));
+            let checklist_backend = backend.clone();
+            pane.on_patch_result_checklist = Some(Arc::new(
+                move |bot_id, block_id, item_id, checked, conversation_id| {
+                    checklist_backend.patch_bot_result_checklist_item(
+                        bot_id,
+                        block_id,
+                        item_id,
+                        checked,
+                        conversation_id,
+                    );
+                },
+            ));
             let backend_for_skill_import = backend.clone();
             pane.on_import_bot_skill_zip = Some(Arc::new(move |bot_id, zip_base64, filename| {
                 backend_for_skill_import.import_bot_skill_zip(bot_id, zip_base64, filename);
@@ -9869,10 +9909,17 @@ impl DeskApp {
             }
             BackendMsg::SideChatStarted {
                 parent_session_id,
+                created_child_session_id,
+                had_attachments,
                 result,
             } => {
                 match result {
                     Ok(side_session_id) => {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            let clear_draft = had_attachments
+                                && pane.session_id.as_deref() == Some(parent_session_id.as_str());
+                            pane.finish_side_chat_success(clear_draft, cx);
+                        });
                         self.side_chat_sessions.insert(side_session_id.clone());
                         let _ = self
                             .backend
@@ -9882,7 +9929,19 @@ impl DeskApp {
                     Err(err) => {
                         if self.active_session_id.as_deref() == Some(parent_session_id.as_str()) {
                             self.thread_pane.update(cx, |pane, cx| {
-                                pane.error_message = Some(err);
+                                pane.side_chat_submitting = false;
+                                if had_attachments
+                                    && let Some(child_id) = created_child_session_id
+                                {
+                                    pane.pending_side_chat_child =
+                                        Some((parent_session_id.clone(), child_id));
+                                    pane.error_message = Some(format!(
+                                        "{} ({err})",
+                                        crate::thread_pane::slash_commands::SIDE_CHAT_ATTACHMENTS_RETRY_KO
+                                    ));
+                                } else {
+                                    pane.error_message = Some(err);
+                                }
                                 cx.notify();
                             });
                         }
@@ -12782,6 +12841,144 @@ impl DeskApp {
             } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.receive_pages(&bot_id, serial, result, cx)
+                });
+            }
+            BackendMsg::BotPageRevoked {
+                bot_id,
+                page_id,
+                serial,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.receive_page_revoked(&bot_id, &page_id, serial, result, cx)
+                });
+            }
+            BackendMsg::BotDashboardLoaded {
+                bot_id,
+                serial,
+                result,
+                revoked,
+                forbidden,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    let mapped = result.map_err(|msg| {
+                        if revoked {
+                            desk_protocol::DeskError::HttpStatus {
+                                status: 410,
+                                message: r#"{"error":{"code":"dashboard_revoked"}}"#.to_string(),
+                            }
+                        } else if forbidden {
+                            desk_protocol::DeskError::HttpStatus {
+                                status: 403,
+                                message: msg,
+                            }
+                        } else {
+                            desk_protocol::DeskError::Protocol(msg)
+                        }
+                    });
+                    pane.dashboard_panel.apply_result(&bot_id, serial, mapped);
+                    cx.notify();
+                });
+            }
+            BackendMsg::BotMemoryLoaded {
+                bot_id,
+                serial,
+                result,
+                forbidden,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    let mapped = result.map_err(|msg| {
+                        if forbidden {
+                            desk_protocol::DeskError::HttpStatus {
+                                status: 403,
+                                message: msg,
+                            }
+                        } else {
+                            desk_protocol::DeskError::Protocol(msg)
+                        }
+                    });
+                    pane.memory_panel.apply_list(&bot_id, serial, mapped);
+                    cx.notify();
+                });
+            }
+            BackendMsg::BotMemoryMutationFailed {
+                bot_id,
+                conflict,
+                forbidden,
+                message,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    if pane.memory_panel.bot_id.as_deref() == Some(bot_id.as_str()) {
+                        let err = if conflict {
+                            desk_protocol::DeskError::HttpStatus {
+                                status: 409,
+                                message,
+                            }
+                        } else if forbidden {
+                            desk_protocol::DeskError::HttpStatus {
+                                status: 403,
+                                message,
+                            }
+                        } else {
+                            desk_protocol::DeskError::Protocol(message)
+                        };
+                        pane.memory_panel.apply_mutation_error(&err);
+                        cx.notify();
+                    }
+                });
+            }
+            BackendMsg::BotResultChecklistLoaded {
+                bot_id,
+                block_id,
+                item_id,
+                result,
+                forbidden,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    if pane.selected_bot_id() != Some(bot_id.as_str()) {
+                        return;
+                    }
+                    let entry = pane.result_checklists.entry(block_id).or_default();
+                    let mapped = result.map_err(|msg| {
+                        if forbidden {
+                            desk_protocol::DeskError::HttpStatus {
+                                status: 403,
+                                message: msg,
+                            }
+                        } else {
+                            desk_protocol::DeskError::Protocol(msg)
+                        }
+                    });
+                    entry.finish_response(item_id.as_deref(), mapped);
+                    cx.notify();
+                });
+            }
+            BackendMsg::ProjectMaterialsLoaded {
+                project_id,
+                serial,
+                result,
+                forbidden,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    let mapped = result.map_err(|msg| {
+                        if forbidden {
+                            desk_protocol::DeskError::HttpStatus {
+                                status: 403,
+                                message: msg,
+                            }
+                        } else {
+                            desk_protocol::DeskError::Protocol(msg)
+                        }
+                    });
+                    pane.materials_panel.apply_list(&project_id, serial, mapped);
+                    cx.notify();
+                });
+            }
+            BackendMsg::HarnessProgressLoaded { serial, result } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.harness_panel
+                        .apply_list(serial, result.map_err(desk_protocol::DeskError::Protocol));
+                    cx.notify();
                 });
             }
             BackendMsg::BotSkillsLoaded { bot_id, skills } => {
@@ -17298,6 +17495,7 @@ impl DeskApp {
         let gate_blocked = host_mode != HostMode::Normal || estop || self.latest_gate.blocked;
         self.connections_pane.update(cx, |pane, cx| {
             pane.set_runtime_safety(host_mode, estop, cx);
+            pane.set_personal_action_capability(self.capabilities.as_ref(), cx);
         });
         self.inbox_pane.update(cx, |pane, cx| {
             if pane.gate_blocked != gate_blocked {

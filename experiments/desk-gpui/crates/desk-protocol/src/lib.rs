@@ -42,6 +42,7 @@ pub mod mcp_marketplace;
 pub mod network;
 pub mod ops_studios;
 pub mod orchestration;
+pub mod parity;
 pub mod personal_assist;
 pub mod personal_connections;
 pub mod provider_accounts;

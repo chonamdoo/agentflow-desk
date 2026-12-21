@@ -343,6 +343,8 @@ pub enum BackendMsg {
     },
     SideChatStarted {
         parent_session_id: String,
+        created_child_session_id: Option<String>,
+        had_attachments: bool,
         result: Result<String, String>,
     },
     SessionCompacted {
@@ -804,6 +806,48 @@ pub enum BackendMsg {
         serial: u64,
         result: desk_protocol::bot_pages::PageView,
     },
+    BotPageRevoked {
+        bot_id: String,
+        page_id: String,
+        serial: u64,
+        result: Result<(), String>,
+    },
+    BotDashboardLoaded {
+        bot_id: String,
+        serial: u64,
+        result: Result<desk_protocol::parity::BotDashboardView, String>,
+        revoked: bool,
+        forbidden: bool,
+    },
+    BotMemoryLoaded {
+        bot_id: String,
+        serial: u64,
+        result: Result<desk_protocol::parity::BotMemoryListView, String>,
+        forbidden: bool,
+    },
+    BotMemoryMutationFailed {
+        bot_id: String,
+        conflict: bool,
+        forbidden: bool,
+        message: String,
+    },
+    BotResultChecklistLoaded {
+        bot_id: String,
+        block_id: String,
+        item_id: Option<String>,
+        result: Result<desk_protocol::parity::BotResultChecklistView, String>,
+        forbidden: bool,
+    },
+    ProjectMaterialsLoaded {
+        project_id: String,
+        serial: u64,
+        result: Result<desk_protocol::parity::ProjectMaterialsListView, String>,
+        forbidden: bool,
+    },
+    HarnessProgressLoaded {
+        serial: u64,
+        result: Result<desk_protocol::parity::HarnessProgressListView, String>,
+    },
     BotSkillsLoaded {
         bot_id: String,
         skills: Vec<BotSkillItem>,
@@ -1205,6 +1249,13 @@ impl BackendMsg {
                 | Self::RoomArchived { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
+                | Self::BotPageRevoked { .. }
+                | Self::BotDashboardLoaded { .. }
+                | Self::BotMemoryLoaded { .. }
+                | Self::BotMemoryMutationFailed { .. }
+                | Self::BotResultChecklistLoaded { .. }
+                | Self::ProjectMaterialsLoaded { .. }
+                | Self::HarnessProgressLoaded { .. }
                 | Self::BotSkillsLoaded { .. }
                 | Self::BotToneLoaded { .. }
                 | Self::BotBindingsLoaded { .. }
@@ -3289,10 +3340,19 @@ impl BackendController {
         });
     }
 
-    pub fn start_side_chat(&self, session_id: String, question: Option<String>) {
+    pub fn start_side_chat(
+        &self,
+        session_id: String,
+        question: Option<String>,
+        attachments: Vec<desk_protocol::MessageAttachment>,
+        existing_child_id: Option<String>,
+    ) {
+        let had_attachments = !attachments.is_empty();
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SideChatStarted {
                 parent_session_id: session_id,
+                created_child_session_id: existing_child_id,
+                had_attachments,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -3300,20 +3360,60 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let req = StartSideChatRequest {
-                question,
-                turn_id: None,
-            };
-            let result = match client.start_side_chat(&session_id, &req).await {
-                Ok(res) => {
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-                    Ok(res.session_id)
+            let (child_id, result) = if !had_attachments {
+                let req = StartSideChatRequest {
+                    question,
+                    turn_id: None,
+                };
+                match client.start_side_chat(&session_id, &req).await {
+                    Ok(res) => {
+                        refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                        (Some(res.session_id.clone()), Ok(res.session_id))
+                    }
+                    Err(err) => (None, Err(err.to_string())),
                 }
-                Err(err) => Err(err.to_string()),
+            } else {
+                let ensured_child = match existing_child_id {
+                    Some(cid) => Ok(cid),
+                    None => {
+                        let req = StartSideChatRequest {
+                            question: None,
+                            turn_id: None,
+                        };
+                        client
+                            .start_side_chat(&session_id, &req)
+                            .await
+                            .map(|res| res.session_id)
+                            .map_err(|err| err.to_string())
+                    }
+                };
+                match ensured_child {
+                    Ok(child_session_id) => {
+                        let text = question.unwrap_or_default();
+                        match client
+                            .send_session_message_with_attachments(
+                                &child_session_id,
+                                &text,
+                                &attachments,
+                                desk_protocol::WhenBusy::Queue,
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                                (Some(child_session_id.clone()), Ok(child_session_id))
+                            }
+                            Err(err) => (Some(child_session_id), Err(err.to_string())),
+                        }
+                    }
+                    Err(err) => (None, Err(err)),
+                }
             };
             let _ = tx
                 .send(BackendMsg::SideChatStarted {
                     parent_session_id: session_id,
+                    created_child_session_id: child_id,
+                    had_attachments,
                     result,
                 })
                 .await;
@@ -7353,6 +7453,177 @@ impl BackendController {
                     serial,
                     result,
                 })
+                .await;
+        });
+    }
+
+    pub(crate) fn revoke_bot_page(&self, bot_id: String, page_id: String, serial: u64) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .revoke_bot_page(&bot_id, &page_id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| err.to_string()),
+                None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::BotPageRevoked {
+                    bot_id,
+                    page_id,
+                    serial,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_bot_dashboard(&self, bot_id: String, serial: u64) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let (result, revoked, forbidden) = match client {
+                Some(client) => match client.get_bot_dashboard(&bot_id).await {
+                    Ok(view) => (Ok(view), false, false),
+                    Err(err) => {
+                        let revoked = desk_protocol::parity::is_dashboard_revoked_error(&err);
+                        let forbidden = err.is_forbidden();
+                        (Err(err.to_string()), revoked, forbidden)
+                    }
+                },
+                None => (
+                    Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                    false,
+                    false,
+                ),
+            };
+            let _ = tx
+                .send(BackendMsg::BotDashboardLoaded {
+                    bot_id,
+                    serial,
+                    result,
+                    revoked,
+                    forbidden,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_bot_memory(&self, bot_id: String, include_inactive: bool, serial: u64) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let (result, forbidden) = match client {
+                Some(client) => match client.list_bot_memory(&bot_id, include_inactive).await {
+                    Ok(list) => (Ok(list), false),
+                    Err(err) => {
+                        let forbidden = err.is_forbidden();
+                        (Err(err.to_string()), forbidden)
+                    }
+                },
+                None => (Err("Desk 서버에 연결되지 않았습니다.".to_string()), false),
+            };
+            let _ = tx
+                .send(BackendMsg::BotMemoryLoaded {
+                    bot_id,
+                    serial,
+                    result,
+                    forbidden,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn patch_bot_result_checklist_item(
+        &self,
+        bot_id: String,
+        block_id: String,
+        item_id: String,
+        checked: bool,
+        conversation_id: Option<String>,
+    ) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let (result, forbidden) = match client {
+                Some(client) => match client
+                    .patch_bot_result_checklist_item(
+                        &bot_id,
+                        &block_id,
+                        &item_id,
+                        checked,
+                        conversation_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(view) => (Ok(view), false),
+                    Err(err) => {
+                        let forbidden = err.is_forbidden();
+                        (Err(err.to_string()), forbidden)
+                    }
+                },
+                None => (Err("Desk 서버에 연결되지 않았습니다.".to_string()), false),
+            };
+            let _ = tx
+                .send(BackendMsg::BotResultChecklistLoaded {
+                    bot_id,
+                    block_id,
+                    item_id: Some(item_id),
+                    result,
+                    forbidden,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_project_materials(
+        &self,
+        project_id: String,
+        query: Option<String>,
+        limit: Option<u32>,
+        serial: u64,
+    ) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let (result, forbidden) = match client {
+                Some(client) => match client
+                    .list_project_materials(&project_id, query.as_deref(), limit)
+                    .await
+                {
+                    Ok(list) => (Ok(list), false),
+                    Err(err) => {
+                        let forbidden = err.is_forbidden();
+                        (Err(err.to_string()), forbidden)
+                    }
+                },
+                None => (Err("Desk 서버에 연결되지 않았습니다.".to_string()), false),
+            };
+            let _ = tx
+                .send(BackendMsg::ProjectMaterialsLoaded {
+                    project_id,
+                    serial,
+                    result,
+                    forbidden,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_harness_progress(
+        &self,
+        project_id: Option<String>,
+        provider: Option<String>,
+        serial: u64,
+    ) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .list_harness_progress(project_id.as_deref(), provider.as_deref())
+                    .await
+                    .map_err(|err| err.to_string()),
+                None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::HarnessProgressLoaded { serial, result })
                 .await;
         });
     }
