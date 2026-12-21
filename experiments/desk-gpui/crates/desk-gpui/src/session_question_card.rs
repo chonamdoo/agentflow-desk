@@ -40,6 +40,12 @@ pub(crate) enum QuestionCardOrigin {
 }
 
 impl QuestionCardOrigin {
+    fn forces_free_text_open(&self, question: &UserQuestionPrompt) -> bool {
+        matches!(self, Self::SwarmDecision { .. })
+            && question.allow_free_text
+            && question.options.is_empty()
+    }
+
     #[cfg(test)]
     fn allows_cancel(&self) -> bool {
         matches!(self, Self::Session { .. })
@@ -471,7 +477,6 @@ impl SessionQuestionDraftStore {
             .cloned()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn cancel_focus_handle(&self, key: &SessionQuestionDraftKey) -> Option<FocusHandle> {
         self.control_focus
             .borrow()
@@ -479,7 +484,6 @@ impl SessionQuestionDraftStore {
             .cloned()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn submit_focus_handle(&self, key: &SessionQuestionDraftKey) -> Option<FocusHandle> {
         self.control_focus
             .borrow()
@@ -576,11 +580,7 @@ impl SessionQuestionDraftStore {
         }
         let draft = self.drafts.entry(key.clone()).or_default();
         let entry = draft.per_question.entry(question.id.clone()).or_default();
-        entry.custom_open = if question.options.is_empty() {
-            true
-        } else {
-            !entry.custom_open
-        };
+        entry.custom_open = !entry.custom_open;
         if entry.custom_open && !question.multi_select {
             entry.selected_option_ids.clear();
         }
@@ -626,24 +626,24 @@ impl SessionQuestionDraftStore {
         Some(target_ix)
     }
 
-    pub(crate) fn build_validated_answer_for_origin(
+    fn collect_validated_answer(
         &self,
         meta: &SessionQuestionMeta,
-        origin: &QuestionCardOrigin,
+        force_open_text_only: bool,
     ) -> Result<RuntimeResponse, SessionQuestionValidationError> {
-        meta.verify_for_origin(origin)?;
         let key = meta.draft_key();
         let draft = self.drafts.get(&key);
         let mut raw_answers = BTreeMap::new();
         for q in &meta.questions {
             let mut vals = Vec::new();
+            let force_open = force_open_text_only && q.allow_free_text && q.options.is_empty();
             if let Some(q_draft) = draft.and_then(|d| d.per_question.get(&q.id)) {
                 for opt_id in &q_draft.selected_option_ids {
                     if q.options.iter().any(|o| &o.id == opt_id) && !vals.contains(opt_id) {
                         vals.push(opt_id.clone());
                     }
                 }
-                if q.allow_free_text && (q_draft.custom_open || q.options.is_empty()) {
+                if q.allow_free_text && (q_draft.custom_open || force_open) {
                     if q_draft.custom_text.trim().is_empty() {
                         if vals.is_empty() {
                             return Err(SessionQuestionValidationError::EmptyAnswer(q.id.clone()));
@@ -662,11 +662,48 @@ impl SessionQuestionDraftStore {
         Ok(RuntimeResponse::Answer { answers: validated })
     }
 
-    pub(crate) fn begin_submit_for_origin(
-        &mut self,
+    pub fn build_validated_answer(
+        &self,
+        meta: &SessionQuestionMeta,
+        expected_session_id: Option<&str>,
+        transcript_item: Option<&UserQuestionItemFields>,
+    ) -> Result<RuntimeResponse, SessionQuestionValidationError> {
+        meta.verify_for_surface(expected_session_id, transcript_item)?;
+        self.collect_validated_answer(meta, false)
+    }
+
+    pub(crate) fn build_validated_answer_for_origin(
+        &self,
         meta: &SessionQuestionMeta,
         origin: &QuestionCardOrigin,
+    ) -> Result<RuntimeResponse, SessionQuestionValidationError> {
+        match origin {
+            QuestionCardOrigin::Session {
+                expected_session_id,
+                transcript_item,
+            } => self.build_validated_answer(
+                meta,
+                expected_session_id.as_deref(),
+                transcript_item.as_ref(),
+            ),
+            QuestionCardOrigin::SwarmDecision {
+                expected_run_id,
+                transcript_item,
+            } => {
+                meta.verify_for_swarm_decision(
+                    expected_run_id.as_deref(),
+                    transcript_item.as_ref(),
+                )?;
+                self.collect_validated_answer(meta, true)
+            }
+        }
+    }
+
+    fn begin_submit_inner(
+        &mut self,
+        meta: &SessionQuestionMeta,
         gate_blocked: bool,
+        validate: impl FnOnce(&Self) -> Result<RuntimeResponse, SessionQuestionValidationError>,
     ) -> Result<RuntimeResponse, String> {
         if gate_blocked {
             let msg = "읽기 전용 또는 잠금 상태에서는 질문에 응답할 수 없습니다.".to_string();
@@ -680,7 +717,7 @@ impl SessionQuestionDraftStore {
         if self.is_in_flight(&meta.session_id, &meta.request_id) {
             return Err("이미 응답을 저장하는 중입니다.".to_string());
         }
-        match self.build_validated_answer_for_origin(meta, origin) {
+        match validate(self) {
             Ok(response) => {
                 let mut in_flight = self.in_flight.lock().expect("question_in_flight");
                 if !in_flight.insert(flight_key.clone()) {
@@ -705,11 +742,33 @@ impl SessionQuestionDraftStore {
         transcript_item: Option<&UserQuestionItemFields>,
         gate_blocked: bool,
     ) -> Result<RuntimeResponse, String> {
-        let origin = QuestionCardOrigin::Session {
-            expected_session_id: expected_session_id.map(ToString::to_string),
-            transcript_item: transcript_item.cloned(),
-        };
-        self.begin_submit_for_origin(meta, &origin, gate_blocked)
+        self.begin_submit_inner(meta, gate_blocked, |store| {
+            store.build_validated_answer(meta, expected_session_id, transcript_item)
+        })
+    }
+
+    pub(crate) fn begin_submit_for_origin(
+        &mut self,
+        meta: &SessionQuestionMeta,
+        origin: &QuestionCardOrigin,
+        gate_blocked: bool,
+    ) -> Result<RuntimeResponse, String> {
+        match origin {
+            QuestionCardOrigin::Session {
+                expected_session_id,
+                transcript_item,
+            } => self.begin_submit(
+                meta,
+                expected_session_id.as_deref(),
+                transcript_item.as_ref(),
+                gate_blocked,
+            ),
+            QuestionCardOrigin::SwarmDecision { .. } => {
+                self.begin_submit_inner(meta, gate_blocked, |store| {
+                    store.build_validated_answer_for_origin(meta, origin)
+                })
+            }
+        }
     }
 
     pub fn begin_cancel(
@@ -2006,88 +2065,91 @@ fn render_question_card_with_origin<V: 'static>(
         }
 
         if question.allow_free_text {
-            let key_toggle = draft_key.clone();
-            let q_toggle = question.clone();
-            let key_toggle_key = draft_key.clone();
-            let q_toggle_key = question.clone();
-            let custom_open = q_draft.custom_open || question.options.is_empty();
-            let toggle_focus = store.ensure_control_focus(
-                QuestionControlFocusKey::CustomToggle(draft_key.clone(), q_ix),
-                cx,
-            );
-            let toggle_focus_click = toggle_focus.clone();
-            let toggle_focus_reveal = toggle_focus.clone();
-            if can_interact {
-                body_focus_handles.push(toggle_focus.clone());
+            let force_custom_open = origin.forces_free_text_open(question);
+            let custom_open = force_custom_open || q_draft.custom_open;
+            if !force_custom_open {
+                let key_toggle = draft_key.clone();
+                let q_toggle = question.clone();
+                let key_toggle_key = draft_key.clone();
+                let q_toggle_key = question.clone();
+                let toggle_focus = store.ensure_control_focus(
+                    QuestionControlFocusKey::CustomToggle(draft_key.clone(), q_ix),
+                    cx,
+                );
+                let toggle_focus_click = toggle_focus.clone();
+                let toggle_focus_reveal = toggle_focus.clone();
+                if can_interact {
+                    body_focus_handles.push(toggle_focus.clone());
+                }
+                q_section = q_section.child(wrap_scroll_reveal(
+                    div()
+                        .id(session_question_custom_toggle_id(
+                            config.surface,
+                            &meta.request_id,
+                            &question.id,
+                        ))
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::SM))
+                        .bg(if custom_open {
+                            palette.tint_bg(palette.needs)
+                        } else {
+                            rgb(palette.s1)
+                        })
+                        .border_1()
+                        .border_color(if custom_open {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line2)
+                        })
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .when(can_interact, |d| {
+                            d.track_focus(&toggle_focus)
+                                .tab_stop(true)
+                                .tab_index(0)
+                                .focus(|s| {
+                                    s.border_color(palette.active_border())
+                                        .bg(rgb(palette.s3))
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    toggle_focus_click.focus(window);
+                                    cx.stop_propagation();
+                                    draft_store_mut(this).toggle_custom(&key_toggle, &q_toggle);
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, window, cx| {
+                                        if handle_tab_key(event, window) {
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                        if is_plain_activation_key(event) {
+                                            cx.stop_propagation();
+                                            draft_store_mut(this)
+                                                .toggle_custom(&key_toggle_key, &q_toggle_key);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                        })
+                        .child(if custom_open {
+                            "직접 답변 입력 중"
+                        } else {
+                            "직접 답변 입력"
+                        }),
+                    toggle_focus_reveal,
+                    active_body_scroll,
+                    active_last_revealed,
+                ));
             }
-            q_section = q_section.child(wrap_scroll_reveal(
-                div()
-                    .id(session_question_custom_toggle_id(
-                        config.surface,
-                        &meta.request_id,
-                        &question.id,
-                    ))
-                    .w_full()
-                    .px(px(space::S3U))
-                    .py(px(space::S1_5U))
-                    .rounded(px(radius::SM))
-                    .bg(if custom_open {
-                        palette.tint_bg(palette.needs)
-                    } else {
-                        rgb(palette.s1)
-                    })
-                    .border_1()
-                    .border_color(if custom_open {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .text_size(px(type_scale::legacy::T12))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg2))
-                    .when(can_interact, |d| {
-                        d.track_focus(&toggle_focus)
-                            .tab_stop(true)
-                            .tab_index(0)
-                            .focus(|s| {
-                                s.border_color(palette.active_border())
-                                    .bg(rgb(palette.s3))
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                toggle_focus_click.focus(window);
-                                cx.stop_propagation();
-                                draft_store_mut(this).toggle_custom(&key_toggle, &q_toggle);
-                                cx.notify();
-                            }))
-                            .on_key_down(cx.listener(
-                                move |this, event: &KeyDownEvent, window, cx| {
-                                    if handle_tab_key(event, window) {
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    if is_plain_activation_key(event) {
-                                        cx.stop_propagation();
-                                        draft_store_mut(this)
-                                            .toggle_custom(&key_toggle_key, &q_toggle_key);
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                    })
-                    .child(if custom_open {
-                        "직접 답변 입력 중"
-                    } else {
-                        "직접 답변 입력"
-                    }),
-                toggle_focus_reveal,
-                active_body_scroll,
-                active_last_revealed,
-            ));
 
             if custom_open && can_interact {
                 let entity_change = view_entity.clone();
@@ -2479,16 +2541,12 @@ mod tests {
         let meta = sample_meta();
         let key = meta.draft_key();
         let mut store = SessionQuestionDraftStore::default();
-        let session_origin = QuestionCardOrigin::Session {
-            expected_session_id: Some("sess-1".to_string()),
-            transcript_item: None,
-        };
 
         store.toggle_custom(&key, &meta.questions[0]);
         assert!(!store.is_in_flight(&meta.session_id, &meta.request_id));
         assert!(
             store
-                .build_validated_answer_for_origin(&meta, &session_origin)
+                .build_validated_answer(&meta, Some("sess-1"), None)
                 .is_err()
         );
 
@@ -2593,12 +2651,8 @@ mod tests {
             .expect("up wraps to last option");
         assert_eq!(q1_wrap, 1);
 
-        let session_origin = QuestionCardOrigin::Session {
-            expected_session_id: Some("sess-1".to_string()),
-            transcript_item: None,
-        };
         let payload = store
-            .build_validated_answer_for_origin(&meta, &session_origin)
+            .build_validated_answer(&meta, Some("sess-1"), None)
             .expect("keyboard selection");
         assert_eq!(
             payload,
@@ -3102,19 +3156,17 @@ mod tests {
         let text_q = sample_swarm_decision_question(long_text_key.clone(), true, false);
         let text_key = text_q.meta.draft_key();
 
+        assert!(!run_origin.forces_free_text_open(&choice_q.meta.questions[0]));
+        assert!(run_origin.forces_free_text_open(&text_q.meta.questions[0]));
+        assert_eq!(
+            store.build_validated_answer(&text_q.meta, Some("run-1"), None),
+            Err(SessionQuestionValidationError::AfManagedReadOnly)
+        );
         assert_eq!(
             store.build_validated_answer_for_origin(&text_q.meta, &run_origin),
             Err(SessionQuestionValidationError::MissingAnswer(
                 "decision".to_string()
             ))
-        );
-        store.toggle_custom(&text_key, &text_q.meta.questions[0]);
-        store.toggle_custom(&text_key, &text_q.meta.questions[0]);
-        assert!(
-            store
-                .draft_for(&text_key)
-                .and_then(|d| d.per_question.get("decision"))
-                .is_some_and(|q| q.custom_open)
         );
         store.set_custom_text(&text_key, &text_q.meta.questions[0], "   ".to_string());
         assert_eq!(
@@ -3245,6 +3297,146 @@ mod tests {
             Err(SessionQuestionValidationError::MultiSelectNotAllowed(
                 "decision".to_string()
             ))
+        );
+    }
+
+    #[test]
+    fn ordinary_no_options_free_text_preserves_toggle_while_swarm_decision_text_forces_open() {
+        let session_meta = SessionQuestionMeta {
+            inbox_id: "inb-free-1".to_string(),
+            session_id: "sess-free-1".to_string(),
+            request_id: "req-free-1".to_string(),
+            item_id: "item-free-1".to_string(),
+            title: "자유 입력".to_string(),
+            body: "세부 지시를 입력하세요".to_string(),
+            questions: vec![UserQuestionPrompt {
+                id: "free_note".to_string(),
+                header: None,
+                question: "세부 지시를 입력하세요".to_string(),
+                options: vec![],
+                multi_select: false,
+                allow_free_text: true,
+            }],
+        };
+        let session_origin = QuestionCardOrigin::Session {
+            expected_session_id: Some("sess-free-1".to_string()),
+            transcript_item: None,
+        };
+        let session_key = session_meta.draft_key();
+        let mut store = SessionQuestionDraftStore::default();
+
+        assert!(!session_origin.forces_free_text_open(&session_meta.questions[0]));
+        assert_eq!(
+            store.build_validated_answer(&session_meta, Some("sess-free-1"), None),
+            Err(SessionQuestionValidationError::MissingAnswer(
+                "free_note".to_string()
+            ))
+        );
+
+        store.toggle_custom(&session_key, &session_meta.questions[0]);
+        assert!(
+            store
+                .draft_for(&session_key)
+                .and_then(|d| d.per_question.get("free_note"))
+                .is_some_and(|q| q.custom_open)
+        );
+        assert_eq!(
+            store.build_validated_answer(&session_meta, Some("sess-free-1"), None),
+            Err(SessionQuestionValidationError::EmptyAnswer(
+                "free_note".to_string()
+            ))
+        );
+
+        store.set_custom_text(
+            &session_key,
+            &session_meta.questions[0],
+            "첫 줄 일반 답변\n둘째 줄 일반 답변".to_string(),
+        );
+        let expected_session = RuntimeResponse::Answer {
+            answers: BTreeMap::from([(
+                "free_note".to_string(),
+                vec!["첫 줄 일반 답변\n둘째 줄 일반 답변".to_string()],
+            )]),
+        };
+        assert_eq!(
+            store.build_validated_answer(&session_meta, Some("sess-free-1"), None),
+            Ok(expected_session.clone())
+        );
+        assert_eq!(
+            store.build_validated_answer_for_origin(&session_meta, &session_origin),
+            Ok(expected_session)
+        );
+
+        store.toggle_custom(&session_key, &session_meta.questions[0]);
+        assert!(
+            store
+                .draft_for(&session_key)
+                .and_then(|d| d.per_question.get("free_note"))
+                .is_some_and(|q| !q.custom_open)
+        );
+        assert_eq!(
+            store.build_validated_answer(&session_meta, Some("sess-free-1"), None),
+            Err(SessionQuestionValidationError::MissingAnswer(
+                "free_note".to_string()
+            ))
+        );
+        assert_eq!(
+            store.build_validated_answer_for_origin(&session_meta, &session_origin),
+            Err(SessionQuestionValidationError::MissingAnswer(
+                "free_note".to_string()
+            ))
+        );
+
+        let decision_origin = QuestionCardOrigin::SwarmDecision {
+            expected_run_id: Some("run-1".to_string()),
+            transcript_item: None,
+        };
+        let decision_with_options =
+            sample_swarm_decision_question("action-key-opt-free".to_string(), true, true);
+        assert!(!decision_origin.forces_free_text_open(&decision_with_options.meta.questions[0]));
+
+        let decision_text =
+            sample_swarm_decision_question("action-key-text-only".to_string(), true, false);
+        let decision_key = decision_text.meta.draft_key();
+        assert!(decision_origin.forces_free_text_open(&decision_text.meta.questions[0]));
+
+        store.set_custom_text(
+            &decision_key,
+            &decision_text.meta.questions[0],
+            "   \n  ".to_string(),
+        );
+        store.toggle_custom(&decision_key, &decision_text.meta.questions[0]);
+        assert!(
+            store
+                .draft_for(&decision_key)
+                .and_then(|d| d.per_question.get("decision"))
+                .is_some_and(|q| !q.custom_open)
+        );
+        assert_eq!(
+            store.build_validated_answer_for_origin(&decision_text.meta, &decision_origin),
+            Err(SessionQuestionValidationError::EmptyAnswer(
+                "decision".to_string()
+            ))
+        );
+
+        store.set_custom_text(
+            &decision_key,
+            &decision_text.meta.questions[0],
+            "결정 첫 줄\n결정 둘째 줄".to_string(),
+        );
+        store.toggle_custom(&decision_key, &decision_text.meta.questions[0]);
+        assert_eq!(
+            store.build_validated_answer(&decision_text.meta, Some("run-1"), None),
+            Err(SessionQuestionValidationError::AfManagedReadOnly)
+        );
+        assert_eq!(
+            store.build_validated_answer_for_origin(&decision_text.meta, &decision_origin),
+            Ok(RuntimeResponse::Answer {
+                answers: BTreeMap::from([(
+                    "decision".to_string(),
+                    vec!["결정 첫 줄\n결정 둘째 줄".to_string()],
+                )]),
+            })
         );
     }
 }

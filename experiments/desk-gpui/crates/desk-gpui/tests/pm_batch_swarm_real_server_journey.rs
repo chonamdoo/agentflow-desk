@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::orchestration::swarm_batches::SwarmDecision;
+use desk_protocol::orchestration::swarm_batches::{MAX_SWARM_ACTION_KEY_LEN, SwarmDecision};
 use desk_protocol::orchestration::{
     HomeProjectRequestBody, HomeProjectRequestResponse, SwarmBatchDecisionAction, SwarmBatchDetail,
     SwarmBatchListResponse, SwarmBatchSliceStatus, SwarmBatchState, SwarmBatchStateFilter,
@@ -16,9 +16,11 @@ use desk_protocol::{
     DeskClient, DeskConfig, DeskError, HostMode, InboxItem, InboxItemKind, InboxItemStatus,
     RuntimeResponse, SessionStatus, TurnStatus, WhenBusy,
 };
+#[cfg(feature = "gallery-observe")]
+use gpui::ElementId;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Application, Bounds, ElementId, Entity, FocusHandle,
-    Keystroke, Modifiers, Window, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, Application, Bounds, Entity, FocusHandle, Keystroke,
+    Modifiers, Window, WindowBounds, WindowOptions, point, px, size,
 };
 use serde_json::{Value, json};
 
@@ -26,14 +28,14 @@ use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
+use crate::session_question_card::SessionQuestionMeta;
+#[cfg(feature = "gallery-observe")]
 use crate::session_question_card::{
-    SessionQuestionMeta, session_question_cancel_id, session_question_card_id,
-    session_question_custom_input_id, session_question_custom_toggle_id, session_question_error_id,
-    session_question_option_id, session_question_submit_id,
+    session_question_cancel_id, session_question_card_id, session_question_custom_input_id,
+    session_question_custom_toggle_id, session_question_error_id, session_question_option_id,
+    session_question_submit_id,
 };
-use crate::swarm_batches::{
-    SwarmActionGuardInput, SwarmBatchesState, build_batch_presentation,
-};
+use crate::swarm_batches::{SwarmActionGuardInput, SwarmBatchesState};
 use crate::{
     CenterMode, DeskApp, FocusInbox, FocusThread, ProjectTab, SelectNextProject, SelectPrevProject,
     build_app_keybindings,
@@ -2039,6 +2041,7 @@ fn text_keystroke(ch: char) -> Keystroke {
     }
 }
 
+#[cfg(feature = "gallery-observe")]
 fn element_id_name(id: ElementId) -> String {
     match id {
         ElementId::Name(name) => name.to_string(),
@@ -2046,6 +2049,7 @@ fn element_id_name(id: ElementId) -> String {
     }
 }
 
+#[cfg(feature = "gallery-observe")]
 fn expected_swarm_question_card_selectors(
     meta: &SessionQuestionMeta,
     custom_open_qid: Option<&str>,
@@ -2102,17 +2106,17 @@ fn expected_swarm_question_card_selectors(
     ids
 }
 
-struct SwarmQuestionRenderCheck<'a> {
+struct SwarmQuestionControlCheck<'a> {
     meta: &'a SessionQuestionMeta,
     custom_open_qid: Option<&'a str>,
     expect_error: bool,
     forbidden_request_ids: &'a [&'a str],
 }
 
-fn verify_swarm_question_card_rendered(
+fn verify_swarm_question_card_controls(
     window: AnyWindowHandle,
     app_entity: &Entity<DeskApp>,
-    check: &SwarmQuestionRenderCheck<'_>,
+    check: &SwarmQuestionControlCheck<'_>,
     cx: &mut gpui::AsyncApp,
 ) {
     let meta = check.meta;
@@ -2121,11 +2125,16 @@ fn verify_swarm_question_card_rendered(
             app.center_mode == CenterMode::Project
                 && app.project_tab == ProjectTab::Chat
                 && app.thread_pending_questions.is_empty()
+                && app.swarm_batches_state.has_trusted_question_proof(
+                    &app.swarm_inbox_snapshot,
+                    &meta.session_id,
+                    &meta.request_id,
+                )
         })
         .expect("read swarm question surface state");
     assert!(
         surface_ok,
-        "swarm question card must render in Project/Chat with empty thread_pending_questions"
+        "swarm question card must stay in Project/Chat with empty thread_pending_questions and trusted proof"
     );
     #[cfg(feature = "gallery-observe")]
     let observed_nodes = window
@@ -2144,68 +2153,160 @@ fn verify_swarm_question_card_rendered(
         })
         .expect("draw swarm question card");
 
-    let (has_custom_toggle, has_custom_input, has_cancel) = app_entity
+    app_entity
         .read_with(cx, |app, _| {
             let key = meta.draft_key();
-            let toggle = app
-                .swarm_question_drafts
-                .custom_toggle_focus_handle(&key, 0)
-                .is_some();
-            let input = meta.questions.first().is_some_and(|q| {
+            for (q_ix, q) in meta.questions.iter().enumerate() {
+                for opt_ix in 0..q.options.len() {
+                    assert!(
+                        app.swarm_question_drafts
+                            .option_focus_handle(&key, q_ix, opt_ix)
+                            .is_some(),
+                        "missing GPUI option focus handle ({q_ix}, {opt_ix}) for {}",
+                        meta.request_id
+                    );
+                }
+                if q.allow_free_text && q.options.is_empty() {
+                    assert!(
+                        app.swarm_question_drafts
+                            .custom_toggle_focus_handle(&key, q_ix)
+                            .is_none(),
+                        "pure input:text swarm decision must not mount custom toggle for {}",
+                        meta.request_id
+                    );
+                    assert!(
+                        app.swarm_question_drafts
+                            .custom_input_focus_handle(&key, &q.id)
+                            .is_some(),
+                        "pure input:text swarm decision must mount custom input directly for {}",
+                        meta.request_id
+                    );
+                } else if q.allow_free_text {
+                    assert!(
+                        app.swarm_question_drafts
+                            .custom_toggle_focus_handle(&key, q_ix)
+                            .is_some(),
+                        "free-text swarm decision with choices must mount custom toggle for {}",
+                        meta.request_id
+                    );
+                    if check.custom_open_qid == Some(q.id.as_str()) {
+                        assert!(
+                            app.swarm_question_drafts
+                                .custom_input_focus_handle(&key, &q.id)
+                                .is_some(),
+                            "open custom input focus handle missing for {}",
+                            meta.request_id
+                        );
+                    }
+                } else {
+                    assert!(
+                        app.swarm_question_drafts
+                            .custom_toggle_focus_handle(&key, q_ix)
+                            .is_none(),
+                        "choice-only swarm decision must not mount custom toggle for {}",
+                        meta.request_id
+                    );
+                    assert!(
+                        app.swarm_question_drafts
+                            .custom_input_focus_handle(&key, &q.id)
+                            .is_none(),
+                        "choice-only swarm decision must not mount custom input for {}",
+                        meta.request_id
+                    );
+                }
+            }
+            assert!(
                 app.swarm_question_drafts
-                    .custom_input_focus_handle(&key, &q.id)
-                    .is_some()
-            });
-            let cancel = app
+                    .cancel_focus_handle(&key)
+                    .is_none(),
+                "swarm decision card must not mount cancel control for {}",
+                meta.request_id
+            );
+            assert!(
+                app.swarm_question_drafts
+                    .submit_focus_handle(&key)
+                    .is_some(),
+                "swarm decision card must mount submit control for {}",
+                meta.request_id
+            );
+            let actual_error = app
                 .swarm_question_drafts
-                .cancel_focus_handle(&key)
-                .is_some();
-            (toggle, input, cancel)
+                .inline_error(&meta.session_id, &meta.request_id);
+            assert_eq!(
+                actual_error.is_some(),
+                check.expect_error,
+                "inline error mismatch for {} (expect_error={}, actual={actual_error:?})",
+                meta.request_id,
+                check.expect_error
+            );
+            let guard = live_swarm_guard(app);
+            let presentations = app
+                .swarm_batches_state
+                .present_visible_batches(&app.swarm_inbox_snapshot, guard);
+            for rid in check.forbidden_request_ids {
+                assert!(
+                    !app.swarm_batches_state
+                        .selected_decisions(&app.swarm_inbox_snapshot)
+                        .iter()
+                        .any(|d| d.action_key == *rid),
+                    "forbidden request_id leaked into selected_decisions: {rid}"
+                );
+                assert!(
+                    presentations.iter().all(|p| {
+                        p.slices.iter().all(|s| {
+                            s.linked_questions
+                                .iter()
+                                .all(|q| q.meta.request_id != *rid)
+                        })
+                    }),
+                    "forbidden request_id leaked into linked_questions: {rid}"
+                );
+            }
         })
-        .expect("read rendered swarm question focus handles");
+        .expect("verify mounted swarm question controls and state");
 
-    if meta.questions.first().is_some_and(|q| q.allow_free_text) {
-        assert!(
-            has_custom_toggle || has_custom_input,
-            "free-text swarm question card must mount custom toggle or custom input for {}",
-            meta.request_id
-        );
-    }
-    let effective_custom_open = check
-        .custom_open_qid
-        .or_else(|| has_custom_input.then(|| meta.questions[0].id.as_str()));
-    let expected_ids = expected_swarm_question_card_selectors(
-        meta,
-        effective_custom_open,
-        check.expect_error,
-        has_custom_toggle,
-        has_cancel,
-    );
-    assert!(
-        !expected_ids.is_empty(),
-        "empty expected selectors for swarm/{}",
-        meta.request_id
-    );
-    let expected_surface_token = format!("-swarm-{}", meta.request_id);
-    for id in &expected_ids {
-        assert!(
-            id.starts_with("session-question-") && id.contains(&expected_surface_token),
-            "swarm question element id must use surface swarm and request_id: {id}"
-        );
-    }
-    let forbidden_ids: Vec<String> = check
-        .forbidden_request_ids
-        .iter()
-        .map(|rid| element_id_name(session_question_card_id("swarm", rid)))
-        .collect();
-    for fid in &forbidden_ids {
-        assert!(
-            !expected_ids.contains(fid),
-            "forbidden selector {fid} overlapped expected swarm selectors"
-        );
-    }
     #[cfg(feature = "gallery-observe")]
     {
+        let has_custom_toggle = meta
+            .questions
+            .first()
+            .is_some_and(|q| q.allow_free_text && !q.options.is_empty());
+        let effective_custom_open = check.custom_open_qid.or_else(|| {
+            meta.questions
+                .first()
+                .filter(|q| q.allow_free_text && q.options.is_empty())
+                .map(|q| q.id.as_str())
+        });
+        let expected_ids = expected_swarm_question_card_selectors(
+            meta,
+            effective_custom_open,
+            check.expect_error,
+            has_custom_toggle,
+            false,
+        );
+        assert!(
+            !expected_ids.is_empty(),
+            "empty expected selectors for swarm/{}",
+            meta.request_id
+        );
+        let expected_surface_token = format!("-swarm-{}", meta.request_id);
+        for id in &expected_ids {
+            assert!(
+                id.starts_with("session-question-") && id.contains(&expected_surface_token),
+                "swarm question element id must use surface swarm and request_id: {id}"
+            );
+        }
+        let forbidden_ids: Vec<String> = check
+            .forbidden_request_ids
+            .iter()
+            .map(|rid| element_id_name(session_question_card_id("swarm", rid)))
+            .collect();
+        for fid in &forbidden_ids {
+            assert!(
+                !expected_ids.contains(fid),
+                "forbidden selector {fid} overlapped expected swarm selectors"
+            );
+        }
         let mut missing = Vec::new();
         for id in &expected_ids {
             let rendered = observed_nodes.iter().any(|n| {
@@ -2223,6 +2324,21 @@ fn verify_swarm_question_card_rendered(
             meta.request_id,
             missing.join(",")
         );
+        for q in &meta.questions {
+            if q.allow_free_text && q.options.is_empty() {
+                let forbidden_toggle_id = element_id_name(session_question_custom_toggle_id(
+                    "swarm",
+                    &meta.request_id,
+                    &q.id,
+                ));
+                assert!(
+                    !observed_nodes
+                        .iter()
+                        .any(|n| n.id.as_deref() == Some(forbidden_toggle_id.as_str())),
+                    "pure input:text swarm decision must not render custom toggle: {forbidden_toggle_id}"
+                );
+            }
+        }
         for fid in &forbidden_ids {
             assert!(
                 !observed_nodes
@@ -2245,7 +2361,7 @@ fn verify_swarm_question_card_rendered(
     }
 }
 
-fn verify_no_swarm_question_controls_rendered(
+fn verify_no_swarm_question_controls(
     window: AnyWindowHandle,
     app_entity: &Entity<DeskApp>,
     batch_id: &str,
@@ -2263,6 +2379,12 @@ fn verify_no_swarm_question_controls_rendered(
             assert_eq!(app.project_tab, ProjectTab::Chat);
             assert!(app.thread_pending_questions.is_empty());
             assert_eq!(app.swarm_batches_state.selected_batch_id(), Some(batch_id));
+            assert!(
+                app.swarm_batches_state
+                    .selected_decisions(&app.swarm_inbox_snapshot)
+                    .is_empty(),
+                "expected zero selected decisions on {batch_id}"
+            );
             let guard = live_swarm_guard(app);
             let presentations = app
                 .swarm_batches_state
@@ -2277,6 +2399,16 @@ fn verify_no_swarm_question_controls_rendered(
             );
         })
         .expect("read swarm state before verifying absent controls");
+    window
+        .update(cx, |_, win, cx| {
+            let stops = collect_swarm_card_tab_stops(win, app_entity, cx);
+            assert!(
+                stops.is_empty(),
+                "expected zero focusable swarm question controls on {batch_id}, found {}",
+                stops.len()
+            );
+        })
+        .expect("verify zero focusable swarm question controls");
     #[cfg(feature = "gallery-observe")]
     {
         window
@@ -2321,15 +2453,6 @@ fn verify_no_swarm_question_controls_rendered(
                 );
             })
             .expect("observe absent swarm question controls");
-    }
-    #[cfg(not(feature = "gallery-observe"))]
-    {
-        window
-            .update(cx, |_, win, cx| {
-                win.refresh();
-                win.draw(cx).clear();
-            })
-            .expect("draw swarm batch without question controls");
     }
 }
 
@@ -2392,10 +2515,11 @@ fn focus_handle_via_tab(win: &mut Window, target: &FocusHandle, label: &str, cx:
     panic!("tab traversal did not reach {label} within {MAX_TAB_STEPS} steps");
 }
 
-fn settle_and_assert_narrow_focus_visible(
+fn settle_and_assert_narrow_focus(
     win: &mut Window,
+    app_entity: &Entity<DeskApp>,
     target: &FocusHandle,
-    element_id: &str,
+    #[cfg(feature = "gallery-observe")] element_id: &str,
     label: &str,
     cx: &mut App,
 ) {
@@ -2411,7 +2535,14 @@ fn settle_and_assert_narrow_focus_visible(
     }
     assert!(
         target.is_focused(win) && win.focused(cx).as_ref() == Some(target),
-        "{label}: focus did not settle on {element_id}"
+        "{label}: focus did not settle on target control"
+    );
+    assert!(
+        app_entity
+            .read(cx)
+            .swarm_panel_scroll
+            .contains_focused(win, cx),
+        "{label}: focused control is outside swarm_panel_scroll at 520x700"
     );
     #[cfg(feature = "gallery-observe")]
     {
@@ -3313,7 +3444,7 @@ async fn run_swarm_third_task_question_journey(
         })
         .expect("verify initial plan_q_id unlinked, board A/B, obsolete, and forgery-rejected presentation");
 
-    verify_no_swarm_question_controls_rendered(
+    verify_no_swarm_question_controls(
         ctx.any_win,
         &ctx.app_entity,
         &plan_q_id,
@@ -3430,7 +3561,7 @@ async fn run_swarm_third_task_question_journey(
         "req-unlinked-other",
         "req-forged-af-run",
     ];
-    verify_no_swarm_question_controls_rendered(
+    verify_no_swarm_question_controls(
         ctx.any_win,
         &ctx.app_entity,
         &plan_q_id,
@@ -3590,10 +3721,10 @@ async fn run_swarm_third_task_question_journey(
     ));
     assert_eq!(read_act_records(&ctx.act_log).len(), 1);
 
-    verify_swarm_question_card_rendered(
+    verify_swarm_question_card_controls(
         ctx.any_win,
         &ctx.app_entity,
-        &SwarmQuestionRenderCheck {
+        &SwarmQuestionControlCheck {
             meta: keep_meta,
             custom_open_qid: None,
             expect_error: false,
@@ -3695,10 +3826,10 @@ async fn run_swarm_third_task_question_journey(
         .expect("assert empty submit blocked on cfg-keep");
     assert_eq!(read_act_records(&ctx.act_log).len(), 1);
 
-    verify_swarm_question_card_rendered(
+    verify_swarm_question_card_controls(
         ctx.any_win,
         &ctx.app_entity,
-        &SwarmQuestionRenderCheck {
+        &SwarmQuestionControlCheck {
             meta: keep_meta,
             custom_open_qid: None,
             expect_error: true,
@@ -3927,10 +4058,10 @@ async fn run_swarm_third_task_question_journey(
     assert_eq!(change_meta.session_id, q_run_s3);
     assert_eq!(change_meta.request_id, change_action_key);
 
-    verify_swarm_question_card_rendered(
+    verify_swarm_question_card_controls(
         ctx.any_win,
         &ctx.app_entity,
-        &SwarmQuestionRenderCheck {
+        &SwarmQuestionControlCheck {
             meta: change_meta,
             custom_open_qid: None,
             expect_error: false,
@@ -4007,13 +4138,12 @@ async fn run_swarm_third_task_question_journey(
     );
 
     let custom_decision_id = "cfg-custom";
-    let custom_worktree_arg = format!("int-{q_run_s3}");
     let custom_expected_argv =
-        make_text_decision_argv(&custom_worktree_arg, &q_run_s3, custom_decision_id);
+        make_text_decision_argv(&q_run_s3_wt, &q_run_s3, custom_decision_id);
     let custom_action_key = af_text_action_key(custom_decision_id, &custom_expected_argv);
     assert!(
-        custom_action_key.len() <= 256,
-        "text decision action_key must fit session question identifier limit: len={}",
+        custom_action_key.len() > 256 && custom_action_key.len() <= MAX_SWARM_ACTION_KEY_LEN,
+        "text decision action_key with actual worktree must exceed 256 bytes and fit MAX_SWARM_ACTION_KEY_LEN ({MAX_SWARM_ACTION_KEY_LEN}): len={}",
         custom_action_key.len()
     );
     write_q_board(
@@ -4063,6 +4193,7 @@ async fn run_swarm_third_task_question_journey(
     let custom_meta = &custom_metas[0];
     assert_eq!(custom_meta.session_id, q_run_s3);
     assert_eq!(custom_meta.request_id, custom_action_key);
+    assert_eq!(custom_meta.item_id, custom_action_key);
     assert_eq!(custom_meta.questions, vec![custom_decision.prompt.clone()]);
 
     resize_window_and_draw(
@@ -4073,12 +4204,12 @@ async fn run_swarm_third_task_question_journey(
         "resize narrow with live swarm input:text card",
     )
     .await;
-    verify_swarm_question_card_rendered(
+    verify_swarm_question_card_controls(
         ctx.any_win,
         &ctx.app_entity,
-        &SwarmQuestionRenderCheck {
+        &SwarmQuestionControlCheck {
             meta: custom_meta,
-            custom_open_qid: None,
+            custom_open_qid: Some("decision"),
             expect_error: false,
             forbidden_request_ids: &forbidden_unlinked,
         },
@@ -4088,6 +4219,12 @@ async fn run_swarm_third_task_question_journey(
     let (narrow_custom_input, narrow_custom_submit) = ctx
         .app_entity
         .read_with(cx, |app, _| {
+            assert!(
+                app.swarm_question_drafts
+                    .custom_toggle_focus_handle(&narrow_custom_key, 0)
+                    .is_none(),
+                "pure input:text swarm decision must not expose custom toggle at 520x700"
+            );
             let input = app
                 .swarm_question_drafts
                 .custom_input_focus_handle(&narrow_custom_key, "decision")
@@ -4100,34 +4237,40 @@ async fn run_swarm_third_task_question_journey(
             (input, submit)
         })
         .expect("read narrow custom input and submit focus handles");
+    #[cfg(feature = "gallery-observe")]
     let narrow_custom_input_id = element_id_name(session_question_custom_input_id(
         "swarm",
         &custom_meta.request_id,
         "decision",
     ));
+    #[cfg(feature = "gallery-observe")]
     let narrow_custom_submit_id =
         element_id_name(session_question_submit_id("swarm", &custom_meta.request_id));
     ctx.any_win
         .update(cx, |_, win, cx| {
             win.blur();
             focus_handle_via_tab(win, &narrow_custom_input, "narrow cfg-custom text input", cx);
-            settle_and_assert_narrow_focus_visible(
+            settle_and_assert_narrow_focus(
                 win,
+                &ctx.app_entity,
                 &narrow_custom_input,
+                #[cfg(feature = "gallery-observe")]
                 &narrow_custom_input_id,
                 "narrow cfg-custom text input",
                 cx,
             );
             focus_handle_via_tab(win, &narrow_custom_submit, "narrow cfg-custom submit", cx);
-            settle_and_assert_narrow_focus_visible(
+            settle_and_assert_narrow_focus(
                 win,
+                &ctx.app_entity,
                 &narrow_custom_submit,
+                #[cfg(feature = "gallery-observe")]
                 &narrow_custom_submit_id,
                 "narrow cfg-custom submit",
                 cx,
             );
         })
-        .expect("verify narrow 520x700 tab routing and visibility for custom input and submit");
+        .expect("verify narrow 520x700 tab routing and focus settlement for custom input and submit");
     resize_window_and_draw(
         cx,
         ctx.any_win,
@@ -4138,46 +4281,10 @@ async fn run_swarm_third_task_question_journey(
     .await;
 
     let custom_key = custom_meta.draft_key();
-    let initial_input_handle = ctx
-        .app_entity
-        .read_with(cx, |app, _| {
-            app.swarm_question_drafts
-                .custom_input_focus_handle(&custom_key, "decision")
-                .cloned()
-        })
-        .expect("check initial custom input handle");
-
-    if initial_input_handle.is_none() {
-        let custom_toggle = ctx
-            .app_entity
-            .read_with(cx, |app, _| {
-                app.swarm_question_drafts
-                    .custom_toggle_focus_handle(&custom_key, 0)
-                    .expect("custom toggle focus handle")
-            })
-            .expect("read custom toggle focus handle");
-        let closed_stops = ctx
-            .any_win
-            .update(cx, |_, win, cx| {
-                collect_swarm_card_tab_stops(win, &ctx.app_entity, cx)
-            })
-            .expect("collect custom card tab stops before toggle");
-        assert!(closed_stops.contains(&custom_toggle));
-
-        ctx.any_win
-            .update(cx, |_, win, cx| {
-                focus_handle_via_tab(win, &custom_toggle, "cfg-custom custom toggle", cx);
-                win.dispatch_keystroke(keystroke("space", false), cx);
-                win.refresh();
-                win.draw(cx).clear();
-            })
-            .expect("open custom answer input via GPUI keyboard routing");
-    }
-
-    verify_swarm_question_card_rendered(
+    verify_swarm_question_card_controls(
         ctx.any_win,
         &ctx.app_entity,
-        &SwarmQuestionRenderCheck {
+        &SwarmQuestionControlCheck {
             meta: custom_meta,
             custom_open_qid: Some("decision"),
             expect_error: false,
@@ -4195,15 +4302,32 @@ async fn run_swarm_third_task_question_journey(
     let (custom_input_focus, custom_submit_focus) = ctx
         .app_entity
         .read_with(cx, |app, _| {
+            assert!(
+                app.swarm_question_drafts
+                    .custom_toggle_focus_handle(&custom_key, 0)
+                    .is_none(),
+                "pure input:text swarm decision must not mount custom toggle"
+            );
+            assert!(
+                app.swarm_question_drafts
+                    .cancel_focus_handle(&custom_key)
+                    .is_none(),
+                "pure input:text swarm decision must not mount cancel control"
+            );
             let input = app
                 .swarm_question_drafts
                 .custom_input_focus_handle(&custom_key, "decision")
                 .cloned()
-                .expect("custom input focus handle after open");
+                .expect("custom input focus handle directly mounted");
             let submit = app
                 .swarm_question_drafts
                 .submit_focus_handle(&custom_key)
                 .expect("custom submit focus handle");
+            assert_eq!(
+                custom_stops_open.len(),
+                2,
+                "pure input:text swarm decision must expose only input and submit tab stops"
+            );
             assert!(custom_stops_open.contains(&input));
             assert!(custom_stops_open.contains(&submit));
             (input, submit)
@@ -4225,10 +4349,10 @@ async fn run_swarm_third_task_question_journey(
         .expect("attempt empty custom submit");
     assert_eq!(read_act_records(&ctx.act_log).len(), 3);
 
-    verify_swarm_question_card_rendered(
+    verify_swarm_question_card_controls(
         ctx.any_win,
         &ctx.app_entity,
-        &SwarmQuestionRenderCheck {
+        &SwarmQuestionControlCheck {
             meta: custom_meta,
             custom_open_qid: Some("decision"),
             expect_error: true,
@@ -4255,12 +4379,158 @@ async fn run_swarm_third_task_question_journey(
             for ch in custom_line_two.chars() {
                 win.dispatch_keystroke(text_keystroke(ch), cx);
             }
+            win.refresh();
+            win.draw(cx).clear();
+        })
+        .expect("type multiline Korean custom answer before same-project refresh");
+
+    ctx.app_entity
+        .read_with(cx, |app, _| {
+            let typed_draft = app
+                .swarm_question_drafts
+                .draft_for(&custom_key)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|q| q.custom_text.as_str());
+            assert_eq!(
+                typed_draft,
+                Some(expected_custom_text.as_str()),
+                "multiline custom draft must match typed text before same-project refresh"
+            );
+        })
+        .expect("verify typed multiline draft before same-project refresh");
+    assert_eq!(read_act_records(&ctx.act_log).len(), 3);
+
+    let (prev_epoch, realtime_event) = ctx
+        .app_entity
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.swarm_batches_state.active_project_id(),
+                Some(ctx.proj_a.as_str()),
+                "active project mismatch before SwarmBatchRealtime"
+            );
+            let batch = app
+                .swarm_batches_state
+                .visible_batches()
+                .into_iter()
+                .find(|b| b.batch_id == plan_q_id)
+                .expect("active batch missing before SwarmBatchRealtime");
+            assert_eq!(
+                batch.slices.get(2).and_then(|s| s.trimmed_af_run_id()),
+                Some(q_run_s3.as_str()),
+                "third slice run mismatch before SwarmBatchRealtime"
+            );
+            let prev_epoch = app.swarm_batches_state.sync_epoch(&ctx.proj_a);
+            let event = desk_protocol::SwarmBatchRealtimeEvent {
+                action: "updated".to_string(),
+                project_id: ctx.proj_a.clone(),
+                batch_id: batch.batch_id.clone(),
+                plan_sha: batch.plan_sha.clone(),
+                state: batch.state,
+                at: batch
+                    .updated_at
+                    .clone()
+                    .unwrap_or_else(|| "2026-12-21T00:00:00Z".to_string()),
+            };
+            (prev_epoch, event)
+        })
+        .expect("capture pre-realtime epoch and active batch event");
+
+    ctx.ui_tx
+        .try_send(BackendMsg::SwarmBatchRealtime(realtime_event))
+        .expect("deliver SwarmBatchRealtime on ui_tx");
+
+    wait_for_ui(
+        cx,
+        "same-project SwarmBatchRealtime refresh hydrated while preserving multiline custom draft",
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    app.swarm_batches_state.active_project_id() == Some(ctx.proj_a.as_str())
+                        && app.swarm_batches_state.sync_epoch(&ctx.proj_a) > prev_epoch
+                        && !app.swarm_batches_state.is_loading()
+                        && app.swarm_batches_state.load_error().is_none()
+                        && app
+                            .swarm_batches_state
+                            .can_mutate(live_swarm_guard(app))
+                            .is_ok()
+                        && app.swarm_batches_state.selected_batch_id()
+                            == Some(plan_q_id.as_str())
+                        && find_linked_swarm_question_meta(
+                            app,
+                            &plan_q_id,
+                            2,
+                            &custom_action_key,
+                        )
+                        .is_some()
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    ctx.app_entity
+        .read_with(cx, |app, _| {
+            assert!(
+                app.swarm_batches_state.sync_epoch(&ctx.proj_a) > prev_epoch,
+                "SwarmBatchRealtime must advance sync epoch"
+            );
+        })
+        .expect("verify sync epoch advanced after SwarmBatchRealtime");
+
+    verify_swarm_question_card_controls(
+        ctx.any_win,
+        &ctx.app_entity,
+        &SwarmQuestionControlCheck {
+            meta: custom_meta,
+            custom_open_qid: Some("decision"),
+            expect_error: false,
+            forbidden_request_ids: &forbidden_unlinked,
+        },
+        cx,
+    );
+
+    let retained_input_focus = ctx
+        .app_entity
+        .read_with(cx, |app, _| {
+            let retained_draft = app
+                .swarm_question_drafts
+                .draft_for(&custom_key)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|q| q.custom_text.as_str());
+            assert_eq!(
+                retained_draft,
+                Some(expected_custom_text.as_str()),
+                "multiline custom draft must be preserved verbatim after same-project refresh hydration"
+            );
+            assert!(
+                app.swarm_question_drafts
+                    .custom_toggle_focus_handle(&custom_key, 0)
+                    .is_none(),
+                "pure input:text swarm decision must remain toggle-free after same-project refresh"
+            );
+            app.swarm_question_drafts
+                .custom_input_focus_handle(&custom_key, "decision")
+                .cloned()
+                .expect("custom input focus handle preserved after same-project refresh")
+        })
+        .expect("verify retained multiline draft after same-project refresh");
+    assert_eq!(read_act_records(&ctx.act_log).len(), 3);
+
+    ctx.any_win
+        .update(cx, |_, win, cx| {
+            focus_handle_via_tab(
+                win,
+                &retained_input_focus,
+                "cfg-custom retained text input for submit",
+                cx,
+            );
+            win.refresh();
             win.draw(cx).clear();
             win.dispatch_keystroke(keystroke("enter", true), cx);
             win.refresh();
             win.draw(cx).clear();
         })
-        .expect("type multiline Korean custom answer and submit via Cmd+Enter");
+        .expect("submit retained multiline Korean custom answer via Cmd+Enter");
 
     wait_for_ui(cx, "cfg-custom settled and cleared from swarm panel", |cx| {
         ctx.app_entity
@@ -4291,6 +4561,7 @@ async fn run_swarm_third_task_question_journey(
         Some(&expected_custom_text),
         "cfg-custom",
     );
+    assert_eq!(act_after_custom[3]["worktree"], q_run_s3_wt.as_str());
 
     let multi_a_decision_id = "cfg-multi-a";
     let multi_b_decision_id = "cfg-multi-b";
@@ -4405,10 +4676,10 @@ async fn run_swarm_third_task_question_journey(
         })
         .expect("verify 2 selected decisions for multi-question slice");
 
-    verify_swarm_question_card_rendered(
+    verify_swarm_question_card_controls(
         ctx.any_win,
         &ctx.app_entity,
-        &SwarmQuestionRenderCheck {
+        &SwarmQuestionControlCheck {
             meta: multi_a_meta,
             custom_open_qid: None,
             expect_error: false,
@@ -4416,10 +4687,10 @@ async fn run_swarm_third_task_question_journey(
         },
         cx,
     );
-    verify_swarm_question_card_rendered(
+    verify_swarm_question_card_controls(
         ctx.any_win,
         &ctx.app_entity,
-        &SwarmQuestionRenderCheck {
+        &SwarmQuestionControlCheck {
             meta: multi_b_meta,
             custom_open_qid: None,
             expect_error: false,
@@ -4854,7 +5125,7 @@ async fn run_swarm_third_task_question_journey(
         "cfg-multi-a",
     );
 
-    verify_no_swarm_question_controls_rendered(
+    verify_no_swarm_question_controls(
         ctx.any_win,
         &ctx.app_entity,
         &plan_q_id,
@@ -5622,13 +5893,24 @@ pub fn run() {
     assert_eq!(s3_decision.prompt.options[1].id, "choice-1");
     assert_eq!(s3_decision.prompt.options[1].label, "변경");
 
-    let active_pres = build_batch_presentation(
-        &proj_a,
-        &active_detail,
-        &real_inbox,
-        &[],
-        true,
-    );
+    let mut trusted_s3_state = SwarmBatchesState::default();
+    let (ts_pid, ts_gen, ts_epoch) = trusted_s3_state
+        .select_project(Some(proj_a.clone()))
+        .expect("select proj_a for trusted s3 state");
+    assert!(trusted_s3_state.apply_list_result(
+        &ts_pid,
+        ts_gen,
+        ts_epoch,
+        Ok(SwarmBatchListResponse {
+            batches: vec![active_detail.clone()],
+        }),
+    ));
+    let mut active_presentations =
+        trusted_s3_state.present_visible_batches(&real_inbox, guard_ok);
+    assert_eq!(active_presentations.len(), 1);
+    let active_pres = active_presentations
+        .pop()
+        .expect("active presentation");
     assert_ne!(active_pres.state, SwarmBatchState::Completed);
     assert!(!active_pres.integration_ready);
     assert_eq!(active_pres.unlinked_open_project_questions, 0);
@@ -5649,18 +5931,6 @@ pub fn run() {
     assert_eq!(s3_linked_meta.body, "기존 설정을 유지할까요?");
     assert_eq!(s3_linked_meta.questions, vec![s3_decision.prompt.clone()]);
 
-    let mut trusted_s3_state = SwarmBatchesState::default();
-    let (ts_pid, ts_gen, ts_epoch) = trusted_s3_state
-        .select_project(Some(proj_a.clone()))
-        .expect("select proj_a for trusted s3 state");
-    assert!(trusted_s3_state.apply_list_result(
-        &ts_pid,
-        ts_gen,
-        ts_epoch,
-        Ok(SwarmBatchListResponse {
-            batches: vec![active_detail.clone()],
-        }),
-    ));
     assert!(trusted_s3_state.has_trusted_question_proof(
         &real_inbox,
         &s3_decision.run_id,
@@ -5685,13 +5955,12 @@ pub fn run() {
     }
     assert!(SwarmDecision::from_inbox(&malformed_question).is_none());
     let malformed_inbox = vec![malformed_question];
-    let malformed_pres = build_batch_presentation(
-        &proj_a,
-        &active_detail,
-        &malformed_inbox,
-        &[],
-        true,
-    );
+    let mut malformed_presentations =
+        trusted_s3_state.present_visible_batches(&malformed_inbox, guard_ok);
+    assert_eq!(malformed_presentations.len(), 1);
+    let malformed_pres = malformed_presentations
+        .pop()
+        .expect("malformed presentation");
     assert_eq!(malformed_pres.unlinked_open_project_questions, 1);
     assert!(
         malformed_pres
@@ -5727,13 +5996,12 @@ pub fn run() {
         .expect("unknown run decision parses syntactically");
     assert_eq!(unknown_run_decision.run_id, "run-unknown-unapproved");
     let unknown_run_inbox = vec![unknown_run_question];
-    let unknown_run_pres = build_batch_presentation(
-        &proj_a,
-        &active_detail,
-        &unknown_run_inbox,
-        &[],
-        true,
-    );
+    let mut unknown_run_presentations =
+        trusted_s3_state.present_visible_batches(&unknown_run_inbox, guard_ok);
+    assert_eq!(unknown_run_presentations.len(), 1);
+    let unknown_run_pres = unknown_run_presentations
+        .pop()
+        .expect("unknown run presentation");
     assert_eq!(unknown_run_pres.unlinked_open_project_questions, 1);
     assert!(
         unknown_run_pres
@@ -5768,13 +6036,12 @@ pub fn run() {
     let done_slice_decision = SwarmDecision::from_inbox(&done_slice_question)
         .expect("done slice decision parses syntactically");
     let done_slice_inbox = vec![done_slice_question];
-    let done_slice_pres = build_batch_presentation(
-        &proj_a,
-        &active_detail,
-        &done_slice_inbox,
-        &[],
-        true,
-    );
+    let mut done_slice_presentations =
+        trusted_s3_state.present_visible_batches(&done_slice_inbox, guard_ok);
+    assert_eq!(done_slice_presentations.len(), 1);
+    let done_slice_pres = done_slice_presentations
+        .pop()
+        .expect("done slice presentation");
     assert_eq!(done_slice_pres.unlinked_open_project_questions, 1);
     assert!(
         done_slice_pres
@@ -5790,13 +6057,24 @@ pub fn run() {
 
     let mut overlapping_detail = active_detail.clone();
     overlapping_detail.slices[1].af_run_id = Some(run_s3.clone());
-    let overlapping_pres = build_batch_presentation(
-        &proj_a,
-        &overlapping_detail,
-        &real_inbox,
-        &[],
-        true,
-    );
+    let mut intra_overlap_state = SwarmBatchesState::default();
+    let (io_pid, io_gen, io_epoch) = intra_overlap_state
+        .select_project(Some(proj_a.clone()))
+        .expect("select proj_a for intra-batch overlap state");
+    assert!(intra_overlap_state.apply_list_result(
+        &io_pid,
+        io_gen,
+        io_epoch,
+        Ok(SwarmBatchListResponse {
+            batches: vec![overlapping_detail],
+        }),
+    ));
+    let mut overlapping_presentations =
+        intra_overlap_state.present_visible_batches(&real_inbox, guard_ok);
+    assert_eq!(overlapping_presentations.len(), 1);
+    let overlapping_pres = overlapping_presentations
+        .pop()
+        .expect("overlapping presentation");
     assert_eq!(overlapping_pres.unlinked_open_project_questions, 1);
     assert!(
         overlapping_pres

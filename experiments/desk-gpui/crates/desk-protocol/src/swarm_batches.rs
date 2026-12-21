@@ -59,7 +59,11 @@ impl SwarmBatchState {
     pub fn is_visible_in_review(self) -> bool {
         matches!(
             self,
-            Self::Proposed | Self::Active | Self::PartialFailure | Self::Conflict
+            Self::Proposed
+                | Self::Active
+                | Self::PartialFailure
+                | Self::Conflict
+                | Self::Completed
         )
     }
 }
@@ -601,6 +605,15 @@ impl SwarmBatchDetail {
     }
 
     pub fn known_failed_retry_refs(&self) -> Vec<String> {
+        if matches!(
+            self.state,
+            SwarmBatchState::Proposed
+                | SwarmBatchState::Completed
+                | SwarmBatchState::Rejected
+                | SwarmBatchState::Unknown
+        ) {
+            return Vec::new();
+        }
         self.slices
             .iter()
             .filter(|s| s.is_known_failed_retryable())
@@ -1323,6 +1336,36 @@ mod tests {
         assert_eq!(parsed.batches[0].slices.len(), 2);
         assert_eq!(parsed.batches[0].slices[0].trimmed_af_run_id(), Some("run-1"));
         assert_eq!(parsed.batches[0].slices[1].trimmed_af_run_id(), Some("run-2"));
+    }
+
+    #[test]
+    fn completed_state_is_visible_in_review_and_forbids_retry_refs() {
+        assert!(SwarmBatchState::Proposed.is_visible_in_review());
+        assert!(SwarmBatchState::Active.is_visible_in_review());
+        assert!(SwarmBatchState::PartialFailure.is_visible_in_review());
+        assert!(SwarmBatchState::Conflict.is_visible_in_review());
+        assert!(SwarmBatchState::Completed.is_visible_in_review());
+        assert!(!SwarmBatchState::Rejected.is_visible_in_review());
+        assert!(!SwarmBatchState::Unknown.is_visible_in_review());
+        assert_eq!(SwarmBatchStateFilter::All.as_query_str(), "all");
+
+        let raw = json!({
+            "batchId": "plan-completed",
+            "planSha": "sha-completed",
+            "state": "completed",
+            "slices": [
+                {
+                    "ref": "s1",
+                    "sliceId": "sl-1",
+                    "attemptCount": 1,
+                    "state": "submitted",
+                    "status": "failed",
+                    "retryable": true
+                }
+            ]
+        });
+        let parsed: SwarmBatchDetail = serde_json::from_value(raw).expect("parse completed");
+        assert!(parsed.known_failed_retry_refs().is_empty());
     }
 
     fn sample_choice_af_inbox_json() -> Value {

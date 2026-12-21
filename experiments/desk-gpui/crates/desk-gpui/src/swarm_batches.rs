@@ -233,6 +233,27 @@ fn is_unsupported_error(err: &DeskError) -> bool {
     )
 }
 
+fn is_detail_not_found_error(err: &DeskError) -> bool {
+    matches!(err, DeskError::HttpStatus { status: 404, .. })
+}
+
+fn is_detail_unsupported_error(err: &DeskError) -> bool {
+    matches!(
+        err,
+        DeskError::HttpStatus {
+            status: 405 | 501,
+            ..
+        }
+    )
+}
+
+fn allows_batch_retry(state: SwarmBatchState) -> bool {
+    matches!(
+        state,
+        SwarmBatchState::Active | SwarmBatchState::PartialFailure | SwarmBatchState::Conflict
+    )
+}
+
 pub fn format_swarm_error_ko(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "인증이 만료되어 요청을 보낼 수 없어요.".to_string(),
@@ -373,15 +394,25 @@ impl SwarmBatchesState {
             .unwrap_or(0)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn batches(&self) -> &[SwarmBatchDetail] {
         &self.batches
     }
 
     pub fn visible_batches(&self) -> Vec<&SwarmBatchDetail> {
-        self.batches
+        let mut visible: Vec<&SwarmBatchDetail> = self
+            .batches
             .iter()
-            .filter(|batch| batch.state.is_visible_in_review())
-            .collect()
+            .filter(|batch| {
+                batch.state.is_visible_in_review() && batch.state != SwarmBatchState::Completed
+            })
+            .collect();
+        visible.extend(
+            self.batches
+                .iter()
+                .filter(|batch| batch.state == SwarmBatchState::Completed),
+        );
+        visible
     }
 
     pub fn selected_batch_id(&self) -> Option<&str> {
@@ -404,6 +435,7 @@ impl SwarmBatchesState {
         self.action_notice.as_ref()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn has_in_flight(&self) -> bool {
         !self.in_flight_batches.is_empty()
     }
@@ -497,43 +529,6 @@ impl SwarmBatchesState {
         Some((pid, self.project_generation, epoch))
     }
 
-    pub fn note_question_decision_settled(
-        &mut self,
-        session_id: &str,
-        request_id: &str,
-        was_linked_to_active_project: bool,
-        connected: bool,
-    ) -> Option<(String, u64, u64)> {
-        let pid = self.active_project_id.clone()?;
-        let removed_from_synced = self
-            .last_synced_question_keys
-            .as_mut()
-            .is_some_and(|keys| {
-                let before = keys.len();
-                keys.retain(|k| !(k.session_id == session_id && k.request_id == request_id));
-                keys.len() != before
-            });
-        let run_in_active_project = self.visible_batches().iter().any(|batch| {
-            batch
-                .slices
-                .iter()
-                .any(|slice| slice.trimmed_af_run_id() == Some(session_id))
-        });
-        if !was_linked_to_active_project && !removed_from_synced && !run_in_active_project {
-            return None;
-        }
-        if !connected || self.unsupported_server {
-            return None;
-        }
-        if self.loading || self.question_refresh_in_flight_epoch.is_some() {
-            self.pending_question_refresh = true;
-            return None;
-        }
-        let epoch = self.bump_epoch(&pid);
-        self.question_refresh_in_flight_epoch = Some(epoch);
-        Some((pid, self.project_generation, epoch))
-    }
-
     pub fn take_pending_question_refresh(
         &mut self,
         connected: bool,
@@ -561,7 +556,11 @@ impl SwarmBatchesState {
         if trimmed.is_empty() {
             return;
         }
-        if self.batches.iter().any(|b| b.batch_id == trimmed) {
+        if self
+            .batches
+            .iter()
+            .any(|b| b.batch_id == trimmed && b.state.is_visible_in_review())
+        {
             self.selected_batch_id = Some(trimmed.to_string());
         }
     }
@@ -577,6 +576,9 @@ impl SwarmBatchesState {
         let Some(batch) = self.batches.iter().find(|b| b.batch_id == batch_id) else {
             return false;
         };
+        if !allows_batch_retry(batch.state) {
+            return false;
+        }
         let Some(slice) = batch
             .slices
             .iter()
@@ -596,6 +598,9 @@ impl SwarmBatchesState {
     }
 
     pub fn selected_retry_refs_for(&self, batch: &SwarmBatchDetail) -> Vec<String> {
+        if !allows_batch_retry(batch.state) {
+            return Vec::new();
+        }
         let Some(project_id) = self.active_project_id.as_deref() else {
             return Vec::new();
         };
@@ -729,10 +734,22 @@ impl SwarmBatchesState {
                 self.ensure_valid_selected_batch();
             }
             Err(err) => {
-                if is_unsupported_error(&err) {
-                    self.unsupported_server = true;
+                if is_detail_not_found_error(&err) {
+                    self.batches.retain(|existing| existing.batch_id != batch_id);
+                    let key = batch_selection_key(project_id, batch_id);
+                    self.selected_retry_refs_by_key.remove(&key);
+                    self.ensure_valid_selected_batch();
+                    self.action_notice = Some(SwarmActionNotice {
+                        message: "요청한 작업 묶음을 찾을 수 없어요. 최신 목록을 확인해 주세요."
+                            .to_string(),
+                        is_error: true,
+                    });
+                } else {
+                    if is_detail_unsupported_error(&err) {
+                        self.unsupported_server = true;
+                    }
+                    self.load_error = Some(format_swarm_error_ko(&err));
                 }
-                self.load_error = Some(format_swarm_error_ko(&err));
             }
         }
         true
@@ -864,12 +881,12 @@ impl SwarmBatchesState {
         generation: u64,
         result: Result<SwarmBatchDecisionResponse, DeskError>,
     ) -> Option<(String, u64, u64)> {
-        self.in_flight_batches.remove(batch_id);
         if self.active_project_id.as_deref() != Some(project_id)
             || generation != self.project_generation
         {
             return None;
         }
+        self.in_flight_batches.remove(batch_id);
         match result {
             Ok(resp) => {
                 let started_count = resp
@@ -923,10 +940,7 @@ impl SwarmBatchesState {
             .iter()
             .find(|b| b.batch_id == batch_id)
             .ok_or("대상 묶음을 찾을 수 없어요.")?;
-        if matches!(
-            batch.state,
-            SwarmBatchState::Proposed | SwarmBatchState::Rejected | SwarmBatchState::Unknown
-        ) {
+        if !allows_batch_retry(batch.state) {
             return Err("현재 상태에서는 재시도할 수 없어요.");
         }
         let requested_refs = match explicit_refs {
@@ -975,12 +989,12 @@ impl SwarmBatchesState {
         generation: u64,
         result: Result<SwarmBatchRetryResponse, DeskError>,
     ) -> Option<(String, u64, u64)> {
-        self.in_flight_batches.remove(batch_id);
         if self.active_project_id.as_deref() != Some(project_id)
             || generation != self.project_generation
         {
             return None;
         }
+        self.in_flight_batches.remove(batch_id);
         match result {
             Ok(resp) => {
                 let summary = format!(
@@ -1014,7 +1028,7 @@ impl SwarmBatchesState {
         self.begin_refresh_active()
     }
 
-    fn has_trusted_batch_snapshot(&self) -> bool {
+    pub(crate) fn has_trusted_batch_snapshot(&self) -> bool {
         !self.unsupported_server
             && !self.loading
             && self.load_error.is_none()
@@ -1171,6 +1185,10 @@ impl SwarmBatchesState {
         for batch in &self.batches {
             let key = batch_selection_key(project_id, &batch.batch_id);
             if let Some(selected) = self.selected_retry_refs_by_key.get_mut(&key) {
+                if !allows_batch_retry(batch.state) {
+                    selected.clear();
+                    continue;
+                }
                 let eligible: BTreeSet<&str> = batch
                     .slices
                     .iter()
@@ -1192,7 +1210,12 @@ impl SwarmBatchesState {
             self.selected_batch_id = self
                 .batches
                 .iter()
-                .find(|b| b.state.is_visible_in_review())
+                .find(|b| b.state.is_visible_in_review() && b.state != SwarmBatchState::Completed)
+                .or_else(|| {
+                    self.batches
+                        .iter()
+                        .find(|b| b.state == SwarmBatchState::Completed)
+                })
                 .map(|b| b.batch_id.clone());
         }
     }
@@ -1426,27 +1449,6 @@ fn resolve_batch_decisions(
     (resolved_by_ref, unlinked_open_project_questions)
 }
 
-pub fn resolve_slice_questions(
-    project_id: &str,
-    batch: &SwarmBatchDetail,
-    inbox: &[InboxItem],
-) -> (BTreeMap<String, Vec<LinkedSliceQuestion>>, usize) {
-    let (resolved_by_ref, unlinked) = resolve_batch_decisions(project_id, batch, inbox);
-    let linked_by_ref = resolved_by_ref
-        .into_iter()
-        .map(|(slice_ref, entries)| {
-            (
-                slice_ref,
-                entries
-                    .into_iter()
-                    .map(|entry| LinkedSliceQuestion { meta: entry.meta })
-                    .collect(),
-            )
-        })
-        .collect();
-    (linked_by_ref, unlinked)
-}
-
 fn resolve_visible_batches_decisions(
     project_id: &str,
     batches: &[&SwarmBatchDetail],
@@ -1652,24 +1654,6 @@ fn build_withheld_reason(batch: &SwarmBatchDetail) -> Option<String> {
     None
 }
 
-pub fn build_batch_presentation(
-    project_id: &str,
-    batch: &SwarmBatchDetail,
-    inbox: &[InboxItem],
-    selected_retry_refs: &[String],
-    can_act: bool,
-) -> SwarmBatchPresentation {
-    let (linked_map, unlinked_open_project_questions) =
-        resolve_slice_questions(project_id, batch, inbox);
-    build_batch_presentation_with_resolved(
-        batch,
-        linked_map,
-        unlinked_open_project_questions,
-        selected_retry_refs,
-        can_act,
-    )
-}
-
 fn build_batch_presentation_with_resolved(
     batch: &SwarmBatchDetail,
     linked_map: BTreeMap<String, Vec<LinkedSliceQuestion>>,
@@ -1679,6 +1663,7 @@ fn build_batch_presentation_with_resolved(
 ) -> SwarmBatchPresentation {
     let selected_set: BTreeSet<&str> = selected_retry_refs.iter().map(String::as_str).collect();
     let is_proposed = batch.state == SwarmBatchState::Proposed;
+    let allows_retry = allows_batch_retry(batch.state);
 
     let mut any_waiting_question = false;
     let mut any_running = false;
@@ -1721,7 +1706,7 @@ fn build_batch_presentation_with_resolved(
             .filter(|t| !t.is_empty())
             .unwrap_or(slice.slice_ref.as_str())
             .to_string();
-        let retryable = !is_proposed && slice.is_retry_eligible();
+        let retryable = allows_retry && slice.is_retry_eligible();
         slices.push(SwarmSlicePresentation {
             slice_ref: slice.slice_ref.clone(),
             slice_id: slice.slice_id.clone(),
@@ -1769,6 +1754,13 @@ fn build_batch_presentation_with_resolved(
         batch.state
     };
 
+    let integration_ready = !is_proposed
+        && completion_withheld_reason.is_none()
+        && !any_waiting_question
+        && !any_running
+        && !any_failed_or_unknown
+        && batch.integration.as_ref().is_some_and(|i| i.ready);
+
     let (title, badge) = match effective_state {
         SwarmBatchState::Proposed => (
             "제안된 작업 묶음 검토",
@@ -1810,14 +1802,27 @@ fn build_batch_presentation_with_resolved(
                 tone: StatusTone::Refusal,
             },
         ),
-        SwarmBatchState::Completed => (
-            "묶음 통합 준비 완료",
-            SwarmBadgePresentation {
-                glyph: "✓",
-                label: "통합 가능",
-                tone: StatusTone::Done,
-            },
-        ),
+        SwarmBatchState::Completed => {
+            if integration_ready {
+                (
+                    "묶음 통합 준비 완료",
+                    SwarmBadgePresentation {
+                        glyph: "✓",
+                        label: "통합 가능",
+                        tone: StatusTone::Done,
+                    },
+                )
+            } else {
+                (
+                    "개별 실행 완료 · 통합 미확정",
+                    SwarmBadgePresentation {
+                        glyph: "✓",
+                        label: "통합 미확정",
+                        tone: StatusTone::Needs,
+                    },
+                )
+            }
+        }
         SwarmBatchState::Rejected => (
             "거절된 작업 묶음",
             SwarmBadgePresentation {
@@ -1836,12 +1841,6 @@ fn build_batch_presentation_with_resolved(
         ),
     };
 
-    let integration_ready = !is_proposed
-        && completion_withheld_reason.is_none()
-        && !any_waiting_question
-        && !any_running
-        && !any_failed_or_unknown
-        && batch.integration.as_ref().is_some_and(|i| i.ready);
     let (integration_label, integration_tone) = if is_proposed {
         ("승인 전 · 실행 0회", StatusTone::Idle)
     } else if completion_withheld_reason.is_some() {
@@ -1852,16 +1851,18 @@ fn build_batch_presentation_with_resolved(
         ("답변 대기 중 · 통합 대기", StatusTone::Needs)
     } else if any_failed_or_unknown {
         ("실패·미확정 조각 있음 · 통합 불가", StatusTone::Failed)
+    } else if effective_state == SwarmBatchState::Completed {
+        ("개별 실행 완료 · 통합 미확정", StatusTone::Needs)
     } else {
         ("개별 작업 진행 중 · 통합 대기", StatusTone::Running)
     };
 
     let all_tasks_present =
         !batch.slices.is_empty() && batch.slices.iter().all(SwarmBatchSliceDetail::has_non_empty_task);
-    let bulk_retry_refs = if is_proposed {
-        Vec::new()
-    } else {
+    let bulk_retry_refs = if allows_retry {
         batch.known_failed_retry_refs()
+    } else {
+        Vec::new()
     };
 
     SwarmBatchPresentation {
@@ -1880,7 +1881,11 @@ fn build_batch_presentation_with_resolved(
         unknown_count: batch.unknown_slice_count(),
         excluded_cancelled_count: batch.excluded_cancelled_count(),
         bulk_retry_refs,
-        selected_retry_refs: selected_retry_refs.to_vec(),
+        selected_retry_refs: if allows_retry {
+            selected_retry_refs.to_vec()
+        } else {
+            Vec::new()
+        },
         slices,
         unlinked_open_project_questions,
     }
@@ -1902,6 +1907,28 @@ mod tests {
             can_start_work: true,
             bots_estop: false,
         }
+    }
+
+    fn present_single_batch(
+        project_id: &str,
+        batch: SwarmBatchDetail,
+        inbox: &[InboxItem],
+    ) -> SwarmBatchPresentation {
+        let mut state = SwarmBatchesState::default();
+        let (pid, project_gen, epoch) = state
+            .select_project(Some(project_id.to_string()))
+            .expect("select project");
+        assert!(state.apply_list_result(
+            &pid,
+            project_gen,
+            epoch,
+            Ok(SwarmBatchListResponse {
+                batches: vec![batch],
+            }),
+        ));
+        let mut presentations = state.present_visible_batches(inbox, normal_guard());
+        assert_eq!(presentations.len(), 1);
+        presentations.pop().expect("single presentation")
     }
 
     fn make_slice(
@@ -2311,7 +2338,7 @@ mod tests {
 
         let inbox = vec![af_choice.clone(), af_text.clone(), ordinary_unlinked];
 
-        let pres = build_batch_presentation("proj-1", &batch, &inbox, &[], true);
+        let pres = present_single_batch("proj-1", batch, &inbox);
         assert_ne!(pres.state, SwarmBatchState::Completed);
         assert!(!pres.integration_ready);
         assert_eq!(pres.slices[0].badge.label, "완료");
@@ -2358,13 +2385,7 @@ mod tests {
             failed_slice_ids: Vec::new(),
             unknown_slice_ids: Vec::new(),
         });
-        let downgraded = build_batch_presentation(
-            "proj-1",
-            &prematurely_completed,
-            &inbox,
-            &[],
-            true,
-        );
+        let downgraded = present_single_batch("proj-1", prematurely_completed, &inbox);
         assert_eq!(downgraded.state, SwarmBatchState::Active);
         assert!(!downgraded.integration_ready);
         assert_eq!(downgraded.badge.label, "답변 대기");
@@ -2590,9 +2611,9 @@ mod tests {
             approval_af,
         ];
 
-        let (linked, unlinked) = resolve_slice_questions("proj-1", &batch, &inbox);
-        assert!(linked.is_empty());
-        assert_eq!(unlinked, 15);
+        let pres = present_single_batch("proj-1", batch.clone(), &inbox);
+        assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
+        assert_eq!(pres.unlinked_open_project_questions, 15);
 
         let valid_af = make_af_choice_decision(
             "proj-1",
@@ -2607,78 +2628,77 @@ mod tests {
 
         let mut dup_slice_run_batch = sample_three_slice_active_batch();
         dup_slice_run_batch.slices[1].af_run_id = Some("run-cfg".to_string());
-        let (dup_slice_linked, dup_slice_unlinked) = resolve_slice_questions(
-            "proj-1",
-            &dup_slice_run_batch,
-            std::slice::from_ref(&valid_af),
+        let dup_slice_pres =
+            present_single_batch("proj-1", dup_slice_run_batch, std::slice::from_ref(&valid_af));
+        assert!(
+            dup_slice_pres
+                .slices
+                .iter()
+                .all(|s| s.linked_questions.is_empty())
         );
-        assert!(dup_slice_linked.is_empty());
-        assert_eq!(dup_slice_unlinked, 1);
+        assert_eq!(dup_slice_pres.unlinked_open_project_questions, 1);
 
         let mut dup_done_and_running_run = sample_three_slice_active_batch();
         dup_done_and_running_run.slices[0].af_run_id = Some("run-cfg".to_string());
-        let (linked, unlinked) = resolve_slice_questions(
+        let pres = present_single_batch(
             "proj-1",
-            &dup_done_and_running_run,
+            dup_done_and_running_run,
             std::slice::from_ref(&valid_af),
         );
-        assert!(linked.is_empty());
-        assert_eq!(unlinked, 1);
+        assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
+        assert_eq!(pres.unlinked_open_project_questions, 1);
 
         let mut dup_slice_id_batch = sample_three_slice_active_batch();
         dup_slice_id_batch.slices[1].slice_id = dup_slice_id_batch.slices[2].slice_id.clone();
-        let (linked, unlinked) = resolve_slice_questions(
-            "proj-1",
-            &dup_slice_id_batch,
-            std::slice::from_ref(&valid_af),
-        );
-        assert!(linked.is_empty());
-        assert_eq!(unlinked, 1);
+        let pres =
+            present_single_batch("proj-1", dup_slice_id_batch, std::slice::from_ref(&valid_af));
+        assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
+        assert_eq!(pres.unlinked_open_project_questions, 1);
 
         let mut completed_at_batch = sample_three_slice_active_batch();
         completed_at_batch.slices[2].completed_at = Some("2026-12-21T01:00:00Z".to_string());
-        let (linked, unlinked) = resolve_slice_questions(
-            "proj-1",
-            &completed_at_batch,
-            std::slice::from_ref(&valid_af),
-        );
-        assert!(linked.is_empty());
-        assert_eq!(unlinked, 1);
+        let pres =
+            present_single_batch("proj-1", completed_at_batch, std::slice::from_ref(&valid_af));
+        assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
+        assert_eq!(pres.unlinked_open_project_questions, 1);
 
         let mut unstarted_slice_batch = sample_three_slice_active_batch();
         unstarted_slice_batch.slices[2].attempt_count = 0;
-        let (linked, unlinked) = resolve_slice_questions(
+        let pres = present_single_batch(
             "proj-1",
-            &unstarted_slice_batch,
+            unstarted_slice_batch,
             std::slice::from_ref(&valid_af),
         );
-        assert!(linked.is_empty());
-        assert_eq!(unlinked, 1);
+        assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
+        assert_eq!(pres.unlinked_open_project_questions, 1);
 
         let mut unsubmitted_slice_batch = sample_three_slice_active_batch();
         unsubmitted_slice_batch.slices[2].state = "unknown".to_string();
-        let (linked, unlinked) = resolve_slice_questions(
+        let pres = present_single_batch(
             "proj-1",
-            &unsubmitted_slice_batch,
+            unsubmitted_slice_batch,
             std::slice::from_ref(&valid_af),
         );
-        assert!(linked.is_empty());
-        assert_eq!(unlinked, 1);
+        assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
+        assert_eq!(pres.unlinked_open_project_questions, 1);
 
         let mut unapproved_batch = sample_three_slice_active_batch();
         unapproved_batch.state = SwarmBatchState::Proposed;
-        let (linked, unlinked) = resolve_slice_questions(
-            "proj-1",
-            &unapproved_batch,
-            std::slice::from_ref(&valid_af),
-        );
-        assert!(linked.is_empty());
-        assert_eq!(unlinked, 1);
+        let pres =
+            present_single_batch("proj-1", unapproved_batch, std::slice::from_ref(&valid_af));
+        assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
+        assert_eq!(pres.unlinked_open_project_questions, 1);
 
-        let (bad_proj_linked, bad_proj_unlinked) =
-            resolve_slice_questions(" proj-1 ", &batch, &[]);
-        assert!(bad_proj_linked.is_empty());
-        assert_eq!(bad_proj_unlinked, 0);
+        let bad_proj_pres =
+            present_single_batch("proj 1", batch.clone(), std::slice::from_ref(&valid_af));
+        assert!(
+            bad_proj_pres
+                .slices
+                .iter()
+                .all(|s| s.linked_questions.is_empty())
+        );
+        assert_eq!(bad_proj_pres.unlinked_open_project_questions, 0);
+        assert!(resolve_visible_batches_decisions(" proj-1 ", &[&batch], &[]).is_empty());
     }
 
     #[test]
@@ -3016,10 +3036,24 @@ mod tests {
                 .is_none()
         );
 
-        let (_, _, e3) = state
-            .note_question_decision_settled("run-cfg", &d1.action_key, true, true)
-            .expect("decision triggers refresh");
+        assert!(state.has_trusted_question_proof(
+            &[q1.clone(), q2.clone()],
+            "run-cfg",
+            &d1.action_key
+        ));
+        let (r3_pid, r3_gen, e3) = state
+            .begin_refresh_active()
+            .expect("decision triggers active refresh");
+        assert_eq!(r3_pid, "proj-1");
+        assert_eq!(r3_gen, project_gen);
         assert!(e3 > e2);
+        assert!(state.is_loading());
+        assert!(state.can_mutate(normal_guard()).is_err());
+        assert!(!state.has_trusted_question_proof(
+            &[q1.clone(), q2.clone()],
+            "run-cfg",
+            &d1.action_key
+        ));
         assert!(
             state
                 .sync_open_questions(std::slice::from_ref(&q2), true)
@@ -3032,5 +3066,660 @@ mod tests {
             Err(DeskError::Transport("offline".to_string()))
         ));
         assert!(state.take_pending_question_refresh(true).is_none());
+    }
+
+    #[test]
+    fn completed_batches_remain_visible_without_hiding_active_and_block_mutations() {
+        let mut state = SwarmBatchesState::default();
+        let (pid, project_gen, e1) = state.select_project(Some("proj-1".into())).unwrap();
+
+        let completed_batch = SwarmBatchDetail {
+            batch_id: "plan-done".into(),
+            plan_sha: "sha-done".into(),
+            state: SwarmBatchState::Completed,
+            base_oid: "oid".into(),
+            board_available: Some(true),
+            approved_at: Some("2026-12-21T00:00:00Z".into()),
+            consumed_at: Some("2026-12-21T00:00:00Z".into()),
+            created_at: None,
+            updated_at: None,
+            slices: vec![
+                make_slice(
+                    "s1",
+                    "sl-done-1",
+                    SwarmBatchSliceStatus::Done,
+                    "완료 조각",
+                    "src/auth/**",
+                    Some("run-done-1"),
+                    false,
+                ),
+                make_slice(
+                    "s2",
+                    "sl-done-2",
+                    SwarmBatchSliceStatus::Failed,
+                    "완료 묶음 내 실패 플래그 조각",
+                    "src/api/**",
+                    Some("run-done-2"),
+                    true,
+                ),
+            ],
+            scope: None,
+            integration: Some(SwarmBatchIntegration {
+                ready: true,
+                completion_withheld: false,
+                included_slice_ids: vec!["sl-done-1".into()],
+                excluded_cancelled_slice_ids: Vec::new(),
+                running_slice_ids: Vec::new(),
+                failed_slice_ids: Vec::new(),
+                unknown_slice_ids: Vec::new(),
+            }),
+        };
+        let active_batch = sample_three_slice_active_batch();
+        let mut rejected_batch = sample_three_slice_active_batch();
+        rejected_batch.batch_id = "plan-rejected".into();
+        rejected_batch.state = SwarmBatchState::Rejected;
+
+        assert!(state.apply_list_result(
+            &pid,
+            project_gen,
+            e1,
+            Ok(SwarmBatchListResponse {
+                batches: vec![
+                    completed_batch.clone(),
+                    active_batch.clone(),
+                    rejected_batch,
+                ],
+            })
+        ));
+        assert!(state.has_trusted_batch_snapshot());
+
+        let visible_ids: Vec<&str> = state
+            .visible_batches()
+            .iter()
+            .map(|b| b.batch_id.as_str())
+            .collect();
+        assert_eq!(visible_ids, vec!["plan-3", "plan-done"]);
+        assert_eq!(state.selected_batch_id(), Some("plan-3"));
+
+        assert!(!state.toggle_retry_slice_ref("plan-done", "s2"));
+        assert!(state.selected_retry_refs_for(&completed_batch).is_empty());
+        assert!(
+            state
+                .begin_retry("plan-done", Some(vec!["s2".into()]), normal_guard())
+                .is_err()
+        );
+        assert!(
+            state
+                .begin_decision(
+                    "plan-done",
+                    "sha-done",
+                    SwarmBatchDecisionAction::Approve,
+                    normal_guard(),
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .begin_decision(
+                    "plan-done",
+                    "sha-done",
+                    SwarmBatchDecisionAction::Reject,
+                    normal_guard(),
+                )
+                .is_err()
+        );
+
+        state.select_batch("plan-done");
+        assert_eq!(state.selected_batch_id(), Some("plan-done"));
+        let (_, _, e2) = state.begin_refresh_active().expect("refresh");
+        assert!(state.apply_list_result(
+            &pid,
+            project_gen,
+            e2,
+            Ok(SwarmBatchListResponse {
+                batches: vec![completed_batch.clone(), active_batch],
+            })
+        ));
+        assert_eq!(state.selected_batch_id(), Some("plan-done"));
+
+        let presentations = state.present_visible_batches(&[], normal_guard());
+        let done_pres = presentations
+            .iter()
+            .find(|p| p.batch_id == "plan-done")
+            .expect("completed presentation visible");
+        assert!(!done_pres.can_approve);
+        assert!(!done_pres.can_reject);
+        assert!(done_pres.bulk_retry_refs.is_empty());
+        assert!(done_pres.selected_retry_refs.is_empty());
+        assert!(done_pres.slices.iter().all(|s| !s.retryable && !s.selected_for_retry));
+
+        let mut completed_only = SwarmBatchesState::default();
+        let (pid2, gen2, ep2) = completed_only.select_project(Some("proj-1".into())).unwrap();
+        assert!(completed_only.apply_list_result(
+            &pid2,
+            gen2,
+            ep2,
+            Ok(SwarmBatchListResponse {
+                batches: vec![completed_batch],
+            })
+        ));
+        assert_eq!(completed_only.selected_batch_id(), Some("plan-done"));
+    }
+
+    #[test]
+    fn completed_batch_distinguishes_integration_ready_run_done_only_and_withheld() {
+        let done_slices = vec![
+            make_slice(
+                "s1",
+                "sl-1",
+                SwarmBatchSliceStatus::Done,
+                "인증 모듈 수정",
+                "src/auth/**",
+                Some("run-1"),
+                false,
+            ),
+            make_slice(
+                "s2",
+                "sl-2",
+                SwarmBatchSliceStatus::Cancelled,
+                "취소된 작업",
+                "src/cancel/**",
+                None,
+                false,
+            ),
+        ];
+
+        let ready_batch = SwarmBatchDetail {
+            batch_id: "plan-ready".into(),
+            plan_sha: "sha-ready".into(),
+            state: SwarmBatchState::Completed,
+            base_oid: "oid".into(),
+            board_available: Some(true),
+            approved_at: Some("2026-12-21T00:00:00Z".into()),
+            consumed_at: Some("2026-12-21T00:00:00Z".into()),
+            created_at: None,
+            updated_at: None,
+            slices: done_slices.clone(),
+            scope: Some(SwarmBatchScope {
+                conflicts: Vec::new(),
+                scope_drift: Vec::new(),
+                completion_withheld: false,
+                degraded: None,
+            }),
+            integration: Some(SwarmBatchIntegration {
+                ready: true,
+                completion_withheld: false,
+                included_slice_ids: vec!["sl-1".into()],
+                excluded_cancelled_slice_ids: vec!["sl-2".into()],
+                running_slice_ids: Vec::new(),
+                failed_slice_ids: Vec::new(),
+                unknown_slice_ids: Vec::new(),
+            }),
+        };
+
+        let stale_af_question = make_af_choice_decision(
+            "proj-1",
+            "card-1",
+            0,
+            "run-1",
+            "dec-done",
+            "완료 조각 질문",
+            "유지할까요?",
+            &["유지", "변경"],
+        );
+        let mut ready_state = SwarmBatchesState::default();
+        let (ready_pid, ready_gen, ready_epoch) = ready_state
+            .select_project(Some("proj-1".into()))
+            .expect("select ready project");
+        assert!(ready_state.apply_list_result(
+            &ready_pid,
+            ready_gen,
+            ready_epoch,
+            Ok(SwarmBatchListResponse {
+                batches: vec![ready_batch.clone()],
+            }),
+        ));
+        assert!(!ready_state.toggle_retry_slice_ref("plan-ready", "s1"));
+        let mut ready_presentations = ready_state
+            .present_visible_batches(std::slice::from_ref(&stale_af_question), normal_guard());
+        assert_eq!(ready_presentations.len(), 1);
+        let ready_pres = ready_presentations.pop().expect("ready presentation");
+        assert_eq!(ready_pres.state, SwarmBatchState::Completed);
+        assert!(ready_pres.integration_ready);
+        assert_eq!(ready_pres.badge.label, "통합 가능");
+        assert_eq!(ready_pres.integration_label, "통합 가능");
+        assert!(ready_pres.completion_withheld_reason.is_none());
+        assert_eq!(ready_pres.excluded_cancelled_count, 1);
+        assert!(ready_pres.selected_retry_refs.is_empty());
+        assert!(ready_pres.slices[0].linked_questions.is_empty());
+        assert_eq!(ready_pres.unlinked_open_project_questions, 1);
+
+        let mut run_done_not_ready = ready_batch.clone();
+        run_done_not_ready.batch_id = "plan-not-ready".into();
+        run_done_not_ready.integration = Some(SwarmBatchIntegration {
+            ready: false,
+            completion_withheld: false,
+            included_slice_ids: vec!["sl-1".into()],
+            excluded_cancelled_slice_ids: vec!["sl-2".into()],
+            running_slice_ids: Vec::new(),
+            failed_slice_ids: Vec::new(),
+            unknown_slice_ids: Vec::new(),
+        });
+        let not_ready_pres = present_single_batch("proj-1", run_done_not_ready, &[]);
+        assert_eq!(not_ready_pres.state, SwarmBatchState::Completed);
+        assert!(!not_ready_pres.integration_ready);
+        assert_ne!(not_ready_pres.badge.label, "통합 가능");
+        assert_ne!(not_ready_pres.integration_label, "통합 가능");
+        assert!(not_ready_pres.completion_withheld_reason.is_none());
+
+        let mut withheld_batch = ready_batch;
+        withheld_batch.batch_id = "plan-withheld".into();
+        withheld_batch.scope = Some(SwarmBatchScope {
+            conflicts: vec![json!({"path": "src/shared.rs"})],
+            scope_drift: Vec::new(),
+            completion_withheld: true,
+            degraded: None,
+        });
+        withheld_batch.integration = Some(SwarmBatchIntegration {
+            ready: false,
+            completion_withheld: true,
+            included_slice_ids: Vec::new(),
+            excluded_cancelled_slice_ids: vec!["sl-2".into()],
+            running_slice_ids: Vec::new(),
+            failed_slice_ids: Vec::new(),
+            unknown_slice_ids: Vec::new(),
+        });
+        let withheld_pres = present_single_batch("proj-1", withheld_batch, &[]);
+        assert_eq!(withheld_pres.state, SwarmBatchState::Conflict);
+        assert!(!withheld_pres.integration_ready);
+        assert_eq!(withheld_pres.badge.label, "통합 보류");
+        assert_eq!(withheld_pres.integration_label, "통합 보류");
+        assert!(withheld_pres.completion_withheld_reason.is_some());
+    }
+
+    #[test]
+    fn detail_404_keeps_unrelated_batches_and_permissions_usable_unlike_list_404() {
+        let mut state = SwarmBatchesState::default();
+        let (pid, project_gen, e1) = state.select_project(Some("proj-1".into())).unwrap();
+
+        let proposed_a = SwarmBatchDetail {
+            batch_id: "plan-a".into(),
+            plan_sha: "sha-a".into(),
+            state: SwarmBatchState::Proposed,
+            base_oid: "oid".into(),
+            board_available: Some(true),
+            approved_at: None,
+            consumed_at: None,
+            created_at: None,
+            updated_at: None,
+            slices: vec![make_slice(
+                "s1",
+                "sl-a1",
+                SwarmBatchSliceStatus::Proposed,
+                "계획 A 작업",
+                "src/a/**",
+                None,
+                false,
+            )],
+            scope: None,
+            integration: None,
+        };
+        let mut active_b = sample_three_slice_active_batch();
+        active_b.batch_id = "plan-b".into();
+        let af_b = make_af_choice_decision(
+            "proj-1",
+            "card-3",
+            0,
+            "run-cfg",
+            "dec-b",
+            "설정 변경",
+            "유지할까요?",
+            &["유지", "변경"],
+        );
+        let dec_b = SwarmDecision::from_inbox(&af_b).expect("dec_b");
+        let inbox = vec![af_b];
+
+        assert!(state.apply_list_result(
+            &pid,
+            project_gen,
+            e1,
+            Ok(SwarmBatchListResponse {
+                batches: vec![proposed_a, active_b],
+            })
+        ));
+        assert!(state.has_trusted_batch_snapshot());
+        assert!(state.can_mutate(normal_guard()).is_ok());
+        assert!(state.has_trusted_question_proof(&inbox, "run-cfg", &dec_b.action_key));
+
+        assert!(state.apply_detail_result(
+            &pid,
+            "plan-missing",
+            project_gen,
+            e1,
+            Err(DeskError::HttpStatus {
+                status: 404,
+                message: "{\"error\":{\"code\":\"batch_not_found\"}}".to_string(),
+            })
+        ));
+        assert!(!state.is_unsupported_server());
+        assert!(state.load_error().is_none());
+        assert!(state.has_trusted_batch_snapshot());
+        assert!(state.can_mutate(normal_guard()).is_ok());
+        assert!(state.action_notice().is_some_and(|n| n.is_error));
+        assert_eq!(state.visible_batches().len(), 2);
+        assert!(state.has_trusted_question_proof(&inbox, "run-cfg", &dec_b.action_key));
+
+        let approve_req = state
+            .begin_decision(
+                "plan-a",
+                "sha-a",
+                SwarmBatchDecisionAction::Approve,
+                normal_guard(),
+            )
+            .expect("unrelated batch decision still allowed after detail 404");
+        assert_eq!(approve_req.batch_id, "plan-a");
+        let _ = state.finish_decision(
+            &pid,
+            "plan-a",
+            SwarmBatchDecisionAction::Approve,
+            project_gen,
+            Err(DeskError::HttpStatus {
+                status: 409,
+                message: "{\"code\":\"plan_already_consumed\"}".to_string(),
+            }),
+        );
+        let (_, _, e2) = state.begin_refresh_active().expect("refresh after finish");
+        assert!(state.apply_list_result(
+            &pid,
+            project_gen,
+            e2,
+            Ok(SwarmBatchListResponse {
+                batches: vec![
+                    SwarmBatchDetail {
+                        batch_id: "plan-a".into(),
+                        plan_sha: "sha-a".into(),
+                        state: SwarmBatchState::Proposed,
+                        base_oid: "oid".into(),
+                        board_available: Some(true),
+                        approved_at: None,
+                        consumed_at: None,
+                        created_at: None,
+                        updated_at: None,
+                        slices: vec![make_slice(
+                            "s1",
+                            "sl-a1",
+                            SwarmBatchSliceStatus::Proposed,
+                            "계획 A 작업",
+                            "src/a/**",
+                            None,
+                            false,
+                        )],
+                        scope: None,
+                        integration: None,
+                    },
+                    {
+                        let mut b = sample_three_slice_active_batch();
+                        b.batch_id = "plan-b".into();
+                        b
+                    },
+                ],
+            })
+        ));
+
+        state.select_batch("plan-a");
+        assert!(state.apply_detail_result(
+            &pid,
+            "plan-a",
+            project_gen,
+            e2,
+            Err(DeskError::HttpStatus {
+                status: 404,
+                message: "not found".to_string(),
+            })
+        ));
+        assert!(!state.is_unsupported_server());
+        assert!(state.load_error().is_none());
+        assert!(state.has_trusted_batch_snapshot());
+        assert!(state.can_mutate(normal_guard()).is_ok());
+        assert_eq!(state.selected_batch_id(), Some("plan-b"));
+        assert_eq!(state.visible_batches().len(), 1);
+        assert!(state.has_trusted_question_proof(&inbox, "run-cfg", &dec_b.action_key));
+
+        assert!(state.apply_detail_result(
+            &pid,
+            "plan-b",
+            project_gen,
+            e2,
+            Err(DeskError::HttpStatus {
+                status: 501,
+                message: "not implemented".to_string(),
+            })
+        ));
+        assert!(state.is_unsupported_server());
+        assert!(state.load_error().is_some());
+        assert!(!state.has_trusted_batch_snapshot());
+        assert!(state.can_mutate(normal_guard()).is_err());
+
+        let mut list_404_state = SwarmBatchesState::default();
+        let (pid2, gen2, ep2) = list_404_state.select_project(Some("proj-1".into())).unwrap();
+        assert!(list_404_state.apply_list_result(
+            &pid2,
+            gen2,
+            ep2,
+            Err(DeskError::HttpStatus {
+                status: 404,
+                message: "not found".to_string(),
+            })
+        ));
+        assert!(list_404_state.is_unsupported_server());
+        assert!(list_404_state.batches().is_empty());
+        assert!(list_404_state.load_error().is_some());
+        assert!(!list_404_state.has_trusted_batch_snapshot());
+        assert!(list_404_state.can_mutate(normal_guard()).is_err());
+    }
+
+    #[test]
+    fn delayed_decision_from_previous_generation_retains_active_lock() {
+        let mut state = SwarmBatchesState::default();
+        let proposed_batch = SwarmBatchDetail {
+            batch_id: "plan-shared".into(),
+            plan_sha: "sha-1".into(),
+            state: SwarmBatchState::Proposed,
+            base_oid: "oid".into(),
+            board_available: Some(true),
+            approved_at: None,
+            consumed_at: None,
+            created_at: None,
+            updated_at: None,
+            slices: vec![make_slice(
+                "s1",
+                "sl-1",
+                SwarmBatchSliceStatus::Proposed,
+                "작업 A",
+                "src/a/**",
+                None,
+                false,
+            )],
+            scope: None,
+            integration: None,
+        };
+
+        let (p1, g1, e1) = state.select_project(Some("proj-a".into())).unwrap();
+        assert!(state.apply_list_result(
+            &p1,
+            g1,
+            e1,
+            Ok(SwarmBatchListResponse {
+                batches: vec![proposed_batch.clone()],
+            })
+        ));
+        let req1 = state
+            .begin_decision(
+                "plan-shared",
+                "sha-1",
+                SwarmBatchDecisionAction::Approve,
+                normal_guard(),
+            )
+            .expect("start generation 1 decision");
+        assert_eq!(req1.generation, g1);
+        assert!(state.has_in_flight());
+
+        let (_, g2, _) = state.select_project(Some("proj-b".into())).unwrap();
+        let (p3, g3, e3) = state.select_project(Some("proj-a".into())).unwrap();
+        assert_ne!(g1, g2);
+        assert_ne!(g2, g3);
+        assert_ne!(g1, g3);
+        assert!(state.apply_list_result(
+            &p3,
+            g3,
+            e3,
+            Ok(SwarmBatchListResponse {
+                batches: vec![proposed_batch],
+            })
+        ));
+
+        let req3 = state
+            .begin_decision(
+                "plan-shared",
+                "sha-1",
+                SwarmBatchDecisionAction::Approve,
+                normal_guard(),
+            )
+            .expect("start generation 3 decision");
+        assert_eq!(req3.generation, g3);
+        assert!(state.has_in_flight());
+
+        assert!(
+            state
+                .finish_decision(
+                    &req1.project_id,
+                    &req1.batch_id,
+                    req1.action,
+                    req1.generation,
+                    Ok(SwarmBatchDecisionResponse::default()),
+                )
+                .is_none()
+        );
+        assert!(state.has_in_flight());
+        assert!(state.can_mutate(normal_guard()).is_err());
+        assert!(
+            state
+                .begin_decision(
+                    "plan-shared",
+                    "sha-1",
+                    SwarmBatchDecisionAction::Approve,
+                    normal_guard(),
+                )
+                .is_err()
+        );
+        assert!(state.action_notice().is_none());
+
+        let refresh = state
+            .finish_decision(
+                &req3.project_id,
+                &req3.batch_id,
+                req3.action,
+                req3.generation,
+                Ok(SwarmBatchDecisionResponse::default()),
+            )
+            .expect("generation 3 decision finishes and triggers refresh");
+        assert_eq!(refresh.0, "proj-a");
+        assert_eq!(refresh.1, g3);
+        assert!(!state.has_in_flight());
+        assert!(state.action_notice().is_some_and(|n| !n.is_error));
+    }
+
+    #[test]
+    fn delayed_retry_from_previous_generation_retains_active_lock() {
+        let mut state = SwarmBatchesState::default();
+        let retry_batch = SwarmBatchDetail {
+            batch_id: "plan-shared".into(),
+            plan_sha: "sha-1".into(),
+            state: SwarmBatchState::PartialFailure,
+            base_oid: "oid".into(),
+            board_available: Some(true),
+            approved_at: Some("2026-12-21T00:00:00Z".into()),
+            consumed_at: Some("2026-12-21T00:00:00Z".into()),
+            created_at: None,
+            updated_at: None,
+            slices: vec![make_slice(
+                "s1",
+                "sl-1",
+                SwarmBatchSliceStatus::Failed,
+                "실패 작업",
+                "src/a/**",
+                Some("run-1"),
+                true,
+            )],
+            scope: None,
+            integration: None,
+        };
+
+        let (p1, g1, e1) = state.select_project(Some("proj-a".into())).unwrap();
+        assert!(state.apply_list_result(
+            &p1,
+            g1,
+            e1,
+            Ok(SwarmBatchListResponse {
+                batches: vec![retry_batch.clone()],
+            })
+        ));
+        let req1 = state
+            .begin_retry("plan-shared", Some(vec!["s1".into()]), normal_guard())
+            .expect("start generation 1 retry");
+        assert_eq!(req1.generation, g1);
+        assert!(state.has_in_flight());
+
+        let (_, g2, _) = state.select_project(Some("proj-b".into())).unwrap();
+        let (p3, g3, e3) = state.select_project(Some("proj-a".into())).unwrap();
+        assert_ne!(g1, g2);
+        assert_ne!(g2, g3);
+        assert_ne!(g1, g3);
+        assert!(state.apply_list_result(
+            &p3,
+            g3,
+            e3,
+            Ok(SwarmBatchListResponse {
+                batches: vec![retry_batch],
+            })
+        ));
+
+        let req3 = state
+            .begin_retry("plan-shared", Some(vec!["s1".into()]), normal_guard())
+            .expect("start generation 3 retry");
+        assert_eq!(req3.generation, g3);
+        assert!(state.has_in_flight());
+
+        assert!(
+            state
+                .finish_retry(
+                    &req1.project_id,
+                    &req1.batch_id,
+                    req1.generation,
+                    Ok(SwarmBatchRetryResponse::default()),
+                )
+                .is_none()
+        );
+        assert!(state.has_in_flight());
+        assert!(state.can_mutate(normal_guard()).is_err());
+        assert!(
+            state
+                .begin_retry("plan-shared", Some(vec!["s1".into()]), normal_guard())
+                .is_err()
+        );
+        assert!(state.action_notice().is_none());
+
+        let refresh = state
+            .finish_retry(
+                &req3.project_id,
+                &req3.batch_id,
+                req3.generation,
+                Ok(SwarmBatchRetryResponse::default()),
+            )
+            .expect("generation 3 retry finishes and triggers refresh");
+        assert_eq!(refresh.0, "proj-a");
+        assert_eq!(refresh.1, g3);
+        assert!(!state.has_in_flight());
+        assert!(state.action_notice().is_some_and(|n| !n.is_error));
     }
 }

@@ -102,7 +102,6 @@ impl SwarmPanelScrollState {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 fn question_footer_focus_handles(
     store: &SessionQuestionDraftStore,
     draft_key: &SessionQuestionDraftKey,
@@ -111,14 +110,6 @@ fn question_footer_focus_handles(
         store.submit_focus_handle(draft_key),
         store.cancel_focus_handle(draft_key),
     )
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-fn question_footer_focus_handles(
-    _store: &SessionQuestionDraftStore,
-    _draft_key: &SessionQuestionDraftKey,
-) -> (Option<FocusHandle>, Option<FocusHandle>) {
-    (None, None)
 }
 
 fn reveal_delta_y(viewport: Bounds<Pixels>, target: Bounds<Pixels>, edge: RevealEdge) -> Pixels {

@@ -6467,12 +6467,19 @@ impl DeskApp {
 
     fn prune_swarm_question_drafts(&mut self) {
         self.reconcile_swarm_decision_tracking();
-        let open_metas = self
-            .swarm_batches_state
-            .open_linked_question_metas(&self.swarm_inbox_snapshot);
-        let open_refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
-            open_metas.iter().collect();
-        self.swarm_question_drafts.retain_open(&open_refs);
+        let session_revoked = self.backend.is_session_revoked();
+        if session_revoked {
+            self.swarm_decision_in_flight
+                .lock()
+                .expect("swarm_decision_in_flight")
+                .clear();
+        }
+        prune_swarm_question_drafts_for_state(
+            &mut self.swarm_question_drafts,
+            &self.swarm_batches_state,
+            &self.swarm_inbox_snapshot,
+            session_revoked,
+        );
     }
 
     fn sync_swarm_submit_guard(&self) {
@@ -6570,12 +6577,12 @@ impl DeskApp {
         {
             self.swarm_batches_state
                 .seed_open_question_keys(&self.swarm_inbox_snapshot);
-            self.swarm_question_drafts.status_notice = None;
-            self.prune_swarm_question_drafts();
+            self.reconcile_swarm_decision_tracking();
+            clear_swarm_question_drafts_store(&mut self.swarm_question_drafts);
             self.backend.load_swarm_batches(pid, project_gen, epoch);
         } else if prev_pid.as_deref() != self.swarm_batches_state.active_project_id() {
-            self.swarm_question_drafts.status_notice = None;
-            self.prune_swarm_question_drafts();
+            self.reconcile_swarm_decision_tracking();
+            clear_swarm_question_drafts_store(&mut self.swarm_question_drafts);
         }
         self.sync_swarm_submit_guard();
     }
@@ -10120,12 +10127,16 @@ impl DeskApp {
                         && self.is_question_in_active_swarm_project(&run_id, &action_key));
                 let open_metas = self
                     .swarm_batches_state
-                    .open_linked_question_metas(&self.swarm_inbox_snapshot);
+                    .has_trusted_batch_snapshot()
+                    .then(|| {
+                        self.swarm_batches_state
+                            .open_linked_question_metas(&self.swarm_inbox_snapshot)
+                    });
                 reconcile_swarm_decision_answer(
                     &mut self.swarm_question_drafts,
                     &self.swarm_decision_in_flight,
                     belongs_to_active_project,
-                    &open_metas,
+                    open_metas.as_deref(),
                     (run_id.as_str(), action_key.as_str()),
                     still_open_in_inbox,
                     &result,
@@ -24914,11 +24925,40 @@ fn inbox_has_open_swarm_decision(
     })
 }
 
+fn clear_swarm_question_drafts_store(
+    drafts: &mut crate::session_question_card::SessionQuestionDraftStore,
+) {
+    drafts.status_notice = None;
+    drafts.retain_open(&[]);
+}
+
+fn prune_swarm_question_drafts_for_state(
+    drafts: &mut crate::session_question_card::SessionQuestionDraftStore,
+    batches_state: &swarm_batches::SwarmBatchesState,
+    inbox: &[desk_protocol::InboxItem],
+    session_revoked: bool,
+) {
+    if session_revoked
+        || batches_state.active_project_id().is_none()
+        || batches_state.is_unsupported_server()
+    {
+        clear_swarm_question_drafts_store(drafts);
+        return;
+    }
+    if !batches_state.has_trusted_batch_snapshot() {
+        return;
+    }
+    let open_metas = batches_state.open_linked_question_metas(inbox);
+    let open_refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
+        open_metas.iter().collect();
+    drafts.retain_open(&open_refs);
+}
+
 fn reconcile_swarm_decision_answer(
     drafts: &mut crate::session_question_card::SessionQuestionDraftStore,
     in_flight_pairs: &Arc<Mutex<HashSet<(String, String)>>>,
     belongs_to_active_project: bool,
-    open_metas: &[crate::session_question_card::SessionQuestionMeta],
+    open_metas: Option<&[crate::session_question_card::SessionQuestionMeta]>,
     (run_id, action_key): (&str, &str),
     keep_locked_until_refresh: bool,
     result: &Result<(), crate::backend::SwarmDecisionAnswerError>,
@@ -24930,11 +24970,13 @@ fn reconcile_swarm_decision_answer(
         .remove(&pair);
     match result {
         Ok(()) => {
-            let remaining: Vec<&crate::session_question_card::SessionQuestionMeta> = open_metas
-                .iter()
-                .filter(|meta| !(meta.session_id == run_id && meta.request_id == action_key))
-                .collect();
-            drafts.retain_open(&remaining);
+            if let Some(open_metas) = open_metas {
+                let remaining: Vec<&crate::session_question_card::SessionQuestionMeta> = open_metas
+                    .iter()
+                    .filter(|meta| !(meta.session_id == run_id && meta.request_id == action_key))
+                    .collect();
+                drafts.retain_open(&remaining);
+            }
             if belongs_to_active_project {
                 if keep_locked_until_refresh {
                     in_flight_pairs
@@ -24947,11 +24989,13 @@ fn reconcile_swarm_decision_answer(
             }
         }
         Err(err) if err.is_stale => {
-            let remaining: Vec<&crate::session_question_card::SessionQuestionMeta> = open_metas
-                .iter()
-                .filter(|meta| !(meta.session_id == run_id && meta.request_id == action_key))
-                .collect();
-            drafts.retain_open(&remaining);
+            if let Some(open_metas) = open_metas {
+                let remaining: Vec<&crate::session_question_card::SessionQuestionMeta> = open_metas
+                    .iter()
+                    .filter(|meta| !(meta.session_id == run_id && meta.request_id == action_key))
+                    .collect();
+                drafts.retain_open(&remaining);
+            }
             if belongs_to_active_project {
                 drafts.abort_in_flight(run_id, action_key, err.message.clone());
             }
@@ -24960,33 +25004,13 @@ fn reconcile_swarm_decision_answer(
             if belongs_to_active_project {
                 drafts.abort_in_flight(run_id, action_key, err.message.clone());
             }
-            let open_refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
-                open_metas.iter().collect();
-            drafts.retain_open(&open_refs);
+            if let Some(open_metas) = open_metas {
+                let open_refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
+                    open_metas.iter().collect();
+                drafts.retain_open(&open_refs);
+            }
         }
     }
-}
-
-#[cfg(test)]
-fn reconcile_swarm_question_respond(
-    drafts: &mut crate::session_question_card::SessionQuestionDraftStore,
-    belongs_to_active_project: bool,
-    open_metas: &[crate::session_question_card::SessionQuestionMeta],
-    session_id: &str,
-    request_id: &str,
-    result: &Result<
-        desk_protocol::SessionRequestRespondReceipt,
-        crate::session_question_card::SessionQuestionRespondError,
-    >,
-) {
-    let prev_notice = drafts.status_notice.clone();
-    drafts.finish_respond(session_id, request_id, result);
-    if !belongs_to_active_project {
-        drafts.status_notice = prev_notice;
-    }
-    let open_refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
-        open_metas.iter().collect();
-    drafts.retain_open(&open_refs);
 }
 
 fn sidebar_task_sort_tier(task: &ProjectTaskItem) -> u8 {
@@ -25639,40 +25663,40 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_swarm_question_respond_updates_active_project_and_isolates_other_projects() {
+    fn reconcile_swarm_decision_answer_updates_active_project_and_isolates_other_projects() {
         let prompt = desk_protocol::UserQuestionPrompt {
-            id: "config_mode".to_string(),
+            id: "decision".to_string(),
             header: Some("설정".to_string()),
             question: "기존 설정을 유지할까요?".to_string(),
             options: vec![
                 desk_protocol::UserQuestionOption {
-                    id: "keep".to_string(),
+                    id: "choice-0".to_string(),
                     label: "유지".to_string(),
                     description: None,
                 },
                 desk_protocol::UserQuestionOption {
-                    id: "change".to_string(),
+                    id: "choice-1".to_string(),
                     label: "변경".to_string(),
                     description: None,
                 },
             ],
             multi_select: false,
-            allow_free_text: true,
+            allow_free_text: false,
         };
         let meta_active = crate::session_question_card::SessionQuestionMeta {
-            inbox_id: "inb-1".to_string(),
-            session_id: "sess-cfg".to_string(),
-            request_id: "req-1".to_string(),
-            item_id: "item-1".to_string(),
+            inbox_id: "af:proj-1:card-1:question:0".to_string(),
+            session_id: "run-cfg".to_string(),
+            request_id: "act-1".to_string(),
+            item_id: "act-1".to_string(),
             title: "설정 변경".to_string(),
             body: "기존 설정을 유지할까요?".to_string(),
             questions: vec![prompt.clone()],
         };
         let meta_other = crate::session_question_card::SessionQuestionMeta {
-            inbox_id: "inb-2".to_string(),
-            session_id: "sess-cfg".to_string(),
-            request_id: "req-2".to_string(),
-            item_id: "item-2".to_string(),
+            inbox_id: "af:proj-1:card-1:question:1".to_string(),
+            session_id: "run-cfg".to_string(),
+            request_id: "act-2".to_string(),
+            item_id: "act-2".to_string(),
             title: "추가 설정".to_string(),
             body: "기존 설정을 유지할까요?".to_string(),
             questions: vec![prompt],
@@ -25680,69 +25704,85 @@ mod tests {
 
         let shared = Arc::new(Mutex::new(HashSet::new()));
         let mut drafts =
-            crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(shared);
+            crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
+                shared.clone(),
+            );
         let k1 = meta_active.draft_key();
         let k2 = meta_other.draft_key();
-        drafts.toggle_option(&k1, &meta_active.questions[0], "keep");
-        drafts.toggle_option(&k2, &meta_other.questions[0], "change");
+        let active_origin = crate::session_question_card::QuestionCardOrigin::SwarmDecision {
+            expected_run_id: Some(meta_active.session_id.clone()),
+            transcript_item: None,
+        };
+        drafts.toggle_option(&k1, &meta_active.questions[0], "choice-0");
+        drafts.toggle_option(&k2, &meta_other.questions[0], "choice-1");
         let _ = drafts
-            .begin_submit(&meta_active, Some(&meta_active.session_id), None, false)
+            .begin_submit_for_origin(&meta_active, &active_origin, false)
             .expect("submit active");
 
-        reconcile_swarm_question_respond(
+        reconcile_swarm_decision_answer(
             &mut drafts,
+            &shared,
             true,
-            &[meta_active.clone(), meta_other.clone()],
-            &meta_active.session_id,
-            &meta_active.request_id,
-            &Err(crate::session_question_card::SessionQuestionRespondError::plain(
-                "transient",
-            )),
+            Some(&[meta_active.clone(), meta_other.clone()]),
+            (meta_active.session_id.as_str(), meta_active.request_id.as_str()),
+            true,
+            &Err(crate::backend::SwarmDecisionAnswerError::plain("transient")),
         );
         assert!(!drafts.is_in_flight(&meta_active.session_id, &meta_active.request_id));
         assert!(drafts.draft_for(&k1).is_some());
+        assert!(drafts.draft_for(&k2).is_some());
         assert_eq!(
             drafts.inline_error(&meta_active.session_id, &meta_active.request_id),
             Some("transient")
         );
 
         let _ = drafts
-            .begin_submit(&meta_active, Some(&meta_active.session_id), None, false)
+            .begin_submit_for_origin(&meta_active, &active_origin, false)
             .expect("retry active");
-        reconcile_swarm_question_respond(
+        reconcile_swarm_decision_answer(
             &mut drafts,
+            &shared,
             true,
-            &[meta_other.clone()],
-            &meta_active.session_id,
-            &meta_active.request_id,
-            &Ok(desk_protocol::SessionRequestRespondReceipt {
-                ok: true,
-                status: InboxItemStatus::Resolved,
-                seq: 10,
-                session_id: meta_active.session_id.clone(),
-                request_id: meta_active.request_id.clone(),
-                idempotent_replay: false,
-                settled_inbox_count: 1,
-                runtime_resumed: true,
-            }),
+            Some(&[meta_other.clone()]),
+            (meta_active.session_id.as_str(), meta_active.request_id.as_str()),
+            false,
+            &Ok(()),
         );
         assert!(drafts.draft_for(&k1).is_none());
         assert!(drafts.draft_for(&k2).is_some());
         let saved_notice = drafts.status_notice.clone();
         assert!(saved_notice.is_some());
 
-        reconcile_swarm_question_respond(
+        reconcile_swarm_decision_answer(
             &mut drafts,
+            &shared,
             false,
-            &[meta_other],
-            "sess-foreign",
-            "req-foreign",
-            &Err(crate::session_question_card::SessionQuestionRespondError::plain(
+            Some(&[meta_other.clone()]),
+            ("run-foreign", "act-foreign"),
+            false,
+            &Err(crate::backend::SwarmDecisionAnswerError::plain(
                 "foreign error",
             )),
         );
         assert_eq!(drafts.status_notice, saved_notice);
-        assert!(drafts.inline_error("sess-foreign", "req-foreign").is_none());
+        assert!(drafts.inline_error("run-foreign", "act-foreign").is_none());
+        assert!(drafts.draft_for(&k2).is_some());
+
+        reconcile_swarm_decision_answer(
+            &mut drafts,
+            &shared,
+            false,
+            Some(&[meta_other]),
+            ("run-foreign", "act-foreign"),
+            false,
+            &Err(crate::backend::SwarmDecisionAnswerError {
+                message: "foreign stale".to_string(),
+                should_refresh: true,
+                is_stale: true,
+            }),
+        );
+        assert_eq!(drafts.status_notice, saved_notice);
+        assert!(drafts.inline_error("run-foreign", "act-foreign").is_none());
         assert!(drafts.draft_for(&k2).is_some());
     }
 
@@ -30118,7 +30158,7 @@ mod tests {
             &mut drafts,
             &shared,
             true,
-            &[meta_primary.clone(), meta_other.clone()],
+            Some(&[meta_primary.clone(), meta_other.clone()]),
             (meta_primary.session_id.as_str(), meta_primary.request_id.as_str()),
             true,
             &Err(crate::backend::SwarmDecisionAnswerError::plain("transient")),
@@ -30137,7 +30177,7 @@ mod tests {
             &mut drafts,
             &shared,
             true,
-            &[meta_primary.clone(), meta_other.clone()],
+            Some(&[meta_primary.clone(), meta_other.clone()]),
             (meta_primary.session_id.as_str(), meta_primary.request_id.as_str()),
             true,
             &Err(crate::backend::SwarmDecisionAnswerError {
@@ -30161,7 +30201,7 @@ mod tests {
             &mut drafts,
             &shared,
             true,
-            &[meta_other.clone()],
+            Some(&[meta_other.clone()]),
             (meta_other.session_id.as_str(), meta_other.request_id.as_str()),
             true,
             &Ok(()),
@@ -30175,7 +30215,7 @@ mod tests {
             &mut drafts,
             &shared,
             false,
-            &[],
+            Some(&[]),
             ("run-foreign", "act-foreign"),
             false,
             &Err(crate::backend::SwarmDecisionAnswerError::plain(
@@ -30184,5 +30224,260 @@ mod tests {
         );
         assert_eq!(drafts.status_notice, saved_notice);
         assert!(drafts.inline_error("run-foreign", "act-foreign").is_none());
+    }
+
+    #[test]
+    fn prune_swarm_question_drafts_retains_through_untrusted_reload_and_clears_on_resolution_or_switch() {
+        let project_id = "proj-1";
+        let run_id = "run-cfg";
+        let decision_id = "dec-cfg";
+        let argv = vec![
+            "decision".to_string(),
+            "answer".to_string(),
+            "--worktree".to_string(),
+            format!("/tmp/{project_id}/{run_id}"),
+            "--run".to_string(),
+            run_id.to_string(),
+            "--id".to_string(),
+            decision_id.to_string(),
+            "--text-stdin".to_string(),
+        ];
+        let action_key = serde_json::to_string(&serde_json::json!([
+            "decide",
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            decision_id,
+            argv,
+            "text"
+        ]))
+        .expect("serialize text action key");
+        let inbox_item = desk_protocol::InboxItem {
+            id: format!("af:{project_id}:card-1:question:0"),
+            kind: desk_protocol::InboxItemKind::Question,
+            status: InboxItemStatus::Open,
+            priority: desk_protocol::InboxPriority::High,
+            notify: desk_protocol::InboxNotify::NeedsYou,
+            title: "설정 변경".to_string(),
+            body: Some("직접 답변을 입력해 주세요.".to_string()),
+            project_id: Some(project_id.to_string()),
+            session_id: None,
+            thread_id: None,
+            item_id: None,
+            request_id: None,
+            issue: None,
+            pr: None,
+            automation_run_id: None,
+            attempts: Some(1),
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+            resolved_at: None,
+            resolution: Some(serde_json::json!({
+                "af": {
+                    "op": "act",
+                    "endpoint": "/api/af/act",
+                    "body": {
+                        "project": project_id,
+                        "run": run_id,
+                        "op": "decide",
+                        "index": 0,
+                        "action_key": action_key,
+                    },
+                    "project": project_id,
+                    "cardKey": "card-1",
+                    "run": run_id,
+                    "argv": argv,
+                    "action": {
+                        "op": "decide",
+                        "label": "설정 변경",
+                        "decision": decision_id,
+                        "question": "직접 답변을 입력해 주세요.",
+                        "input": "text",
+                        "argv": argv,
+                    }
+                }
+            })),
+            questions: Vec::new(),
+        };
+        let batch = desk_protocol::orchestration::SwarmBatchDetail {
+            batch_id: "plan-1".to_string(),
+            plan_sha: "sha-1".to_string(),
+            state: desk_protocol::orchestration::SwarmBatchState::Active,
+            base_oid: "oid".to_string(),
+            board_available: Some(true),
+            approved_at: Some("2026-12-21T00:00:00Z".to_string()),
+            consumed_at: Some("2026-12-21T00:00:00Z".to_string()),
+            created_at: None,
+            updated_at: None,
+            slices: vec![desk_protocol::orchestration::SwarmBatchSliceDetail {
+                slice_ref: "s3".to_string(),
+                slice_id: "sl-3".to_string(),
+                attempt_count: 1,
+                state: "submitted".to_string(),
+                status: desk_protocol::orchestration::SwarmBatchSliceStatus::Running,
+                task: Some("설정 변경".to_string()),
+                owned_paths: vec!["src/config/**".to_string()],
+                acceptance_command: "cargo test".to_string(),
+                provider: "claude".to_string(),
+                model: "claude-sonnet".to_string(),
+                observed_model: None,
+                model_observation_status: None,
+                effort: Some("medium".to_string()),
+                af_run_id: Some(run_id.to_string()),
+                board_provider: None,
+                board_card_state: None,
+                board_desired: None,
+                completed_at: None,
+                declared_owned_paths: vec!["src/config/**".to_string()],
+                actual_changed_paths: Vec::new(),
+                scope_matches_approved: Some(true),
+                scope_drift: Vec::new(),
+                included_in_integration: Some(false),
+                retryable: false,
+            }],
+            scope: None,
+            integration: None,
+        };
+        let inbox = vec![inbox_item.clone()];
+
+        let mut batches_state = swarm_batches::SwarmBatchesState::default();
+        let (pid, gen1, epoch1) = batches_state
+            .select_project(Some(project_id.to_string()))
+            .expect("select proj-1");
+        assert!(!batches_state.has_trusted_batch_snapshot());
+        assert!(batches_state.apply_list_result(
+            &pid,
+            gen1,
+            epoch1,
+            Ok(desk_protocol::orchestration::SwarmBatchListResponse {
+                batches: vec![batch.clone()],
+            }),
+        ));
+        assert!(batches_state.has_trusted_batch_snapshot());
+
+        let open_metas = batches_state.open_linked_question_metas(&inbox);
+        assert_eq!(open_metas.len(), 1);
+        let meta = &open_metas[0];
+        let key = meta.draft_key();
+        let shared = Arc::new(Mutex::new(HashSet::new()));
+        let mut drafts =
+            crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(shared);
+        drafts.set_custom_text(&key, &meta.questions[0], "커스텀 설정값".to_string());
+        prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &inbox, false);
+        assert_eq!(
+            drafts
+                .draft_for(&key)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("커스텀 설정값")
+        );
+
+        let rt_event = desk_protocol::orchestration::SwarmBatchRealtimeEvent {
+            action: "updated".to_string(),
+            project_id: project_id.to_string(),
+            batch_id: "plan-1".to_string(),
+            plan_sha: "sha-1".to_string(),
+            state: desk_protocol::orchestration::SwarmBatchState::Active,
+            at: "2026-12-21T00:01:00Z".to_string(),
+        };
+        let effect = batches_state.apply_realtime_event(&rt_event);
+        let (rt_pid, rt_gen, rt_epoch) = match effect {
+            swarm_batches::SwarmRealtimeEffect::RefreshActiveProject {
+                project_id,
+                generation,
+                epoch,
+            } => (project_id, generation, epoch),
+            swarm_batches::SwarmRealtimeEffect::IgnoredDifferentProject => {
+                panic!("expected active project refresh")
+            }
+        };
+        assert!(!batches_state.has_trusted_batch_snapshot());
+        assert!(batches_state.selected_decisions(&inbox).is_empty());
+        prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &inbox, false);
+        assert_eq!(
+            drafts
+                .draft_for(&key)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("커스텀 설정값")
+        );
+
+        assert!(batches_state.apply_list_result(
+            &rt_pid,
+            rt_gen,
+            rt_epoch,
+            Err(desk_protocol::DeskError::Transport("transient".to_string())),
+        ));
+        assert!(!batches_state.has_trusted_batch_snapshot());
+        assert!(batches_state.selected_decisions(&inbox).is_empty());
+        prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &inbox, false);
+        assert_eq!(
+            drafts
+                .draft_for(&key)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("커스텀 설정값")
+        );
+
+        let (reload_pid, reload_gen, reload_epoch) = batches_state
+            .begin_refresh_active()
+            .expect("begin refresh");
+        assert!(!batches_state.has_trusted_batch_snapshot());
+        prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &inbox, false);
+        assert_eq!(
+            drafts
+                .draft_for(&key)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("커스텀 설정값")
+        );
+
+        assert!(batches_state.apply_list_result(
+            &reload_pid,
+            reload_gen,
+            reload_epoch,
+            Ok(desk_protocol::orchestration::SwarmBatchListResponse {
+                batches: vec![batch.clone()],
+            }),
+        ));
+        assert!(batches_state.has_trusted_batch_snapshot());
+        prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &inbox, false);
+        assert!(drafts.draft_for(&key).is_some());
+
+        let mut resolved_item = inbox_item;
+        resolved_item.status = InboxItemStatus::Resolved;
+        prune_swarm_question_drafts_for_state(
+            &mut drafts,
+            &batches_state,
+            &[resolved_item],
+            false,
+        );
+        assert!(drafts.draft_for(&key).is_none());
+
+        drafts.set_custom_text(&key, &meta.questions[0], "전환 전 답변".to_string());
+        drafts.status_notice = Some("active notice".to_string());
+        let _ = batches_state
+            .select_project(Some("proj-2".to_string()))
+            .expect("switch to proj-2");
+        clear_swarm_question_drafts_store(&mut drafts);
+        assert!(drafts.draft_for(&key).is_none());
+        assert!(drafts.status_notice.is_none());
+
+        let (p1, g_back, e_back) = batches_state
+            .select_project(Some(project_id.to_string()))
+            .expect("switch back to proj-1");
+        assert!(batches_state.apply_list_result(
+            &p1,
+            g_back,
+            e_back,
+            Ok(desk_protocol::orchestration::SwarmBatchListResponse {
+                batches: vec![batch],
+            }),
+        ));
+        drafts.set_custom_text(&key, &meta.questions[0], "권한 해제 전 답변".to_string());
+        drafts.status_notice = Some("active notice".to_string());
+        prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &inbox, true);
+        assert!(drafts.draft_for(&key).is_none());
+        assert!(drafts.status_notice.is_none());
     }
 }
