@@ -596,7 +596,7 @@ pub struct Session {
     pub forked_from: Option<ForkOrigin>,
     #[serde(default)]
     pub archived_at: Option<String>,
-    #[serde(default, rename = "af_run")]
+    #[serde(default)]
     pub af_run: Option<String>,
     #[serde(default)]
     pub created_at: String,
@@ -1140,6 +1140,21 @@ pub enum WsServerMessage {
     BotEvent {
         event: Value,
     },
+    #[serde(rename = "swarm_batch")]
+    SwarmBatch {
+        #[serde(default)]
+        action: String,
+        #[serde(default, rename = "projectId")]
+        project_id: String,
+        #[serde(default, rename = "batchId")]
+        batch_id: String,
+        #[serde(default, rename = "planSha")]
+        plan_sha: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        at: String,
+    },
     Pong {
         id: String,
     },
@@ -1545,5 +1560,145 @@ mod tests {
             filter_af_efforts(efforts, true),
             vec!["low", "medium", "high", "max"]
         );
+    }
+
+    #[test]
+    fn session_af_run_uses_canonical_camel_case_af_run_and_roundtrips() {
+        let dual: Session = serde_json::from_value(json!({
+            "id": "sess-trusted-dual",
+            "projectId": "proj-1",
+            "role": "agent",
+            "status": "running",
+            "afRun": "run-trusted-1",
+            "af_run": "run-trusted-1"
+        }))
+        .expect("trusted dual-field session");
+        assert_eq!(dual.af_run.as_deref(), Some("run-trusted-1"));
+
+        let camel_only: Session = serde_json::from_value(json!({
+            "id": "sess-trusted-camel",
+            "projectId": "proj-1",
+            "role": "agent",
+            "status": "running",
+            "afRun": "run-trusted-2"
+        }))
+        .expect("trusted camelCase session");
+        assert_eq!(camel_only.af_run.as_deref(), Some("run-trusted-2"));
+
+        let conflicting: Session = serde_json::from_value(json!({
+            "id": "sess-trusted-conflict",
+            "projectId": "proj-1",
+            "role": "agent",
+            "status": "running",
+            "afRun": "run-db-trusted",
+            "af_run": "run-forged-snake",
+            "startMeta": {
+                "afRun": "run-forged-meta",
+                "af_run": "run-forged-meta",
+                "meta": {
+                    "afRun": "run-forged-nested",
+                    "af_run": "run-forged-nested"
+                }
+            }
+        }))
+        .expect("trusted afRun takes precedence over forged fields");
+        assert_eq!(conflicting.af_run.as_deref(), Some("run-db-trusted"));
+
+        let serialized = serde_json::to_value(&dual).expect("serialize session");
+        assert_eq!(serialized.get("afRun"), Some(&json!("run-trusted-1")));
+        assert_eq!(serialized.get("af_run"), None);
+        let roundtrip: Session = serde_json::from_value(serialized).expect("roundtrip session");
+        assert_eq!(roundtrip, dual);
+    }
+
+    #[test]
+    fn session_af_run_rejects_forged_snake_and_metadata_fallbacks() {
+        let untrusted_null: Session = serde_json::from_value(json!({
+            "id": "sess-forged-null",
+            "projectId": "proj-1",
+            "role": "agent",
+            "status": "running",
+            "afRun": null,
+            "af_run": "run-forged-compat",
+            "startMeta": {
+                "afRun": "run-forged-start-meta",
+                "af_run": "run-forged-start-meta",
+                "meta": {
+                    "afRun": "run-forged-nested",
+                    "af_run": "run-forged-nested"
+                }
+            }
+        }))
+        .expect("untrusted session with null afRun");
+        assert_eq!(untrusted_null.af_run, None);
+
+        let forged_omitted: Session = serde_json::from_value(json!({
+            "id": "sess-forged-omitted",
+            "projectId": "proj-1",
+            "role": "agent",
+            "status": "running",
+            "af_run": "run-forged-snake",
+            "startMeta": {
+                "afRun": "run-forged-camel-meta",
+                "af_run": "run-forged-snake-meta"
+            },
+            "start_meta": {
+                "af_run": "run-forged-start-meta-snake",
+                "meta": {
+                    "afRun": "run-forged-nested-camel",
+                    "af_run": "run-forged-nested-snake"
+                }
+            },
+            "meta": {
+                "afRun": "run-forged-meta",
+                "af_run": "run-forged-meta"
+            },
+            "metadata": {
+                "afRun": "run-forged-metadata",
+                "af_run": "run-forged-metadata"
+            }
+        }))
+        .expect("forged session without afRun");
+        assert_eq!(forged_omitted.af_run, None);
+    }
+
+    #[test]
+    fn session_without_af_run_decodes_cleanly_for_unrelated_roles() {
+        for (role, payload) in [
+            (
+                "pm",
+                json!({
+                    "id": "sess-pm",
+                    "projectId": "proj-1",
+                    "role": "pm",
+                    "status": "idle"
+                }),
+            ),
+            (
+                "qa",
+                json!({
+                    "id": "sess-qa",
+                    "projectId": "proj-1",
+                    "role": "qa",
+                    "status": "running",
+                    "afRun": null
+                }),
+            ),
+            (
+                "user",
+                json!({
+                    "id": "sess-user",
+                    "projectId": "proj-1",
+                    "role": "user",
+                    "status": "completed",
+                    "afRun": null,
+                    "af_run": "run-forged-unrelated"
+                }),
+            ),
+        ] {
+            let session: Session = serde_json::from_value(payload).expect("unrelated role");
+            assert_eq!(session.role, role);
+            assert_eq!(session.af_run, None);
+        }
     }
 }
