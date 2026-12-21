@@ -64,16 +64,52 @@ export interface BringItOverPreviewResponse {
 
 export type DraftBotSuggestionResponse = BotDraftSuggestionResponse;
 
+export class BotApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly capability?: string;
+  readonly reason?: string;
+
+  constructor(
+    message: string,
+    opts: {
+      readonly status: number;
+      readonly code?: string;
+      readonly capability?: string;
+      readonly reason?: string;
+    },
+  ) {
+    super(message);
+    this.name = "BotApiError";
+    this.status = opts.status;
+    this.code = opts.code;
+    this.capability = opts.capability;
+    this.reason = opts.reason;
+  }
+}
+
 async function readJsonPayload<T>(res: Response): Promise<T> {
   const payload = (await res.json().catch(() => null)) as
-    | (T & { readonly error?: { readonly code?: string; readonly message?: string } })
+    | (T & {
+        readonly error?: {
+          readonly code?: string;
+          readonly message?: string;
+          readonly capability?: string;
+          readonly reason?: string;
+        };
+      })
     | null;
   if (!res.ok) {
     const code = payload?.error?.code;
     const refusal = explainDeviceRefusal(res, code, payload?.error?.message);
     if (refusal) throw new Error(refusal);
     const message = payload?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(code ? `${code}: ${message}` : message);
+    throw new BotApiError(code ? `${code}: ${message}` : message, {
+      status: res.status,
+      code,
+      capability: payload?.error?.capability,
+      reason: payload?.error?.reason,
+    });
   }
   return payload as T;
 }
@@ -535,11 +571,14 @@ export interface WorkflowRunRecordWeb {
   readonly workflowRunId: string;
   readonly workflowId: string;
   readonly definitionVersion: number;
+  readonly definitionSha256?: string;
   readonly botId: string;
   readonly status: string;
   readonly stepCount: number;
   readonly completedSteps: number;
   readonly currentStepIndex: number;
+  readonly stateJson?: string;
+  readonly stateSha256?: string;
   readonly updatedAt: number;
 }
 

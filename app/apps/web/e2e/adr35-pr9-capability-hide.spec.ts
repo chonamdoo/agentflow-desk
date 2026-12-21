@@ -142,11 +142,27 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       projDb.close();
     }
 
-    await api(server, page, "POST", "/bots", {
+    const createdBot = await api<{ bot?: { botId: string } }>(server, page, "POST", "/bots", {
       displayName: "PR9 Verify Bot",
       role: "Capability hide verifier",
       kind: "assistant",
       autonomyLevel: 1,
+    });
+    const pr9BotId = createdBot.bot?.botId ?? "";
+    expect(pr9BotId).toBeTruthy();
+    await api(server, page, "POST", `/bots/${encodeURIComponent(pr9BotId)}/workflows`, {
+      workflowId: "wf_delegate_blocked",
+      name: "Saved Delegate Flow",
+      steps: [
+        {
+          kind: "delegate_af",
+          stepName: "delegate_1",
+          repoId: projectId,
+          taskSummary: "Blocked delegate task",
+          inputStateKeys: [],
+          outputKey: "af_1",
+        },
+      ],
     });
 
     await test.step("Settings hides prFeedback row, UtilitySettings, rail/picker utility entry, and command palette utility entry", async () => {
@@ -223,6 +239,12 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       if (!(await wfDisclosure.evaluate((el) => (el as HTMLDetailsElement).open))) {
         await wfDisclosure.locator("summary").click();
       }
+      await expect(inspector.getByTestId("workflow-card-wf_delegate_blocked")).toBeVisible();
+      await expect(inspector.getByTestId("workflow-run-wf_delegate_blocked")).toBeDisabled();
+      await expect(inspector.getByTestId("workflow-dry-run-wf_delegate_blocked")).toBeEnabled();
+      await expect(
+        inspector.getByTestId("workflow-delegate-blocked-wf_delegate_blocked"),
+      ).toContainText("코딩 위임을 아직 실행할 수 없습니다.");
       await inspector.getByTestId("workflow-create-btn").click();
       const stepKinds = await inspector
         .getByTestId("workflow-add-step-kind")
