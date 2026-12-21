@@ -1264,7 +1264,7 @@ mod policy_v9_e2e {
             let state_root = root.join("state-root");
             fs::create_dir_all(&state_root).expect("state root");
             let af_script = format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncmd=\"$1\"\nif [ \"$cmd\" = \"--version\" ]; then\n  echo 'af 2.9.0'\n  exit 0\nfi\nif [ \"$cmd\" = \"state-root\" ]; then\n  echo '{{\"resolved\":\"{state_root}\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"host\" ] && [ \"$2\" = \"id\" ]; then\n  echo '0190a1b2-c3d4-7e5f-8a9b-0000000000bb'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"show\" ]; then\n  cat '{show_file}'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"set\" ]; then\n  for arg in \"$@\"; do\n    if [ \"$arg\" = \"--policy-stdin\" ]; then\n      cat > '{stdin_file}'\n    fi\n  done\n  read -r rc < '{set_exit}'\n  if [ \"$rc\" != \"0\" ]; then\n    cat '{set_stderr}' >&2\n    exit \"$rc\"\n  fi\n  echo '{{\"ok\":true}}'\n  exit 0\nfi\necho '{{}}'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncmd=\"$1\"\nif [ \"$cmd\" = \"--version\" ]; then\n  echo 'af 2.9.0'\n  exit 0\nfi\nif [ \"$cmd\" = \"capabilities\" ] && [ \"$2\" = \"--json\" ]; then\n  echo '{{\"schema\":1,\"version\":\"2.9.0\",\"capabilities\":{{\"parallel_review\":{{\"supported\":true,\"kit_capability\":\"afdesk/9\"}}}}}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"state-root\" ]; then\n  echo '{{\"resolved\":\"{state_root}\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"host\" ] && [ \"$2\" = \"id\" ]; then\n  echo '0190a1b2-c3d4-7e5f-8a9b-0000000000bb'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"show\" ]; then\n  cat '{show_file}'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"set\" ]; then\n  for arg in \"$@\"; do\n    if [ \"$arg\" = \"--policy-stdin\" ]; then\n      cat > '{stdin_file}'\n    fi\n  done\n  read -r rc < '{set_exit}'\n  if [ \"$rc\" != \"0\" ]; then\n    cat '{set_stderr}' >&2\n    exit \"$rc\"\n  fi\n  echo '{{\"ok\":true}}'\n  exit 0\nfi\necho '{{}}'\n",
                 log = af_log_path.display(),
                 state_root = state_root.display(),
                 show_file = af_show_json_path.display(),
@@ -1538,7 +1538,7 @@ mod policy_v9_e2e {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(
             snap["capabilities"]["items"]["af.parallel_review"],
-            json!({"state": "unavailable", "reason": "disabled"})
+            json!({"state": "available"})
         );
     }
 

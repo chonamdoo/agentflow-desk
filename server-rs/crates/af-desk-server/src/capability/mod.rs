@@ -109,6 +109,7 @@ pub struct ProbeCtx<'a> {
     db: Option<&'a af_desk_db::DeskDb>,
     personal_device_query: Option<State>,
     cli_auto_update: Option<State>,
+    af_cli_capabilities: Option<crate::features::af_cli::cli_capabilities::AfCliCapabilitySummary>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -125,6 +126,7 @@ impl<'a> ProbeCtx<'a> {
             db: None,
             personal_device_query: None,
             cli_auto_update: None,
+            af_cli_capabilities: None,
         }
     }
 
@@ -209,6 +211,22 @@ impl<'a> ProbeCtx<'a> {
     pub(crate) fn cli_auto_update_state(&self) -> State {
         self.cli_auto_update
             .unwrap_or(State::Unavailable(Reason::Disabled))
+    }
+
+    pub(crate) fn with_af_cli_capabilities(
+        self,
+        caps: Option<crate::features::af_cli::cli_capabilities::AfCliCapabilitySummary>,
+    ) -> Self {
+        Self {
+            af_cli_capabilities: caps,
+            ..self
+        }
+    }
+
+    pub(crate) fn af_cli_capabilities(
+        &self,
+    ) -> Option<crate::features::af_cli::cli_capabilities::AfCliCapabilitySummary> {
+        self.af_cli_capabilities
     }
 
     pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {

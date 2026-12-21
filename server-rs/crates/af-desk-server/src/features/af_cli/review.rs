@@ -260,6 +260,30 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                 ctx,
             );
         }
+        let parallel_support = match ctx.server_state.as_deref() {
+            Some(state) => {
+                state
+                    .af_cli_probe
+                    .probe_or_cached(ctx.data_dir, &project_root, None)
+                    .await
+                    .parallel_review
+            }
+            None => super::cli_capabilities::FeatureSupport::Unsupported,
+        };
+        if parallel_support != super::cli_capabilities::FeatureSupport::Supported {
+            let reason = match parallel_support {
+                super::cli_capabilities::FeatureSupport::Unsupported => {
+                    crate::capability::Reason::Disabled
+                }
+                _ => crate::capability::Reason::MissingDependency,
+            };
+            return crate::capability::unavailable_response(
+                crate::capability::Capability::AfParallelReview,
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
 
         let bundle =
             build_review_status_bundle(&project_id, &project_root, disk_kit.clone(), false, ctx)
@@ -324,6 +348,18 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         }
 
         let refreshed = build_review_status(&project_id, &project_root, disk_kit, false, ctx).await;
+        if !refreshed
+            .get("supportsPolicyConfig")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return review_error(
+                StatusCode::BAD_GATEWAY,
+                "review_verify_failed",
+                "Failed to verify applied review policy via af review show.",
+                ctx,
+            );
+        }
         return json_response_opts(
             StatusCode::OK,
             &json!({

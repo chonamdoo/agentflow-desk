@@ -286,17 +286,17 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AfStageModels,
         routes: &[],
-        state: disabled,
+        state: af_stage_models_state,
     },
     Row {
         capability: Capability::AfParallelReview,
         routes: &[],
-        state: disabled,
+        state: af_parallel_review_state,
     },
     Row {
         capability: Capability::AfEffortMax,
         routes: &[],
-        state: disabled,
+        state: af_effort_max_state,
     },
     Row {
         capability: Capability::SettingsUtilityModel,
@@ -306,7 +306,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AfUnverifiedStartModels,
         routes: &[],
-        state: disabled,
+        state: af_unverified_start_models_state,
     },
     Row {
         capability: Capability::LspManager,
@@ -382,6 +382,38 @@ fn providers_multi_account_login_state(_probe: &ProbeCtx<'_>) -> State {
 
 fn providers_cli_auto_update_state(probe: &ProbeCtx<'_>) -> State {
     probe.cli_auto_update_state()
+}
+
+fn af_stage_models_state(probe: &ProbeCtx<'_>) -> State {
+    probe
+        .af_cli_capabilities()
+        .map_or(State::Unavailable(Reason::Disabled), |caps| {
+            caps.stage_models.to_capability_state()
+        })
+}
+
+fn af_parallel_review_state(probe: &ProbeCtx<'_>) -> State {
+    probe
+        .af_cli_capabilities()
+        .map_or(State::Unavailable(Reason::Disabled), |caps| {
+            caps.parallel_review.to_capability_state()
+        })
+}
+
+fn af_effort_max_state(probe: &ProbeCtx<'_>) -> State {
+    probe
+        .af_cli_capabilities()
+        .map_or(State::Unavailable(Reason::Disabled), |caps| {
+            caps.effort_max.to_capability_state()
+        })
+}
+
+fn af_unverified_start_models_state(probe: &ProbeCtx<'_>) -> State {
+    probe
+        .af_cli_capabilities()
+        .map_or(State::Unavailable(Reason::Disabled), |caps| {
+            caps.managed_cost_observation.to_capability_state()
+        })
 }
 
 #[cfg(test)]

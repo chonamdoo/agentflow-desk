@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,12 +21,14 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use super::cli_capabilities::{EffortMaxSyntax, FeatureSupport, StageModelSyntax};
 use super::grade_d_model_preset::{
     GradeDExecResolution, GradeDModelSpec, GradeDPresetError,
     build_grade_d_exec_args_with_passthrough, is_class_b_off,
 };
 use super::start_model::{
-    StartModelArgs, codex_managed_start_refusal, requested_start_model, select_start_model,
+    StartModelArgs, codex_managed_start_refusal, is_valid_managed_worker_model_name,
+    requested_start_model, select_start_model,
 };
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
@@ -380,8 +382,119 @@ pub async fn handle(
                 return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
             }
         }
+        let stage_settings = if op == "start" {
+            af_desk_db::read_settings_json(ctx.data_dir)
+        } else {
+            Value::Null
+        };
+        let stage_overrides = if op == "start" {
+            match parse_stage_model_overrides(&body, &stage_settings, &resolve) {
+                Ok(overrides) => overrides,
+                Err((code, message)) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        code,
+                        &message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let effort_is_max = op == "start"
+            && (requested_effort_is_max(&body, &argv)
+                || stage_overrides
+                    .values()
+                    .any(|entry| entry.effort.as_deref() == Some("max")));
         let mut started_host_id: Option<String> = None;
+        let mut probed_caps: Option<super::cli_capabilities::AfCliCapabilities> = None;
         if op == "start" {
+            let needs_probe = !stage_overrides.is_empty() || effort_is_max;
+            if needs_probe {
+                let caps = match ctx.server_state.as_deref() {
+                    Some(state) => {
+                        state
+                            .af_cli_probe
+                            .probe_or_cached(ctx.data_dir, &cwd, publish_cred)
+                            .await
+                    }
+                    None => super::cli_capabilities::AfCliCapabilities::unavailable_all(
+                        PathBuf::new(),
+                        String::new(),
+                        String::new(),
+                        FeatureSupport::Unsupported,
+                    ),
+                };
+                if !stage_overrides.is_empty()
+                    && (caps.stage_models != FeatureSupport::Supported
+                        || caps.stage_model_syntax.is_none())
+                {
+                    let reason = match caps.stage_models {
+                        FeatureSupport::Unsupported => crate::capability::Reason::Disabled,
+                        _ => crate::capability::Reason::MissingDependency,
+                    };
+                    return Some(crate::capability::unavailable_response(
+                        crate::capability::Capability::AfStageModels,
+                        reason,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                if effort_is_max
+                    && (caps.effort_max != FeatureSupport::Supported
+                        || caps.effort_max_syntax.is_none())
+                {
+                    let reason = match caps.effort_max {
+                        FeatureSupport::Unsupported => crate::capability::Reason::Disabled,
+                        _ => crate::capability::Reason::MissingDependency,
+                    };
+                    return Some(crate::capability::unavailable_response(
+                        crate::capability::Capability::AfEffortMax,
+                        reason,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                if effort_is_max
+                    && requested_start_model(&body).is_none()
+                    && !argv.iter().any(|a| a == "--model")
+                    && stage_overrides.is_empty()
+                {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "`--effort max` requires an explicit model.",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                if let Some(syntax) = caps.stage_model_syntax
+                    && !stage_overrides.is_empty()
+                {
+                    if stage_overrides
+                        .values()
+                        .any(|entry| entry.provider == SupportedProvider::Codex)
+                        && caps.managed_cost_observation != FeatureSupport::Supported
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::CONFLICT,
+                            super::start_model::MANAGED_COST_UNOBSERVED,
+                            "codex 관리 모드 워커는 비용을 관측하지 않아 단계별 모델 `af start`를 부르지 않았습니다.",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    argv = apply_stage_model_overrides(argv, &stage_overrides, syntax);
+                }
+                if let Some(syntax) = caps.effort_max_syntax
+                    && effort_is_max
+                {
+                    argv = apply_effort_max_syntax(argv, syntax);
+                }
+                probed_caps = Some(caps);
+            }
             let Some(host_id) = desk_host_id(ctx.data_dir, &cwd, publish_cred).await else {
                 return Some(json_error_opts(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -468,13 +581,27 @@ pub async fn handle(
             if op == "start"
                 && let Some((code, message)) = codex_managed_start_refusal(&argv)
             {
-                return Some(json_error_opts(
-                    StatusCode::CONFLICT,
-                    code,
-                    &message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
+                let managed_cost_supported = if let Some(ref caps) = probed_caps {
+                    caps.managed_cost_observation == FeatureSupport::Supported
+                } else if let Some(state) = ctx.server_state.as_deref() {
+                    state
+                        .af_cli_probe
+                        .probe_or_cached(ctx.data_dir, &cwd, publish_cred)
+                        .await
+                        .managed_cost_observation
+                        == FeatureSupport::Supported
+                } else {
+                    false
+                };
+                if !managed_cost_supported {
+                    return Some(json_error_opts(
+                        StatusCode::CONFLICT,
+                        code,
+                        &message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
             }
             let shadow_db = Arc::clone(ctx.db);
             let shadow_data_dir = ctx.data_dir.to_path_buf();
@@ -2087,13 +2214,25 @@ fn build_af_op_argv_with_mode(
                 }
             }
             if let Some(effort) = non_empty_body_str(body, &["effort"]) {
-                let spec = if effort.contains('=') {
-                    effort.to_string()
+                let normalized = if let Some(rest) = effort.strip_prefix("worker=") {
+                    if rest.is_empty() || rest.contains('=') {
+                        return Err((
+                            "invalid_request",
+                            "`effort`에는 `worker=` 말고 다른 역할이나 중복 접두사를 붙일 수 없습니다."
+                                .to_string(),
+                        ));
+                    }
+                    rest
+                } else if effort.contains('=') {
+                    return Err((
+                        "invalid_request",
+                        "`effort`에는 `worker=` 말고 다른 역할을 붙일 수 없습니다.".to_string(),
+                    ));
                 } else {
-                    format!("worker={effort}")
+                    effort
                 };
                 out.push("--effort".to_string());
-                out.push(spec);
+                out.push(format!("worker={normalized}"));
             }
             if body.get("managed").and_then(Value::as_bool) == Some(true)
                 || matches!(start_model, StartModelMode::Screen(Some(_)))
@@ -2110,6 +2249,7 @@ fn build_af_op_argv_with_mode(
                 out.push("--no-approval".to_string());
             }
             if let Some(extra) = body.get("argv").and_then(Value::as_array) {
+                let mut seen_effort = out.iter().any(|a| a == "--effort");
                 for item in extra {
                     if let Some(s) = item.as_str() {
                         if s == "--host" || s.starts_with("--host=") {
@@ -2125,6 +2265,15 @@ fn build_af_op_argv_with_mode(
                                 "`--exec-arg`는 호스트 프리셋만 정합니다. 요청의 argv에 넣을 수 없습니다."
                                     .to_string(),
                             ));
+                        }
+                        if s == "--effort" || s.starts_with("--effort=") {
+                            if seen_effort {
+                                return Err((
+                                    "invalid_request",
+                                    "`--effort` 인자를 중복 지정할 수 없습니다.".to_string(),
+                                ));
+                            }
+                            seen_effort = true;
                         }
                         out.push(s.to_string());
                     }
@@ -3316,8 +3465,9 @@ fn strip_worker_model_effort_flags(argv: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut iter = argv.into_iter().peekable();
     while let Some(arg) = iter.next() {
-        let is_worker_flag = matches!(arg.as_str(), "--model" | "--effort")
-            && iter.peek().is_some_and(|v| v.starts_with("worker="));
+        let is_worker_flag = (matches!(arg.as_str(), "--model" | "--effort")
+            && iter.peek().is_some_and(|v| v.starts_with("worker=")))
+            || (arg == "--effort" && iter.peek().is_some_and(|v| v.eq_ignore_ascii_case("max")));
         if is_worker_flag {
             iter.next();
         } else {
@@ -3325,6 +3475,303 @@ fn strip_worker_model_effort_flags(argv: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StageModelOverride {
+    provider: SupportedProvider,
+    model: String,
+    effort: Option<String>,
+}
+
+fn is_valid_stage_id(stage_id: &str) -> bool {
+    !stage_id.is_empty()
+        && stage_id != "worker"
+        && !stage_id.starts_with('-')
+        && stage_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_stage_effort(effort: &str) -> bool {
+    !effort.is_empty()
+        && effort.len() <= 32
+        && !effort.starts_with('-')
+        && effort
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn validate_stage_model_entry(
+    stage_id: &str,
+    provider_raw: Option<&str>,
+    model_raw: Option<&str>,
+    effort_raw: Option<&str>,
+    resolve: &dyn Fn(SupportedProvider, &str) -> Option<String>,
+) -> Result<StageModelOverride, (&'static str, String)> {
+    if !is_valid_stage_id(stage_id) {
+        return Err((
+            "invalid_request",
+            format!("Invalid stage id '{stage_id}' for stageModels"),
+        ));
+    }
+    let provider = provider_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| SupportedProvider::from_id(raw).ok())
+        .ok_or_else(|| {
+            (
+                "invalid_request",
+                format!("Stage '{stage_id}' requires a known provider"),
+            )
+        })?;
+    if !provider.descriptor().capabilities.af_coding_delegation {
+        return Err((
+            "invalid_request",
+            format!(
+                "Stage '{stage_id}' provider '{}' does not support af coding delegation",
+                provider.id()
+            ),
+        ));
+    }
+    let raw_model = model_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .ok_or_else(|| {
+            (
+                "invalid_request",
+                format!("Stage '{stage_id}' requires a non-empty model"),
+            )
+        })?;
+    if raw_model.contains('=') || raw_model.contains(':') {
+        return Err((
+            "invalid_request",
+            format!("Stage '{stage_id}' model must not contain '=' or ':'"),
+        ));
+    }
+    let resolved_model = resolve(provider, raw_model).unwrap_or_else(|| raw_model.to_string());
+    if !is_valid_managed_worker_model_name(&resolved_model) {
+        return Err((
+            "invalid_request",
+            format!("Stage '{stage_id}' model '{resolved_model}' is invalid"),
+        ));
+    }
+    let effort = match effort_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if !is_valid_stage_effort(raw) {
+                return Err((
+                    "invalid_request",
+                    format!("Stage '{stage_id}' effort '{raw}' is invalid"),
+                ));
+            }
+            Some(raw.to_ascii_lowercase())
+        }
+        None => None,
+    };
+    Ok(StageModelOverride {
+        provider,
+        model: resolved_model,
+        effort,
+    })
+}
+
+fn parse_stage_model_overrides(
+    body: &Value,
+    settings: &Value,
+    resolve: &dyn Fn(SupportedProvider, &str) -> Option<String>,
+) -> Result<BTreeMap<String, StageModelOverride>, (&'static str, String)> {
+    let default_provider = non_empty_body_str(body, &["provider"]);
+    let explicit_field = body.get("stageModels").or_else(|| body.get("stage_models"));
+    if let Some(val) = explicit_field
+        && !val.is_null()
+    {
+        let Some(map) = val.as_object() else {
+            return Err((
+                "invalid_request",
+                "Field 'stageModels' must be an object".to_string(),
+            ));
+        };
+        let mut out = BTreeMap::new();
+        for (raw_stage, spec) in map {
+            let stage_id = raw_stage.trim();
+            let entry = match spec {
+                Value::String(model) => validate_stage_model_entry(
+                    stage_id,
+                    default_provider,
+                    Some(model),
+                    None,
+                    resolve,
+                )?,
+                Value::Object(obj) => {
+                    let provider_raw = obj
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .or(default_provider);
+                    let model_raw = obj.get("model").and_then(Value::as_str);
+                    let effort_raw = obj.get("effort").and_then(Value::as_str);
+                    validate_stage_model_entry(
+                        stage_id,
+                        provider_raw,
+                        model_raw,
+                        effort_raw,
+                        resolve,
+                    )?
+                }
+                _ => {
+                    return Err((
+                        "invalid_request",
+                        format!("Stage '{stage_id}' entry must be a string or object"),
+                    ));
+                }
+            };
+            if out.insert(stage_id.to_string(), entry).is_some() {
+                return Err((
+                    "invalid_request",
+                    format!("Duplicate stage id '{stage_id}' in stageModels"),
+                ));
+            }
+        }
+        return Ok(out);
+    }
+
+    let Some(flow_key) = non_empty_body_str(body, &["composition", "flow"]) else {
+        return Ok(BTreeMap::new());
+    };
+    let norm_key = crate::session_runner::normalize_workflow_default_key(flow_key);
+    let Some(wf_map) = settings
+        .pointer("/af/workflowDefaults")
+        .and_then(Value::as_object)
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(wf_entry) = wf_map.get(&norm_key).or_else(|| {
+        wf_map
+            .iter()
+            .find(|(k, _)| crate::session_runner::normalize_workflow_default_key(k) == norm_key)
+            .map(|(_, v)| v)
+    }) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(steps_obj) = wf_entry.get("steps").and_then(Value::as_object) else {
+        return Ok(BTreeMap::new());
+    };
+    let step_ids: Vec<String> = steps_obj.keys().cloned().collect();
+    if step_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let (_, resolved_steps) = crate::session_runner::resolve_workflow_models(
+        settings,
+        flow_key,
+        &step_ids,
+        default_provider,
+    );
+    let mut out = BTreeMap::new();
+    for (stage_id, step) in resolved_steps {
+        if step.inherited {
+            continue;
+        }
+        let Some(model) = step.model.as_deref() else {
+            continue;
+        };
+        let entry = validate_stage_model_entry(
+            stage_id.trim(),
+            Some(&step.provider),
+            Some(model),
+            step.effort.as_deref(),
+            resolve,
+        )?;
+        out.insert(stage_id, entry);
+    }
+    Ok(out)
+}
+
+fn requested_effort_is_max(body: &Value, argv: &[String]) -> bool {
+    if let Some(effort) = non_empty_body_str(body, &["effort"]) {
+        let val = effort.strip_prefix("worker=").unwrap_or(effort);
+        if val.eq_ignore_ascii_case("max") {
+            return true;
+        }
+    }
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--effort"
+            && let Some(val) = iter.next()
+        {
+            let level = val.split_once('=').map_or(val.as_str(), |(_, rhs)| rhs);
+            if level.eq_ignore_ascii_case("max") {
+                return true;
+            }
+        } else if let Some(val) = arg.strip_prefix("--effort=") {
+            let level = val.split_once('=').map_or(val, |(_, rhs)| rhs);
+            if level.eq_ignore_ascii_case("max") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn apply_effort_max_syntax(mut argv: Vec<String>, syntax: EffortMaxSyntax) -> Vec<String> {
+    let mut i = 0;
+    while i < argv.len() {
+        if argv[i] == "--effort" && i + 1 < argv.len() {
+            let val = &argv[i + 1];
+            let is_worker_max = val.eq_ignore_ascii_case("max")
+                || val
+                    .strip_prefix("worker=")
+                    .is_some_and(|rhs| rhs.eq_ignore_ascii_case("max"));
+            if is_worker_max {
+                argv[i + 1] = match syntax {
+                    EffortMaxSyntax::RolePrefixed => "worker=max".to_string(),
+                    EffortMaxSyntax::Plain => "max".to_string(),
+                };
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    argv
+}
+
+fn apply_stage_model_overrides(
+    mut argv: Vec<String>,
+    overrides: &BTreeMap<String, StageModelOverride>,
+    syntax: StageModelSyntax,
+) -> Vec<String> {
+    let mut extra = Vec::new();
+    for (stage_id, entry) in overrides {
+        let model_flag = match syntax {
+            StageModelSyntax::StageModelFlag => "--stage-model",
+            StageModelSyntax::ModelRolePrefix => "--model",
+        };
+        extra.push(model_flag.to_string());
+        extra.push(format!(
+            "{stage_id}={}:{}",
+            entry.provider.id(),
+            entry.model
+        ));
+        if let Some(ref effort) = entry.effort {
+            let effort_flag = match syntax {
+                StageModelSyntax::StageModelFlag => "--stage-effort",
+                StageModelSyntax::ModelRolePrefix => "--effort",
+            };
+            extra.push(effort_flag.to_string());
+            extra.push(format!("{stage_id}={effort}"));
+        }
+    }
+    let at = argv
+        .iter()
+        .position(|a| a == "--host")
+        .map(|i| (i + 2).min(argv.len()))
+        .or_else(|| {
+            argv.iter()
+                .position(|a| a == "--origin")
+                .map(|i| (i + 2).min(argv.len()))
+        })
+        .unwrap_or_else(|| argv.len().min(1));
+    argv.splice(at..at, extra);
+    argv
 }
 
 pub(crate) fn apply_af_start_worker_pin_for_host(
