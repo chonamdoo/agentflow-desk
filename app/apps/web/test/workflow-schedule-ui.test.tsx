@@ -181,7 +181,8 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       target: { value: "delegate_af" },
     });
     fireEvent.click(screen.getByTestId("workflow-add-step-btn"));
-    expect(screen.getByTestId("workflow-step-2").textContent).toContain("run.done");
+    expect(screen.getByTestId("workflow-step-2").textContent).toContain("코딩 위임 승인");
+    expect(screen.getByTestId("workflow-step-2").textContent).not.toContain("run.done");
 
     fireEvent.click(screen.getByTestId("workflow-save-btn"));
     const card = await screen.findByTestId("workflow-card-wf_created_1");
