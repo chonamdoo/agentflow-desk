@@ -1,4 +1,10 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import {
+  assertNoStandaloneComposerContextBetweenModelAndMic,
+  assertStablePlusInputToolsMenu,
+} from "./support/composer-context-check";
+import { type E2eServer, startE2eServer } from "./support/server";
 
 type Box = { x: number; y: number; width: number; height: number };
 type ContentMetrics = Box & { overflowed: string[] };
@@ -683,4 +689,106 @@ test("bot draft boundary: server revoke-all is not a browser sign-out, cookie lo
   await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${botId}`, { waitUntil: "networkidle" });
   await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("");
   expect(botPostCount).toBe(0);
+});
+
+async function serverApi<T>(
+  server: E2eServer,
+  page: Page,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await page.request.fetch(`${server.url}/api${path}`, {
+    method,
+    headers: { authorization: `Bearer ${server.token}` },
+    data: body,
+  });
+  const text = await res.text();
+  expect(res.ok(), `${method} ${path}: ${res.status()} ${text}`).toBe(true);
+  return (text ? JSON.parse(text) : null) as T;
+}
+
+async function assertDiscoveredClaudeSessionToolbar(frame: Locator, label: string) {
+  const tools = frame.locator(".message-tools").first();
+  const add = tools.locator("button.message-attach");
+  const model = tools.locator('button[data-composer-picker="model"]');
+  const voice = tools.locator(".message-voice button");
+  const submit = tools.locator("button[data-composer-submit]");
+
+  await expect(add).toHaveCount(1);
+  await expect(model).toHaveCount(1);
+  await expect(voice).toHaveCount(1);
+  await expect(submit).toHaveCount(1);
+  await expect(model).toContainText("Discovered Claude");
+  await expect(model).toHaveAccessibleName(/Discovered Claude/);
+  await expect(model.locator(".model-compact-icon")).toBeHidden();
+  await expect(model.locator(".truncate")).toBeVisible();
+
+  await assertStablePlusInputToolsMenu(frame, label);
+  await assertNoStandaloneComposerContextBetweenModelAndMic(frame, label);
+  await assertToolbarRow(frame, add, model, voice, submit, label);
+}
+
+test("ordinary worker session aligns Discovered Claude beside mic and send without clipping at 1280 and 1024", async ({
+  page,
+}) => {
+  const server = await startE2eServer({
+    pinPath: true,
+    env: withClaudeDiscovery,
+  });
+  try {
+    await serverApi(server, page, "POST", "/setup/complete", {});
+    await serverApi(server, page, "PATCH", "/settings", {
+      providers: {
+        allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
+      },
+    });
+    const { project } = await serverApi<{ project: { id: string } }>(
+      server,
+      page,
+      "POST",
+      "/projects",
+      {
+        source: { type: "local", path: server.repo },
+      },
+    );
+    const created = await serverApi<{ status: string; sessionId: string }>(
+      server,
+      page,
+      "POST",
+      "/sessions",
+      {
+        projectId: project.id,
+        role: "worker",
+        provider: "claude",
+        purpose: "Ordinary worker session model alignment",
+        workKey: `task:session-model-alignment-${Date.now()}`,
+      },
+    );
+    expect(created.status).toBe("started");
+    await serverApi(server, page, "PATCH", `/sessions/${created.sessionId}`, {
+      model: discoveredModel,
+    });
+
+    await page.goto(server.launchUrl, { waitUntil: "networkidle" });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/sessions/${created.sessionId}`, { waitUntil: "networkidle" });
+    await page.evaluate(() => document.fonts.ready);
+
+    const frame = page.locator(".message-box").first();
+    await expect(frame).toBeVisible();
+
+    for (const width of [1280, 1024] as const) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      await assertDiscoveredClaudeSessionToolbar(frame, `${width} ordinary session`);
+    }
+  } finally {
+    await server.stop();
+  }
 });
