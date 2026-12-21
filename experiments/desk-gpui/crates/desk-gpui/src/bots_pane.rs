@@ -78,7 +78,7 @@ use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiLayoutProbe,
     GenUiRenderContext, GenUiToggleHandler, RoomActionProposalClick,
     RoomActionProposalClickHandler, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
-    render_genui_block,
+    render_genui_block, resolve_inline_card_fallback_state,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -2900,6 +2900,26 @@ pub struct BotsPane {
     page_viewer: Option<bot_pages_view::Viewer>,
     page_serial: u64,
     pub(crate) on_pages: Option<bot_pages_view::PageHandler>,
+    pub(crate) on_pages_revoke: Option<bot_pages_view::PageRevokeHandler>,
+    pub(crate) on_load_bot_dashboard: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_dashboard_action:
+        Option<Arc<dyn Fn(String, String, Option<String>, u64) + Send + Sync>>,
+    pub(crate) on_load_bot_memory: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_save_bot_memory_draft:
+        Option<Arc<dyn Fn(String, Option<String>, serde_json::Value, u64) + Send + Sync>>,
+    pub(crate) on_memory_action:
+        Option<Arc<dyn Fn(String, String, Option<String>, i64, Option<String>, u64) + Send + Sync>>,
+    pub(crate) on_load_project_materials: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_load_project_material_detail:
+        Option<Arc<dyn Fn(String, String, bool) + Send + Sync>>,
+    pub(crate) on_load_harness_progress: Option<Arc<dyn Fn(Option<String>, u64) + Send + Sync>>,
+    pub(crate) on_load_harness_progress_detail: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) parity_capabilities: Option<desk_protocol::Capabilities>,
+    pub(crate) active_project_id: Option<String>,
+    pub(crate) dashboard_panel: crate::parity_panels::BotDashboardPanelState,
+    pub(crate) memory_panel: crate::parity_panels::BotMemoryPanelState,
+    pub(crate) materials_panel: crate::parity_panels::ProjectMaterialsPanelState,
+    pub(crate) harness_panel: crate::parity_panels::HarnessProgressPanelState,
     pub on_import_bot_skill_zip: Option<BotFileUploadHandler>,
     pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_upload_bot_tone: Option<BotFileUploadHandler>,
@@ -3110,6 +3130,22 @@ impl BotsPane {
             page_viewer: None,
             page_serial: 0,
             on_pages: None,
+            on_pages_revoke: None,
+            on_load_bot_dashboard: None,
+            on_dashboard_action: None,
+            on_load_bot_memory: None,
+            on_save_bot_memory_draft: None,
+            on_memory_action: None,
+            on_load_project_materials: None,
+            on_load_project_material_detail: None,
+            on_load_harness_progress: None,
+            on_load_harness_progress_detail: None,
+            parity_capabilities: None,
+            active_project_id: None,
+            dashboard_panel: crate::parity_panels::BotDashboardPanelState::default(),
+            memory_panel: crate::parity_panels::BotMemoryPanelState::default(),
+            materials_panel: crate::parity_panels::ProjectMaterialsPanelState::default(),
+            harness_panel: crate::parity_panels::HarnessProgressPanelState::default(),
             on_import_bot_skill_zip: None,
             on_unpin_bot_skill: None,
             on_upload_bot_tone: None,
@@ -5535,6 +5571,30 @@ impl BotsPane {
 
     pub fn selected_bot_id(&self) -> Option<&str> {
         self.selection.selected_bot_id()
+    }
+
+    pub(crate) fn set_parity_context(
+        &mut self,
+        caps: Option<&desk_protocol::Capabilities>,
+        active_project_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.parity_capabilities = caps.cloned();
+        let project_changed = self.active_project_id != active_project_id;
+        self.active_project_id = active_project_id;
+        if caps.is_none() {
+            self.dashboard_panel.clear();
+            self.memory_panel.clear();
+            self.materials_panel.clear();
+            self.harness_panel.clear();
+            cx.notify();
+            return;
+        }
+        if project_changed || !crate::parity_panels::ProjectMaterialsPanelState::can_list(caps) {
+            self.materials_panel.clear();
+            self.harness_panel.clear();
+        }
+        cx.notify();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -8680,6 +8740,17 @@ impl BotsPane {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_viewer.is_some()
+            && self.memory_panel.active_field.is_some()
+            && !crate::theme::is_primary_shortcut_modifier(&event.keystroke.modifiers)
+            && self
+                .memory_panel
+                .handle_key(&event.keystroke.key, event.keystroke.key_char.as_deref())
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "escape"
             && self.composer_tools_open
             && self.context_panel_for.is_none()
@@ -18784,8 +18855,11 @@ fn render_assistant_markdown_blocks_with_params(
                 if is_inline_fence {
                     let block_id = format!("{}:a2ui:{b_ix}", params.message_id);
                     if params.is_streaming_msg && !closed {
+                        let card_state = resolve_inline_card_fallback_state(
+                            true, false, false, false, false, false,
+                        );
                         container = container
-                            .child(render_muted_note_panel(palette).child("선택 카드 준비 중…"));
+                            .child(render_muted_note_panel(palette).child(card_state.label_ko()));
                         continue;
                     }
                     if let Some(label) = params.submitted_a2ui_labels.get(&block_id) {
@@ -18901,8 +18975,11 @@ fn render_assistant_markdown_blocks_with_params(
                         continue;
                     }
                     if params.is_streaming_msg {
+                        let card_state = resolve_inline_card_fallback_state(
+                            true, closed, false, false, false, false,
+                        );
                         container = container
-                            .child(render_muted_note_panel(palette).child("선택 카드 준비 중…"));
+                            .child(render_muted_note_panel(palette).child(card_state.label_ko()));
                         continue;
                     }
                 }

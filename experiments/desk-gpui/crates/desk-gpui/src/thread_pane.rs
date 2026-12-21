@@ -53,7 +53,7 @@ use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
     GenUiLayoutProbe, GenUiRenderContext, GenUiToggleHandler, ResolvedInlineA2UiBlock,
     clear_form_draft_values, inline_a2ui_block_id, render_genui_block,
-    resolve_host_inline_a2ui_block, resolve_inline_a2ui_block,
+    resolve_host_inline_a2ui_block, resolve_inline_a2ui_block, resolve_inline_card_fallback_state,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
@@ -96,8 +96,8 @@ use crate::working_card::{
 };
 use slash_commands::{
     COMPACT_RUNNING_REASON_KO, SIDE_CHAT_NEEDS_REPLY_REASON_KO, SIDE_CHAT_NESTED_REASON_KO,
-    SIDE_CHAT_NO_ATTACHMENTS_KO, SideChatVerb, SlashSuggestion, apply_slash_command,
-    build_slash_suggestions, extract_slash_command_query, is_compact_draft, parse_side_chat_draft,
+    SideChatVerb, SlashSuggestion, apply_slash_command, build_slash_suggestions,
+    extract_slash_command_query, is_compact_draft, parse_side_chat_draft,
     render_slash_command_popup,
 };
 
@@ -1670,7 +1670,11 @@ pub type WorkItemTransitionHandler =
     Arc<dyn Fn(String, String, String, Option<String>) + Send + Sync>;
 
 /// Callback invoked when the user triggers `/btw` or `/side` to open a read-only side chat.
-pub type SideChatHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+pub type SideChatHandler = Arc<
+    dyn Fn(String, Option<String>, Vec<desk_protocol::MessageAttachment>, Option<String>)
+        + Send
+        + Sync,
+>;
 
 /// Callback invoked when the user triggers `/compact` from the thread composer.
 pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
@@ -1975,6 +1979,8 @@ pub struct ThreadPane {
     is_side_chat_session: bool,
     workflow_btw_priority: bool,
     on_side_chat: Option<SideChatHandler>,
+    pub(crate) pending_side_chat_child: Option<(String, String)>,
+    pub(crate) side_chat_submitting: bool,
     on_compact_session: Option<CompactSessionHandler>,
     on_update_compaction_policy: Option<UpdateSessionCompactionHandler>,
     on_export_thread: Option<ExportThreadHandler>,
@@ -2179,6 +2185,8 @@ impl ThreadPane {
             is_side_chat_session: false,
             workflow_btw_priority: false,
             on_side_chat: None,
+            pending_side_chat_child: None,
+            side_chat_submitting: false,
             on_compact_session: None,
             on_update_compaction_policy: None,
             on_export_thread: None,
@@ -3325,6 +3333,41 @@ impl ThreadPane {
 
     pub fn set_on_side_chat(&mut self, handler: SideChatHandler) {
         self.on_side_chat = Some(handler);
+    }
+
+    pub(crate) fn clear_side_chat_submit_lock(
+        &mut self,
+        parent_session_id: Option<&str>,
+        retained_child_id: Option<String>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.side_chat_submitting = false;
+        if let (Some(parent), Some(child)) = (parent_session_id, retained_child_id)
+            && self.session_id.as_deref() == Some(parent)
+        {
+            self.pending_side_chat_child = Some((parent.to_string(), child));
+        } else if parent_session_id.is_none() {
+            self.pending_side_chat_child = None;
+        }
+        if let Some(msg) = error
+            && (parent_session_id.is_none() || self.session_id.as_deref() == parent_session_id)
+        {
+            self.error_message = Some(msg);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_side_chat_success(&mut self, clear_draft: bool, cx: &mut Context<Self>) {
+        self.side_chat_submitting = false;
+        self.pending_side_chat_child = None;
+        if clear_draft {
+            self.composer.clear();
+            self.composer_scroll_y = px(0.0);
+            self.pending_attachments.clear();
+            self.reset_slash_nav();
+        }
+        cx.notify();
     }
 
     pub fn set_on_compact_session(&mut self, handler: CompactSessionHandler) {
@@ -5195,18 +5238,40 @@ impl ThreadPane {
                     cx.notify();
                     return;
                 }
-                if !self.pending_attachments.is_empty() {
-                    self.error_message = Some(SIDE_CHAT_NO_ATTACHMENTS_KO.to_string());
-                    cx.notify();
+                if self.side_chat_submitting {
                     return;
                 }
                 if let Some(sid) = self.session_id.clone() {
-                    self.composer.clear();
-                    self.composer_scroll_y = px(0.0);
-                    self.reset_slash_nav();
-                    self.error_message = None;
                     let question = (!parsed.question.is_empty()).then_some(parsed.question);
-                    handler(sid, question);
+                    if self.pending_attachments.is_empty() {
+                        self.composer.clear();
+                        self.composer_scroll_y = px(0.0);
+                        self.reset_slash_nav();
+                        self.pending_side_chat_child = None;
+                        self.side_chat_submitting = true;
+                        self.error_message = None;
+                        handler(sid, question, Vec::new(), None);
+                        cx.notify();
+                        return;
+                    }
+                    let encoded = match crate::composer::build_protocol_attachments(
+                        &self.pending_attachments,
+                    ) {
+                        Ok(items) => items,
+                        Err(err) => {
+                            self.error_message = Some(err);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let existing_child_id = self
+                        .pending_side_chat_child
+                        .as_ref()
+                        .filter(|(parent, _)| parent == &sid)
+                        .map(|(_, child)| child.clone());
+                    self.side_chat_submitting = true;
+                    self.error_message = None;
+                    handler(sid, question, encoded, existing_child_id);
                     cx.notify();
                     return;
                 }
@@ -9310,8 +9375,13 @@ fn render_assistant_message(
                     a2ui_fence_seen += 1;
                     let block_id = inline_a2ui_block_id(&item.id, fence_index);
                     if is_streaming_item && !closed {
-                        content =
-                            content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
+                        let card_state = resolve_inline_card_fallback_state(
+                            true, false, false, false, false, false,
+                        );
+                        if card_state.is_pending() {
+                            content = content
+                                .child(render_note_panel(palette).child(card_state.label_ko()));
+                        }
                         continue;
                     }
                     if a2ui_ctx.pending_block_id.as_deref() == Some(block_id.as_str()) {
@@ -9472,8 +9542,11 @@ fn render_assistant_message(
                         continue;
                     }
                     if is_streaming_item {
+                        let card_state = resolve_inline_card_fallback_state(
+                            true, closed, false, false, false, false,
+                        );
                         content =
-                            content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
+                            content.child(render_note_panel(palette).child(card_state.label_ko()));
                         continue;
                     }
                 }
@@ -9535,7 +9608,10 @@ fn render_assistant_message(
                 a2ui_sentinel_seen += 1;
                 let block_id = inline_a2ui_block_id(&item.id, fence_index);
                 if is_streaming_item && !closed {
-                    content = content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
+                    let card_state =
+                        resolve_inline_card_fallback_state(true, false, false, false, false, false);
+                    content =
+                        content.child(render_note_panel(palette).child(card_state.label_ko()));
                     continue;
                 }
                 if let Some((resolved, mode)) = resolve_session_sentinel_card(
@@ -9682,7 +9758,11 @@ fn render_assistant_message(
                     continue;
                 }
                 if is_streaming_item {
-                    content = content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
+                    let card_state = resolve_inline_card_fallback_state(
+                        true, closed, false, false, false, false,
+                    );
+                    content =
+                        content.child(render_note_panel(palette).child(card_state.label_ko()));
                     continue;
                 }
                 let (styled, links) = render_inline_markdown_with_links(

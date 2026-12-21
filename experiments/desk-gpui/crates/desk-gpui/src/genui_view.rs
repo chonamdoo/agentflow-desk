@@ -68,6 +68,64 @@ pub fn resolve_genui_table_column_count(table: &GenUiTable) -> usize {
     raw.clamp(1, MAX_GENUI_TABLE_COLUMNS)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineSelectionCardState {
+    Receiving,
+    Resolving,
+    Ready,
+    Submitting,
+    Submitted,
+    Invalid,
+    Failed,
+}
+
+impl InlineSelectionCardState {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Receiving => "선택 카드 수신 중…",
+            Self::Resolving => "선택 카드 해석 중…",
+            Self::Ready => "선택 카드 준비됨",
+            Self::Submitting => "선택 전송 중…",
+            Self::Submitted => "선택 완료",
+            Self::Invalid => "선택 카드를 해석할 수 없습니다. 원문을 확인해 주세요.",
+            Self::Failed => "선택 전송에 실패했습니다. 다시 시도해 주세요.",
+        }
+    }
+
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Receiving | Self::Resolving | Self::Submitting)
+    }
+}
+
+pub fn resolve_inline_card_fallback_state(
+    is_streaming: bool,
+    closed: bool,
+    is_submitting: bool,
+    has_submitted: bool,
+    has_valid_block: bool,
+    failed: bool,
+) -> InlineSelectionCardState {
+    if has_submitted {
+        return InlineSelectionCardState::Submitted;
+    }
+    if is_submitting {
+        return InlineSelectionCardState::Submitting;
+    }
+    if failed {
+        return InlineSelectionCardState::Failed;
+    }
+    if is_streaming && !closed {
+        return InlineSelectionCardState::Receiving;
+    }
+    if has_valid_block {
+        return InlineSelectionCardState::Ready;
+    }
+    if is_streaming {
+        return InlineSelectionCardState::Resolving;
+    }
+    InlineSelectionCardState::Invalid
+}
+
 /// Callback invoked when the user submits a GenUI form block `(block_id, values)`.
 pub type GenUiFormSubmitHandler = Arc<dyn Fn(String, HashMap<String, String>) + Send + Sync>;
 

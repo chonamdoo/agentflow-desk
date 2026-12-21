@@ -712,6 +712,119 @@ impl DeskClient {
             .await?;
         Ok(resp.outcome)
     }
+
+    pub async fn list_personal_actions(
+        &self,
+    ) -> Result<Vec<crate::parity::PersonalActionView>, DeskError> {
+        let raw: Value = self
+            .personal_send_json(
+                Method::GET,
+                "api/personal-connections/actions",
+                Option::<&()>::None,
+            )
+            .await?;
+        let arr = raw["actions"]
+            .as_array()
+            .ok_or_else(|| DeskError::Protocol("invalid_personal_actions".to_string()))?;
+        arr.iter()
+            .map(crate::parity::parse_personal_action_value)
+            .collect()
+    }
+
+    pub async fn get_personal_action(
+        &self,
+        action_id: &str,
+    ) -> Result<crate::parity::PersonalActionView, DeskError> {
+        if !crate::parity::is_valid_personal_action_id(action_id) {
+            return Err(DeskError::InvalidConfig("invalid action_id".to_string()));
+        }
+        let path = format!("api/personal-connections/actions/{action_id}");
+        let raw: Value = self
+            .personal_send_json(Method::GET, &path, Option::<&()>::None)
+            .await?;
+        crate::parity::parse_personal_action_value(&raw["action"])
+    }
+
+    pub async fn execute_personal_action(
+        &self,
+        action_id: &str,
+        decision: &crate::parity::PersonalActionDecision,
+    ) -> Result<crate::parity::PersonalActionOutcomeView, DeskError> {
+        if !crate::parity::is_valid_personal_action_id(action_id) {
+            return Err(DeskError::InvalidConfig("invalid action_id".to_string()));
+        }
+        if decision.approval_id.trim().is_empty()
+            || decision.canonical_payload_sha256.trim().is_empty()
+            || decision.effect_id.trim().is_empty()
+        {
+            return Err(DeskError::InvalidConfig(
+                "incomplete action decision".to_string(),
+            ));
+        }
+        let path = format!("api/personal-connections/actions/{action_id}/execute");
+        let url = self.config().http_url(&path)?;
+        let resp = self
+            .authorized_request(Method::POST, url)?
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .json(decision)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        crate::parity::decode_personal_action_http_result(status, &text, false)
+    }
+
+    pub async fn reconcile_personal_action(
+        &self,
+        action_id: &str,
+        provider_result_id: Option<&str>,
+    ) -> Result<crate::parity::PersonalActionOutcomeView, DeskError> {
+        if !crate::parity::is_valid_personal_action_id(action_id) {
+            return Err(DeskError::InvalidConfig("invalid action_id".to_string()));
+        }
+        let mut body = json!({});
+        if let Some(pid) = provider_result_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if !crate::parity::is_valid_provider_result_id(pid) {
+                return Err(DeskError::InvalidConfig(
+                    "invalid provider_result_id".to_string(),
+                ));
+            }
+            body["providerResultId"] = json!(pid);
+        }
+        let path = format!("api/personal-connections/actions/{action_id}/reconcile");
+        let url = self.config().http_url(&path)?;
+        let resp = self
+            .authorized_request(Method::POST, url)?
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        crate::parity::decode_personal_action_http_result(status, &text, true)
+    }
+
+    pub async fn get_personal_action_audit(
+        &self,
+        action_id: &str,
+    ) -> Result<Vec<crate::parity::PersonalActionAuditEntry>, DeskError> {
+        if !crate::parity::is_valid_personal_action_id(action_id) {
+            return Err(DeskError::InvalidConfig("invalid action_id".to_string()));
+        }
+        let path = format!("api/personal-connections/actions/{action_id}/audit");
+        let raw: Value = self
+            .personal_send_json(Method::GET, &path, Option::<&()>::None)
+            .await?;
+        crate::parity::parse_personal_action_audit_value(&raw)
+    }
 }
 
 #[cfg(test)]

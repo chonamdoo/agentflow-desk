@@ -230,6 +230,9 @@ impl ConnectionsPane {
         capabilities: Option<desk_protocol::Capabilities>,
         cx: &mut Context<Self>,
     ) {
+        self.personal_view.update(cx, |personal, cx| {
+            personal.set_personal_action_capability(capabilities.as_ref(), cx);
+        });
         self.ops_view.update(cx, |ops, cx| {
             ops.set_capabilities(capabilities, cx);
         });
@@ -270,6 +273,16 @@ impl ConnectionsPane {
             personal.set_gate_blocked(blocked, cx);
         });
         cx.notify();
+    }
+
+    pub fn set_personal_action_capability(
+        &mut self,
+        caps: Option<&desk_protocol::Capabilities>,
+        cx: &mut Context<Self>,
+    ) {
+        self.personal_view.update(cx, |personal, cx| {
+            personal.set_personal_action_capability(caps, cx);
+        });
     }
 
     pub fn set_runtime_safety(

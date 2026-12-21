@@ -132,6 +132,26 @@ impl DeskClient {
             .collect();
         Ok(PageView::Library(pages))
     }
+
+    pub async fn revoke_bot_page(&self, bot_id: &str, page_id: &str) -> Result<Value, DeskError> {
+        if !safe_id(bot_id) || !safe_id(page_id) {
+            return Err(DeskError::InvalidConfig("invalid page target".to_owned()));
+        }
+        let tail = format!("pages/{page_id}/revoke");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .header("Cache-Control", "no-store")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| DeskError::Transport(e.to_string()))?;
+        let raw: Value = decode_json_response(response).await?;
+        if raw["ok"] != true || raw["revoked"] != true {
+            return Err(DeskError::Protocol("invalid_revoke_receipt".to_owned()));
+        }
+        Ok(raw)
+    }
 }
 
 fn parse_bundle(
