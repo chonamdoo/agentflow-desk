@@ -91,6 +91,11 @@ const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
 const designFiles = ['design/ui/agentflow/index.html']
+const pmComposerReviewTests = [
+  'app/apps/web/test/home-project-request.test.tsx',
+  'app/apps/web/test/role-chat.test.tsx',
+  'app/apps/web/e2e/home-c20-pm-request.spec.ts'
+]
 const pmComposerFiles = [
   'app/apps/web/src/components/composer/composer-box.tsx',
   'app/apps/web/src/components/composer/composer-frame.tsx',
@@ -100,15 +105,15 @@ const pmComposerFiles = [
   'app/apps/web/src/components/ui/home-project-request-card.tsx',
   'app/apps/web/src/routes/pm-start.css',
   'app/apps/web/src/styles/voice-composer.css',
-  'app/apps/web/test/home-project-request.test.tsx',
-  'app/apps/web/test/role-chat.test.tsx',
-  'app/apps/web/e2e/home-c20-pm-request.spec.ts',
-  'app/apps/web/e2e/home-optional-project.spec.ts'
+  ...pmComposerReviewTests
+]
+const conflictReviewTests = [
+  'app/apps/web/test/new-session-conflict.test.tsx'
 ]
 const conflictFiles = [
   'app/apps/web/src/components/project/conflict-card.tsx',
   'app/apps/web/src/lib/new-session.ts',
-  'app/apps/web/test/new-session-conflict.test.tsx'
+  ...conflictReviewTests
 ]
 
 const managedFiles = ['managed-task','managed-qa','managed-run'].flatMap(name =>
@@ -376,9 +381,9 @@ const catalog = [{
 },{
   id:'design-preview',files:designFiles,checks:['focused','pair'],probes:designProbes
 },{
-  id:'pm-composer',files:pmComposerFiles,checks:['focused','pair'],probes:pmComposerProbes
+  id:'pm-composer',files:pmComposerFiles,reviewTests:pmComposerReviewTests,checks:['focused','pair'],probes:pmComposerProbes
 },{
-  id:'work-key-conflict',files:conflictFiles,checks:['focused','pair'],probes:conflictProbes
+  id:'work-key-conflict',files:conflictFiles,reviewTests:conflictReviewTests,checks:['focused','pair'],probes:conflictProbes
 },{
   id:'execution',files:commandFiles,checks:every,probes:commandProbes
 },{
@@ -432,6 +437,17 @@ function coverage(changes, fixtures) {
   return {targets,uncovered:[...uncovered].sort()}
 }
 
+function reviewHoldsFor(changes, targets) {
+  const reviewed = new Set(targets.flatMap(target => target.reviewTests ?? []))
+  const holds = new Set()
+  for (const item of changes) {
+    for (const path of new Set([item.oldPath ?? item.path, item.path])) {
+      if (reviewed.has(path)) holds.add(`test_changed_needs_review:${path}`)
+    }
+  }
+  return [...holds].sort()
+}
+
 function handlersFor(targets, ids, context) {
   const built = targets.map(target => ({...target,handlers:target.probes(context)}))
   const files = [...new Set([commandFiles[0],webProbesFile,...targets.flatMap(target => target.files)])]
@@ -482,12 +498,13 @@ export async function executeQa(request, cwd) {
   const touched = git(root,'diff-tree','-r','--name-only','--no-renames','--ignore-submodules=none','-z',base,head,'--').split('\0').filter(Boolean)
   const known = new Set(changes.flatMap(({path,oldPath}) => [path,oldPath]))
   const {targets,uncovered} = coverage(changes,fixtures)
+  const reviewHolds = reviewHoldsFor(changes,targets)
   const integrityHolds = [
     touched.every(path => known.has(path)) ? null : 'changes_mismatch',
     touched.some(executor) && extra.length!==every.length ? 'selector_weakened' : null,
     targets.some(target=>target.ids.some(id=>!extra.includes(id))) ? 'selection_mismatch' : null
   ].filter(Boolean)
-  const holds = [...uncovered,...integrityHolds]
+  const holds = [...uncovered,...reviewHolds,...integrityHolds]
   const runnableIds = extra.filter(id => targets.some(target => target.ids.includes(id)))
   const canRun = !integrityHolds.length && !blocked && !(touched.some(executor) && uncovered.length) && runnableIds.length>0
   const selectionMs = elapsed(started), scratch = mkdtempSync(join(folder,'work-'))

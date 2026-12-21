@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -303,31 +303,92 @@ async function runVitest(root, scratch, tests, signal, errorPrefix, { testNamePa
   return parseVitestReport(report, { webRoot, expectedFiles, exitCode, requiredFragments, errorPrefix })
 }
 
+const skipWebEntries = new Set(['dist', 'test-results', 'playwright-report', '.vite'])
+
+function linkDirectoryEntries(srcDir, dstDir, skipNames = new Set()) {
+  mkdirSync(dstDir, { recursive: true })
+  for (const entry of readdirSync(srcDir)) {
+    if (skipNames.has(entry)) continue
+    symlinkSync(join(srcDir, entry), join(dstDir, entry))
+  }
+}
+
+function prepareIsolatedPlaywrightWorkspace(root, scratch) {
+  const realRoot = realpathSync(root)
+  const webRoot = resolveWebRoot(realRoot)
+  const appRoot = join(realRoot, 'app')
+  const appsRoot = join(appRoot, 'apps')
+  const isolatedRoot = realpathSync(mkdtempSync(join(scratch, 'pw-')))
+  for (const topEntry of ['design', 'server-rs']) {
+    const src = join(realRoot, topEntry)
+    if (existsSync(src)) symlinkSync(src, join(isolatedRoot, topEntry))
+  }
+  const isolatedApp = join(isolatedRoot, 'app')
+  linkDirectoryEntries(appRoot, isolatedApp, new Set(['apps']))
+  const isolatedApps = join(isolatedApp, 'apps')
+  linkDirectoryEntries(appsRoot, isolatedApps, new Set(['web']))
+  const isolatedWeb = join(isolatedApps, 'web')
+  mkdirSync(isolatedWeb, { recursive: true })
+  for (const entry of readdirSync(webRoot)) {
+    if (skipWebEntries.has(entry)) continue
+    const src = join(webRoot, entry)
+    const dst = join(isolatedWeb, entry)
+    if (entry === 'node_modules') symlinkSync(src, dst)
+    else cpSync(src, dst, { recursive: true })
+  }
+  return { isolatedRoot, isolatedWeb }
+}
+
 async function runPlaywrightSpec(root, scratch, spec, signal, errorPrefix, { requiredFragments = [] } = {}) {
   const webRoot = resolveWebRoot(root)
-  const expectedAbs = resolveExpectedWebFile(webRoot, spec, `${errorPrefix}_spec_missing`)
+  resolveExpectedWebFile(webRoot, spec, `${errorPrefix}_spec_missing`)
+  const viteBin = resolveWebBin(root, 'vite')
   const bin = resolveWebBin(root, 'playwright')
-  const report = join(scratch, `${randomUUID()}.json`)
-  const options = {
-    cwd: webRoot,
-    env: { ...playwrightEnv(scratch), PLAYWRIGHT_JSON_OUTPUT_NAME: report },
-    signal,
-    timeout: 240_000,
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024
-  }
-  let exitCode = 0
+  const isolated = prepareIsolatedPlaywrightWorkspace(root, scratch)
   try {
-    await execFileAsync(
-      bin,
-      ['test', spec, '--reporter=json', '--retries=0', '--workers=1'],
-      options
-    )
-  } catch (error) {
-    if (error.code !== 1) throw error
-    exitCode = 1
+    const isolatedWeb = isolated.isolatedWeb
+    const isolatedDist = join(isolatedWeb, 'dist')
+    check(!existsSync(isolatedDist), `${errorPrefix}_stale_dist`)
+    const expectedAbs = resolveExpectedWebFile(isolatedWeb, spec, `${errorPrefix}_spec_missing`)
+    try {
+      await execFileAsync(viteBin, ['build'], {
+        cwd: isolatedWeb,
+        env: { HOME: scratch, TMPDIR: scratch, PATH: process.env.PATH, LC_ALL: 'C' },
+        signal,
+        timeout: 120_000,
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024
+      })
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error
+      throw new Error(`${errorPrefix}_build_failed`)
+    }
+    check(existsSync(join(isolatedDist, 'index.html')), `${errorPrefix}_dist_missing`)
+    check(realpathSync(isolatedDist) === join(isolatedWeb, 'dist'), `${errorPrefix}_dist_mismatch`)
+    const report = join(scratch, `${randomUUID()}.json`)
+    const options = {
+      cwd: isolatedWeb,
+      env: { ...playwrightEnv(scratch), CI: '1', PLAYWRIGHT_JSON_OUTPUT_NAME: report },
+      signal,
+      timeout: 240_000,
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024
+    }
+    let exitCode = 0
+    try {
+      await execFileAsync(
+        bin,
+        ['test', spec, '--reporter=json', '--retries=0', '--workers=1'],
+        options
+      )
+    } catch (error) {
+      if (error.code !== 1) throw error
+      exitCode = 1
+    }
+    return parsePlaywrightReport(report, { webRoot: isolatedWeb, expectedSpec: spec, expectedAbs, requiredFragments, exitCode, errorPrefix })
+  } finally {
+    rmSync(isolated.isolatedRoot, { recursive: true, force: true })
   }
-  return parsePlaywrightReport(report, { webRoot, expectedSpec: spec, expectedAbs, requiredFragments, exitCode, errorPrefix })
 }
 
 function findAssertion(rows, fragment, errorCode) {
@@ -375,11 +436,11 @@ export function designProbes({ root, scratch }) {
       },
       positive: {
         input: { query: 'd-start' },
-        expected: { matched: true, clearVisible: false, pageErrors: 0 }
+        expected: { matched: true, targetVisible: true, clearVisible: false, pageErrors: 0 }
       },
       negative: {
         input: { query: '__qa_nonexistent_screen_2257__' },
-        expected: { matched: false, clearVisible: true, pageErrors: 0 }
+        expected: { matched: false, targetVisible: false, clearVisible: true, pageErrors: 0 }
       }
     }
   }
@@ -486,6 +547,9 @@ export function conflictProbes({ root, scratch }) {
 
 const loadTimeoutMs = 10_000
 const controlTimeoutMs = 5_000
+const offlineSettleMs = 300
+const offlinePollIntervalMs = 50
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 function isTimeoutError(error) {
   return error?.name === 'TimeoutError'
@@ -578,14 +642,23 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
     const page = await context.newPage()
     const pageErrors = []
+    const drainPageErrors = () => pageErrors.splice(0).length
     page.on('pageerror', error => pageErrors.push(String(error?.message ?? error)))
     if (mode === 'pair') {
-      await page.goto(url, { waitUntil: 'domcontentloaded' })
-      await page.locator('#search').waitFor({ state: 'visible', timeout: loadTimeoutMs })
-      await page.locator('#search').fill(query, { timeout: controlTimeoutMs })
-      const matched = (await page.locator('#links [data-go]').count()) > 0
-      const clearVisible = await page.locator('#links [data-act="clear"]').isVisible()
-      return { matched, clearVisible, pageErrors: pageErrors.length }
+      let matched = false
+      let targetVisible = false
+      let clearVisible = false
+      try {
+        await page.goto(url, { waitUntil: 'domcontentloaded' })
+        await page.locator('#search').waitFor({ state: 'visible', timeout: loadTimeoutMs })
+        await page.locator('#search').fill(query, { timeout: controlTimeoutMs })
+        matched = (await page.locator('#links [data-go]').count()) > 0
+        targetVisible = await page.locator(`#links [data-go=${JSON.stringify(query)}]`).isVisible()
+        clearVisible = await page.locator('#links [data-act="clear"]').isVisible()
+      } finally {
+        await page.close?.()
+      }
+      return { matched, targetVisible, clearVisible, pageErrors: drainPageErrors() }
     }
     const checks = {
       render: 0,
@@ -595,63 +668,80 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
       reconnect_send: 0
     }
     const failures = []
-    await page.goto(url, { waitUntil: 'domcontentloaded' })
-    await waitVisible(page.locator('#links [data-go]').first(), loadTimeoutMs)
-    const appVisible = await page.locator('#app').isVisible()
-    const heading = await readText(page.locator('h1').first())
-    const initialCount = await page.locator('#links [data-go]').count()
-    const frameCount = await page.locator('#viewport iframe').count()
-    checks.render++
-    if (!appVisible || !heading || initialCount < 1 || frameCount < 1 || pageErrors.length > 0) {
-      failures.push({ rule: 'render', kind: 'render_failed' })
-    }
-
-    const searchInput = page.locator('#search')
-    const searchFilled = await waitAndFill(searchInput, 'd-start')
-    const hitClicked = searchFilled && await waitAndClick(page.locator('#links [data-go="d-start"]'))
-    const afterTitle = hitClicked ? await readText(page.locator('h1').first()) : ''
-    const afterFrames = hitClicked ? await page.locator('#viewport iframe').count() : 0
-    checks.search_input++
-    if (!searchFilled || !hitClicked || !afterTitle || afterFrames < 1) {
-      failures.push({ rule: 'search_input', kind: 'search_input_failed' })
-    }
-
-    const negFilled = await waitAndFill(searchInput, '__qa_nonexistent_screen_2257__')
-    const negMatches = negFilled ? await page.locator('#links [data-go]').count() : -1
-    const clearClicked = negFilled && await waitAndClick(page.locator('#links [data-act="clear"]'))
-    const clearedValue = clearClicked ? await readInputValue(searchInput) : null
-    const restoredCount = clearClicked ? await page.locator('#links [data-go]').count() : 0
-    checks.search_negative++
-    if (!negFilled || negMatches !== 0 || !clearClicked || clearedValue !== '' || restoredCount < 1) {
-      failures.push({ rule: 'search_negative', kind: 'search_negative_failed' })
-    }
-
     const offlineUrl = `${url}?embed&device=Web&theme=light&screen=flow-offline`
-    const offlineErrorsStart = pageErrors.length
-    await page.goto(offlineUrl, { waitUntil: 'domcontentloaded' })
-    const frame = page.frameLocator('#viewport iframe')
-    const sendBtn = frame.locator('.path-send')
-    const reply = frame.getByRole('textbox', { name: '답장' })
-    const receipts = frame.getByRole('log').getByText('PR 리뷰에게 답장 요청', { exact: true })
-    const sendVisible = await waitVisible(sendBtn, loadTimeoutMs)
-    const replyVisible = await waitVisible(reply)
-    let offlineFailed = !sendVisible || !replyVisible
-    if (!offlineFailed) {
-      const disabledOffline = await readDisabled(sendBtn)
-      const pressed = await pressKey(reply, 'Enter')
-      const receiptsWhileOffline = await receipts.count()
-      const draftWhileOffline = await readInputValue(reply)
-      if (
-        disabledOffline !== true ||
-        !pressed ||
-        receiptsWhileOffline !== 0 ||
-        typeof draftWhileOffline !== 'string' ||
-        !draftWhileOffline.includes('재연결 테스트')
-      ) {
-        offlineFailed = true
+    let offlineFailed = false
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded' })
+      await waitVisible(page.locator('#links [data-go]').first(), loadTimeoutMs)
+      const appVisible = await page.locator('#app').isVisible()
+      const heading = await readText(page.locator('h1').first())
+      const initialCount = await page.locator('#links [data-go]').count()
+      const frameCount = await page.locator('#viewport iframe').count()
+      const renderErrors = drainPageErrors()
+      checks.render++
+      if (!appVisible || !heading || initialCount < 1 || frameCount < 1 || renderErrors > 0) {
+        failures.push({ rule: 'render', kind: 'render_failed' })
       }
+
+      const searchInput = page.locator('#search')
+      const searchFilled = await waitAndFill(searchInput, 'd-start')
+      const hitClicked = searchFilled && await waitAndClick(page.locator('#links [data-go="d-start"]'))
+      const afterTitle = hitClicked ? await readText(page.locator('h1').first()) : ''
+      const afterFrames = hitClicked ? await page.locator('#viewport iframe').count() : 0
+      const searchErrors = drainPageErrors()
+      checks.search_input++
+      if (!searchFilled || !hitClicked || !afterTitle || afterFrames < 1 || searchErrors > 0) {
+        failures.push({ rule: 'search_input', kind: 'search_input_failed' })
+      }
+
+      const negFilled = await waitAndFill(searchInput, '__qa_nonexistent_screen_2257__')
+      const negMatches = negFilled ? await page.locator('#links [data-go]').count() : -1
+      const clearClicked = negFilled && await waitAndClick(page.locator('#links [data-act="clear"]'))
+      const clearedValue = clearClicked ? await readInputValue(searchInput) : null
+      const restoredCount = clearClicked ? await page.locator('#links [data-go]').count() : 0
+      const negErrors = drainPageErrors()
+      checks.search_negative++
+      if (!negFilled || negMatches !== 0 || !clearClicked || clearedValue !== '' || restoredCount < 1 || negErrors > 0) {
+        failures.push({ rule: 'search_negative', kind: 'search_negative_failed' })
+      }
+
+      await page.goto(offlineUrl, { waitUntil: 'domcontentloaded' })
+      const frame = page.frameLocator('#viewport iframe')
+      const sendBtn = frame.locator('.path-send')
+      const reply = frame.getByRole('textbox', { name: '답장' })
+      const receipts = frame.getByRole('log').getByText('PR 리뷰에게 답장 요청', { exact: true })
+      const sendVisible = await waitVisible(sendBtn, loadTimeoutMs)
+      const replyVisible = await waitVisible(reply)
+      offlineFailed = !sendVisible || !replyVisible
+      if (!offlineFailed) {
+        const disabledOffline = await readDisabled(sendBtn)
+        const pressed = await pressKey(reply, 'Enter')
+        if (disabledOffline !== true || !pressed) {
+          offlineFailed = true
+        } else {
+          const deadline = Date.now() + offlineSettleMs
+          while (!offlineFailed) {
+            const receiptsWhileOffline = await receipts.count()
+            const draftWhileOffline = await readInputValue(reply)
+            if (
+              receiptsWhileOffline !== 0 ||
+              typeof draftWhileOffline !== 'string' ||
+              !draftWhileOffline.includes('재연결 테스트') ||
+              pageErrors.length > 0
+            ) {
+              offlineFailed = true
+              break
+            }
+            const remaining = deadline - Date.now()
+            if (remaining <= 0) break
+            await sleep(Math.min(offlinePollIntervalMs, remaining))
+          }
+        }
+      }
+    } finally {
+      await page.close?.()
     }
-    if (pageErrors.length > offlineErrorsStart) {
+    if (drainPageErrors() > 0) {
       offlineFailed = true
     }
     checks.offline_negative++
@@ -662,6 +752,11 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
     const reconnectPage = await context.newPage()
     const reconnectPageErrors = []
     reconnectPage.on('pageerror', error => reconnectPageErrors.push(String(error?.message ?? error)))
+    let reconnectSendVisible = false
+    let reconnected = false
+    let enabledAfterReconnect = null
+    let noticeSent = false
+    let receiptsAfterSend = 0
     try {
       await reconnectPage.goto(offlineUrl, { waitUntil: 'domcontentloaded' })
       const reconnectFrame = reconnectPage.frameLocator('#viewport iframe')
@@ -669,28 +764,27 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
       const reconnectNoticeBtn = reconnectFrame.locator('.path-notice').getByRole('button', { name: '다시 연결' })
       const reconnectNoticeSendBtn = reconnectFrame.locator('.path-notice [data-path="send"]')
       const reconnectReceipts = reconnectFrame.getByRole('log').getByText('PR 리뷰에게 답장 요청', { exact: true })
-      const reconnectSendVisible = await waitVisible(reconnectSendBtn, loadTimeoutMs)
-      const reconnected = reconnectSendVisible && await waitAndClick(reconnectNoticeBtn)
-      const enabledAfterReconnect = reconnected ? await readEnabled(reconnectSendBtn) : null
-      const noticeSent = reconnected && await waitAndClick(reconnectNoticeSendBtn)
-      let receiptsAfterSend = 0
+      reconnectSendVisible = await waitVisible(reconnectSendBtn, loadTimeoutMs)
+      reconnected = reconnectSendVisible && await waitAndClick(reconnectNoticeBtn)
+      enabledAfterReconnect = reconnected ? await readEnabled(reconnectSendBtn) : null
+      noticeSent = reconnected && await waitAndClick(reconnectNoticeSendBtn)
       if (noticeSent) {
         await waitVisible(reconnectReceipts.first())
         receiptsAfterSend = await reconnectReceipts.count()
       }
-      checks.reconnect_send++
-      if (
-        !reconnectSendVisible ||
-        !reconnected ||
-        enabledAfterReconnect !== true ||
-        !noticeSent ||
-        receiptsAfterSend !== 1 ||
-        reconnectPageErrors.length > 0
-      ) {
-        failures.push({ rule: 'reconnect_send', kind: 'reconnect_send_failed' })
-      }
     } finally {
       await reconnectPage.close?.()
+    }
+    checks.reconnect_send++
+    if (
+      !reconnectSendVisible ||
+      !reconnected ||
+      enabledAfterReconnect !== true ||
+      !noticeSent ||
+      receiptsAfterSend !== 1 ||
+      reconnectPageErrors.length > 0
+    ) {
+      failures.push({ rule: 'reconnect_send', kind: 'reconnect_send_failed' })
     }
 
     return { checks, failures }

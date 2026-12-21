@@ -219,24 +219,27 @@ function seedWebBase(commit, files = {}) {
     'app/apps/web/e2e/home-optional-project.spec.ts': 'export {}\n'
   }
   for (const [path, content] of Object.entries({ ...defaults, ...files })) commit(path, content)
-  return commit('.gitignore', 'app/apps/web/node_modules/\n')
+  return commit('.gitignore', 'app/apps/web/node_modules/\napp/apps/web/dist/\n')
 }
 
 function installFakeWebRuntime(cwd, {
   vitestMode = 'pass',
   playwrightMode = 'pass',
-  conflictMode = 'pass'
+  conflictMode = 'pass',
+  viteMode = 'pass'
 } = {}) {
   const webRoot = join(cwd, 'app/apps/web')
   const binDir = join(webRoot, 'node_modules/.bin')
   const pwDir = join(webRoot, 'node_modules/@playwright/test')
   const vitestLog = join(binDir, 'vitest.log')
   const playwrightLog = join(binDir, 'playwright.log')
+  const viteLog = join(binDir, 'vite.log')
   const pairCounter = join(binDir, 'pair-count.txt')
   mkdirSync(binDir, { recursive: true })
   mkdirSync(pwDir, { recursive: true })
   rmSync(vitestLog, { force: true })
   rmSync(playwrightLog, { force: true })
+  rmSync(viteLog, { force: true })
   rmSync(pairCounter, { force: true })
   writeFileSync(join(pwDir, 'package.json'), JSON.stringify({ name: '@playwright/test', main: 'index.cjs' }) + '\n')
   writeFileSync(join(pwDir, 'index.cjs'), `
@@ -283,9 +286,13 @@ exports.chromium = {
                 if (role === 'textbox') return {
                   async waitFor() {},
                   async press(key) {
-                    if (key === 'Enter' && (!offline || html.includes('OFFLINE_GUARD_BROKEN'))) {
-                      receiptCount++
-                      draft = ''
+                    if (key === 'Enter') {
+                      if (!offline || html.includes('OFFLINE_GUARD_BROKEN')) {
+                        receiptCount++
+                        draft = ''
+                      } else if (html.includes('OFFLINE_ASYNC_BROKEN')) {
+                        setTimeout(() => { receiptCount++; draft = '' }, 40)
+                      }
                     }
                   },
                   async inputValue() { return draft }
@@ -308,7 +315,7 @@ exports.chromium = {
                 offline = true
                 receiptCount = 0
                 draft = '@PR 리뷰 재연결 테스트 결과를 정리해 줘.'
-                if (html.includes('PAGE_ERROR')) for (const fn of listeners) fn(new Error('page_boom'))
+                if (/\bPAGE_ERROR\b/.test(html)) for (const fn of listeners) fn(new Error('page_boom'))
               },
               async close() {},
               locator(sel) {
@@ -317,7 +324,12 @@ exports.chromium = {
                 if (sel === '#viewport iframe') return { async count() { return html.includes('RENDER_BROKEN') ? 0 : 1 } }
                 if (sel === '#search') return {
                   async waitFor() {},
-                  async fill(v) { searchVal = v },
+                  async fill(v) {
+                    searchVal = v
+                    if (v === 'd-start' && html.includes('SEARCH_INPUT_PAGE_ERROR')) {
+                      for (const fn of listeners) fn(new Error('search_input_boom'))
+                    }
+                  },
                   async inputValue() { return searchVal }
                 }
                 if (sel === '#links [data-go]') return {
@@ -328,16 +340,22 @@ exports.chromium = {
                   }
                 }
                 if (sel === '#links [data-go="d-start"]') return {
-                  async waitFor() { if (searchVal !== 'd-start') throw timeoutError('d-start') },
-                  async isVisible() { return searchVal === 'd-start' },
-                  async click() { if (searchVal !== 'd-start') throw timeoutError('d-start') }
+                  async waitFor() { if (searchVal !== 'd-start' || html.includes('SEARCH_WRONG_MATCH')) throw timeoutError('d-start') },
+                  async isVisible() { return searchVal === 'd-start' && !html.includes('SEARCH_WRONG_MATCH') },
+                  async click() { if (searchVal !== 'd-start' || html.includes('SEARCH_WRONG_MATCH')) throw timeoutError('d-start') }
                 }
                 if (sel === '#links [data-act="clear"]') {
                   const visible = () => searchVal === '__qa_nonexistent_screen_2257__' && !html.includes('SEARCH_NEGATIVE_BROKEN')
                   return {
                     async waitFor() { if (!visible()) throw timeoutError('clear') },
                     async isVisible() { return visible() },
-                    async click() { if (!visible()) throw timeoutError('clear'); searchVal = '' }
+                    async click() {
+                      if (!visible()) throw timeoutError('clear')
+                      searchVal = ''
+                      if (html.includes('SEARCH_CLEAR_PAGE_ERROR')) {
+                        for (const fn of listeners) fn(new Error('search_clear_boom'))
+                      }
+                    }
                   }
                 }
                 return { async count() { return 0 }, async isVisible() { return false } }
@@ -442,6 +460,31 @@ fs.writeFileSync(outFile, JSON.stringify({
 process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
 `, { mode: 0o755 })
 
+  const viteBin = join(binDir, 'vite')
+  rmSync(viteBin, { force: true })
+  if (viteMode !== 'missing_bin') {
+    writeFileSync(viteBin, `#!${process.execPath}
+const fs = require('node:fs')
+const path = require('node:path')
+const args = process.argv.slice(2)
+if (!args.includes('build')) process.exit(2)
+const mode = ${JSON.stringify(viteMode)}
+const logPath = ${JSON.stringify(viteLog)}
+fs.appendFileSync(logPath, JSON.stringify({
+  args,
+  cwd: process.cwd(),
+  hasSecret: Object.prototype.hasOwnProperty.call(process.env, 'QA_TEST_SECRET')
+}) + '\\n')
+if (mode === 'fail') process.exit(1)
+if (mode === 'pass') {
+  const distDir = path.join(process.cwd(), 'dist')
+  fs.mkdirSync(distDir, { recursive: true })
+  fs.writeFileSync(path.join(distDir, 'index.html'), '<html><body>fresh-build</body></html>\\n')
+}
+process.exit(0)
+`, { mode: 0o755 })
+  }
+
   const playwrightBin = join(binDir, 'playwright')
   writeFileSync(playwrightBin, `#!${process.execPath}
 const fs = require('node:fs')
@@ -451,8 +494,13 @@ if (!args.includes('--retries=0')) process.exit(2)
 const outFile = process.env.PLAYWRIGHT_JSON_OUTPUT_NAME
 const mode = ${JSON.stringify(playwrightMode)}
 const logPath = ${JSON.stringify(playwrightLog)}
+const distIndex = path.join(process.cwd(), 'dist', 'index.html')
 fs.appendFileSync(logPath, JSON.stringify({
   args,
+  cwd: process.cwd(),
+  ci: process.env.CI ?? null,
+  hasDist: fs.existsSync(distIndex),
+  distContent: fs.existsSync(distIndex) ? fs.readFileSync(distIndex, 'utf8') : null,
   hasSecret: Object.prototype.hasOwnProperty.call(process.env, 'QA_TEST_SECRET')
 }) + '\\n')
 if (mode === 'empty_report') {
@@ -495,7 +543,7 @@ fs.writeFileSync(outFile, JSON.stringify({
 }))
 process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
 `, { mode: 0o755 })
-  return { vitestLog, playwrightLog }
+  return { vitestLog, playwrightLog, viteLog }
 }
 
 test('design preview runs browser input and negative control probes and fails on defects',t=>{
@@ -708,4 +756,123 @@ test('playwright probe fails closed on exit mismatch, suite errors, empty report
     assert.equal(result.state,'held',playwrightMode)
     assert.ok(result.reasons.includes('unavailable:focused'),`${playwrightMode}: ${JSON.stringify(result.reasons)}`)
   }
+})
+
+test('changing only unsupported home-optional-project spec stays uncovered and held without running probes',t=>{
+  const {cwd,evidence,commit,run}=setup(t)
+  const setupBase=seedWebBase(commit)
+  installFakeWebRuntime(cwd)
+  const head=commit('app/apps/web/e2e/home-optional-project.spec.ts','export const broken = true\n')
+  const {status,result}=run(head,{base:setupBase})
+  assert.equal(status,1)
+  assert.equal(result.state,'held')
+  assert.deepEqual([result.metrics.started,result.metrics.executed],[0,0])
+  assert.deepEqual(result.targets,[])
+  assert.deepEqual(probeFolders(evidence),[])
+  const stored=JSON.parse(readFileSync(result.evidence.path,'utf8'))
+  assert.ok(stored.reasons.includes('uncovered:focused:app/apps/web/e2e/home-optional-project.spec.ts'))
+  assert.ok(stored.reasons.includes('uncovered:pair:app/apps/web/e2e/home-optional-project.spec.ts'))
+})
+
+test('changing catalog test or spec files without mutation coverage holds for independent review',t=>{
+  const {cwd,commit,run}=setup(t)
+  seedWebBase(commit,{
+    'app/apps/web/src/components/composer/composer.tsx':'export const composer = 0\n',
+    'app/apps/web/src/components/project/conflict-card.tsx':'export const ConflictCard = 0\n'
+  })
+  installFakeWebRuntime(cwd)
+  for (const testPath of [
+    'app/apps/web/test/home-project-request.test.tsx',
+    'app/apps/web/test/role-chat.test.tsx',
+    'app/apps/web/e2e/home-c20-pm-request.spec.ts',
+    'app/apps/web/test/new-session-conflict.test.tsx'
+  ]) {
+    const before=commit('README.md',`before ${testPath}\n`)
+    const head=commit(testPath,`export const weakened = ${JSON.stringify(testPath)}\n`)
+    const {status,result}=run(head,{base:before})
+    assert.equal(status,1,testPath)
+    assert.equal(result.state,'held',testPath)
+    assert.equal(result.metrics.started,2,testPath)
+    assert.equal(result.metrics.passed,2,testPath)
+    assert.ok(result.reasons.includes(`test_changed_needs_review:${testPath}`),`${testPath}: ${JSON.stringify(result.reasons)}`)
+  }
+  const mixedBase=commit('README.md','mixed base\n')
+  commit('app/apps/web/src/components/composer/composer.tsx','export const composer = 1\n')
+  const mixedHead=commit('app/apps/web/test/home-project-request.test.tsx','export const weakenedWithProduct = true\n')
+  const mixed=run(mixedHead,{base:mixedBase})
+  assert.equal(mixed.status,1)
+  assert.equal(mixed.result.state,'held')
+  assert.ok(mixed.result.reasons.includes('test_changed_needs_review:app/apps/web/test/home-project-request.test.tsx'))
+})
+
+test('playwright probe builds fresh isolated dist with CI=1 without touching user dist and fails closed when unavailable',t=>{
+  const {cwd,commit,run}=setup(t)
+  const setupBase=seedWebBase(commit,{'app/apps/web/src/components/composer/composer.tsx':'export const composer = 0\n'})
+  const head=commit('app/apps/web/src/components/composer/composer.tsx','export const composer = 1\n')
+  const userDistDir=join(cwd,'app/apps/web/dist')
+  const userDistIndex=join(userDistDir,'index.html')
+  mkdirSync(userDistDir,{recursive:true})
+  writeFileSync(userDistIndex,'<html><body>stale-dist</body></html>\n')
+  const {playwrightLog,viteLog}=installFakeWebRuntime(cwd)
+  const pass=run(head,{base:setupBase},{QA_TEST_SECRET:'do-not-leak'})
+  assert.equal(pass.status,0,JSON.stringify(pass.result?.reasons))
+  const realUserWeb=realpathSync(join(cwd,'app/apps/web'))
+  const viteCalls=readFileSync(viteLog,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  const pwCalls=readFileSync(playwrightLog,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  assert.equal(viteCalls.length,1)
+  assert.equal(pwCalls.length,1)
+  assert.notEqual(viteCalls[0].cwd,realUserWeb)
+  assert.equal(pwCalls[0].cwd,viteCalls[0].cwd)
+  assert.equal(viteCalls[0].hasSecret,false)
+  assert.equal(pwCalls[0].ci,'1')
+  assert.equal(pwCalls[0].hasDist,true)
+  assert.equal(pwCalls[0].distContent,'<html><body>fresh-build</body></html>\n')
+  assert.equal(readFileSync(userDistIndex,'utf8'),'<html><body>stale-dist</body></html>\n')
+
+  for (const viteMode of ['missing_bin','fail','missing_dist']) {
+    installFakeWebRuntime(cwd,{viteMode})
+    const failed=run(head,{base:setupBase})
+    assert.equal(failed.status,1,viteMode)
+    assert.equal(failed.result.state,'held',viteMode)
+    assert.ok(failed.result.reasons.includes('unavailable:focused'),`${viteMode}: ${JSON.stringify(failed.result.reasons)}`)
+  }
+})
+
+test('design preview catches async offline leak, wrong positive match, and search or clear page errors',t=>{
+  const {cwd,evidence,commit,run}=setup(t)
+  const setupBase=seedWebBase(commit,{'design/ui/agentflow/index.html':'<html><body>base</body></html>\n'})
+  installFakeWebRuntime(cwd)
+  const readFocusedResult=runResult=>{
+    const report=JSON.parse(readFileSync(runResult.report.path,'utf8'))
+    const focused=report.checks.find(item=>item.id==='focused')
+    return JSON.parse(readFileSync(join(evidence,focused.artifact.path),'utf8')).results[0]
+  }
+
+  const asyncOffline=commit('design/ui/agentflow/index.html','<html><body>OFFLINE_ASYNC_BROKEN</body></html>\n')
+  const asyncRes=run(asyncOffline,{base:setupBase})
+  assert.equal(asyncRes.status,1)
+  assert.equal(asyncRes.result.state,'held')
+  assert.ok(asyncRes.result.reasons.includes('failed:focused'))
+  assert.deepEqual(readFocusedResult(asyncRes.result).failures,[{rule:'offline_negative',kind:'offline_guard_failed'}])
+
+  const wrongMatch=commit('design/ui/agentflow/index.html','<html><body>SEARCH_WRONG_MATCH</body></html>\n')
+  const wrongMatchRes=run(wrongMatch,{base:setupBase})
+  assert.equal(wrongMatchRes.status,1)
+  assert.equal(wrongMatchRes.result.state,'held')
+  assert.ok(wrongMatchRes.result.reasons.includes('failed:pair'))
+  assert.ok(wrongMatchRes.result.reasons.includes('failed:focused'))
+
+  const searchInputErr=commit('design/ui/agentflow/index.html','<html><body>SEARCH_INPUT_PAGE_ERROR</body></html>\n')
+  const searchInputRes=run(searchInputErr,{base:setupBase})
+  assert.equal(searchInputRes.status,1)
+  assert.equal(searchInputRes.result.state,'held')
+  assert.ok(searchInputRes.result.reasons.includes('failed:focused'))
+  assert.deepEqual(readFocusedResult(searchInputRes.result).failures,[{rule:'search_input',kind:'search_input_failed'}])
+
+  const searchClearErr=commit('design/ui/agentflow/index.html','<html><body>SEARCH_CLEAR_PAGE_ERROR</body></html>\n')
+  const searchClearRes=run(searchClearErr,{base:setupBase})
+  assert.equal(searchClearRes.status,1)
+  assert.equal(searchClearRes.result.state,'held')
+  assert.ok(searchClearRes.result.reasons.includes('failed:focused'))
+  assert.deepEqual(readFocusedResult(searchClearRes.result).failures,[{rule:'search_negative',kind:'search_negative_failed'}])
 })
