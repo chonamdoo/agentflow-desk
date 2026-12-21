@@ -6,7 +6,9 @@ import {
   Clock,
   HelpCircle,
   Info,
+  Loader2,
   Plus,
+  RotateCcw,
   ShieldCheck,
   Smartphone,
   Wifi,
@@ -15,20 +17,28 @@ import {
 } from "lucide-react";
 import { type CSSProperties, useMemo, useState } from "react";
 import { useClient } from "@/lib/api";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { QaEvidenceViewer, type SelectedEvidenceTarget } from "./qa-evidence-viewer";
 import {
   canMutateQaSession,
   createQaRequestId,
   evaluateQaOverallVerdict,
+  formatQaNodeSummary,
+  formatQaPlatformList,
+  hasOnlineQaNode,
+  hasOnlineQaNodesForAll,
+  matchingQaNodes,
   QA_BINDING_LINKS,
   QA_SUITE_OPTIONS,
   QA_VERDICT_LABELS,
+  type QaNodeAvailability,
   type QaOverallVerdict,
   type QaSessionScope,
   REAL_DEVICE_MANUAL_CHECKS,
   resolveCancelNotice,
   resolveRunPrCommit,
   shortSha,
+  supportedQaPlatforms,
 } from "./qa-helpers";
 import { QaPlatformCard } from "./qa-platform-card";
 
@@ -37,8 +47,6 @@ export interface TaskQaTabProps {
   readonly afRun: string;
   readonly prs?: readonly AfPr[];
   readonly sessionScope?: QaSessionScope | null;
-  readonly nodeOnline?: boolean;
-  readonly nodeName?: string | null;
   readonly draftBotNote?: string | null;
 }
 
@@ -87,6 +95,7 @@ function OverallVerdictIcon({ verdict }: { readonly verdict: QaOverallVerdict })
 }
 
 const QA_ACTIVE_POLL_INTERVAL_MS = 2_000;
+const QA_NODE_POLL_INTERVAL_MS = 15_000;
 
 function isAttemptActive(attempt: QaAttempt): boolean {
   return attempt.state === "queued" || attempt.state === "leased" || attempt.state === "running";
@@ -108,6 +117,7 @@ function QaRequestCreateCard({
   selectedPlatforms,
   onTogglePlatform,
   canMutate,
+  canStartSelectedPlatforms,
   pendingCreate,
   onCreate,
   onCancel,
@@ -120,6 +130,7 @@ function QaRequestCreateCard({
   readonly selectedPlatforms: readonly QaPlatform[];
   readonly onTogglePlatform: (platform: QaPlatform) => void;
   readonly canMutate: boolean;
+  readonly canStartSelectedPlatforms: boolean;
   readonly pendingCreate: boolean;
   readonly onCreate: () => void;
   readonly onCancel?: () => void;
@@ -185,7 +196,7 @@ function QaRequestCreateCard({
               type="button"
               className="btn action"
               data-testid="qa-create-btn"
-              disabled={!prCommit || pendingCreate}
+              disabled={!prCommit || pendingCreate || !canStartSelectedPlatforms}
               data-pending={pendingCreate ? "true" : undefined}
               onClick={onCreate}
             >
@@ -228,12 +239,12 @@ export function TaskQaTab({
   afRun,
   prs,
   sessionScope = "local_owner",
-  nodeOnline = true,
-  nodeName = "로컬 QA 실행기",
   draftBotNote = null,
 }: TaskQaTabProps) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const authEpoch = useComposerDraftAuthEpoch();
+  const normalizedProjectId = projectId.trim();
   const canMutate = canMutateQaSession(sessionScope);
   const prCommit = resolveRunPrCommit(afRun, prs);
 
@@ -251,6 +262,55 @@ export function TaskQaTab({
   const [actionError, setActionError] = useState<string | null>(null);
 
   const qaQueryKey = ["qa", "requests", projectId, afRun] as const;
+
+  const nodesQuery = useQuery({
+    queryKey: ["qa", "nodes", normalizedProjectId, authEpoch] as const,
+    queryFn: () => client.qa.listNodes(),
+    enabled: Boolean(normalizedProjectId),
+    staleTime: 0,
+    retry: false,
+    refetchInterval: QA_NODE_POLL_INTERVAL_MS,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
+    refetchOnReconnect: "always",
+  });
+
+  const nodeAvailability: QaNodeAvailability = useMemo(() => {
+    if (!normalizedProjectId) {
+      return { kind: "error", message: "프로젝트를 확인할 수 없습니다" };
+    }
+    if (nodesQuery.isPending || (nodesQuery.isFetching && nodesQuery.isError)) {
+      return { kind: "loading" };
+    }
+    if (nodesQuery.isError) {
+      const errorMessage =
+        nodesQuery.error instanceof Error && nodesQuery.error.name === "ZodError"
+          ? "QA 노드 응답 형식을 확인하지 못했습니다"
+          : nodesQuery.error instanceof Error
+            ? nodesQuery.error.message
+            : "QA 노드 상태를 확인하지 못했습니다";
+      return {
+        kind: "error",
+        message: errorMessage,
+      };
+    }
+    const matched = matchingQaNodes(nodesQuery.data?.nodes ?? [], normalizedProjectId);
+    if (matched.length === 0) {
+      return { kind: "offline" };
+    }
+    return {
+      kind: "online",
+      nodes: matched,
+      platforms: supportedQaPlatforms(matched),
+    };
+  }, [
+    normalizedProjectId,
+    nodesQuery.isPending,
+    nodesQuery.isFetching,
+    nodesQuery.isError,
+    nodesQuery.error,
+    nodesQuery.data,
+  ]);
 
   const { data, isLoading, error } = useQuery({
     queryKey: qaQueryKey,
@@ -404,12 +464,32 @@ export function TaskQaTab({
     });
   };
 
+  const canStartSelectedPlatforms = hasOnlineQaNodesForAll(nodeAvailability, selectedPlatforms);
+  const canApproveActiveRequest =
+    activeRequest !== null &&
+    hasOnlineQaNodesForAll(nodeAvailability, activeRequest.requiredPlatforms);
+
+  const handleCreate = () => {
+    if (!canMutate || !prCommit || !canStartSelectedPlatforms) return;
+    createMutation.mutate();
+  };
+
+  const handleApprove = (req: QaRequest) => {
+    if (!canMutate || !hasOnlineQaNodesForAll(nodeAvailability, req.requiredPlatforms)) return;
+    approveMutation.mutate(req);
+  };
+
+  const handleRerun = (requestId: string, platform: QaPlatform) => {
+    if (!canMutate || !hasOnlineQaNode(nodeAvailability, platform)) return;
+    rerunMutation.mutate({ requestId, platform });
+  };
+
   const overallVerdict = activeRequest
     ? evaluateQaOverallVerdict(activeRequest.requiredPlatforms, activeRequest.attempts)
     : null;
   const overallStyle = overallVerdict ? overallTone(overallVerdict) : null;
   const cancelNotice = activeRequest
-    ? resolveCancelNotice(activeRequest.attempts, nodeOnline)
+    ? resolveCancelNotice(activeRequest.attempts, nodeAvailability)
     : null;
   const hasBindingMismatch = Boolean(
     activeRequest?.attempts.some((item) => item.result?.code === "binding_mismatch"),
@@ -422,26 +502,67 @@ export function TaskQaTab({
     });
   }, [activeRequest]);
 
+  const statusBarTone =
+    nodeAvailability.kind === "online"
+      ? "ok"
+      : nodeAvailability.kind === "loading"
+        ? "wait"
+        : "off";
+
   return (
     <div data-testid="task-qa-tab" className="space-y-4">
-      <div data-testid="qa-node-status-bar" data-t={nodeOnline ? "ok" : "off"} className="qbar">
+      <div
+        data-testid="qa-node-status-bar"
+        data-t={statusBarTone}
+        data-node-status={nodeAvailability.kind}
+        className="qbar"
+      >
         <span className="g">
-          {nodeOnline ? (
+          {nodeAvailability.kind === "online" ? (
             <Wifi className="size-4 text-[var(--done)]" />
+          ) : nodeAvailability.kind === "loading" ? (
+            <Loader2 className="size-4 animate-spin text-[var(--fg3)]" />
+          ) : nodeAvailability.kind === "error" ? (
+            <AlertCircle className="size-4 text-[var(--failed)]" />
           ) : (
             <WifiOff className="size-4 text-[var(--fg3)]" />
           )}
         </span>
         <div className="min-w-0 flex-1">
           <p className="t-ui text-[var(--fg)]">
-            {nodeOnline ? `QA 노드 연결됨 — ${nodeName ?? "로컬 실행기"}` : "QA 노드 오프라인"}
+            {nodeAvailability.kind === "online"
+              ? `QA 노드 연결됨 — ${formatQaNodeSummary(nodeAvailability.nodes)}`
+              : nodeAvailability.kind === "loading"
+                ? "QA 노드 연결 확인 중"
+                : nodeAvailability.kind === "error"
+                  ? !normalizedProjectId
+                    ? "프로젝트를 확인할 수 없습니다"
+                    : "QA 노드 상태를 확인하지 못했습니다"
+                  : "QA 노드 오프라인"}
           </p>
           <p className="t-2xs ink3">
-            {nodeOnline
-              ? "Android · iOS · 후보 빌드를 당겨 실행합니다"
-              : "노드가 돌아올 때까지 새 실행을 시작하지 않습니다"}
+            {nodeAvailability.kind === "online"
+              ? `${formatQaPlatformList(nodeAvailability.platforms)} · 후보 빌드를 당겨 실행합니다`
+              : nodeAvailability.kind === "loading"
+                ? "실행 가능한 QA 노드 연결 상태를 확인하고 있습니다"
+                : nodeAvailability.kind === "error"
+                  ? !normalizedProjectId
+                    ? "프로젝트 정보가 없어 QA 노드를 조회할 수 없습니다"
+                    : nodeAvailability.message
+                  : "노드가 돌아올 때까지 새 실행을 시작하지 않습니다"}
           </p>
         </div>
+        {nodeAvailability.kind === "error" && Boolean(normalizedProjectId) && (
+          <button
+            type="button"
+            className="btn sm"
+            data-testid="qa-node-retry-btn"
+            onClick={() => void nodesQuery.refetch()}
+          >
+            <RotateCcw className="size-3" />
+            <span>다시 확인</span>
+          </button>
+        )}
         {!canMutate && (
           <span className="chip t-3xs py-0.5" data-testid="qa-readonly-badge">
             읽기 전용 세션
@@ -477,8 +598,9 @@ export function TaskQaTab({
           selectedPlatforms={selectedPlatforms}
           onTogglePlatform={togglePlatform}
           canMutate={canMutate}
+          canStartSelectedPlatforms={canStartSelectedPlatforms}
           pendingCreate={pendingAction === "create"}
-          onCreate={() => createMutation.mutate()}
+          onCreate={handleCreate}
         />
       ) : (
         <div className="space-y-4">
@@ -532,8 +654,9 @@ export function TaskQaTab({
               selectedPlatforms={selectedPlatforms}
               onTogglePlatform={togglePlatform}
               canMutate={canMutate}
+              canStartSelectedPlatforms={canStartSelectedPlatforms}
               pendingCreate={pendingAction === "create"}
-              onCreate={() => createMutation.mutate()}
+              onCreate={handleCreate}
               onCancel={() => setShowCreateRequest(false)}
             />
           )}
@@ -591,9 +714,9 @@ export function TaskQaTab({
                     type="button"
                     className="btn action"
                     data-testid="qa-approve-btn"
-                    disabled={pendingAction === "approve"}
+                    disabled={pendingAction === "approve" || !canApproveActiveRequest}
                     data-pending={pendingAction === "approve" ? "true" : undefined}
-                    onClick={() => approveMutation.mutate(activeRequest)}
+                    onClick={() => handleApprove(activeRequest)}
                   >
                     <Check className="size-4" />
                     <span>승인하고 실행</span>
@@ -673,6 +796,7 @@ export function TaskQaTab({
                       })
                     }
                     canMutate={canMutate}
+                    canStartPlatform={hasOnlineQaNode(nodeAvailability, platform)}
                     onCancelAttempt={(targetPlatform, attempt) =>
                       cancelMutation.mutate({
                         requestId: activeRequest.requestId,
@@ -681,10 +805,7 @@ export function TaskQaTab({
                       })
                     }
                     onRerunPlatform={(targetPlatform) =>
-                      rerunMutation.mutate({
-                        requestId: activeRequest.requestId,
-                        platform: targetPlatform,
-                      })
+                      handleRerun(activeRequest.requestId, targetPlatform)
                     }
                     pendingAction={pendingAction}
                   />

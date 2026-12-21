@@ -4,6 +4,7 @@ import type {
   QaArtifact,
   QaAttempt,
   QaJobState,
+  QaNodeListResponse,
   QaPlatform,
   QaRequest,
   QaVerdict,
@@ -11,6 +12,19 @@ import type {
 
 export type QaSessionScope = MobileScope | "local_owner" | "unauthorized";
 export type QaOverallVerdict = QaVerdict | "queued";
+export type QaNode = QaNodeListResponse["nodes"][number];
+
+export type QaNodeAvailability =
+  | { readonly kind: "loading" }
+  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "offline" }
+  | {
+      readonly kind: "online";
+      readonly nodes: readonly QaNode[];
+      readonly platforms: readonly QaPlatform[];
+    };
+
+const ALL_QA_PLATFORMS: readonly QaPlatform[] = ["android", "ios"];
 
 export interface QaManualCheckItem {
   readonly id: string;
@@ -155,19 +169,87 @@ export function resolveRunPrCommit(afRun: string, prs: readonly AfPr[] | undefin
   return match ?? null;
 }
 
+export function matchingQaNodes(
+  nodes: readonly QaNode[],
+  projectId: string,
+  requiredPlatforms: readonly QaPlatform[] = [],
+): readonly QaNode[] {
+  const normalizedProjectId = projectId.trim();
+  if (!normalizedProjectId) return [];
+  return nodes.filter(
+    (node) =>
+      node.online === true &&
+      (node.projectIds.length === 0 || node.projectIds.includes(normalizedProjectId)) &&
+      (requiredPlatforms.length === 0 ||
+        node.platforms.length === 0 ||
+        requiredPlatforms.some((platform) => node.platforms.includes(platform))),
+  );
+}
+
+export function supportedQaPlatforms(nodes: readonly QaNode[]): readonly QaPlatform[] {
+  const supported = new Set<QaPlatform>();
+  for (const node of nodes) {
+    if (node.platforms.length === 0) {
+      for (const platform of ALL_QA_PLATFORMS) {
+        supported.add(platform);
+      }
+    } else {
+      for (const platform of node.platforms) {
+        supported.add(platform);
+      }
+    }
+  }
+  return ALL_QA_PLATFORMS.filter((platform) => supported.has(platform));
+}
+
+export function hasOnlineQaNode(availability: QaNodeAvailability, platform: QaPlatform): boolean {
+  if (availability.kind !== "online") return false;
+  return availability.platforms.includes(platform);
+}
+
+export function hasOnlineQaNodesForAll(
+  availability: QaNodeAvailability,
+  platforms: readonly QaPlatform[],
+): boolean {
+  if (availability.kind !== "online" || platforms.length === 0) return false;
+  return platforms.every((platform) => availability.platforms.includes(platform));
+}
+
+export function formatQaNodeSummary(nodes: readonly QaNode[]): string {
+  const first = nodes[0];
+  if (!first) return "";
+  const primaryName = first.label.trim() || first.nodeId;
+  if (nodes.length === 1) return primaryName;
+  return `${primaryName} 외 ${nodes.length - 1}대`;
+}
+
+export function formatQaPlatformList(platforms: readonly QaPlatform[]): string {
+  return platforms.map((platform) => (platform === "android" ? "Android" : "iOS")).join(" · ");
+}
+
 export function resolveCancelNotice(
   attempts: readonly QaAttempt[],
-  nodeOnline: boolean,
+  availability: QaNodeAvailability,
 ): { readonly label: string; readonly detail: string; readonly platforms: QaPlatform[] } | null {
   const pending = attempts.filter(
     (item) =>
       item.cancelRequestedAt !== null && item.state !== "cancelled" && item.state !== "reported",
   );
   if (pending.length === 0) return null;
-  const offline = !nodeOnline || pending.some((item) => item.state === "unknown");
+  const hasUnknownAttempt = pending.some((item) => item.state === "unknown");
   const platforms = Array.from(new Set(pending.map((item) => item.platform)));
+  const label =
+    hasUnknownAttempt || availability.kind === "offline"
+      ? "취소 요청됨 · 노드 오프라인"
+      : availability.kind === "loading"
+        ? "취소 요청됨 · 노드 상태 확인 중"
+        : availability.kind === "error"
+          ? "취소 요청됨 · 노드 상태 확인 불가"
+          : !hasOnlineQaNodesForAll(availability, platforms)
+            ? "취소 요청됨 · 노드 오프라인"
+            : "취소 요청됨";
   return {
-    label: offline ? "취소 요청됨 · 노드 오프라인" : "취소 요청됨",
+    label,
     detail:
       "노드가 프로세스를 끝내고 기기를 반납해 확인하면 그때 취소 완료로 바뀝니다. 그 전까지는 완료라고 적지 않습니다.",
     platforms,
