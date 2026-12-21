@@ -92,6 +92,7 @@ pub struct PersonalConnectionsView {
     confirm_disconnect: bool,
     revoke_preview: Option<PersonalRevokePreviewResponse>,
     personal_action_cap_allowed: bool,
+    personal_action_caps: Option<desk_protocol::Capabilities>,
     actions_panel: crate::parity_panels::PersonalActionsPanelState,
 }
 
@@ -207,6 +208,7 @@ impl PersonalConnectionsView {
             confirm_disconnect: false,
             revoke_preview: None,
             personal_action_cap_allowed: false,
+            personal_action_caps: None,
             actions_panel: crate::parity_panels::PersonalActionsPanelState::default(),
         }
     }
@@ -237,25 +239,22 @@ impl PersonalConnectionsView {
         caps: Option<&desk_protocol::Capabilities>,
         cx: &mut Context<Self>,
     ) {
-        let allowed = desk_protocol::parity::is_personal_action_available(caps);
-        if self.personal_action_cap_allowed != allowed {
+        let allowed = crate::parity_panels::PersonalActionsPanelState::can_use_actions(caps);
+        self.personal_action_caps = caps.cloned();
+        if self.personal_action_cap_allowed != allowed || !allowed {
             self.personal_action_cap_allowed = allowed;
             if !allowed {
-                self.actions_panel.actions.clear();
-                self.actions_panel.state = crate::parity_panels::ParityLoadState::Forbidden(
-                    "개인 작업 실행 권한이 확인되지 않았습니다.".to_string(),
-                );
+                self.actions_panel.clear();
             }
             cx.notify();
         }
     }
 
     pub fn reload_personal_actions(&mut self, cx: &mut Context<Self>) {
-        if !self.personal_action_cap_allowed {
-            self.actions_panel.actions.clear();
-            self.actions_panel.state = crate::parity_panels::ParityLoadState::Forbidden(
-                "개인 작업 실행 권한이 확인되지 않았습니다.".to_string(),
-            );
+        if !crate::parity_panels::PersonalActionsPanelState::can_use_actions(
+            self.personal_action_caps.as_ref(),
+        ) {
+            self.actions_panel.clear();
             cx.notify();
             return;
         }
@@ -271,22 +270,9 @@ impl PersonalConnectionsView {
         self.spawn_task(
             cx,
             async move { client.list_personal_actions().await },
-            move |view, result, _| match result {
-                Ok(actions) => {
-                    view.actions_panel.state = if actions.is_empty() {
-                        crate::parity_panels::ParityLoadState::Empty
-                    } else {
-                        crate::parity_panels::ParityLoadState::Ready
-                    };
-                    view.actions_panel.actions = actions;
-                }
-                Err(err) => {
-                    view.actions_panel.state = if err.is_forbidden() {
-                        crate::parity_panels::ParityLoadState::Forbidden(err.to_string())
-                    } else {
-                        crate::parity_panels::ParityLoadState::Failed(err.to_string())
-                    };
-                }
+            move |view, result, _| {
+                view.actions_panel
+                    .apply_actions(view.personal_action_caps.as_ref(), result);
             },
         );
     }
@@ -443,6 +429,7 @@ impl PersonalConnectionsView {
         self.selected_mail_target = None;
         self.confirm_disconnect = false;
         self.revoke_preview = None;
+        self.actions_panel.clear();
     }
 
     fn clear_results(&mut self) {

@@ -3335,6 +3335,29 @@ impl ThreadPane {
         self.on_side_chat = Some(handler);
     }
 
+    pub(crate) fn clear_side_chat_submit_lock(
+        &mut self,
+        parent_session_id: Option<&str>,
+        retained_child_id: Option<String>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.side_chat_submitting = false;
+        if let (Some(parent), Some(child)) = (parent_session_id, retained_child_id)
+            && self.session_id.as_deref() == Some(parent)
+        {
+            self.pending_side_chat_child = Some((parent.to_string(), child));
+        } else if parent_session_id.is_none() {
+            self.pending_side_chat_child = None;
+        }
+        if let Some(msg) = error
+            && (parent_session_id.is_none() || self.session_id.as_deref() == parent_session_id)
+        {
+            self.error_message = Some(msg);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn finish_side_chat_success(&mut self, clear_draft: bool, cx: &mut Context<Self>) {
         self.side_chat_submitting = false;
         self.pending_side_chat_child = None;
@@ -9355,8 +9378,10 @@ fn render_assistant_message(
                         let card_state = resolve_inline_card_fallback_state(
                             true, false, false, false, false, false,
                         );
-                        content =
-                            content.child(render_note_panel(palette).child(card_state.label_ko()));
+                        if card_state.is_pending() {
+                            content = content
+                                .child(render_note_panel(palette).child(card_state.label_ko()));
+                        }
                         continue;
                     }
                     if a2ui_ctx.pending_block_id.as_deref() == Some(block_id.as_str()) {

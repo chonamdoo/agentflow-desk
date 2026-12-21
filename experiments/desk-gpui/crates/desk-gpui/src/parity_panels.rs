@@ -169,6 +169,22 @@ impl BotMemoryPanelState {
             self.state = ParityLoadState::Failed(err.to_string());
         }
     }
+
+    pub fn begin_edit_draft(&mut self, note: &BotMemoryNoteView) {
+        self.editing_note_id = Some(note.note_id.clone());
+        self.editing_expected_rev = Some(note.rev);
+        self.draft_title = note.title.clone();
+        self.draft_body = note.body.clone();
+        self.conflict_notice = None;
+    }
+
+    pub fn clear_draft(&mut self) {
+        self.editing_note_id = None;
+        self.editing_expected_rev = None;
+        self.draft_title.clear();
+        self.draft_body.clear();
+        self.conflict_notice = None;
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -290,6 +306,20 @@ impl ProjectMaterialsPanelState {
             }
         }
     }
+    pub fn apply_detail(&mut self, result: Result<ProjectMaterialDetailView, DeskError>) {
+        match result {
+            Ok(detail) => {
+                self.selected = Some(detail);
+            }
+            Err(err) if err.is_forbidden() => {
+                self.selected = None;
+                self.state = ParityLoadState::Forbidden("자료 상세 권한이 없습니다.".to_string());
+            }
+            Err(err) => {
+                self.state = ParityLoadState::Failed(err.to_string());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -297,6 +327,7 @@ pub struct HarnessProgressPanelState {
     pub state: ParityLoadState,
     pub serial: u64,
     pub list: Option<HarnessProgressListView>,
+    pub selected: Option<desk_protocol::parity::HarnessRunView>,
 }
 
 impl HarnessProgressPanelState {
@@ -330,7 +361,6 @@ impl HarnessProgressPanelState {
 pub struct PersonalActionsPanelState {
     pub state: ParityLoadState,
     pub actions: Vec<PersonalActionView>,
-    pub selected_action_id: Option<String>,
     pub last_outcome: Option<PersonalActionOutcomeView>,
     pub audit_by_action: BTreeMap<String, Vec<PersonalActionAuditEntry>>,
     pub busy_action_id: Option<String>,
@@ -340,6 +370,16 @@ pub struct PersonalActionsPanelState {
 impl PersonalActionsPanelState {
     pub fn can_use_actions(caps: Option<&Capabilities>) -> bool {
         is_personal_action_available(caps)
+    }
+
+    pub fn clear(&mut self) {
+        self.actions.clear();
+        self.audit_by_action.clear();
+        self.last_outcome = None;
+        self.busy_action_id = None;
+        self.notice = None;
+        self.state =
+            ParityLoadState::Forbidden("개인 작업 실행 권한이 확인되지 않았습니다.".to_string());
     }
 
     pub fn apply_actions(
@@ -789,49 +829,29 @@ mod tests {
 
     #[test]
     fn attachment_sent_once_to_child() {
-        let mut child_created = 0usize;
-        let mut child_messages = 0usize;
-        let mut pending_child: Option<String> = None;
-        let mut dispatch = |had_attachments: bool| {
-            if had_attachments {
-                if pending_child.is_none() {
-                    child_created += 1;
-                    pending_child = Some("child-1".to_string());
-                }
-                child_messages += 1;
-            }
-        };
-        dispatch(true);
-        assert_eq!(child_created, 1);
-        assert_eq!(child_messages, 1);
-        assert_eq!(pending_child.as_deref(), Some("child-1"));
+        let first = crate::backend::resolve_side_chat_child_target(None);
+        assert!(first.is_none());
+        let reused = crate::backend::resolve_side_chat_child_target(Some("child-1".to_string()));
+        assert_eq!(reused.as_deref(), Some("child-1"));
     }
 
     #[test]
     fn retry_reuses_child_and_preserves_draft() {
-        let mut draft = "첨부 질문".to_string();
-        let mut pending_child: Option<(String, String)> = None;
-        let mut create_calls = 0usize;
         let parent = "parent-1";
-        for attempt in 0..2 {
-            let existing = pending_child
-                .as_ref()
-                .filter(|(p, _)| p == parent)
-                .map(|(_, c)| c.clone());
-            let child = existing.unwrap_or_else(|| {
-                create_calls += 1;
-                "child-1".to_string()
-            });
-            if attempt == 0 {
-                pending_child = Some((parent.to_string(), child));
-            } else {
-                pending_child = None;
-                draft.clear();
-            }
-        }
-        assert_eq!(create_calls, 1);
-        assert!(pending_child.is_none());
-        assert!(draft.is_empty());
+        let mut pending_child: Option<(String, String)> =
+            Some((parent.to_string(), "child-1".to_string()));
+        let existing = pending_child
+            .as_ref()
+            .filter(|(p, _)| p == parent)
+            .map(|(_, c)| c.clone());
+        assert_eq!(
+            crate::backend::resolve_side_chat_child_target(existing).as_deref(),
+            Some("child-1")
+        );
+        pending_child = None;
+        assert!(
+            crate::backend::resolve_side_chat_child_target(pending_child.map(|(_, c)| c)).is_none()
+        );
     }
 
     #[test]

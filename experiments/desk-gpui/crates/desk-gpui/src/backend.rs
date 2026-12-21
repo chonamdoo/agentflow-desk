@@ -255,6 +255,12 @@ impl SwarmDecisionAnswerError {
     }
 }
 
+pub(crate) fn resolve_side_chat_child_target(existing_child_id: Option<String>) -> Option<String> {
+    existing_child_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
 pub enum BackendMsg {
     ServerReady {
         generation: u64,
@@ -844,9 +850,16 @@ pub enum BackendMsg {
         result: Result<desk_protocol::parity::ProjectMaterialsListView, String>,
         forbidden: bool,
     },
+    ProjectMaterialDetailLoaded {
+        result: Result<desk_protocol::parity::ProjectMaterialDetailView, String>,
+        forbidden: bool,
+    },
     HarnessProgressLoaded {
         serial: u64,
         result: Result<desk_protocol::parity::HarnessProgressListView, String>,
+    },
+    HarnessProgressDetailLoaded {
+        result: Result<desk_protocol::parity::HarnessRunView, String>,
     },
     BotSkillsLoaded {
         bot_id: String,
@@ -1255,7 +1268,9 @@ impl BackendMsg {
                 | Self::BotMemoryMutationFailed { .. }
                 | Self::BotResultChecklistLoaded { .. }
                 | Self::ProjectMaterialsLoaded { .. }
+                | Self::ProjectMaterialDetailLoaded { .. }
                 | Self::HarnessProgressLoaded { .. }
+                | Self::HarnessProgressDetailLoaded { .. }
                 | Self::BotSkillsLoaded { .. }
                 | Self::BotToneLoaded { .. }
                 | Self::BotBindingsLoaded { .. }
@@ -3373,7 +3388,7 @@ impl BackendController {
                     Err(err) => (None, Err(err.to_string())),
                 }
             } else {
-                let ensured_child = match existing_child_id {
+                let ensured_child = match resolve_side_chat_child_target(existing_child_id) {
                     Some(cid) => Ok(cid),
                     None => {
                         let req = StartSideChatRequest {
@@ -7624,6 +7639,292 @@ impl BackendController {
             };
             let _ = tx
                 .send(BackendMsg::HarnessProgressLoaded { serial, result })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_harness_progress_detail(&self, run_id: String) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .get_harness_progress(&run_id)
+                    .await
+                    .map_err(|err| err.to_string()),
+                None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::HarnessProgressDetailLoaded { result })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_project_material_detail(
+        &self,
+        project_id: String,
+        material_id: String,
+        for_send: bool,
+    ) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let (result, forbidden) = match client {
+                Some(client) => match client
+                    .get_project_material(&project_id, &material_id, for_send)
+                    .await
+                {
+                    Ok(detail) => (Ok(detail), false),
+                    Err(err) => {
+                        let forbidden = err.is_forbidden();
+                        (Err(err.to_string()), forbidden)
+                    }
+                },
+                None => (Err("Desk 서버에 연결되지 않았습니다.".to_string()), false),
+            };
+            let _ = tx
+                .send(BackendMsg::ProjectMaterialDetailLoaded { result, forbidden })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_bot_result_checklist(&self, bot_id: String, block_id: String) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let (result, forbidden) = match client {
+                Some(client) => match client.get_bot_result_checklist(&bot_id, &block_id).await {
+                    Ok(view) => (Ok(view), false),
+                    Err(err) => {
+                        let forbidden = err.is_forbidden();
+                        (Err(err.to_string()), forbidden)
+                    }
+                },
+                None => (Err("Desk 서버에 연결되지 않았습니다.".to_string()), false),
+            };
+            let _ = tx
+                .send(BackendMsg::BotResultChecklistLoaded {
+                    bot_id,
+                    block_id,
+                    item_id: None,
+                    result,
+                    forbidden,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn run_bot_dashboard_action(
+        &self,
+        bot_id: String,
+        action: String,
+        preview_sha256: Option<String>,
+        serial: u64,
+    ) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let (result, revoked, forbidden) = match client {
+                Some(client) => {
+                    let action_res = match action.as_str() {
+                        "confirm" => {
+                            let sha = preview_sha256.unwrap_or_default();
+                            client
+                                .confirm_bot_dashboard(&bot_id, &sha, None, None)
+                                .await
+                        }
+                        "delete" => client.delete_bot_dashboard(&bot_id).await,
+                        "restore" => client.restore_bot_dashboard(&bot_id).await,
+                        "revoke" => client.revoke_bot_dashboard(&bot_id).await,
+                        _ => {
+                            client
+                                .preview_bot_dashboard(&bot_id, &serde_json::json!({}))
+                                .await
+                        }
+                    };
+                    match action_res {
+                        Ok(_) => match client.get_bot_dashboard(&bot_id).await {
+                            Ok(view) => (Ok(view), false, false),
+                            Err(err) => (
+                                Err(err.to_string()),
+                                desk_protocol::parity::is_dashboard_revoked_error(&err),
+                                err.is_forbidden(),
+                            ),
+                        },
+                        Err(err) => (
+                            Err(err.to_string()),
+                            desk_protocol::parity::is_dashboard_revoked_error(&err),
+                            err.is_forbidden(),
+                        ),
+                    }
+                }
+                None => (
+                    Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                    false,
+                    false,
+                ),
+            };
+            let _ = tx
+                .send(BackendMsg::BotDashboardLoaded {
+                    bot_id,
+                    serial,
+                    result,
+                    revoked,
+                    forbidden,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn save_bot_memory_draft(
+        &self,
+        bot_id: String,
+        note_id: Option<String>,
+        expected_rev: Option<i64>,
+        title: String,
+        body: String,
+        serial: u64,
+    ) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let Some(client) = client else {
+                let _ = tx
+                    .send(BackendMsg::BotMemoryMutationFailed {
+                        bot_id,
+                        conflict: false,
+                        forbidden: false,
+                        message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+                    })
+                    .await;
+                return;
+            };
+            let payload = match (&note_id, expected_rev) {
+                (Some(_), Some(rev)) => serde_json::json!({
+                    "expectedRev": rev,
+                    "title": title,
+                    "body": body,
+                    "pinned": false,
+                    "priority": 0,
+                }),
+                _ => serde_json::json!({
+                    "title": title,
+                    "body": body,
+                    "pinned": false,
+                    "priority": 0,
+                }),
+            };
+            let res = match note_id {
+                Some(nid) => client.update_bot_memory(&bot_id, &nid, &payload).await,
+                None => client.create_bot_memory(&bot_id, &payload).await,
+            };
+            match res {
+                Ok(_) => {
+                    let (list_res, forbidden) = match client.list_bot_memory(&bot_id, true).await {
+                        Ok(list) => (Ok(list), false),
+                        Err(err) => (Err(err.to_string()), err.is_forbidden()),
+                    };
+                    let _ = tx
+                        .send(BackendMsg::BotMemoryLoaded {
+                            bot_id,
+                            serial,
+                            result: list_res,
+                            forbidden,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::BotMemoryMutationFailed {
+                            bot_id,
+                            conflict: desk_protocol::parity::is_memory_conflict_error(&err),
+                            forbidden: err.is_forbidden(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn run_bot_memory_action(
+        &self,
+        bot_id: String,
+        action: String,
+        note_id: Option<String>,
+        expected_rev: i64,
+        body_sha256: Option<String>,
+        serial: u64,
+    ) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let Some(client) = client else {
+                return;
+            };
+            let res = match (action.as_str(), note_id) {
+                ("approve", Some(nid)) => client
+                    .approve_bot_memory(
+                        &bot_id,
+                        &nid,
+                        &serde_json::json!({
+                            "expectedRev": expected_rev,
+                            "expectedBodySha256": body_sha256.unwrap_or_default(),
+                            "pinned": false,
+                            "priority": 0,
+                        }),
+                    )
+                    .await
+                    .map(|_| ()),
+                ("forget", Some(nid)) => client
+                    .forget_bot_memory(&bot_id, &nid, expected_rev)
+                    .await
+                    .map(|_| ()),
+                ("expire", _) => client.expire_bot_memory(&bot_id, None).await.map(|_| ()),
+                _ => return,
+            };
+            match res {
+                Ok(()) => {
+                    let (list_res, forbidden) = match client.list_bot_memory(&bot_id, true).await {
+                        Ok(list) => (Ok(list), false),
+                        Err(err) => (Err(err.to_string()), err.is_forbidden()),
+                    };
+                    let _ = tx
+                        .send(BackendMsg::BotMemoryLoaded {
+                            bot_id,
+                            serial,
+                            result: list_res,
+                            forbidden,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::BotMemoryMutationFailed {
+                            bot_id,
+                            conflict: desk_protocol::parity::is_memory_conflict_error(&err),
+                            forbidden: err.is_forbidden(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn upsert_bot_page(&self, bot_id: String, body: serde_json::Value, serial: u64) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => match client.upsert_bot_page(&bot_id, &body).await {
+                    Ok(_) => client.read_bot_pages(&bot_id, None).await,
+                    Err(desk_protocol::DeskError::HttpStatus { status, .. }) => {
+                        desk_protocol::bot_pages::PageView::Failed(Some(status))
+                    }
+                    Err(_) => desk_protocol::bot_pages::PageView::Failed(None),
+                },
+                None => desk_protocol::bot_pages::PageView::Failed(None),
+            };
+            let _ = tx
+                .send(BackendMsg::BotPagesLoaded {
+                    bot_id,
+                    serial,
+                    result,
+                })
                 .await;
         });
     }

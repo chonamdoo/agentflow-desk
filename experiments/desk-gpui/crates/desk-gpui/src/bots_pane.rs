@@ -2901,12 +2901,26 @@ pub struct BotsPane {
     page_serial: u64,
     pub(crate) on_pages: Option<bot_pages_view::PageHandler>,
     pub(crate) on_pages_revoke: Option<bot_pages_view::PageRevokeHandler>,
+    pub(crate) on_pages_upsert: Option<Arc<dyn Fn(String, serde_json::Value, u64) + Send + Sync>>,
     pub(crate) on_load_bot_dashboard: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_dashboard_action:
+        Option<Arc<dyn Fn(String, String, Option<String>, u64) + Send + Sync>>,
     pub(crate) on_load_bot_memory: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
-    pub(crate) on_load_project_materials: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_save_bot_memory_draft:
+        Option<Arc<dyn Fn(String, Option<String>, Option<i64>, String, String, u64) + Send + Sync>>,
+    pub(crate) on_memory_action:
+        Option<Arc<dyn Fn(String, String, Option<String>, i64, Option<String>, u64) + Send + Sync>>,
+    pub(crate) on_load_project_materials:
+        Option<Arc<dyn Fn(String, Option<String>, u64) + Send + Sync>>,
+    pub(crate) on_load_project_material_detail:
+        Option<Arc<dyn Fn(String, String, bool) + Send + Sync>>,
     pub(crate) on_load_harness_progress: Option<Arc<dyn Fn(Option<String>, u64) + Send + Sync>>,
+    pub(crate) on_load_harness_progress_detail: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub(crate) on_load_result_checklist: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub(crate) on_patch_result_checklist:
         Option<Arc<dyn Fn(String, String, String, bool, Option<String>) + Send + Sync>>,
+    pub(crate) parity_capabilities: Option<desk_protocol::Capabilities>,
+    pub(crate) active_project_id: Option<String>,
     pub(crate) dashboard_panel: crate::parity_panels::BotDashboardPanelState,
     pub(crate) memory_panel: crate::parity_panels::BotMemoryPanelState,
     pub(crate) materials_panel: crate::parity_panels::ProjectMaterialsPanelState,
@@ -3124,11 +3138,20 @@ impl BotsPane {
             page_serial: 0,
             on_pages: None,
             on_pages_revoke: None,
+            on_pages_upsert: None,
             on_load_bot_dashboard: None,
+            on_dashboard_action: None,
             on_load_bot_memory: None,
+            on_save_bot_memory_draft: None,
+            on_memory_action: None,
             on_load_project_materials: None,
+            on_load_project_material_detail: None,
             on_load_harness_progress: None,
+            on_load_harness_progress_detail: None,
+            on_load_result_checklist: None,
             on_patch_result_checklist: None,
+            parity_capabilities: None,
+            active_project_id: None,
             dashboard_panel: crate::parity_panels::BotDashboardPanelState::default(),
             memory_panel: crate::parity_panels::BotMemoryPanelState::default(),
             materials_panel: crate::parity_panels::ProjectMaterialsPanelState::default(),
@@ -5559,6 +5582,24 @@ impl BotsPane {
 
     pub fn selected_bot_id(&self) -> Option<&str> {
         self.selection.selected_bot_id()
+    }
+
+    pub(crate) fn set_parity_context(
+        &mut self,
+        caps: Option<&desk_protocol::Capabilities>,
+        active_project_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.parity_capabilities = caps.cloned();
+        self.active_project_id = active_project_id;
+        if !crate::parity_panels::ProjectMaterialsPanelState::can_list(caps) {
+            self.materials_panel.list = None;
+            self.materials_panel.selected = None;
+        }
+        if !crate::parity_panels::BotResultChecklistState::can_access(caps) {
+            self.result_checklists.clear();
+        }
+        cx.notify();
     }
 
     #[cfg(any(test, feature = "test-support"))]

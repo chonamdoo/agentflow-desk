@@ -4526,21 +4526,72 @@ impl DeskApp {
             pane.on_pages_revoke = Some(Arc::new(move |bot, page_id, serial| {
                 pages_revoke.revoke_bot_page(bot, page_id, serial);
             }));
+            let pages_upsert = backend.clone();
+            pane.on_pages_upsert = Some(Arc::new(move |bot, body, serial| {
+                pages_upsert.upsert_bot_page(bot, body, serial);
+            }));
             let dash_backend = backend.clone();
             pane.on_load_bot_dashboard = Some(Arc::new(move |bot, serial| {
                 dash_backend.load_bot_dashboard(bot, serial);
+            }));
+            let dash_action_backend = backend.clone();
+            pane.on_dashboard_action = Some(Arc::new(move |bot, action, sha, serial| {
+                dash_action_backend.run_bot_dashboard_action(bot, action, sha, serial);
             }));
             let mem_backend = backend.clone();
             pane.on_load_bot_memory = Some(Arc::new(move |bot, serial| {
                 mem_backend.load_bot_memory(bot, true, serial);
             }));
+            let mem_save_backend = backend.clone();
+            pane.on_save_bot_memory_draft = Some(Arc::new(
+                move |bot, note_id, expected_rev, title, body, serial| {
+                    mem_save_backend.save_bot_memory_draft(
+                        bot,
+                        note_id,
+                        expected_rev,
+                        title,
+                        body,
+                        serial,
+                    );
+                },
+            ));
+            let mem_action_backend = backend.clone();
+            pane.on_memory_action = Some(Arc::new(
+                move |bot, action, note_id, expected_rev, sha, serial| {
+                    mem_action_backend.run_bot_memory_action(
+                        bot,
+                        action,
+                        note_id,
+                        expected_rev,
+                        sha,
+                        serial,
+                    );
+                },
+            ));
             let mat_backend = backend.clone();
-            pane.on_load_project_materials = Some(Arc::new(move |project_id, serial| {
-                mat_backend.load_project_materials(project_id, None, None, serial);
+            pane.on_load_project_materials = Some(Arc::new(move |project_id, query, serial| {
+                mat_backend.load_project_materials(project_id, query, None, serial);
             }));
+            let mat_detail_backend = backend.clone();
+            pane.on_load_project_material_detail =
+                Some(Arc::new(move |project_id, material_id, for_send| {
+                    mat_detail_backend.load_project_material_detail(
+                        project_id,
+                        material_id,
+                        for_send,
+                    );
+                }));
             let harness_backend = backend.clone();
             pane.on_load_harness_progress = Some(Arc::new(move |project_id, serial| {
                 harness_backend.load_harness_progress(project_id, None, serial);
+            }));
+            let harness_detail_backend = backend.clone();
+            pane.on_load_harness_progress_detail = Some(Arc::new(move |run_id| {
+                harness_detail_backend.load_harness_progress_detail(run_id);
+            }));
+            let chk_load_backend = backend.clone();
+            pane.on_load_result_checklist = Some(Arc::new(move |bot_id, block_id| {
+                chk_load_backend.load_bot_result_checklist(bot_id, block_id);
             }));
             let checklist_backend = backend.clone();
             pane.on_patch_result_checklist = Some(Arc::new(
@@ -8851,6 +8902,7 @@ impl DeskApp {
                 pane.set_session_context_usage(None, None, false, cx);
                 pane.archive_project_id = None;
                 pane.suspend_send();
+                pane.clear_side_chat_submit_lock(None, None, None, cx);
             });
             self.thread_gen.fetch_add(1, Ordering::Relaxed);
             self.settings_document_connection
@@ -8865,6 +8917,8 @@ impl DeskApp {
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.connections_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.bots_pane
+                .update(cx, |pane, cx| pane.set_parity_context(None, None, cx));
             self.diff_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.task_pane.update(cx, |pane, cx| {
@@ -9927,24 +9981,27 @@ impl DeskApp {
                             .try_send(BackendMsg::SelectSession(side_session_id));
                     }
                     Err(err) => {
-                        if self.active_session_id.as_deref() == Some(parent_session_id.as_str()) {
-                            self.thread_pane.update(cx, |pane, cx| {
-                                pane.side_chat_submitting = false;
-                                if had_attachments
-                                    && let Some(child_id) = created_child_session_id
-                                {
-                                    pane.pending_side_chat_child =
-                                        Some((parent_session_id.clone(), child_id));
-                                    pane.error_message = Some(format!(
-                                        "{} ({err})",
-                                        crate::thread_pane::slash_commands::SIDE_CHAT_ATTACHMENTS_RETRY_KO
-                                    ));
-                                } else {
-                                    pane.error_message = Some(err);
-                                }
-                                cx.notify();
-                            });
-                        }
+                        let retained = if had_attachments {
+                            created_child_session_id
+                        } else {
+                            None
+                        };
+                        let msg = if had_attachments && retained.is_some() {
+                            format!(
+                                "{} ({err})",
+                                crate::thread_pane::slash_commands::SIDE_CHAT_ATTACHMENTS_RETRY_KO
+                            )
+                        } else {
+                            err
+                        };
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.clear_side_chat_submit_lock(
+                                Some(&parent_session_id),
+                                retained,
+                                Some(msg),
+                                cx,
+                            );
+                        });
                     }
                 }
                 cx.notify();
@@ -12974,10 +13031,34 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::ProjectMaterialDetailLoaded { result, forbidden } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    let mapped = result.map_err(|msg| {
+                        if forbidden {
+                            desk_protocol::DeskError::HttpStatus {
+                                status: 403,
+                                message: msg,
+                            }
+                        } else {
+                            desk_protocol::DeskError::Protocol(msg)
+                        }
+                    });
+                    pane.materials_panel.apply_detail(mapped);
+                    cx.notify();
+                });
+            }
             BackendMsg::HarnessProgressLoaded { serial, result } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.harness_panel
                         .apply_list(serial, result.map_err(desk_protocol::DeskError::Protocol));
+                    cx.notify();
+                });
+            }
+            BackendMsg::HarnessProgressDetailLoaded { result } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    if let Ok(run) = result {
+                        pane.harness_panel.selected = Some(run);
+                    }
                     cx.notify();
                 });
             }
@@ -17496,6 +17577,10 @@ impl DeskApp {
         self.connections_pane.update(cx, |pane, cx| {
             pane.set_runtime_safety(host_mode, estop, cx);
             pane.set_personal_action_capability(self.capabilities.as_ref(), cx);
+        });
+        let active_pid = self.active_project_id.clone();
+        self.bots_pane.update(cx, |pane, cx| {
+            pane.set_parity_context(self.capabilities.as_ref(), active_pid, cx);
         });
         self.inbox_pane.update(cx, |pane, cx| {
             if pane.gate_blocked != gate_blocked {

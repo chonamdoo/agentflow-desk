@@ -230,6 +230,9 @@ impl ConnectionsPane {
         capabilities: Option<desk_protocol::Capabilities>,
         cx: &mut Context<Self>,
     ) {
+        self.personal_view.update(cx, |personal, cx| {
+            personal.set_personal_action_capability(capabilities.as_ref(), cx);
+        });
         self.ops_view.update(cx, |ops, cx| {
             ops.set_capabilities(capabilities, cx);
         });
