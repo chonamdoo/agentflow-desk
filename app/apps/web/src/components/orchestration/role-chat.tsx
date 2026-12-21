@@ -535,6 +535,7 @@ export function StartComposer({
       {activeHomeController ? (
         <HomeProjectRequestCard
           state={activeHomeController.state}
+          isLocked={activeHomeController.isLocked}
           onConfirmCandidate={activeHomeController.confirmCandidate}
           onDismiss={activeHomeController.dismiss}
         />
@@ -763,6 +764,7 @@ export function RoleChat({
             isHome ? (
               <HomeProjectRequestCard
                 state={homeController.state}
+                isLocked={homeController.isLocked}
                 onConfirmCandidate={homeController.confirmCandidate}
                 onDismiss={homeController.dismiss}
               />

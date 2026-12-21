@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use af_desk_db::pm_swarm::HomeTargetBinding;
 use af_desk_db::{DbError, DeskDb, ProjectRecord};
 use chrono::NaiveDate;
@@ -5,6 +7,7 @@ use serde_json::{Value, json};
 
 pub const HOME_TURN_CONTEXT_MAX_BYTES: usize = 256;
 pub const AMBIGUOUS_PROJECT_TARGET_KIND: &str = "ambiguous_project_target";
+pub const AMBIGUOUS_CANDIDATE_OPTION_PREFIX: &str = "cand_";
 const AMBIGUOUS_CANDIDATES_MAX: usize = 20;
 
 pub fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
@@ -162,12 +165,106 @@ pub fn resolve_named_target(db: &DeskDb, name: &str) -> Result<TargetResolution,
     })
 }
 
+fn ambiguity_surface_title(reason: AmbiguityReason) -> &'static str {
+    match reason {
+        AmbiguityReason::MultipleMatches => {
+            "같은 이름의 프로젝트가 여러 개 있어요. 요청을 전달할 프로젝트를 선택해 주세요."
+        }
+        AmbiguityReason::ReleasedName => {
+            "이미 정리된 프로젝트 이름이에요. 활성 프로젝트 중에서 선택해 주세요."
+        }
+        AmbiguityReason::NoMatch => {
+            "일치하는 프로젝트를 찾지 못했어요. 요청을 전달할 프로젝트를 아래에서 선택해 주세요."
+        }
+    }
+}
+
+fn clean_surface_text(raw: &str) -> Option<String> {
+    let stripped = af_redact::strip_untrusted_control_and_bidi_chars(raw, false);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if crate::agy_routing::redact_clean_text(trimmed) != trimmed {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn ambiguous_target_choice_surface(
+    reason: AmbiguityReason,
+    candidates: &[TargetCandidate],
+) -> Option<Value> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut seen_targets = HashSet::with_capacity(candidates.len());
+    let mut cleaned = Vec::with_capacity(candidates.len());
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    let mut name_id_counts: HashMap<(String, String), usize> = HashMap::new();
+    for candidate in candidates {
+        if !seen_targets.insert((
+            candidate.project_id.as_str(),
+            candidate.target_epoch.as_str(),
+        )) {
+            return None;
+        }
+        let title = clean_surface_text(&candidate.name)?;
+        let project_id = clean_surface_text(&candidate.project_id)?;
+        let target_epoch = clean_surface_text(&candidate.target_epoch)?;
+        let lowered = title.to_lowercase();
+        *name_counts.entry(lowered.clone()).or_insert(0) += 1;
+        *name_id_counts
+            .entry((lowered, project_id.clone()))
+            .or_insert(0) += 1;
+        cleaned.push((title, project_id, target_epoch));
+    }
+    let mut seen_labels = HashSet::with_capacity(cleaned.len());
+    let mut options = Vec::with_capacity(cleaned.len());
+    for (index, (title, project_id, target_epoch)) in cleaned.into_iter().enumerate() {
+        let lowered = title.to_lowercase();
+        let subtitle = if name_counts.get(&lowered).copied().unwrap_or(0) > 1 {
+            if name_id_counts
+                .get(&(lowered.clone(), project_id.clone()))
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                Some(format!("{project_id} · {target_epoch}"))
+            } else {
+                Some(project_id)
+            }
+        } else {
+            None
+        };
+        if !seen_labels.insert((lowered, subtitle.clone().unwrap_or_default())) {
+            return None;
+        }
+        let mut option = json!({
+            "id": format!("{AMBIGUOUS_CANDIDATE_OPTION_PREFIX}{index}"),
+            "title": title,
+        });
+        if let Some(sub) = subtitle
+            && let Some(obj) = option.as_object_mut()
+        {
+            obj.insert("subtitle".to_string(), Value::String(sub));
+        }
+        options.push(option);
+    }
+    let block = json!({
+        "kind": "choice_list",
+        "title": ambiguity_surface_title(reason),
+        "options": options,
+    });
+    crate::session_genui::choice_list_a2ui_surface(&block)
+}
+
 pub fn ambiguous_target_card(
     binding: &HomeTargetBinding,
     reason: AmbiguityReason,
     candidates: &[TargetCandidate],
 ) -> Value {
-    json!({
+    let mut card = json!({
         "kind": AMBIGUOUS_PROJECT_TARGET_KIND,
         "bindingId": binding.binding_id,
         "homeMessageId": binding.home_message_id,
@@ -181,7 +278,13 @@ pub fn ambiguous_target_card(
             }))
             .collect::<Vec<_>>(),
         "wakes": 0,
-    })
+    });
+    if let Some(surface) = ambiguous_target_choice_surface(reason, candidates)
+        && let Some(obj) = card.as_object_mut()
+    {
+        obj.insert("a2ui".to_string(), surface);
+    }
+    card
 }
 
 #[cfg(test)]
@@ -325,5 +428,126 @@ mod tests {
         );
         assert_eq!(message_text(&json!({ "content": "  " })), None);
         assert_eq!(raw_message_sha256("abc").len(), 64);
+    }
+
+    fn sample_binding() -> HomeTargetBinding {
+        HomeTargetBinding {
+            binding_id: "hb-test-1".to_string(),
+            home_message_id: "hm-test-1".to_string(),
+            target_project_id: None,
+            target_epoch: None,
+            request_id: "req-test-1".to_string(),
+            raw_sha256: raw_message_sha256("check status"),
+            status: af_desk_db::pm_swarm::BindingStatus::PendingConfirmation,
+            candidates: Vec::new(),
+            turn_count: 0,
+            wake_estop_epoch: None,
+            consumed_at: None,
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn ambiguous_target_card_attaches_server_choice_surface_with_synthetic_keys() {
+        let binding = sample_binding();
+        let candidates = vec![
+            TargetCandidate {
+                project_id: "p-storefront".to_string(),
+                name: "Storefront".to_string(),
+                target_epoch: "2026-12-01T00:00:00Z".to_string(),
+            },
+            TargetCandidate {
+                project_id: "p-billing".to_string(),
+                name: "Billing".to_string(),
+                target_epoch: "2026-12-02T00:00:00Z".to_string(),
+            },
+        ];
+        let card = ambiguous_target_card(&binding, AmbiguityReason::NoMatch, &candidates);
+        assert_eq!(card["kind"], AMBIGUOUS_PROJECT_TARGET_KIND);
+        assert_eq!(card["bindingId"], "hb-test-1");
+        assert_eq!(card["homeMessageId"], "hm-test-1");
+        assert_eq!(card["reason"], "no_match");
+        assert_eq!(card["wakes"], 0);
+        assert_eq!(card["candidates"].as_array().map(Vec::len), Some(2));
+        let surface = &card["a2ui"];
+        assert_eq!(surface["catalogId"], crate::session_genui::A2UI_CATALOG_ID);
+        assert_eq!(surface["root"], "root");
+        assert_eq!(surface["dataModel"]["selectedChoice"], "");
+        let components = surface["components"].as_array().expect("components");
+        let node = |id: &str| components.iter().find(|c| c["id"] == id).expect("node");
+        assert_eq!(node("list")["children"], json!(["cand_0", "cand_1"]));
+        assert_eq!(node("pick_cand_0")["optionId"], "cand_0");
+        assert_eq!(node("pick_cand_1")["optionId"], "cand_1");
+        assert_eq!(node("t_cand_0")["text"], "Storefront");
+        assert_eq!(node("t_cand_1")["text"], "Billing");
+        assert!(components.iter().all(|c| c["id"] != "s_cand_0"));
+        assert_eq!(node("confirm")["action"]["event"]["name"], "choice.submit");
+        assert_eq!(
+            components
+                .iter()
+                .filter(|c| c.get("action").is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ambiguous_target_card_distinguishes_duplicate_candidate_names() {
+        let binding = sample_binding();
+        let candidates = vec![
+            TargetCandidate {
+                project_id: "p-dup-1".to_string(),
+                name: "SharedApp".to_string(),
+                target_epoch: "2026-12-01T00:00:00Z".to_string(),
+            },
+            TargetCandidate {
+                project_id: "p-dup-2".to_string(),
+                name: "sharedapp".to_string(),
+                target_epoch: "2026-12-02T00:00:00Z".to_string(),
+            },
+        ];
+        let card = ambiguous_target_card(&binding, AmbiguityReason::MultipleMatches, &candidates);
+        let components = card["a2ui"]["components"].as_array().expect("components");
+        let node = |id: &str| components.iter().find(|c| c["id"] == id).expect("node");
+        assert_eq!(node("pick_cand_0")["optionId"], "cand_0");
+        assert_eq!(node("pick_cand_1")["optionId"], "cand_1");
+        assert_eq!(node("t_cand_0")["text"], "SharedApp");
+        assert_eq!(node("t_cand_1")["text"], "sharedapp");
+        assert_eq!(node("s_cand_0")["text"], "p-dup-1");
+        assert_eq!(node("s_cand_1")["text"], "p-dup-2");
+    }
+
+    #[test]
+    fn ambiguous_target_card_omits_surface_when_empty_unsafe_or_duplicate_target() {
+        let binding = sample_binding();
+        let empty = ambiguous_target_card(&binding, AmbiguityReason::ReleasedName, &[]);
+        assert_eq!(empty["kind"], AMBIGUOUS_PROJECT_TARGET_KIND);
+        assert!(empty.get("a2ui").is_none());
+
+        let unsafe_name = vec![TargetCandidate {
+            project_id: "p-xss".to_string(),
+            name: "<script>alert(1)</script>".to_string(),
+            target_epoch: "2026-12-01T00:00:00Z".to_string(),
+        }];
+        let unsafe_card = ambiguous_target_card(&binding, AmbiguityReason::NoMatch, &unsafe_name);
+        assert_eq!(unsafe_card["candidates"][0]["projectId"], "p-xss");
+        assert!(unsafe_card.get("a2ui").is_none());
+
+        let duplicate_target = vec![
+            TargetCandidate {
+                project_id: "p-same".to_string(),
+                name: "Same".to_string(),
+                target_epoch: "2026-12-01T00:00:00Z".to_string(),
+            },
+            TargetCandidate {
+                project_id: "p-same".to_string(),
+                name: "Same".to_string(),
+                target_epoch: "2026-12-01T00:00:00Z".to_string(),
+            },
+        ];
+        let dup_card =
+            ambiguous_target_card(&binding, AmbiguityReason::MultipleMatches, &duplicate_target);
+        assert!(dup_card.get("a2ui").is_none());
     }
 }

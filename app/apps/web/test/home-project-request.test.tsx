@@ -7,6 +7,7 @@ import {
   useHomeProjectRequestController,
 } from "@/components/orchestration/home-project-request-controller";
 import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
+import { CoreChoiceSurface } from "@/components/ui/core-choice-surface";
 import {
   HomeProjectRequestCard,
   homeProjectAmbiguityMessage,
@@ -2081,5 +2082,990 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
       view.unmount();
     }
+  });
+});
+
+function buildAmbiguousA2UiSurface(
+  title: string,
+  options: Array<{ id: string; title: string; subtitle?: string }>,
+): Record<string, unknown> {
+  const rowComponents = options.flatMap((opt) => {
+    const colChildren = opt.subtitle ? [`t_${opt.id}`, `s_${opt.id}`] : [`t_${opt.id}`];
+    return [
+      { id: opt.id, component: "Row", children: [`c_${opt.id}`, `pick_${opt.id}`] },
+      { id: `c_${opt.id}`, component: "Column", children: colChildren },
+      { id: `t_${opt.id}`, component: "Text", text: opt.title },
+      ...(opt.subtitle ? [{ id: `s_${opt.id}`, component: "Text", text: opt.subtitle }] : []),
+      {
+        id: `pick_${opt.id}`,
+        component: "ChoicePicker",
+        optionId: opt.id,
+        value: { "@path": "/selectedChoice" },
+      },
+    ];
+  });
+  return {
+    catalogId: "agentflow.a2ui.v1",
+    root: "root",
+    dataModel: {
+      title,
+      selectedChoice: "",
+      unverified: [],
+      unverifiedText: "",
+      recommendationText: "",
+    },
+    components: [
+      { id: "root", component: "Card", child: "col" },
+      {
+        id: "col",
+        component: "Column",
+        children: ["title", "list", "unv_head", "unv_list", "rec", "confirm"],
+      },
+      { id: "title", component: "Text", text: { "@path": "/title" } },
+      { id: "list", component: "List", children: options.map((opt) => opt.id) },
+      ...rowComponents,
+      {
+        id: "unv_head",
+        component: "Text",
+        text: {
+          "@call": "if",
+          args: Object.fromEntries([
+            [
+              "condition",
+              { "@call": "length", args: { value: { "@path": "/unverified" }, min: 1 } },
+            ],
+            [`th${"en"}`, "[미확인]"],
+            ["else", ""],
+          ]),
+        },
+      },
+      {
+        id: "unv_list",
+        component: "Text",
+        text: {
+          "@call": "formatString",
+          args: { value: `${"$"}{/unverifiedText}` },
+        },
+      },
+      { id: "rec", component: "Text", text: { "@path": "/recommendationText" } },
+      {
+        id: "confirm",
+        component: "Button",
+        label: "선택",
+        enabled: {
+          "@call": "required",
+          args: { value: { "@path": "/selectedChoice" } },
+        },
+        action: {
+          event: {
+            name: "choice.submit",
+            context: { selected: { "@path": "/selectedChoice" } },
+          },
+        },
+      },
+    ],
+  };
+}
+
+function createHomeWireClient(opts?: {
+  mapProjects?: (
+    projects: Awaited<ReturnType<ReturnType<typeof createMockClient>["getSnapshot"]>>["projects"],
+  ) => Awaited<ReturnType<ReturnType<typeof createMockClient>["getSnapshot"]>>["projects"];
+}) {
+  const baseClient = createMockClient();
+  const httpOrch = httpOrchestrationApi(createFetcher("http://127.0.0.1:4321", () => {}));
+  const sendOrchestrator = vi.fn(async () => ({
+    sessionId: "orch-global-1",
+    status: "sent" as const,
+  }));
+  return {
+    sendOrchestrator,
+    client: {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          projects: opts?.mapProjects ? opts.mapProjects(s.projects) : s.projects,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        send: sendOrchestrator,
+        sendHomeProjectRequest: httpOrch.sendHomeProjectRequest,
+        confirmHomeProjectRequest: httpOrch.confirmHomeProjectRequest,
+      },
+    },
+  };
+}
+
+describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)", () => {
+  it("selects same-title candidate by cand_1 option ID, sends zero confirm before click, confirms once, and routes next generic question to global", async () => {
+    const confirmCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push({ url, body });
+          return new Response(
+            JSON.stringify({
+              kind: "delivered",
+              bindingId: "hb-same-1",
+              homeMessageId: "hm-same-1",
+              projectId: String(body.targetProjectId),
+              sessionId: "sess-pm-dup-b",
+              wake: { provenance: "user" },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-same-1",
+            homeMessageId: "hm-same-1",
+            reason: "multiple_matches",
+            candidates: [
+              { projectId: "p-dup-a", name: "SharedApp", targetEpoch: "ep-a" },
+              { projectId: "p-dup-b", name: "SharedApp", targetEpoch: "ep-b" },
+            ],
+            wakes: 0,
+            a2ui: buildAmbiguousA2UiSurface(
+              "같은 이름의 프로젝트가 여러 개 있어요. 요청을 전달할 프로젝트를 선택해 주세요.",
+              [
+                { id: "cand_0", title: "SharedApp", subtitle: "p-dup-a" },
+                { id: "cand_1", title: "SharedApp", subtitle: "p-dup-b" },
+              ],
+            ),
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client, sendOrchestrator } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm SharedApp 배포 상태 확인" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const card = await screen.findByTestId("home-project-ambiguity-card");
+    expect(card.querySelector('[data-genui-kind="choice_list"]')).toBeTruthy();
+    const opt0 = card.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    const opt1 = card.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_1"] button',
+    ) as HTMLButtonElement;
+    const confirmBtn = card.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    expect(opt0).toBeTruthy();
+    expect(opt1).toBeTruthy();
+    expect(confirmBtn.disabled).toBe(true);
+    expect(confirmCalls).toHaveLength(0);
+
+    fireEvent.click(opt1);
+    expect(opt1.getAttribute("aria-pressed")).toBe("true");
+    expect(confirmBtn.disabled).toBe(false);
+    expect(confirmCalls).toHaveLength(0);
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(confirmCalls).toHaveLength(1));
+    expect(confirmCalls[0]).toEqual({
+      url: "http://127.0.0.1:4321/api/orchestration/home/project-request/hb-same-1/confirm",
+      body: {
+        content: "배포 상태 확인",
+        targetProjectId: "p-dup-b",
+        targetEpoch: "ep-b",
+      },
+    });
+    const delivered = await screen.findByTestId("home-project-request-delivered");
+    expect(delivered.getAttribute("data-project-id")).toBe("p-dup-b");
+    expect(screen.queryByTestId("home-project-ambiguity-card")).toBeNull();
+
+    fireEvent.change(box, { target: { value: "전체 프로젝트 요약 알려줘" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendOrchestrator).toHaveBeenCalledTimes(1));
+    expect(confirmCalls).toHaveLength(1);
+  });
+
+  it("retains legacy fallback when a2ui is omitted and fails closed on malformed or unmapped present a2ui without positional relabeling", async () => {
+    const confirmCalls: string[] = [];
+    const responses = [
+      {
+        kind: "ambiguous_project_target",
+        bindingId: "hb-legacy-1",
+        homeMessageId: "hm-legacy-1",
+        reason: "no_match",
+        candidates: [{ projectId: "p-storefront", name: "Storefront", targetEpoch: "ep-1" }],
+        wakes: 0,
+      },
+      {
+        kind: "ambiguous_project_target",
+        bindingId: "hb-malformed-1",
+        homeMessageId: "hm-malformed-1",
+        reason: "multiple_matches",
+        candidates: [
+          { projectId: "p-storefront", name: "Storefront", targetEpoch: "ep-1" },
+          { projectId: "p-billing", name: "Billing", targetEpoch: "ep-2" },
+        ],
+        wakes: 0,
+        a2ui: {
+          catalogId: "unknown.catalog.v9",
+          root: "root",
+          components: [],
+        },
+      },
+      {
+        kind: "ambiguous_project_target",
+        bindingId: "hb-unmapped-1",
+        homeMessageId: "hm-unmapped-1",
+        reason: "multiple_matches",
+        candidates: [{ projectId: "p-storefront", name: "Storefront", targetEpoch: "ep-1" }],
+        wakes: 0,
+        a2ui: buildAmbiguousA2UiSurface("잘못된 후보 키", [
+          { id: "opt_0", title: "Storefront" },
+          { id: "cand_9", title: "Billing" },
+        ]),
+      },
+    ];
+    let idx = 0;
+    const fetchSpy = vi.fn(async (url: string) => {
+      if (url.endsWith("/confirm")) {
+        confirmCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            kind: "delivered",
+            bindingId: "hb-legacy-1",
+            homeMessageId: "hm-legacy-1",
+            projectId: "p-storefront",
+            sessionId: "sess-pm-legacy",
+          }),
+          { status: 200 },
+        );
+      }
+      const payload = responses[idx++];
+      return new Response(JSON.stringify(payload), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const { client, sendOrchestrator } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+
+    fireEvent.change(box, { target: { value: "/pm old Legacy request" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    const legacyCard = await screen.findByTestId("home-project-ambiguity-card");
+    expect(legacyCard.querySelector('[data-genui-kind="choice_list"]')).toBeNull();
+    expect(screen.getByTestId("home-project-candidate-p-storefront")).toBeTruthy();
+
+    fireEvent.change(box, { target: { value: "/pm bad Malformed surface" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("home-project-ambiguity-card") ??
+          screen.queryByTestId("home-project-request-error"),
+      ).toBeTruthy();
+      expect(screen.queryByTestId("home-project-ambiguity-candidates")).toBeNull();
+      expect(screen.queryByTestId("home-project-candidate-p-storefront")).toBeNull();
+      expect(document.querySelector('[data-slot="genui-choice-confirm"]')).toBeNull();
+    });
+
+    fireEvent.change(box, { target: { value: "/pm unmapped Invalid option keys" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("home-project-ambiguity-card") ??
+          screen.queryByTestId("home-project-request-error"),
+      ).toBeTruthy();
+      expect(screen.queryByTestId("home-project-ambiguity-candidates")).toBeNull();
+      expect(screen.queryByTestId("home-project-candidate-p-storefront")).toBeNull();
+      expect(document.querySelector('[data-slot="genui-choice-confirm"]')).toBeNull();
+      expect(document.querySelector('[data-option-id="opt_0"]')).toBeNull();
+      expect(document.querySelector('[data-option-id="cand_9"]')).toBeNull();
+    });
+    expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
+    expect(confirmCalls).toHaveLength(0);
+    expect(sendOrchestrator).not.toHaveBeenCalled();
+  });
+
+  it("cancels A2UI choice via 선택 취소 after selecting without confirming or waking PM, then sends subsequent ordinary home message", async () => {
+    const projectRequestCalls: string[] = [];
+    const confirmCalls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push(url);
+          return new Response(
+            JSON.stringify({
+              kind: "delivered",
+              bindingId: "hb-cancel-1",
+              homeMessageId: "hm-cancel-1",
+              projectId: "p-dup-a",
+              sessionId: "sess-pm-dup-a",
+            }),
+            { status: 200 },
+          );
+        }
+        projectRequestCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-cancel-1",
+            homeMessageId: "hm-cancel-1",
+            reason: "multiple_matches",
+            candidates: [
+              { projectId: "p-dup-a", name: "SharedApp", targetEpoch: "ep-a" },
+              { projectId: "p-dup-b", name: "SharedApp", targetEpoch: "ep-b" },
+            ],
+            wakes: 0,
+            a2ui: buildAmbiguousA2UiSurface(
+              "같은 이름의 프로젝트가 여러 개 있어요. 요청을 전달할 프로젝트를 선택해 주세요.",
+              [
+                { id: "cand_0", title: "SharedApp", subtitle: "p-dup-a" },
+                { id: "cand_1", title: "SharedApp", subtitle: "p-dup-b" },
+              ],
+            ),
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client, sendOrchestrator } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm SharedApp 취소할 프로젝트 요청" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const card = await screen.findByTestId("home-project-ambiguity-card");
+    expect(card.querySelector('[data-genui-kind="choice_list"]')).toBeTruthy();
+    const opt0 = card.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    const confirmBtn = card.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(opt0);
+    expect(opt0.getAttribute("aria-pressed")).toBe("true");
+    expect(confirmBtn.disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "선택 취소" }));
+    expect(screen.queryByTestId("home-project-ambiguity-card")).toBeNull();
+    expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
+    expect(confirmCalls).toHaveLength(0);
+    expect(projectRequestCalls).toHaveLength(1);
+    expect(sendOrchestrator).not.toHaveBeenCalled();
+
+    fireEvent.change(box, { target: { value: "취소 후 일반 홈 질문" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendOrchestrator).toHaveBeenCalledTimes(1));
+    expect(confirmCalls).toHaveLength(0);
+    expect(projectRequestCalls).toHaveLength(1);
+    expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
+  });
+
+  it("renders no confirmable controls when ambiguous response has zero candidates", async () => {
+    const confirmCalls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push(url);
+        }
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-empty-1",
+            homeMessageId: "hm-empty-1",
+            reason: "released_name",
+            candidates: [],
+            wakes: 0,
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client, sendOrchestrator } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm archived Empty candidates" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const card = await screen.findByTestId("home-project-ambiguity-card");
+    expect(card.querySelector('[data-genui-kind="choice_list"]')).toBeNull();
+    expect(card.querySelector('[data-slot="genui-choice-confirm"]')).toBeNull();
+    expect(screen.queryByTestId("home-project-ambiguity-candidates")).toBeNull();
+    expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
+    expect(card.textContent).toContain("활성 프로젝트가 없어요");
+    expect(confirmCalls).toHaveLength(0);
+    expect(sendOrchestrator).not.toHaveBeenCalled();
+  });
+
+  it("blocks A2UI choice confirm when offline or permission-denied (403 forbidden) with zero unintended sends", async () => {
+    const confirmCalls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push(url);
+          return new Response(
+            JSON.stringify({ error: { code: "forbidden", message: "Read-only session" } }),
+            { status: 403 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-guard-1",
+            homeMessageId: "hm-guard-1",
+            reason: "multiple_matches",
+            candidates: [
+              { projectId: "p-storefront", name: "Storefront", targetEpoch: "ep-1" },
+              { projectId: "p-billing", name: "Billing", targetEpoch: "ep-2" },
+            ],
+            wakes: 0,
+            a2ui: buildAmbiguousA2UiSurface("프로젝트를 선택해 주세요.", [
+              { id: "cand_0", title: "Storefront" },
+              { id: "cand_1", title: "Billing" },
+            ]),
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm dup 권한 확인" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const card = await screen.findByTestId("home-project-ambiguity-card");
+    const opt0 = card.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    const confirmBtn = card.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+    fireEvent.click(opt0);
+    expect(opt0.getAttribute("aria-pressed")).toBe("true");
+    expect(confirmBtn.disabled).toBe(false);
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: true });
+    });
+    await waitFor(() => {
+      const offlineCard = screen.getByTestId("home-project-ambiguity-card");
+      const offlineOptions = Array.from(
+        offlineCard.querySelectorAll('[data-slot="genui-choice-item"] button'),
+      ) as HTMLButtonElement[];
+      const offlineConfirmBtn = offlineCard.querySelector(
+        '[data-slot="genui-choice-confirm"]',
+      ) as HTMLButtonElement | null;
+      expect(offlineOptions).toHaveLength(2);
+      for (const btn of offlineOptions) {
+        expect(btn.disabled).toBe(true);
+      }
+      expect(offlineConfirmBtn?.disabled).toBe(true);
+      const offlineAlert = within(offlineCard).getByRole("alert");
+      expect(offlineAlert.textContent?.toLowerCase()).toMatch(/offline|오프라인/);
+    });
+    const offlineConfirmBtn = screen
+      .getByTestId("home-project-ambiguity-card")
+      .querySelector('[data-slot="genui-choice-confirm"]') as HTMLButtonElement;
+    fireEvent.click(offlineConfirmBtn);
+    expect(confirmCalls).toHaveLength(0);
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: false });
+    });
+    await waitFor(() => {
+      const onlineCard = screen.getByTestId("home-project-ambiguity-card");
+      const onlineOptions = Array.from(
+        onlineCard.querySelectorAll('[data-slot="genui-choice-item"] button'),
+      ) as HTMLButtonElement[];
+      expect(onlineOptions).toHaveLength(2);
+      for (const btn of onlineOptions) {
+        expect(btn.disabled).toBe(false);
+      }
+    });
+    const onlineCard = screen.getByTestId("home-project-ambiguity-card");
+    const onlineOpt0 = onlineCard.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    if (onlineOpt0.getAttribute("aria-pressed") !== "true") {
+      fireEvent.click(onlineOpt0);
+      expect(onlineOpt0.getAttribute("aria-pressed")).toBe("true");
+    }
+    await waitFor(() => {
+      const currentCard = screen.getByTestId("home-project-ambiguity-card");
+      const currentConfirmBtn = currentCard.querySelector(
+        '[data-slot="genui-choice-confirm"]',
+      ) as HTMLButtonElement | null;
+      expect(currentConfirmBtn).toBeTruthy();
+      expect(currentConfirmBtn?.disabled).toBe(false);
+    });
+    const onlineConfirmBtn = screen
+      .getByTestId("home-project-ambiguity-card")
+      .querySelector('[data-slot="genui-choice-confirm"]') as HTMLButtonElement;
+    fireEvent.click(onlineConfirmBtn);
+
+    await waitFor(() => expect(confirmCalls).toHaveLength(1));
+    await waitFor(() => {
+      const deniedCard = screen.getByTestId("home-project-ambiguity-card");
+      const deniedErr = screen.getByTestId("home-project-ambiguity-error");
+      expect(deniedErr.textContent).toContain("읽기 전용 권한");
+      const deniedOptions = Array.from(
+        deniedCard.querySelectorAll('[data-slot="genui-choice-item"] button'),
+      ) as HTMLButtonElement[];
+      expect(deniedOptions).toHaveLength(2);
+      for (const btn of deniedOptions) {
+        expect(btn.disabled).toBe(true);
+      }
+      const deniedConfirmBtn = deniedCard.querySelector(
+        '[data-slot="genui-choice-confirm"]',
+      ) as HTMLButtonElement | null;
+      expect(deniedConfirmBtn).toBeTruthy();
+      expect(deniedConfirmBtn?.disabled).toBe(true);
+    });
+    expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
+
+    const deniedCard = screen.getByTestId("home-project-ambiguity-card");
+    const repeatConfirmBtn = deniedCard.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(repeatConfirmBtn);
+    expect(confirmCalls).toHaveLength(1);
+    expect(screen.getByTestId("home-project-ambiguity-error").textContent).toContain(
+      "읽기 전용 권한",
+    );
+
+    const dismissBtn = within(deniedCard).getByRole("button", {
+      name: "선택 취소",
+    }) as HTMLButtonElement;
+    expect(dismissBtn.disabled).toBe(false);
+    fireEvent.click(dismissBtn);
+    expect(screen.queryByTestId("home-project-ambiguity-card")).toBeNull();
+    expect(confirmCalls).toHaveLength(1);
+  });
+
+  it("guards repeated clicks on A2UI confirm button against double submit", async () => {
+    const confirmDeferred = Promise.withResolvers<Response>();
+    const confirmCalls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push(url);
+          return confirmDeferred.promise;
+        }
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-dbl-1",
+            homeMessageId: "hm-dbl-1",
+            reason: "multiple_matches",
+            candidates: [
+              { projectId: "p-storefront", name: "Storefront", targetEpoch: "ep-1" },
+              { projectId: "p-billing", name: "Billing", targetEpoch: "ep-2" },
+            ],
+            wakes: 0,
+            a2ui: buildAmbiguousA2UiSurface("중복 클릭 확인", [
+              { id: "cand_0", title: "Storefront" },
+              { id: "cand_1", title: "Billing" },
+            ]),
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm dup 중복 클릭 테스트" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const card = await screen.findByTestId("home-project-ambiguity-card");
+    const opt0 = card.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    const confirmBtn = card.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+
+    fireEvent.click(opt0);
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+
+    expect(confirmCalls).toHaveLength(1);
+    expect(confirmBtn.disabled).toBe(true);
+
+    confirmDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          kind: "delivered",
+          bindingId: "hb-dbl-1",
+          homeMessageId: "hm-dbl-1",
+          projectId: "p-storefront",
+          sessionId: "sess-pm-dbl",
+        }),
+        { status: 200 },
+      ),
+    );
+    expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
+    expect(confirmCalls).toHaveLength(1);
+  });
+
+  it("resets stale A2UI selection when replaced by a newer ambiguity card and confirms against the new bindingId", async () => {
+    const confirmCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let sendCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push({ url, body });
+          return new Response(
+            JSON.stringify({
+              kind: "delivered",
+              bindingId: "hb-new-a2ui",
+              homeMessageId: "hm-new-a2ui",
+              projectId: "p-billing",
+              sessionId: "sess-pm-new",
+            }),
+            { status: 200 },
+          );
+        }
+        sendCount += 1;
+        if (sendCount === 1) {
+          return new Response(
+            JSON.stringify({
+              kind: "ambiguous_project_target",
+              bindingId: "hb-old-a2ui",
+              homeMessageId: "hm-old-a2ui",
+              reason: "multiple_matches",
+              candidates: [
+                { projectId: "p-storefront", name: "Storefront", targetEpoch: "ep-old" },
+              ],
+              wakes: 0,
+              a2ui: buildAmbiguousA2UiSurface("이전 카드", [{ id: "cand_0", title: "Storefront" }]),
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-new-a2ui",
+            homeMessageId: "hm-new-a2ui",
+            reason: "multiple_matches",
+            candidates: [{ projectId: "p-billing", name: "Billing", targetEpoch: "ep-new" }],
+            wakes: 0,
+            a2ui: buildAmbiguousA2UiSurface("새 카드", [{ id: "cand_0", title: "Billing" }]),
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm old 첫 번째 요청" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const firstCard = await screen.findByTestId("home-project-ambiguity-card");
+    const firstOpt = firstCard.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    fireEvent.click(firstOpt);
+    expect(firstOpt.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.change(box, { target: { value: "/pm new 두 번째 요청" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    await waitFor(() => {
+      const card = screen.getByTestId("home-project-ambiguity-card");
+      expect(card.textContent).toContain("Billing");
+      const confirmBtn = card.querySelector(
+        '[data-slot="genui-choice-confirm"]',
+      ) as HTMLButtonElement;
+      expect(confirmBtn.disabled).toBe(true);
+    });
+
+    const newCard = screen.getByTestId("home-project-ambiguity-card");
+    const newOpt = newCard.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    const newConfirm = newCard.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(newOpt);
+    fireEvent.click(newConfirm);
+
+    await waitFor(() => expect(confirmCalls).toHaveLength(1));
+    expect(confirmCalls[0]).toEqual({
+      url: "http://127.0.0.1:4321/api/orchestration/home/project-request/hb-new-a2ui/confirm",
+      body: {
+        content: "두 번째 요청",
+        targetProjectId: "p-billing",
+        targetEpoch: "ep-new",
+      },
+    });
+  });
+
+  it("refuses delivery when a candidate project was deleted and recreated with the same ID and a newer targetEpoch", async () => {
+    const confirmCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push({ url, body });
+          return new Response(
+            JSON.stringify({
+              error: { code: "target_epoch_mismatch", message: "Target project epoch mismatch" },
+            }),
+            { status: 409 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-recreated-1",
+            homeMessageId: "hm-recreated-1",
+            reason: "multiple_matches",
+            candidates: [
+              {
+                projectId: "p-storefront",
+                name: "Storefront",
+                targetEpoch: "2026-12-01T00:00:00Z",
+              },
+            ],
+            wakes: 0,
+            a2ui: buildAmbiguousA2UiSurface("재생성 프로젝트 확인", [
+              { id: "cand_0", title: "Storefront" },
+            ]),
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client, sendOrchestrator } = createHomeWireClient({
+      mapProjects: (projects) =>
+        projects.map((p) =>
+          p.id === "p-storefront" ? { ...p, createdAt: "2026-12-20T00:00:00Z" } : p,
+        ),
+    });
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm Storefront 재생성 검증" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const card = await screen.findByTestId("home-project-ambiguity-card");
+    const opt0 = card.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    const confirmBtn = card.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(opt0);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(confirmCalls).toHaveLength(1));
+    expect(confirmCalls[0]).toEqual({
+      url: "http://127.0.0.1:4321/api/orchestration/home/project-request/hb-recreated-1/confirm",
+      body: {
+        content: "재생성 검증",
+        targetProjectId: "p-storefront",
+        targetEpoch: "2026-12-01T00:00:00Z",
+      },
+    });
+    expect(confirmCalls[0]?.body.targetEpoch).not.toBe("2026-12-20T00:00:00Z");
+
+    const err = await screen.findByTestId("home-project-ambiguity-error");
+    expect(err.textContent).toContain("프로젝트 상태가 바뀌어");
+    expect(err.textContent).not.toContain("target_epoch_mismatch");
+    expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
+    expect(sendOrchestrator).not.toHaveBeenCalled();
+    expect(confirmCalls).toHaveLength(1);
+  });
+
+  it("surfaces server-expired 409 binding_not_pending error without silent redirect or reuse", async () => {
+    const initialPath = window.location.pathname;
+    const projectRequestCalls: string[] = [];
+    const confirmCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push({ url, body });
+          return new Response(
+            JSON.stringify({
+              error: { code: "binding_not_pending", message: "Binding is no longer pending" },
+            }),
+            { status: 409 },
+          );
+        }
+        projectRequestCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-expired-1",
+            homeMessageId: "hm-expired-1",
+            reason: "multiple_matches",
+            candidates: [
+              { projectId: "p-storefront", name: "Storefront", targetEpoch: "ep-1" },
+              { projectId: "p-billing", name: "Billing", targetEpoch: "ep-2" },
+            ],
+            wakes: 0,
+            a2ui: buildAmbiguousA2UiSurface("만료 바인딩 확인", [
+              { id: "cand_0", title: "Storefront" },
+              { id: "cand_1", title: "Billing" },
+            ]),
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client, sendOrchestrator } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm dup 만료 요청 검증" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const card = await screen.findByTestId("home-project-ambiguity-card");
+    const opt0 = card.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    const confirmBtn = card.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(opt0);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(confirmCalls).toHaveLength(1));
+    expect(confirmCalls[0]).toEqual({
+      url: "http://127.0.0.1:4321/api/orchestration/home/project-request/hb-expired-1/confirm",
+      body: {
+        content: "만료 요청 검증",
+        targetProjectId: "p-storefront",
+        targetEpoch: "ep-1",
+      },
+    });
+
+    const err = await screen.findByTestId("home-project-ambiguity-error");
+    expect(err.textContent).toContain("이미 처리된 요청이에요");
+    expect(err.textContent).not.toContain("binding_not_pending");
+    expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
+    expect(window.location.pathname).toBe(initialPath);
+    expect(projectRequestCalls).toHaveLength(1);
+    expect(confirmCalls).toHaveLength(1);
+    expect(sendOrchestrator).not.toHaveBeenCalled();
+  });
+
+  it("preserves title-return behavior on CoreChoiceSurface for existing decision cards", () => {
+    const onConfirm = vi.fn();
+    const surface = buildAmbiguousA2UiSurface("배포 전략 선택", [
+      { id: "opt-canary", title: "카나리 배포" },
+      { id: "opt-bluegreen", title: "블루그린 배포" },
+    ]);
+    const { container } = renderWithClient(
+      <CoreChoiceSurface
+        block={{
+          kind: "choice_list",
+          title: "배포 전략 선택",
+          options: [
+            { id: "opt-canary", title: "카나리 배포" },
+            { id: "opt-bluegreen", title: "블루그린 배포" },
+          ],
+        }}
+        surface={surface}
+        selectable
+        pending={false}
+        submitted={false}
+        error={false}
+        onConfirm={onConfirm}
+      />,
+    );
+
+    const optBtn = container.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="opt-canary"] button',
+    ) as HTMLButtonElement;
+    const confirmBtn = container.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(optBtn);
+    fireEvent.click(confirmBtn);
+
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onConfirm.mock.calls[0]?.[0]).toBe("카나리 배포");
+  });
+
+  it("rejects ambiguous_project_target payload in wire parser when a ChoicePicker optionId mismatches its row ID while accepting the identical valid payload", async () => {
+    const buildPayload = (mismatchOptionId: boolean) => {
+      const surface = buildAmbiguousA2UiSurface(
+        "같은 이름의 프로젝트가 여러 개 있어요. 요청을 전달할 프로젝트를 선택해 주세요.",
+        [
+          { id: "cand_0", title: "SharedApp", subtitle: "p-dup-a" },
+          { id: "cand_1", title: "SharedApp", subtitle: "p-dup-b" },
+        ],
+      );
+      const components = (surface.components as Array<Record<string, unknown>>).map((node) =>
+        mismatchOptionId && node.id === "pick_cand_1" ? { ...node, optionId: "cand_0" } : node,
+      );
+      return {
+        kind: "ambiguous_project_target",
+        bindingId: "hb-mismatch-1",
+        homeMessageId: "hm-mismatch-1",
+        reason: "multiple_matches",
+        candidates: [
+          { projectId: "p-dup-a", name: "SharedApp", targetEpoch: "ep-a" },
+          { projectId: "p-dup-b", name: "SharedApp", targetEpoch: "ep-b" },
+        ],
+        wakes: 0,
+        a2ui: { ...surface, components },
+      };
+    };
+
+    const payloads = [buildPayload(false), buildPayload(true)];
+    let idx = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(payloads[idx++]), { status: 200 })),
+    );
+
+    const { client } = createHomeWireClient();
+    const request = { content: "배포 상태 확인", projectName: "SharedApp" };
+
+    const valid = await client.orchestration.sendHomeProjectRequest(request);
+    expect(valid.kind).toBe("ambiguous_project_target");
+
+    await expect(client.orchestration.sendHomeProjectRequest(request)).rejects.toThrow(
+      "Invalid home project choice surface payload",
+    );
   });
 });
