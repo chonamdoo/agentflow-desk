@@ -4021,15 +4021,17 @@
 
     .message-responsive .message-attach {
       flex-shrink: 0;
+      margin-right: auto;
     }
 
     .message-responsive > button[data-composer-picker="model"],
+    .message-responsive .message-options button[data-composer-picker="model"],
     .message-responsive
       .message-options:not(.message-role-options)
       button[data-composer-picker="model"] {
-      flex: 1 1 0;
-      justify-content: flex-start;
-      margin-right: auto;
+      flex: 0 1 auto;
+      justify-content: flex-end;
+      margin-right: 0;
     }
 
     .message-responsive [data-model-meta] {
@@ -4038,7 +4040,6 @@
 
     .message-responsive button[data-composer-picker="context"],
     .message-responsive .message-settings,
-    .message-responsive .message-voice[data-active="false"],
     .message-responsive .message-actions {
       display: none;
       order: 1;
@@ -4050,17 +4051,11 @@
 
     .message-responsive[data-expanded="true"] button[data-composer-picker="context"],
     .message-responsive[data-expanded="true"] .message-settings:not(:empty),
-    .message-responsive[data-expanded="true"] .message-voice[data-active="false"],
     .message-responsive[data-expanded="true"] .message-actions {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: var(--s1u);
-    }
-
-    .message-responsive [data-composer-submit],
-    .message-responsive .message-send > button {
-      margin-left: auto;
     }
 
     @media (prefers-reduced-motion: no-preference) {
@@ -4082,9 +4077,11 @@
   }
 
   @container role-model (width < 155px) {
-    .message-tools button[data-composer-picker="model"] {
+    .message-tools button[data-composer-picker="model"],
+    .message-tools .message-options button[data-composer-picker="model"] {
       padding: 0;
       width: var(--composer-control);
+      justify-content: center;
     }
 
     .message-tools button[data-composer-picker="model"] > :not(.model-compact-icon) {
