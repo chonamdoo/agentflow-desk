@@ -1393,6 +1393,7 @@ struct ExecutionCfg {
     unlimited_execution_retry: bool,
     failure_opens_round: bool,
     persist_after_spawn: bool,
+    recover_restores_attempt: bool,
     reset_budget_on_scope_change: bool,
     reuse_stale_approval: bool,
     drop_peer_changes: bool,
@@ -1407,6 +1408,7 @@ impl Default for ExecutionCfg {
             unlimited_execution_retry: false,
             failure_opens_round: false,
             persist_after_spawn: false,
+            recover_restores_attempt: false,
             reset_budget_on_scope_change: false,
             reuse_stale_approval: false,
             drop_peer_changes: false,
@@ -1568,7 +1570,17 @@ fn execution_violations(before: &ExecutionState, after: &ExecutionState) -> Vec<
         let advanced_exh_b = exh_b && !matches!(after[E_STAT_B], ES_FAILED | ES_STALE);
         let wrong_exit = ((exh_a && !other_in_flight_a) || (exh_b && !other_in_flight_b))
             && matches!(after[E_STAGE], EST_APPROVED | EST_CHANGES | EST_CONV_HOLD);
-        if advanced_exh_a || advanced_exh_b || wrong_exit {
+        let reserved_after_exhaustion =
+            (exh_a || exh_b) && after[E_DURABLE_TOTAL] > before[E_DURABLE_TOTAL];
+        let spawned_after_exhaustion = ((exh_a && !other_in_flight_a)
+            || (exh_b && !other_in_flight_b))
+            && after[E_SPAWN_TOTAL] > before[E_SPAWN_TOTAL];
+        if advanced_exh_a
+            || advanced_exh_b
+            || wrong_exit
+            || reserved_after_exhaustion
+            || spawned_after_exhaustion
+        {
             viols.push(
                 "E8 실행 한도를 소진한 필수 리뷰어가 사람 보류 없이 자동 진행 또는 결과 생성",
             );
@@ -1690,9 +1702,13 @@ fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionSt
     if crashed_any {
         let mut nx = *s;
         for slot in [0usize, 1usize] {
-            let (_, st_i, _, _, _) = slot_indices(slot);
+            let (att_i, st_i, _, _, _) = slot_indices(slot);
             if nx[st_i] == ES_CRASHED {
                 nx[st_i] = ES_FAILED;
+                if c.recover_restores_attempt && nx[att_i] > 0 {
+                    nx[att_i] -= 1;
+                    nx[E_DURABLE_TOTAL] -= 1;
+                }
             }
         }
         push_exec_step(
@@ -1792,7 +1808,7 @@ fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionSt
     } else {
         is_valid_current(s, 0) && is_valid_current(s, 1)
     };
-    if pair_ready && !(exhausted_any && !in_flight_any) {
+    if pair_ready {
         let mut nx = *s;
         nx[E_COMPLETED] = s[E_COMPLETED] + 1;
         let has_changes =
@@ -1822,7 +1838,9 @@ fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionSt
         let name = if slot == 0 { "A" } else { "B" };
         let status = s[st_i];
 
-        if status == ES_EMPTY && (s[att_i] < MAX_EXECUTION_ATTEMPTS || c.unlimited_execution_retry)
+        if status == ES_EMPTY
+            && ((!exhausted_any && s[att_i] < MAX_EXECUTION_ATTEMPTS)
+                || c.unlimited_execution_retry)
         {
             let mut nx = *s;
             if !c.persist_after_spawn {
@@ -1885,6 +1903,10 @@ fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionSt
 
             let mut nx_fail = *s;
             nx_fail[st_i] = ES_FAILED;
+            if c.persist_after_spawn {
+                nx_fail[att_i] = s[att_i] + 1;
+                nx_fail[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+            }
             if c.failure_opens_round {
                 nx_fail[E_OPENED] = s[E_OPENED] + 1;
                 nx_fail[E_ROUND] = s[E_ROUND] + 1;
@@ -1904,6 +1926,10 @@ fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionSt
         } else if status == ES_RUNNING {
             let mut nx_fail = *s;
             nx_fail[st_i] = ES_FAILED;
+            if c.persist_after_spawn {
+                nx_fail[att_i] = s[att_i] + 1;
+                nx_fail[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+            }
             if c.failure_opens_round {
                 nx_fail[E_OPENED] = s[E_OPENED] + 1;
                 nx_fail[E_ROUND] = s[E_ROUND] + 1;
@@ -1925,6 +1951,10 @@ fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionSt
             if exact_binding {
                 let mut nx_app = *s;
                 nx_app[st_i] = ES_APPROVE;
+                if c.persist_after_spawn {
+                    nx_app[att_i] = s[att_i] + 1;
+                    nx_app[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+                }
                 push_exec_step(
                     &mut out,
                     s,
@@ -1935,6 +1965,10 @@ fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionSt
 
                 let mut nx_chg = *s;
                 nx_chg[st_i] = ES_CHANGES;
+                if c.persist_after_spawn {
+                    nx_chg[att_i] = s[att_i] + 1;
+                    nx_chg[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+                }
                 nx_chg[E_CHANGES_SEEN] |= bit;
                 nx_chg[E_REQ_CHANGES] |= bit;
                 push_exec_step(
@@ -1947,6 +1981,10 @@ fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionSt
             } else {
                 let mut nx_stale = *s;
                 nx_stale[st_i] = ES_STALE;
+                if c.persist_after_spawn {
+                    nx_stale[att_i] = s[att_i] + 1;
+                    nx_stale[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+                }
                 push_exec_step(
                     &mut out,
                     s,
@@ -1973,7 +2011,7 @@ fn execution_mutations() -> [(
     &'static str,
     &'static [&'static str],
     &'static [&'static str],
-); 8] {
+); 9] {
     [
         (
             ExecutionCfg {
@@ -2000,7 +2038,7 @@ fn execution_mutations() -> [(
             },
             "m18_mut3_persist_after_spawn 실행 전 예약 영속 누락",
             &["E3"],
-            &["E12"],
+            &["E1", "E2", "E4", "E5", "E6", "E7", "E9"],
         ),
         (
             ExecutionCfg {
@@ -2046,6 +2084,15 @@ fn execution_mutations() -> [(
             "m18_mut8_infra_conv_hold 인프라 소진의 수렴 보류 오분류",
             &["E8", "E9"],
             &["E1", "E2", "E3", "E4", "E5", "E6", "E7"],
+        ),
+        (
+            ExecutionCfg {
+                recover_restores_attempt: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut9_recover_restores_attempt 재시작 시 예약 예산 복원",
+            &["E3"],
+            &["E1", "E2", "E4", "E5", "E6", "E7", "E8", "E9"],
         ),
     ]
 }
@@ -2452,7 +2499,7 @@ fn main() -> ExitCode {
     );
 
     println!();
-    println!("== 모델 3: M18 로컬 리뷰어 실행 시도 예산 분리 (불변식 E1~E12, 변이 8개) ==");
+    println!("== 모델 3: M18 로컬 리뷰어 실행 시도 예산 분리 (불변식 E1~E12, 변이 9개) ==");
     ok &= check_execution(
         "m18_design (3라운드, 리뷰어별 2회, 총 12회 상한)",
         &ExecutionCfg::default(),
@@ -2730,8 +2777,19 @@ mod tests {
     }
 
     #[test]
-    fn m18_all_eight_inverse_mutations_fail_expected_invariants() {
-        for (cfg, name, must, never) in execution_mutations() {
+    fn m18_all_nine_inverse_mutations_fail_expected_invariants() {
+        let expected_viol: [(&str, &[&str]); 9] = [
+            ("m18_mut1_unlimited_retry", &["E2", "E8"]),
+            ("m18_mut2_failure_opens_round", &["E1", "E4"]),
+            ("m18_mut3_persist_after_spawn", &["E3", "E8"]),
+            ("m18_mut4_reset_budget_on_scope", &["E3", "E7"]),
+            ("m18_mut5_reuse_stale_approval", &["E5", "E7"]),
+            ("m18_mut6_drop_peer_changes", &["E6"]),
+            ("m18_mut7_exhausted_receipt", &["E8"]),
+            ("m18_mut8_infra_conv_hold", &["E8", "E9"]),
+            ("m18_mut9_recover_restores_attempt", &["E3"]),
+        ];
+        for (idx, (cfg, name, must, never)) in execution_mutations().into_iter().enumerate() {
             let res = run_exec(&cfg);
             let got = found_set(&res);
             for prop in must {
@@ -2746,7 +2804,63 @@ mod tests {
                     "{name}: unexpected {prop} counterexample in {got:?}"
                 );
             }
+            let (prefix, exact) = expected_viol[idx];
+            assert!(name.starts_with(prefix));
+            let viol_keys: BTreeSet<&str> = res.viol.keys().map(String::as_str).collect();
+            let want_keys: BTreeSet<&str> = exact.iter().copied().collect();
+            assert_eq!(
+                viol_keys, want_keys,
+                "{name}: expected exact viol set {want_keys:?}, got {viol_keys:?}"
+            );
         }
+    }
+
+    #[test]
+    fn m18_exhausted_reviewer_blocks_peer_reservation_and_e8_catches_it() {
+        let exh: ExecutionState = [
+            EST_COLLECTING,
+            1,
+            0,
+            1,
+            0,
+            0,
+            2,
+            0,
+            ES_FAILED,
+            ES_EMPTY,
+            0,
+            -1,
+            0,
+            2,
+            2,
+            2,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let steps = trans_execution(&exh, &ExecutionCfg::default());
+        assert!(
+            !steps.iter().any(|st| st.label == "prog:Reserve(B)"),
+            "clean model must not reserve peer B after A is exhausted"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|st| st.label == "prog:InfraHold(infra_human_review_required)"),
+            "clean model must emit InfraHold when A is exhausted and B is empty"
+        );
+        let mut bad_peer_reserve = exh;
+        bad_peer_reserve[E_STAT_B] = ES_RESERVED;
+        bad_peer_reserve[E_ATT_B] = 1;
+        bad_peer_reserve[E_BIND_B] = 0;
+        bad_peer_reserve[E_DURABLE_TOTAL] = 3;
+        assert!(
+            execution_violations(&exh, &bad_peer_reserve)
+                .iter()
+                .any(|m| m.starts_with("E8 ")),
+            "reserving peer B after A is exhausted must violate E8"
+        );
     }
 
     #[test]
