@@ -2901,22 +2901,19 @@ pub struct BotsPane {
     page_serial: u64,
     pub(crate) on_pages: Option<bot_pages_view::PageHandler>,
     pub(crate) on_pages_revoke: Option<bot_pages_view::PageRevokeHandler>,
-    pub(crate) on_pages_upsert: Option<Arc<dyn Fn(String, serde_json::Value, u64) + Send + Sync>>,
     pub(crate) on_load_bot_dashboard: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
     pub(crate) on_dashboard_action:
         Option<Arc<dyn Fn(String, String, Option<String>, u64) + Send + Sync>>,
     pub(crate) on_load_bot_memory: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
     pub(crate) on_save_bot_memory_draft:
-        Option<Arc<dyn Fn(String, Option<String>, Option<i64>, String, String, u64) + Send + Sync>>,
+        Option<Arc<dyn Fn(String, Option<String>, serde_json::Value, u64) + Send + Sync>>,
     pub(crate) on_memory_action:
         Option<Arc<dyn Fn(String, String, Option<String>, i64, Option<String>, u64) + Send + Sync>>,
-    pub(crate) on_load_project_materials:
-        Option<Arc<dyn Fn(String, Option<String>, u64) + Send + Sync>>,
+    pub(crate) on_load_project_materials: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
     pub(crate) on_load_project_material_detail:
         Option<Arc<dyn Fn(String, String, bool) + Send + Sync>>,
     pub(crate) on_load_harness_progress: Option<Arc<dyn Fn(Option<String>, u64) + Send + Sync>>,
-    pub(crate) on_load_harness_progress_detail: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    pub(crate) on_load_result_checklist: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    pub(crate) on_load_harness_progress_detail: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
     pub(crate) on_patch_result_checklist:
         Option<Arc<dyn Fn(String, String, String, bool, Option<String>) + Send + Sync>>,
     pub(crate) parity_capabilities: Option<desk_protocol::Capabilities>,
@@ -3138,7 +3135,6 @@ impl BotsPane {
             page_serial: 0,
             on_pages: None,
             on_pages_revoke: None,
-            on_pages_upsert: None,
             on_load_bot_dashboard: None,
             on_dashboard_action: None,
             on_load_bot_memory: None,
@@ -3148,7 +3144,6 @@ impl BotsPane {
             on_load_project_material_detail: None,
             on_load_harness_progress: None,
             on_load_harness_progress_detail: None,
-            on_load_result_checklist: None,
             on_patch_result_checklist: None,
             parity_capabilities: None,
             active_project_id: None,
@@ -5591,10 +5586,20 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         self.parity_capabilities = caps.cloned();
+        let project_changed = self.active_project_id != active_project_id;
         self.active_project_id = active_project_id;
-        if !crate::parity_panels::ProjectMaterialsPanelState::can_list(caps) {
-            self.materials_panel.list = None;
-            self.materials_panel.selected = None;
+        if caps.is_none() {
+            self.dashboard_panel.clear();
+            self.memory_panel.clear();
+            self.materials_panel.clear();
+            self.harness_panel.clear();
+            self.result_checklists.clear();
+            cx.notify();
+            return;
+        }
+        if project_changed || !crate::parity_panels::ProjectMaterialsPanelState::can_list(caps) {
+            self.materials_panel.clear();
+            self.harness_panel.clear();
         }
         if !crate::parity_panels::BotResultChecklistState::can_access(caps) {
             self.result_checklists.clear();
@@ -8745,6 +8750,17 @@ impl BotsPane {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_viewer.is_some()
+            && self.memory_panel.active_field.is_some()
+            && !crate::theme::is_primary_shortcut_modifier(&event.keystroke.modifiers)
+            && self
+                .memory_panel
+                .handle_key(&event.keystroke.key, event.keystroke.key_char.as_deref())
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "escape"
             && self.composer_tools_open
             && self.context_panel_for.is_none()

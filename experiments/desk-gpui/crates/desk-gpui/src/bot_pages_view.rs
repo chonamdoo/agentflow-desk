@@ -142,7 +142,7 @@ impl BotsPane {
             }
             if let Some(load_mem) = self.on_load_bot_memory.as_ref() {
                 let serial = self.memory_panel.begin_load(bot.clone());
-                load_mem(bot.clone(), serial);
+                load_mem(bot, serial);
             }
             if let Some(pid) = self.active_project_id.clone()
                 && let Some(load_mat) = self.on_load_project_materials.as_ref()
@@ -150,19 +150,13 @@ impl BotsPane {
                     .materials_panel
                     .begin_load(pid.clone(), self.parity_capabilities.as_ref())
             {
-                let q = (!self.materials_panel.search_query.trim().is_empty())
-                    .then(|| self.materials_panel.search_query.trim().to_string());
-                load_mat(pid, q, serial);
+                load_mat(pid, serial);
             }
             if let Some(load_harness) = self.on_load_harness_progress.as_ref() {
-                let serial = self.harness_panel.begin_load();
+                let serial = self
+                    .harness_panel
+                    .begin_load(self.active_project_id.clone());
                 load_harness(self.active_project_id.clone(), serial);
-            }
-            if crate::parity_panels::BotResultChecklistState::can_access(
-                self.parity_capabilities.as_ref(),
-            ) && let Some(load_chk) = self.on_load_result_checklist.as_ref()
-            {
-                load_chk(bot, "default".to_string());
             }
         }
         cx.notify();
@@ -394,28 +388,6 @@ impl BotsPane {
                             })),
                     );
                 }
-                let mut page_ops = render_wrap_row().w_auto().max_w_full();
-                if self.on_pages_upsert.is_some() {
-                    page_ops =
-                        page_ops.child(page_button("pages-upsert-btn", "자료 저장", p).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let (Some(bot), Some(upsert)) = (
-                                    this.selected_bot_id().map(str::to_owned),
-                                    this.on_pages_upsert.as_ref(),
-                                ) {
-                                    this.page_serial = this.page_serial.wrapping_add(1);
-                                    let payload = serde_json::json!({
-                                        "title": "요약 자료",
-                                        "sourceKind": "page_blocks_v1",
-                                        "blocks": [],
-                                    });
-                                    upsert(bot, payload, this.page_serial);
-                                    cx.notify();
-                                }
-                            }),
-                        ));
-                }
-                body = body.child(page_ops);
                 let mut dash_card =
                     crate::parity_panels::render_bot_dashboard_panel(&self.dashboard_panel, p);
                 let mut dash_btns = render_wrap_row().w_auto().max_w_full();
@@ -424,87 +396,228 @@ impl BotsPane {
                     .dashboard
                     .as_ref()
                     .and_then(|d| d.preview_sha256.clone());
-                for (btn_id, label, action_key) in [
-                    ("dash-preview", "미리보기", "preview"),
-                    ("dash-confirm", "확정", "confirm"),
-                    ("dash-delete", "삭제", "delete"),
-                    ("dash-restore", "복구", "restore"),
-                    ("dash-revoke", "철회", "revoke"),
-                ] {
-                    if action_key == "confirm" && preview_sha.is_none() {
-                        continue;
-                    }
-                    let sha = preview_sha.clone();
-                    dash_btns = dash_btns.child(page_button(btn_id, label, p).on_click(
+                let dash_state = self.dashboard_panel.dashboard.as_ref().map(|d| d.state);
+                if let Some(sha) = preview_sha.clone() {
+                    dash_btns = dash_btns.child(page_button("dash-confirm", "확정", p).on_click(
                         cx.listener(move |this, _, _, cx| {
                             if let (Some(bot), Some(cb)) = (
                                 this.selected_bot_id().map(str::to_owned),
                                 this.on_dashboard_action.as_ref(),
                             ) {
                                 let serial = this.dashboard_panel.begin_load(bot.clone());
-                                cb(bot, action_key.to_string(), sha.clone(), serial);
+                                cb(bot, "confirm".to_string(), Some(sha.clone()), serial);
                                 cx.notify();
                             }
                         }),
                     ));
                 }
+                if dash_state == Some(desk_protocol::parity::DashboardStateKind::Deleted) {
+                    dash_btns = dash_btns.child(page_button("dash-restore", "복구", p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let (Some(bot), Some(cb)) = (
+                                this.selected_bot_id().map(str::to_owned),
+                                this.on_dashboard_action.as_ref(),
+                            ) {
+                                let serial = this.dashboard_panel.begin_load(bot.clone());
+                                cb(bot, "restore".to_string(), None, serial);
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                } else if dash_state.is_some() {
+                    dash_btns = dash_btns.child(page_button("dash-delete", "삭제", p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.dashboard_panel.pending_confirm_action =
+                                Some(crate::parity_panels::DashboardDestructiveAction::Delete);
+                            cx.notify();
+                        }),
+                    ));
+                    dash_btns = dash_btns.child(page_button("dash-revoke", "철회", p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.dashboard_panel.pending_confirm_action =
+                                Some(crate::parity_panels::DashboardDestructiveAction::Revoke);
+                            cx.notify();
+                        }),
+                    ));
+                }
                 dash_card = dash_card.child(dash_btns);
+                if let Some(pending) = self.dashboard_panel.pending_confirm_action {
+                    let (msg, action_key) = match pending {
+                        crate::parity_panels::DashboardDestructiveAction::Delete => {
+                            ("대시보드를 삭제합니다. 이후 복구할 수 있습니다.", "delete")
+                        }
+                        crate::parity_panels::DashboardDestructiveAction::Revoke => {
+                            ("대시보드를 영구 철회합니다. 되돌릴 수 없습니다.", "revoke")
+                        }
+                    };
+                    dash_card = dash_card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1_5U))
+                            .p(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(p.s2))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(p.fg))
+                                    .child(msg),
+                            )
+                            .child(
+                                render_wrap_row()
+                                    .w_auto()
+                                    .max_w_full()
+                                    .child(
+                                        page_button("dash-confirm-destructive", "확인", p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dashboard_panel.pending_confirm_action = None;
+                                                if let (Some(bot), Some(cb)) = (
+                                                    this.selected_bot_id().map(str::to_owned),
+                                                    this.on_dashboard_action.as_ref(),
+                                                ) {
+                                                    let serial = this
+                                                        .dashboard_panel
+                                                        .begin_load(bot.clone());
+                                                    cb(bot, action_key.to_string(), None, serial);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        page_button("dash-cancel-destructive", "취소", p).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.dashboard_panel.pending_confirm_action = None;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    );
+                }
                 body = body.child(dash_card);
 
                 let mut mem_card =
                     crate::parity_panels::render_bot_memory_panel(&self.memory_panel, p);
-                if !self.memory_panel.draft_title.is_empty()
-                    || !self.memory_panel.draft_body.is_empty()
-                {
-                    mem_card = mem_card.child(
+                let title_display = if self.memory_panel.draft_title.is_empty() {
+                    "제목 입력…".to_string()
+                } else {
+                    self.memory_panel.draft_title.clone()
+                };
+                let body_display = if self.memory_panel.draft_body.is_empty() {
+                    "본문 입력…".to_string()
+                } else {
+                    self.memory_panel.draft_body.clone()
+                };
+                let title_focused = self.memory_panel.active_field
+                    == Some(crate::parity_panels::MemoryDraftField::Title);
+                let body_focused = self.memory_panel.active_field
+                    == Some(crate::parity_panels::MemoryDraftField::Body);
+                mem_card = mem_card
+                    .child(
+                        page_button(
+                            "mem-draft-title",
+                            if title_focused {
+                                format!("제목: {title_display} ▏")
+                            } else {
+                                format!("제목: {title_display}")
+                            },
+                            p,
+                        )
+                        .justify_start()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.memory_panel.active_field =
+                                Some(crate::parity_panels::MemoryDraftField::Title);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        page_button(
+                            "mem-draft-body",
+                            if body_focused {
+                                format!("본문: {body_display} ▏")
+                            } else {
+                                format!("본문: {body_display}")
+                            },
+                            p,
+                        )
+                        .justify_start()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.memory_panel.active_field =
+                                Some(crate::parity_panels::MemoryDraftField::Body);
+                            cx.notify();
+                        })),
+                    );
+                let can_save_mem = self.memory_panel.can_save_draft();
+                let mut mem_ops = render_wrap_row().w_auto().max_w_full();
+                if can_save_mem {
+                    mem_ops =
+                        mem_ops.child(page_button("mem-save-draft", "초안 저장", p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let (Some(bot), Some(cb)) = (
+                                    this.selected_bot_id().map(str::to_owned),
+                                    this.on_save_bot_memory_draft.as_ref(),
+                                ) else {
+                                    return;
+                                };
+                                let payload = if let Some(rev) =
+                                    this.memory_panel.editing_expected_rev
+                                {
+                                    match crate::parity_panels::build_memory_patch_payload(
+                                        rev,
+                                        &this.memory_panel.draft_title,
+                                        &this.memory_panel.draft_body,
+                                        this.memory_panel.editing_note_meta.as_ref(),
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(msg) => {
+                                            this.memory_panel.conflict_notice =
+                                                Some(msg.to_string());
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    let title = if this.memory_panel.draft_title.trim().is_empty() {
+                                        "새 기억".to_string()
+                                    } else {
+                                        this.memory_panel.draft_title.clone()
+                                    };
+                                    serde_json::json!({
+                                        "title": title,
+                                        "body": this.memory_panel.draft_body.clone(),
+                                        "pinned": false,
+                                        "priority": 0,
+                                    })
+                                };
+                                let note_id = this.memory_panel.editing_note_id.clone();
+                                let serial = this.memory_panel.begin_load(bot.clone());
+                                cb(bot, note_id, payload, serial);
+                                cx.notify();
+                            }),
+                        ));
+                } else {
+                    mem_ops = mem_ops.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(p.fg2))
-                                    .child(format!(
-                                        "초안: {} — {}",
-                                        self.memory_panel.draft_title, self.memory_panel.draft_body
-                                    )),
-                            )
-                            .child(page_button("mem-clear-draft", "초안 비우기", p).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.memory_panel.clear_draft();
-                                    cx.notify();
-                                }),
-                            )),
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(p.fg3))
+                            .child("본문을 수정하면 저장할 수 있습니다."),
                     );
                 }
-                let mut mem_ops = render_wrap_row().w_auto().max_w_full();
-                mem_ops = mem_ops.child(page_button("mem-save-draft", "초안 저장", p).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        if let (Some(bot), Some(cb)) = (
-                            this.selected_bot_id().map(str::to_owned),
-                            this.on_save_bot_memory_draft.as_ref(),
-                        ) {
-                            let serial = this.memory_panel.begin_load(bot.clone());
-                            let title = if this.memory_panel.draft_title.trim().is_empty() {
-                                "새 기억".to_string()
-                            } else {
-                                this.memory_panel.draft_title.clone()
-                            };
-                            let note_body = this.memory_panel.draft_body.clone();
-                            cb(
-                                bot,
-                                this.memory_panel.editing_note_id.clone(),
-                                this.memory_panel.editing_expected_rev,
-                                title,
-                                note_body,
-                                serial,
-                            );
-                            cx.notify();
-                        }
-                    }),
-                ));
+                if !self.memory_panel.draft_title.is_empty()
+                    || !self.memory_panel.draft_body.is_empty()
+                    || self.memory_panel.editing_note_id.is_some()
+                {
+                    mem_ops =
+                        mem_ops.child(page_button("mem-clear-draft", "초안 비우기", p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.memory_panel.clear_draft();
+                                cx.notify();
+                            }),
+                        ));
+                }
                 mem_ops = mem_ops.child(page_button("mem-expire", "만료 정리", p).on_click(
                     cx.listener(|this, _, _, cx| {
                         if let (Some(bot), Some(cb)) = (
@@ -523,13 +636,17 @@ impl BotsPane {
                     let note_for_approve = note.clone();
                     let note_for_forget = note.clone();
                     let mut n_row = render_wrap_row().w_auto().max_w_full();
-                    n_row = n_row.child(page_button(("mem-edit", n_ix), "수정 초안", p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.memory_panel.begin_edit_draft(&note_clone);
-                            cx.notify();
-                        }),
-                    ));
-                    if note.status != "active" {
+                    if note.status == "active" {
+                        n_row =
+                            n_row.child(page_button(("mem-edit", n_ix), "수정 초안", p).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    window.focus(&this.focus_handle);
+                                    this.memory_panel.begin_edit_draft(&note_clone);
+                                    cx.notify();
+                                }),
+                            ));
+                    }
+                    if matches!(note.status.as_str(), "pending" | "quarantined") {
                         n_row =
                             n_row.child(page_button(("mem-approve", n_ix), "승인", p).on_click(
                                 cx.listener(move |this, _, _, cx| {
@@ -585,20 +702,20 @@ impl BotsPane {
                     .border_1()
                     .border_color(rgba(p.line))
                     .child(
-                        page_button("chk-refresh", "결과 체크리스트 확인", p).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if crate::parity_panels::BotResultChecklistState::can_access(
-                                    this.parity_capabilities.as_ref(),
-                                ) && let (Some(bot), Some(cb)) = (
-                                    this.selected_bot_id().map(str::to_owned),
-                                    this.on_load_result_checklist.as_ref(),
-                                ) {
-                                    cb(bot, "default".to_string());
-                                    cx.notify();
-                                }
-                            }),
-                        ),
+                        div()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.fg))
+                            .child("결과 체크리스트"),
                     );
+                if self.result_checklists.is_empty() {
+                    chk_card = chk_card.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(p.fg3))
+                            .child("대화 결과 카드에서 체크리스트가 생성되면 여기에 표시됩니다."),
+                    );
+                }
                 for (block_id, entry) in &self.result_checklists {
                     if let Some(chk) = &entry.checklist {
                         for (c_ix, item) in chk.items.iter().enumerate() {
@@ -659,9 +776,7 @@ impl BotsPane {
                                 .materials_panel
                                 .begin_load(pid.clone(), this.parity_capabilities.as_ref())
                             {
-                                let q = (!this.materials_panel.search_query.trim().is_empty())
-                                    .then(|| this.materials_panel.search_query.trim().to_string());
-                                cb(pid, q, serial);
+                                cb(pid, serial);
                             }
                             cx.notify();
                         },
@@ -721,12 +836,13 @@ impl BotsPane {
                 if let Some(list) = &self.harness_panel.list {
                     for (r_ix, run) in list.runs.iter().enumerate() {
                         let rid = run.run_id.clone();
+                        let h_serial = self.harness_panel.serial;
                         harness_card = harness_card.child(
                             page_button(("harness-run", r_ix), format!("상세 · {rid}"), p)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(cb) = this.on_load_harness_progress_detail.as_ref()
                                     {
-                                        cb(rid.clone());
+                                        cb(rid.clone(), h_serial);
                                     }
                                     cx.notify();
                                 })),

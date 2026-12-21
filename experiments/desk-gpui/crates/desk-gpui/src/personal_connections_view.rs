@@ -241,11 +241,18 @@ impl PersonalConnectionsView {
     ) {
         let allowed = crate::parity_panels::PersonalActionsPanelState::can_use_actions(caps);
         self.personal_action_caps = caps.cloned();
-        if self.personal_action_cap_allowed != allowed || !allowed {
-            self.personal_action_cap_allowed = allowed;
-            if !allowed {
-                self.actions_panel.clear();
-            }
+        let changed = self.personal_action_cap_allowed != allowed;
+        self.personal_action_cap_allowed = allowed;
+        if !allowed {
+            self.actions_panel.clear();
+            cx.notify();
+        } else if changed
+            && matches!(
+                self.actions_panel.state,
+                crate::parity_panels::ParityLoadState::Forbidden(_)
+            )
+        {
+            self.actions_panel.state = crate::parity_panels::ParityLoadState::Idle;
             cx.notify();
         }
     }

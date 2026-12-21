@@ -394,6 +394,13 @@ pub fn parse_bot_memory_receipt_value(
     })
 }
 
+pub fn extract_memory_conflict_code(err: &DeskError) -> Option<String> {
+    if !matches!(err, DeskError::HttpStatus { status: 409, .. }) {
+        return None;
+    }
+    err.api_error_code()
+}
+
 pub fn is_memory_conflict_error(err: &DeskError) -> bool {
     matches!(err, DeskError::HttpStatus { status: 409, .. })
 }
@@ -903,44 +910,6 @@ impl DeskClient {
         parse_bot_dashboard_value(raw, bot_id)
     }
 
-    pub async fn get_bot_dashboard_diagnostics(&self, bot_id: &str) -> Result<Value, DeskError> {
-        self.parity_bot_json(Method::GET, bot_id, "dashboard/diagnostics", None)
-            .await
-    }
-
-    pub async fn apply_bot_dashboard_starter(
-        &self,
-        bot_id: &str,
-        question_id: Option<&str>,
-        prompt: Option<&str>,
-        current_draft: &str,
-        mode: &str,
-        explicit_replace: bool,
-    ) -> Result<Value, DeskError> {
-        let mut body = json!({
-            "currentDraft": current_draft,
-            "mode": mode,
-            "explicitReplace": explicit_replace,
-        });
-        if let Some(qid) = question_id {
-            body["questionId"] = json!(qid);
-        }
-        if let Some(p) = prompt {
-            body["prompt"] = json!(p);
-        }
-        self.parity_bot_json(Method::POST, bot_id, "dashboard/starter-draft", Some(&body))
-            .await
-    }
-
-    pub async fn preview_bot_dashboard(
-        &self,
-        bot_id: &str,
-        body: &Value,
-    ) -> Result<Value, DeskError> {
-        self.parity_bot_json(Method::POST, bot_id, "dashboard/preview", Some(body))
-            .await
-    }
-
     pub async fn confirm_bot_dashboard(
         &self,
         bot_id: &str,
@@ -962,24 +931,6 @@ impl DeskClient {
             body["milestones"] = ms.clone();
         }
         self.parity_bot_json(Method::POST, bot_id, "dashboard/confirm", Some(&body))
-            .await
-    }
-
-    pub async fn record_bot_dashboard_metrics(
-        &self,
-        bot_id: &str,
-        body: &Value,
-    ) -> Result<Value, DeskError> {
-        self.parity_bot_json(Method::POST, bot_id, "dashboard/metrics", Some(body))
-            .await
-    }
-
-    pub async fn update_bot_dashboard_decisions(
-        &self,
-        bot_id: &str,
-        body: &Value,
-    ) -> Result<Value, DeskError> {
-        self.parity_bot_json(Method::POST, bot_id, "dashboard/decisions", Some(body))
             .await
     }
 
@@ -1017,31 +968,6 @@ impl DeskClient {
         parse_bot_memory_list_value(&raw, bot_id)
     }
 
-    pub async fn get_bot_memory_pack(
-        &self,
-        bot_id: &str,
-        token_cap: Option<u64>,
-        scope_ref: Option<&str>,
-    ) -> Result<Value, DeskError> {
-        let mut url = self.bot_scoped_url(bot_id, Some("memory/pack"))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            if let Some(cap) = token_cap {
-                pairs.append_pair("tokenCap", &cap.to_string());
-            }
-            if let Some(scope) = scope_ref.filter(|s| !s.trim().is_empty()) {
-                pairs.append_pair("scopeRef", scope.trim());
-            }
-        }
-        let resp = self
-            .authorized_request(Method::GET, url)?
-            .header(reqwest::header::CACHE_CONTROL, "no-store")
-            .send()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(resp).await
-    }
-
     pub async fn create_bot_memory(
         &self,
         bot_id: &str,
@@ -1051,11 +977,6 @@ impl DeskClient {
             .parity_bot_json(Method::POST, bot_id, "memory", Some(body))
             .await?;
         parse_bot_memory_receipt_value(&raw, bot_id)
-    }
-
-    pub async fn propose_bot_memory(&self, bot_id: &str, body: &Value) -> Result<Value, DeskError> {
-        self.parity_bot_json(Method::POST, bot_id, "memory/propose", Some(body))
-            .await
     }
 
     pub async fn update_bot_memory(
@@ -1352,9 +1273,13 @@ mod tests {
     fn memory_revision_conflict_preserves_draft() {
         let err = DeskError::HttpStatus {
             status: 409,
-            message: r#"{"error":{"code":"memory_rev_conflict"}}"#.to_string(),
+            message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
         };
         assert!(is_memory_conflict_error(&err));
+        assert_eq!(
+            extract_memory_conflict_code(&err).as_deref(),
+            Some("memory_revision_conflict")
+        );
         let receipt = json!({
             "note": {
                 "botId": "bot-1",

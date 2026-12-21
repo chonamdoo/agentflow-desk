@@ -1441,6 +1441,19 @@ impl AfWorkflowModalState {
         if yaml.trim().is_empty() {
             return Err("저장할 YAML 내용이 비어 있습니다.".to_string());
         }
+        let has_v12_block = self.check_result.as_ref().is_some_and(|c| {
+            c.errors
+                .iter()
+                .any(|f| finding_blocks_custom_start(&f.code))
+        }) || parse_v2_composition_yaml(&yaml)
+            .ok()
+            .is_some_and(|draft| stage1_has_reserved_core_kind(&draft));
+        if has_v12_block {
+            return Err(
+                "코어 실행 미지원 단계(ci_watch/exec/subgraph) 또는 V12 오류가 포함되어 있어 저장할 수 없습니다."
+                    .to_string(),
+            );
+        }
         let expected_sha256 = if self.selected_is_new_draft {
             Some(None)
         } else {

@@ -4526,10 +4526,6 @@ impl DeskApp {
             pane.on_pages_revoke = Some(Arc::new(move |bot, page_id, serial| {
                 pages_revoke.revoke_bot_page(bot, page_id, serial);
             }));
-            let pages_upsert = backend.clone();
-            pane.on_pages_upsert = Some(Arc::new(move |bot, body, serial| {
-                pages_upsert.upsert_bot_page(bot, body, serial);
-            }));
             let dash_backend = backend.clone();
             pane.on_load_bot_dashboard = Some(Arc::new(move |bot, serial| {
                 dash_backend.load_bot_dashboard(bot, serial);
@@ -4543,18 +4539,9 @@ impl DeskApp {
                 mem_backend.load_bot_memory(bot, true, serial);
             }));
             let mem_save_backend = backend.clone();
-            pane.on_save_bot_memory_draft = Some(Arc::new(
-                move |bot, note_id, expected_rev, title, body, serial| {
-                    mem_save_backend.save_bot_memory_draft(
-                        bot,
-                        note_id,
-                        expected_rev,
-                        title,
-                        body,
-                        serial,
-                    );
-                },
-            ));
+            pane.on_save_bot_memory_draft = Some(Arc::new(move |bot, note_id, payload, serial| {
+                mem_save_backend.save_bot_memory_draft(bot, note_id, payload, serial);
+            }));
             let mem_action_backend = backend.clone();
             pane.on_memory_action = Some(Arc::new(
                 move |bot, action, note_id, expected_rev, sha, serial| {
@@ -4569,8 +4556,8 @@ impl DeskApp {
                 },
             ));
             let mat_backend = backend.clone();
-            pane.on_load_project_materials = Some(Arc::new(move |project_id, query, serial| {
-                mat_backend.load_project_materials(project_id, query, None, serial);
+            pane.on_load_project_materials = Some(Arc::new(move |project_id, serial| {
+                mat_backend.load_project_materials(project_id, None, None, serial);
             }));
             let mat_detail_backend = backend.clone();
             pane.on_load_project_material_detail =
@@ -4586,12 +4573,8 @@ impl DeskApp {
                 harness_backend.load_harness_progress(project_id, None, serial);
             }));
             let harness_detail_backend = backend.clone();
-            pane.on_load_harness_progress_detail = Some(Arc::new(move |run_id| {
-                harness_detail_backend.load_harness_progress_detail(run_id);
-            }));
-            let chk_load_backend = backend.clone();
-            pane.on_load_result_checklist = Some(Arc::new(move |bot_id, block_id| {
-                chk_load_backend.load_bot_result_checklist(bot_id, block_id);
+            pane.on_load_harness_progress_detail = Some(Arc::new(move |run_id, serial| {
+                harness_detail_backend.load_harness_progress_detail(run_id, serial);
             }));
             let checklist_backend = backend.clone();
             pane.on_patch_result_checklist = Some(Arc::new(
@@ -12960,16 +12943,18 @@ impl DeskApp {
             }
             BackendMsg::BotMemoryMutationFailed {
                 bot_id,
-                conflict,
+                conflict_code,
                 forbidden,
                 message,
             } => {
+                let mut refetch_serial = None;
                 self.bots_pane.update(cx, |pane, cx| {
                     if pane.memory_panel.bot_id.as_deref() == Some(bot_id.as_str()) {
-                        let err = if conflict {
+                        let err = if let Some(code) = conflict_code {
                             desk_protocol::DeskError::HttpStatus {
                                 status: 409,
-                                message,
+                                message: serde_json::json!({ "error": { "code": code } })
+                                    .to_string(),
                             }
                         } else if forbidden {
                             desk_protocol::DeskError::HttpStatus {
@@ -12980,9 +12965,15 @@ impl DeskApp {
                             desk_protocol::DeskError::Protocol(message)
                         };
                         pane.memory_panel.apply_mutation_error(&err);
+                        if pane.memory_panel.conflict_needs_refetch {
+                            refetch_serial = Some(pane.memory_panel.begin_load(bot_id.clone()));
+                        }
                         cx.notify();
                     }
                 });
+                if let Some(serial) = refetch_serial {
+                    self.backend.load_bot_memory(bot_id, true, serial);
+                }
             }
             BackendMsg::BotResultChecklistLoaded {
                 bot_id,
@@ -13031,19 +13022,12 @@ impl DeskApp {
                     cx.notify();
                 });
             }
-            BackendMsg::ProjectMaterialDetailLoaded { result, forbidden } => {
+            BackendMsg::ProjectMaterialDetailLoaded { project_id, result } => {
                 self.bots_pane.update(cx, |pane, cx| {
-                    let mapped = result.map_err(|msg| {
-                        if forbidden {
-                            desk_protocol::DeskError::HttpStatus {
-                                status: 403,
-                                message: msg,
-                            }
-                        } else {
-                            desk_protocol::DeskError::Protocol(msg)
-                        }
-                    });
-                    pane.materials_panel.apply_detail(mapped);
+                    pane.materials_panel.apply_detail(
+                        &project_id,
+                        result.map_err(desk_protocol::DeskError::Protocol),
+                    );
                     cx.notify();
                 });
             }
@@ -13054,11 +13038,9 @@ impl DeskApp {
                     cx.notify();
                 });
             }
-            BackendMsg::HarnessProgressDetailLoaded { result } => {
+            BackendMsg::HarnessProgressDetailLoaded { serial, result } => {
                 self.bots_pane.update(cx, |pane, cx| {
-                    if let Ok(run) = result {
-                        pane.harness_panel.selected = Some(run);
-                    }
+                    pane.harness_panel.apply_detail(serial, result);
                     cx.notify();
                 });
             }
