@@ -144,20 +144,32 @@ function fixture(t) {
 }
 
 test('shadow QA starts only for AF_QA_SHADOW=1 and leaves every required step unchanged',t=>{
-  const {home,store,folder,run,verify,line,stub,script,ready}=fixture(t)
+  const {home,store,trust,folder,run,verify,line,stub,script,ready}=fixture(t)
   const ran=join(home,'shadow-ran'), calls=join(home,'calls'), history=join(store,'pr-7.json')
   stub('import {writeFileSync} from "node:fs"\nwriteFileSync('+JSON.stringify(ran)+',"")\nconsole.log("{}")')
   appendFileSync(join(home,'stand-in.cjs'),'\nrequire("node:fs").appendFileSync('+JSON.stringify(calls)
     +',[role,args.length,"AF_QA_SHADOW" in process.env].join(" ")+"\\n")\n')
   copyFileSync(join(home,'gh'),join(home,'gh-answers'))
   script('gh','printf "%s\\n" "gh $* ${AF_QA_SHADOW-unset}" >> "'+calls+'"\nexec "'+home+'/gh-answers" "$@"')
+  const resetHistory=()=>{
+    for (const path of [history,join(trust,'checkpoints','pr-7.json'),join(store,'floors','pr-7.json')])
+      rmSync(path,{force:true})
+  }
   const observe=extra=>{
-    for (const path of [ran,calls,history,folder]) rmSync(path,{recursive:true,force:true})
+    for (const path of [ran,calls,folder]) rmSync(path,{recursive:true,force:true})
+    resetHistory()
     const result=verify(extra)
-    const {attempts}=JSON.parse(JSON.parse(readFileSync(history)).payload.replace(/"session":"[0-9a-f-]{36}"/g,'"session":"new"'))
+    const {rounds}=JSON.parse(JSON.parse(readFileSync(history)).payload.replace(/"session":"[0-9a-f-]{36}"/g,'"session":"new"'))
     return {shadow:[existsSync(ran),existsSync(folder),line(result)],required:{status:result.status,stdout:result.stdout,
-      stderr:result.stderr.split('\n').filter(text=>!text.startsWith('Shadow QA')),calls:readFileSync(calls,'utf8').split('\n').sort(),
-      attempts:attempts.map(({started,finished,receipts,...rest})=>({...rest,runs:Object.keys(receipts??{})}))}}
+      stderr:result.stderr.split('\n').filter(text=>!text.startsWith('Shadow QA')).sort(),calls:readFileSync(calls,'utf8').split('\n').sort(),
+      rounds:rounds.map(({started,finished,receipts,reviewers,...rest})=>({
+        ...rest,
+        reviewers:reviewers.map(({attempts,...rv})=>({
+          ...rv,
+          attempts:attempts.map(({started:aStart,finished:aEnd,...a})=>a)
+        })),
+        runs:Object.keys(receipts??{})
+      }))}}
   }
   const shown=[true,true,['Shadow QA, not a required check: {}']]
   const enabled=observe(), failed=observe({FAIL:'1'})
@@ -365,9 +377,13 @@ test('an update missing shadow files installs the rest, and a failed update keep
 })
 
 test('plain documents and copy are recorded in-process while code and policy changes use the bounded worker',t=>{
-  const {home,cwd,store,run,verify,line,stub,script,git}=fixture(t)
+  const {home,cwd,store,trust,run,verify,line,stub,script,git}=fixture(t)
   const prefix='Shadow QA, not a required check: '
   const shown=result=>JSON.parse(line(result)[0].slice(prefix.length))
+  const clearPr=()=>{
+    for (const path of [join(store,'pr-7.json'),join(trust,'checkpoints','pr-7.json'),join(store,'floors','pr-7.json')])
+      rmSync(path,{force:true})
+  }
   const pr=(file,before,after)=>{
     const save=content=>{
       mkdirSync(dirname(join(cwd,file)),{recursive:true})
@@ -383,7 +399,7 @@ test('plain documents and copy are recorded in-process while code and policy cha
       "*/branches/main) printf '%s' '"+JSON.stringify({commit:{sha:base}})+"' ;;",'*/statuses/*) exit 0 ;;',
       "*) printf '{\"default_branch\":\"main\"}' ;;",'esac'].join('\n'))
     writeFileSync(join(home,'stand-in.cjs'),standIn.replace("paths:['source']",'paths:['+JSON.stringify(file)+']'))
-    rmSync(join(store,'pr-7.json'),{force:true})
+    clearPr()
     return {BASE:base,HEAD:head}
   }
   for (const [file,before,after,extra] of [['README.md','a\n','b\n',[]],['app/apps/web/src/index.css','.a {}\n','.b {}\n',['focused']]]) {
@@ -394,7 +410,7 @@ test('plain documents and copy are recorded in-process while code and policy cha
     assert.deepEqual([summary.mode,summary.authoritative,summary.extra,summary.blocked],['shadow',false,extra,false],file)
     const replayed=run(join(store,'qa-shadow.mjs'),['replay',summary.evidence.path])
     assert.deepEqual([replayed.status,JSON.parse(replayed.stdout).same],[0,true],replayed.stderr)
-    rmSync(join(store,'pr-7.json'),{force:true})
+    clearPr()
     assert.deepEqual(line(verify({...range,AF_QA_SHADOW:'0'})),[],file)
   }
   const worker='\nif (process.argv[2]==="record") console.log(JSON.stringify({worker:true,parent:process.ppid}))'
@@ -403,7 +419,7 @@ test('plain documents and copy are recorded in-process while code and policy cha
   const inside=verify(doc)
   assert.equal(shown(inside).pid,inside.pid)
   stub('export function recordFast(){ return null }'+worker)
-  rmSync(join(store,'pr-7.json'),{force:true})
+  clearPr()
   const declined=verify(doc)
   assert.deepEqual(shown(declined),{worker:true,parent:declined.pid})
   for (const [file,before,after] of [['AGENTS.md','a\n','b\n'],['app/apps/web/src/components/a.tsx','a\n','b\n']]) {
@@ -439,7 +455,17 @@ function runReceipts(t) {
   }
   const record=()=>JSON.parse(JSON.parse(readFileSync(history)).payload)
   const sign=value=>seal(value,readFileSync(join(store,'signing.pem')))
-  return {exec,verify,check,proof,record,sign,history,calls,home}
+  const checkpoint=join(trust,'checkpoints','pr-7.json')
+  const floor=join(store,'floors','pr-7.json')
+  const resignV2=value=>{
+    const next={...value,revision:value.revision+1}
+    const envelope=sign(next)
+    const historySha=digest(JSON.stringify(envelope))
+    save(history,envelope)
+    save(checkpoint,sign({schema:'af-local-review-checkpoint/1',project:'fixture',repo:'example/project',branch:'main',number:7,revision:next.revision,history_sha256:historySha}))
+    save(floor,sign({schema:'af-local-review-floor/1',number:7,revision:next.revision,history_sha256:historySha}))
+  }
+  return {exec,verify,check,proof,record,sign,resignV2,history,checkpoint,floor,calls,home,base,head,trust}
 }
 
 test('one approved change retains separate signed results for every verified run',t=>{
@@ -455,7 +481,7 @@ test('one approved change retains separate signed results for every verified run
     }
   }
   assert.deepEqual(readFileSync(calls,'utf8').trim().split('\n').sort(),['claude','agy','plan','plan','plan',...tasks].sort())
-  assert.equal(record().attempts.length,1)
+  assert.equal(record().rounds.length,1)
   copyFileSync(proof('a'),proof('b'))
   check('b','not_current')
   rmSync(proof('a'))
@@ -495,17 +521,22 @@ test('a failed regression blocks earlier results and a later pass does not reviv
 })
 
 test('a signed single-run history survives a new run but cannot override a reissue',t=>{
-  const {verify,check,proof,record,sign,history}=runReceipts(t)
+  const {verify,check,proof,record,sign,history,checkpoint,floor,base,head}=runReceipts(t)
   verify('legacy')
-  const prior=record()
-  const old=prior.attempts[0]
+  const v2=record()
+  const v2Round=v2.rounds[0]
   const payload=JSON.parse(JSON.parse(readFileSync(proof('legacy'))).payload)
   const legacy=sign({...payload,issued:payload.issued-10})
   save(proof('legacy'),legacy)
-  delete old.receipts
-  delete old.receiptBase
-  old.receiptDigest=digest(legacy.payload)
-  save(history,sign(prior))
+  const legacyApprovals=v2Round.reviewers.map((rv,i)=>{
+    const a=rv.attempts.at(-1)
+    return {reviewer:{provider:rv.provider,model:rv.model,session:a.session},raw_sha256:a.raw_sha256,findings:a.findings}
+  })
+  const legacyHistory={number:7,attempts:[{round:1,head,mergeBase:base,paths:v2Round.paths,manifest:v2Round.manifest,
+    started:v2Round.started,outcome:'passed',reviewed:true,approvals:legacyApprovals,receiptDigest:digest(legacy.payload)}]}
+  rmSync(checkpoint,{force:true})
+  rmSync(floor,{force:true})
+  save(history,sign(legacyHistory))
   check('legacy')
   verify('later')
   check('legacy')
@@ -518,23 +549,27 @@ test('a signed single-run history survives a new run but cannot override a reiss
 })
 
 test('signed receipt indexes reject revoked, replaced and untrusted entries',t=>{
-  const {verify,check,proof,record,sign,history}=runReceipts(t)
+  const {verify,check,proof,record,sign,resignV2,history,checkpoint,floor}=runReceipts(t)
   verify('a')
   verify('b')
   const pristine=readFileSync(history)
+  const pristineCp=readFileSync(checkpoint)
+  const pristineFl=readFileSync(floor)
   const prior=record()
-  const last=prior.attempts[0]
+  const last=prior.rounds[0]
   delete last.receipts[digest('a')]
-  save(history,sign(prior))
+  resignV2(prior)
   check('a','not_current')
   check('b')
   last.receiptBase='a'.repeat(40)
-  save(history,sign(prior))
+  resignV2(prior)
   check('b','not_current')
   const tampered=JSON.parse(pristine)
   save(history,{...tampered,payload:tampered.payload+' '})
   check('b','invalid_history_signature')
   writeFileSync(history,pristine)
+  writeFileSync(checkpoint,pristineCp)
+  writeFileSync(floor,pristineFl)
   const envelope=JSON.parse(readFileSync(proof('b')))
   save(proof('b'),{...envelope,payload:envelope.payload+' '})
   check('b','invalid_signature')
