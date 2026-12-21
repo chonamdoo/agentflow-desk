@@ -39,6 +39,21 @@ pub struct Attempt {
     sequence: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    Rejected,
+    NoRejection,
+    LockContention,
+    Error,
+}
+
+fn is_lock_contention(err: &anyhow::Error) -> bool {
+    use std::fs::TryLockError;
+
+    let lock_err = err.downcast_ref::<TryLockError>();
+    matches!(lock_err, Some(TryLockError::WouldBlock))
+}
+
 fn private_file(path: &Path, new: bool) -> Result<File> {
     let mut options = OpenOptions::new();
     options
@@ -164,6 +179,15 @@ impl Store {
         }
         Ok(!complete && record.phase == Phase::Rejected)
     }
+
+    pub fn reconcile_outcome(&self, complete: bool) -> ReconcileOutcome {
+        match self.reconcile(complete) {
+            Ok(true) => ReconcileOutcome::Rejected,
+            Ok(false) => ReconcileOutcome::NoRejection,
+            Err(err) if is_lock_contention(&err) => ReconcileOutcome::LockContention,
+            Err(_) => ReconcileOutcome::Error,
+        }
+    }
 }
 
 pub fn reserve(store: Option<&Store>, start: bool) -> Result<Option<Attempt>, &'static str> {
@@ -171,10 +195,7 @@ pub fn reserve(store: Option<&Store>, start: bool) -> Result<Option<Attempt>, &'
         .map(|store| store.begin(start))
         .transpose()
         .map_err(|err| {
-            if matches!(
-                err.downcast_ref::<std::fs::TryLockError>(),
-                Some(std::fs::TryLockError::WouldBlock)
-            ) {
+            if is_lock_contention(&err) {
                 BUSY
             } else {
                 RECORD_ERROR
@@ -251,7 +272,10 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{reconcile_setup_entry, setup_view::SetupViewState};
+    use crate::{
+        CenterMode, apply_setup_completed, begin_setup_refresh, reconcile_setup_entry,
+        setup_view::SetupViewState,
+    };
     use desk_protocol::{ProviderRegistry, SetupStatusResponse};
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -508,10 +532,213 @@ mod tests {
         assert_eq!(state.error_message.as_deref(), Some(REJECTED));
         state.error_message = None;
         assert!(!refresh(&mut state));
-        assert!(state.error_message.is_none());
+        assert_eq!(state.error_message.as_deref(), Some(RECOVERED));
         state.reset_for_new_connection();
         assert!(refresh(&mut state));
         assert_eq!(state.error_message.as_deref(), Some(RECOVERED));
+    }
+
+    #[test]
+    fn setup_recovery_lock_contention_retries_next_refresh_and_preserves_same_scope() {
+        let fixture = Fixture::new();
+        let store = fixture.open("a");
+        let rejected = refused(store.scope());
+        let status = SetupStatusResponse {
+            ready: true,
+            ..Default::default()
+        };
+        let enter = |state: &mut SetupViewState, resp: &SetupStatusResponse, target, away| {
+            reconcile_setup_entry(state, resp, &ProviderRegistry::default(), target, away)
+        };
+
+        let before = store.reconcile_outcome(false);
+        assert_eq!(before, ReconcileOutcome::NoRejection);
+        assert!(store.begin(true).unwrap().finish(Some(&rejected)).unwrap());
+        let after = store.reconcile_outcome(false);
+        assert_eq!(after, ReconcileOutcome::Rejected);
+
+        let mut state = SetupViewState::default();
+        let lock = store.lock().unwrap();
+        let locked = store.reconcile_outcome(false);
+        assert_eq!(locked, ReconcileOutcome::LockContention);
+        assert!(!enter(&mut state, &status, Some(store.clone()), false));
+        assert!(state.error_message.is_none());
+        assert!(!state.auto_entry_evaluated);
+
+        drop(lock);
+        assert!(enter(&mut state, &status, Some(store.clone()), false));
+        assert_eq!(state.error_message.as_deref(), Some(RECOVERED));
+        assert!(state.auto_entry_evaluated);
+
+        let lock = store.lock().unwrap();
+        begin_setup_refresh(&mut state);
+        assert_eq!(state.error_message.as_deref(), Some(RECOVERED));
+        assert!(!enter(&mut state, &status, Some(store.clone()), false));
+        assert_eq!(state.error_message.as_deref(), Some(RECOVERED));
+        drop(lock);
+
+        assert!(store.begin(false).unwrap().finish(None).unwrap());
+        assert!(!enter(&mut state, &status, Some(store.clone()), false));
+        assert!(state.error_message.is_none());
+
+        let attempt = store.begin(true).unwrap();
+        let err = settle(Some(&attempt), Some(&store), Err(rejected)).unwrap();
+        state.error_message = err.err();
+        assert_eq!(state.error_message.as_deref(), Some(REJECTED));
+
+        let lock = store.lock().unwrap();
+        begin_setup_refresh(&mut state);
+        assert_eq!(state.error_message.as_deref(), Some(REJECTED));
+        assert!(!enter(&mut state, &status, Some(store.clone()), false));
+        assert_eq!(state.error_message.as_deref(), Some(REJECTED));
+        drop(lock);
+
+        assert!(!enter(&mut state, &status, Some(store.clone()), false));
+        assert_eq!(state.error_message.as_deref(), Some(REJECTED));
+
+        let done = SetupStatusResponse {
+            setup_completed: true,
+            ..status
+        };
+        let lock = store.lock().unwrap();
+        assert!(!enter(&mut state, &done, Some(store.clone()), false));
+        assert!(state.error_message.is_none());
+        drop(lock);
+        assert!(!enter(&mut state, &done, Some(store.clone()), false));
+        assert!(state.error_message.is_none());
+        let cleared = store.reconcile_outcome(false);
+        assert_eq!(cleared, ReconcileOutcome::NoRejection);
+    }
+
+    #[test]
+    fn setup_recovery_lock_contention_never_shows_cross_scope_stale_or_post_reset_error() {
+        let fixture = Fixture::new();
+        let first = fixture.open("a");
+        let second = fixture.open("b");
+        let rejected = refused(first.scope());
+        assert!(first.begin(true).unwrap().finish(Some(&rejected)).unwrap());
+        assert!(second.begin(false).unwrap().finish(None).unwrap());
+        let status = SetupStatusResponse {
+            ready: true,
+            ..Default::default()
+        };
+        let enter = |state: &mut SetupViewState, target, away| {
+            reconcile_setup_entry(state, &status, &ProviderRegistry::default(), target, away)
+        };
+
+        for banner in [REJECTED, RECOVERED] {
+            let mut state = SetupViewState {
+                recovery: Some(first.clone()),
+                error_message: Some(banner.to_owned()),
+                auto_entry_evaluated: true,
+                ..Default::default()
+            };
+            let lock = second.lock().unwrap();
+            assert!(!enter(&mut state, Some(second.clone()), false));
+            assert!(state.error_message.is_none());
+            drop(lock);
+        }
+
+        for stale in ["network timeout", BUSY, RECORD_ERROR] {
+            let mut state = SetupViewState {
+                recovery: Some(first.clone()),
+                error_message: Some(stale.to_owned()),
+                auto_entry_evaluated: true,
+                ..Default::default()
+            };
+            let lock = first.lock().unwrap();
+            assert!(!enter(&mut state, Some(first.clone()), false));
+            assert!(state.error_message.is_none());
+            drop(lock);
+        }
+
+        let mut completed_state = SetupViewState {
+            recovery: Some(first.clone()),
+            error_message: Some(REJECTED.to_owned()),
+            auto_entry_evaluated: true,
+            ..Default::default()
+        };
+        let mut center_mode = CenterMode::Setup;
+        let mut last_mode = CenterMode::WorkspaceEmpty;
+        let mut pending_focus = false;
+        let ok_done = SetupCompleteResponse {
+            setup_completed: Some(true),
+            ..Default::default()
+        };
+        let switched = apply_setup_completed(
+            &mut completed_state,
+            &mut center_mode,
+            &mut last_mode,
+            &mut pending_focus,
+            Ok(ok_done),
+        );
+        assert!(switched);
+        let lock = first.lock().unwrap();
+        assert!(!enter(&mut completed_state, Some(first.clone()), false));
+        assert!(completed_state.error_message.is_none());
+        drop(lock);
+
+        let mut reset_state = SetupViewState {
+            recovery: Some(first.clone()),
+            error_message: Some(RECOVERED.to_owned()),
+            auto_entry_evaluated: true,
+            ..Default::default()
+        };
+        reset_state.reset_for_new_connection();
+        let lock = first.lock().unwrap();
+        assert!(!enter(&mut reset_state, Some(first.clone()), false));
+        assert!(reset_state.error_message.is_none());
+        assert!(!reset_state.auto_entry_evaluated);
+        drop(lock);
+        assert!(first.begin(false).unwrap().finish(None).unwrap());
+        assert!(!enter(&mut reset_state, Some(first.clone()), false));
+        assert!(reset_state.error_message.is_none());
+        assert!(reset_state.auto_entry_evaluated);
+    }
+
+    #[test]
+    fn setup_recovery_shows_guidance_without_forced_navigation_after_away_or_delayed_scope() {
+        let fixture = Fixture::new();
+        let store = fixture.open("a");
+        let other = fixture.open("b");
+        let rejected = refused(store.scope());
+        assert!(store.begin(true).unwrap().finish(Some(&rejected)).unwrap());
+        let status = SetupStatusResponse {
+            ready: true,
+            ..Default::default()
+        };
+        let enter = |state: &mut SetupViewState, target, away| {
+            reconcile_setup_entry(state, &status, &ProviderRegistry::default(), target, away)
+        };
+
+        let mut away_state = SetupViewState::default();
+        assert!(!enter(&mut away_state, Some(store.clone()), true));
+        assert!(away_state.auto_entry_evaluated);
+        assert_eq!(away_state.error_message.as_deref(), Some(RECOVERED));
+        assert!(!enter(&mut away_state, Some(store.clone()), false));
+        assert_eq!(away_state.error_message.as_deref(), Some(RECOVERED));
+        away_state.error_message = None;
+        assert!(!enter(&mut away_state, Some(store.clone()), true));
+        assert_eq!(away_state.error_message.as_deref(), Some(RECOVERED));
+
+        let mut delayed_state = SetupViewState::default();
+        assert!(!enter(&mut delayed_state, None, false));
+        assert!(delayed_state.auto_entry_evaluated);
+        assert!(delayed_state.error_message.is_none());
+        assert!(!enter(&mut delayed_state, Some(store.clone()), false));
+        assert_eq!(delayed_state.error_message.as_deref(), Some(RECOVERED));
+        delayed_state.error_message = None;
+        assert!(!enter(&mut delayed_state, Some(store.clone()), true));
+        assert_eq!(delayed_state.error_message.as_deref(), Some(RECOVERED));
+
+        let mut other_state = SetupViewState {
+            recovery: Some(other),
+            error_message: Some(REJECTED.to_owned()),
+            auto_entry_evaluated: true,
+            ..Default::default()
+        };
+        assert!(!enter(&mut other_state, Some(store), false));
+        assert_eq!(other_state.error_message.as_deref(), Some(RECOVERED));
     }
 
     #[test]

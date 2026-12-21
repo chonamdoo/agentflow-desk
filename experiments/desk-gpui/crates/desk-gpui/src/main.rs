@@ -12912,9 +12912,7 @@ impl DeskApp {
             BackendMsg::SetupUiAction(action) => {
                 match action {
                     SetupAction::Refresh => {
-                        self.setup_state.loading = true;
-                        self.setup_state.error_message = None;
-                        self.setup_state.notice_message = None;
+                        begin_setup_refresh(&mut self.setup_state);
                         self.backend.fetch_setup_status(generation, true);
                     }
                     SetupAction::CopyCommand { command, .. } => {
@@ -22877,6 +22875,23 @@ fn plan_provider_login_terminal_action(
     }
 }
 
+fn is_recovery_banner_message(message: Option<&str>) -> bool {
+    use setup_recovery::{RECOVERED, REJECTED};
+
+    matches!(message, Some(RECOVERED | REJECTED))
+}
+
+fn begin_setup_refresh(state: &mut SetupViewState) {
+    state.loading = true;
+    let preserve_recovery = state.recovery.is_some()
+        && !state.settings_setup_completed
+        && is_recovery_banner_message(state.error_message.as_deref());
+    if !preserve_recovery {
+        state.error_message = None;
+    }
+    state.notice_message = None;
+}
+
 fn reconcile_setup_entry(
     state: &mut SetupViewState,
     status: &desk_protocol::SetupStatusResponse,
@@ -22884,24 +22899,35 @@ fn reconcile_setup_entry(
     store: Option<setup_recovery::Store>,
     user_navigated_away: bool,
 ) -> bool {
+    use setup_recovery::{RECOVERED, REJECTED, ReconcileOutcome};
+
     let complete = state.settings_setup_completed || status.is_completed();
-    let same_scope = state.recovery == store;
+    let same_scope = state.recovery.is_some() && state.recovery == store;
     state.recovery = store;
-    let rejected = state
-        .recovery
-        .as_ref()
-        .is_some_and(|store| store.reconcile(complete).unwrap_or(false));
-    let recover_now = rejected && !state.auto_entry_evaluated && !user_navigated_away;
-    if recover_now {
-        state.error_message = Some(setup_recovery::RECOVERED.to_owned());
-    } else if !(rejected
-        && same_scope
-        && matches!(
-            state.error_message.as_deref(),
-            Some(setup_recovery::RECOVERED | setup_recovery::REJECTED)
-        ))
-    {
-        state.error_message = None;
+    let outcome = match &state.recovery {
+        Some(store) => store.reconcile_outcome(complete),
+        None => ReconcileOutcome::NoRejection,
+    };
+    let recover_now = outcome == ReconcileOutcome::Rejected
+        && !state.auto_entry_evaluated
+        && !user_navigated_away;
+    match outcome {
+        ReconcileOutcome::Rejected => {
+            if !(same_scope && state.error_message.as_deref() == Some(REJECTED)) {
+                state.error_message = Some(RECOVERED.to_owned());
+            }
+        }
+        ReconcileOutcome::LockContention => {
+            let preserve_recovery = !complete
+                && same_scope
+                && is_recovery_banner_message(state.error_message.as_deref());
+            if !preserve_recovery {
+                state.error_message = None;
+            }
+        }
+        ReconcileOutcome::NoRejection | ReconcileOutcome::Error => {
+            state.error_message = None;
+        }
     }
     let enter = recover_now
         || should_auto_enter_setup(
@@ -22911,7 +22937,9 @@ fn reconcile_setup_entry(
             state.auto_entry_evaluated,
             user_navigated_away,
         );
-    state.auto_entry_evaluated = true;
+    if outcome != ReconcileOutcome::LockContention || enter {
+        state.auto_entry_evaluated = true;
+    }
     enter
 }
 
