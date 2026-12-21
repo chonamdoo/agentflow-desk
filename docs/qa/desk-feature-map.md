@@ -365,7 +365,7 @@
 
 ## 13. 웹 조작 참조
 
-기존 §0 공통 사전 조건을 그대로 적용합니다. 이 절은 정적 QA 안내이며 실제로 측정한 성공 결과가 아닙니다. 확인은 격리된 일회용 데이터로만 하고, 실제 자격 증명, 실제 외부 전송, 유료 호출은 사용하지 않습니다. 조건부 조작은 필요한 권한과 기능 활성화, 안전 장치 확인이 모두 갖춰졌을 때만 실행합니다. 하나라도 빠지면 조작을 실행하지 않고 비활성 또는 차단 상태만 확인합니다.
+기존 §0 공통 사전 조건을 그대로 적용합니다. 이 절은 정적 QA 안내이며 실제로 측정한 성공 결과가 아닙니다. 확인은 격리된 일회용 데이터로만 하고, 실제 자격 증명, 실제 외부 전송, 유료 호출은 사용하지 않습니다. 격리된 외부 대상(저장소·채널)이라도 실제 외부 서비스로 보내는 것은 허용하지 않습니다. 외부로 보내는 조작은 로컬 가짜 수신기 또는 가짜 전송 계층과 가상의 테스트 자격 증명이 있을 때만 실행합니다. 조건부 조작은 필요한 권한과 기능 활성화, 안전 장치 확인이 모두 갖춰졌을 때만 실행합니다. 하나라도 빠지면 조작을 실행하지 않고 비활성 또는 차단 상태만 확인합니다.
 
 ### 13.1 코딩 작업 시작·흐름 편집·카드 제어·잠금·주변 설정 조작
 
@@ -442,9 +442,9 @@
 | 책임 저장소 변경 | `testid:incident-owner-repo-select`, `testid:incident-reassign-btn` | 초안 확인 탭, 테스트 초안 | core, desk, both 중 하나를 고른다. 고르기만 하면 요청은 가지 않는다. 저장소 변경을 누른다. 처리 중 비활성이다. 성공 시 '책임 저장소를 변경했습니다 (재승인 필요).' 안내가 보이고, 실패 시 오류가 보인다. |
 | 기존 이슈 연결 | `testid:incident-link-input`, `testid:incident-link-btn`, `testid:incident-linked-issue-url` | 초안 확인 탭, 테스트 이슈 참조 | owner/repo#number 형식 값을 넣는다. 칸이 비었거나 처리 중이면 이슈 연결이 비활성이다. 누르면 '기존 이슈 …에 연결했습니다.' 안내가 보인다. 연결 이슈 링크는 주소로 바꿀 수 있을 때만 보인다. 외부 새 탭 링크라 문구와 주소만 보고 누르지 않는다. |
 | 신고 분리·합치기 | `testid:incident-split-btn`, `testid:incident-merge-select`, `testid:incident-merge-btn` | 초안 확인 탭 (합치기는 다른 공유 초안이 있을 때만) | 발생 ID를 일부만 고르면 분리 버튼이 활성이다. 누르면 재승인 필요 분리 안내가 보이고 선택이 풀린다. 원본 초안을 고르기 전 합치기는 비활성이다. 누르면 '초안을 합쳤습니다 (재승인 필요).' 안내가 보이고 선택 상자가 초기화된다. |
-| 외부 전송 설정 | `testid:incident-target-repo-input`, `testid:incident-writer-id-input`, `testid:incident-toggle-publish-btn` | 발행 capability와 서버 publishSupported 모두 참 (하나라도 아니면 '외부 발행을 지원하지 않는 서버입니다…' 배지, 세 컨트롤 비활성), 격리 대상 저장소 | 대상 저장소와 작성자 ID를 테스트 값으로 바꾼다. 외부 전송 켜기·끄기를 누르면 현재 대상 설정을 반대로 바꾸는 요청을 보낸다. 빈 작성자 ID는 desk-local-writer로 보낸다. 성공 시 켰다·껐다 안내가 보인다. 버튼 문구와 상태 배지는 다시 불러온 설정을 따른다. |
+| 외부 전송 설정 | `testid:incident-target-repo-input`, `testid:incident-writer-id-input`, `testid:incident-toggle-publish-btn` | 발행 capability와 서버 publishSupported 모두 참 (하나라도 아니면 '외부 발행을 지원하지 않는 서버입니다…' 배지, 세 컨트롤 비활성), 로컬 가짜 수신기·전송 계층과 가상의 테스트 자격 증명 (실제 외부 서비스·실제 발송 금지, 격리 대상 저장소도 허용 안 함) | 가짜 수신기·전송 계층이나 가상 자격 증명이 없으면 외부 전송 켜기·끄기를 누르지 않고 비활성·차단 상태만 확인한다. 대상 저장소와 작성자 ID를 테스트 값으로 바꾼다. 외부 전송 켜기·끄기를 누르면 현재 대상 설정을 반대로 바꾸는 요청을 보낸다. 빈 작성자 ID는 desk-local-writer로 보낸다. 성공 시 켰다·껐다 안내가 보인다. 버튼 문구와 상태 배지는 다시 불러온 설정을 따른다. |
 | 발송 동작 승인 | `testid:incident-publish-action-select`, `testid:incident-issue-number-input`, `testid:incident-approve-btn` | 외부 전송 설정 행과 같은 발행 조건 | create, update, reopen 중 하나를 고른다. create면 번호 칸이 비활성이다. update·reopen에 양의 정수 번호가 없으면 승인이 비활성이다. 민감·비공개·미분류 초안은 차단 배너와 함께 늘 비활성이다. 성공 시 승인 ID 안내가 보인다. 미사용 승인 뒤 대상·동작·번호를 바꾸면 재승인 필요 배지가 보인다. |
-| 공용 발송·재시도 | `testid:incident-publish-btn`, `testid:incident-retry-dispatch-btn`, `testid:incident-confirmed-issue-link` | 외부 전송 설정 행과 같은 발행 조건, 격리 대상과 테스트 승인 기록 | 발송기 실행은 차단되지 않은 초안에 현재 대상·동작·번호 승인이 유효할 때만 활성이다. 성공 시 최근 발송 결과와 '공용 발송 결과: …' 안내가 보인다. 재시도는 등록 완료가 아닌 원장 행에 그 행 기준 승인이 유효할 때만 보인다. 처리 중이거나 차단 초안이면 비활성이다. 저장소#번호 링크는 외부 링크라 누르지 않는다. |
+| 공용 발송·재시도 | `testid:incident-publish-btn`, `testid:incident-retry-dispatch-btn`, `testid:incident-confirmed-issue-link` | 외부 전송 설정 행과 같은 발행 조건, 로컬 가짜 수신기·전송 계층과 가상의 테스트 자격 증명 (실제 외부 서비스·실제 발송 금지, 격리 대상도 허용 안 함), 테스트 승인 기록 | 가짜 수신기·전송 계층이나 가상 자격 증명이 없으면 발송기 실행과 재시도를 누르지 않고 비활성·차단 상태만 확인한다. 발송기 실행은 차단되지 않은 초안에 현재 대상·동작·번호 승인이 유효할 때만 활성이다. 성공 시 최근 발송 결과와 '공용 발송 결과: …' 안내가 보인다. 재시도는 등록 완료가 아닌 원장 행에 그 행 기준 승인이 유효할 때만 보인다. 처리 중이거나 차단 초안이면 비활성이다. 저장소#번호 링크는 외부 링크라 누르지 않는다. |
 | 결함 배정 | `testid:incident-assign-btn` | 수정·배포 추적 탭 | 초안 상태가 confirmed일 때만 활성이다. 아니면 '미확정 초안(…)은 배정할 수 없습니다.' 안내가 보인다. 문구는 미배정이면 확인된 결함 배정, 배정이면 배정 해제다. 누르면 현재 입력값과 함께 배정을 반대로 저장한다. 성공 시 '수정·배포 추적 기록을 저장했습니다.' 안내가 보인다. |
 | 재현 증거 입력 | `testid:incident-repro-status-select`, `testid:incident-repro-condition`, `testid:incident-base-sha`, `testid:incident-base-failed-test` | 수정·배포 추적 탭 (기존 기록 없으면 빈 칸) | 재현 상태 기본값 미재현을 확인하고 재현됨으로 바꾼다. 재현 조건, 기준 SHA, 기준 SHA 실패 시험에 테스트 값을 넣는다. 저장 전에는 요청이 가지 않는다. |
 | 수정 SHA 검증 입력 | `testid:incident-fix-sha`, `testid:incident-same-test-passed`, `testid:incident-normal-control-passed` | 수정·배포 추적 탭 | 수정 SHA에 테스트 값을 넣는다. 같은 시험 통과와 정상 대조 통과 체크박스를 켜고 끈다. 체크 표시가 바로 바뀐다. 저장 전에는 요청이 가지 않는다. |
@@ -483,7 +483,7 @@
 | 페어링 요청 | `testid:pairing-sender-input`, `testid:pairing-display-name-input`, `testid:pairing-projects-input`, `testid:pairing-request-submit` | 페어링 탭, 범위 칩 기본 board:read, 테스트용 ID | 발신자 ID나 표시 이름이 비거나 범위 칩이 모두 꺼진 채 "Create Pairing Request"를 누르면 오류 띠가 보인다. 채워 누르면 성공 시 세 칸이 비워지고, 실패 시 오류 띠가 보인다. |
 | 티켓 발신자·작업 | `testid:ticket-record-select`, `testid:ticket-op-select` | 승인 티켓 탭 | 활성 페어링이 없으면 발신자 목록에 "No active paired senders"만 보인다. 작업을 decide로 바꾸면 Choice Index 칸, approve로 바꾸면 안내 문구가 보인다. |
 | 티켓 발급 | `testid:ticket-channel-input`, `testid:ticket-project-input`, `testid:ticket-run-input`, `testid:ticket-action-key-input`, `testid:ticket-issue-submit` | 활성 페어링 있음. 없으면 발급 버튼 비활성 | 네 칸 중 빈 칸이 있는 채 "Issue ActionTicket"을 누르면 오류 띠가 보인다. 모두 채워 누르면 성공 시 "ActionTicket issued" 띠가 보이고 Action Key 칸만 비워진다. 실패 시 오류 띠가 보인다. |
-| 티켓 카드 보내기 | `testid:ticket-deliver-card-btn` | 미소비 티켓 선택, 티켓 제공자가 `telegram`·`slack`·`discord`·`whatsapp` 중 하나이고 프로바이더 탭에서 연결 설정됨 | "Deliver Card to 제공자"를 누른다. 처리 중 비활성화되고, "Delivered card for ..." 띠 또는 오류 띠가 보인다. |
+| 티켓 카드 보내기 | `testid:ticket-deliver-card-btn` | 미소비 티켓 선택, 티켓 제공자가 `telegram`·`slack`·`discord`·`whatsapp` 중 하나이고 프로바이더 탭에서 가상의 테스트 자격 증명으로 연결 설정됨, 로컬 가짜 수신기·전송 계층으로만 보냄 (실제 외부 서비스·실제 발송 금지) | 가짜 수신기·전송 계층이나 가상 자격 증명이 없으면 누르지 않고 버튼의 비활성·차단 상태만 확인한다. 둘 다 있으면 "Deliver Card to 제공자"를 누른다. 처리 중 비활성화되고, "Delivered card for ..." 띠 또는 오류 띠가 보인다. |
 | 티켓 취소 | `testid:ticket-revoke-btn` | 미소비 티켓 선택. 소비된 티켓은 버튼 없음 | "Revoke Ticket"을 누른다. 처리 중 비활성화되고, "Revoked ..." 띠 또는 오류 띠가 보인다. |
 | 수신 채널 선택 | `testid:inbound-test-provider` | 외부 수신 탭 | "이메일"을 고른다. 입력 칸과 확인 버튼이 사라지고 "이메일 미리보기 열기" 버튼만 보인다. |
 | 허용 여부 확인 | `testid:inbound-test-sender`, `testid:inbound-test-channel`, `testid:inbound-test-text`, `testid:inbound-test-run-btn` | 메신저 채널 선택, 기본값 operator·chat-1·빈 메시지 | 빈 칸이 있으면 "허용 여부 확인"이 비활성화된다. 테스트 문구를 넣고 누르면 처리 중 칸이 잠기고 "허용", "차단" 또는 확인 실패 문구가 보인다. 칸을 고치면 결과가 지워진다. |
@@ -652,7 +652,7 @@
 | 봇 인스펙터 워크플로우 편집기 | `testid:workflow-predicate-state-key`, `testid:workflow-predicate-op` | 새 워크플로우나 편집으로 편집기를 연다. check 또는 decide_rule 단계에만 보인다. | 상태 키를 적고 연산자를 고른다. exists·non_empty를 고르면 값 칸이 사라진다. 검사는 저장 버튼을 눌러야 한다. |
 | 봇 인스펙터 워크플로우 편집기 | `testid:workflow-predicate-type`, `testid:workflow-predicate-boolean`, `testid:workflow-predicate-value` | 연산자가 exists·non_empty가 아니어야 한다. gt·gte·lt·lte면 형식이 number로 고정되어 꺼진다. | equals·not_equals면 형식을 고른다. boolean이면 true·false 선택이, null이면 안내만, 나머지는 입력칸이 뜬다. 값 오류는 저장할 때 단계 아래에 뜬다. |
 | 봇 인스펙터 워크플로우 편집기 | `testid:workflow-then-next`, `testid:workflow-else-next` | decide_rule 단계에서만 보인다. | 참·거짓 다음 단계를 고른다. 뒤쪽 단계와 워크플로우 종료만 고를 수 있다. 대상이 사라지면 선택 안내로 돌아가고 저장할 때 분기 오류가 뜬다. |
-| 봇 인스펙터 워크플로우 편집기 | `testid:workflow-delegate-repo-select`, `testid:workflow-delegate-repo-input`, `testid:workflow-delegate-task-input` | delegate_af 단계가 있어야 한다. 위임 기능이 꺼져 있으면 새로 추가할 수 없다. 기존 정의 편집으로만 보인다. | 프로젝트가 있으면 저장소 선택, 없으면 repoId 입력칸이 뜬다. 작업 내용을 적는다. 기능이 꺼져 있으면 실행 불가 안내가 함께 뜬다. 저장은 위임을 실행하지 않는다. |
+| 봇 인스펙터 워크플로우 편집기 | `testid:workflow-delegate-repo-select`, `testid:workflow-delegate-repo-input`, `testid:workflow-delegate-task-input` | delegate_af 단계가 있어야 한다. 위임 기능이 꺼져 있으면 새로 추가할 수 없고, 기존 정의 편집으로만 보인다. 켜져 있으면 새 단계로도 추가할 수 있다. | 프로젝트가 있으면 저장소 선택, 없으면 repoId 입력칸이 뜬다. 작업 내용을 적는다. 기능이 꺼져 있으면 실행 불가 안내가 함께 뜬다. 저장은 위임을 실행하지 않는다. |
 
 ### 13.8 진단 새로고침, 모바일 기기 검사, 로컬 QA 브라우저, 개인 작업과 제안
 
