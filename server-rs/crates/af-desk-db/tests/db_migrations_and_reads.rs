@@ -264,7 +264,7 @@ fn rate_limit_window_auth_scope_migration_preserves_legacy_rows_and_epochs() {
     let pre_mig_dir = temp.join("pre_migrations");
     fs::create_dir_all(&pre_mig_dir).expect("create pre_migrations");
 
-    let target_mig = "20261222010000_rate_limit_window_auth_scope";
+    let target_mig = "20261222020000_rate_limit_window_auth_scope";
     for entry in fs::read_dir(&all_mig_dir).expect("read migrations dir") {
         let entry = entry.expect("entry");
         let name = entry.file_name();
