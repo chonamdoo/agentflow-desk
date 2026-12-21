@@ -102,29 +102,49 @@ test("disables external publish controls while keeping local draft reassignment"
   await expect(page.getByTestId("incident-publish-btn")).toBeDisabled();
   await page.screenshot({ path: testInfo.outputPath("incident-publish-unsupported.png") });
 
-  const nonDefectSection = page.getByTestId("incidents-non-defect-section");
-  const draftTab = page.getByTestId("incident-tab-draft");
   const ownerRepoSelect = page.getByTestId("incident-owner-repo-select");
-  const draftPanel = page.getByTestId("incident-draft-panel");
   const reassignButton = page.getByTestId("incident-reassign-btn");
   const publishSection = page.getByTestId("incident-publish-section");
 
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
-    const nonDefectBottom = await nonDefectSection.evaluate(
-      (el) => el.getBoundingClientRect().bottom,
-    );
-    const draftTabTop = await draftTab.evaluate((el) => el.getBoundingClientRect().top);
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
+    const { nonDefectBottom, draftTabTop } = await page.evaluate(() => {
+      const nonDefectEl = document.querySelector("[data-testid=incidents-non-defect-section]");
+      const draftTabEl = document.querySelector("[data-testid=incident-tab-draft]");
+      if (!nonDefectEl || !draftTabEl) {
+        throw new Error("Missing incidents-non-defect-section or incident-tab-draft");
+      }
+      return {
+        nonDefectBottom: nonDefectEl.getBoundingClientRect().bottom,
+        draftTabTop: draftTabEl.getBoundingClientRect().top,
+      };
+    });
     expect(nonDefectBottom).toBeLessThanOrEqual(draftTabTop);
     await expect(ownerRepoSelect).toHaveValue("both");
     await reassignButton.click({ trial: true });
-    const panelRect = await draftPanel.evaluate((el) => {
-      const rect = el.getBoundingClientRect();
-      return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
-    });
-    const reassignButtonRect = await reassignButton.evaluate((el) => {
-      const rect = el.getBoundingClientRect();
-      return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
+    const { panelRect, reassignButtonRect } = await page.evaluate(() => {
+      const panelEl = document.querySelector("[data-testid=incident-draft-panel]");
+      const buttonEl = document.querySelector("[data-testid=incident-reassign-btn]");
+      if (!panelEl || !buttonEl) {
+        throw new Error("Missing incident-draft-panel or incident-reassign-btn");
+      }
+      const panel = panelEl.getBoundingClientRect();
+      const button = buttonEl.getBoundingClientRect();
+      return {
+        panelRect: {
+          left: panel.left,
+          right: panel.right,
+          top: panel.top,
+          bottom: panel.bottom,
+        },
+        reassignButtonRect: {
+          left: button.left,
+          right: button.right,
+          top: button.top,
+          bottom: button.bottom,
+        },
+      };
     });
     expect(reassignButtonRect.left).toBeGreaterThanOrEqual(panelRect.left);
     expect(reassignButtonRect.right).toBeLessThanOrEqual(panelRect.right);
