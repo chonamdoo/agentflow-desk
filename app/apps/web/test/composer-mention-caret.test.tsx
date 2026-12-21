@@ -294,11 +294,21 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
       expect(inputTools).toBe(overflowContainer.querySelector("button.message-attach"));
       fireEvent.keyDown(inputTools, { key: "Enter" });
       expect(await screen.findByRole("menuitem", { name: attachLabel })).toBeTruthy();
-      fireEvent.click(screen.getByRole("menuitem", { name: moreLabel }));
+      const moreItem = screen.getByRole("menuitemcheckbox", { name: moreLabel });
+      expect(moreItem.getAttribute("aria-checked")).toBe("false");
+      fireEvent.click(moreItem);
       expect(tools?.getAttribute("data-expanded")).toBe("true");
       fireEvent.keyDown(inputTools, { key: "Enter" });
-      fireEvent.click(await screen.findByRole("menuitem", { name: moreLabel }));
+      const expandedMoreItem = await screen.findByRole("menuitemcheckbox", { name: moreLabel });
+      expect(expandedMoreItem.getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(expandedMoreItem);
       expect(tools?.getAttribute("data-expanded")).toBe("false");
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      expect(
+        (await screen.findByRole("menuitemcheckbox", { name: moreLabel })).getAttribute(
+          "aria-checked",
+        ),
+      ).toBe("false");
       cleanup();
 
       const { container: steerContainer } = renderWithClient(

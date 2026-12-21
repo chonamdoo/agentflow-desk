@@ -14,6 +14,13 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { hasOpenModalDialog, isSafelyFocusable } from "@/lib/focus-safety";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
@@ -221,17 +228,29 @@ export function ComposerBox({
   const bindBoxRef = useCallback((node: HTMLFieldSetElement | null) => {
     box.current = node;
     if (!node || typeof ResizeObserver === "undefined") return;
+    const dock = node.closest<HTMLElement>(".message-dock") ?? node;
+    const measureContentWidth = (el: HTMLElement) => {
+      const rectWidth = el.getBoundingClientRect().width;
+      if (rectWidth <= 0) return 0;
+      const style = window.getComputedStyle(el);
+      const horizontal =
+        (Number.parseFloat(style.paddingLeft) || 0) +
+        (Number.parseFloat(style.paddingRight) || 0) +
+        (Number.parseFloat(style.borderLeftWidth) || 0) +
+        (Number.parseFloat(style.borderRightWidth) || 0);
+      return Math.max(0, rectWidth - horizontal);
+    };
     const update = (width: number) => {
       const next = width > 0 && width <= 556;
       setNarrow(next);
       if (!next) setExpandedDraft(null);
     };
     const observer = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width ?? node.getBoundingClientRect().width;
+      const width = entries[0]?.contentRect.width ?? measureContentWidth(dock);
       update(width);
     });
-    observer.observe(node);
-    update(node.getBoundingClientRect().width);
+    observer.observe(dock);
+    update(measureContentWidth(dock));
     return () => {
       observer.disconnect();
       if (box.current === node) box.current = null;
@@ -430,10 +449,13 @@ export function ComposerBox({
                     <Paperclip aria-hidden="true" />
                     {t("composer.attachAria")}
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => setExpandedDraft(more ? null : draftKey)}>
+                  <DropdownMenuCheckboxItem
+                    checked={more}
+                    onCheckedChange={(checked) => setExpandedDraft(checked ? draftKey : null)}
+                  >
                     <SlidersHorizontal aria-hidden="true" />
                     {t("thread.more")}
-                  </DropdownMenuItem>
+                  </DropdownMenuCheckboxItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (

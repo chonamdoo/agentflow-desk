@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
@@ -184,13 +184,192 @@ describe("the composer's `/` and `@` menu for screen readers", () => {
       expect(tools?.getAttribute("data-expanded")).toBe("false");
       fireEvent.keyDown(inputTools, { key: "Enter" });
       expect(await screen.findByRole("menuitem", { name: "Attach files" })).toBeTruthy();
-      fireEvent.click(screen.getByRole("menuitem", { name: "More" }));
+      const moreItem = screen.getByRole("menuitemcheckbox", { name: "More" });
+      expect(moreItem.getAttribute("aria-checked")).toBe("false");
+      fireEvent.click(moreItem);
       expect(tools?.getAttribute("data-expanded")).toBe("true");
       fireEvent.keyDown(inputTools, { key: "Enter" });
-      fireEvent.click(await screen.findByRole("menuitem", { name: "More" }));
+      const expandedMoreItem = await screen.findByRole("menuitemcheckbox", { name: "More" });
+      expect(expandedMoreItem.getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(expandedMoreItem);
       expect(tools?.getAttribute("data-expanded")).toBe("false");
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      expect(
+        (await screen.findByRole("menuitemcheckbox", { name: "More" })).getAttribute(
+          "aria-checked",
+        ),
+      ).toBe("false");
     } finally {
       rectSpy.mockRestore();
+    }
+  });
+
+  it("switches between direct Attach and Input tools at the 556px/557px .message-dock content boundary (#2247)", async () => {
+    const observers: Array<{
+      callback: ResizeObserverCallback;
+      targets: Set<Element>;
+      observer: ResizeObserver;
+    }> = [];
+
+    class ControlledResizeObserver implements ResizeObserver {
+      private readonly targets = new Set<Element>();
+
+      constructor(callback: ResizeObserverCallback) {
+        observers.push({ callback, targets: this.targets, observer: this });
+      }
+
+      observe(target: Element) {
+        this.targets.add(target);
+      }
+
+      unobserve(target: Element) {
+        this.targets.delete(target);
+      }
+
+      disconnect() {
+        this.targets.clear();
+      }
+    }
+
+    const emitResize = (widths: {
+      dockContent: number;
+      dockBorder: number;
+      fieldsetContent: number;
+      fieldsetBorder: number;
+    }) => {
+      act(() => {
+        for (const record of observers) {
+          const entries: ResizeObserverEntry[] = [];
+          for (const target of record.targets) {
+            const isDock = target.classList.contains("message-dock");
+            const isFieldset = target.classList.contains("message-box");
+            if (!isDock && !isFieldset) continue;
+            const contentWidth = isDock ? widths.dockContent : widths.fieldsetContent;
+            const borderWidth = isDock ? widths.dockBorder : widths.fieldsetBorder;
+            entries.push({
+              target,
+              contentRect: {
+                x: 0,
+                y: 0,
+                top: 0,
+                left: 0,
+                right: contentWidth,
+                bottom: 120,
+                width: contentWidth,
+                height: 120,
+                toJSON: () => ({}),
+              } as DOMRectReadOnly,
+              contentBoxSize: [{ inlineSize: contentWidth, blockSize: 120 }],
+              borderBoxSize: [{ inlineSize: borderWidth, blockSize: 120 }],
+              devicePixelContentBoxSize: [{ inlineSize: contentWidth, blockSize: 120 }],
+            });
+          }
+          if (entries.length > 0) {
+            record.callback(entries, record.observer);
+          }
+        }
+      });
+    };
+
+    vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
+    try {
+      renderComposer({
+        hasOverflowOptions: true,
+        options: (
+          <div className="message-settings">
+            <button type="button">Permissions</button>
+          </div>
+        ),
+      });
+
+      const tools = document.querySelector(".message-tools");
+
+      emitResize({
+        dockContent: 557,
+        dockBorder: 605,
+        fieldsetContent: 528,
+        fieldsetBorder: 556,
+      });
+
+      expect(screen.getByRole("button", { name: "Attach files" })).toBe(
+        document.querySelector("button.message-attach"),
+      );
+      expect(screen.queryByRole("button", { name: "Input tools" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "More" })).toBeNull();
+      expect(screen.queryByRole("menuitemcheckbox", { name: "More" })).toBeNull();
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+
+      emitResize({
+        dockContent: 556,
+        dockBorder: 604,
+        fieldsetContent: 580,
+        fieldsetBorder: 608,
+      });
+
+      expect(screen.queryByRole("button", { name: "Attach files" })).toBeNull();
+      const inputTools = screen.getByRole("button", { name: "Input tools" });
+      expect(inputTools).toBe(document.querySelector("button.message-attach"));
+      expect(inputTools.getAttribute("aria-expanded")).toBe("false");
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      expect(await screen.findByRole("menuitem", { name: "Attach files" })).toBeTruthy();
+      expect(inputTools.getAttribute("aria-expanded")).toBe("true");
+      const initialMore = screen.getByRole("menuitemcheckbox", { name: "More" });
+      expect(initialMore.getAttribute("aria-checked")).toBe("false");
+
+      fireEvent.keyDown(initialMore, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(inputTools.getAttribute("aria-expanded")).toBe("false");
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      const uncheckedMore = await screen.findByRole("menuitemcheckbox", { name: "More" });
+      expect(uncheckedMore.getAttribute("aria-checked")).toBe("false");
+      fireEvent.click(uncheckedMore);
+      expect(tools?.getAttribute("data-expanded")).toBe("true");
+
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      const checkedMore = await screen.findByRole("menuitemcheckbox", { name: "More" });
+      expect(checkedMore.getAttribute("aria-checked")).toBe("true");
+      fireEvent.keyDown(checkedMore, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(inputTools.getAttribute("aria-expanded")).toBe("false");
+      expect(tools?.getAttribute("data-expanded")).toBe("true");
+
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      const expandedMore = await screen.findByRole("menuitemcheckbox", { name: "More" });
+      expect(expandedMore.getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(expandedMore);
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      const collapsedMore = await screen.findByRole("menuitemcheckbox", { name: "More" });
+      expect(collapsedMore.getAttribute("aria-checked")).toBe("false");
+      fireEvent.keyDown(collapsedMore, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(inputTools.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "More" }));
+      expect(tools?.getAttribute("data-expanded")).toBe("true");
+
+      emitResize({
+        dockContent: 557,
+        dockBorder: 605,
+        fieldsetContent: 528,
+        fieldsetBorder: 556,
+      });
+
+      expect(screen.getByRole("button", { name: "Attach files" })).toBe(
+        document.querySelector("button.message-attach"),
+      );
+      expect(screen.queryByRole("button", { name: "Input tools" })).toBeNull();
+      expect(screen.queryByRole("menuitemcheckbox", { name: "More" })).toBeNull();
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+    } finally {
+      cleanup();
+      vi.unstubAllGlobals();
     }
   });
 
