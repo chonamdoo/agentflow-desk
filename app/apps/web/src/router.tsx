@@ -22,6 +22,7 @@ import { AGENT_TABS, type AgentTab } from "@/routes/agent-tabs";
 import type { AutomationsTab } from "@/routes/automations";
 import type { HealthStudioTab } from "@/routes/health-studio";
 import type { ProjectTab } from "@/routes/project";
+import { expirePendingComposerFocusForPath } from "@/stores/composer";
 import { expireReloadFocus } from "@/stores/composer-reload-focus";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -442,7 +443,10 @@ export const createAppRouter = (history?: RouterHistory) => {
     defaultErrorComponent: RouteError,
   });
   created.subscribe("onBeforeNavigate", (event) => {
-    if (event.fromLocation && event.pathChanged) expireReloadFocus();
+    if (event.fromLocation && event.pathChanged) {
+      expireReloadFocus();
+      expirePendingComposerFocusForPath(event.toLocation.pathname);
+    }
   });
   return created;
 };

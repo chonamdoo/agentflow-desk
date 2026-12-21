@@ -13,6 +13,7 @@ import {
   getComposerDraftAuthEpoch,
   readScopedComposerDrafts,
   sameDraftScope,
+  useComposerDraftAuthEpoch,
   writeScopedComposerDrafts,
 } from "./composer-draft-storage";
 import { type DraftScope, draftsLocked, useConnectionStore } from "./connection";
@@ -63,10 +64,20 @@ export interface TurnOptions {
   autonomy: AutonomyLevel;
 }
 
+type PendingFocusSource = "approval_revision";
+
+interface PendingFocus {
+  readonly draftKey: string;
+  readonly source: PendingFocusSource;
+  readonly token: number;
+  readonly epoch: number;
+}
+
 interface ComposerState {
   drafts: Record<string, Draft>;
   options: Record<string, TurnOptions>;
   focusToken: number;
+  pendingFocus: PendingFocus | null;
   storageWarning: DraftStorageWarning;
   setText: (sessionId: string, text: string) => void;
   setRecipient: (sessionId: string, recipient: Draft["recipient"]) => void;
@@ -80,6 +91,8 @@ interface ComposerState {
   clear: (sessionId: string) => void;
   setOptions: (sessionId: string, options: Partial<TurnOptions>, fallback: TurnOptions) => void;
   focus: () => void;
+  requestPendingFocus: (draftKey: string, source: PendingFocusSource) => void;
+  clearPendingFocus: (token?: number) => void;
 }
 
 const empty: Draft = { text: "", attachments: [] };
@@ -103,6 +116,8 @@ function save(drafts: Record<string, Draft>) {
   });
 }
 
+let nextPendingFocusToken = 0;
+
 export const useComposerStore = create<ComposerState>()((set) => {
   const update = (id: string, change: (draft: Draft) => Draft) => {
     if (draftsLocked(useConnectionStore.getState())) return;
@@ -115,6 +130,7 @@ export const useComposerStore = create<ComposerState>()((set) => {
     drafts: {},
     options: {},
     focusToken: 0,
+    pendingFocus: null,
     storageWarning: null,
     setText: (id, text) => update(id, (d) => ({ ...d, text })),
     setRecipient: (id, recipient) => update(id, (d) => ({ ...d, recipient })),
@@ -147,8 +163,47 @@ export const useComposerStore = create<ComposerState>()((set) => {
       }));
     },
     focus: () => set((s) => ({ focusToken: s.focusToken + 1 })),
+    requestPendingFocus: (draftKey, source) => {
+      if (draftsLocked(useConnectionStore.getState())) return;
+      nextPendingFocusToken += 1;
+      set({
+        pendingFocus: {
+          draftKey,
+          source,
+          token: nextPendingFocusToken,
+          epoch: getComposerDraftAuthEpoch(),
+        },
+      });
+    },
+    clearPendingFocus: (token) =>
+      set((s) => {
+        if (!s.pendingFocus) return s;
+        if (token !== undefined && s.pendingFocus.token !== token) return s;
+        return { pendingFocus: null };
+      }),
   };
 });
+
+function matchesSessionPath(pathname: string, sessionId: string): boolean {
+  const prefix = "/sessions/";
+  if (!pathname.startsWith(prefix)) return false;
+  const raw = pathname.slice(prefix.length);
+  if (!raw || raw.includes("/")) return false;
+  if (raw === sessionId) return true;
+  try {
+    return decodeURIComponent(raw) === sessionId;
+  } catch {
+    return false;
+  }
+}
+
+export function expirePendingComposerFocusForPath(pathname: string): void {
+  const pending = useComposerStore.getState().pendingFocus;
+  if (!pending) return;
+  if (!matchesSessionPath(pathname, pending.draftKey)) {
+    useComposerStore.setState({ pendingFocus: null });
+  }
+}
 
 interface SuspendedDrafts extends DraftBundle {
   scope: DraftScope;
@@ -168,7 +223,12 @@ function replaceDrafts({ drafts, newSessions }: DraftBundle, prior?: SuspendedDr
   restoring = true;
   try {
     useNewSessionStore.setState({ drafts: newSessions, firstMessages: prior?.firstMessages ?? {} });
-    useComposerStore.setState({ drafts, options: prior?.options ?? {}, storageWarning: null });
+    useComposerStore.setState({
+      drafts,
+      options: prior?.options ?? {},
+      pendingFocus: null,
+      storageWarning: null,
+    });
   } finally {
     restoring = false;
   }
@@ -304,7 +364,21 @@ useNewSessionStore.subscribe((next, prev) => {
   useComposerStore.setState({ storageWarning: save(useComposerStore.getState().drafts) });
 });
 
+useComposerDraftAuthEpoch.subscribe(() => {
+  if (useComposerStore.getState().pendingFocus !== null) {
+    useComposerStore.setState({ pendingFocus: null });
+  }
+});
+
 useConnectionStore.subscribe((next, prev) => {
+  if (
+    useComposerStore.getState().pendingFocus !== null &&
+    (next.hostInstanceId !== prev.hostInstanceId ||
+      next.accountScope !== prev.accountScope ||
+      (next.checkingDrafts && !prev.checkingDrafts))
+  ) {
+    useComposerStore.setState({ pendingFocus: null });
+  }
   if (next.auth === "unauthorized") {
     if (prev.auth !== "unauthorized") purgePersistedComposerDrafts();
     return;

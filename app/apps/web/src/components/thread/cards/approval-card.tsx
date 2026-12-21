@@ -239,7 +239,7 @@ function ActionApprovalCard({
     const draftLine = `[수정 요청 · ${item.requestId}] ${trimmed}`;
     const separator = existing && !existing.endsWith("\n") ? "\n" : "";
     composer.setText(sessionId, existing + separator + draftLine);
-    composer.focus();
+    composer.requestPendingFocus(sessionId, "approval_revision");
     setDraftHandoffNotice(
       "수정 제안을 원래 대화 입력창 초안에 채웠습니다. 자동 거절·즉시 전송되지 않으니 직접 확인 후 전송하세요.",
     );
