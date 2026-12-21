@@ -72,16 +72,33 @@ type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
 type BotChatMessageListener = (event: BotChatMessageEvent) => void;
 type BotChatProgressListener = (event: BotChatProgressEvent) => void;
+type WorkflowLifecycleListener = (event: {
+  readonly type: string;
+  readonly workflowRunId?: string;
+}) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
+const WORKFLOW_LIFECYCLE_EVENTS = new Set<string>([
+  "workflow.delegation.verified",
+  "workflow.run.needs_you",
+  "workflow.run.failed",
+  "workflow.run.cancelled",
+  "workflow.handoff.completed",
+]);
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
 const botChatProgressListeners = new Set<BotChatProgressListener>();
+const workflowLifecycleListeners = new Set<WorkflowLifecycleListener>();
 
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
 export function onLiveEvent(listener: EnvelopeListener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+export function onWorkflowLifecycleEvent(listener: WorkflowLifecycleListener): () => void {
+  workflowLifecycleListeners.add(listener);
+  return () => workflowLifecycleListeners.delete(listener);
 }
 
 export function onBotEvent(listener: BotEventListener): () => void {
@@ -450,6 +467,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         );
       }
       for (const listener of botChatMessageListeners) listener(event);
+      return;
+    }
+    if (typeof raw.type === "string" && WORKFLOW_LIFECYCLE_EVENTS.has(raw.type)) {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) {
+        conn().setSeq(raw.seq);
+      }
+      const payload =
+        raw.payload && typeof raw.payload === "object"
+          ? (raw.payload as Record<string, unknown>)
+          : undefined;
+      const workflowRunId =
+        typeof payload?.workflowRunId === "string" ? payload.workflowRunId : undefined;
+      for (const listener of workflowLifecycleListeners) {
+        listener({ type: raw.type, workflowRunId });
+      }
       return;
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);

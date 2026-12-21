@@ -10,7 +10,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
-import { onLiveEvent } from "@/lib/realtime";
+import { onLiveEvent, onWorkflowLifecycleEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
 import {
   AF_BTN_ACTION,
@@ -818,6 +818,8 @@ function SingleBotWorkflowBuilder({
   const startedInspect = useRef(0);
   const appliedInspect = useRef(0);
   const inspectedRunIdRef = useRef<string | null>(null);
+  const knownRunIdsRef = useRef(new Set<string>());
+  knownRunIdsRef.current = new Set(runs.map((r) => r.workflowRunId));
   const runsRefreshInFlight = useRef(false);
   const runsRefreshPending = useRef(false);
   const pendingRefreshRunIds = useRef(new Set<string>());
@@ -963,6 +965,16 @@ function SingleBotWorkflowBuilder({
         scheduleRunsRefreshHere(event.payload.runId ?? undefined);
       }
     });
+    const stopWorkflowLifecycle = onWorkflowLifecycleEvent((event) => {
+      if (
+        event.workflowRunId &&
+        !knownRunIdsRef.current.has(event.workflowRunId) &&
+        inspectedRunIdRef.current !== event.workflowRunId
+      ) {
+        return;
+      }
+      scheduleRunsRefreshHere(event.workflowRunId);
+    });
     let lastConnectionPeriod = useConnectionStore.getState().connectionPeriod;
     const stopConnection = useConnectionStore.subscribe((next, prev) => {
       const socketRecovered =
@@ -979,6 +991,7 @@ function SingleBotWorkflowBuilder({
       mounted.current = false;
       openPanels.delete(panel);
       stopListening();
+      stopWorkflowLifecycle();
       stopConnection();
     };
   }, [botId]);
