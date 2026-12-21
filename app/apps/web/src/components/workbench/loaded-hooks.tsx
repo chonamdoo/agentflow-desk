@@ -1,49 +1,52 @@
-import type { LoadedHooks } from "@codeden/contracts";
+import type { AgentConfigScope, LoadedHooks } from "@codeden/contracts";
 import { AlertTriangle } from "lucide-react";
 import type { ReactNode } from "react";
 import { hookSummary } from "@/components/agents/agent-config-labels";
+import { type MessageKey, type MessageParams, t as translateGlobal } from "@/lib/i18n";
 
-/** One row of a What's loaded list. */
+export type TranslateFn = (key: MessageKey, params?: MessageParams) => string;
+
+const HOOK_SCOPE_KEYS: Record<AgentConfigScope, MessageKey> = {
+  user: "details.loaded.scope.user",
+  project: "details.loaded.scope.project",
+  local: "details.loaded.scope.local",
+};
+
 export interface LoadedRow {
   key: string;
   label: string;
+  plainLabel?: boolean;
   detail?: string;
-  /** A second, muted line (what a hook runs). */
   sub?: string;
   title?: string;
-  /** Listed but not in effect (hooks while `disableAllHooks` is on). */
   dim?: boolean;
-  /** A live state after the detail (an MCP server's), as a coloured dot and a label. */
   state?: { label: string; dot: string };
 }
 
-/**
- * Hooks as rows: event and matcher, scope, and what each one runs; the file is the tooltip. A
- * group with no matcher (or an empty one) matches everything, shown as `all`.
- */
-export function hookRows(loaded: LoadedHooks): LoadedRow[] {
+export function hookRows(
+  loaded: LoadedHooks,
+  translate: TranslateFn = translateGlobal,
+): LoadedRow[] {
   const off = loaded.disabledBy !== null;
+  const allLabel = translate("details.loaded.hooksAll");
+  const disabledTip = translate("details.loaded.hooksDisabledTip");
   return loaded.hooks.map((h, i) => ({
     key: `${h.file}:${h.event}:${h.groupIndex ?? i}:${h.handlerIndex ?? i}`,
-    label: `${h.event} · ${h.matcher || "all"}`,
-    detail: h.scope,
+    label: `${h.event} · ${h.matcher || allLabel}`,
+    detail: translate(HOOK_SCOPE_KEYS[h.scope]),
     sub:
       h.handler.type === "command"
         ? hookSummary(h.handler)
         : `${h.handler.type}: ${hookSummary(h.handler)}`,
-    title: `${h.file}${off ? "\nNot running: disableAllHooks is on" : ""}`,
+    title: `${h.file}${off ? `\n${disabledTip}` : ""}`,
     dim: off,
   }));
 }
 
-/**
- * What to know before reading the list:
- * - hooks are off for the session, and which file decided it (`disabledBy`);
- * - every other file that sets `disableAllHooks: true`: while hooks are off it "also" sets it;
- *   while they're on, a higher-precedence file set it to `false`, so its `true` is overridden;
- * - files that can't be read.
- */
-export function hookNotices(loaded: LoadedHooks): ReactNode {
+export function hookNotices(
+  loaded: LoadedHooks,
+  translate: TranslateFn = translateGlobal,
+): ReactNode {
   const items: Array<{ key: string; tone: "warn" | "error"; text: ReactNode }> = [];
   const winner = loaded.disabledBy;
   if (winner) {
@@ -52,7 +55,9 @@ export function hookNotices(loaded: LoadedHooks): ReactNode {
       tone: "warn",
       text: (
         <>
-          Hooks are off for this session: <Path file={winner} /> sets disableAllHooks.
+          {translate("details.loaded.hooksOffBefore")}
+          <Path file={winner} />
+          {translate("details.loaded.hooksOffAfter")}
         </>
       ),
     });
@@ -66,12 +71,13 @@ export function hookNotices(loaded: LoadedHooks): ReactNode {
         tone: "warn",
         text: winner ? (
           <>
-            <Path file={s.file} /> also sets disableAllHooks.
+            <Path file={s.file} />
+            {translate("details.loaded.hooksAlsoDisabledAfter")}
           </>
         ) : (
           <>
-            <Path file={s.file} /> sets disableAllHooks, but a file with higher precedence sets it
-            to false, so hooks run.
+            <Path file={s.file} />
+            {translate("details.loaded.hooksOverriddenAfter")}
           </>
         ),
       });

@@ -3,6 +3,8 @@ import {
   isSideChatSession,
   type Session,
   type SessionChecks,
+  type SessionStatus,
+  type StartedBy,
 } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Brain, ChevronDown, MessageSquareText } from "lucide-react";
@@ -13,13 +15,13 @@ import { ContextWindow } from "@/components/composer/context-window";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
-import { forkOriginLabel, forkOriginText } from "@/lib/fork-origin";
-import { ago, duration, statusLabel } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { agoLocalized, duration } from "@/lib/format";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSession, useSnapshotData } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
 import { useVoiceStore } from "@/stores/voice";
 import { LoadedConfig } from "./loaded-config";
+import type { TranslateFn } from "./loaded-hooks";
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -30,21 +32,87 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-const startedByLabel = {
-  user: "You",
-  orchestrator: "Orchestrator",
-  pm: "Project manager",
-  automation: "Automation",
+const STATUS_KEYS: Record<SessionStatus, MessageKey> = {
+  created: "details.status.created",
+  queued: "details.status.queued",
+  starting: "details.status.starting",
+  running: "details.status.running",
+  waiting: "details.status.waiting",
+  idle: "details.status.idle",
+  interrupted: "details.status.interrupted",
+  completed: "details.status.completed",
+  failed: "details.status.failed",
+  stopped: "details.status.stopped",
 };
 
-/**
- * The session's project checks, frozen when it was created (§9 Project checks): exactly what
- * CodeDen runs for it, whatever its agent writes in `.codeden/project.json` since.
- */
+const STARTED_BY_KEYS: Record<StartedBy["kind"], MessageKey> = {
+  user: "details.startedBy.user",
+  orchestrator: "details.startedBy.orchestrator",
+  pm: "details.startedBy.pm",
+  automation: "details.startedBy.automation",
+};
+
+function forkOriginFromKey(origin: ForkOrigin): MessageKey {
+  if (origin.kind === "handoff") return "details.fork.from.handoff";
+  if (origin.kind === "review") return "details.fork.from.review";
+  if (origin.kind === "side_chat") return "details.fork.from.side_chat";
+  return "details.fork.from.fork";
+}
+
+function localizedForkOriginText(
+  origin: ForkOrigin,
+  t: TranslateFn,
+): { code: string; conversation: string | null } {
+  const n = origin.turnNumber ?? null;
+  if (origin.kind === "side_chat") {
+    return {
+      code: t("details.fork.code.sideChat"),
+      conversation: origin.turnId
+        ? n
+          ? t("details.fork.conv.sideChatTurn", { turn: n })
+          : t("details.fork.conv.sideChatEarlier")
+        : t("details.fork.conv.sideChat"),
+    };
+  }
+  if (origin.turnId) {
+    return {
+      code:
+        origin.checkpoint === null
+          ? t("details.fork.code.branch")
+          : n
+            ? t("details.fork.code.afterTurn", { turn: n })
+            : t("details.fork.code.endOfTurn"),
+      conversation: n
+        ? t("details.fork.conv.upToTurn", { turn: n })
+        : t("details.fork.conv.upToForkTurn"),
+    };
+  }
+  return {
+    code:
+      origin.checkpoint === null
+        ? t("details.fork.code.branch")
+        : origin.checkpoint === 0
+          ? t("details.fork.code.atStart")
+          : t("details.fork.code.afterTurn", { turn: origin.checkpoint }),
+    conversation:
+      origin.kind === "handoff"
+        ? t("details.fork.conv.handoff")
+        : origin.kind === "review"
+          ? t("details.fork.conv.review")
+          : null,
+  };
+}
+
 function ChecksRow({ checks }: { checks: SessionChecks }) {
+  const { t } = useI18n();
   const seen = new Map<string, number>();
+  const untilPassText = checks.untilPass
+    ? checks.maxRounds === 1
+      ? t("details.checks.untilPassOne")
+      : t("details.checks.untilPassMany", { count: checks.maxRounds })
+    : t("details.checks.untilPassOff");
   return (
-    <Row label="Checks">
+    <Row label={t("details.field.checks")}>
       <ul className="space-y-0.5" data-testid="session-checks">
         {checks.commands.map((c) => {
           const base = `${c.command}:${c.timeoutSec ?? ""}`;
@@ -57,7 +125,7 @@ function ChecksRow({ checks }: { checks: SessionChecks }) {
               </code>
               {c.timeoutSec !== undefined && (
                 <span className="shrink-0 text-2xs text-muted-foreground">
-                  · {duration(c.timeoutSec * 1000)} limit
+                  {t("details.checks.limit", { duration: duration(c.timeoutSec * 1000) })}
                 </span>
               )}
             </li>
@@ -65,24 +133,19 @@ function ChecksRow({ checks }: { checks: SessionChecks }) {
         })}
       </ul>
       <span className="block text-2xs text-muted-foreground">
-        {checks.untilPass
-          ? `Keeps going until they pass, up to ${checks.maxRounds} ${checks.maxRounds === 1 ? "round" : "rounds"}`
-          : "Keep going until checks pass is off"}
-        {" · fixed when the session started"}
+        {untilPassText}
+        {t("details.checks.fixed")}
       </span>
     </Row>
   );
 }
 
-/**
- * The session a fork, a handoff or a review came from, the checkpoint its worktree started at
- * and, for a fork from a turn ("Fork from here"), where its conversation ends (§9).
- */
 function ForkedFromRow({ origin }: { origin: ForkOrigin }) {
+  const { t } = useI18n();
   const source = useSession(origin.sessionId);
-  const text = forkOriginText(origin);
+  const text = localizedForkOriginText(origin, t);
   return (
-    <Row label={forkOriginLabel(origin).from}>
+    <Row label={t(forkOriginFromKey(origin))}>
       <Link
         to="/sessions/$sessionId"
         params={{ sessionId: origin.sessionId }}
@@ -99,7 +162,7 @@ function ForkedFromRow({ origin }: { origin: ForkOrigin }) {
 }
 
 export function DetailsPanel({ session }: { session: Session }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const muted = useVoiceStore((s) => Boolean(s.muted[session.id]));
   const setMuted = useVoiceStore((s) => s.setMuted);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
@@ -115,33 +178,44 @@ export function DetailsPanel({ session }: { session: Session }) {
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     [],
   );
+  const statusText = t(STATUS_KEYS[session.status]);
 
   return (
-    <div className="h-full min-h-0 space-y-4 overflow-y-auto p-4 pb-12 scroll-pb-12 scroll-thin">
+    <div
+      data-testid="details-panel"
+      className="h-full min-h-0 space-y-4 overflow-y-auto p-4 pb-12 scroll-pb-12 scroll-thin"
+    >
       <AuthoritySummary
-        heading="Verified session summary"
+        heading={t("details.summary.heading")}
         items={[
           {
             key: "status",
-            label: "Status",
-            value: statusLabel[session.status],
+            label: t("details.field.status"),
+            value: statusText,
           },
           {
             key: "work-key",
-            label: "Work key",
+            label: t("details.field.workKey"),
             value: <code className="font-mono text-[12px]">{session.workKey}</code>,
           },
           {
             key: "autonomy",
-            label: "Autonomy",
+            label: t("details.field.autonomy"),
             value: <AutonomyBadge level={session.autonomy} />,
           },
           ...(session.checks && session.checks.commands.length > 0
             ? [
                 {
                   key: "checks",
-                  label: "Check gate",
-                  value: `${session.checks.commands.length} configured${session.checks.untilPass ? ` · up to ${session.checks.maxRounds} rounds` : ""}`,
+                  label: t("details.field.checkGate"),
+                  value: session.checks.untilPass
+                    ? t("details.checks.gateUntilPass", {
+                        count: session.checks.commands.length,
+                        maxRounds: session.checks.maxRounds,
+                      })
+                    : t("details.checks.gateConfigured", {
+                        count: session.checks.commands.length,
+                      }),
                 },
               ]
             : []),
@@ -149,60 +223,64 @@ export function DetailsPanel({ session }: { session: Session }) {
       />
 
       <section
-        aria-label="Stable session fields"
+        aria-label={t("details.stable.aria")}
         className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-1 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
       >
         <div className="flex items-center justify-between py-2">
           <span className="text-3xs font-semibold tracking-wider text-[var(--fg3,var(--muted-foreground))] uppercase">
-            Stable fields
+            {t("details.stable.heading")}
           </span>
           <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
-            Contract
+            {t("details.stable.badge")}
           </span>
         </div>
-        <Row label="Status">
-          {statusLabel[session.status]}
+        <Row label={t("details.field.status")}>
+          {statusText}
           {session.progress && (
             <span className="block text-2xs text-muted-foreground">{session.progress.text}</span>
           )}
         </Row>
-        <Row label="Purpose">{session.purpose}</Row>
-        <Row label="Work key">
+        <Row label={t("details.field.purpose")}>{session.purpose}</Row>
+        <Row label={t("details.field.workKey")}>
           <code className="font-mono text-[12px]">{session.workKey}</code>
         </Row>
         {session.forkedFrom && <ForkedFromRow origin={session.forkedFrom} />}
-        <Row label="Provider">
+        <Row label={t("details.field.provider")}>
           <span className="inline-flex items-center gap-1.5">
             <ProviderMark provider={session.provider} /> {session.provider} ·{" "}
-            {session.model ?? "default"}
+            {session.model ?? t("details.defaultModel")}
             {session.effort ? ` · ${session.effort}` : ""}
           </span>
         </Row>
-        <Row label="Autonomy">
+        <Row label={t("details.field.autonomy")}>
           <AutonomyBadge level={session.autonomy} />
         </Row>
         {session.checks && session.checks.commands.length > 0 && (
           <ChecksRow checks={session.checks} />
         )}
         {session.branch && (
-          <Row label="Branch">
+          <Row label={t("details.field.branch")}>
             <code className="font-mono text-[12px]">{session.branch}</code>{" "}
-            <span className="text-2xs text-muted-foreground">from {session.baseBranch}</span>
+            {session.baseBranch && (
+              <span className="text-2xs text-muted-foreground">
+                {t("details.branchFrom", { branch: session.baseBranch })}
+              </span>
+            )}
           </Row>
         )}
         {session.worktreePath ? (
-          <Row label="Worktree">
+          <Row label={t("details.field.worktree")}>
             <code className="font-mono text-[11.5px] text-muted-foreground">
               {session.worktreePath}
             </code>
           </Row>
         ) : (
-          <Row label="Folder">
+          <Row label={t("details.field.folder")}>
             <code className="font-mono text-[11.5px] text-muted-foreground">{session.cwd}</code>
           </Row>
         )}
         {session.scope.paths && (
-          <Row label="Scope">
+          <Row label={t("details.field.scope")}>
             <code className="font-mono text-[12px]">{session.scope.paths.join(", ")}</code>
           </Row>
         )}
@@ -238,7 +316,7 @@ export function DetailsPanel({ session }: { session: Session }) {
                   <StatusDot status={sc.status} />
                   <span className="min-w-0 flex-1 truncate">{sc.title ?? sc.purpose}</span>
                   <span className="shrink-0 text-3xs text-muted-foreground">
-                    {ago(sc.updatedAt)}
+                    {agoLocalized(sc.updatedAt, lang)}
                   </span>
                 </button>
               </li>
@@ -254,33 +332,35 @@ export function DetailsPanel({ session }: { session: Session }) {
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-2xs font-medium text-[var(--fg2,var(--foreground))] [&::-webkit-details-marker]:hidden">
           <span className="inline-flex items-center gap-1.5">
             <ChevronDown className="size-3.5 text-[var(--fg3,var(--muted-foreground))] transition-transform group-open:rotate-180" />
-            Diagnostics
+            {t("details.diagnostics.title")}
           </span>
           <span className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
-            May change without notice
+            {t("details.diagnostics.notice")}
           </span>
         </summary>
         <div className="space-y-4 border-t border-[var(--line,var(--border))] px-3.5 py-3">
-          <Row label="Started by">
-            {startedByLabel[session.startedBy.kind]} · {ago(session.createdAt)}
+          <Row label={t("details.field.startedBy")}>
+            {t(STARTED_BY_KEYS[session.startedBy.kind])} · {agoLocalized(session.createdAt, lang)}
           </Row>
           <LoadedConfig session={session} />
           <div className="flex items-center justify-between gap-3 text-[13px]">
             <span>
-              Read this session aloud
+              {t("details.readAloud.title")}
               <span className="block text-2xs text-muted-foreground">
-                When read-aloud is on in Settings › Voice
+                {t("details.readAloud.hint")}
               </span>
             </span>
             <Switch
               checked={!muted}
               onCheckedChange={(on) => setMuted(session.id, !on)}
-              aria-label="Read this session aloud"
+              aria-label={t("details.readAloud.title")}
             />
           </div>
           <p className="flex items-center gap-1.5 text-3xs text-muted-foreground/70">
-            <Brain className="size-3" /> Session {session.id} · resumable
-            {session.resumeToken ? "" : " after first turn"}
+            <Brain className="size-3" />{" "}
+            {session.resumeToken
+              ? t("details.sessionResumable", { id: session.id })
+              : t("details.sessionResumableAfterFirstTurn", { id: session.id })}
           </p>
         </div>
       </details>

@@ -231,7 +231,7 @@ describe("LoadedConfig", () => {
     });
     const skills = within(await screen.findByTestId("loaded-skills"));
     expect(await skills.findByText(`${first.scope} · off`)).toBeTruthy();
-    const link = skills.getByRole("link", { name: "Switch skills" }) as HTMLAnchorElement;
+    const link = skills.getByRole("link", { name: "View skills" }) as HTMLAnchorElement;
     expect(link.getAttribute("href")).toContain("tab=skills");
   });
 
@@ -251,7 +251,7 @@ describe("LoadedConfig", () => {
     // A group without a matcher matches everything.
     expect(hooks.getByText("Notification · all")).toBeTruthy();
     expect(hooks.getByText("Stop · all")).toBeTruthy();
-    const edit = hooks.getByRole("link", { name: "Edit hooks" }) as HTMLAnchorElement;
+    const edit = hooks.getByRole("link", { name: "View hooks" }) as HTMLAnchorElement;
     expect(edit.getAttribute("href")).toContain("tab=hooks");
     expect(edit.getAttribute("href")).toContain("project=p-storefront");
   });
@@ -580,7 +580,7 @@ describe("httpAgentConfigApi server contract parity", () => {
     );
     const loadedHooks = within(await screen.findByTestId("loaded-hooks"));
     expect(loadedHooks.getByText("PreToolUse · Bash")).toBeTruthy();
-    expect(loadedHooks.getByRole("link", { name: "Edit hooks" }).getAttribute("href")).toContain(
+    expect(loadedHooks.getByRole("link", { name: "View hooks" }).getAttribute("href")).toContain(
       "tab=hooks",
     );
   });

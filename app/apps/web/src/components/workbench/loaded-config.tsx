@@ -1,60 +1,189 @@
-import type { AgentConfigFile, AgentSkill, Session } from "@codeden/contracts";
+import type {
+  AgentConfigFile,
+  AgentConfigScope,
+  AgentSkill,
+  McpServerLiveState,
+  ResponseStylePreset,
+  Session,
+} from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Bot, FileText, Plug, Sparkles, Webhook } from "lucide-react";
 import type { ReactNode } from "react";
-import { skillStateLabel, skillStateTitle } from "@/components/agents/skill-state";
 import { useClient } from "@/lib/api";
-import {
-  type McpRow,
-  mcpRows,
-  mcpRowTitle,
-  mcpStateDot,
-  mcpStateLabel,
-  mcpStatusSupported,
-} from "@/lib/mcp-status";
+import { type MessageKey, useI18n } from "@/lib/i18n";
+import { type McpRow, mcpRows, mcpStateDot, mcpStatusSupported } from "@/lib/mcp-status";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { hookNotices, hookRows, type LoadedRow } from "./loaded-hooks";
+import { hookNotices, hookRows, type LoadedRow, type TranslateFn } from "./loaded-hooks";
 
-const fileRow = (f: AgentConfigFile): LoadedRow => ({
-  key: f.absolutePath,
-  label: f.kind === "skill" || f.kind === "subagent" ? f.name : f.path,
-  detail: `${f.scope}${f.onDemand ? " · on demand" : ""}`,
-  title: f.absolutePath,
-});
+const RESPONSE_STYLE_PATH = "settings.json#responseStyle";
 
-/** A skill, dimmed and labelled "off" when its provider's setting switches it off. */
-const skillRow = (s: AgentSkill): LoadedRow => {
-  const state = skillStateLabel(s);
-  return {
-    ...fileRow(s.file),
-    label: s.name,
-    detail: state ? `${s.scope} · ${state}` : s.scope,
-    title: `${s.file.absolutePath}\n${skillStateTitle(s)}`,
-    dim: !s.enabled,
-  };
+const SCOPE_KEYS: Record<AgentConfigScope, MessageKey> = {
+  user: "details.loaded.scope.user",
+  project: "details.loaded.scope.project",
+  local: "details.loaded.scope.local",
 };
 
-/** An MCP server with its live state, when its provider reported one; the error is the tooltip. */
-function mcpRow(m: McpRow): LoadedRow {
-  const title = mcpRowTitle(m);
+const MCP_STATE_KEYS: Record<McpServerLiveState, MessageKey> = {
+  connected: "details.loaded.mcpState.connected",
+  starting: "details.loaded.mcpState.starting",
+  failed: "details.loaded.mcpState.failed",
+  needs_sign_in: "details.loaded.mcpState.needs_sign_in",
+  disabled: "details.loaded.mcpState.disabled",
+};
+
+type ActiveResponseStylePreset = Exclude<ResponseStylePreset, "none">;
+
+const RESPONSE_STYLE_PRESET_KEYS: Record<ActiveResponseStylePreset, MessageKey> = {
+  default: "settings.responseStyle.preset.default.label",
+  concise: "settings.responseStyle.preset.concise.label",
+  friendly: "settings.responseStyle.preset.friendly.label",
+  custom: "settings.responseStyle.preset.custom.label",
+};
+
+function isResponseStyleFile(file: AgentConfigFile): boolean {
+  return (
+    file.root === "agentflow" &&
+    file.provider === "all" &&
+    file.scope === "user" &&
+    file.kind === "instructions" &&
+    file.role === "response_style" &&
+    file.path === RESPONSE_STYLE_PATH &&
+    !file.projectId
+  );
+}
+
+function resolveResponseStylePreset(
+  file: Pick<AgentConfigFile, "isDefault">,
+  snapshotPreset?: ResponseStylePreset,
+): ActiveResponseStylePreset | undefined {
+  if (snapshotPreset === "custom") {
+    return file.isDefault === true ? undefined : "custom";
+  }
+  if (
+    snapshotPreset === "default" ||
+    snapshotPreset === "concise" ||
+    snapshotPreset === "friendly"
+  ) {
+    return file.isDefault === false ? undefined : snapshotPreset;
+  }
+  if (snapshotPreset === "none") {
+    return undefined;
+  }
+  return file.isDefault === false ? "custom" : undefined;
+}
+
+function fileRow(f: AgentConfigFile, t: TranslateFn): LoadedRow {
+  const scope = t(SCOPE_KEYS[f.scope]);
+  const detail = f.onDemand ? `${scope} · ${t("details.loaded.onDemand")}` : scope;
+  return {
+    key: `${f.root}:${f.projectId ?? ""}:${f.path}:${f.absolutePath}`,
+    label: f.kind === "skill" || f.kind === "subagent" ? f.name : f.path,
+    detail,
+    title: f.absolutePath,
+  };
+}
+
+function memoryFileRow(
+  f: AgentConfigFile,
+  t: TranslateFn,
+  responseStylePreset?: ResponseStylePreset,
+): LoadedRow {
+  const base = fileRow(f, t);
+  if (!isResponseStyleFile(f)) return base;
+  const preset = resolveResponseStylePreset(f, responseStylePreset);
+  const label = preset
+    ? t("details.loaded.responseStyleName", {
+        title: t("settings.responseStyle.title"),
+        preset: t(RESPONSE_STYLE_PRESET_KEYS[preset]),
+      })
+    : t("settings.responseStyle.title");
+  const title = f.absolutePath.includes(f.path) ? f.absolutePath : `${f.absolutePath}\n${f.path}`;
+  return {
+    ...base,
+    label,
+    plainLabel: true,
+    sub: f.path,
+    title,
+  };
+}
+
+function skillStateText(
+  s: Pick<AgentSkill, "enabled" | "visibility">,
+  t: TranslateFn,
+): string | null {
+  if (!s.enabled) return t("details.loaded.skillState.off");
+  if (s.visibility === "name-only") return t("details.loaded.skillState.nameOnly");
+  if (s.visibility === "user-invocable-only") return t("details.loaded.skillState.userOnly");
+  return null;
+}
+
+function skillStateTooltip(
+  s: Pick<AgentSkill, "enabled" | "visibility" | "setIn">,
+  t: TranslateFn,
+): string {
+  const state = !s.enabled
+    ? t("details.loaded.skillTitle.off")
+    : s.visibility === "name-only"
+      ? t("details.loaded.skillTitle.nameOnly")
+      : s.visibility === "user-invocable-only"
+        ? t("details.loaded.skillTitle.userOnly")
+        : t("details.loaded.skillTitle.on");
+  return s.setIn ? t("details.loaded.skillTitle.setIn", { state, path: s.setIn }) : state;
+}
+
+function skillRow(s: AgentSkill, t: TranslateFn): LoadedRow {
+  const scope = t(SCOPE_KEYS[s.scope]);
+  const state = skillStateText(s, t);
+  return {
+    ...fileRow(s.file, t),
+    label: s.name,
+    detail: state ? `${scope} · ${state}` : scope,
+    title: `${s.file.absolutePath}\n${skillStateTooltip(s, t)}`,
+    dim: !s.enabled,
+  };
+}
+
+function mcpScopeLabel(scope: string | undefined, t: TranslateFn): string | undefined {
+  if (!scope) return undefined;
+  if (scope === "built in") return t("details.loaded.scope.builtIn");
+  if (scope === "user" || scope === "project" || scope === "local") {
+    return t(SCOPE_KEYS[scope]);
+  }
+  return scope;
+}
+
+function mcpRowTooltip(row: McpRow, t: TranslateFn): string | undefined {
+  const lines = [
+    row.file,
+    row.live && !row.file ? t("details.loaded.mcpReportedOnly") : undefined,
+    row.live?.error,
+  ].filter(Boolean);
+  return lines.length > 0 ? lines.join("\n") : undefined;
+}
+
+function mcpRow(m: McpRow, t: TranslateFn): LoadedRow {
+  const detail = mcpScopeLabel(m.scope, t);
+  const title = mcpRowTooltip(m, t);
   return {
     key: m.key,
     label: m.name,
-    ...(m.scope ? { detail: m.scope } : {}),
+    ...(detail ? { detail } : {}),
     ...(title ? { title } : {}),
     ...(m.live
-      ? { state: { label: mcpStateLabel[m.live.state], dot: mcpStateDot[m.live.state] } }
+      ? {
+          state: {
+            label: t(MCP_STATE_KEYS[m.live.state]),
+            dot: mcpStateDot[m.live.state],
+          },
+        }
       : {}),
   };
 }
 
-/**
- * What the session's provider loads into its context from its working directory (§12.4), with
- * each MCP server's live state where the provider reports it (`capabilities.mcpStatus`).
- */
 export function LoadedConfig({ session }: { session: Session }) {
+  const { t } = useI18n();
   const client = useClient();
   const sessionId = session.id;
   const loaded = useQuery({
@@ -65,23 +194,23 @@ export function LoadedConfig({ session }: { session: Session }) {
     (s) => s.runner.providers.find((p) => p.id === session.provider),
     undefined,
   );
+  const responseStylePreset = useSnapshotData((s) => s.settings.responseStyle.preset, undefined);
   const live = mcpStatusSupported(provider) ? session.mcpServers : null;
   const d = loaded.data;
   const project = session.projectId ?? "global";
-  // The provider reports the hooks that ran, so each run shows in the transcript.
   const hookRuns = provider?.capabilities.hookRuns === true;
   return (
     <section className="space-y-2" data-testid="loaded-config">
       <div className="flex items-baseline justify-between">
         <h3 className="text-2xs font-medium tracking-wider text-muted-foreground uppercase">
-          What's loaded
+          {t("details.loaded.title")}
         </h3>
         <Link
           to="/agents"
           search={{ tab: "memory", project }}
           className="text-3xs text-muted-foreground hover:text-foreground"
         >
-          Edit configuration
+          {t("details.loaded.viewConfig")}
         </Link>
       </div>
       {loaded.error && (
@@ -89,20 +218,21 @@ export function LoadedConfig({ session }: { session: Session }) {
       )}
       {d && (
         <p className="truncate font-mono text-3xs text-muted-foreground" title={d.cwd}>
-          {d.provider} · from {d.cwd}
+          {t("details.loaded.sourceCwd", { provider: d.provider, cwd: d.cwd })}
         </p>
       )}
       <LoadedList
         icon={<FileText />}
-        title="Memory"
+        title={t("agents.tab.memory")}
         loading={loaded.isLoading}
-        rows={(d?.memory ?? []).map(fileRow)}
+        rows={(d?.memory ?? []).map((f) => memoryFileRow(f, t, responseStylePreset))}
+        testId="loaded-memory"
       />
       <LoadedList
         icon={<Sparkles />}
-        title="Skills"
+        title={t("agents.tab.skills")}
         loading={loaded.isLoading}
-        rows={(d?.skills ?? []).map(skillRow)}
+        rows={(d?.skills ?? []).map((s) => skillRow(s, t))}
         testId="loaded-skills"
         action={
           <Link
@@ -110,32 +240,32 @@ export function LoadedConfig({ session }: { session: Session }) {
             search={{ tab: "skills", project }}
             className="text-3xs hover:text-foreground"
           >
-            Switch skills
+            {t("details.loaded.viewSkills")}
           </Link>
         }
       />
       <LoadedList
         icon={<Bot />}
-        title="Subagents"
+        title={t("agents.tab.subagents")}
         loading={loaded.isLoading}
-        rows={(d?.subagents ?? []).map(fileRow)}
+        rows={(d?.subagents ?? []).map((f) => fileRow(f, t))}
+        testId="loaded-subagents"
       />
       <LoadedList
         icon={<Plug />}
-        title="MCP servers"
+        title={t("agents.tab.mcp")}
         loading={loaded.isLoading}
-        rows={mcpRows(d?.mcpServers ?? [], live).map(mcpRow)}
+        rows={mcpRows(d?.mcpServers ?? [], live).map((m) => mcpRow(m, t))}
         testId="loaded-mcp"
       />
-      {/* Only for providers whose native config has hooks (null otherwise). */}
       {d?.hooks && (
         <LoadedList
           icon={<Webhook />}
-          title="Hooks"
+          title={t("agents.tab.hooks")}
           loading={false}
-          rows={hookRows(d.hooks)}
-          notices={hookNotices(d.hooks)}
-          hint={hookRuns ? "Each run shows in the transcript, with its outcome." : undefined}
+          rows={hookRows(d.hooks, t)}
+          notices={hookNotices(d.hooks, t)}
+          hint={hookRuns ? t("details.loaded.hooksHint") : undefined}
           testId="loaded-hooks"
           action={
             <Link
@@ -143,7 +273,7 @@ export function LoadedConfig({ session }: { session: Session }) {
               search={{ tab: "hooks", project }}
               className="text-3xs hover:text-foreground"
             >
-              Edit hooks
+              {t("details.loaded.viewHooks")}
             </Link>
           }
         />
@@ -166,14 +296,12 @@ function LoadedList({
   title: string;
   rows: LoadedRow[];
   loading: boolean;
-  /** Warnings shown above the rows. */
   notices?: ReactNode;
-  /** A quiet line below the rows. */
   hint?: string;
-  /** A link in the header, before the count. */
   action?: ReactNode;
   testId?: string;
 }) {
+  const { t } = useI18n();
   return (
     <div className="rounded-lg border border-border" data-testid={testId}>
       <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-2xs text-muted-foreground [&_svg]:size-3.5">
@@ -186,12 +314,19 @@ function LoadedList({
       {notices}
       <div className="px-3 py-1.5">
         {!loading && rows.length === 0 && (
-          <div className="py-0.5 text-[11.5px] text-muted-foreground">None</div>
+          <div className="py-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
+            {t("details.loaded.none")}
+          </div>
         )}
         {rows.map((r) => (
           <div key={r.key} className={cn("py-0.5", r.dim && "opacity-50")} title={r.title}>
             <div className="flex items-baseline gap-2">
-              <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/80">
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-[length:var(--t-2xs)] text-foreground/80",
+                  !r.plainLabel && "font-mono",
+                )}
+              >
                 {r.label}
               </span>
               {r.detail && (
