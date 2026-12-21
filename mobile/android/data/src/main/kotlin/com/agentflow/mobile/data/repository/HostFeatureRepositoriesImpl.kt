@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.core.model.BiometricSigning
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
+import com.agentflow.mobile.domain.mvi.isValidBotStopSegment
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.BiometricKeyRepository
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
@@ -409,16 +410,6 @@ class BotChatRepositoryImpl @Inject constructor(
         return endpoint?.binding ?: throw HostNotConnectedException()
     }
 
-    private fun isValidStopSegment(value: String): Boolean {
-        val trimmed = value.trim()
-        return trimmed.isNotEmpty() &&
-            trimmed == value &&
-            trimmed != "." &&
-            trimmed != ".." &&
-            '/' !in trimmed &&
-            '\\' !in trimmed
-    }
-
     override suspend fun stopConversation(
         botId: String,
         conversationId: String,
@@ -427,8 +418,8 @@ class BotChatRepositoryImpl @Inject constructor(
         if (!MobileScope.isMobileOwner(host.scope)) {
             throw SecurityException("거부 — 보기만 권한으로는 답변을 멈출 수 없습니다 (mobile_forbidden)")
         }
-        require(isValidStopSegment(botId)) { "유효한 봇 식별자가 필요합니다" }
-        require(isValidStopSegment(conversationId)) { "유효한 대화 식별자가 필요합니다" }
+        require(isValidBotStopSegment(botId)) { "유효한 봇 식별자가 필요합니다" }
+        require(isValidBotStopSegment(conversationId)) { "유효한 대화 식별자가 필요합니다" }
         val binding = matchingBinding(host)
         val response = api.stopBotConversation(
             botId = botId,
@@ -451,7 +442,8 @@ class BotChatRepositoryImpl @Inject constructor(
         val postHost = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         if (postHost.id != host.id ||
             postHost.baseUrl != host.baseUrl ||
-            postHost.pairedAtEpochMs != host.pairedAtEpochMs
+            postHost.pairedAtEpochMs != host.pairedAtEpochMs ||
+            !MobileScope.isMobileOwner(postHost.scope)
         ) {
             throw HostNotConnectedException()
         }

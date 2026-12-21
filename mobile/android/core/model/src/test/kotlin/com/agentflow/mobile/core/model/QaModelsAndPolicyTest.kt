@@ -455,38 +455,28 @@ class QaModelsAndPolicyTest {
         assertFalse(defaultStatus.desktopConnected)
         assertEquals(DesktopConnectionState.UNKNOWN, defaultStatus.desktopConnectionState)
         assertFalse(RemoteAlivePolicy.shouldShow(defaultStatus))
-        assertFalse(
-            RemoteAlivePolicy.shouldShow(
-                HostStatus(
-                    mode = HostMode.NORMAL,
-                    desktopConnected = true,
-                    desktopConnectionState = DesktopConnectionState.CONNECTED,
-                ),
-            ),
+        val connected = HostStatus(
+            mode = HostMode.NORMAL,
+            desktopConnectionState = DesktopConnectionState.CONNECTED,
         )
-        assertTrue(
-            RemoteAlivePolicy.shouldShow(
-                HostStatus(
-                    mode = HostMode.NORMAL,
-                    desktopConnected = false,
-                    desktopConnectionState = DesktopConnectionState.DISCONNECTED,
-                ),
-            ),
+        assertTrue(connected.desktopConnected)
+        assertFalse(RemoteAlivePolicy.shouldShow(connected))
+        val disconnected = HostStatus(
+            mode = HostMode.NORMAL,
+            desktopConnectionState = DesktopConnectionState.DISCONNECTED,
         )
-        assertFalse(
-            RemoteAlivePolicy.shouldShow(
-                HostStatus(
-                    mode = HostMode.NORMAL,
-                    desktopConnected = false,
-                    desktopConnectionState = DesktopConnectionState.UNKNOWN,
-                ),
-            ),
+        assertFalse(disconnected.desktopConnected)
+        assertTrue(RemoteAlivePolicy.shouldShow(disconnected))
+        val unknown = HostStatus(
+            mode = HostMode.NORMAL,
+            desktopConnectionState = DesktopConnectionState.UNKNOWN,
         )
+        assertFalse(unknown.desktopConnected)
+        assertFalse(RemoteAlivePolicy.shouldShow(unknown))
         assertFalse(
             RemoteAlivePolicy.shouldShow(
                 HostStatus(
                     mode = HostMode.BOOT_HOLD,
-                    desktopConnected = false,
                     desktopConnectionState = DesktopConnectionState.DISCONNECTED,
                 ),
             ),

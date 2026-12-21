@@ -552,37 +552,16 @@ fun BotThreadScreen(
             sheetFormId = null
         }
     }
-    val stopTarget = live.activeStopTarget
-        ?.takeIf { target ->
-            bot != null &&
-                target.botId == bot.botId &&
-                target.conversationId.isNotBlank() &&
-                target.messageId.isNotBlank()
-        }
-        ?: run {
-            val activeBotId = bot?.botId?.trim().orEmpty()
-            val activeConvId = live.conversationId?.trim().orEmpty()
-            if (activeBotId.isEmpty() || activeConvId.isEmpty()) {
-                null
-            } else {
-                live.chatMessages.lastOrNull { message ->
-                    message.role == BotChatRole.ASSISTANT &&
-                        message.conversationId == activeConvId &&
-                        message.messageId.isNotBlank() &&
-                        message.messageId !in stream.terminalMessageIds &&
-                        (message.phase.isActiveProgress || (!message.phase.isFinal && message.isFinal == false))
-                }?.let { message ->
-                    BotStopTarget(
-                        botId = activeBotId,
-                        conversationId = activeConvId,
-                        messageId = message.messageId,
-                    )
-                }
-            }
-        }
+    val stopTarget = live.activeStopTarget?.takeIf { target ->
+        bot != null &&
+            target.botId == bot.botId &&
+            target.conversationId.isNotBlank() &&
+            target.messageId.isNotBlank()
+    }
     val activeConversationStop = live.conversationStop?.takeIf { stop ->
         stopTarget != null && stop.target == stopTarget
     }
+    val isConversationStopInProgress = activeConversationStop?.phase?.isInProgress == true
     val isTurnActive = stream.isRunning || bot?.cardState == CardState.WORKING || stopTarget != null
     var liveNowMs by remember(bot?.botId, stream.activeRunId, bot?.activeRunId) {
         mutableStateOf(maxOf(nowMs, System.currentTimeMillis()))
@@ -655,7 +634,7 @@ fun BotThreadScreen(
         stopTarget != null &&
         !live.isTogglingBotState &&
         bot?.isPaused == false &&
-        activeConversationStop == null
+        !isConversationStopInProgress
     ) {
         { onStopConversation(stopTarget) }
     } else {
@@ -826,7 +805,7 @@ fun BotThreadScreen(
                 onToggleDeepDrill = onToggleDeepDrill,
                 onSend = onSendChatMessage,
                 isRunning = isBotWorkingCardStoppable(workingCard, isTurnActive),
-                isStopping = activeConversationStop != null,
+                isStopping = isConversationStopInProgress,
                 onStop = onStopWorking,
             )
         }

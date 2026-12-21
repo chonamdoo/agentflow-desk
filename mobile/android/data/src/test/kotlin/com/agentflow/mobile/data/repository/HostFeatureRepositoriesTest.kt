@@ -1336,4 +1336,37 @@ class HostFeatureRepositoriesTest {
             }
         }
     }
+
+    @Test
+    fun stopConversationRejectsWhenScopeDowngradesMidFlight() = runTest {
+        val hosts = FakeHostRepository()
+        val host = requireNotNull(hosts.activeProfile.value).copy(
+            id = "host-a",
+            baseUrl = "https://example.test",
+            scope = "mobile:standard",
+        )
+        hosts.activeProfile.value = host
+        val registry = ActiveHostRegistry().apply {
+            update(host.baseUrl, "token-a", host.id, host.pairedAtEpochMs)
+        }
+        val api = object : StubApiService() {
+            override suspend fun stopBotConversation(
+                botId: String,
+                conversationId: String,
+                binding: HostBinding,
+                body: com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto,
+            ): Response<com.agentflow.mobile.core.network.dto.BotConversationStopResponseDto> {
+                hosts.activeProfile.value = host.copy(scope = "mobile:readonly")
+                return Response.success(
+                    com.agentflow.mobile.core.network.dto.BotConversationStopResponseDto(
+                        ok = true,
+                        botId = botId,
+                        conversationId = conversationId,
+                    ),
+                )
+            }
+        }
+        val repo = BotChatRepositoryImpl(hosts, api, registry)
+        assertTrue(repo.stopConversation("bot-1", "conv-1").isFailure)
+    }
 }

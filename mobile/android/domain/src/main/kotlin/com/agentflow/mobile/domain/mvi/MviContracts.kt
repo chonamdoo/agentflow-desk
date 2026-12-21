@@ -385,10 +385,23 @@ data class BotStopTarget(
     val messageId: String,
 )
 
+fun isValidBotStopSegment(value: String): Boolean {
+    val trimmed = value.trim()
+    return trimmed.isNotEmpty() &&
+        trimmed == value &&
+        trimmed != "." &&
+        trimmed != ".." &&
+        '/' !in trimmed &&
+        '\\' !in trimmed
+}
+
 enum class BotStopPhase {
     IN_FLIGHT,
     REQUESTED,
-    UNCONFIRMED,
+    UNCONFIRMED;
+
+    val isInProgress: Boolean
+        get() = this == IN_FLIGHT || this == REQUESTED
 }
 
 @Immutable

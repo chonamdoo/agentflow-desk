@@ -303,6 +303,107 @@ class BotDod894RealServerE2eTest {
         }
     }
 
+    @Test
+    fun conversationStopLeavesBotUnpausedAndReadonlyReturns403AgainstRealServer() {
+        val args = readServerArgs()
+        val nonce = UUID.randomUUID().toString().take(8)
+        val botAName = "중지확인봇A $nonce"
+        val botBName = "유지확인봇B $nonce"
+        val botAId = createBot(args, botAName)
+        val botBId = createBot(args, botBName)
+
+        val hostStatus = rawCall(args.serverUrl, args.ownerToken, "GET", "/api/host/status")
+        assertEquals("Host status endpoint must return 200", 200, hostStatus.status)
+        val hostStatusObj = json.parseToJsonElement(hostStatus.body).jsonObject
+        assertTrue(
+            "Real server currently omits desktopConnected so client stays fail-closed UNKNOWN",
+            "desktopConnected" !in hostStatusObj,
+        )
+
+        val sendOutcome = rawCall(
+            args.serverUrl,
+            args.ownerToken,
+            "POST",
+            "/api/bots/$botAId/messages",
+            """{"prompt":"중지 경로 검증 $nonce","content":"중지 경로 검증 $nonce"}""",
+        )
+        assertTrue("Create bot conversation message must succeed: ${sendOutcome.status}", sendOutcome.status in 200..201)
+        val convId = json.parseToJsonElement(sendOutcome.body).jsonObject
+            .getValue("conversationId").jsonPrimitive.content
+
+        val stopOutcome = rawCall(
+            args.serverUrl,
+            args.ownerToken,
+            "POST",
+            "/api/bots/$botAId/conversations/$convId/stop",
+            "{}",
+        )
+        assertEquals("Conversation stop must return 200", 200, stopOutcome.status)
+        val stopBody = json.parseToJsonElement(stopOutcome.body).jsonObject
+        assertEquals("true", stopBody["ok"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(botAId, stopBody["botId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(convId, stopBody["conversationId"]?.jsonPrimitive?.contentOrNull)
+
+        assertEquals("Conversation stop must not pause botA", false, isBotPaused(args, botAId))
+        assertEquals("Conversation stop must not pause sibling botB", false, isBotPaused(args, botBId))
+
+        val readonlyToken = exchangePairSessionToken(args, MobileScope.MOBILE_READONLY.wire)
+        val readonlyStop = rawCall(
+            args.serverUrl,
+            readonlyToken,
+            "POST",
+            "/api/bots/$botAId/conversations/$convId/stop",
+            "{}",
+        )
+        assertEquals("Read-only token must receive 403 on conversation stop", 403, readonlyStop.status)
+
+        val pairUri = issuePairUri(args, MobileScope.MOBILE_STANDARD.wire)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
+
+        composeRule.withRealServerMainActivity(intent) {
+            completeInitialPairing()
+            composeRule.onAllNodesWithText("데스크톱만 끊겼습니다").assertCountEquals(0)
+            openBotFromHome(botAName)
+            waitForTag("composer-input", 15_000L)
+            composeRule.onNodeWithTag("composer-input").assertIsDisplayed().assertIsEnabled()
+        }
+    }
+
+    private fun isBotPaused(args: ServerArgs, botId: String): Boolean {
+        val response = rawCall(args.serverUrl, args.ownerToken, "GET", "/api/bots/$botId")
+        assertEquals(200, response.status)
+        val root = json.parseToJsonElement(response.body).jsonObject
+        val bot = (root["bot"] as? JsonObject) ?: root
+        val state = bot["state"]?.jsonPrimitive?.contentOrNull
+        val paused = bot["paused"]?.jsonPrimitive?.contentOrNull == "true"
+        return paused || state == "paused"
+    }
+
+    private fun exchangePairSessionToken(args: ServerArgs, scope: String): String {
+        val pairResponse = rawCall(
+            args.serverUrl,
+            args.ownerToken,
+            "POST",
+            "/api/network/mobile-pair",
+            """{"allowLoopback":true,"scope":"$scope"}""",
+        )
+        require(pairResponse.status in 200..201) { "Pair code issue failed: ${pairResponse.status}" }
+        val code = json.parseToJsonElement(pairResponse.body).jsonObject.getValue("code").jsonPrimitive.content
+        val exchange = rawCall(
+            args.serverUrl,
+            null,
+            "POST",
+            "/api/network/mobile-pair/exchange",
+            """{"code":"$code","deviceName":"readonly-stop-check"}""",
+        )
+        require(exchange.status in 200..201) { "Pair exchange failed: ${exchange.status} ${exchange.body}" }
+        val root = json.parseToJsonElement(exchange.body).jsonObject
+        return root["token"]?.jsonPrimitive?.contentOrNull
+            ?: root["sessionToken"]?.jsonPrimitive?.contentOrNull
+            ?: error("Missing mobile session token in exchange response")
+    }
+
     private fun createBot(args: ServerArgs, displayName: String): String {
         val response = rawCall(
             args.serverUrl,

@@ -74,9 +74,11 @@ data class HostStatus(
     val headlessHost: Boolean = false,
     val canResume: Boolean = false,
     val instanceId: String = "",
-    val desktopConnected: Boolean = false,
     val desktopConnectionState: DesktopConnectionState = DesktopConnectionState.UNKNOWN,
 ) {
+    val desktopConnected: Boolean
+        get() = desktopConnectionState == DesktopConnectionState.CONNECTED
+
     fun canUserResume(scope: String?): Boolean =
         mode == HostMode.BOOT_HOLD && canResume && MobileScope.isMobileOwner(scope)
 }
@@ -808,12 +810,7 @@ data class RemoteAliveSummary(
 
 object RemoteAlivePolicy {
     fun shouldShow(status: HostStatus?): Boolean =
-        status != null &&
-            !status.desktopConnected &&
-            shouldShow(status.mode, status.desktopConnectionState)
-
-    fun shouldShow(mode: HostMode, desktopConnected: Boolean): Boolean =
-        mode == HostMode.NORMAL && !desktopConnected
+        status != null && shouldShow(status.mode, status.desktopConnectionState)
 
     fun shouldShow(mode: HostMode, connectionState: DesktopConnectionState): Boolean =
         mode == HostMode.NORMAL && connectionState == DesktopConnectionState.DISCONNECTED

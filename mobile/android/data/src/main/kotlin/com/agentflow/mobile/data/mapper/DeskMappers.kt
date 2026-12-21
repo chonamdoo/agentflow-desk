@@ -1218,7 +1218,6 @@ object DeskMappers {
         headlessHost = dto.headlessHost,
         canResume = dto.canResume,
         instanceId = dto.instanceId,
-        desktopConnected = dto.desktopConnected ?: false,
         desktopConnectionState = DesktopConnectionState.fromNullable(dto.desktopConnected),
     )
 

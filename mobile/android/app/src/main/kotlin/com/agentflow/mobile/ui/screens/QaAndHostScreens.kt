@@ -271,7 +271,6 @@ fun HostModeDetailScreen(
     pendingQaCount: Int = 0,
     onOpenApprovals: (() -> Unit)? = null,
     onOpenQaList: (() -> Unit)? = null,
-    desktopConnected: Boolean = status?.desktopConnected ?: false,
     desktopConnectionState: DesktopConnectionState = status?.desktopConnectionState ?: DesktopConnectionState.UNKNOWN,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -428,13 +427,13 @@ fun HostModeDetailScreen(
                     status == null -> {
                         item {
                             NoticeBox(
-                                title = "호스트 연결 상태 미확인",
-                                body = "서버에서 데스크톱 연결 상태를 확인하지 못했습니다.",
+                                title = "연결 상태 미확인",
+                                body = "호스트 연결 상태를 아직 확인하지 못했습니다.",
                                 icon = DsIcons.Info,
                             )
                         }
                     }
-                    RemoteAlivePolicy.shouldShow(mode, desktopConnectionState) && !desktopConnected -> {
+                    RemoteAlivePolicy.shouldShow(mode, desktopConnectionState) -> {
                         item {
                             RemoteAlivePanel(
                                 qaNodeOnline = qaNodeOnline,
@@ -445,7 +444,7 @@ fun HostModeDetailScreen(
                             )
                         }
                     }
-                    desktopConnectionState == DesktopConnectionState.CONNECTED && desktopConnected -> {
+                    desktopConnectionState == DesktopConnectionState.CONNECTED -> {
                         item {
                             NoticeBox(
                                 title = "정상 동작 중",
@@ -458,7 +457,7 @@ fun HostModeDetailScreen(
                         item {
                             NoticeBox(
                                 title = "데스크톱 연결 상태 미확인",
-                                body = "원격 VM 호스트는 정상 모드이지만 서버가 데스크톱 연결 상태를 보내지 않았습니다.",
+                                body = "원격 VM 호스트는 정상 모드이지만 데스크톱 연결 여부는 아직 확인되지 않았습니다.",
                                 icon = DsIcons.Info,
                             )
                         }

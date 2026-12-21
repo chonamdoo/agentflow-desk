@@ -1118,7 +1118,7 @@ class BotLivePhaseAndFilterViewModelTest {
     }
 
     @Test
-    fun conversationStopFailureLocksAsUnconfirmedAndResetConnectionIgnoresLateResponse() = runTest(mainDispatcher) {
+    fun conversationStopFailureAllowsRetryAndResetConnectionIgnoresLateResponse() = runTest(mainDispatcher) {
         val messagesByBot = mutableMapOf(
             "bot-a" to listOf(pendingAssistant("bot-a", "m-a-err")),
         )
@@ -1132,6 +1132,9 @@ class BotLivePhaseAndFilterViewModelTest {
         val target = BotStopTarget(botId = "bot-a", conversationId = "conv-bot-a", messageId = "m-a-err")
         vm.stopConversation(target)
         runCurrent()
+        assertTrue(BotStopPhase.IN_FLIGHT.isInProgress)
+        assertTrue(BotStopPhase.REQUESTED.isInProgress)
+        assertFalse(BotStopPhase.UNCONFIRMED.isInProgress)
         repo.stopGates[0].complete(Result.failure(IllegalStateException("중지 실패")))
         runCurrent()
 
@@ -1139,7 +1142,11 @@ class BotLivePhaseAndFilterViewModelTest {
         assertEquals("중지 실패", vm.state.value.conversationStop?.error)
         vm.stopConversation(target)
         runCurrent()
-        assertEquals(1, repo.stopCalls.size)
+        assertEquals(2, repo.stopCalls.size)
+        assertEquals(BotStopPhase.IN_FLIGHT, vm.state.value.conversationStop?.phase)
+        repo.stopGates[1].complete(Result.success(Unit))
+        runCurrent()
+        assertEquals(BotStopPhase.REQUESTED, vm.state.value.conversationStop?.phase)
 
         vm.resetConnection()
         vm.attach(sampleBot("bot-a"))
@@ -1147,10 +1154,63 @@ class BotLivePhaseAndFilterViewModelTest {
         assertEquals(null, vm.state.value.conversationStop)
         vm.stopConversation(target)
         runCurrent()
-        assertEquals(2, repo.stopCalls.size)
+        assertEquals(3, repo.stopCalls.size)
         vm.resetConnection()
-        repo.stopGates[1].complete(Result.failure(IllegalStateException("이전 응답")))
+        repo.stopGates[2].complete(Result.failure(IllegalStateException("이전 응답")))
         runCurrent()
         assertEquals(null, vm.state.value.conversationStop)
+    }
+
+    @Test
+    fun terminalPendingMessageAndUnscopedStreamDoNotArmStopTarget() = runTest(mainDispatcher) {
+        val messagesByBot = mutableMapOf(
+            "bot-a" to listOf(
+                pendingAssistant("bot-a", "m-final-pending").copy(
+                    phase = BotMessagePhase.PENDING,
+                    isFinal = true,
+                ),
+            ),
+            "bot-b" to emptyList(),
+        )
+        val repo = GatedStopRepository(messagesByBot)
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 32)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
+        val vm = createViewModel(repo, signals, events)
+
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        assertEquals(null, vm.state.value.activeStopTarget)
+
+        signals.emit(
+            AgUiStreamSignal.EventReceived(
+                AgUiEvent.TextMessageStart(
+                    messageId = "unscoped-stream-msg",
+                    role = AgUiRole.ASSISTANT,
+                    timestamp = 1_000L,
+                ),
+            ),
+        )
+        events.emit(
+            DeskRealtimeEvent.BotChatProgress(
+                botId = "",
+                conversationId = "conv-bot-a",
+                messageId = "empty-bot-progress",
+                phase = "pass1",
+                label = "진행 중",
+                heartbeat = false,
+                hasOutput = false,
+                timestampEpochMs = 2_000L,
+            ),
+        )
+        runCurrent()
+        assertEquals(null, vm.state.value.activeStopTarget)
+
+        vm.attach(sampleBot("bot-b"))
+        runCurrent()
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        assertEquals(null, vm.state.value.activeStopTarget)
+        assertEquals(0, repo.stopCalls.size)
+        vm.resetConnection()
     }
 }

@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
@@ -552,10 +553,23 @@ class UnifiedChatComposerLayoutTest {
         pumpFrames()
         composeRule.onNodeWithText("답변 중지 확인 실패").assertIsDisplayed()
         composeRule.onNodeWithText("서버가 응답하지 않았습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithContentDescription("멈추는 중…").assertCountEquals(0)
+        composeRule.onNodeWithContentDescription("멈추기").assertIsEnabled().performClick()
+        pumpFrames()
+        assertEquals(0, pausedClicks)
+        assertEquals(1, stopClicks)
+
+        live = live.copy(
+            conversationStop = BotStopState(
+                target = target,
+                phase = BotStopPhase.IN_FLIGHT,
+            ),
+        )
+        pumpFrames()
         composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
         composeRule.onNodeWithContentDescription("멈추는 중…").assertIsDisplayed()
         assertEquals(0, pausedClicks)
-        assertEquals(0, stopClicks)
+        assertEquals(1, stopClicks)
     }
 
     @Test

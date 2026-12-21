@@ -47,7 +47,6 @@ class HostStatusScreensTest {
             mode = HostMode.NORMAL,
             headlessHost = true,
             canResume = false,
-            desktopConnected = false,
             desktopConnectionState = DesktopConnectionState.UNKNOWN,
         )
         assertFalse(requireNotNull(status).desktopConnected)
@@ -57,7 +56,6 @@ class HostStatusScreensTest {
             mode = HostMode.NORMAL,
             headlessHost = true,
             canResume = false,
-            desktopConnected = true,
             desktopConnectionState = DesktopConnectionState.CONNECTED,
         )
         compose.onNodeWithText("데스크톱만 끊겼습니다").assertDoesNotExist()
@@ -66,7 +64,6 @@ class HostStatusScreensTest {
             mode = HostMode.NORMAL,
             headlessHost = true,
             canResume = false,
-            desktopConnected = false,
             desktopConnectionState = DesktopConnectionState.DISCONNECTED,
         )
         compose.onNodeWithText("데스크톱만 끊겼습니다").assertIsDisplayed()
@@ -88,7 +85,7 @@ class HostStatusScreensTest {
             }
         }
 
-        compose.onNodeWithText("호스트 연결 상태 미확인").assertIsDisplayed()
+        compose.onNodeWithText("연결 상태 미확인").assertIsDisplayed()
         compose.onNodeWithText("정상 동작 중").assertDoesNotExist()
         compose.onNodeWithText("데스크톱만 끊겼습니다").assertDoesNotExist()
 
@@ -96,7 +93,6 @@ class HostStatusScreensTest {
             mode = HostMode.NORMAL,
             headlessHost = true,
             canResume = false,
-            desktopConnected = false,
             desktopConnectionState = DesktopConnectionState.UNKNOWN,
         )
         compose.onNodeWithText("데스크톱 연결 상태 미확인").assertIsDisplayed()
@@ -107,7 +103,6 @@ class HostStatusScreensTest {
             mode = HostMode.NORMAL,
             headlessHost = true,
             canResume = false,
-            desktopConnected = true,
             desktopConnectionState = DesktopConnectionState.CONNECTED,
         )
         compose.onNodeWithText("정상 동작 중").assertIsDisplayed()
@@ -117,7 +112,6 @@ class HostStatusScreensTest {
             mode = HostMode.NORMAL,
             headlessHost = true,
             canResume = false,
-            desktopConnected = false,
             desktopConnectionState = DesktopConnectionState.DISCONNECTED,
         )
         compose.onNodeWithText("데스크톱만 끊겼습니다").assertIsDisplayed()
