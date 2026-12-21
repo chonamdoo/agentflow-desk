@@ -71,6 +71,21 @@ export function ExportAllButton({ projectId }: { projectId: string }) {
   const exp = useMutation({
     mutationFn: () => client.automations.exportAll(projectId),
     onSuccess: (res) => {
+      if (res.skipped?.length) {
+        if (res.count > 0) {
+          saveBlob(
+            res.fileName,
+            new Blob([base64Bytes(res.zipBase64)], { type: "application/zip" }),
+          );
+        }
+        toast.warning(`Exported ${res.count}, skipped ${res.skipped.length}`, {
+          description: res.skipped
+            .slice(0, 3)
+            .map(({ name, reason }) => `${name} (${reason})`)
+            .join(", "),
+        });
+        return;
+      }
       if (res.count === 0) {
         toast.info("Nothing to export yet");
         return;

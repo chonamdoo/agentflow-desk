@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub(crate) mod sharing;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -839,6 +841,9 @@ fn u32_le(b: &[u8], off: usize) -> u32 {
 }
 
 pub fn extract_zip_markdown_files(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    if bytes.len() < 22 {
+        return Err("Invalid zip archive".to_string());
+    }
     if bytes.len() > MAX_IMPORT_ZIP_BYTES {
         return Err("Zip exceeds 1 MB limit".to_string());
     }

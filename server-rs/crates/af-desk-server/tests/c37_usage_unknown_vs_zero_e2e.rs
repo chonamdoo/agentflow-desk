@@ -861,6 +861,26 @@ async fn diagnostics_incidents_and_exports_redact_tokens_and_omit_user_input() {
     assert!(!auto_text.contains(&github_secret));
     assert!(!auto_text.contains(&anthropic_secret));
 
+    let files = af_desk_server::automation_engine::extract_import_source_files(&auto_export)
+        .expect("decode exported ZIP");
+    let (_, body) = files
+        .iter()
+        .find(|(name, _)| name == "export-check.md")
+        .expect("export check");
+    assert!(body.contains("Run audit with "));
+    assert!(!body.contains(TOKEN));
+    assert!(!body.contains(&github_secret));
+    assert!(!body.contains(&anthropic_secret));
+    assert!(!body.contains("apiKey"));
+    let (st, single) = fx
+        .req_json(Method::GET, "/api/automations/auto-sec-1/export", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        single,
+        json!({"fileName": "export-check.md", "markdown": body})
+    );
+
     fx.finish().await;
 }
 

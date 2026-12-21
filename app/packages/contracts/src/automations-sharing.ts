@@ -142,6 +142,7 @@ export const ExportAutomationsResponse = z.object({
   fileName: z.string().min(1),
   /** The zip, base64-encoded. */
   zipBase64: z.string(),
+  skipped: z.array(z.object({ name: z.string(), reason: z.string() })).optional(),
   count: z.int().nonnegative(),
 });
 export type ExportAutomationsResponse = z.infer<typeof ExportAutomationsResponse>;

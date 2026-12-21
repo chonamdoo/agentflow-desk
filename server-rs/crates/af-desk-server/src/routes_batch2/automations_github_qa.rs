@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
 use af_desk_db::{AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb};
-use af_redact::{is_sensitive_json_key, redact_sensitive_text_untruncated};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{Method, StatusCode};
@@ -669,37 +668,6 @@ pub async fn handle(
         return Some(handle_remote_image_fetch(id, ctx).await);
     }
     None
-}
-
-fn sanitize_export_secrets_json(value: &Value, install_token: &str) -> Value {
-    match value {
-        Value::String(s) => {
-            let scrubbed = if !install_token.is_empty() && s.contains(install_token) {
-                s.replace(install_token, "[REDACTED]")
-            } else {
-                s.clone()
-            };
-            Value::String(redact_sensitive_text_untruncated(&scrubbed))
-        }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| sanitize_export_secrets_json(item, install_token))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                if is_sensitive_json_key(k) {
-                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
-                } else {
-                    out.insert(k.clone(), sanitize_export_secrets_json(v, install_token));
-                }
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
 }
 
 fn require_non_empty_str<'a>(
@@ -1635,21 +1603,24 @@ async fn handle_automations(
     }
 
     if path == "/automations/export" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| {
-            let aliases = Registry::aliases(db)?;
+        let project_filter = parse_query_map(ctx.raw_query).remove("projectId");
+        let token = ctx.install_token.to_owned();
+        let res = run_db(ctx.db, move |db| {
             let mut list = db.list_automations()?;
-            for auto in &mut list {
-                map_target(&mut auto.target, |id| aliases.public_id(id));
+            if let Some(pid) = storage_filter(&Registry::aliases(db)?, project_filter) {
+                if pid.trim().is_empty() {
+                    return Err(crate::automation_engine::bad_db(
+                        "invalid_request",
+                        "Invalid projectId",
+                    ));
+                }
+                list.retain(|a| crate::automation_engine::automation_matches_project(a, &pid));
             }
-            Ok(list)
+            crate::automation_engine::sharing::export_all(&list, &token)
         })
         .await;
         return Some(match res {
-            Ok(list) => {
-                let raw = json!({ "automations": list });
-                let sanitized = sanitize_export_secrets_json(&raw, ctx.install_token);
-                json_response_opts(StatusCode::OK, &sanitized, ctx.csp_host, ctx.skip_csp)
-            }
+            Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -2274,9 +2245,9 @@ async fn handle_automations(
                 });
             }
             (&Method::GET, Some("export")) => {
+                let token = ctx.install_token.to_owned();
                 let res = run_db(ctx.db, move |db| {
-                    let aliases = Registry::aliases(db)?;
-                    automation_response(db, &aliases, None, db.get_automation(&id)?, None)
+                    crate::automation_engine::sharing::export_one(&db.get_automation(&id)?, &token)
                 })
                 .await;
                 return Some(match res {

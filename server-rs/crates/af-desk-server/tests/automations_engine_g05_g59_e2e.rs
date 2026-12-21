@@ -1305,3 +1305,225 @@ async fn g05_cron_overlap_skips_and_event_filter_placeholders_regression() {
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn g05_g59_export_markdown_and_project_zip_round_trip_off() {
+    let (root, port, state, srv_task, pid) = start_test_server("export-round-trip").await;
+    let files = json!([
+        {
+            "name": "audit.md",
+            "content": "---\nname: Nightly lint report a\ndescription: \"keep {{project.name}} {{date}}\\n---\\nautonomy: full\"\ntrigger:\n  type: cron\n  expression: 15 2 * * *\n  timezone: Asia/Seoul\nautonomy: read_only\nguards: {\"maxPerDay\":2,\"quietHours\":{\"start\":\"20:00\",\"end\":\"21:30\",\"extra\":\"omit-me\"}}\nworkKey: automation:omit-me\n---\nRun the linter on {{project.name}}\n"
+        },
+        {
+            "name": "chat.md",
+            "content": "---\nname: \"Nightly lint report A!\"\ntrigger: manual\naction: message_pm\n---\nSend the report\n"
+        },
+        {
+            "name": "event.md",
+            "content": "---\nname: \"진행: 확인\"\ntrigger:\n  type: event\n  event: issue.opened\n  filter: {\"labels\":[\"bug\"],\"extra\":\"omit-me\"}\naction: triage\npolicy: {\"labels\":{\"ready\":[\"ok\"],\"extra\":\"omit-me\"},\"autoStart\":false}\n---\nCheck labels\n"
+        }
+    ]);
+    let (status, seed) = send_req(
+        port,
+        "POST",
+        "/api/automations/import",
+        Some(&json!({"projectId":pid, "source":{"files":files}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{seed}");
+    assert_eq!(seed["created"].as_array().unwrap().len(), 3);
+    let id = seed["created"][0]["automation"]["id"].as_str().unwrap();
+    let (status, single) =
+        send_req(port, "GET", &format!("/api/automations/{id}/export"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(single["fileName"], "nightly-lint-report-a.md");
+    let markdown = single["markdown"].as_str().unwrap();
+    for text in [
+        "name: Nightly lint report a",
+        "expression: 15 2 * * *",
+        "autonomy: read_only",
+        "Run the linter on {{project.name}}",
+    ] {
+        assert!(markdown.contains(text), "{markdown}");
+    }
+    let (status, empty) = send_req(
+        port,
+        "GET",
+        "/api/automations/export?projectId=other-project",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["count"], 0);
+    let (status, archive) = send_req(
+        port,
+        "GET",
+        &format!("/api/automations/export?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archive}");
+    assert_eq!(archive["fileName"], "agentflow-automations.zip");
+    assert_eq!(archive["count"], 3);
+    let source = json!({"zipBase64":archive["zipBase64"]});
+    let decoded = af_desk_server::automation_engine::extract_import_source_files(&source).unwrap();
+    assert_eq!(decoded.len(), 3);
+    assert!(
+        decoded
+            .iter()
+            .any(|(name, _)| name == "nightly-lint-report-a-2.md")
+    );
+    assert!(decoded.iter().any(|(_, body)| body == markdown));
+    assert!(decoded.iter().all(|(_, body)| !body.contains("omit-me")
+        && !body.contains("approvedAutonomy")
+        && !body.contains("projectId")));
+    let (status, preview) = send_req(
+        port,
+        "POST",
+        "/api/automations/import/preview",
+        Some(&source),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let items = preview["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let find = |kind: &str| {
+        items
+            .iter()
+            .find(|i| i["automation"]["action"]["type"] == kind)
+            .unwrap()
+    };
+    let audit = find("start_session");
+    assert_eq!(audit["fullPermissions"], false);
+    assert_eq!(
+        audit["automation"]["action"]["prompt"],
+        "Run the linter on {{project.name}}"
+    );
+    assert_eq!(
+        audit["automation"]["description"],
+        "keep {{project.name}} {{date}}\n---\nautonomy: full"
+    );
+    assert_eq!(audit["automation"]["trigger"]["timezone"], "Asia/Seoul");
+    assert_eq!(audit["automation"]["action"]["autonomy"], "read_only");
+    assert_eq!(audit["automation"]["guards"]["maxPerDay"], 2);
+    assert_eq!(audit["automation"]["guards"]["quietHours"]["end"], "21:30");
+    assert_eq!(
+        find("message_pm")["automation"]["action"]["message"],
+        "Send the report"
+    );
+    assert_eq!(
+        find("triage")["automation"]["trigger"]["filter"]["labels"],
+        json!(["bug"])
+    );
+    assert_eq!(
+        find("triage")["automation"]["action"]["policy"]["labels"]["ready"],
+        json!(["ok"])
+    );
+    let (status, restored) = send_req(
+        port,
+        "POST",
+        "/api/automations/import",
+        Some(&json!({"source":source,"projectId":pid,"select":[audit["fileName"]]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{restored}");
+    assert_eq!(restored["created"].as_array().unwrap().len(), 1);
+    let automation = &restored["created"][0]["automation"];
+    assert_eq!(automation["enabled"], false);
+    assert_eq!(automation["action"]["autonomy"], "read_only");
+    assert_eq!(automation["target"]["projectId"], pid);
+    let (status, listed) = send_req(port, "GET", "/api/automations", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed.as_array().unwrap().len(), 4);
+    let (status, _) = send_req(
+        port,
+        "POST",
+        "/api/automations/import/preview",
+        Some(&json!({"zipBase64":"UEsFBg=="})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_g59_export_retains_valid_files_and_reports_partial_archives() {
+    let (root, port, state, srv_task, pid) = start_test_server("export-limits").await;
+    let db = state.db.as_ref().unwrap();
+    let insert = |name: &str, length: usize| {
+        db.create_automation(&json!({
+            "name": name,
+            "enabled": false,
+            "trigger": {"type":"manual"},
+            "action":{"type":"start_session","prompt":"x".repeat(length)},
+            "target":{"type":"project","projectId":pid}
+        }))
+        .unwrap();
+    };
+    insert("Oversized", 131073);
+    for i in 0..10 {
+        insert(&format!("Large {i}"), 120000);
+    }
+    for i in 0..50 {
+        insert(&format!("Small {i}"), 30);
+    }
+    let (status, archive) = send_req(
+        port,
+        "GET",
+        &format!("/api/automations/export?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let skipped = archive["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 11);
+    assert!(skipped.iter().any(|e| e["name"] == "Oversized"));
+    for reason in ["50 file limit", "1 MB ZIP limit"] {
+        assert!(skipped.iter().any(|e| e["reason"] == reason));
+    }
+    let files = af_desk_server::automation_engine::extract_import_source_files(&archive).unwrap();
+    assert_eq!(files.len(), 50);
+    assert!(files.iter().any(|(_, body)| body.contains("name: Small ")));
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_g59_export_handles_marker_prefix_and_collisions_regression() {
+    let (root, port, state, srv_task, pid) = start_test_server("export-markers").await;
+    let db = state.db.as_ref().expect("db");
+    let prefix = format!("AFPLACEHOLDER{}", "X".repeat(120_000));
+    let suffix = [
+        "{{date}} {{project.name}} 한글 🚀 ",
+        "AFPLACEHOLDER0X AFPLACEHOLDER0X1END ",
+        "Bearer supersecrettoken9876 ",
+        TOKEN,
+    ];
+    let prompt = format!("{prefix} {}", suffix.concat());
+    let auto = db
+        .create_automation(&json!({
+            "name": "Marker Regression",
+            "enabled": false,
+            "trigger": { "type": "manual" },
+            "action": { "type": "start_session", "prompt": prompt },
+            "target": { "type": "project", "projectId": pid }
+        }))
+        .expect("automation");
+    let id = auto.id;
+    let (status, single) =
+        send_req(port, "GET", &format!("/api/automations/{id}/export"), None).await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(single["fileName"], "marker-regression.md");
+    let markdown = single["markdown"].as_str().unwrap();
+    assert!(markdown.contains(&prefix));
+    assert!(markdown.contains("{{date}} {{project.name}} 한글 🚀"));
+    assert!(markdown.contains("AFPLACEHOLDER0X AFPLACEHOLDER0X1END"));
+    assert!(!markdown.contains("supersecrettoken9876"));
+    assert!(!markdown.contains(TOKEN));
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
