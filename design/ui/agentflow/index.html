@@ -1868,14 +1868,19 @@ function mountDeskUI(kind){
  html body :is(.dialog-card,.sheet,dialog) :is(button,label){white-space:normal;overflow-wrap:anywhere}
  html body :is(.af-entry,.af-entry .af-bar){box-sizing:border-box;min-width:0}
  html body .af-entry .af-bar :is(.composer-left,.composer-right,.mobile-ask-left){display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
- html body .af-entry .af-bar .composer-right{margin-left:auto}
+ html body .af-entry .af-bar .composer-right{margin-left:0}
+ html body .af-entry .af-bar .composer-right:first-child{margin-left:auto}
  html body .af-entry :is(.composer-left,.mobile-ask-left)>button{min-height:36px;color:var(--af-fg2);background:transparent;border-color:transparent}
  html body .af-entry .af-bar .modelToggle{overflow:hidden;text-overflow:ellipsis}
- html body .af-entry .af-bar .send{margin-left:auto}
  html body .af-entry .af-bar button[data-do="submit"]{background:var(--af-brand)!important;color:var(--af-brandInk)!important}
  html body .af-entry .af-bar .composer-left{flex:1 1 240px}
- html body .af-entry .af-bar .composer-left .modelToggle{max-width:100%;min-width:0}
+ html body .af-entry .af-bar :is(.composer-left,.mobile-ask-left) .modelToggle{margin-inline-start:auto;flex:0 1 auto;max-width:100%;min-width:0}
  html body .af-entry .af-bar .composer-left .modelToggle span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ html body .af-entry .af-bar :is(.composer-left,.mobile-ask-left) button.af-file{padding:0!important;width:var(--entry-hit,36px)!important;min-width:var(--entry-hit,36px)!important;height:var(--entry-hit,36px)!important;border-radius:50%!important;border:1px solid var(--af-outline)!important;background:var(--af-s1)!important;flex:none!important}
+ html body .af-entry .af-bar .composer-right button.af-voice{padding:0!important;width:var(--entry-hit,36px)!important;min-width:var(--entry-hit,36px)!important;height:var(--entry-hit,36px)!important;border-radius:50%!important;background:transparent!important;border:0!important;color:var(--af-fg2)!important;flex:none!important}
+ html body .af-entry .af-bar .composer-right button.af-voice[aria-pressed="true"]{background:var(--af-selected)!important;color:var(--af-selectedInk)!important}
+ html body .af-entry .af-bar .composer-right button.send:not(.stop-circle,.btn-stop,[data-action="composer-stop"]){padding:0!important;width:var(--entry-hit,36px)!important;min-width:var(--entry-hit,36px)!important;height:var(--entry-hit,36px)!important;border-radius:50%!important;background:var(--af-brand)!important;color:var(--af-brandInk)!important;border:0!important;flex:none!important}
+ html body .af-entry .af-bar [hidden]{display:none!important}
  html body .wk-card[data-measure="working-card-stopped"] h2{color:var(--af-warning)}
  html body .wk-card[data-measure="working-card-failed"] h2{color:var(--af-danger)}
  html body .wk-card .btn-stop{background:var(--af-dangerSoft)!important;color:var(--af-danger)!important;border-color:transparent!important}
@@ -1884,15 +1889,13 @@ function mountDeskUI(kind){
  html body .af-entry .af-bar button:disabled{color:var(--af-disabledInk)}
  html body .af-entry[data-af-unified]>.af-bar{height:auto!important}
  html body form.af-entry>svg:first-child{display:none}
- html body .af-entry .af-bar .af-invoke{margin:0}
- html body .af-entry .af-bar :is(.mobile-ask-left,.composer-left) .af-invoke{flex-wrap:wrap}
  html body .af-entry .af-bar .af-file span:not([role=tooltip]){display:none}
  html body .af-entry .af-bar .af-file:not(.desktop){margin-right:0!important}
  @media(max-width:560px){
  html body :is(.scrim,.shade)>:is(.dialog-card,.sheet)[role]{margin:auto auto var(--popup-gap)!important}
  html body .af-entry .af-bar button{min-height:40px}
  html body .af-entry .af-bar .mobile-ask-left{flex:1}
- html body .af-entry .af-bar .mobile-ask-left .modelToggle{flex:1;min-width:58px}
+ html body .af-entry .af-bar .mobile-ask-left .modelToggle{flex:0 1 auto;min-width:58px}
  html body .af-entry .af-bar .mobile-ask-left .modelToggle span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  }
  @media(prefers-reduced-motion:no-preference){
@@ -1980,23 +1983,6 @@ function mountComposerCandidates(shapes=window.afBotProfiles?.shapes||[]) {
   document.body.append(menu);
   const style=document.createElement('style');
   style.textContent=`
-html body .af-invoke{display:flex!important;align-items:center;gap:2px;flex:0 0 auto;min-width:0;grid-column:1/-1;max-width:100%;padding:0;margin:0}
-html body .af-invoke.af-own-row{width:100%;margin-block:4px;flex-wrap:wrap}
-html body :is(#root,#view,#detail,.app,form,div) .af-invoke button[data-af-trigger]{
- appearance:none;box-sizing:border-box;display:inline-flex!important;align-items:center;justify-content:center;gap:6px!important;
- flex:0 0 auto!important;width:auto!important;max-width:none!important;min-width:34px!important;height:auto!important;min-height:34px!important;
- border:0!important;border-radius:9px!important;background:transparent!important;box-shadow:none!important;color:var(--af-fg2,#4d5969)!important;
- font:550 14px/1.4 system-ui,sans-serif!important;white-space:nowrap;letter-spacing:-.02em;margin:0!important;padding:4px 8px!important;cursor:pointer}
-html body .af-invoke button[data-af-trigger] strong{font:550 17px/1.1 system-ui,sans-serif;color:inherit}
-html body .af-invoke button[data-af-trigger] span{display:inline!important;font:inherit!important;color:inherit!important;white-space:nowrap}
-html body :is(#root,#view,#detail,.app,form,div) .af-invoke button[data-af-trigger]:enabled:is(:hover,:focus-visible){background:var(--af-hover,#edf0f5)!important;color:var(--af-fg)!important}
-html body :is(#root,#view,#detail,.app,form,div) .af-invoke button[data-af-trigger][aria-expanded=true]{background:var(--af-selected,#e5efff)!important;color:var(--af-selectedInk,#174ca6)!important}
-html body .af-invoke button[data-af-trigger]:focus-visible{outline:2px solid var(--af-ring)!important;outline-offset:-2px}
-html body .af-invoke button[data-af-trigger]:disabled{opacity:.42;cursor:not-allowed!important}
-@container entry (max-width:620px){
- html body .af-entry .af-bar>.af-invoke{flex-basis:100%!important;order:-1;gap:8px}
-}
-@media(pointer:coarse){html body :is(#root,#view,#detail,.app,form,div) .af-invoke button[data-af-trigger]{min-height:42px!important}}
 html body #af-candidates{
  position:fixed;inset:auto;margin:0!important;box-sizing:border-box;z-index:2147483600;min-width:0;min-height:0;
  overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;backdrop-filter:none;max-width:none;
@@ -2045,7 +2031,6 @@ html body #af-candidates .af-empty{padding:14px;color:var(--af-fg2)}
     ['effort','','추론 수준을 설정합니다.']
   ];
   const groups=['봇','파일','고정 스킬','스킬','명령'];
-  const buttons=new WeakMap();
   let field=null,start=0,end=0,symbol='',items=[],selected=0,options=[],applying=false;
   const normalize=v=>v.toLowerCase().normalize('NFC').replace(/\s+/g,'');
   function choices(t,key){
@@ -2093,7 +2078,6 @@ html body #af-candidates .af-empty{padding:14px;color:var(--af-fg2)}
     if(!field)return;
     field.removeAttribute('aria-activedescendant');
     field.removeAttribute('aria-controls');
-    buttons.get(field)?.querySelectorAll('button').forEach(b=>b.setAttribute('aria-expanded','false'));
     field=null;inserted=null;
     if(menu.hidePopover&&menu.matches(':popover-open'))menu.hidePopover();
     menu.hidden=true;
@@ -2206,7 +2190,6 @@ html body #af-candidates .af-empty{padding:14px;color:var(--af-fg2)}
     items=choices(t,symbol).filter(x=>!q||normalize([x.alias||'',x.name,x.value].join(' ')).includes(q));
     menu.setAttribute('aria-label',symbol==='@'?'봇과 파일 멘션':'스킬과 명령');
     t.setAttribute('aria-controls',menu.id);
-    buttons.get(t)?.querySelectorAll('button').forEach(b=>b.setAttribute('aria-expanded',String(b.dataset.afTrigger===symbol)));
     render();
   }
   let inserted=null;
@@ -2239,25 +2222,243 @@ html body #af-candidates .af-empty{padding:14px;color:var(--af-fg2)}
   }
   window.afOpenCandidates=trigger;
   const handset=window.matchMedia('(max-width:620px)')
+  const voiceSelector='[data-act="mic"],[data-id="mic"],[data-k="mic"],[data-x="mic"],[data-do="mic"],[data-do="voice"],[data-action="toggle-voice"],[aria-label="음성으로 입력"],[aria-label="음성 입력"]'
+  const attachSelector='[data-x="attach"],[data-do="attach"],[data-do="file"],[data-do="plusMenu"],[data-id="tools"],[data-action="add-att"],[data-path="file"],button.attach,[data-act="attach"],button.af-file'
+  const sendSelector='button.send,button.path-send,button[data-do="submit"],button[data-k="send"],button[data-act="send"],button[data-id="send"],button[data-action="send"]'
+  const stopSelector='.stop-circle,.btn-stop,.stop,[data-action="composer-stop"],[data-do="stop"],[data-act="stop"],[data-k="stop"],[data-id="stop"],[data-state="running"],[aria-busy="true"]'
+  const toolButtonSelector='button.xb,[data-do="mention"],[data-do="skill"],[data-do="slash"],[data-x="mention"],[data-x="skill"],[data-x="slash"],[data-act="mention"],[data-act="skill"],[data-act="slash"],[data-action="mention"],[data-action="skill"],[data-action="slash"],[data-k="mention"],[data-k="skill"],[data-k="slash"],[data-id="mention"],[data-id="skill"],[data-id="slash"]'
+  const plusGlyph='<svg data-af-glyph="plus" aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><path d="M5 12h14M12 5v14"/></svg>'
+  const sendGlyph='<svg data-af-glyph="send" aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><path d="M12 20V4M4.5 11.5 12 4l7.5 7.5"/></svg>'
+  const hasVisibleContent=el=>Array.from(el.childNodes).some(n=>n.nodeType===1?!n.hidden:n.nodeType===3&&n.textContent.trim())
+  const plainText=el=>{
+    let text=''
+    for(const n of el.childNodes){
+      if(n.nodeType===3)text+=n.textContent
+      else if(n.nodeType===1&&n.getAttribute('role')!=='tooltip')text+=n.textContent
+    }
+    return text.trim()
+  }
+  const isStopButton=btn=>btn.matches(stopSelector)||/중지|정지|stop/i.test((btn.getAttribute('aria-label')||'')+' '+plainText(btn))
+  function setIconOnly(btn,glyphKind,glyphHtml,fallbackLabel){
+    const label=btn.getAttribute('aria-label')||btn.getAttribute('title')||plainText(btn)||fallbackLabel
+    if(!btn.getAttribute('aria-label'))btn.setAttribute('aria-label',label)
+    if(!btn.getAttribute('title'))btn.setAttribute('title',btn.getAttribute('aria-label'))
+    const hasGlyph=!!btn.querySelector(':scope>svg[data-af-glyph="'+glyphKind+'"]')
+    const hasExtra=Array.from(btn.childNodes).some(n=>n.nodeType===3?n.textContent.trim().length>0:n.nodeType===1&&n.getAttribute('role')!=='tooltip'&&!(n.tagName.toLowerCase()==='svg'&&n.dataset.afGlyph===glyphKind))
+    if(hasGlyph&&!hasExtra)return
+    const tips=Array.from(btn.querySelectorAll(':scope>[role="tooltip"]'))
+    btn.innerHTML=glyphHtml
+    if(tips.length)btn.append(...tips)
+  }
+  const isPermanentTool=btn=>{
+    if(btn.matches('.af-file,.mh-add,.modelToggle,.mod,#model,.af-voice,.send,.path-send,.af-access,.af-recipient,.af-usage,.af-fold-tools,.mh-model,.mh-voice,.mh-go')||btn.matches(attachSelector)||btn.matches(voiceSelector)||btn.matches(sendSelector)||btn.matches(stopSelector))return false
+    if(btn.closest('.fileRow,.af-files,.path-file,.att-strip,#extra,.af-more,.mh-tools'))return false
+    if(btn.matches(toolButtonSelector))return true
+    const label=plainText(btn),aria=btn.getAttribute('aria-label')||''
+    return /^[@/]/.test(label)||/^(?:봇\s*[·・]?\s*파일\s*)?멘션|^스킬(?:\s*(?:호출|선택))?$/.test(label)||/^[@/]\s*/.test(aria)
+  }
+  function normalizeComposerControls(host,bar){
+    if(!host||!bar)return
+    for(const add of bar.querySelectorAll(attachSelector)){
+      if(add.closest('[hidden]')||add.classList.contains('mh-add'))continue
+      if(!add.classList.contains('af-file'))add.classList.add('af-file')
+      setIconOnly(add,'plus',plusGlyph,'파일 추가')
+    }
+    for(const mic of bar.querySelectorAll(voiceSelector)){
+      if(mic.closest('[hidden]'))continue
+      if(!mic.classList.contains('af-voice'))mic.classList.add('af-voice')
+      const label=mic.getAttribute('aria-label')||mic.getAttribute('title')||plainText(mic)||'음성 입력'
+      if(!mic.getAttribute('aria-label'))mic.setAttribute('aria-label',label)
+      if(!mic.getAttribute('title'))mic.setAttribute('title',mic.getAttribute('aria-label'))
+    }
+    for(const send of bar.querySelectorAll(sendSelector)){
+      if(send.closest('[hidden]'))continue
+      if(isStopButton(send)){
+        if(send.dataset.afIdleSend)delete send.dataset.afIdleSend
+        continue
+      }
+      if(!send.classList.contains('send'))send.classList.add('send')
+      if(send.dataset.afIdleSend!=='1')send.dataset.afIdleSend='1'
+      setIconOnly(send,'send',sendGlyph,'보내기')
+    }
+    const toolRoots=[bar,...host.querySelectorAll('.inputTools,.extras,.composer-left,.mobile-ask-left')]
+    for(const area of toolRoots){
+      for(const btn of area.querySelectorAll('button')){
+        if(!isPermanentTool(btn))continue
+        if(!btn.hidden)btn.hidden=true
+        if(btn.dataset.afHiddenTool!=='1')btn.dataset.afHiddenTool='1'
+      }
+    }
+    for(const row of host.querySelectorAll('.inputTools,.extras,.between')){
+      if(row===bar||row.contains(bar))continue
+      const empty=!hasVisibleContent(row)
+      if(row.hidden!==empty)row.hidden=empty
+    }
+  }
+  const modelButtonSelector='button.preview.model,button.modelToggle,button.mod,button[data-do="model"],button[data-do="pickModel"],button[data-k="pickModel"],button[data-id="chooseModel"],button[data-action="open-model"]'
+  const isReadOnlyText=text=>/읽기\s*전용|조회\s*전용|read[\s_-]?only/i.test(text)
+  const isUnboundTargetLabel=text=>{
+    const clean=String(text||'').replace(/[·・▾⌄›>]/g,' ').replace(/\s+/g,' ').trim()
+    if(!clean)return true
+    return /^(?:받는\s*곳\s*)?(?:프로젝트\s*(?:지정|선택|없음|고르기|추가)|전체(?:\s*프로젝트)?|모든\s*프로젝트|지정\s*안\s*함|선택\s*안\s*함|홈|글로벌|전체\s*범위|미지정)$/.test(clean)||/^받는\s*곳$/.test(clean)
+  }
+  function findHomePermissionSelect(box,stack){
+    const seen=new Set()
+    for(const scope of [box,stack]){
+      if(!scope)continue
+      for(const sel of scope.querySelectorAll('select')){
+        if(seen.has(sel))continue
+        seen.add(sel)
+        const metaText=(sel.getAttribute('aria-label')||'')+' '+(sel.name||'')+' '+(sel.id||'')
+        if(sel.id==='mode'||sel.closest('.permission')||/권한|실행|모드|permission|mode/i.test(metaText))return sel
+        if(Array.from(sel.options||[]).some(opt=>/읽기\s*전용|조회\s*전용|표준|편집\s*허용|전체\s*접근|확인\s*후|read[\s_-]?only/i.test((opt.textContent||opt.label||'')+' '+(opt.value||''))))return sel
+      }
+    }
+    return null
+  }
+  function isDefaultReadOnlySelect(sel){
+    if(!sel)return false
+    const opt=sel.options?.[sel.selectedIndex]||sel.querySelector('option:checked')
+    if(!opt)return false
+    const text=(opt.textContent||opt.label||'').replace(/\s+/g,' ').trim()
+    const val=(opt.value??'').trim()
+    return isReadOnlyText(text)||/^(?:read|readonly|read[-_]?only|ro|view|inspect|safe|읽기\s*전용)$/i.test(val)
+  }
+  function isDefaultHomeTarget(targets){
+    if(!targets)return false
+    const controls=Array.from(targets.querySelectorAll('button,[role="button"],a')).filter(el=>!el.closest('[hidden]')&&!el.hidden)
+    if(!controls.length)return true
+    const picker=controls.find(el=>el.matches('[data-do="chooseP"],[data-k="homeTo"],[data-id="change"],.toPick'))
+    if(picker)return isUnboundTargetLabel(plainText(picker))
+    const active=controls.filter(el=>el.matches('.on,.sel,.selected,[aria-pressed="true"],[aria-current="true"],[aria-current="page"]'))
+    if(!active.length)return true
+    return active.every(el=>isUnboundTargetLabel(plainText(el)))
+  }
   function arrangeHome(box,t){
-    if(t.id!=='draft'||!box.matches('#view.b.brief .shell .foot .composer'))return
+    if(t.id!=='draft'||!box.matches('#view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer')||box.closest('.thread-page,.chatpg,.botdock,dialog'))return
     const quick=box.querySelector('.mQuick'),meta=box.querySelector('.meta')
-    const stack=box.closest('.center'),targets=stack?.querySelector('.targets')
-    const send=box.querySelector('[data-do="submit"]'),mode=stack?.querySelector('#mode')
-    if(!quick||!meta||!send||!mode||!targets)return
-    const mobile=handset.matches
-    if(mobile===box.classList.contains('af-mobile-home'))return
+    const stack=box.closest('.center,.new-work,.welcome')||box.parentElement?.parentElement
+    const targets=stack?.querySelector('.targets')||box.closest('.welcome,.new-work')?.querySelector('.targets')||null
+    const send=box.querySelector('[data-do="submit"]')||box.querySelector(sendSelector)
+    const extras=box.querySelector('.extras')
+    if(!meta||!send)return
+    const mode=findHomePermissionSelect(box,stack)
+    const permWrapper=(mode?.closest('.permission')&&(box.contains(mode.closest('.permission'))||stack?.contains(mode.closest('.permission'))))?mode.closest('.permission'):meta.querySelector('.permission')
+    const permNode=permWrapper||mode||null
+    const hidePerm=mode?isDefaultReadOnlySelect(mode):permWrapper?isReadOnlyText(plainText(permWrapper)):true
+    const mobile=handset.matches&&!!quick
+    if(mode)mode.dataset.afHomePermSelect='1'
+    if(permNode){
+      if(permNode.hidden!==hidePerm)permNode.hidden=hidePerm
+      permNode.dataset.afHomeDefaultPerm=hidePerm?'1':'0'
+    }
+    for(const chip of box.querySelectorAll('button.af-access')){
+      const hideChip=chip.dataset.level==='0'||chip.dataset.level==='1'||isReadOnlyText(plainText(chip))
+      if(chip.hidden!==hideChip)chip.hidden=hideChip
+    }
+    if(targets){
+      targets.classList.toggle('af-home-context',mobile)
+      const hideTargets=isDefaultHomeTarget(targets)&&(!mobile||hidePerm||!mode)
+      if(targets.hidden!==hideTargets)targets.hidden=hideTargets
+      if(hideTargets)targets.dataset.afHomeHidden='1'
+      else delete targets.dataset.afHomeHidden
+    }
+    const file=meta.querySelector(attachSelector)||extras?.querySelector(attachSelector)||quick?.querySelector(attachSelector)||null
+    const model=meta.querySelector(modelButtonSelector)||box.querySelector('button.preview.model')||extras?.querySelector(modelButtonSelector)||quick?.querySelector(modelButtonSelector)||null
+    const rawVoice=meta.querySelector(voiceSelector)||extras?.querySelector(voiceSelector)||quick?.querySelector(voiceSelector)||null
+    const voice=rawVoice&&!rawVoice.hidden&&(rawVoice.closest('.mQuick')||getComputedStyle(rawVoice).display!=='none')?rawVoice:null
+    if(!mobile&&extras){
+      for(const btn of extras.querySelectorAll('button')){
+        if(btn===file||btn===model||btn===voice||btn===send)continue
+        if(isReadOnlyText(plainText(btn))||isUnboundTargetLabel(plainText(btn))){
+          if(!btn.hidden)btn.hidden=true
+          btn.dataset.afHomeExtra='1'
+        }
+      }
+      const hideExtras=!hasVisibleContent(extras)
+      if(extras.hidden!==hideExtras)extras.hidden=hideExtras
+    }
+    const layout=mobile?'mobile':'desktop'
+    const desktopReady=!mobile&&box.dataset.afHomeLayout==='desktop'&&meta.contains(send)&&meta.lastElementChild===send&&(!permNode||meta.contains(permNode))&&(!file||(meta.contains(file)&&file.dataset.afHomeRole==='file'))&&(!model||(meta.contains(model)&&model.dataset.afHomeRole==='model'))&&(!voice||(meta.contains(voice)&&voice.dataset.afHomeRole==='voice'))&&(!quick||quick.hidden)
+    const mobileReady=mobile&&box.dataset.afHomeLayout==='mobile'&&quick.contains(send)&&!quick.hidden&&(!mode||(hidePerm?!targets?.contains(mode):targets?.contains(mode)))
+    if(desktopReady||mobileReady)return
+    box.dataset.afHomeLayout=layout
     box.classList.toggle('af-mobile-home',mobile)
-    targets.classList.toggle('af-home-context',mobile)
-    quick.classList.toggle('af-bar',mobile)
+    box.classList.toggle('af-desktop-home',!mobile)
+    if(quick)quick.classList.toggle('af-bar',mobile)
     meta.classList.toggle('af-bar',!mobile)
-    send.classList.toggle('send',mobile)
+    if(!isStopButton(send))send.classList.add('send')
     if(mobile){
-      targets.append(mode)
+      for(const el of box.querySelectorAll('[data-af-home-role]'))el.removeAttribute('data-af-home-role')
+      for(const el of meta.querySelectorAll(':scope>[data-af-home-extra="1"]')){
+        delete el.dataset.afHomeExtra
+        el.hidden=false
+      }
+      const fromExtras=Array.from(meta.querySelectorAll(':scope>[data-af-home-from="extras"]'))
+      if(extras&&fromExtras.length){
+        extras.prepend(...fromExtras)
+        for(const el of fromExtras)delete el.dataset.afHomeFrom
+      }
+      const fromQuick=Array.from(meta.querySelectorAll(':scope>[data-af-home-from="quick"]'))
+      if(fromQuick.length){
+        quick.append(...fromQuick)
+        for(const el of fromQuick)delete el.dataset.afHomeFrom
+      }
+      quick.hidden=false
+      if(extras)extras.hidden=false
+      if(mode){
+        if(!hidePerm&&targets){
+          targets.append(mode)
+          targets.hidden=false
+          delete targets.dataset.afHomeHidden
+        }else if(permWrapper&&mode.parentElement!==permWrapper){
+          permWrapper.append(mode)
+        }else if(!permWrapper&&mode.parentElement!==meta){
+          meta.append(mode)
+        }
+      }
       quick.append(send)
+      const qFile=quick.querySelector(attachSelector)
+      const qModel=quick.querySelector(modelButtonSelector)
+      const qVoice=quick.querySelector(voiceSelector)
+      for(const el of Array.from(quick.children)){
+        if(el===qFile||el===qModel||el===qVoice||el===send||el.matches('.mh-add,.mh-model,.mh-voice,.mh-go,.mh-pass'))continue
+        el.hidden=true
+        el.dataset.afHomeExtra='1'
+      }
       t.rows=1
+      fitDraft(t)
     }else{
-      meta.prepend(mode,send)
+      if(quick){
+        for(const el of quick.querySelectorAll(':scope>[data-af-home-extra="1"]')){
+          delete el.dataset.afHomeExtra
+          el.hidden=false
+        }
+      }
+      if(permWrapper&&mode&&mode.parentElement!==permWrapper)permWrapper.append(mode)
+      for(const el of [file,model,voice]){
+        if(!el)continue
+        if(extras&&el.parentElement===extras)el.dataset.afHomeFrom='extras'
+        else if(quick&&el.parentElement===quick)el.dataset.afHomeFrom='quick'
+      }
+      if(file){file.setAttribute('data-af-home-role','file');file.classList.add('af-file')}
+      if(permNode)permNode.setAttribute('data-af-home-role','perm')
+      if(model){model.setAttribute('data-af-home-role','model');model.classList.add('modelToggle')}
+      if(voice){voice.setAttribute('data-af-home-role','voice');voice.classList.add('af-voice')}
+      send.setAttribute('data-af-home-role','send')
+      const kept=[file,permNode,model,voice,send].filter(Boolean)
+      const keptSet=new Set(kept)
+      meta.append(...kept)
+      for(const el of Array.from(meta.children)){
+        if(keptSet.has(el))continue
+        el.hidden=true
+        el.dataset.afHomeExtra='1'
+      }
+      if(quick)quick.hidden=true
+      if(extras){
+        const hideExtras=!hasVisibleContent(extras)
+        if(extras.hidden!==hideExtras)extras.hidden=hideExtras
+      }
       t.removeAttribute('rows')
       t.style.removeProperty('height')
     }
@@ -2270,82 +2471,55 @@ html body #af-candidates .af-empty{padding:14px;color:var(--af-fg2)}
   handset.addEventListener('change',sync)
   window.addEventListener('resize',()=>fitDraft(document.querySelector('.af-mobile-home #draft')))
   document.addEventListener('input',e=>{if(e.target.id==='draft')fitDraft(e.target)})
+  document.addEventListener('change',e=>{if(e.target?.tagName==='SELECT')sync()},true)
   function composer(t){
     let host=t.closest('.af-entry,.composer,.composer-box,.ask,form')||t.parentElement
     arrangeHome(host,t)
-    if(host.hasAttribute('data-af-unified'))return host
-    if(t.id==='newDraft'||t.matches('input#draft')){
-      const wrap=node('div','af-entry')
-      t.before(wrap);wrap.append(t);host=wrap
+    if(!host.hasAttribute('data-af-unified')){
+      if(t.id==='newDraft'||t.matches('input#draft')){
+        const wrap=node('div','af-entry')
+        t.before(wrap);wrap.append(t);host=wrap
+      }
+      host.classList.add('af-entry')
+      host.setAttribute('data-af-unified','')
     }
-    host.classList.add('af-entry')
-    host.setAttribute('data-af-unified','')
-    let bar=host.querySelector('.af-bar,.quick-tools,.composer-bar,.mobile-ask-row,.meta')
+    let bar=host.querySelector('.af-bar')||host.querySelector('.quick-tools,.composer-bar,.mobile-ask-row,.meta,.path-actions,.tools')
     if(!bar){
       bar=node('div','af-bar')
       const send=host.querySelector('button.send')
       if(send)bar.append(send)
       host.append(bar)
     }
-    bar.classList.add('af-bar')
+    if(!bar.classList.contains('af-bar'))bar.classList.add('af-bar')
     const add=bar.querySelector('[data-id=tools],[data-action=add-att]')
-    if(add){add.classList.add('af-file');add.setAttribute('aria-label','첨부 및 입력 도구')}
-    bar.querySelector('[data-id=chooseModel],[data-action=open-model]')?.classList.add('modelToggle')
+    if(add){
+      if(!add.classList.contains('af-file'))add.classList.add('af-file')
+      if(!add.getAttribute('aria-label'))add.setAttribute('aria-label','첨부 및 입력 도구')
+    }
+    const modelBtn=bar.querySelector('[data-id=chooseModel],[data-action=open-model]')
+    if(modelBtn&&!modelBtn.classList.contains('modelToggle'))modelBtn.classList.add('modelToggle')
+    normalizeComposerControls(host,bar)
     return host
   }
   function mount(t){
-    const box=composer(t),bar=box.querySelector('.af-bar');
-    let row=buttons.get(t);
-    if(!row){
-      row=node('div','af-invoke');
-      buttons.set(t,row);
-      row.setAttribute('role','group');row.setAttribute('aria-label','봇 및 스킬 호출');
-      for(const [key,label,desc] of [['@','멘션','봇 또는 파일 멘션'],['/','스킬','스킬 및 명령 선택']]){
-        const b=node('button');
-        b.type='button';b.dataset.afTrigger=key;
-        b.setAttribute('aria-label',desc+' ('+key+')');b.title=desc+' ('+key+')';
-        b.setAttribute('aria-haspopup','listbox');b.setAttribute('aria-expanded','false');
-        b.append(node('strong','',key),node('span','',label));
-        b.afField=t;
-        row.append(b);
-      }
-    }
-    if(box.classList.contains('af-mobile-home')){
-      if(row.parentElement!==box){
-        box.insertBefore(row,bar)
-        fitDraft(t)
-      }
-    }else if(bar){
-      if(row.parentElement!==bar){
-        row.classList.remove('af-own-row');
-        const next=bar.querySelector(':scope > .af-access,:scope > .modelToggle,:scope > .af-recipient,:scope > .send');
-        bar.insertBefore(row,next);
-      }
-    }else if(!row.isConnected){
-      row.classList.add('af-own-row');
-      if(t.matches('textarea[aria-label="새 요청"],textarea[aria-label="담당 PM에게 수정 요청"]')&&t.closest('form'))t.closest('form').before(row);
-      else t.after(row);
-    }
-    const disabled=!!(t.disabled||t.readOnly||bar?.querySelector('.af-file:disabled'));
-    for(const b of row.children)if(b.disabled!==disabled)b.disabled=disabled;
+    composer(t);
   }
   function sync(){
     document.querySelectorAll(selector).forEach(mount);
     if(field)align();
   }
   window.addEventListener('pointerdown',e=>{
-    if(!menu.contains(e.target)&&!e.target.closest?.('[data-af-trigger]'))cancel();
+    if(!menu.contains(e.target))cancel();
   },true);
   window.addEventListener('mousedown',e=>{
-    if(e.target.closest?.('[data-af-trigger],[data-af-option]'))e.preventDefault();
+    if(e.target.closest?.('[data-af-option]'))e.preventDefault();
   },true);
   window.addEventListener('click',e=>{
-    const b=e.target.closest?.('[data-af-trigger],[data-af-option]');
+    const b=e.target.closest?.('[data-af-option]');
     if(!b)return;
     e.preventDefault();e.stopImmediatePropagation();
     if(b.disabled)return;
-    if(b.dataset.afTrigger)trigger(b.afField,b.dataset.afTrigger);
-    else apply(+b.dataset.afOption);
+    apply(+b.dataset.afOption);
   },true);
   menu.addEventListener('pointermove',e=>{
     const option=e.target.closest?.('[data-af-option]');
@@ -2354,9 +2528,9 @@ html body #af-candidates .af-empty{padding:14px;color:var(--af-fg2)}
   document.addEventListener('input',e=>{if(!e.isComposing)update(e.target)});
   document.addEventListener('compositionend',e=>update(e.target));
   document.addEventListener('close',e=>{if(field&&e.target.contains(field))close()},true);
-  document.addEventListener('focusin',e=>{if(e.target!==field&&!menu.contains(e.target)&&!e.target.closest?.('[data-af-trigger]'))close()});
+  document.addEventListener('focusin',e=>{if(e.target!==field&&!menu.contains(e.target))close()});
   document.addEventListener('focusout',e=>{
-    if(e.target===field&&!menu.contains(e.relatedTarget)&&!e.relatedTarget?.closest?.('[data-af-trigger]'))close();
+    if(e.target===field&&!menu.contains(e.relatedTarget))close();
   });
   document.addEventListener('selectionchange',()=>{
     if(field&&(field.selectionStart!==end||field.selectionEnd!==end))close();
@@ -2384,7 +2558,7 @@ html body #af-candidates .af-empty{padding:14px;color:var(--af-fg2)}
 <script>
 function installAccess(){
  const accessStyle=document.createElement('style')
- accessStyle.textContent=`html body button.af-access,html body #root .af-bar button.af-access,html body #view button.af-access{
+ accessStyle.textContent=`html body button.af-access:not([hidden]),html body #root .af-bar button.af-access:not([hidden]),html body #view button.af-access:not([hidden]){
  display:inline-flex!important;flex:none;align-items:center;justify-content:center;gap:5px;min-height:36px;width:auto!important;min-width:0;max-width:100%;padding:5px 9px!important;border:0!important;border-radius:10px!important;box-shadow:none!important;background:transparent!important;color:var(--af-fg2)!important;white-space:nowrap;font:inherit;font-size:14px!important;font-weight:550;line-height:1.4;cursor:pointer
 }
 html body :is(#root,#view,.app,.spec,.composer-box,.ask) button.af-access:is(:hover,:focus-visible,[aria-expanded=true]){background:var(--af-hover)!important;color:var(--af-fg)!important}
@@ -2412,7 +2586,7 @@ html body .af-access-panel .af-confirm{justify-content:flex-end}
 html body .af-access-panel button[data-allow]:enabled{background:var(--af-brand);color:var(--af-brandInk)}
 html body .af-access-panel button:focus-visible{outline:2px solid var(--af-ring);outline-offset:-2px}
 #root .af-bar .af-file{margin-right:0!important}
-#root .af-bar .af-access{margin-right:auto}
+#root .af-bar .af-access{margin-right:0}
 #root .af-bar .modelToggle{min-width:0!important;overflow:hidden}
 #root .af-bar .modelToggle span{white-space:nowrap}
 #root .af-bar,.app .compose .tools,.phone .ask .quick-tools,#view .path-scope .path-actions,.composer-box .mobile-ask-row,.composer-box .mobile-ask-left{flex-wrap:wrap!important;min-width:0}
@@ -2748,11 +2922,19 @@ function mountFinalComposer() {
     const file = box.querySelector('[data-k="attach"],[data-k="tools"]');
     const model = box.querySelector('[data-k="pickModel"]') || document.createElement("button");
     const active = document.activeElement;
+    const draftState = typeof st === 'function' ? st() : null;
+    const isGlobalHome = !!root.querySelector('.center.home') && (!draftState || draftState.target === 'all');
     const extras = [...root.querySelectorAll('.homeTop button,.dock .toPick,.fieldSet button,.type [data-k="mic"]')];
     const destination = extras.find(b=>b.matches(".toPick") && b.textContent.trim());
+    const voice = extras.find(b=>b.matches('[data-k="mic"]'));
     if (!field || !file || !send) return;
-    if (destination) box.before(destination);
-    const overflow = extras.filter(b=>b!==destination);
+    if (destination && !isGlobalHome) box.before(destination);
+    const hiddenTargets = isGlobalHome ? [...root.querySelectorAll('.dock .toPick,[data-k="homeTo"]')] : [];
+    for (const targetBtn of hiddenTargets) {
+      targetBtn.hidden = true;
+      targetBtn.dataset.afHomeHiddenTarget = '1';
+    }
+    const overflow = extras.filter(b=>b!==destination && b!==voice && (!isGlobalHome || !b.matches('.toPick,[data-k="homeTo"]')));
     const add = document.createElement("button");
     if (!overflow.length) add.dataset.k=file.dataset.k;
     add.className="af-file";
@@ -2766,7 +2948,9 @@ function mountFinalComposer() {
     if (overflow.length) add.onclick = () => {
       open(add,'<div class="af-more"></div>');
       const menu = panel.querySelector(".af-more");
-      for (const command of [file,...overflow]) {
+      const accessBtn = bar.querySelector('.af-access');
+      const commands = [file,...overflow,...(accessBtn&&getComputedStyle(accessBtn).display==='none'?[accessBtn]:[])];
+      for (const command of commands) {
         const item = document.createElement("button");
         const copy=command.cloneNode(true);
         const hint=copy.querySelector('kbd,small');
@@ -2775,7 +2959,7 @@ function mountFinalComposer() {
         if(command===file)item.innerHTML=window.afEntry.plus;
         else if(glyph)item.append(glyph);
         const text=document.createElement('span');
-        text.textContent=command===file&&file.dataset.k==='attach'?'파일 추가':copy.textContent.trim()||command.getAttribute('aria-label')||'입력 도구';
+        text.textContent=command===file&&file.dataset.k==='attach'?'파일 추가':command===accessBtn?'실행 권한 · '+(copy.textContent.trim()||'표준'):copy.textContent.trim()||command.getAttribute('aria-label')||'입력 도구';
         item.append(text);
         if(hint){hint.textContent=hint.textContent.replace(/^●\s*/,'');item.append(hint)}
         item.disabled=command.disabled;
@@ -2788,6 +2972,7 @@ function mountFinalComposer() {
     more.hidden=true;
     if (overflow.length) more.append(file,...overflow);
     else file.remove();
+    if (hiddenTargets.length) more.append(...hiddenTargets);
     root.querySelector(".homeTop")?.remove();
     box.classList.add("af-box","af-entry");
     const bar = document.createElement("div");
@@ -2829,6 +3014,8 @@ function mountFinalComposer() {
     rule.className="af-rule";
     bar.append(add);
     bar.insertAdjacentHTML('beforeend',window.afAccess.chip(st(),st().target==='all'));
+    const accessChip=bar.querySelector(':scope>.af-access');
+    if(isGlobalHome&&accessChip)accessChip.hidden=true;
     const foldTools=document.createElement('button');
     foldTools.className='af-fold-tools';
     foldTools.type='button';
@@ -2842,14 +3029,27 @@ function mountFinalComposer() {
       foldTools.setAttribute('aria-expanded',String(anchor===foldTools&&panel.matches(':popover-open')))
     });
     foldTools.onclick=()=>{
+      const activeField=foldTools.closest('.af-box')?.querySelector('textarea')||(field.isConnected?field:null);
+      const blocked=!activeField||activeField.disabled||activeField.readOnly;
       open(foldTools,'<div class="af-more"><button type="button"><b>@</b>봇 · 파일 멘션</button><button type="button"><b>/</b>스킬 선택</button><button type="button">컨텍스트 사용량 · 32%</button></div>');
-      panel.querySelectorAll('button').forEach((action,i)=>action.onclick=()=>{
-        if(i===2)return usage(foldTools);
-        panel.hidePopover();field.focus({preventScroll:true});
-        bar.querySelectorAll('[data-af-trigger]')[i]?.click()
-      })
+      panel.querySelectorAll('button').forEach((action,i)=>{
+        if(i<2)action.disabled=blocked;
+        action.onclick=()=>{
+          if(i===2)return usage(foldTools);
+          const target=foldTools.closest('.af-box')?.querySelector('textarea')||(activeField?.isConnected?activeField:null);
+          if(!target||target.disabled||target.readOnly)return;
+          panel.hidePopover();target.focus({preventScroll:true});
+          window.afOpenCandidates?.(target,i===0?'@':'/')
+        };
+      });
     };
-    bar.append(model,rule,ring,foldTools,send);
+    if(isGlobalHome){
+      box.dataset.afHomeDefault='1';
+      ring.hidden=true;
+      foldTools.hidden=true;
+    }
+    if(voice)voice.classList.add('af-voice');
+    bar.append(...[model,rule,ring,foldTools,voice,send].filter(Boolean));
     if(mode==='wait'){
       bar.querySelectorAll('button').forEach(b=>b.disabled=true);
       more.querySelectorAll('button').forEach(b=>b.disabled=true);
@@ -4415,7 +4615,11 @@ function make(kind,param,d,settingsTarget=null){const style='new'
  if(kind==='approve')s=s.replace(/const bot =\s*'<svg viewBox="0 0 32 32"[^;]*?<\/svg>';/,()=> "const bot = window.afBotProfiles.shapes[1].replace('class=\"af-character\"','class=\"af-character\" style=\"color:var(--af-agent_2)\"');")
  if(kind==='supp')s=s.replaceAll('--bot-day:#4f6eb7;--bot-night:#9ab7f5','--bot-day:var(--af-agent_1);--bot-night:var(--af-agent_1)').replaceAll('--bot-day:#00829d;--bot-night:#68c7dd','--bot-day:var(--af-agent_2);--bot-night:var(--af-agent_2)')
  let key=kind==='new'?d:kind==='approve'?d.toLowerCase():d==='Web'?'웹':d
- let params=new URLSearchParams(param)
+ let params=new URLSearchParams(param),hashParam=param
+ if(kind==='final'&&params.get('s')==='home'&&(!params.get('scene')||params.get('scene')==='home'||params.get('scene')==='hello')&&!params.get('open')&&!params.get('screen')&&!params.get('flow')){
+  params.delete('to')
+  hashParam=param.replace(/(?:^|&)to=[^&]*/g,'').replace(/^&/,'')
+ }
  if(widePreview&&names.indexOf(d)>1)params.set('tablet','1')
  if(kind==='usage'&&previous.length){
   s=s.replace('<button data-go="base-hubCost">← 설정</button>','<button id="afBack">← 돌아가기</button>')
@@ -4443,9 +4647,9 @@ function make(kind,param,d,settingsTarget=null){const style='new'
  extra+=tint(kind,col,tokens)+'html body :is(.logo:not(img):not(svg),.brand-mark,.brand.line>span:first-child:only-child:not(:has(*))){background:transparent var(--af-logo) center / contain no-repeat!important;color:transparent!important;border-radius:0!important;padding:0!important;width:28px;height:28px;display:inline-block;flex:none}html body img[data-af-logo]{object-fit:contain;border-radius:0!important;background:transparent!important;filter:drop-shadow(0 1px 1.5px #24518320)}'
  }
  if(isWire)extra+='body{filter:grayscale(1)} *{box-shadow:none!important;text-shadow:none!important;animation:none!important;transition:none!important}button[aria-pressed=true],.rail button.on,.rail .selected{outline:2px solid currentColor!important;outline-offset:-2px!important}button,section,.tile,.card,.composer{border-radius:5px!important}'
- if(style!=='old')extra+="html body :is(.permission,.select-wrap,.select):has(select) svg{display:none!important}\nhtml body select:is(#mode,[aria-label=\"실행 권한\"]){width:auto!important;min-width:0!important;max-width:100%}\nhtml body select:is(#appSort,#appStatus,#appSource,#appCat){padding-inline-start:var(--af-s2u)!important}\n#view .page .finder select#appSort{min-width:96px}\nhtml body select#filter{min-width:111px!important}html body select#scale{min-width:130px}\nhtml body .preview.model{padding-inline-end:var(--af-s3u)!important}\nhtml body button.link:has(svg path:is([d^=\"m6 9 6 6\"],[d^=\"m9 6 6 6\"])),html body button.line:has(svg path[d^=\"m6 9 6 6\"]),html body summary:has(svg path[d^=\"m6 9 6 6\"]){padding-inline-end:var(--af-s3u)!important}\nhtml body summary:not(:has(svg)){padding-inline-start:var(--af-s3u)} @media(max-width:760px){#view .shell .toast{bottom:calc(92px + env(safe-area-inset-bottom,0px));pointer-events:none}}\n#view .bcompose .inputTools{gap:6px;display:flex;flex-wrap:wrap}\n#view .bcompose .inputTools button.xb,#view .extras button:is(.attach,.mention,.skills){color:var(--ink);background:var(--soft);border:1px solid color-mix(in srgb,var(--ink) 18%,var(--panel));border-radius:var(--af-r_md);min-height:var(--af-control_md);padding-inline:var(--af-s2_5u);gap:var(--af-s1_5u);font-weight:500;font-size:13px;white-space:nowrap}\n#view .bcompose .inputTools button.xb:hover,#view .extras button:is(.attach,.mention,.skills):hover{border-color:var(--accent);background:var(--wash)}\n#view .bcompose .inputTools kbd{font-size:11px;color:var(--muted);background:transparent;padding:0;border:none}\n#view .bcompose .between{flex-wrap:wrap;gap:7px}\n#view .bcompose .inputTools+.lineup{margin-inline-start:auto}\n#view .upnext .explain{padding:10px 14px 4px;color:var(--muted);line-height:1.55;font-size:13px}\n@media(max-width:760px){#view .bcompose .inputTools kbd{display:none}#view .bcompose .inputTools button.xb,#view .extras button:is(.attach,.mention,.skills){min-height:44px;padding-inline:8px}#view .bcompose .inputTools{gap:5px}#view .page .mobileFilters{grid-template-columns:repeat(auto-fit,minmax(min(100%,120px),1fr))!important}#view .page .mobileFilters select{min-width:0;width:100%}}\n"
+ if(style!=='old')extra+="html body :is(.permission,.select-wrap,.select):has(select) svg{display:none!important}\nhtml body select:is(#mode,[aria-label=\"실행 권한\"]){width:auto!important;min-width:0!important;max-width:100%}\nhtml body select:is(#appSort,#appStatus,#appSource,#appCat){padding-inline-start:var(--af-s2u)!important}\n#view .page .finder select#appSort{min-width:96px}\nhtml body select#filter{min-width:111px!important}html body select#scale{min-width:130px}\nhtml body .preview.model{padding-inline-end:var(--af-s3u)!important}\nhtml body button.link:has(svg path:is([d^=\"m6 9 6 6\"],[d^=\"m9 6 6 6\"])),html body button.line:has(svg path[d^=\"m6 9 6 6\"]),html body summary:has(svg path[d^=\"m6 9 6 6\"]){padding-inline-end:var(--af-s3u)!important}\nhtml body summary:not(:has(svg)){padding-inline-start:var(--af-s3u)} @media(max-width:760px){#view .shell .toast{bottom:calc(92px + env(safe-area-inset-bottom,0px));pointer-events:none}}\n#view .bcompose .inputTools{gap:6px;display:flex;flex-wrap:wrap}\n#view .extras:empty,#view .bcompose .inputTools:empty{display:none!important}\n#view .bcompose .inputTools button.xb,#view .extras button.attach{color:var(--ink);background:var(--soft);border:1px solid color-mix(in srgb,var(--ink) 18%,var(--panel));border-radius:var(--af-r_md);min-height:var(--af-control_md);padding-inline:var(--af-s2_5u);gap:var(--af-s1_5u);font-weight:500;font-size:13px;white-space:nowrap}\n#view .bcompose .inputTools button.xb:hover,#view .extras button.attach:hover{border-color:var(--accent);background:var(--wash)}\n#view .bcompose .inputTools kbd{font-size:11px;color:var(--muted);background:transparent;padding:0;border:none}\n#view .bcompose .between{flex-wrap:wrap;gap:7px}\n#view .bcompose .inputTools+.lineup{margin-inline-start:auto}\n#view .upnext .explain{padding:10px 14px 4px;color:var(--muted);line-height:1.55;font-size:13px}\n@media(max-width:760px){#view .bcompose .inputTools kbd{display:none}#view .bcompose .inputTools button.xb,#view .extras button.attach{min-height:44px;padding-inline:8px}#view .bcompose .inputTools{gap:5px}#view .page .mobileFilters{grid-template-columns:repeat(auto-fit,minmax(min(100%,120px),1fr))!important}#view .page .mobileFilters select{min-width:0;width:100%}}\n"
  const seed=afUsageDemo.initial
- const tags='<meta http-equiv="Content-Security-Policy" content="default-src data: blob:; style-src * \'unsafe-inline\'; script-src \'unsafe-inline\'; connect-src \'none\'; form-action \'none\'"><script>window.afSeed='+JSON.stringify(seed||null)+';window.afBotProfiles='+JSON.stringify(afBotProfiles)+';window.afParams='+JSON.stringify('?'+params)+';window.afHash='+JSON.stringify(param)+';window.options=window.afParams;<\/script>'
+ const tags='<meta http-equiv="Content-Security-Policy" content="default-src data: blob:; style-src * \'unsafe-inline\'; script-src \'unsafe-inline\'; connect-src \'none\'; form-action \'none\'"><script>window.afSeed='+JSON.stringify(seed||null)+';window.afBotProfiles='+JSON.stringify(afBotProfiles)+';window.afParams='+JSON.stringify('?'+params)+';window.afHash='+JSON.stringify(hashParam)+';window.options=window.afParams;<\/script>'
  const deskScript=kind==='final'?'<style>'+accountStyles+'</style><script>('+mountAccountDesk.toString()+')('+(d==='Android'||d==='iOS')+','+(d==='Web')+')<\/script>':''
  const quotaScript='<script>('+installPlanUsage.toString()+')('+JSON.stringify(afUsageDemo).replaceAll('<','\\u003c')+','+(d==='Mac'||d==='Web')+')<\/script>'
  s=s.replace(/<html[^>]*>/i,w=>w+tags+afMarkScript+quotaScript+deskScript+afAccessScript+pmScript)
@@ -4580,7 +4784,8 @@ function entryStyles(){
   font-family:inherit;font-size:15px!important;font-weight:400;line-height:1.5!important;letter-spacing:-.01em;overflow:auto
  }
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry > :is(textarea,input)::placeholder{color:var(--af-fg4,var(--af-soft))!important;opacity:1}
- html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry > :is(#extra,.fileRow,.af-files):empty{display:none!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry > :is(#extra,.fileRow,.af-files):empty,
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar:empty{display:none!important}
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar{
   display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap!important;
   min-width:0;max-width:100%;width:100%;gap:var(--af-s1_5u,6px)!important;margin:auto 0 0!important;padding:0!important
@@ -4597,23 +4802,34 @@ function entryStyles(){
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(button.af-access,button.modelToggle,.af-recipient){
   display:inline-flex;align-items:center;gap:6px;min-width:0!important
  }
- html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .af-access{margin-right:auto!important;font-size:14px!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .af-access{margin-right:0!important;font-size:14px!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar button.af-access:is([data-level="0"],[data-level="1"]){display:none!important}
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(.modelToggle,.af-recipient){
   flex:0 1 auto!important;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-inline-end:var(--af-s3u)!important
  }
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(.modelToggle,.af-recipient) span{
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0
  }
- html body .app .af-entry .af-bar button#model{display:block;padding-right:28px!important;max-width:46%;margin:0!important}
- html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(button.af-file,button.send){
+ html body .app .af-entry .af-bar button#model{display:block;padding-right:28px!important;max-width:46%;margin-block:0!important;margin-inline-end:0!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(button.af-file,button.af-voice,button.send:not(.stop-circle,.btn-stop,[data-action="composer-stop"])){
   padding:0!important;width:var(--entry-hit)!important;min-width:var(--entry-hit)!important;height:var(--entry-hit)!important;
   border-radius:50%!important;margin:0!important;flex:none!important
  }
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button.af-file:not(.send){
   border:1px solid var(--af-outline)!important;background:var(--af-s1)!important
  }
- html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button:not(.mobile,.desktop){display:inline-flex}
- html body #view .af-entry .af-bar > button.send{margin-inline-start:0!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button.af-voice{
+  border:0!important;background:transparent!important;color:var(--af-fg2)!important
+ }
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button.af-voice[aria-pressed="true"]{
+  background:var(--af-selected)!important;color:var(--af-selectedInk)!important
+ }
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button:not(.mobile,.desktop,[hidden]){display:inline-flex}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(.af-file,.af-access,[data-af-home-role="perm"]){margin-inline-end:0!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(.af-recipient,.modelToggle,button[id="model"],.mod,.af-usage,.af-voice,.send,.path-send,.stop-circle,.btn-stop,[data-action="composer-stop"]):not([hidden]){margin-inline-start:auto!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(.af-recipient,.modelToggle,button[id="model"],.mod,.af-usage,.af-voice):not([hidden]) ~ :is(.af-recipient,.modelToggle,button[id="model"],.mod,.af-usage,.af-voice,.send,.path-send,.stop-circle,.btn-stop,[data-action="composer-stop"]){margin-inline-start:0!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar :is(button.af-file span:not([role="tooltip"]),button.af-voice:not([aria-pressed="true"]) span:not([role="tooltip"]),button.send:not(.stop-circle,.btn-stop,[data-action="composer-stop"]) .send-caption){display:none!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry :is(.inputTools[hidden],.extras[hidden],.between[hidden],[data-af-hidden-tool="1"],.af-bar [hidden]){display:none!important}
  html body #view .af-entry .af-bar .modelToggle svg{flex:none}
  html body #view .af-entry .af-bar button.af-recipient span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
  html body #view .af-entry .af-bar .af-recipient:has(~.modelToggle){max-width:28%}
@@ -4628,8 +4844,8 @@ function entryStyles(){
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button.send:disabled{background:var(--af-disabledFill)!important;color:var(--af-disabledInk)!important;opacity:1}
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button:focus-visible{outline:2px solid var(--af-ring)!important;outline-offset:1px!important}
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .send svg{height:20px!important;width:20px!important}
- html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .af-file svg{height:17px!important;width:17px!important}
- html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(.af-file,.send) svg{display:block;margin:auto;stroke:currentColor;fill:none}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(.af-file,.af-voice) svg{height:17px!important;width:17px!important}
+ html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > :is(.af-file,.af-voice,.send) svg{display:block;margin:auto;stroke:currentColor;fill:none}
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .modelToggle svg{width:14px;height:14px;flex:none}
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar .af-rule{display:none}
  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .af-usage{
@@ -5900,30 +6116,143 @@ function parkRoom(){
 }
 const afFluidCSS=`
 html.desktop #root>.surface>nav:has([data-k=bots]){display:none}
+html body #view.b.brief .shell .targets>svg,
+html body #view.b.brief .shell .targets button>svg:not(:last-child),
+html body #view.b.brief .shell .targets button[data-do="chooseP"]>svg:first-child:not(:has(path:is([d^="m6 9 6 6"],[d^="M6 9l6 6"],[d^="M5 9l7 7"],[d^="m9 6 6 6"],[d^="M9 6l6 6"],[d^="m9 18 6-6"],[d^="M9 18l6-6"]),polyline)),
+html body #view.b.brief .shell .targets:is([hidden],[data-af-home-hidden="1"],:empty),
+html body #root .dock .toPick:is([hidden],[data-af-home-hidden-target="1"]){display:none!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work)>[hidden],
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>[hidden],
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.mQuick,
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.extras[hidden],
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.extras:empty,
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home .meta.af-bar>.spacer{display:none!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar{
+ display:flex!important;flex-direction:row!important;flex-wrap:nowrap!important;
+ align-items:center!important;justify-content:flex-start!important;
+ gap:var(--af-s1_5u,6px)!important;width:100%!important;min-width:0!important;max-width:100%!important;
+ margin:auto 0 0!important;padding:0!important;border:0!important;background:transparent!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="file"]:not([hidden]){
+ display:inline-flex!important;align-items:center!important;justify-content:center!important;flex:0 0 auto!important;
+ gap:0!important;width:var(--entry-hit,36px)!important;min-width:var(--entry-hit,36px)!important;
+ height:var(--entry-hit,36px)!important;min-height:var(--entry-hit,36px)!important;margin:0!important;
+ padding:0!important;border:1px solid var(--af-outline,var(--af-stroke))!important;
+ border-radius:50%!important;background:var(--af-s1)!important;
+ color:var(--af-fg2)!important;white-space:nowrap!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="file"]:enabled:hover{
+ background:var(--af-hover)!important;color:var(--af-fg)!important;border-color:var(--af-outline)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="file"] span:not([role="tooltip"]){display:none!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="file"] svg{width:17px!important;height:17px!important;flex:none!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="perm"]{
+ flex:0 1 auto!important;min-width:0!important;max-width:100%!important;margin:0!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>.permission[data-af-home-role="perm"]:not([hidden]){
+ display:inline-flex!important;align-items:center!important;
+ height:var(--entry-hit,36px)!important;min-height:var(--entry-hit,36px)!important;
+ padding:0!important;border:0!important;background:transparent!important;position:static!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>.permission[data-af-home-role="perm"]>:not(select){display:none!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar :is(select#mode,select[data-af-home-perm-select="1"]):not([hidden]){
+ position:static!important;opacity:1!important;display:inline-flex!important;align-items:center!important;
+ height:var(--entry-hit,36px)!important;min-height:var(--entry-hit,36px)!important;width:auto!important;min-width:0!important;max-width:100%!important;
+ margin-block:0!important;margin-inline-start:0!important;padding-block:0!important;padding-inline-start:var(--af-s2_5u,10px)!important;
+ border:1px solid transparent!important;border-radius:var(--af-r_md,9px)!important;background-color:transparent!important;
+ color:var(--af-fg2)!important;font-size:13px!important;font-weight:550!important;line-height:1.35!important;white-space:nowrap!important;cursor:pointer
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar :is(select#mode,select[data-af-home-perm-select="1"]):hover{
+ background-color:var(--af-hover)!important;color:var(--af-fg)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar :is(select#mode,select[data-af-home-perm-select="1"]):focus-visible{
+ outline:2px solid var(--af-ring)!important;outline-offset:1px!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="model"]:not([hidden]){
+ display:inline-flex!important;align-items:center!important;justify-content:center!important;flex:0 1 auto!important;
+ gap:var(--af-s1_5u,6px)!important;width:auto!important;min-width:0!important;max-width:min(280px,44%)!important;
+ height:var(--entry-hit,36px)!important;min-height:var(--entry-hit,36px)!important;margin:0!important;
+ padding:0 var(--af-s2_5u,10px)!important;border:1px solid transparent!important;border-radius:var(--af-r_md,9px)!important;
+ background:transparent!important;color:var(--af-fg2)!important;font-size:13px!important;font-weight:550!important;
+ line-height:1.35!important;white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="model"]:enabled:hover{
+ background:var(--af-hover)!important;color:var(--af-fg)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="model"] span{
+ min-width:0!important;overflow:hidden!important;text-overflow:ellipsis!important;white-space:nowrap!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="model"] :is(svg,img){flex:none!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="model"] svg{width:14px!important;height:14px!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="voice"]:not([hidden]){
+ display:inline-flex!important;align-items:center!important;justify-content:center!important;flex:0 0 auto!important;
+ width:var(--entry-hit,36px)!important;min-width:var(--entry-hit,36px)!important;height:var(--entry-hit,36px)!important;min-height:var(--entry-hit,36px)!important;
+ margin:0!important;padding:0!important;border:0!important;border-radius:50%!important;background:transparent!important;color:var(--af-fg2)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="voice"]:enabled:hover{
+ background:var(--af-hover)!important;color:var(--af-fg)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="voice"][aria-pressed="true"]{
+ background:var(--af-selected)!important;color:var(--af-selectedInk)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="send"]:not([hidden]){
+ display:inline-flex!important;align-items:center!important;justify-content:center!important;flex:0 0 auto!important;
+ gap:0!important;width:var(--entry-hit,36px)!important;min-width:var(--entry-hit,36px)!important;
+ height:var(--entry-hit,36px)!important;min-height:var(--entry-hit,36px)!important;margin:0!important;
+ padding:0!important;border:0!important;border-radius:50%!important;
+ background:var(--af-brand)!important;color:var(--af-brandInk)!important;font-size:13px!important;font-weight:640!important;
+ line-height:1.35!important;white-space:nowrap!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="send"]:is(.stop-circle,.btn-stop,[data-action="composer-stop"]){
+ width:auto!important;gap:var(--af-s1_5u,6px)!important;padding:0 var(--af-s3u,12px)!important;border-radius:var(--af-r_pill,999px)!important;
+ background:var(--af-quiet)!important;color:var(--af-fg)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="send"]:enabled:hover{
+ background:var(--af-brandHover)!important;color:var(--af-brandInk)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="send"]:enabled:active{
+ background:var(--af-brandPressed)!important;color:var(--af-brandInk)!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="send"]:disabled{
+ background:var(--af-disabledFill)!important;color:var(--af-disabledInk)!important;opacity:1!important;cursor:not-allowed!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="send"]:focus-visible{
+ outline:2px solid var(--af-ring)!important;outline-offset:2px!important
+}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="send"]:not(.stop-circle,.btn-stop,[data-action="composer-stop"]) .send-caption{display:none!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="send"] svg{width:20px!important;height:20px!important;flex:none!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>:is([data-af-home-role="model"],[data-af-home-role="voice"],[data-af-home-role="send"]):not([hidden]){margin-inline-start:auto!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>:is([data-af-home-role="model"],[data-af-home-role="voice"]):not([hidden])~:is([data-af-home-role="model"],[data-af-home-role="voice"],[data-af-home-role="send"]){margin-inline-start:0!important}
+html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>:is([hidden],[data-af-home-extra="1"]){display:none!important}
+@container entry (max-width:520px){
+ html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar{gap:4px!important}
+ html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar :is(select#mode,select[data-af-home-perm-select="1"]){padding-inline-start:var(--af-s2u,8px)!important;max-width:124px!important}
+ html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="model"]{padding:0 var(--af-s2u,8px)!important;max-width:36%!important}
+}
+@container entry (max-width:400px){
+ html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar{flex-wrap:wrap!important;row-gap:6px!important}
+ html:not(.af-handheld) body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-desktop-home>.meta.af-bar>[data-af-home-role="model"]{max-width:calc(100% - 92px)!important}
+}
 @media(max-width:620px){
  html.desktop body #root>.surface>nav:has([data-k=bots]){display:flex;flex:none}
  html.desktop #root>.surface>nav>[data-k=bots]{display:none}
  html:not(.af-handheld) #view.b.brief.tight .workspace:not(:has(.thread-page,.chatpg,dialog[open]))>.appTabs{display:grid}
  html:not(.af-handheld) #view.b.brief .workspace>.appTabs{grid-template-columns:repeat(3,minmax(0,1fr))}
  html:not(.af-handheld) #view .workspace>.appTabs>[data-do=mobileBots]{display:none}
- html body #view.b.brief .shell .new-work .composer.af-entry{
+ html body #view.b.brief .shell .new-work .composer.af-entry:not(.af-mobile-home){
   display:grid!important;grid-template-columns:minmax(0,1fr) 44px;gap:4px 6px!important;padding:10px!important
  }
- html body #view.b.brief .shell .new-work .composer textarea#draft{
+ html body #view.b.brief .shell .new-work .composer:not(.af-mobile-home) textarea#draft{
   min-height:44px;height:44px;max-height:25dvh;overflow-y:auto
  }
- html body #view.b.brief .shell .new-work .composer .mQuick{grid-row:3;grid-column:1}
- html body #view.b.brief .shell .new-work .composer .meta{display:contents}
- html body #view.b.brief .shell .new-work .composer .meta>.permission{grid-area:2/1/3/-1;justify-self:end;max-width:50%}
- html body #view.b.brief .shell .new-work .composer select#mode{
+ html body #view.b.brief .shell .new-work .composer:not(.af-mobile-home) .mQuick{grid-row:3;grid-column:1}
+ html body #view.b.brief .shell .new-work .composer:not(.af-mobile-home) .meta{display:contents}
+ html body #view.b.brief .shell .new-work .composer:not(.af-mobile-home) .meta>.permission{grid-area:2/1/3/-1;justify-self:end;max-width:100%}
+ html body #view.b.brief .shell .new-work .composer:not(.af-mobile-home) select#mode{
   position:static;max-width:100%;width:100%;padding-inline:8px;white-space:nowrap
  }
- html body #view.b.brief .shell .new-work .composer .af-invoke{grid-area:2/1/3/-1;justify-self:start;max-width:50%}
- html body #view.b.brief .shell .new-work .composer button[data-af-trigger]{
-  grid-column:auto;display:flex;width:auto;font-size:12px;color:var(--af-fg);background:transparent;white-space:nowrap
- }
- html body #view.b.brief .shell .new-work .composer [data-do=submit]{grid-area:3/2}
- html body #view.b.brief .shell .new-work .composer .send-caption{display:none}
+ html body #view.b.brief .shell .new-work .composer:not(.af-mobile-home) [data-do=submit]{grid-area:3/2}
+ html body #view.b.brief .shell .new-work .composer:not(.af-mobile-home) .send-caption{display:none}
 
  html body #view.b.brief .shell .welcome:has(.af-mobile-home){
   min-width:0;min-height:0;overflow-y:auto;overscroll-behavior:contain;align-items:stretch;justify-content:flex-start
@@ -5934,7 +6263,7 @@ html.desktop #root>.surface>nav:has([data-k=bots]){display:none}
  html body #view.b.brief .shell .center:has(.af-mobile-home)>.foot{
   width:100%;min-width:0;flex:none;margin:0;box-sizing:border-box
  }
- html body #view.b.brief .shell .targets.af-home-context{
+ html body #view.b.brief .shell .targets.af-home-context:not([hidden]):not([data-af-home-hidden="1"]):not(:empty){
   display:flex;align-items:center;gap:8px;padding:0;min-width:0;max-width:100%;width:100%;margin: auto 0 8px;flex-shrink:0
  }
  #view.b.brief .shell .af-home-context.many{flex-wrap:nowrap}
@@ -5943,12 +6272,12 @@ html.desktop #root>.surface>nav:has([data-k=bots]){display:none}
  }
  #view.b.brief .shell .af-home-context.many button[data-do=chooseP] svg{flex:none}
  #view.b.brief .shell .af-home-context.many button[data-do=chooseP] strong{min-width:0}
- html body #view.b.brief .shell .af-home-context select#mode{
+ html body #view.b.brief .shell .af-home-context :is(select#mode,select[data-af-home-perm-select="1"]):not([hidden]){
   position:static!important;margin:0 0 0 auto;flex:none;width:auto!important;max-width:144px!important;
   min-height:44px;height:44px;box-sizing:border-box;border:0;border-radius:24px;background-color:var(--af-quiet);
   padding:0 28px 0 12px!important;font-size:13px!important;font-weight:550;color:var(--af-fg)
  }
- html body #view.b.brief .shell .foot .composer.af-entry.af-mobile-home{
+ html body #view.b.brief .shell :is(.foot,.new-work,.center,.welcome) .composer.af-entry.af-mobile-home{
   display:flex!important;flex-direction:column;align-items:stretch;justify-content:flex-start;
   width:100%;min-width:0;min-height:0;gap:4px!important;padding:12px 10px 10px!important;
   text-align:left;box-sizing:border-box
@@ -5956,32 +6285,36 @@ html.desktop #root>.surface>nav:has([data-k=bots]){display:none}
  html body #view.b.brief .shell .af-mobile-home>.meta,
  html body #view.b.brief .shell .af-mobile-home>.extras,
  html body #view.b.brief .shell .af-mobile-home .mQuick>.spacer,
+ html body #view.b.brief .shell .af-mobile-home .mQuick>[hidden],
+ html body #view.b.brief .shell .af-mobile-home .mQuick>[data-af-home-extra="1"],
  html body #view.b.brief .shell .af-mobile-home .send-caption{display:none!important}
  html body #view.b.brief .af-mobile-home textarea#draft{
   width:100%;min-height:44px!important;max-height:min(120px,25dvh)!important;line-height:24px!important;
   font-size:16px!important;box-sizing:border-box;overflow-y:auto;overflow-wrap:anywhere;
   text-align:start;padding:4px 6px!important;resize:none;field-sizing:fixed
  }
- html body #view.b.brief .shell .af-mobile-home>.af-invoke{
-  order:0;align-self:stretch;justify-content:flex-start;gap:6px;min-height:44px
- }
- html body #view.b.brief .shell .af-mobile-home>.af-invoke button[data-af-trigger]{
-  min-height:44px!important;font-size:13px!important;padding:4px 6px!important
- }
  html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar{
-  display:grid!important;grid-template-columns:44px minmax(0,1fr) 44px 44px;
+  display:flex!important;flex-flow:row nowrap!important;
   align-items:center;gap:6px!important;margin:0!important;width:100%;box-sizing:border-box;min-width:0
  }
- html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar>button{
-  display:flex!important;align-items:center;justify-content:center;box-sizing:border-box;
+ html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar>button:not([hidden]){
+  display:flex!important;align-items:center;justify-content:center;box-sizing:border-box;flex:0 0 auto!important;
   width:44px!important;height:44px!important;min-height:44px!important;min-width:0!important;
   margin:0!important;padding:0!important;border:0!important;border-radius:50%!important;
   background:var(--af-quiet)!important;color:var(--af-fg)!important
  }
- html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar>button.mod{
-  justify-self:start;width:auto!important;max-width:100%!important;border-radius:22px!important;
-  padding:0 var(--af-s3u)!important;gap:6px!important;overflow:hidden
+ html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar>:is(button.mod,button.modelToggle):not([hidden]){
+  margin-inline-start:auto!important;flex:0 1 auto!important;width:auto!important;max-width:100%!important;border-radius:22px!important;
+  padding:0 var(--af-s3u)!important;gap:6px!important;overflow:hidden;background:transparent!important;color:var(--af-fg2)!important
  }
+ html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar>button.af-voice{
+  background:transparent!important;color:var(--af-fg2)!important
+ }
+ html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar>button.af-voice[aria-pressed="true"]{
+  background:var(--af-selected)!important;color:var(--af-selectedInk)!important
+ }
+ html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar:not(:has(>:is(button.mod,button.modelToggle):not([hidden])))>button.af-voice{margin-inline-start:auto!important}
+ html body #view.b.brief .shell .af-mobile-home .mQuick.af-bar:not(:has(>:is(button.mod,button.modelToggle,button.af-voice):not([hidden])))>button.send{margin-inline-start:auto!important}
  html body #view.b.brief .shell .af-mobile-home .mod span{
   display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis
  }
@@ -6007,9 +6340,7 @@ html.desktop #root>.surface>nav:has([data-k=bots]){display:none}
 @media(max-width:620px) and (max-height:500px){
  html body #view.b.brief .shell .center:has(.af-mobile-home)>.mHello,
  html body #view.b.brief .workspace:has(.af-mobile-home)>.appTabs{display:none!important}
- html body #view.b.brief .shell .af-mobile-home textarea#draft{max-height:clamp(44px,calc(100dvh - 252px),96px)!important}
- html body #view.b.brief .shell .af-mobile-home .af-invoke{min-height:0}
- html body #view.b.brief .shell .af-mobile-home .af-invoke button[data-af-trigger]{min-height:40px!important}
+ html body #view.b.brief .shell .af-mobile-home textarea#draft{max-height:clamp(44px,calc(100dvh - 208px),96px)!important}
 }
 
 html body #root>.surface,html body #root>.surface>main,html body .desk-shell>main,html body #view .shell>main{min-width:0;min-height:0}
@@ -6066,25 +6397,20 @@ html body #root .workStrip button{white-space:nowrap}
  html body #root .dock{max-height:54dvh;margin-bottom:4px}
 }
 @container entry (max-width:220px){
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access{order:-1;flex:0 0 100%!important;width:100%!important}
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access span{display:inline!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden]))>.af-access:not([hidden]){order:-1;flex:0 0 100%!important;width:100%!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden]))>.af-access:not([hidden]) span{display:inline!important}
 }
 @container entry (max-width:490px){
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-invoke,
- html body #root .af-entry .af-bar:has(.af-fold-tools)>:is(.af-usage,.af-rule){display:none!important}
- html body #root .af-entry .af-bar .af-fold-tools{display:inline-flex!important;align-items:center;justify-content:center;flex:0 0 38px!important;min-width:38px!important;min-height:42px!important;padding:0!important}
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.modelToggle{flex:1 1 44px!important;min-width:40px!important;max-width:100%!important}
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access .af-v{display:none!important}
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access{flex:none!important}
- html body #root .af-entry .af-bar:has(.af-fold-tools){gap:2px!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden]))>:is(.af-usage,.af-rule){display:none!important}
+ html body #root .af-entry .af-bar .af-fold-tools:not([hidden]){display:inline-flex!important;align-items:center;justify-content:center;flex:0 0 38px!important;min-width:38px!important;min-height:42px!important;padding:0!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden]))>.modelToggle{flex:1 1 44px!important;min-width:40px!important;max-width:100%!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden]))>.af-access:not([hidden]) .af-v{display:none!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden]))>.af-access:not([hidden]){flex:none!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden])){gap:2px!important}
 }
 @container entry (max-width:334px){
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access span{display:none!important}
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access{width:40px!important;justify-content:center}
-}
-@container entry (max-width:220px){
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access{order:-1;flex:0 0 100%!important;width:100%!important}
- html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access span{display:inline!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden]))>.af-access:not([hidden]) span{display:none!important}
+ html body #root .af-entry .af-bar:has(.af-fold-tools:not([hidden]))>.af-access:not([hidden]){width:40px!important;justify-content:center}
 }
 `
 function mountMobileConversation(kind,platform,screenId,navigation,tablet){
@@ -6202,11 +6528,23 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
    else open()
   },'mh-report'))
  }
+ function isUnboundHomeTarget(el){
+  if(!el)return true
+  if(el.hidden||el.dataset.afHomeHiddenTarget==='1'||el.closest('[hidden],[data-af-home-hidden="1"]'))return true
+  const clean=el.textContent.replace(/[·・▾⌄›>]/g,' ').replace(/\s+/g,' ').trim()
+  if(!clean)return true
+  return /^(?:받는\s*곳\s*)?(?:프로젝트\s*(?:지정|선택|없음|고르기|추가)|전체(?:\s*프로젝트)?|모든\s*프로젝트|지정\s*안\s*함|선택\s*안\s*함|홈|글로벌|전체\s*범위|미지정)$/.test(clean)||/^받는\s*곳$/.test(clean)
+ }
  function header(box){
   const head=find('.surface>header,.workspace>header.bar,.app main>header.bar,.phone .head')
   if(!head)return
   head.classList.add('mh-head')
-  const project=find('[data-k="homeTo"]',box.closest('.dock')||box)||find('.af-home-context [data-do="chooseP"],.new .context [data-id="change"]')
+  const rawProject=find('[data-k="homeTo"]',box.closest('.dock')||box)||find('.af-home-context [data-do="chooseP"],.new .context [data-id="change"]')
+  const project=rawProject&&!isUnboundHomeTarget(rawProject)?rawProject:null
+  if(rawProject&&!project){
+   rawProject.dataset.mhHide=''
+   if(rawProject.closest('.space.context'))rawProject.closest('.space.context').dataset.mhHide=''
+  }
   const title=find(':scope>strong,:scope>b',head)
   let switcher=find('.mh-project',head)
   if(project&&title){
@@ -6549,13 +6887,13 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
   font-size:16px!important;line-height:24px!important;color:var(--mh-text)!important;outline:0!important}
  .mh-box>textarea::placeholder{color:var(--mh-muted)!important;opacity:1}
  .mh-box:focus-within{border-color:var(--af-ring)!important;box-shadow:inset 0 0 0 1px var(--af-ring)!important}
- .mh-box>.af-invoke,.mh-box .mh-bar>:not(.mh-add,.mh-model,.mh-go,.mh-pass),
- .mh-box .mh-pass>:not(.mh-model,.mh-go){display:none!important}
+ .mh-box .mh-bar>:not(.mh-add,.mh-model,.mh-voice,.mh-go,.mh-pass),
+ .mh-box .mh-pass>:not(.mh-model,.mh-voice,.mh-go){display:none!important}
  .mh-box .mh-bar{display:flex!important;flex-flow:row nowrap!important;align-items:center!important;justify-content:flex-start!important;
   gap:var(--mh-gap)!important;padding:0!important;margin:0!important;border:0!important;
   width:100%!important;min-width:0!important;max-width:100%!important;height:auto!important;min-height:0!important}
  .mh-box .mh-bar .mh-pass{display:contents!important}
- .mh-box .mh-bar :is(.mh-add,.mh-model,.mh-go){
+ .mh-box .mh-bar :is(.mh-add,.mh-model,.mh-voice,.mh-go):not([hidden]){
   display:inline-flex!important;align-items:center!important;justify-content:center!important;
   gap:6px!important;padding:0!important;margin:0!important;box-sizing:border-box!important;
   width:var(--mh-hit)!important;height:var(--mh-hit)!important;min-height:var(--mh-hit)!important;
@@ -6563,18 +6901,22 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
   border-radius:50%!important;box-shadow:none!important;border:0!important;
   background:var(--mh-tint)!important;color:var(--mh-text)!important;cursor:pointer;transition:background-color 160ms}
  .mh-box .mh-bar .mh-add{order:-1}
- .mh-box .mh-bar .mh-go{margin-inline-start:auto!important;order:4;background:var(--mh-accent)!important;color:var(--af-brandInk,#fff)!important}
- .mh-box .mh-bar .mh-go:is(.stop-circle,.btn-stop){width:auto!important;padding-inline:10px!important;border-radius:14px!important;background:var(--mh-tint)!important;color:var(--mh-text)!important;white-space:nowrap!important}
- .mh-box .mh-bar .mh-go:disabled{background:var(--mh-tint)!important;color:var(--mh-muted)!important;opacity:.65!important;cursor:default}
- .mh-box .mh-bar .mh-model{flex:0 1 auto!important;width:auto!important;max-width:100%!important;overflow:hidden!important;text-overflow:ellipsis!important;
+ .mh-box .mh-bar .mh-model{order:2;margin-inline-start:auto!important;flex:0 1 auto!important;width:auto!important;max-width:100%!important;overflow:hidden!important;text-overflow:ellipsis!important;
   border-radius:12px!important;background:transparent!important;padding:0 6px!important;font-size:14px!important;font-weight:550!important;white-space:nowrap!important}
+ .mh-box .mh-bar .mh-voice{order:3;background:transparent!important;color:var(--mh-muted)!important}
+ .mh-box .mh-bar .mh-voice[aria-pressed="true"]{background:var(--af-selected,var(--mh-tint))!important;color:var(--af-selectedInk,var(--mh-accent))!important}
+ .mh-box .mh-bar:not(:has(.mh-model:not([hidden]))) .mh-voice{margin-inline-start:auto!important}
+ .mh-box .mh-bar .mh-go{margin-inline-start:0!important;order:4;background:var(--mh-accent)!important;color:var(--af-brandInk,#fff)!important}
+ .mh-box .mh-bar:not(:has(:is(.mh-model,.mh-voice):not([hidden]))) .mh-go{margin-inline-start:auto!important}
+ .mh-box .mh-bar .mh-go:is(.stop-circle,.btn-stop,[data-action="composer-stop"]){width:auto!important;padding-inline:10px!important;border-radius:14px!important;background:var(--mh-tint)!important;color:var(--mh-text)!important;white-space:nowrap!important}
+ .mh-box .mh-bar .mh-go:disabled{background:var(--mh-tint)!important;color:var(--mh-muted)!important;opacity:.65!important;cursor:default}
  .mh-box .mh-model span{display:block!important;min-width:0!important;overflow:hidden!important;white-space:nowrap!important;text-overflow:ellipsis!important}
- .mh-box .mh-model :is(.af-options,em),.mh-box .mh-model:after,.mh-go .send-caption{display:none!important}
+ .mh-box .mh-model :is(.af-options,em),.mh-box .mh-model:after,.mh-go:not(.stop-circle,.btn-stop,[data-action="composer-stop"]) .send-caption,.mh-voice:not([aria-pressed="true"]) span:not([role="tooltip"]){display:none!important}
  .mh-box .mh-model svg{width:16px!important;height:16px!important;flex:none}
  html body .mh-box .mh-bar button.mh-model>svg:last-child{display:block!important;flex:none!important}
  .mh-box .mh-model img{vertical-align:middle;flex:none}
  .mh-box .mh-bar .mh-model#model{display:block!important;text-align:left!important}
- .mh-box :is(.mh-go,.mh-add) svg{width:20px!important;height:20px!important;flex:none}
+ .mh-box :is(.mh-go,.mh-add,.mh-voice) svg{width:20px!important;height:20px!important;flex:none}
  .mh-box :is(.fileRow,.af-files,.path-file,#extra){max-height:min(15dvh,100px)!important;overflow:auto!important;max-width:100%;overflow-wrap:anywhere}
  .mh-box .fileRow:empty{display:none!important}
  .mh-box .fileRow{display:flex;flex-wrap:wrap;gap:8px}
@@ -6719,7 +7061,7 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
   let group=create('div','mh-group')
   list.append(group)
   const dlg=sheet('입력 도구',origin,list)
-  const action=(icon,title,target,hint='')=>{
+  const action=(icon,title,target,hint='',disabled=false)=>{
    if(!target)return
    const b=button(title,glyph(icons[icon]),()=>{
     dlg.close('action')
@@ -6729,7 +7071,7 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
    })
    b.append(create('span','',title))
    if(hint)b.append(create('small','',hint))
-   b.disabled=!!target.disabled
+   b.disabled=disabled||!!target.disabled
    group.append(b)
   }
   function dispatch(key,value){
@@ -6747,9 +7089,11 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
     box.after(input);input.oncancel=()=>input.remove();input.click()
    })
   }
-  for(const [key,icon,title] of [['@','bot','봇 · 파일 멘션'],['/','skill','스킬 호출']]){
-   const trigger=local('[data-af-trigger="'+key+'"]')
-   if(trigger)action(icon,title,trigger,key)
+  if(typeof window.afOpenCandidates==='function'){
+   const blocked=!!(field.disabled||field.readOnly||local('.af-file:disabled'))
+   for(const [key,icon,title] of [['@','bot','봇 · 파일 멘션'],['/','skill','스킬 호출']]){
+    action(icon,title,()=>window.afOpenCandidates(field,key),key,blocked)
+   }
   }
   const mic=local('[data-act="mic"],[data-id="mic"],[data-action="toggle-voice"],[data-k="mic"],[aria-label="음성으로 입력"]')
   action('mic',mic?.getAttribute('aria-pressed')==='true'?'음성 입력 중지':'음성 입력',mic)
@@ -6765,7 +7109,7 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
   if(recipient&&!recipient.classList.contains('mh-model'))action('bot','답장할 봇',recipient,recipient.textContent.trim())
   const rights=local('.af-access')
   if(rights)action('shield','실행 권한',rights,rights.textContent.trim())
-  const select=isHome&&find('.af-home-context select#mode')
+  const select=isHome&&(find('select[data-af-home-perm-select="1"]',box)||find('.af-home-context select[data-af-home-perm-select="1"],.af-home-context select#mode')||find('.permission select,select#mode',box))
   if(select){
    const label=create('label','','파일 변경 권한')
    const mirror=select.cloneNode(true);mirror.removeAttribute('id');mirror.value=select.value
@@ -6804,6 +7148,8 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
   const bar=find('.af-bar',box)
   if(!bar)return
   const model=find('.modelToggle,.mod,[data-action="open-model"],[data-id="chooseModel"]',bar)||find('.af-recipient',bar)
+  const rawVoice=find('[data-act="mic"],[data-id="mic"],[data-k="mic"],[data-x="mic"],[data-do="mic"],[data-do="voice"],[data-action="toggle-voice"],[aria-label="음성으로 입력"],[aria-label="음성 입력"]',bar)
+  const voice=rawVoice&&!rawVoice.hidden?rawVoice:null
   const send=find('.send,.stop-circle,.btn-stop,[data-action="composer-stop"],[data-do="submit"]',bar)
   let add=find('.mh-add',bar)
   if(!add){
@@ -6822,7 +7168,7 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
     requestAnimationFrame(fit)
    }
   }
-  for(const [b,cls] of [[model,'mh-model'],[send,'mh-go']]){
+  for(const [b,cls] of [[model,'mh-model'],[voice,'mh-voice'],[send,'mh-go']]){
    if(!b)continue
    b.classList.add(cls)
    if(b.parentElement!==bar)b.parentElement.classList.add('mh-pass')
@@ -6830,7 +7176,7 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
   const disabled=field.disabled||field.readOnly||!!find('.af-file:disabled',bar)
   if(add.disabled!==disabled)add.disabled=disabled
   for(const b of box.querySelectorAll('.af-bar button,[hidden] button[data-k]')){
-   if(!b.matches('.mh-add,.mh-model,.mh-go,.af-file,.af-access,.af-fold-tools,.af-usage,.af-recipient,[data-af-trigger],[data-k="tools"],[data-k="homeTo"],[data-k="mic"],[data-act="mic"],[data-id="mic"],[data-action="toggle-voice"],[data-do="preview"],[data-do="plusMenu"],[data-act="context"]'))b.classList.add('mh-extra')
+   if(!b.matches('.mh-add,.mh-model,.mh-voice,.mh-go,.af-file,.af-voice,.af-access,.af-fold-tools,.af-usage,.af-recipient,[data-k="tools"],[data-k="homeTo"],[data-k="mic"],[data-act="mic"],[data-id="mic"],[data-action="toggle-voice"],[data-do="preview"],[data-do="plusMenu"],[data-act="context"]'))b.classList.add('mh-extra')
   }
   if(box.classList.contains('af-mobile-home')){
    const targets=find('.af-home-context')
