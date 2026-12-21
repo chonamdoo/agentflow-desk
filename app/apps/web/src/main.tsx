@@ -1,16 +1,16 @@
 import "@/lib/zod-jitless";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { AppErrorBoundary } from "@/components/common/app-error-boundary";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, createClient } from "@/lib/api";
+import { createAppQueryClient } from "@/lib/app-query-client";
 import { installClipboardFallback } from "@/lib/clipboard";
 import { notifyCopyFailed } from "@/lib/copy";
 import { syncDraftRevocation } from "@/lib/draft-revocation";
 import { platform } from "@/lib/platform";
-import { shouldRetryQuery } from "@/lib/query-retry";
 import { startRealtime } from "@/lib/realtime";
 import { router } from "@/router";
 import { applyLocale, useLocaleStore } from "@/stores/locale";
@@ -18,19 +18,7 @@ import { applyTheme, useThemeStore } from "@/stores/theme";
 import "./index.css";
 import "./touch-targets.css";
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 10_000,
-      refetchOnWindowFocus: false,
-      retry: shouldRetryQuery,
-    },
-    mutations: {
-      networkMode: "always",
-      retry: false,
-    },
-  },
-});
+const queryClient = createAppQueryClient();
 const client = createClient();
 
 applyTheme(useThemeStore.getState().preference);

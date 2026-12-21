@@ -16,6 +16,7 @@ import {
   startLoopbackProxy,
 } from "./support/loopback-proxy";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
+import { dwellUntilElapsed, withRealVisibilityBrowser } from "./support/tab-visibility";
 
 function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   mkdirSync(binDir, { recursive: true });
@@ -348,6 +349,7 @@ function trackPendingApprovalFetches(page: Page) {
   const inFlight = new Set<Request>();
   const approvalIdsSeen = new Set<string>();
   let responses = 0;
+  let lastResponseAt = 0;
 
   const onRequest = (req: Request) => {
     if (req.method() === "GET" && isPendingToolApprovalsUrl(req.url())) {
@@ -366,6 +368,7 @@ function trackPendingApprovalFetches(page: Page) {
       return;
     }
     responses += 1;
+    lastResponseAt = Date.now();
     void res
       .json()
       .then((body: { approvals?: ToolApprovalRow[] } | null) => {
@@ -384,6 +387,7 @@ function trackPendingApprovalFetches(page: Page) {
   return {
     responses: () => responses,
     inFlight: () => inFlight.size,
+    lastResponseAt: () => lastResponseAt,
     hasSeenApproval: (approvalId: string) => approvalIdsSeen.has(approvalId),
     stop: () => {
       page.off("request", onRequest);
@@ -1103,5 +1107,311 @@ test("replaying an exact duplicate approval frame keeps a single cue", async ({
         );
       }
     }
+  });
+});
+
+test("hidden tab return reconciles missed approval frames before and after 10s staleTime without repeating chime", async ({
+  request,
+}) => {
+  test.setTimeout(120_000);
+  await withRealVisibilityBrowser(async ({ browser, page, hide, reveal }) => {
+    await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
+      const sessionIds: string[] = [];
+      const pendingFetches = trackPendingApprovalFetches(page);
+      let serverHelloCount = 0;
+      let suppressApprovalWs = false;
+
+      const isToolApprovalWsFrame = (raw: string | Buffer) => {
+        const frame = parseWsFrame(raw);
+        if (frame?.type !== "events" || !Array.isArray(frame.events)) return false;
+        return frame.events.some(
+          (event) =>
+            typeof event?.type === "string" && event.type.startsWith("session.tool_approval."),
+        );
+      };
+
+      const readHiddenAttentionState = () =>
+        page.evaluate(() => {
+          const toasts = Array.from(document.querySelectorAll('[data-testid="attention-toast"]'));
+          const toastEl = toasts[0] ?? null;
+          const toastStyle = toastEl ? window.getComputedStyle(toastEl) : null;
+          const toastRect = toastEl ? toastEl.getBoundingClientRect() : null;
+          const toastVisible = Boolean(
+            toastEl &&
+              toastStyle &&
+              toastRect &&
+              toastStyle.display !== "none" &&
+              toastStyle.visibility !== "hidden" &&
+              Number.parseFloat(toastStyle.opacity) > 0 &&
+              toastRect.width > 0 &&
+              toastRect.height > 0,
+          );
+          const iconEl = document.querySelector('link[rel~="icon"]');
+          return {
+            toastCount: toasts.length,
+            toastVisible,
+            toastItemId: toastEl?.getAttribute("data-item-id") ?? null,
+            iconHref: iconEl?.getAttribute("href") ?? null,
+            iconAttention: iconEl?.getAttribute("data-attention") ?? null,
+          };
+        });
+
+      const returnAndAwaitRefetch = async () => {
+        const responsesBeforeReturn = pendingFetches.responses();
+        const lastResponseBeforeReturn = pendingFetches.lastResponseAt();
+        const returnedAt = await reveal();
+        await expect
+          .poll(
+            () =>
+              pendingFetches.responses() > responsesBeforeReturn && pendingFetches.inFlight() === 0,
+            { timeout: 15_000 },
+          )
+          .toBe(true);
+        return {
+          elapsedSinceLastPendingMs: returnedAt - lastResponseBeforeReturn,
+          returnedAt,
+        };
+      };
+
+      await page.routeWebSocket(/\/ws(\?|$)/, (socket) => {
+        const serverSocket = socket.connectToServer();
+        serverSocket.onMessage((message) => {
+          if (parseWsFrame(message)?.type === "hello") {
+            serverHelloCount += 1;
+          }
+          if (suppressApprovalWs && isToolApprovalWsFrame(message)) {
+            return;
+          }
+          socket.send(message);
+        });
+      });
+
+      try {
+        await openInbox(page, server);
+        await expect.poll(() => serverHelloCount, { timeout: 15_000 }).toBeGreaterThan(0);
+        await expect
+          .poll(() => pendingFetches.responses() > 0 && pendingFetches.inFlight() === 0, {
+            timeout: 15_000,
+          })
+          .toBe(true);
+
+        const isolatedRepoParent = join(server.home, "focus-isolated-repo");
+        mkdirSync(isolatedRepoParent, { recursive: true });
+        const isolatedRepo = makeTempRepo(isolatedRepoParent);
+        expect(isolatedRepo).not.toBe(server.repo);
+        const isolatedProject = await api<{ project?: { id: string }; id?: string }>(
+          request,
+          server,
+          "POST",
+          "/projects",
+          {
+            source: { type: "local", path: isolatedRepo },
+          },
+        );
+        const isolatedProjectId = isolatedProject.project?.id ?? isolatedProject.id ?? "";
+        expect(isolatedProjectId).not.toBe("");
+
+        const icon = page.locator('link[rel~="icon"]');
+        const toast = page.getByTestId("attention-toast");
+        await expect(icon).toHaveAttribute("href", "/favicon.svg");
+        await page.keyboard.press("Shift");
+
+        const first = await startApproval(
+          request,
+          server,
+          projectId,
+          "Resolve while tab is hidden before staleTime",
+          "focus-fast-stale",
+        );
+        sessionIds.push(first.sessionId);
+        const firstMarker = join(markerDir, "focus-fast-stale.marker");
+        expect(existsSync(firstMarker)).toBe(false);
+
+        await expect(toast).toHaveCount(1);
+        await expect(toast).toBeVisible();
+        await expect(toast).toHaveAttribute(
+          "data-item-id",
+          `tool-approval:${first.toolApproval.approvalId}`,
+        );
+        await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
+        await expect(icon).toHaveAttribute("data-attention", "waiting");
+        await expect(page).toHaveTitle("(1) AgentFlow");
+        await expect.poll(() => chimeNotes(page)).toBe(2);
+        await expect
+          .poll(
+            () =>
+              pendingFetches.hasSeenApproval(first.toolApproval.approvalId) &&
+              pendingFetches.inFlight() === 0,
+            { timeout: 15_000 },
+          )
+          .toBe(true);
+
+        const helloCountBeforeAway = serverHelloCount;
+        suppressApprovalWs = true;
+        await hide();
+
+        await approveTool(request, server, first.sessionId, first.toolApproval);
+        await expect.poll(() => existsSync(firstMarker), { timeout: 15_000 }).toBe(true);
+        await expect
+          .poll(
+            async () => {
+              const pending = await listPendingToolApprovals(request, server);
+              return pending.some((row) => row.approvalId === first.toolApproval.approvalId);
+            },
+            { timeout: 15_000 },
+          )
+          .toBe(false);
+
+        const staleBeforeFastReturn = await readHiddenAttentionState();
+        expect(staleBeforeFastReturn.toastCount).toBe(1);
+        expect(staleBeforeFastReturn.toastVisible).toBe(true);
+        expect(staleBeforeFastReturn.toastItemId).toBe(
+          `tool-approval:${first.toolApproval.approvalId}`,
+        );
+        expect(staleBeforeFastReturn.iconAttention).toBe("waiting");
+
+        const fastClearReturn = await returnAndAwaitRefetch();
+        expect(fastClearReturn.elapsedSinceLastPendingMs).toBeLessThan(10_000);
+        expect(serverHelloCount).toBe(helloCountBeforeAway);
+
+        await expect(toast).toHaveCount(0, { timeout: 15_000 });
+        await expect(icon).toHaveAttribute("href", "/favicon.svg", { timeout: 15_000 });
+        await expect(icon).not.toHaveAttribute("data-attention");
+        await expect(page).toHaveTitle("AgentFlow");
+        expect(await chimeNotes(page)).toBe(2);
+
+        await hide();
+
+        const second = await startApproval(
+          request,
+          server,
+          isolatedProjectId,
+          "Fresh approval created while tab is hidden",
+          "focus-fresh",
+          isolatedRepo,
+        );
+        sessionIds.push(second.sessionId);
+        const secondMarker = join(markerDir, "focus-fresh.marker");
+        expect(existsSync(secondMarker)).toBe(false);
+
+        const beforeFreshReturn = await readHiddenAttentionState();
+        expect(beforeFreshReturn.toastCount).toBe(0);
+        expect(beforeFreshReturn.iconHref).toBe("/favicon.svg");
+        expect(beforeFreshReturn.iconAttention).toBeNull();
+
+        const fastFreshReturn = await returnAndAwaitRefetch();
+        expect(fastFreshReturn.elapsedSinceLastPendingMs).toBeLessThan(10_000);
+        expect(serverHelloCount).toBe(helloCountBeforeAway);
+        await expect
+          .poll(() => pendingFetches.hasSeenApproval(second.toolApproval.approvalId), {
+            timeout: 15_000,
+          })
+          .toBe(true);
+
+        await expect(toast).toHaveCount(1);
+        await expect(toast).toBeVisible();
+        await expect(toast).toHaveAttribute(
+          "data-item-id",
+          `tool-approval:${second.toolApproval.approvalId}`,
+        );
+        await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/, { timeout: 15_000 });
+        await expect(icon).toHaveAttribute("data-attention", "waiting");
+        await expect(page).toHaveTitle("(1) AgentFlow");
+
+        const chimeAfterFreshReturn = await chimeNotes(page);
+        expect([2, 4]).toContain(chimeAfterFreshReturn);
+
+        await hide();
+        await returnAndAwaitRefetch();
+        expect(serverHelloCount).toBe(helloCountBeforeAway);
+        await expect(toast).toHaveCount(1);
+        await expect(icon).toHaveAttribute("href", /^data:image\/png;base64,/);
+        await expect(icon).toHaveAttribute("data-attention", "waiting");
+        await expect(page).toHaveTitle("(1) AgentFlow");
+        expect(await chimeNotes(page)).toBe(chimeAfterFreshReturn);
+
+        const unauthApiRes = await request.get(`${server.url}/api/tool-approvals?status=pending`);
+        expect(unauthApiRes.status()).toBe(401);
+        const unauthContext = await browser.newContext();
+        try {
+          const unauthPage = await unauthContext.newPage();
+          const unauthPendingFetches = trackPendingApprovalFetches(unauthPage);
+          try {
+            await unauthPage.goto(`${server.url}/inbox`, { waitUntil: "domcontentloaded" });
+            await expect(
+              unauthPage.getByRole("heading", { name: "AgentFlow is locked", exact: true }),
+            ).toBeVisible({ timeout: 15_000 });
+            expect(unauthPendingFetches.responses()).toBe(0);
+            await expect(unauthPage.getByTestId("attention-toast")).toHaveCount(0);
+            await expect(unauthPage.locator('link[rel~="icon"][data-attention]')).toHaveCount(0);
+            await expect(unauthPage).not.toHaveTitle(/^\(\d+\)/);
+          } finally {
+            unauthPendingFetches.stop();
+            await unauthPage.close().catch(() => undefined);
+          }
+        } finally {
+          await unauthContext.close().catch(() => undefined);
+        }
+
+        await reveal();
+        await expect.poll(() => pendingFetches.inFlight(), { timeout: 15_000 }).toBe(0);
+        await expect(toast).toHaveCount(1);
+        await expect(icon).toHaveAttribute("data-attention", "waiting");
+        await expect(page).toHaveTitle("(1) AgentFlow");
+        expect(await chimeNotes(page)).toBe(chimeAfterFreshReturn);
+
+        const hiddenForSlowAt = await hide();
+
+        await approveTool(request, server, second.sessionId, second.toolApproval);
+        await expect.poll(() => existsSync(secondMarker), { timeout: 15_000 }).toBe(true);
+        await expect
+          .poll(
+            async () => {
+              const pending = await listPendingToolApprovals(request, server);
+              return pending.some((row) => row.approvalId === second.toolApproval.approvalId);
+            },
+            { timeout: 15_000 },
+          )
+          .toBe(false);
+
+        const staleBeforeSlowReturn = await readHiddenAttentionState();
+        expect(staleBeforeSlowReturn.toastCount).toBe(1);
+        expect(staleBeforeSlowReturn.toastVisible).toBe(true);
+        expect(staleBeforeSlowReturn.toastItemId).toBe(
+          `tool-approval:${second.toolApproval.approvalId}`,
+        );
+        expect(staleBeforeSlowReturn.iconAttention).toBe("waiting");
+
+        await dwellUntilElapsed(Math.max(hiddenForSlowAt, pendingFetches.lastResponseAt()), 10_500);
+
+        const slowClearReturn = await returnAndAwaitRefetch();
+        expect(slowClearReturn.elapsedSinceLastPendingMs).toBeGreaterThan(10_000);
+        expect(slowClearReturn.returnedAt - hiddenForSlowAt).toBeGreaterThan(10_000);
+        expect(serverHelloCount).toBe(helloCountBeforeAway);
+
+        await expect(toast).toHaveCount(0, { timeout: 15_000 });
+        await expect(icon).toHaveAttribute("href", "/favicon.svg", { timeout: 15_000 });
+        await expect(icon).not.toHaveAttribute("data-attention");
+        await expect(page).toHaveTitle("AgentFlow");
+        const pending = await listPendingToolApprovals(request, server);
+        expect(
+          pending.some(
+            (row) =>
+              row.approvalId === first.toolApproval.approvalId ||
+              row.approvalId === second.toolApproval.approvalId,
+          ),
+        ).toBe(false);
+        expect(await chimeNotes(page)).toBe(chimeAfterFreshReturn);
+      } finally {
+        suppressApprovalWs = false;
+        pendingFetches.stop();
+        await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => undefined);
+        for (const id of sessionIds) {
+          await api(request, server, "POST", `/sessions/${encodeURIComponent(id)}/stop`, {}).catch(
+            () => undefined,
+          );
+        }
+      }
+    });
   });
 });

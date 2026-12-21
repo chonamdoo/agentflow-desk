@@ -4,20 +4,14 @@ import type {
   Snapshot,
   UiServerMessage,
 } from "@codeden/contracts";
-import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import {
-  createMemoryHistory,
-  createRootRoute,
-  createRouter,
-  RouterProvider,
-} from "@tanstack/react-router";
-import { act, render, screen, waitFor } from "@testing-library/react";
-import { type ReactElement, StrictMode } from "react";
+import { focusManager, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { act, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { Toaster, toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAttention } from "@/components/shell/use-attention";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import type { CodeDenClient } from "@/lib/api";
+import { APP_QUERY_STALE_TIME_MS, createAppQueryClient } from "@/lib/app-query-client";
 import { toolApprovalInboxId } from "@/lib/attention/blocking";
 import { chime } from "@/lib/attention/chime";
 import { platform } from "@/lib/platform";
@@ -30,7 +24,6 @@ const APPROVAL_TS = "2026-11-08T10:00:00.000Z";
 const APPROVAL_EXPIRES_TS = "2026-11-08T10:05:00.000Z";
 const VALID_ACTION_HASH = "a".repeat(64);
 const BADGED_FAVICON_URL = "data:image/png;base64,QkFER0U=";
-const APP_QUERY_STALE_TIME_MS = 10_000;
 
 const INITIAL_CONNECTION_STATE = {
   socket: "connecting" as const,
@@ -448,37 +441,6 @@ function AppQueryAttentionHarness({ onSiblingFetch }: { onSiblingFetch: () => vo
   );
 }
 
-function renderWithAppQueryClient(ui: ReactElement, client: CodeDenClient) {
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: {
-        staleTime: APP_QUERY_STALE_TIME_MS,
-        refetchOnWindowFocus: false,
-        retry: false,
-      },
-      mutations: {
-        networkMode: "always",
-        retry: false,
-      },
-    },
-  });
-  const result = render(
-    <ClientProvider client={client}>
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <RouterProvider
-            router={createRouter({
-              routeTree: createRootRoute({ component: () => ui }),
-              history: createMemoryHistory({ initialEntries: ["/"] }),
-            })}
-          />
-        </TooltipProvider>
-      </QueryClientProvider>
-    </ClientProvider>,
-  );
-  return { ...result, queryClient };
-}
-
 describe("useAttention account scope and auth transitions", () => {
   let initialTitle = "";
   let hadTitleElement = false;
@@ -875,9 +837,13 @@ describe("useAttention account scope and auth transitions", () => {
       hostInstanceId: "host-1",
     });
 
-    const { queryClient, unmount } = renderWithAppQueryClient(
-      <AppQueryAttentionHarness onSiblingFetch={siblingFetch} />,
+    const queryClient = createAppQueryClient();
+    const { queryClient: outerQueryClient, unmount } = renderWithClient(
+      <QueryClientProvider client={queryClient}>
+        <AppQueryAttentionHarness onSiblingFetch={siblingFetch} />
+      </QueryClientProvider>,
       realtime.client,
+      { withRouter: true },
     );
     const stopRealtime = startRealtime(realtime.client, queryClient);
 
@@ -1048,6 +1014,7 @@ describe("useAttention account scope and auth transitions", () => {
       stopRealtime();
       unmount();
       queryClient.clear();
+      outerQueryClient.clear();
     }
   });
 });
