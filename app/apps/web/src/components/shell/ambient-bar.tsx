@@ -437,6 +437,7 @@ function summarizeProviderQuotas(
       if (
         entry.state !== "available" ||
         entry.remainingPercent === null ||
+        (entry.validity !== undefined && entry.validity !== null && entry.validity !== "fresh") ||
         (entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now))
       )
         return [];

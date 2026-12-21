@@ -1,4 +1,5 @@
 import type { RateLimitsResponse, RateLimitWindow } from "@codeden/contracts";
+import type { MessageKey } from "@/lib/i18n";
 import { currentLimit } from "./format";
 
 type Entry = NonNullable<RateLimitsResponse["summary"]>["entries"][number];
@@ -14,6 +15,41 @@ export type Account = {
 
 export type Service = { displayName?: string; provider: string; accounts: Account[] };
 
+export function accountStatusKey(account: Account): MessageKey {
+  const entry = account.entry;
+  if (
+    account.signedOut ||
+    entry?.state === "needs_login" ||
+    entry?.unavailableReason === "auth_failed"
+  ) {
+    return "subscriptions.login";
+  }
+  if (entry?.state === "unmetered") return "subscriptions.unmetered";
+  if (
+    entry?.state === "expired" ||
+    entry?.state === "stale" ||
+    entry?.validity === "expired" ||
+    entry?.validity === "stale"
+  ) {
+    return "subscriptions.stale";
+  }
+  if (entry?.state === "manual_only" || entry?.unavailableReason === "manual_only") {
+    return "subscriptions.manualOnly";
+  }
+  if (entry?.unavailableReason === "not_supported") {
+    return "subscriptions.notSupported";
+  }
+  return "subscriptions.unknown";
+}
+
+export function hasRefreshableHostEntry(services: readonly Service[]): boolean {
+  return services.some((service) =>
+    service.accounts.some(
+      (account) => account.entry?.source === "host" && account.entry.state !== "unmetered",
+    ),
+  );
+}
+
 export function summaryServices(
   data: RateLimitsResponse,
   activeId: string | null | undefined,
@@ -25,24 +61,43 @@ export function summaryServices(
   for (const entry of data.summary?.entries ?? []) {
     const { provider, accountId, displayName } = entry;
     const service: Service = services.get(provider) ?? { provider, displayName, accounts: [] };
-    const expired = entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now);
+    const signedOut = entry.state === "needs_login" || entry.unavailableReason === "auth_failed";
+    const resetExpired = entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now);
+    const validityExpired = entry.validity === "expired" || entry.validity === "stale";
+    const validityUnavailable = entry.validity === "unavailable";
+    const expired = resetExpired || validityExpired;
     const windows =
-      entry.state === "available" && (!expired || scope === "periods")
+      entry.state === "available" &&
+      !signedOut &&
+      !validityExpired &&
+      !validityUnavailable &&
+      (!resetExpired || scope === "periods")
         ? data.windows.filter(
             (w) =>
               w.provider === provider &&
               w.accountId === accountId &&
-              (!expired || w.windowId !== entry.windowId) &&
+              (!resetExpired || w.windowId !== entry.windowId) &&
               currentLimit(w, now),
           )
         : [];
+    const normalizedEntry: Entry = signedOut
+      ? { ...entry, remainingPercent: null }
+      : expired
+        ? {
+            ...entry,
+            state: entry.validity === "stale" || entry.state === "stale" ? "stale" : "expired",
+            remainingPercent: null,
+          }
+        : validityUnavailable && entry.state === "available"
+          ? { ...entry, state: "unknown", remainingPercent: null }
+          : entry;
     const row: Account = {
       id: accountId,
       label: entry.accountLabel ?? (entry.source === "host" ? hostLabel : displayName),
       active: activeId === accountId,
-      signedOut: false,
+      signedOut,
       windows,
-      entry: expired ? { ...entry, state: "expired", remainingPercent: null } : entry,
+      entry: normalizedEntry,
     };
     if (row.active) service.accounts.unshift(row);
     else service.accounts.push(row);

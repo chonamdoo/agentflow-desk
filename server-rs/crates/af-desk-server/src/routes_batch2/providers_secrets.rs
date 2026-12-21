@@ -4283,13 +4283,23 @@ fn manual_refresh_required_response(
 
 fn build_default_legacy_probe_account(id: &str, legacy_provider: SupportedProvider) -> Value {
     let desc = legacy_provider.descriptor();
+    let now = now_iso();
     json!({
         "id": id,
         "providerKind": legacy_provider.id(),
         "label": format!("{} Default", desc.display_name),
         "authMode": "subscription_cli",
         "profileIsolation": "host_default",
+        "profileDir": Value::Null,
+        "vaultSecretRef": Value::Null,
+        "endpointUrl": Value::Null,
         "enabled": true,
+        "priority": 0_u32,
+        "defaultModel": Value::Null,
+        "defaultEffort": Value::Null,
+        "createdAt": &now,
+        "updatedAt": &now,
+        "archivedAt": Value::Null,
     })
 }
 

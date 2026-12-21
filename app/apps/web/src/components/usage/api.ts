@@ -3,6 +3,7 @@ import {
   ProjectSpend,
   RateLimitsResponse,
   SessionUsage,
+  type SetupStatus,
   type UsageBreakdownQuery,
   UsageBreakdownResponse,
   type UsageQuery,
@@ -10,10 +11,11 @@ import {
   type UsageSettings,
   UsageSettingsResponse,
 } from "@codeden/contracts";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
 import { providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
+import { setupKey } from "@/lib/queries";
 import { mockUsageApi } from "./mock-data";
 
 /** The `/api/usage` endpoints (§12.6). */
@@ -198,6 +200,34 @@ export function useRateLimits(enabled = true) {
     refetchInterval: (query) => refreshDelay(query.state.data),
     refetchIntervalInBackground: false,
     retry: false,
+  });
+}
+
+const hostRefreshInFlight = new WeakMap<QueryClient, Promise<SetupStatus>>();
+
+export function useRefreshHostRateLimits() {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => {
+      const existing = hostRefreshInFlight.get(queryClient);
+      if (existing) return existing;
+      const run = (async () => {
+        const next = await client.getSetupStatus({ refresh: true });
+        queryClient.setQueryData(setupKey, next);
+        await queryClient.refetchQueries(
+          { queryKey: usageKeys.limits, exact: true },
+          { throwOnError: true },
+        );
+        return next;
+      })().finally(() => {
+        if (hostRefreshInFlight.get(queryClient) === run) {
+          hostRefreshInFlight.delete(queryClient);
+        }
+      });
+      hostRefreshInFlight.set(queryClient, run);
+      return run;
+    },
   });
 }
 

@@ -8,8 +8,8 @@ use af_desk_db::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::provider_secrets_store::read_probes_map;
-use crate::providers::SupportedProvider;
+use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map};
+use crate::providers::{QuotaRefreshPolicy, SupportedProvider};
 
 #[derive(Serialize)]
 pub(super) struct Response {
@@ -77,6 +77,51 @@ fn entry(provider: &str, id: &str, label: Option<String>, source: &'static str) 
 
 fn passed(raw: &str, now: DateTime<Utc>) -> bool {
     !DateTime::parse_from_rfc3339(raw).is_ok_and(|at| at > now)
+}
+
+fn probe_signed_out(
+    probes: &BTreeMap<String, AccountProbeSnapshot>,
+    id: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    probes.get(id).is_some_and(|p| {
+        matches!(p.auth_state.as_str(), "needs_login" | "not_connected")
+            || p.login_expires_at
+                .as_deref()
+                .is_some_and(|v| passed(v, now))
+    })
+}
+
+fn host_probe_signed_out(
+    probes: &BTreeMap<String, AccountProbeSnapshot>,
+    provider: SupportedProvider,
+    default_id: &str,
+    host_id: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    probe_signed_out(probes, default_id, now)
+        || probe_signed_out(probes, host_id, now)
+        || provider
+            .descriptor()
+            .setup
+            .legacy_account_aliases
+            .iter()
+            .any(|alias| probe_signed_out(probes, alias, now))
+}
+
+fn subscription_unavailable_reason(
+    provider: Option<SupportedProvider>,
+    signed_out: bool,
+) -> &'static str {
+    if signed_out {
+        "auth_failed"
+    } else if provider
+        .is_some_and(|p| p.descriptor().quota_refresh == QuotaRefreshPolicy::ManualOnly)
+    {
+        "manual_only"
+    } else {
+        "not_supported"
+    }
 }
 
 fn apply(row: &mut Entry, w: &RateLimitWindowRecord, now: DateTime<Utc>) {
@@ -162,21 +207,12 @@ pub(super) fn response(
                 row.unavailable_reason = Some("not_supported");
             }
             "subscription_cli" => {
-                let signed_out = probes.get(id).is_some_and(|p| {
-                    matches!(p.auth_state.as_str(), "needs_login" | "not_connected")
-                        || p.login_expires_at
-                            .as_deref()
-                            .is_some_and(|v| passed(v, now))
-                });
-                if signed_out {
-                    row.unavailable_reason = Some("auth_failed");
-                } else {
-                    if SupportedProvider::from_id(provider).is_ok_and(|p| {
-                        p.descriptor().quota_refresh
-                            == crate::providers::QuotaRefreshPolicy::ManualOnly
-                    }) {
-                        row.unavailable_reason = Some("manual_only");
-                    }
+                let signed_out = probe_signed_out(&probes, id, now);
+                row.unavailable_reason = Some(subscription_unavailable_reason(
+                    SupportedProvider::from_id(provider).ok(),
+                    signed_out,
+                ));
+                if !signed_out {
                     index.insert((provider, id), entries.len());
                 }
             }
@@ -219,7 +255,10 @@ pub(super) fn response(
         {
             continue;
         }
-        entries.push(entry(provider_id, &default_id, None, "host"));
+        let mut row = entry(provider_id, &default_id, None, "host");
+        let signed_out = host_probe_signed_out(&probes, provider, &default_id, &host_id, now);
+        row.unavailable_reason = Some(subscription_unavailable_reason(Some(provider), signed_out));
+        entries.push(row);
     }
     Response {
         limits,
@@ -292,6 +331,110 @@ mod tests {
             "{ids:?}"
         );
         assert!(!ids.iter().any(|(id, _)| *id == "acc-codex-api"), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_summary_reports_manual_only_not_supported_auth_failed_and_expired() {
+        let dir =
+            std::env::temp_dir().join(format!("af-usage-summary-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let empty_limits = RateLimitsResponse {
+            windows: Vec::new(),
+            warn_percent: 85,
+            billing: BTreeMap::new(),
+        };
+        let providers = [
+            SupportedProvider::Claude,
+            SupportedProvider::Codex,
+            SupportedProvider::Agy,
+        ];
+
+        let cold = response(empty_limits, Vec::new(), &dir, &providers);
+        let find_entry = |res: &Response, id: &str| {
+            res.summary
+                .entries
+                .iter()
+                .find(|e| e.account_id == id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+        let agy_cold = find_entry(&cold, "default:agy");
+        assert_eq!(agy_cold.source, "host");
+        assert_eq!(agy_cold.state, "unknown");
+        assert_eq!(agy_cold.validity, "unavailable");
+        assert_eq!(agy_cold.unavailable_reason, Some("manual_only"));
+        let claude_cold = find_entry(&cold, "default:claude");
+        assert_eq!(claude_cold.source, "host");
+        assert_eq!(claude_cold.state, "unknown");
+        assert_eq!(claude_cold.unavailable_reason, Some("not_supported"));
+        let codex_cold = find_entry(&cold, "default:codex");
+        assert_eq!(codex_cold.source, "host");
+        assert_eq!(codex_cold.state, "unknown");
+        assert_eq!(codex_cold.unavailable_reason, Some("not_supported"));
+
+        let mut probes = BTreeMap::new();
+        probes.insert(
+            "legacy:agy".to_string(),
+            AccountProbeSnapshot::needs_login(
+                None,
+                Some("2020-01-01T00:00:00Z".to_string()),
+                "expired".to_string(),
+            ),
+        );
+        std::fs::write(
+            dir.join(crate::provider_secrets_store::PROBE_CACHE_FILE_NAME),
+            serde_json::to_string(&probes).expect("serialize probes"),
+        )
+        .expect("write probes");
+        let auth_failed = response(
+            RateLimitsResponse {
+                windows: Vec::new(),
+                warn_percent: 85,
+                billing: BTreeMap::new(),
+            },
+            Vec::new(),
+            &dir,
+            &providers,
+        );
+        let agy_auth = find_entry(&auth_failed, "default:agy");
+        assert_eq!(agy_auth.state, "unknown");
+        assert_eq!(agy_auth.unavailable_reason, Some("auth_failed"));
+        assert_eq!(
+            find_entry(&auth_failed, "default:claude").unavailable_reason,
+            Some("not_supported")
+        );
+
+        let _ =
+            std::fs::remove_file(dir.join(crate::provider_secrets_store::PROBE_CACHE_FILE_NAME));
+        let expired = response(
+            RateLimitsResponse {
+                windows: vec![RateLimitWindowRecord {
+                    account_id: "default:agy".to_string(),
+                    account_label: None,
+                    provider: "agy".to_string(),
+                    window_id: "weekly".to_string(),
+                    label: "weekly".to_string(),
+                    status: "expired".to_string(),
+                    used_percent: Some(37.0),
+                    used_percent_at: None,
+                    resets_at: Some("2020-01-01T00:00:00Z".to_string()),
+                    observed_at: "2026-12-06T00:00:00Z".to_string(),
+                    stale: false,
+                    session_id: None,
+                }],
+                warn_percent: 85,
+                billing: BTreeMap::new(),
+            },
+            Vec::new(),
+            &dir,
+            &providers,
+        );
+        let agy_expired = find_entry(&expired, "default:agy");
+        assert_eq!(agy_expired.source, "host");
+        assert_eq!(agy_expired.state, "expired");
+        assert_eq!(agy_expired.validity, "expired");
+        assert_eq!(agy_expired.unavailable_reason, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
