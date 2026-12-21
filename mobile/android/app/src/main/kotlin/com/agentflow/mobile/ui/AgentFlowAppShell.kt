@@ -107,6 +107,12 @@ import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
 import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
+import com.agentflow.mobile.viewmodel.AfParityViewModel
+import com.agentflow.mobile.viewmodel.BotParityViewModel
+import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.ui.screens.BotParitySection
+import com.agentflow.mobile.ui.screens.SessionCompactAction
+import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
@@ -160,6 +166,9 @@ fun AgentFlowAppShell(
     val schedulesViewModel: SchedulesViewModel = hiltViewModel()
     val appReleaseUpdateViewModel: AppReleaseUpdateViewModel = hiltViewModel()
     val personalAssistantViewModel: PersonalAssistantViewModel = hiltViewModel()
+    val botParityViewModel: BotParityViewModel = hiltViewModel()
+    val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
+    val afParityViewModel: AfParityViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -182,6 +191,8 @@ fun AgentFlowAppShell(
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
+    val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
+    val sessionParityState by sessionParityViewModel.state.collectAsStateWithLifecycle()
     val personalLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(personalLifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -751,6 +762,9 @@ fun AgentFlowAppShell(
                                 onOpenPairing = { dismiss(); push(AppDestination.Pairing) },
                             )
                         }
+                        LaunchedEffect(activeHost) {
+                            afParityViewModel.bind(activeHost)
+                        }
                         WorkspaceScreen(
                             onOpenDrawer = { drawer = it },
                             start = route.start,
@@ -778,6 +792,7 @@ fun AgentFlowAppShell(
                             } else {
                                 emptyMap()
                             },
+                            onAddProjectAf = afParityViewModel::addProjectAwait,
                         )
                     }
                 }
@@ -793,6 +808,9 @@ fun AgentFlowAppShell(
                             projectName = cachedMatch?.first?.name ?: key.projectName,
                             cachedSession = cachedMatch?.second,
                         )
+                    }
+                    LaunchedEffect(homeState.activeHost, key.sessionId) {
+                        sessionParityViewModel.bind(homeState.activeHost, key.sessionId)
                     }
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
@@ -844,6 +862,20 @@ fun AgentFlowAppShell(
                         recallActions = projectSessionViewModel.recallActions,
                         subagentActions = projectSessionViewModel.subagentActions,
                         onOpenExistingSession = openSession,
+                        compactAction = {
+                            SessionCompactAction(
+                                enabled = allowEdit && sessionSynced && !sessionOffline &&
+                                    snapshot?.estop?.active != true,
+                                isCompacting = sessionParityState.isCompacting,
+                                noticeMessage = sessionParityState.noticeMessage,
+                                errorMessage = sessionParityState.compactError,
+                                onCompact = {
+                                    sessionParityViewModel.compactSession {
+                                        projectSessionViewModel.refresh()
+                                    }
+                                },
+                            )
+                        },
                     )
                 }
                 entry<AppDestination.Bots> {
@@ -1113,8 +1145,12 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Approval> { key ->
+                    val approvalItem = snapshot?.approvals?.firstOrNull { it.approvalId == key.approvalId }
+                    LaunchedEffect(homeState.activeHost, approvalItem?.runId) {
+                        sessionParityViewModel.bind(homeState.activeHost, approvalItem?.runId)
+                    }
                     ApprovalScreen(
-                        item = snapshot?.approvals?.firstOrNull { it.approvalId == key.approvalId },
+                        item = approvalItem,
                         inbox = inboxState,
                         nowMs = nowMs,
                         dispatch = inboxViewModel::dispatch,
@@ -1124,6 +1160,21 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
                         onRetry = homeViewModel::refresh,
+                        toolApprovalsSlot = if (sessionParityState.toolApprovals.isNotEmpty() || sessionParityState.approvalsError != null) {
+                            {
+                                SessionToolApprovalsSection(
+                                    state = sessionParityState,
+                                    scope = actionScope,
+                                    nowMs = nowMs,
+                                    onRefresh = sessionParityViewModel::refreshToolApprovals,
+                                    onDecide = { approval, decision ->
+                                        sessionParityViewModel.decideToolApproval(approval, decision)
+                                    },
+                                )
+                            }
+                        } else {
+                            null
+                        },
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->
@@ -1254,6 +1305,9 @@ fun AgentFlowAppShell(
                             push(AppDestination.QaDetail(req.afRun, req.requestId, latestAttempt))
                         }
                     }
+                    LaunchedEffect(activeHost, key.botId) {
+                        botParityViewModel.bind(activeHost, key.botId)
+                    }
                     BotThreadScreen(
                         bot = bot,
                         live = botLiveState,
@@ -1301,6 +1355,25 @@ fun AgentFlowAppShell(
                         resumableSessions = recoveryState.sessions,
                         resumingSessionIds = recoveryState.resumingIds,
                         onResumeSession = sessionRecoveryViewModel::resume,
+                        botParitySlot = if (botParityState.botId == key.botId) {
+                            {
+                                BotParitySection(
+                                    state = botParityState,
+                                    onRefresh = botParityViewModel::refreshAll,
+                                    onOpenPage = botParityViewModel::openPageBundle,
+                                    onClosePage = botParityViewModel::closePageBundle,
+                                    onRevokePage = botParityViewModel::revokePage,
+                                    onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
+                                    onEditMemoryDraft = botParityViewModel::editMemoryDraft,
+                                    onSaveMemoryDraft = botParityViewModel::saveMemoryDraft,
+                                    onApproveMemory = botParityViewModel::approveMemoryProposal,
+                                    onForgetMemory = botParityViewModel::forgetMemory,
+                                    onToggleChecklistItem = botParityViewModel::toggleChecklistItem,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                     )
                 }
                 entry<AppDestination.Settings> { route ->
@@ -1356,6 +1429,7 @@ fun AgentFlowAppShell(
                         onLoadAccountFailover = settingsViewModel::loadAccountFailover,
                         onSelectConversationAccount = settingsViewModel::selectConversationAccount,
                         projects = snapshot?.projects.orEmpty(),
+                        afParityViewModel = afParityViewModel,
                     )
                 }
                 entry<AppDestination.Reference> { key ->

@@ -1,0 +1,209 @@
+package com.agentflow.mobile.core.network.api
+
+import com.agentflow.mobile.core.network.dto.BotPageBundleResponseDto
+import com.agentflow.mobile.core.network.dto.BotPageRevokeResponseDto
+import com.agentflow.mobile.core.network.dto.BotPagesResponseDto
+import com.agentflow.mobile.core.network.dto.ChecklistPatchRequestDto
+import com.agentflow.mobile.core.network.dto.ChecklistResponseDto
+import com.agentflow.mobile.core.network.dto.CompactReceiptDto
+import com.agentflow.mobile.core.network.dto.DashboardConfirmReceiptDto
+import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
+import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
+import com.agentflow.mobile.core.network.dto.DashboardDecisionsResponseDto
+import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
+import com.agentflow.mobile.core.network.dto.DashboardResponseDto
+import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.MemoryApproveRequestDto
+import com.agentflow.mobile.core.network.dto.MemoryCreateRequestDto
+import com.agentflow.mobile.core.network.dto.MemoryForgetReceiptDto
+import com.agentflow.mobile.core.network.dto.MemoryListResponseDto
+import com.agentflow.mobile.core.network.dto.MemoryReceiptDto
+import com.agentflow.mobile.core.network.dto.MemoryUpdateRequestDto
+import com.agentflow.mobile.core.network.dto.ProjectAddReceiptDto
+import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
+import com.agentflow.mobile.core.network.dto.ReviewFloorReceiptDto
+import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
+import com.agentflow.mobile.core.network.dto.SessionToolApprovalsListDto
+import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
+import com.agentflow.mobile.core.network.dto.ToneResponseDto
+import com.agentflow.mobile.core.network.dto.ToolDecisionRequestDto
+import com.agentflow.mobile.core.network.dto.ToolDecisionResponseDto
+import com.agentflow.mobile.core.network.interceptor.HostBinding
+import kotlinx.serialization.json.JsonObject
+import retrofit2.Response
+import retrofit2.http.Body
+import retrofit2.http.DELETE
+import retrofit2.http.GET
+import retrofit2.http.PATCH
+import retrofit2.http.POST
+import retrofit2.http.PUT
+import retrofit2.http.Path
+import retrofit2.http.Query
+import retrofit2.http.Tag
+
+interface BotParityApi {
+    @GET("/api/snapshot")
+    suspend fun snapshot(@Tag host: HostBinding): Response<SnapshotResponseDto>
+
+    @GET("/api/bots/{id}/tone")
+    suspend fun tone(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+    ): Response<ToneResponseDto>
+
+    @PUT("/api/bots/{id}/tone")
+    suspend fun putTone(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: JsonObject,
+    ): Response<JsonObject>
+
+    @DELETE("/api/bots/{id}/tone")
+    suspend fun deleteTone(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+    ): Response<JsonObject>
+
+    @GET("/api/bots/{id}/pages")
+    suspend fun pages(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+    ): Response<BotPagesResponseDto>
+
+    @GET("/api/bots/{id}/pages/{pageId}/bundle")
+    suspend fun bundle(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Path("pageId") pageId: String,
+    ): Response<BotPageBundleResponseDto>
+
+    @POST("/api/bots/{id}/pages/{pageId}/revoke")
+    suspend fun revokePage(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Path("pageId") pageId: String,
+        @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<BotPageRevokeResponseDto>
+
+    @GET("/api/bots/{id}/result-checklists/{blockId}")
+    suspend fun checklist(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Path("blockId") blockId: String,
+    ): Response<ChecklistResponseDto>
+
+    @PATCH("/api/bots/{id}/result-checklists/{blockId}/items/{itemId}")
+    suspend fun setChecked(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Path("blockId") blockId: String,
+        @Path("itemId") itemId: String,
+        @Body request: ChecklistPatchRequestDto,
+    ): Response<ChecklistResponseDto>
+
+    @GET("/api/bots/{id}/dashboard")
+    suspend fun dashboard(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+    ): Response<DashboardResponseDto>
+
+    @POST("/api/bots/{id}/dashboard/preview")
+    suspend fun previewDashboard(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: DashboardPreviewRequestDto,
+    ): Response<DashboardResponseDto>
+
+    @POST("/api/bots/{id}/dashboard/confirm")
+    suspend fun confirmDashboard(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: DashboardConfirmRequestDto,
+    ): Response<DashboardConfirmReceiptDto>
+
+    @POST("/api/bots/{id}/dashboard/decisions")
+    suspend fun updateDecisions(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: DashboardDecisionsRequestDto,
+    ): Response<DashboardDecisionsResponseDto>
+
+    @GET("/api/bots/{id}/memory")
+    suspend fun memory(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Query("includeInactive") includeInactive: Boolean,
+    ): Response<MemoryListResponseDto>
+
+    @POST("/api/bots/{id}/memory")
+    suspend fun createMemory(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: MemoryCreateRequestDto,
+    ): Response<MemoryReceiptDto>
+
+    @PATCH("/api/bots/{id}/memory/{noteId}")
+    suspend fun updateMemory(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Path("noteId") noteId: String,
+        @Body request: MemoryUpdateRequestDto,
+    ): Response<MemoryReceiptDto>
+
+    @POST("/api/bots/{id}/memory/{noteId}/approve")
+    suspend fun approveMemory(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Path("noteId") noteId: String,
+        @Body request: MemoryApproveRequestDto,
+    ): Response<MemoryReceiptDto>
+
+    @DELETE("/api/bots/{id}/memory/{noteId}")
+    suspend fun forgetMemory(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Path("noteId") noteId: String,
+        @Query("expectedRev") expectedRev: Long,
+    ): Response<MemoryForgetReceiptDto>
+
+    @POST("/api/sessions/{sessionId}/compact")
+    suspend fun compactSession(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<CompactReceiptDto>
+
+    @GET("/api/sessions/{sessionId}/tool-approvals")
+    suspend fun toolApprovals(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Query("status") status: String? = null,
+    ): Response<SessionToolApprovalsListDto>
+
+    @POST("/api/sessions/{sessionId}/tool-approvals/{approvalId}/decision")
+    suspend fun decideToolApproval(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Path("approvalId") approvalId: String,
+        @Body request: ToolDecisionRequestDto,
+    ): Response<ToolDecisionResponseDto>
+
+    @GET("/api/af/review/status")
+    suspend fun reviewStatus(
+        @Tag host: HostBinding,
+        @Query("projectId") projectId: String,
+        @Query("refresh") refresh: Int? = null,
+    ): Response<JsonObject>
+
+    @POST("/api/af/review/floor")
+    suspend fun setReviewFloor(
+        @Tag host: HostBinding,
+        @Body request: ReviewFloorRequestDto,
+    ): Response<ReviewFloorReceiptDto>
+
+    @POST("/api/af/project-add")
+    suspend fun projectAdd(
+        @Tag host: HostBinding,
+        @Body request: ProjectAddRequestDto,
+    ): Response<ProjectAddReceiptDto>
+}

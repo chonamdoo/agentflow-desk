@@ -138,6 +138,7 @@ fun ProjectSessionScreen(
     recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(),
     subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
+    compactAction: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -241,6 +242,7 @@ fun ProjectSessionScreen(
                             onClick = recallActions.onOpenSearchSheet,
                             modifier = Modifier.testTag("project-session-recall-search-button"),
                         )
+                        compactAction?.invoke()
                     }
                 }
             }

@@ -388,6 +388,7 @@ fun ApprovalScreen(
     hostMode: HostMode = HostMode.NORMAL,
     readStateOverride: ApprovalScreenReadState? = null,
     onRetry: (() -> Unit)? = null,
+    toolApprovalsSlot: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val effectiveReadState = readStateOverride ?: inbox.readState
@@ -480,6 +481,11 @@ fun ApprovalScreen(
                 estopActive = estopActive,
                 hostMode = hostMode,
             )
+        }
+        if (toolApprovalsSlot != null) {
+            item {
+                toolApprovalsSlot()
+            }
         }
         item {
             CollapsibleDiagnosticsCard(

@@ -1,0 +1,154 @@
+package com.agentflow.mobile.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ParityPermissionPolicy
+import com.agentflow.mobile.core.model.SessionToolApproval
+import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
+import com.agentflow.mobile.viewmodel.SessionParityUiState
+
+@Composable
+fun SessionCompactAction(
+    enabled: Boolean,
+    isCompacting: Boolean,
+    noticeMessage: String?,
+    errorMessage: String?,
+    onCompact: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var confirming by remember { mutableStateOf(false) }
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
+        SecondaryActionButton(
+            label = if (isCompacting) "세션 압축 중" else "세션 압축",
+            onClick = { confirming = true },
+            enabled = enabled && !isCompacting,
+            modifier = Modifier.testTag("project-session-compact-button"),
+        )
+        noticeMessage?.let { msg ->
+            NoticeBox("세션 압축 완료", msg, emphasized = false)
+        }
+        errorMessage?.let { err ->
+            NoticeBox("세션 압축 실패", err, tone = NoticeTone.DANGER)
+        }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("이 세션을 압축할까요?") },
+            text = {
+                Text("실행 중이거나 대기 중인 턴을 중단하고 재개 토큰을 제거합니다. 진행 중인 작업이 있을 수 있습니다.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = false
+                    onCompact()
+                }) { Text("압축 실행") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirming = false }) { Text("취소") }
+            },
+        )
+    }
+}
+
+@Composable
+fun SessionToolApprovalsSection(
+    state: SessionParityUiState,
+    scope: String,
+    nowMs: Long,
+    onRefresh: () -> Unit,
+    onDecide: (SessionToolApproval, String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    Column(
+        modifier = modifier.fillMaxWidth().testTag("session-tool-approvals-section"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SectionLabel("세션 도구 승인")
+            TextButton(onClick = onRefresh, enabled = !state.loadingApprovals) {
+                Text(if (state.loadingApprovals) "불러오는 중" else "새로고침")
+            }
+        }
+        state.noticeMessage?.let { msg ->
+            NoticeBox("처리 결과", msg, emphasized = false)
+        }
+        state.approvalsError?.let { err ->
+            NoticeBox("도구 승인 알림", err, tone = NoticeTone.DANGER)
+        }
+        if (state.toolApprovals.isEmpty()) {
+            Text("대기 중인 도구 승인이 없습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            return@Column
+        }
+        state.toolApprovals.forEach { approval ->
+            val busy = approval.approvalId in state.busyApprovalIds
+            val canApprove = ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
+            val canDeny = ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
+            val tone = when (approval.riskLevel) {
+                ToolApprovalRiskLevel.LOW -> StatusTone.DONE
+                ToolApprovalRiskLevel.MEDIUM -> StatusTone.NEEDS
+                ToolApprovalRiskLevel.HIGH,
+                ToolApprovalRiskLevel.CRITICAL,
+                ToolApprovalRiskLevel.UNKNOWN,
+                -> StatusTone.FAILED
+            }
+            DsCard(Modifier.testTag("tool-approval-${approval.approvalId}")) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(approval.toolName, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                    StatusPill("위험: ${approval.riskLevel.wire}", tone)
+                }
+                KeyValueRow("제공자", approval.provider)
+                if (!canApprove) {
+                    Text(
+                        "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    PrimaryActionButton(
+                        label = "승인",
+                        onClick = { onDecide(approval, "approve") },
+                        enabled = canApprove && !busy,
+                    )
+                    SecondaryActionButton(
+                        label = "거절",
+                        onClick = { onDecide(approval, "deny") },
+                        enabled = canDeny && !busy,
+                    )
+                }
+            }
+        }
+    }
+}
