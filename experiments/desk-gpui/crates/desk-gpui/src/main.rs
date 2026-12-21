@@ -12913,6 +12913,7 @@ impl DeskApp {
                 serial,
                 result,
                 forbidden,
+                patch_receipt,
             } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     let mapped = result.map_err(|msg| {
@@ -12925,42 +12926,48 @@ impl DeskApp {
                             desk_protocol::DeskError::Protocol(msg)
                         }
                     });
-                    pane.memory_panel.apply_list(&bot_id, serial, mapped);
+                    pane.memory_panel.apply_list_with_receipt(
+                        &bot_id,
+                        serial,
+                        mapped,
+                        patch_receipt,
+                    );
                     cx.notify();
                 });
             }
             BackendMsg::BotMemoryMutationFailed {
                 bot_id,
+                serial,
+                edit_note_id,
                 conflict_code,
                 forbidden,
                 message,
             } => {
                 let mut refetch_serial = None;
                 self.bots_pane.update(cx, |pane, cx| {
-                    if pane.memory_panel.bot_id.as_deref() == Some(bot_id.as_str()) {
-                        let err = if let Some(code) = conflict_code {
-                            desk_protocol::DeskError::HttpStatus {
-                                status: 409,
-                                message: serde_json::json!({ "error": { "code": code } })
-                                    .to_string(),
-                            }
-                        } else if forbidden {
-                            desk_protocol::DeskError::HttpStatus {
-                                status: 403,
-                                message,
-                            }
-                        } else {
-                            desk_protocol::DeskError::Protocol(message)
-                        };
-                        pane.memory_panel.apply_mutation_error(&err);
-                        if pane.memory_panel.conflict_needs_refetch {
-                            refetch_serial = Some(pane.memory_panel.begin_load(bot_id.clone()));
+                    let err = if let Some(code) = conflict_code {
+                        desk_protocol::DeskError::HttpStatus {
+                            status: 409,
+                            message: serde_json::json!({ "error": { "code": code } }).to_string(),
                         }
-                        cx.notify();
-                    }
+                    } else if forbidden {
+                        desk_protocol::DeskError::HttpStatus {
+                            status: 403,
+                            message,
+                        }
+                    } else {
+                        desk_protocol::DeskError::Protocol(message)
+                    };
+                    refetch_serial = pane.memory_panel.apply_mutation_error_scoped(
+                        &bot_id,
+                        serial,
+                        edit_note_id.as_deref(),
+                        &err,
+                    );
+                    cx.notify();
                 });
-                if let Some(serial) = refetch_serial {
-                    self.backend.load_bot_memory(bot_id, true, serial);
+                if let Some(next_serial) = refetch_serial {
+                    self.backend.load_bot_memory(bot_id, true, next_serial);
                 }
             }
             BackendMsg::ProjectMaterialsLoaded {

@@ -550,6 +550,44 @@ impl BotsPane {
                             cx.notify();
                         })),
                     );
+                if let Some(pending_note) = self.memory_panel.pending_conflict_note().cloned() {
+                    let pending_rev = pending_note.rev;
+                    mem_card = mem_card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1_5U))
+                            .p(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(p.s2))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(p.fg))
+                                    .child(format!(
+                                        "최신 내용(r{pending_rev}): {} — {}",
+                                        pending_note.title, pending_note.body
+                                    )),
+                            )
+                            .child(
+                                page_button(
+                                    "mem-confirm-conflict-rev",
+                                    format!("최신 버전(r{pending_rev}) 기준으로 초안 유지"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let Some(bot) = this.selected_bot_id().map(str::to_owned)
+                                        {
+                                            this.memory_panel
+                                                .confirm_conflict_revision(&bot, pending_rev);
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    );
+                }
                 let can_save_mem = self.memory_panel.can_save_draft();
                 let mut mem_ops = render_wrap_row().w_auto().max_w_full();
                 if can_save_mem {
@@ -562,43 +600,41 @@ impl BotsPane {
                                 ) else {
                                     return;
                                 };
-                                let payload = if let Some(rev) =
-                                    this.memory_panel.editing_expected_rev
-                                {
-                                    match crate::parity_panels::build_memory_patch_payload(
-                                        rev,
-                                        &this.memory_panel.draft_title,
-                                        &this.memory_panel.draft_body,
-                                        this.memory_panel.editing_note_meta.as_ref(),
-                                    ) {
-                                        Ok(v) => v,
-                                        Err(msg) => {
-                                            this.memory_panel.conflict_notice =
-                                                Some(msg.to_string());
-                                            cx.notify();
-                                            return;
-                                        }
+                                match this.memory_panel.prepare_save_draft(&bot) {
+                                    Ok((note_id, payload, serial)) => {
+                                        cb(bot, note_id, payload, serial);
                                     }
-                                } else {
-                                    let title = if this.memory_panel.draft_title.trim().is_empty() {
-                                        "새 기억".to_string()
-                                    } else {
-                                        this.memory_panel.draft_title.clone()
-                                    };
-                                    serde_json::json!({
-                                        "title": title,
-                                        "body": this.memory_panel.draft_body.clone(),
-                                        "pinned": false,
-                                        "priority": 0,
-                                    })
-                                };
-                                let note_id = this.memory_panel.editing_note_id.clone();
-                                let serial = this.memory_panel.begin_load(bot.clone());
-                                cb(bot, note_id, payload, serial);
+                                    Err(msg) => {
+                                        this.memory_panel.conflict_notice = Some(msg.to_string());
+                                    }
+                                }
                                 cx.notify();
                             }),
                         ));
-                } else {
+                } else if matches!(
+                    self.memory_panel.edit_sync,
+                    crate::parity_panels::MemoryEditSync::Unavailable
+                ) {
+                    mem_ops = mem_ops.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(p.fg3))
+                            .child("편집하던 기억이 삭제되었거나 비활성 상태입니다. 초안은 유지되며 저장할 수 없습니다."),
+                    );
+                } else if matches!(
+                    self.memory_panel.edit_sync,
+                    crate::parity_panels::MemoryEditSync::PendingConflict { .. }
+                ) {
+                    mem_ops = mem_ops.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(p.fg3))
+                            .child("최신 버전을 확인한 뒤 다시 저장할 수 있습니다."),
+                    );
+                } else if matches!(
+                    self.memory_panel.edit_sync,
+                    crate::parity_panels::MemoryEditSync::Idle
+                ) {
                     mem_ops = mem_ops.child(
                         div()
                             .text_size(px(type_scale::XS2))

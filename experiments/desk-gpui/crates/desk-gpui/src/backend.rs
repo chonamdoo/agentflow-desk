@@ -830,9 +830,12 @@ pub enum BackendMsg {
         serial: u64,
         result: Result<desk_protocol::parity::BotMemoryListView, String>,
         forbidden: bool,
+        patch_receipt: Option<desk_protocol::parity::BotMemoryNoteView>,
     },
     BotMemoryMutationFailed {
         bot_id: String,
+        serial: u64,
+        edit_note_id: Option<String>,
         conflict_code: Option<String>,
         forbidden: bool,
         message: String,
@@ -7536,6 +7539,7 @@ impl BackendController {
                     serial,
                     result,
                     forbidden,
+                    patch_receipt: None,
                 })
                 .await;
         });
@@ -7704,6 +7708,8 @@ impl BackendController {
                 let _ = tx
                     .send(BackendMsg::BotMemoryMutationFailed {
                         bot_id,
+                        serial,
+                        edit_note_id: note_id,
                         conflict_code: None,
                         forbidden: false,
                         message: "Desk 서버에 연결되지 않았습니다.".to_string(),
@@ -7711,12 +7717,14 @@ impl BackendController {
                     .await;
                 return;
             };
-            let res = match note_id {
-                Some(nid) => client.update_bot_memory(&bot_id, &nid, &payload).await,
+            let is_edit = note_id.is_some();
+            let res = match &note_id {
+                Some(nid) => client.update_bot_memory(&bot_id, nid, &payload).await,
                 None => client.create_bot_memory(&bot_id, &payload).await,
             };
             match res {
-                Ok(_) => {
+                Ok(receipt) => {
+                    let patch_receipt = is_edit.then_some(receipt.note);
                     let (list_res, forbidden) = match client.list_bot_memory(&bot_id, true).await {
                         Ok(list) => (Ok(list), false),
                         Err(err) => (Err(err.to_string()), err.is_forbidden()),
@@ -7727,6 +7735,7 @@ impl BackendController {
                             serial,
                             result: list_res,
                             forbidden,
+                            patch_receipt,
                         })
                         .await;
                 }
@@ -7734,6 +7743,8 @@ impl BackendController {
                     let _ = tx
                         .send(BackendMsg::BotMemoryMutationFailed {
                             bot_id,
+                            serial,
+                            edit_note_id: note_id,
                             conflict_code: desk_protocol::parity::extract_memory_conflict_code(
                                 &err,
                             ),
@@ -7761,6 +7772,8 @@ impl BackendController {
                 let _ = tx
                     .send(BackendMsg::BotMemoryMutationFailed {
                         bot_id,
+                        serial,
+                        edit_note_id: None,
                         conflict_code: None,
                         forbidden: false,
                         message: "Desk 서버에 연결되지 않았습니다.".to_string(),
@@ -7791,6 +7804,8 @@ impl BackendController {
                     let _ = tx
                         .send(BackendMsg::BotMemoryMutationFailed {
                             bot_id,
+                            serial,
+                            edit_note_id: None,
                             conflict_code: None,
                             forbidden: false,
                             message: format!("지원하지 않는 기억 작업입니다: {action}"),
@@ -7811,6 +7826,7 @@ impl BackendController {
                             serial,
                             result: list_res,
                             forbidden,
+                            patch_receipt: None,
                         })
                         .await;
                 }
@@ -7818,6 +7834,8 @@ impl BackendController {
                     let _ = tx
                         .send(BackendMsg::BotMemoryMutationFailed {
                             bot_id,
+                            serial,
+                            edit_note_id: None,
                             conflict_code: desk_protocol::parity::extract_memory_conflict_code(
                                 &err,
                             ),

@@ -41,6 +41,25 @@ pub struct MemoryNotePatchMeta {
     pub source_ref: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MemoryEditSync {
+    #[default]
+    Idle,
+    Saving {
+        serial: u64,
+        note_id: String,
+        expected_rev: i64,
+    },
+    RefetchingConflict {
+        serial: u64,
+        note_id: String,
+    },
+    PendingConflict {
+        pending_conflict_rev: i64,
+    },
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryDraftField {
     Title,
@@ -212,8 +231,8 @@ pub struct BotMemoryPanelState {
     pub editing_expected_rev: Option<i64>,
     pub editing_note_meta: Option<MemoryNotePatchMeta>,
     pub conflict_notice: Option<String>,
-    pub conflict_needs_refetch: bool,
-    pub preserving_conflict_notice_on_refetch: bool,
+    pub non_edit_notice_pending: bool,
+    pub edit_sync: MemoryEditSync,
 }
 
 impl BotMemoryPanelState {
@@ -221,7 +240,7 @@ impl BotMemoryPanelState {
         self.bot_id = None;
         self.notes.clear();
         self.clear_draft();
-        self.preserving_conflict_notice_on_refetch = false;
+        self.non_edit_notice_pending = false;
         self.state = ParityLoadState::Idle;
     }
 
@@ -229,7 +248,7 @@ impl BotMemoryPanelState {
         if self.bot_id.as_deref() != Some(bot_id.as_str()) {
             self.notes.clear();
             self.clear_draft();
-            self.preserving_conflict_notice_on_refetch = false;
+            self.non_edit_notice_pending = false;
         }
         self.serial = self.serial.wrapping_add(1);
         self.bot_id = Some(bot_id);
@@ -237,17 +256,73 @@ impl BotMemoryPanelState {
         self.serial
     }
 
-    pub fn apply_list(
+    pub fn begin_conflict_refetch(&mut self, bot_id: String, note_id: String) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        self.bot_id = Some(bot_id);
+        self.edit_sync = MemoryEditSync::RefetchingConflict {
+            serial: self.serial,
+            note_id,
+        };
+        self.state = ParityLoadState::Loading;
+        self.serial
+    }
+
+    pub fn apply_list_with_receipt(
         &mut self,
         bot_id: &str,
         serial: u64,
         result: Result<BotMemoryListView, DeskError>,
+        patch_receipt: Option<BotMemoryNoteView>,
     ) {
         if self.bot_id.as_deref() != Some(bot_id) || self.serial != serial {
             return;
         }
-        self.conflict_needs_refetch = false;
-        let keep_notice = std::mem::take(&mut self.preserving_conflict_notice_on_refetch);
+        let matching_save = match &self.edit_sync {
+            MemoryEditSync::Saving {
+                serial: save_serial,
+                note_id,
+                ..
+            } if *save_serial == serial && self.editing_note_id.as_deref() == Some(note_id) => {
+                Some(note_id.clone())
+            }
+            _ => None,
+        };
+        let matching_conflict_refetch = match &self.edit_sync {
+            MemoryEditSync::RefetchingConflict {
+                serial: refetch_serial,
+                note_id,
+            } if *refetch_serial == serial && self.editing_note_id.as_deref() == Some(note_id) => {
+                Some(note_id.clone())
+            }
+            _ => None,
+        };
+        let keep_non_edit_notice = std::mem::take(&mut self.non_edit_notice_pending);
+
+        if let Some(ref saved_id) = matching_save {
+            if let Some(receipt) = patch_receipt
+                && receipt.bot_id == bot_id
+                && receipt.note_id == *saved_id
+            {
+                self.editing_expected_rev = Some(receipt.rev);
+                self.editing_note_meta = Some(MemoryNotePatchMeta {
+                    original_title: receipt.title,
+                    original_body: receipt.body,
+                    pinned: receipt.pinned,
+                    priority: receipt.priority,
+                    expires_at: receipt.expires_at,
+                    scope_ref: receipt.scope_ref,
+                    source_ref: receipt.source_ref,
+                });
+                self.edit_sync = MemoryEditSync::Idle;
+                self.conflict_notice = None;
+            } else {
+                self.edit_sync = MemoryEditSync::Idle;
+                self.conflict_notice = Some(
+                    "저장 응답을 확인하지 못했습니다. 목록을 새로고침해 확인하세요.".to_string(),
+                );
+            }
+        }
+
         match result {
             Ok(list) => {
                 self.state = if list.notes.is_empty() {
@@ -256,62 +331,202 @@ impl BotMemoryPanelState {
                     ParityLoadState::Ready
                 };
                 self.notes = list.notes;
-                if let Some(editing_id) = self.editing_note_id.clone() {
-                    if let Some(fresh) = self.notes.iter().find(|n| n.note_id == editing_id) {
-                        if fresh.status == "active" {
-                            self.editing_expected_rev = Some(fresh.rev);
-                            self.editing_note_meta = Some(MemoryNotePatchMeta {
-                                original_title: fresh.title.clone(),
-                                original_body: fresh.body.clone(),
-                                pinned: fresh.pinned,
-                                priority: fresh.priority,
-                                expires_at: fresh.expires_at,
-                                scope_ref: fresh.scope_ref.clone(),
-                                source_ref: fresh.source_ref.clone(),
-                            });
-                        } else {
-                            self.editing_note_id = None;
-                            self.editing_expected_rev = None;
-                            self.editing_note_meta = None;
-                            self.conflict_notice = Some(
-                                "편집 중이던 기억의 상태가 변경되어 초안만 유지합니다.".to_string(),
-                            );
+
+                if let Some(conflict_note_id) = matching_conflict_refetch {
+                    match self.notes.iter().find(|n| n.note_id == conflict_note_id) {
+                        Some(fresh) if fresh.status == "active" => {
+                            let orig_rev = self.editing_expected_rev.unwrap_or(0);
+                            if fresh.rev > orig_rev {
+                                self.edit_sync = MemoryEditSync::PendingConflict {
+                                    pending_conflict_rev: fresh.rev,
+                                };
+                                self.conflict_notice = Some(format!(
+                                    "다른 곳에서 기억이 변경되었습니다. 최신 내용(r{})을 확인한 뒤 초안을 저장하세요.",
+                                    fresh.rev
+                                ));
+                            } else {
+                                self.edit_sync = MemoryEditSync::Idle;
+                                self.conflict_notice = Some(
+                                    classify_memory_conflict_code(Some("memory_revision_conflict"))
+                                        .to_string(),
+                                );
+                            }
                         }
-                    } else {
-                        self.editing_note_id = None;
-                        self.editing_expected_rev = None;
-                        self.editing_note_meta = None;
-                        self.conflict_notice =
-                            Some("편집 중이던 기억이 삭제되어 초안만 유지합니다.".to_string());
+                        _ => {
+                            self.edit_sync = MemoryEditSync::Unavailable;
+                            if self.conflict_notice.is_none() {
+                                self.conflict_notice = Some(
+                                    "편집하던 기억이 삭제되었거나 비활성 상태입니다. 초안은 유지되며 저장할 수 없습니다."
+                                        .to_string(),
+                                );
+                            }
+                        }
                     }
-                } else if !keep_notice {
+                    return;
+                }
+
+                if matching_save.is_some() {
+                    return;
+                }
+
+                if let Some(editing_id) = self.editing_note_id.clone() {
+                    match self.notes.iter().find(|n| n.note_id == editing_id) {
+                        Some(fresh) if fresh.status == "active" => {
+                            let orig_rev = self.editing_expected_rev.unwrap_or(0);
+                            if let MemoryEditSync::PendingConflict {
+                                pending_conflict_rev,
+                            } = self.edit_sync
+                                && fresh.rev != pending_conflict_rev
+                            {
+                                self.edit_sync = MemoryEditSync::Idle;
+                                self.conflict_notice = Some(
+                                    "다른 곳에서 기억이 다시 변경되었습니다. 저장하면 버전 충돌을 확인합니다."
+                                        .to_string(),
+                                );
+                            } else if fresh.rev > orig_rev
+                                && !matches!(self.edit_sync, MemoryEditSync::PendingConflict { .. })
+                                && !keep_non_edit_notice
+                            {
+                                self.conflict_notice = Some(
+                                    "다른 곳에서 기억이 변경되었습니다. 저장하면 버전 충돌을 확인합니다."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        _ => {
+                            self.edit_sync = MemoryEditSync::Unavailable;
+                            if !keep_non_edit_notice {
+                                self.conflict_notice = Some(
+                                    "편집하던 기억이 삭제되었거나 비활성 상태입니다. 초안은 유지되며 저장할 수 없습니다."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                } else if !keep_non_edit_notice {
                     self.conflict_notice = None;
                 }
             }
             Err(err) if err.is_forbidden() => {
+                if matching_conflict_refetch.is_some() {
+                    self.edit_sync = MemoryEditSync::Idle;
+                }
                 self.state = ParityLoadState::Forbidden("메모리 접근 권한이 없습니다.".to_string());
             }
             Err(err) => {
+                if matching_conflict_refetch.is_some() {
+                    self.edit_sync = MemoryEditSync::Idle;
+                }
                 self.state = ParityLoadState::Failed(err.to_string());
             }
         }
     }
 
-    pub fn apply_mutation_error(&mut self, err: &DeskError) {
-        if let Some(code) = extract_memory_conflict_code(err) {
-            self.conflict_notice = Some(classify_memory_conflict_code(Some(&code)).to_string());
-            self.conflict_needs_refetch = true;
-            self.preserving_conflict_notice_on_refetch = true;
+    pub fn apply_mutation_error_scoped(
+        &mut self,
+        bot_id: &str,
+        serial: u64,
+        edit_note_id: Option<&str>,
+        err: &DeskError,
+    ) -> Option<u64> {
+        if self.bot_id.as_deref() != Some(bot_id) {
+            return None;
+        }
+        let code = extract_memory_conflict_code(err);
+        if let Some(note_id) = edit_note_id {
+            let matches_active_save = matches!(
+                &self.edit_sync,
+                MemoryEditSync::Saving {
+                    serial: save_serial,
+                    note_id: active_note_id,
+                    ..
+                } if *save_serial == serial && active_note_id == note_id
+            ) && self.editing_note_id.as_deref() == Some(note_id);
+            if !matches_active_save {
+                return None;
+            }
+            if code.as_deref() == Some("memory_revision_conflict") {
+                self.conflict_notice =
+                    Some(classify_memory_conflict_code(code.as_deref()).to_string());
+                return Some(self.begin_conflict_refetch(bot_id.to_string(), note_id.to_string()));
+            }
+            self.edit_sync = MemoryEditSync::Idle;
+            if let Some(ref c) = code {
+                self.conflict_notice = Some(classify_memory_conflict_code(Some(c)).to_string());
+                self.state = if self.notes.is_empty() {
+                    ParityLoadState::Empty
+                } else {
+                    ParityLoadState::Ready
+                };
+                self.non_edit_notice_pending = true;
+                return Some(self.begin_load(bot_id.to_string()));
+            }
+            self.state = if err.is_forbidden() {
+                ParityLoadState::Forbidden("메모리 변경 권한이 없습니다.".to_string())
+            } else {
+                ParityLoadState::Failed(err.to_string())
+            };
+            return None;
+        }
+
+        if let Some(ref c) = code {
+            self.conflict_notice = Some(classify_memory_conflict_code(Some(c)).to_string());
+            self.non_edit_notice_pending = true;
             self.state = if self.notes.is_empty() {
                 ParityLoadState::Empty
             } else {
                 ParityLoadState::Ready
             };
-        } else if err.is_forbidden() {
-            self.state = ParityLoadState::Forbidden("메모리 변경 권한이 없습니다.".to_string());
-        } else {
-            self.state = ParityLoadState::Failed(err.to_string());
+            return Some(self.begin_load(bot_id.to_string()));
         }
+        self.state = if err.is_forbidden() {
+            ParityLoadState::Forbidden("메모리 변경 권한이 없습니다.".to_string())
+        } else {
+            ParityLoadState::Failed(err.to_string())
+        };
+        None
+    }
+
+    pub fn pending_conflict_note(&self) -> Option<&BotMemoryNoteView> {
+        let MemoryEditSync::PendingConflict {
+            pending_conflict_rev,
+        } = self.edit_sync
+        else {
+            return None;
+        };
+        let editing_id = self.editing_note_id.as_deref()?;
+        let orig_rev = self.editing_expected_rev?;
+        if pending_conflict_rev <= orig_rev {
+            return None;
+        }
+        self.notes.iter().find(|n| {
+            n.note_id == editing_id && n.status == "active" && n.rev == pending_conflict_rev
+        })
+    }
+
+    pub fn confirm_conflict_revision(&mut self, bot_id: &str, expected_pending_rev: i64) -> bool {
+        if self.bot_id.as_deref() != Some(bot_id) {
+            return false;
+        }
+        let Some(fresh) = self.pending_conflict_note().cloned() else {
+            return false;
+        };
+        if fresh.rev != expected_pending_rev {
+            return false;
+        }
+        self.editing_expected_rev = Some(fresh.rev);
+        self.editing_note_meta = Some(MemoryNotePatchMeta {
+            original_title: fresh.title,
+            original_body: fresh.body,
+            pinned: fresh.pinned,
+            priority: fresh.priority,
+            expires_at: fresh.expires_at,
+            scope_ref: fresh.scope_ref,
+            source_ref: fresh.source_ref,
+        });
+        self.edit_sync = MemoryEditSync::Idle;
+        self.conflict_notice = None;
+        true
     }
 
     pub fn begin_edit_draft(&mut self, note: &BotMemoryNoteView) {
@@ -329,7 +544,8 @@ impl BotMemoryPanelState {
         self.draft_title = note.title.clone();
         self.draft_body = note.body.clone();
         self.conflict_notice = None;
-        self.conflict_needs_refetch = false;
+        self.non_edit_notice_pending = false;
+        self.edit_sync = MemoryEditSync::Idle;
         self.active_field = Some(MemoryDraftField::Body);
     }
 
@@ -341,18 +557,78 @@ impl BotMemoryPanelState {
         self.draft_body.clear();
         self.active_field = None;
         self.conflict_notice = None;
-        self.conflict_needs_refetch = false;
+        self.non_edit_notice_pending = false;
+        self.edit_sync = MemoryEditSync::Idle;
     }
 
     pub fn can_save_draft(&self) -> bool {
         if self.draft_body.trim().is_empty() {
             return false;
         }
-        if let Some(meta) = &self.editing_note_meta {
-            return self.draft_title.trim() != meta.original_title.trim()
-                || self.draft_body.trim() != meta.original_body.trim();
+        if !matches!(self.edit_sync, MemoryEditSync::Idle) {
+            return false;
         }
-        true
+        match (
+            &self.editing_note_id,
+            self.editing_expected_rev,
+            &self.editing_note_meta,
+        ) {
+            (Some(_), Some(_), Some(meta)) => {
+                self.draft_title.trim() != meta.original_title.trim()
+                    || self.draft_body.trim() != meta.original_body.trim()
+            }
+            (None, None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub fn prepare_save_draft(
+        &mut self,
+        bot_id: &str,
+    ) -> Result<(Option<String>, Value, u64), &'static str> {
+        if !matches!(self.edit_sync, MemoryEditSync::Idle) {
+            return Err("현재 상태에서는 기억을 저장할 수 없습니다.");
+        }
+        if self.draft_body.trim().is_empty() {
+            return Err("기억 본문을 입력해 주세요.");
+        }
+        match (
+            self.editing_note_id.clone(),
+            self.editing_expected_rev,
+            self.editing_note_meta.as_ref(),
+        ) {
+            (Some(note_id), Some(expected_rev), Some(meta)) => {
+                let payload = build_memory_patch_payload(
+                    expected_rev,
+                    &self.draft_title,
+                    &self.draft_body,
+                    Some(meta),
+                )?;
+                let serial = self.begin_load(bot_id.to_string());
+                self.edit_sync = MemoryEditSync::Saving {
+                    serial,
+                    note_id: note_id.clone(),
+                    expected_rev,
+                };
+                Ok((Some(note_id), payload, serial))
+            }
+            (None, None, None) => {
+                let title = if self.draft_title.trim().is_empty() {
+                    "새 기억".to_string()
+                } else {
+                    self.draft_title.clone()
+                };
+                let payload = json!({
+                    "title": title,
+                    "body": self.draft_body.clone(),
+                    "pinned": false,
+                    "priority": 0,
+                });
+                let serial = self.begin_load(bot_id.to_string());
+                Ok((None, payload, serial))
+            }
+            _ => Err("편집 대상 정보가 불완전해 저장할 수 없습니다."),
+        }
     }
 
     pub fn handle_key(&mut self, key: &str, key_char: Option<&str>) -> bool {
@@ -945,101 +1221,321 @@ mod tests {
         assert_eq!(payload["sourceRef"], json!("run-9"));
     }
 
-    #[test]
-    fn memory_409_refetch_advances_rev_and_preserves_notice() {
-        let old_note = BotMemoryNoteView {
+    fn sample_note(
+        id: &str,
+        rev: i64,
+        body: &str,
+        status: &str,
+        priority: i64,
+    ) -> BotMemoryNoteView {
+        BotMemoryNoteView {
             bot_id: "bot-1".to_string(),
-            note_id: "n1".to_string(),
-            rev: 2,
+            note_id: id.to_string(),
+            rev,
             title: "제목".to_string(),
-            body: "원본".to_string(),
-            body_sha256: "sha2".to_string(),
+            body: body.to_string(),
+            body_sha256: format!("sha-{rev}"),
             provenance: "owner".to_string(),
-            status: "active".to_string(),
+            status: status.to_string(),
             pinned: true,
-            priority: 7,
+            priority,
             scope_ref: Some("proj-1".to_string()),
-            source_ref: None,
+            source_ref: Some("run-1".to_string()),
             expires_at: None,
             updated_at: 100,
-        };
+        }
+    }
+
+    #[test]
+    fn memory_normal_refetch_preserves_edit_baseline() {
         let mut panel = BotMemoryPanelState::default();
         panel.bot_id = Some("bot-1".to_string());
-        panel.begin_edit_draft(&old_note);
-        panel.draft_body = "사용자 초안".to_string();
+        panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+        panel.draft_body = "수정 초안".to_string();
 
-        panel.apply_mutation_error(&DeskError::HttpStatus {
-            status: 409,
-            message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
-        });
-        assert!(panel.conflict_needs_refetch);
-        assert!(panel.preserving_conflict_notice_on_refetch);
-
-        let serial = panel.begin_load("bot-1".to_string());
-        let mut refreshed = old_note.clone();
-        refreshed.rev = 5;
-        refreshed.priority = 9;
-        refreshed.body = "원격 수정본".to_string();
-        panel.apply_list(
+        let s = panel.begin_load("bot-1".to_string());
+        panel.apply_list_with_receipt(
             "bot-1",
-            serial,
+            s,
             Ok(BotMemoryListView {
                 bot_id: "bot-1".to_string(),
-                notes: vec![refreshed],
+                notes: vec![sample_note("n1", 5, "원격 수정", "active", 9)],
             }),
+            None,
         );
+        assert_eq!(panel.editing_expected_rev, Some(4));
+        assert_eq!(
+            panel.editing_note_meta.as_ref().map(|m| m.priority),
+            Some(7)
+        );
+        assert_eq!(panel.draft_body, "수정 초안");
+        assert!(panel.pending_conflict_note().is_none());
+        let (_, payload, _) = panel.prepare_save_draft("bot-1").unwrap();
+        assert_eq!(payload["expectedRev"], json!(4));
+        assert_eq!(payload["priority"], json!(7));
+    }
+
+    #[test]
+    fn memory_unrelated_409_does_not_authorize_edit_rebase() {
+        let mut panel = BotMemoryPanelState::default();
+        panel.bot_id = Some("bot-1".to_string());
+        panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+        panel.draft_body = "초안".to_string();
+
+        let err = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"invalid_note_status"}}"#.to_string(),
+        };
+        let refetch_serial = panel
+            .apply_mutation_error_scoped("bot-1", 99, None, &err)
+            .unwrap();
+        let expected_notice = panel.conflict_notice.clone();
+        panel.apply_list_with_receipt(
+            "bot-1",
+            refetch_serial,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![sample_note("n1", 5, "원격", "active", 9)],
+            }),
+            None,
+        );
+        assert_eq!(panel.editing_expected_rev, Some(4));
+        assert_eq!(panel.conflict_notice, expected_notice);
+        assert!(panel.pending_conflict_note().is_none());
+        assert!(!panel.confirm_conflict_revision("bot-1", 5));
+    }
+
+    #[test]
+    fn memory_edit_409_requires_explicit_revision_confirmation() {
+        let mut panel = BotMemoryPanelState::default();
+        panel.bot_id = Some("bot-1".to_string());
+        panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+        panel.draft_body = "사용자 초안".to_string();
+
+        let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
+        let err = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
+        };
+        let refetch_serial = panel
+            .apply_mutation_error_scoped("bot-1", save_serial, Some("n1"), &err)
+            .unwrap();
+        panel.apply_list_with_receipt(
+            "bot-1",
+            refetch_serial,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![sample_note("n1", 5, "원격 수정본", "active", 9)],
+            }),
+            None,
+        );
+        assert_eq!(panel.editing_expected_rev, Some(4));
+        assert!(!panel.can_save_draft());
+        assert!(panel.prepare_save_draft("bot-1").is_err());
+        assert_eq!(panel.pending_conflict_note().map(|n| n.rev), Some(5));
+        assert!(panel.confirm_conflict_revision("bot-1", 5));
         assert_eq!(panel.editing_expected_rev, Some(5));
         assert_eq!(
             panel.editing_note_meta.as_ref().map(|m| m.priority),
             Some(9)
         );
         assert_eq!(panel.draft_body, "사용자 초안");
-        assert!(panel.conflict_notice.is_some());
-        let payload = build_memory_patch_payload(
-            panel.editing_expected_rev.unwrap(),
-            &panel.draft_title,
-            &panel.draft_body,
-            panel.editing_note_meta.as_ref(),
-        )
-        .unwrap();
+        assert!(panel.can_save_draft());
+        let (nid, payload, _) = panel.prepare_save_draft("bot-1").unwrap();
+        assert_eq!(nid.as_deref(), Some("n1"));
         assert_eq!(payload["expectedRev"], json!(5));
         assert_eq!(payload["priority"], json!(9));
-        assert_eq!(payload["body"], json!("사용자 초안"));
+    }
 
+    #[test]
+    fn memory_conflict_confirmation_rejects_changed_revision() {
+        let mut panel = BotMemoryPanelState::default();
+        panel.bot_id = Some("bot-1".to_string());
+        panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+        panel.draft_body = "초안".to_string();
+        let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
+        let err = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
+        };
+        let refetch_serial = panel
+            .apply_mutation_error_scoped("bot-1", save_serial, Some("n1"), &err)
+            .unwrap();
+        panel.apply_list_with_receipt(
+            "bot-1",
+            refetch_serial,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![sample_note("n1", 5, "r5", "active", 9)],
+            }),
+            None,
+        );
+        let s2 = panel.begin_load("bot-1".to_string());
+        panel.apply_list_with_receipt(
+            "bot-1",
+            s2,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![sample_note("n1", 6, "r6", "active", 10)],
+            }),
+            None,
+        );
+        assert!(!panel.confirm_conflict_revision("bot-1", 5));
+        assert_eq!(panel.editing_expected_rev, Some(4));
+    }
+
+    #[test]
+    fn memory_missing_or_inactive_edit_never_becomes_create() {
+        for notes in [vec![], vec![sample_note("n1", 5, "비활성", "forgotten", 7)]] {
+            let mut panel = BotMemoryPanelState::default();
+            panel.bot_id = Some("bot-1".to_string());
+            panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+            panel.draft_body = "초안".to_string();
+            let s = panel.begin_load("bot-1".to_string());
+            panel.apply_list_with_receipt(
+                "bot-1",
+                s,
+                Ok(BotMemoryListView {
+                    bot_id: "bot-1".to_string(),
+                    notes,
+                }),
+                None,
+            );
+            assert_eq!(panel.edit_sync, MemoryEditSync::Unavailable);
+            assert_eq!(panel.editing_note_id.as_deref(), Some("n1"));
+            assert_eq!(panel.editing_expected_rev, Some(4));
+            assert_eq!(panel.draft_body, "초안");
+            assert!(!panel.can_save_draft());
+            assert!(panel.prepare_save_draft("bot-1").is_err());
+        }
+    }
+
+    #[test]
+    fn memory_patch_success_uses_receipt_revision() {
+        let mut panel = BotMemoryPanelState::default();
+        panel.bot_id = Some("bot-1".to_string());
+        panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+        panel.draft_body = "저장 내용".to_string();
+        let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
+        let receipt = sample_note("n1", 5, "저장 내용", "active", 7);
+        panel.apply_list_with_receipt(
+            "bot-1",
+            save_serial,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![sample_note("n1", 6, "다른 작성자", "active", 8)],
+            }),
+            Some(receipt),
+        );
+        assert_eq!(panel.edit_sync, MemoryEditSync::Idle);
+        assert_eq!(panel.editing_expected_rev, Some(5));
+        assert!(!panel.can_save_draft());
+    }
+
+    #[test]
+    fn memory_stale_conflict_response_cannot_change_current_edit() {
+        let mut panel = BotMemoryPanelState::default();
+        panel.bot_id = Some("bot-1".to_string());
+        panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+        panel.draft_body = "초안".to_string();
+        let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
+        let err = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
+        };
+        assert!(
+            panel
+                .apply_mutation_error_scoped("bot-other", save_serial, Some("n1"), &err)
+                .is_none()
+        );
+        assert!(
+            panel
+                .apply_mutation_error_scoped("bot-1", save_serial + 1, Some("n1"), &err)
+                .is_none()
+        );
+        assert!(
+            panel
+                .apply_mutation_error_scoped("bot-1", save_serial, Some("n2"), &err)
+                .is_none()
+        );
+        panel.clear_draft();
+        assert!(
+            panel
+                .apply_mutation_error_scoped("bot-1", save_serial, Some("n1"), &err)
+                .is_none()
+        );
+        assert_eq!(panel.edit_sync, MemoryEditSync::Idle);
+    }
+
+    #[test]
+    fn memory_failed_conflict_refetch_preserves_draft_and_baseline() {
+        let mut panel = BotMemoryPanelState::default();
+        panel.bot_id = Some("bot-1".to_string());
+        panel.begin_edit_draft(&sample_note("n1", 4, "원본", "active", 7));
+        panel.draft_body = "초안".to_string();
+        let (_, _, save_serial) = panel.prepare_save_draft("bot-1").unwrap();
+        let err = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
+        };
+        let refetch_serial = panel
+            .apply_mutation_error_scoped("bot-1", save_serial, Some("n1"), &err)
+            .unwrap();
+        panel.apply_list_with_receipt(
+            "bot-1",
+            refetch_serial,
+            Err(DeskError::Transport("offline".to_string())),
+            None,
+        );
+        assert_eq!(panel.editing_expected_rev, Some(4));
+        assert_eq!(panel.draft_body, "초안");
+        assert!(panel.pending_conflict_note().is_none());
+        assert_eq!(panel.edit_sync, MemoryEditSync::Idle);
+    }
+
+    #[test]
+    fn memory_non_edit_409_preserves_notice() {
         let mut non_edit = BotMemoryPanelState::default();
         non_edit.bot_id = Some("bot-1".to_string());
-        non_edit.apply_mutation_error(&DeskError::HttpStatus {
+        let err = DeskError::HttpStatus {
             status: 409,
             message: r#"{"error":{"code":"active_limit_exceeded"}}"#.to_string(),
-        });
+        };
+        let s2 = non_edit
+            .apply_mutation_error_scoped("bot-1", 1, None, &err)
+            .unwrap();
         let expected_notice = non_edit.conflict_notice.clone();
-        let s2 = non_edit.begin_load("bot-1".to_string());
-        non_edit.apply_list(
+        non_edit.apply_list_with_receipt(
             "bot-1",
             s2,
             Ok(BotMemoryListView {
                 bot_id: "bot-1".to_string(),
                 notes: vec![],
             }),
+            None,
         );
         assert_eq!(non_edit.conflict_notice, expected_notice);
-        assert!(!non_edit.preserving_conflict_notice_on_refetch);
+        assert!(!non_edit.non_edit_notice_pending);
     }
 
     #[test]
     fn memory_409_exits_loading_and_distinguishes_codes() {
         let mut panel = BotMemoryPanelState {
+            bot_id: Some("bot-1".to_string()),
             draft_title: "작성 중 제목".to_string(),
             draft_body: "작성 중 본문".to_string(),
             state: ParityLoadState::Loading,
             ..Default::default()
         };
-        panel.apply_mutation_error(&DeskError::HttpStatus {
-            status: 409,
-            message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
-        });
-        assert!(!matches!(panel.state, ParityLoadState::Loading));
-        assert!(panel.conflict_needs_refetch);
+        let _ = panel.apply_mutation_error_scoped(
+            "bot-1",
+            1,
+            None,
+            &DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
+            },
+        );
         assert_eq!(panel.draft_title, "작성 중 제목");
         assert_eq!(panel.draft_body, "작성 중 본문");
         assert_ne!(
