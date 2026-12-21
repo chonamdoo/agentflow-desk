@@ -1,13 +1,29 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  HeadroomEligibility,
+  HeadroomQueryMode,
+  HeadroomReason,
+  HeadroomState,
+  LimitingWindowSummary,
   ModelPrice,
+  NewTaskHeadroom,
+  NewTaskHeadroomQuery,
+  NewTaskHeadroomSelection,
+  ProviderHeadroomCandidate,
+  RateLimitObservationSource,
+  RateLimitsResponse,
   RateLimitWindow,
+  RateLimitWindowStatus,
   SessionUsage,
   UsageBudget,
   UsageEntry,
   UsageQuery,
   UsageSettings,
+  UsageValidity,
 } from "../src";
+import usageHeadroomFixture from "./fixtures/usage_headroom.json";
 
 const totals = {
   inputTokens: 10,
@@ -387,6 +403,292 @@ describe("usage contracts", () => {
     expect(
       UsageQuery.safeParse({ from: "2026-12-15", to: "2026-12-15", tzOffsetMinutes: 540.5 })
         .success,
+    ).toBe(false);
+  });
+
+  it("matches shared Rust usage_headroom.json fixture for all valid and invalid cases", () => {
+    const rustFixturePath = resolve(
+      import.meta.dirname,
+      "../../../../server-rs/crates/af-protocol/tests/fixtures/usage_headroom.json",
+    );
+    if (existsSync(rustFixturePath)) {
+      const rustFixture = JSON.parse(readFileSync(rustFixturePath, "utf8"));
+      expect(usageHeadroomFixture).toEqual(rustFixture);
+    }
+
+    expect(usageHeadroomFixture.validLimitingWindowSummaries.length).toBeGreaterThan(0);
+    for (const item of usageHeadroomFixture.validLimitingWindowSummaries) {
+      const parsed = LimitingWindowSummary.parse(item.value);
+      expect(parsed, item.name).toEqual(item.value);
+    }
+
+    expect(usageHeadroomFixture.invalidLimitingWindowSummaries.length).toBeGreaterThan(0);
+    for (const item of usageHeadroomFixture.invalidLimitingWindowSummaries) {
+      expect(LimitingWindowSummary.safeParse(item.value).success, item.name).toBe(false);
+    }
+
+    expect(usageHeadroomFixture.validHeadrooms.length).toBeGreaterThan(0);
+    for (const item of usageHeadroomFixture.validHeadrooms) {
+      const parsed = NewTaskHeadroom.parse(item.value);
+      expect(parsed, item.name).toEqual(item.value);
+    }
+
+    expect(usageHeadroomFixture.invalidHeadrooms.length).toBeGreaterThan(0);
+    for (const item of usageHeadroomFixture.invalidHeadrooms) {
+      expect(NewTaskHeadroom.safeParse(item.value).success, item.name).toBe(false);
+    }
+
+    expect(usageHeadroomFixture.validHeadroomSelections.length).toBeGreaterThan(0);
+    for (const item of usageHeadroomFixture.validHeadroomSelections) {
+      const parsed = NewTaskHeadroomSelection.parse(item.value);
+      expect(parsed, item.name).toEqual(item.value);
+    }
+
+    expect(usageHeadroomFixture.invalidHeadroomSelections.length).toBeGreaterThan(0);
+    for (const item of usageHeadroomFixture.invalidHeadroomSelections) {
+      expect(NewTaskHeadroomSelection.safeParse(item.value).success, item.name).toBe(false);
+    }
+  });
+
+  it("preserves fractional percents and distinguishes measured 0 from unmeasured null", () => {
+    for (const percent of [0, 0.4, 10.25, 99.6, 100]) {
+      const summary = LimitingWindowSummary.parse({
+        limitingWindowId: "weekly",
+        limitingRemainingPercent: percent,
+        limitingResetsAt: "2026-12-25T09:00:00Z",
+        limitingUsedPercentAt: "2026-12-22T09:59:45Z",
+        earliestResetsAt: "2026-12-22T15:00:00Z",
+        authGeneration: 2,
+      });
+      expect(summary.limitingRemainingPercent).toBe(percent);
+    }
+
+    const unmeasured = LimitingWindowSummary.parse({
+      limitingWindowId: null,
+      limitingRemainingPercent: null,
+      limitingResetsAt: null,
+      limitingUsedPercentAt: null,
+      earliestResetsAt: null,
+      authGeneration: null,
+    });
+    expect(unmeasured.limitingRemainingPercent).toBeNull();
+    expect(
+      LimitingWindowSummary.safeParse({
+        limitingWindowId: "5h",
+        limitingRemainingPercent: Number.NaN,
+        limitingResetsAt: null,
+        limitingUsedPercentAt: null,
+        earliestResetsAt: null,
+        authGeneration: 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      LimitingWindowSummary.safeParse({
+        limitingWindowId: "5h",
+        limitingRemainingPercent: Number.POSITIVE_INFINITY,
+        limitingResetsAt: null,
+        limitingUsedPercentAt: null,
+        earliestResetsAt: null,
+        authGeneration: 1,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates closed headroom enums, query params, and candidate invariants", () => {
+    expect(RateLimitWindowStatus.options).toEqual([
+      "ok",
+      "warning",
+      "limited",
+      "restricted",
+      "stale",
+      "expired",
+      "unknown",
+    ]);
+    expect(RateLimitWindowStatus.safeParse("throttled").success).toBe(false);
+    expect(RateLimitObservationSource.options).toEqual([
+      "official_cli",
+      "rate_limit_header",
+      "synthetic",
+      "legacy_unverified",
+    ]);
+    expect(UsageValidity.options).toEqual(["fresh", "stale", "expired", "unavailable"]);
+    expect(HeadroomEligibility.options).toEqual(["eligible", "unknown", "blocked"]);
+    expect(HeadroomState.options).toEqual([
+      "recommended",
+      "insufficient_data",
+      "tie",
+      "unavailable",
+    ]);
+    expect(HeadroomQueryMode.options).toEqual(["new_task"]);
+    expect(HeadroomReason.options).toHaveLength(17);
+    expect(HeadroomReason.parse("account_selection_required")).toBe("account_selection_required");
+    expect(HeadroomReason.safeParse("auto_switch").success).toBe(false);
+
+    expect(NewTaskHeadroomQuery.parse({})).toEqual({});
+    expect(NewTaskHeadroomQuery.parse({ headroom: "new_task", projectId: "proj-1" })).toEqual({
+      headroom: "new_task",
+      projectId: "proj-1",
+    });
+    expect(NewTaskHeadroomQuery.safeParse({ headroom: "session" }).success).toBe(false);
+    expect(NewTaskHeadroomQuery.safeParse({ projectId: "   " }).success).toBe(false);
+
+    expect(
+      ProviderHeadroomCandidate.safeParse({
+        provider: "codex",
+        eligibility: "eligible",
+        reason: "manual_only",
+        limitingWindowId: "weekly",
+        limitingRemainingPercent: 60,
+        limitingResetsAt: "2026-12-25T09:00:00Z",
+        limitingUsedPercentAt: "2026-12-22T09:59:45Z",
+        validity: "fresh",
+      }).success,
+    ).toBe(false);
+    expect(
+      ProviderHeadroomCandidate.safeParse({
+        provider: "agy",
+        eligibility: "blocked",
+        reason: null,
+        limitingWindowId: null,
+        limitingRemainingPercent: null,
+        limitingResetsAt: null,
+        limitingUsedPercentAt: null,
+        validity: "unavailable",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("parses legacy and extended RateLimitWindow and RateLimitsResponse payloads", () => {
+    for (const status of ["ok", "warning", "limited"] as const) {
+      const parsed = RateLimitWindow.parse({
+        provider: "codex",
+        accountId: "acct-1",
+        windowId: "5h",
+        label: "5-hour",
+        status,
+        usedPercent: 35.5,
+        usedPercentAt: "2026-12-22T09:59:45Z",
+        resetsAt: "2026-12-22T15:00:00Z",
+        observedAt: "2026-12-22T10:00:00Z",
+        stale: false,
+        authGeneration: 2,
+        observationSource: "official_cli",
+      });
+      expect(parsed.status).toBe(status);
+    }
+
+    const legacyResponse = RateLimitsResponse.parse({
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "codex",
+            accountId: "default:codex",
+            displayName: "Codex",
+            accountLabel: null,
+            source: "host",
+            state: "available",
+            remainingPercent: 65,
+            observedAt: "2026-12-22T10:00:00Z",
+            resetsAt: "2026-12-25T09:00:00Z",
+            windowId: "weekly",
+          },
+        ],
+      },
+      windows: [],
+      warnPercent: 85,
+      billing: { codex: "subscription" },
+    });
+    expect(legacyResponse.headroom).toBeUndefined();
+    expect(legacyResponse.summary?.entries[0]?.limitingRemainingPercent).toBeUndefined();
+
+    const extendedResponse = RateLimitsResponse.parse({
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "codex",
+            accountId: "acct-1",
+            displayName: "Codex",
+            accountLabel: "Work",
+            source: "account",
+            state: "available",
+            remainingPercent: 65,
+            observedAt: "2026-12-22T10:00:00Z",
+            resetsAt: "2026-12-25T09:00:00Z",
+            windowId: "weekly",
+            limitingWindowId: "weekly",
+            limitingRemainingPercent: 65.25,
+            limitingResetsAt: "2026-12-25T09:00:00Z",
+            limitingUsedPercentAt: "2026-12-22T09:59:45Z",
+            earliestResetsAt: "2026-12-22T15:00:00Z",
+            authGeneration: 2,
+          },
+        ],
+      },
+      windows: [],
+      warnPercent: 85,
+      billing: { codex: "subscription" },
+      headroom: usageHeadroomFixture.validHeadrooms[0]?.value,
+    });
+    expect(extendedResponse.headroom?.state).toBe("recommended");
+    expect(extendedResponse.summary?.entries[0]?.limitingRemainingPercent).toBe(65.25);
+
+    expect(
+      RateLimitsResponse.safeParse({
+        summary: {
+          refreshAfterSeconds: 60,
+          entries: [
+            {
+              provider: "codex",
+              accountId: "acct-1",
+              displayName: "Codex",
+              accountLabel: null,
+              source: "account",
+              state: "available",
+              remainingPercent: null,
+              observedAt: "2026-12-22T10:00:00Z",
+              resetsAt: null,
+              windowId: null,
+              limitingWindowId: "weekly",
+              limitingRemainingPercent: null,
+              limitingResetsAt: null,
+              limitingUsedPercentAt: null,
+              earliestResetsAt: null,
+              authGeneration: 2,
+            },
+          ],
+        },
+        windows: [],
+        warnPercent: 85,
+        billing: {},
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects forbidden keys and snake_case keys on NewTaskHeadroomSelection", () => {
+    const base = {
+      provider: "codex",
+      limitingWindowId: "weekly",
+      limitingUsedPercentAt: "2026-12-22T09:59:45Z",
+      authGeneration: 3,
+      evaluatedAt: "2026-12-22T10:00:00Z",
+    };
+    expect(NewTaskHeadroomSelection.parse(base)).toEqual(base);
+    expect(
+      NewTaskHeadroomSelection.safeParse({
+        ...base,
+        autoDowngradeModelOnLimit: true,
+      }).success,
+    ).toBe(false);
+    expect(
+      NewTaskHeadroomSelection.safeParse({
+        provider: "codex",
+        limiting_window_id: "weekly",
+        limiting_used_percent_at: "2026-12-22T09:59:45Z",
+        auth_generation: 3,
+        evaluated_at: "2026-12-22T10:00:00Z",
+      }).success,
     ).toBe(false);
   });
 });

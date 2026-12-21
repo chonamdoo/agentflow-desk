@@ -373,6 +373,309 @@ export const SessionUsage = z.object({
 });
 export type SessionUsage = z.infer<typeof SessionUsage>;
 
+const NonEmptyText = z.string().refine((value) => value.trim().length > 0, {
+  message: "must not be empty",
+});
+
+function normalizeProviderKey(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "claude-code") return "claude";
+  if (trimmed === "antigravity") return "agy";
+  return trimmed;
+}
+
+export function validateLimitingFields(
+  value: {
+    limitingWindowId: string | null;
+    limitingRemainingPercent: number | null;
+    limitingResetsAt: string | null;
+    limitingUsedPercentAt: string | null;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (value.limitingRemainingPercent !== null) {
+    if (value.limitingWindowId === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["limitingWindowId"],
+        message: "limitingWindowId is required when limitingRemainingPercent is present",
+      });
+    }
+    return;
+  }
+  if (value.limitingWindowId !== null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["limitingWindowId"],
+      message: "limitingWindowId must be null when limitingRemainingPercent is null",
+    });
+  }
+  if (value.limitingResetsAt !== null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["limitingResetsAt"],
+      message: "limitingResetsAt must be null when limitingRemainingPercent is null",
+    });
+  }
+  if (value.limitingUsedPercentAt !== null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["limitingUsedPercentAt"],
+      message: "limitingUsedPercentAt must be null when limitingRemainingPercent is null",
+    });
+  }
+}
+
+export const OptionalLimitingWindowSummaryShape = {
+  limitingWindowId: NonEmptyText.nullable().optional(),
+  limitingRemainingPercent: z.number().min(0).max(100).nullable().optional(),
+  limitingResetsAt: Timestamp.nullable().optional(),
+  limitingUsedPercentAt: Timestamp.nullable().optional(),
+  earliestResetsAt: Timestamp.nullable().optional(),
+  authGeneration: z.int().nonnegative().nullable().optional(),
+};
+
+export function validateOptionalLimitingSummaryFields(
+  value: {
+    limitingWindowId?: string | null;
+    limitingRemainingPercent?: number | null;
+    limitingResetsAt?: string | null;
+    limitingUsedPercentAt?: string | null;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  const hasAny =
+    value.limitingWindowId !== undefined ||
+    value.limitingRemainingPercent !== undefined ||
+    value.limitingResetsAt !== undefined ||
+    value.limitingUsedPercentAt !== undefined;
+  if (!hasAny) return;
+  validateLimitingFields(
+    {
+      limitingWindowId: value.limitingWindowId ?? null,
+      limitingRemainingPercent: value.limitingRemainingPercent ?? null,
+      limitingResetsAt: value.limitingResetsAt ?? null,
+      limitingUsedPercentAt: value.limitingUsedPercentAt ?? null,
+    },
+    ctx,
+  );
+}
+
+export const RateLimitWindowStatus = z.enum([
+  "ok",
+  "warning",
+  "limited",
+  "restricted",
+  "stale",
+  "expired",
+  "unknown",
+]);
+export type RateLimitWindowStatus = z.infer<typeof RateLimitWindowStatus>;
+
+export const RateLimitObservationSource = z.enum([
+  "official_cli",
+  "rate_limit_header",
+  "synthetic",
+  "legacy_unverified",
+]);
+export type RateLimitObservationSource = z.infer<typeof RateLimitObservationSource>;
+
+export const UsageValidity = z.enum(["fresh", "stale", "expired", "unavailable"]);
+export type UsageValidity = z.infer<typeof UsageValidity>;
+
+export const HeadroomEligibility = z.enum(["eligible", "unknown", "blocked"]);
+export type HeadroomEligibility = z.infer<typeof HeadroomEligibility>;
+
+export const HeadroomReason = z.enum([
+  "provider_disabled",
+  "not_subscription_cli",
+  "not_tracked",
+  "account_selection_required",
+  "account_unavailable",
+  "identity_unverified",
+  "login_required",
+  "auth_generation_mismatch",
+  "unverified_observation_source",
+  "usage_unavailable",
+  "usage_stale",
+  "usage_expired",
+  "missing_reset_time",
+  "missing_measured_at",
+  "exhausted",
+  "model_scope_unknown",
+  "manual_only",
+]);
+export type HeadroomReason = z.infer<typeof HeadroomReason>;
+
+export const HeadroomState = z.enum(["recommended", "insufficient_data", "tie", "unavailable"]);
+export type HeadroomState = z.infer<typeof HeadroomState>;
+
+export const HeadroomQueryMode = z.enum(["new_task"]);
+export type HeadroomQueryMode = z.infer<typeof HeadroomQueryMode>;
+
+export const NewTaskHeadroomQuery = z.object({
+  headroom: HeadroomQueryMode.optional(),
+  projectId: NonEmptyText.optional(),
+});
+export type NewTaskHeadroomQuery = z.infer<typeof NewTaskHeadroomQuery>;
+
+export const LimitingWindowSummary = z
+  .object({
+    limitingWindowId: NonEmptyText.nullable(),
+    limitingRemainingPercent: z.number().min(0).max(100).nullable(),
+    limitingResetsAt: Timestamp.nullable(),
+    limitingUsedPercentAt: Timestamp.nullable(),
+    earliestResetsAt: Timestamp.nullable(),
+    authGeneration: z.int().nonnegative().nullable(),
+  })
+  .superRefine((value, ctx) => {
+    validateLimitingFields(value, ctx);
+  });
+export type LimitingWindowSummary = z.infer<typeof LimitingWindowSummary>;
+
+export const ProviderHeadroomCandidate = z
+  .object({
+    provider: NonEmptyText,
+    eligibility: HeadroomEligibility,
+    reason: HeadroomReason.nullable(),
+    limitingWindowId: NonEmptyText.nullable(),
+    limitingRemainingPercent: z.number().min(0).max(100).nullable(),
+    limitingResetsAt: Timestamp.nullable(),
+    limitingUsedPercentAt: Timestamp.nullable(),
+    validity: UsageValidity,
+  })
+  .superRefine((value, ctx) => {
+    validateLimitingFields(value, ctx);
+    if (value.eligibility === "eligible") {
+      if (value.reason !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["reason"],
+          message: "eligible candidate must not carry an exclusion reason",
+        });
+      }
+      if (value.validity !== "fresh") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["validity"],
+          message: "eligible candidate must have fresh validity",
+        });
+      }
+      if (value.limitingWindowId === null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["limitingWindowId"],
+          message: "eligible candidate requires limitingWindowId",
+        });
+      }
+      if (value.limitingRemainingPercent === null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["limitingRemainingPercent"],
+          message: "eligible candidate requires limitingRemainingPercent",
+        });
+      } else if (value.limitingRemainingPercent <= 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["limitingRemainingPercent"],
+          message: "eligible candidate must have limitingRemainingPercent > 0",
+        });
+      }
+      if (value.limitingResetsAt === null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["limitingResetsAt"],
+          message: "eligible candidate requires limitingResetsAt",
+        });
+      }
+      if (value.limitingUsedPercentAt === null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["limitingUsedPercentAt"],
+          message: "eligible candidate requires limitingUsedPercentAt",
+        });
+      }
+    } else if (value.reason === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["reason"],
+        message: "non-eligible candidate must include a reason",
+      });
+    }
+  });
+export type ProviderHeadroomCandidate = z.infer<typeof ProviderHeadroomCandidate>;
+
+export const NewTaskHeadroom = z
+  .object({
+    state: HeadroomState,
+    evaluatedAt: Timestamp,
+    recommendedProvider: NonEmptyText.nullable(),
+    candidates: z.array(ProviderHeadroomCandidate),
+  })
+  .superRefine((value, ctx) => {
+    const seenProviders = new Set<string>();
+    const eligibleProviders = new Set<string>();
+    for (let i = 0; i < value.candidates.length; i += 1) {
+      const candidate = value.candidates[i];
+      if (!candidate) continue;
+      const normalized = normalizeProviderKey(candidate.provider);
+      if (seenProviders.has(normalized)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["candidates", i, "provider"],
+          message: `duplicate headroom candidate provider: ${normalized}`,
+        });
+      } else {
+        seenProviders.add(normalized);
+      }
+      if (candidate.eligibility === "eligible") {
+        eligibleProviders.add(normalized);
+      }
+    }
+
+    if (value.state === "recommended") {
+      if (eligibleProviders.size < 2) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["candidates"],
+          message: "recommended headroom requires at least two eligible providers",
+        });
+      }
+      if (value.recommendedProvider === null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["recommendedProvider"],
+          message: "recommended headroom requires recommendedProvider",
+        });
+      } else {
+        const normalizedRecommended = normalizeProviderKey(value.recommendedProvider);
+        if (!eligibleProviders.has(normalizedRecommended)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["recommendedProvider"],
+            message: `recommendedProvider is not an eligible candidate: ${normalizedRecommended}`,
+          });
+        }
+      }
+    } else if (value.recommendedProvider !== null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["recommendedProvider"],
+        message: "recommendedProvider must be null unless state is recommended",
+      });
+    }
+  });
+export type NewTaskHeadroom = z.infer<typeof NewTaskHeadroom>;
+
+export const NewTaskHeadroomSelection = z.strictObject({
+  provider: NonEmptyText,
+  limitingWindowId: NonEmptyText,
+  limitingUsedPercentAt: Timestamp,
+  authGeneration: z.int().min(1),
+  evaluatedAt: Timestamp,
+});
+export type NewTaskHeadroomSelection = z.infer<typeof NewTaskHeadroomSelection>;
+
 /** A provider rate-limit window as last reported. */
 export const RateLimitWindow = z.object({
   provider: ProviderId,
@@ -394,39 +697,48 @@ export const RateLimitWindow = z.object({
   observedAt: Timestamp,
   /** The window has reset since this reading, so the percentage is out of date. */
   stale: z.boolean(),
+  authGeneration: z.int().nonnegative().nullable().optional(),
+  observationSource: RateLimitObservationSource.nullable().optional(),
 });
 export type RateLimitWindow = z.infer<typeof RateLimitWindow>;
+
+export const RateLimitSummaryEntry = z
+  .object({
+    provider: z.string().min(1),
+    accountId: z.string().min(1),
+    displayName: z.string().min(1),
+    accountLabel: z.string().nullable(),
+    source: z.enum(["host", "account"]),
+    state: z.string(),
+    remainingPercent: z.int().min(0).max(100).nullable(),
+    observedAt: z.string().nullable(),
+    resetsAt: z.string().nullable(),
+    windowId: z.string().nullable(),
+    dataSource: z.string().nullable().optional(),
+    fetchedAt: z.string().nullable().optional(),
+    nextFetchAllowedAt: z.string().nullable().optional(),
+    validity: z.string().nullable().optional(),
+    unavailableReason: z.string().nullable().optional(),
+    manualRefreshAllowed: z.boolean().optional(),
+    ...OptionalLimitingWindowSummaryShape,
+  })
+  .superRefine((value, ctx) => {
+    validateOptionalLimitingSummaryFields(value, ctx);
+  });
+export type RateLimitSummaryEntry = z.infer<typeof RateLimitSummaryEntry>;
 
 /** `GET /api/usage/limits`. */
 export const RateLimitsResponse = z.object({
   summary: z
     .object({
       refreshAfterSeconds: z.int().positive().max(86400),
-      entries: z.array(
-        z.object({
-          provider: z.string().min(1),
-          accountId: z.string().min(1),
-          displayName: z.string().min(1),
-          accountLabel: z.string().nullable(),
-          source: z.enum(["host", "account"]),
-          state: z.string(),
-          remainingPercent: z.int().min(0).max(100).nullable(),
-          observedAt: z.string().nullable(),
-          resetsAt: z.string().nullable(),
-          windowId: z.string().nullable(),
-          dataSource: z.string().nullable().optional(),
-          fetchedAt: z.string().nullable().optional(),
-          nextFetchAllowedAt: z.string().nullable().optional(),
-          validity: z.string().nullable().optional(),
-          unavailableReason: z.string().nullable().optional(),
-          manualRefreshAllowed: z.boolean().optional(),
-        }),
-      ),
+      entries: z.array(RateLimitSummaryEntry),
     })
     .optional(),
   windows: z.array(RateLimitWindow),
   warnPercent: z.int(),
   billing: z.record(ProviderId, BillingMode),
+  headroom: NewTaskHeadroom.nullable().optional(),
 });
 export type RateLimitsResponse = z.infer<typeof RateLimitsResponse>;
 

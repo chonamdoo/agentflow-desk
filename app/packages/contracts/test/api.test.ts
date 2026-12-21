@@ -181,6 +181,45 @@ describe("api schemas", () => {
     );
   });
 
+  it("validates optional headroomSelection on StartSessionRequest and rejects forbidden fields", () => {
+    const validSelection = {
+      provider: "codex",
+      limitingWindowId: "weekly",
+      limitingUsedPercentAt: "2026-12-22T09:59:45Z",
+      authGeneration: 3,
+      evaluatedAt: "2026-12-22T10:00:00Z",
+    };
+    const req = roundTrip(StartSessionRequest, {
+      projectId: "p1",
+      provider: "codex",
+      headroomSelection: validSelection,
+    });
+    expect(req.headroomSelection).toEqual(validSelection);
+
+    for (const forbidden of [
+      { autoSwitchOnLimit: true },
+      { backupAccountIds: ["acc-2"] },
+      { retryPrompt: "continue" },
+      { headroomSelectionConfirmed: true },
+    ]) {
+      expect(
+        StartSessionRequest.safeParse({
+          projectId: "p1",
+          provider: "codex",
+          headroomSelection: { ...validSelection, ...forbidden },
+        }).success,
+      ).toBe(false);
+    }
+
+    expect(
+      StartSessionRequest.safeParse({
+        projectId: "p1",
+        provider: "codex",
+        headroomSelection: { ...validSelection, authGeneration: 0 },
+      }).success,
+    ).toBe(false);
+  });
+
   it("round-trips a model refresh response", () => {
     const res = roundTrip(RefreshModelsResponse, {
       providers: [
