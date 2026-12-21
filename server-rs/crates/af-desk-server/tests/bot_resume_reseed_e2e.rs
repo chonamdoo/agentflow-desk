@@ -2579,17 +2579,6 @@ const R1420_STAY: &str = "R1420_STAY_SENTINEL";
 const R1420_PREVIEW: &str = "/api/bots/backups/memory-restore/preview";
 const R1420_UNFORGET: &str = "/api/bots/backups/memory-restore/unforget";
 
-fn enable_memory_restore_review(data_dir: &Path) {
-    let path = data_dir.join("settings.json");
-    let mut settings = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    settings["bots"] = json!({ "memoryRestoreReview": true });
-    fs::write(&path, settings.to_string()).expect("write settings");
-}
-
 async fn pair_fixture_mobile_token(fixture: &ServerFixture, scope: &str, device: &str) -> String {
     let (st, issued, _) = fixture
         .request(
@@ -2722,9 +2711,39 @@ async fn owner_explicit_unforget_restores_only_selected_memory_behind_capability
     }
     assert_r1420_memory(&fixture, bot_id, false).await;
 
-    enable_memory_restore_review(&root.join("data"));
+    let (st, bad_setting, _) = fixture
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            json!({ "bots": { "memoryRestoreReview": "true" } }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_setting}");
+    assert_eq!(bad_setting["error"]["code"], "invalid_settings_patch");
+
     let ro_token = pair_fixture_mobile_token(&fixture, "mobile:readonly", "R1420-RO").await;
     let std_token = pair_fixture_mobile_token(&fixture, "mobile:standard", "R1420-Std").await;
+    for (token, expected_code) in [(&ro_token, "forbidden"), (&std_token, "owner_required")] {
+        let (st, out, _) = fixture
+            .request_with_token(
+                token,
+                Method::PATCH,
+                "/api/settings",
+                json!({ "bots": { "memoryRestoreReview": true } }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{out}");
+        assert_eq!(out["error"]["code"], expected_code);
+    }
+    let (st, enabled, _) = fixture
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            json!({ "bots": { "memoryRestoreReview": true } }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{enabled}");
+    assert_eq!(enabled["bots"]["memoryRestoreReview"], json!(true));
     for token in [&ro_token, &std_token] {
         for (path, body) in [
             (R1420_PREVIEW, json!({ "fileName": file_name })),
@@ -2817,5 +2836,31 @@ async fn owner_explicit_unforget_restores_only_selected_memory_behind_capability
     let args2 = fs::read_to_string(logs.join("args-2.txt")).expect("args 2");
     assert!(args2.contains(R1420_PICK), "{args2}");
     assert!(!args2.contains(R1420_STAY), "{args2}");
+
+    let (st, disabled, _) = fixture
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            json!({ "bots": { "memoryRestoreReview": false } }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["bots"]["memoryRestoreReview"], json!(false));
+    for (path, body) in [
+        (R1420_PREVIEW, json!({ "fileName": file_name })),
+        (
+            R1420_UNFORGET,
+            json!({
+                "fileName": file_name,
+                "items": [{ "botId": bot_id, "noteId": "stay" }]
+            }),
+        ),
+    ] {
+        let (st, out, _) = fixture.request(Method::POST, path, body).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {out}");
+        assert_eq!(out["error"]["code"], "capability_unavailable");
+        assert_eq!(out["error"]["capability"], "bots.memory_restore_review");
+        assert_eq!(out["error"]["reason"], "disabled");
+    }
     fixture.finish().await;
 }

@@ -4008,6 +4008,11 @@ async fn dispatch_authenticated(
             skip_csp,
         )
     {
+        let resp = if decoded_path == crate::personal_connections::device::DISCOVERY {
+            crate::routes_batch3::connectors_runtime::with_no_store(resp)
+        } else {
+            resp
+        };
         return Ok(finalize_local_response(
             attach_cookie(resp, set_cookie),
             parts.method == Method::HEAD,

@@ -619,6 +619,436 @@ async fn cr1_default_fail_closed_and_cr2_explicit_opt_in() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn settings_api_toggles_conversation_quote_and_approved_recall_end_to_end() {
+    let root = temp_dir("settings-api-o03-o04");
+    let (cli_path, count_file, prompts_dir) = build_recording_fake_claude(&root, None);
+    let server = spawn_test_server(&root, Some(cli_path.clone())).await;
+    let port = server.port();
+
+    let (st, snap0, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap0["capabilities"]["items"]["sessions.conversation_quote"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    assert_eq!(
+        snap0["capabilities"]["items"]["sessions.approved_recall"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+
+    let (st, bad_quote, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "conversationQuote": "true" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_quote}");
+    assert_eq!(bad_quote["error"]["code"], "invalid_settings_patch");
+
+    let (st, bad_recall, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "approvedRecall": 1 } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_recall}");
+    assert_eq!(bad_recall["error"]["code"], "invalid_settings_patch");
+
+    let proj_dir = root.join("proj-o03-o04");
+    fs::create_dir_all(&proj_dir).expect("proj dir");
+    let (st, proj, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "OptIn", "slug": "opt-in", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let proj_id = proj["project"]["id"].as_str().expect("proj id").to_string();
+
+    server.shutdown().await;
+    let device_tok = "cds_optin_std_0123456789abcdef0123456789";
+    let readonly_tok = "cds_optin_ro_0123456789abcdef0123456789";
+    write_scoped_mobile_devices(
+        &root.join("data"),
+        port,
+        &[
+            ("ro", readonly_tok, "mobile:readonly", &[proj_id.as_str()]),
+            ("std", device_tok, "mobile:standard", &[proj_id.as_str()]),
+        ],
+    );
+    let server = spawn_test_server_on_port(&root, port, Some(cli_path)).await;
+
+    for (tok, expected_code) in [(readonly_tok, "forbidden"), (device_tok, "owner_required")] {
+        for patch in [
+            json!({ "sessions": { "conversationQuote": true } }),
+            json!({ "sessions": { "approvedRecall": true } }),
+        ] {
+            let (st, err, _) =
+                http_req_with_token(port, tok, Method::PATCH, "/api/settings", Some(patch)).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
+            assert_eq!(err["error"]["code"], expected_code);
+        }
+    }
+
+    let (st, sess_a, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_a}");
+    let sid_a = sess_a["sessionId"].as_str().expect("sid_a").to_string();
+    let sentinel = "O03_O04_SETTINGS_SENTINEL_991";
+
+    let (st, msg1, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/messages"),
+        Some(json!({ "input": { "text": sentinel } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{msg1}");
+    let item_id = msg1["itemId"].as_str().expect("itemId").to_string();
+    wait_for_session_idle_with_turns(port, &sid_a, 1).await;
+    assert_eq!(provider_call_count(&count_file), 1);
+
+    let (st, err_src, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid_a}/items/{item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_src}");
+    assert_eq!(
+        err_src["error"]["capability"],
+        "sessions.conversation_quote"
+    );
+    let (st, err_search, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/search/transcripts?q={sentinel}&speaker=owner"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_search}");
+    let (st, err_quote, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/messages"),
+        Some(json!({
+            "input": { "text": "blocked quote" },
+            "quoteRefs": [{
+                "sessionId": sid_a,
+                "itemId": item_id,
+                "contentRevision": 1,
+                "contentSha256": "a".repeat(64)
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_quote}");
+    assert_eq!(provider_call_count(&count_file), 1);
+
+    let (st, saved_on, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "conversationQuote": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved_on}");
+    assert_eq!(saved_on["sessions"]["conversationQuote"], json!(true));
+    let (st, snap_q_on, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap_q_on["capabilities"]["items"]["sessions.conversation_quote"],
+        json!({ "state": "available" })
+    );
+    assert_eq!(
+        snap_q_on["capabilities"]["items"]["sessions.approved_recall"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+
+    let (st, src, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid_a}/items/{item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{src}");
+    let content_rev = src["contentRevision"].clone();
+    let content_sha = src["contentSha256"].clone();
+
+    let (st, search, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/search/transcripts?q={sentinel}&projectId={proj_id}&speaker=owner"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{search}");
+    assert_eq!(
+        search["hits"]
+            .as_array()
+            .map(|h| h.iter().any(|x| x["itemId"] == item_id)),
+        Some(true),
+        "{search}"
+    );
+
+    let (st, msg2, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/messages"),
+        Some(json!({
+            "input": { "text": "deliver quote once" },
+            "quoteRefs": [{
+                "sessionId": sid_a,
+                "itemId": item_id,
+                "contentRevision": content_rev,
+                "contentSha256": content_sha
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{msg2}");
+    wait_for_session_idle_with_turns(port, &sid_a, 2).await;
+    assert_eq!(provider_call_count(&count_file), 2);
+    let prompt2 = fs::read_to_string(prompts_dir.join("prompt-2.txt")).expect("prompt-2");
+    assert_eq!(prompt2.matches(sentinel).count(), 1, "{prompt2}");
+
+    let (st, msg3, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/messages"),
+        Some(json!({ "input": { "text": "plain follow up" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{msg3}");
+    wait_for_session_idle_with_turns(port, &sid_a, 3).await;
+    assert_eq!(provider_call_count(&count_file), 3);
+    let prompt3 = fs::read_to_string(prompts_dir.join("prompt-3.txt")).expect("prompt-3");
+    assert!(!prompt3.contains(sentinel), "{prompt3}");
+
+    let (st, saved_off, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "conversationQuote": false } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved_off}");
+    assert_eq!(saved_off["sessions"]["conversationQuote"], json!(false));
+
+    let (st, err_src2, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid_a}/items/{item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_src2}");
+    let (st, err_search2, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/search/transcripts?q={sentinel}&speaker=owner"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_search2}");
+    let (st, err_quote2, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/messages"),
+        Some(json!({
+            "input": { "text": "blocked quote after off" },
+            "quoteRefs": [{
+                "sessionId": sid_a,
+                "itemId": item_id,
+                "contentRevision": content_rev,
+                "contentSha256": content_sha
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_quote2}");
+
+    let (st, normal_after_off, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/messages"),
+        Some(json!({ "input": { "text": "normal message still allowed" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{normal_after_off}");
+    wait_for_session_idle_with_turns(port, &sid_a, 4).await;
+    assert_eq!(provider_call_count(&count_file), 4);
+
+    let (st, err_recall_off, _) =
+        http_req(port, Method::POST, "/api/recall/memories", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_recall_off}");
+    assert_eq!(
+        err_recall_off["error"]["capability"],
+        "sessions.approved_recall"
+    );
+
+    let (st, recall_on, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "approvedRecall": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{recall_on}");
+    assert_eq!(recall_on["sessions"]["approvedRecall"], json!(true));
+    let (st, snap_r_on, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap_r_on["capabilities"]["items"]["sessions.conversation_quote"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    assert_eq!(
+        snap_r_on["capabilities"]["items"]["sessions.approved_recall"],
+        json!({ "state": "available" })
+    );
+
+    let (st, approved, _) = http_req(
+        port,
+        Method::POST,
+        "/api/recall/memories",
+        Some(json!({
+            "sessionId": sid_a,
+            "itemId": item_id,
+            "contentRevision": content_rev,
+            "contentSha256": content_sha
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{approved}");
+    let memory_id = approved["memory"]["memoryId"]
+        .as_str()
+        .expect("memoryId")
+        .to_string();
+
+    let (st, listed, raw_listed) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/recall/memories?projectId={proj_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert_eq!(listed["nextSession"]["memoryIds"], json!([memory_id]));
+    assert!(!raw_listed.contains(sentinel));
+
+    let (st, sess_b, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_b}");
+    let sid_b = sess_b["sessionId"].as_str().expect("sid_b").to_string();
+    let (st, msg5, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_b}/messages"),
+        Some(json!({ "input": { "text": "first turn in session b" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{msg5}");
+    wait_for_session_idle_with_turns(port, &sid_b, 1).await;
+    assert_eq!(provider_call_count(&count_file), 5);
+    let prompt5 = fs::read_to_string(prompts_dir.join("prompt-5.txt")).expect("prompt-5");
+    assert_eq!(prompt5.matches(sentinel).count(), 1, "{prompt5}");
+
+    let (st, revoked, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/recall/memories/{memory_id}/revoke"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["alreadyRevoked"], false);
+
+    let (st, sess_c, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_c}");
+    let sid_c = sess_c["sessionId"].as_str().expect("sid_c").to_string();
+    let (st, msg6, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_c}/messages"),
+        Some(json!({ "input": { "text": "first turn after revoke" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{msg6}");
+    wait_for_session_idle_with_turns(port, &sid_c, 1).await;
+    assert_eq!(provider_call_count(&count_file), 6);
+    let prompt6 = fs::read_to_string(prompts_dir.join("prompt-6.txt")).expect("prompt-6");
+    assert!(!prompt6.contains(sentinel), "{prompt6}");
+
+    let (st, recall_off, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "approvedRecall": false } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{recall_off}");
+    assert_eq!(recall_off["sessions"]["approvedRecall"], json!(false));
+    let (st, snap_closed, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap_closed["capabilities"]["items"]["sessions.approved_recall"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    let (st, err_closed, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/recall/memories?projectId={proj_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_closed}");
+    assert_eq!(
+        err_closed["error"]["capability"],
+        "sessions.approved_recall"
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn cr1_beyond_200_page2_subthread_archived_compact_restart_and_one_shot_isolation() {
     let root = temp_dir("deep-lifecycle");
     let data_dir = root.join("data");
