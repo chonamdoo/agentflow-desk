@@ -373,7 +373,7 @@ pub(crate) fn row_to_inbox(row: &Row<'_>) -> rusqlite::Result<InboxItemRecord> {
 }
 
 pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut InboxItemRecord) {
-    if item.kind != "question" || item.id.starts_with("af:") {
+    if item.kind != "question" || item.status != "open" || item.id.starts_with("af:") {
         return;
     }
     let (Some(sid), Some(item_id), Some(req_id)) = (
@@ -383,19 +383,35 @@ pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut Inbo
     ) else {
         return;
     };
-    let row: Option<(Option<String>, String)> = conn
+    let row: Option<(Option<String>, String, String, String)> = conn
         .query_row(
-            "SELECT thread_id, data FROM items \
+            "SELECT thread_id, turn_id, status, data FROM items \
              WHERE session_id = ?1 AND id = ?2 AND kind = 'user_question' LIMIT 1",
             params![sid, item_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((item_thread_id, raw_data)) = row else {
+    let Some((item_thread_id, item_turn_id, item_status, raw_data)) = row else {
         return;
     };
+    if item_status != "in_progress" {
+        return;
+    }
+    let turn_active = conn
+        .query_row(
+            "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+            params![sid, item_turn_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some_and(|s| matches!(s.as_str(), "running" | "starting"));
+    if !turn_active {
+        return;
+    }
     if let (Some(inbox_tid), Some(item_tid)) =
         (item.thread_id.as_deref(), item_thread_id.as_deref())
         && inbox_tid != item_tid
@@ -411,10 +427,20 @@ pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut Inbo
     if data.get("requestId").and_then(Value::as_str) != Some(req_id) {
         return;
     }
+    let fallback_prompt = item
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = item.title.trim();
+            (!t.is_empty()).then_some(t)
+        });
     if let Some(questions) = data.get("questions").and_then(Value::as_array)
-        && crate::bot_approvals::validate_question_schema(questions).is_ok()
+        && let Some(canonical) =
+            crate::bot_approvals::canonicalize_hydrated_questions(questions, fallback_prompt)
     {
-        item.questions = Some(questions.clone());
+        item.questions = Some(canonical);
     }
 }
 

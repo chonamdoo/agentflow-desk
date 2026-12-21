@@ -39,7 +39,11 @@ fn actor_or_default(ctx: &Batch3Context<'_>) -> String {
 }
 
 fn reject_readonly_actor(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
-    if ctx.actor == "mobile:readonly" || ctx.actor.starts_with("mobile:readonly:") {
+    if ctx.actor == "mobile:readonly"
+        || ctx.actor.starts_with("mobile:readonly:")
+        || ctx.actor == "qa:node"
+        || ctx.actor.starts_with("qa:node:")
+    {
         return Some(ctx.err(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -400,6 +404,28 @@ async fn handle_session_runtime_respond(
     if let Some(err_resp) = reject_readonly_actor(ctx) {
         return err_resp;
     }
+    let allowed_projects: Option<Vec<String>> =
+        if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
+            let Some(verified) = ctx.b2.verify_cds_token(bearer) else {
+                return ctx.err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Missing or invalid token",
+                );
+            };
+            if verified.scope == crate::routes_batch2::SCOPE_QA_NODE
+                || verified.scope == crate::routes_batch2::SCOPE_MOBILE_READONLY
+            {
+                return ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "This session is not permitted to respond to session requests",
+                );
+            }
+            (!verified.allowed_project_ids.is_empty()).then_some(verified.allowed_project_ids)
+        } else {
+            None
+        };
     let b1 = ctx.as_batch1();
     let req_id = body
         .get("requestId")
@@ -427,6 +453,19 @@ async fn handle_session_runtime_respond(
     let sid_notify = sid.clone();
     let req_id_notify = request_id.clone();
     let res = run_db(ctx.db, move |db| {
+        if let Some(ref allowed) = allowed_projects {
+            let session = db.get_session(&sid)?;
+            if !session
+                .project_id
+                .as_deref()
+                .is_some_and(|pid| allowed.iter().any(|a| a == pid))
+            {
+                return Err(DbError::Forbidden {
+                    code: "project_forbidden",
+                    message: "This session is not permitted to access this project.".to_string(),
+                });
+            }
+        }
         db.settle_session_inbox_request(&sid, &request_id, &response_payload)
     })
     .await;

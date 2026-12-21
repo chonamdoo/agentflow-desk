@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{DeskClient, DeskConfig, HostMode, ItemStatus, RuntimeResponse};
+use desk_protocol::{DeskClient, DeskConfig, DeskError, HostMode, ItemStatus};
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Bounds, ElementId, Entity, Keystroke, Modifiers, Pixels,
-    Point, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ElementId, Entity, FocusHandle, Keystroke,
+    Modifiers, Pixels, Point, Window, WindowBounds, WindowOptions, px, size,
 };
 use serde_json::{Value, json};
 
@@ -21,15 +21,17 @@ use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
 use crate::session_question_card::{
-    SessionQuestionDraftKey, SessionQuestionMeta, session_question_cancel_id,
-    session_question_card_id, session_question_custom_input_id, session_question_custom_toggle_id,
-    session_question_error_id, session_question_option_id, session_question_submit_id,
+    SessionQuestionDraftKey, SessionQuestionDraftStore, SessionQuestionMeta,
+    SessionQuestionRespondError, session_question_cancel_id, session_question_card_id,
+    session_question_custom_input_id, session_question_custom_toggle_id, session_question_error_id,
+    session_question_option_id, session_question_submit_id,
 };
 use crate::{CenterMode, DeskApp, ProjectTab, build_app_keybindings, platform_titlebar_options};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const HOST_TOKEN: &str = "session-question-journey-token-0123456789abcdef";
+const BAD_RETRY_TOKEN: &str = "invalid-token-for-retry-check";
 const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Journey {
@@ -186,7 +188,6 @@ scenarios = {
                                 {"label": "없음", "description": "추가 없음"},
                             ],
                             "multiSelect": False,
-                            "allowFreeText": True,
                         },
                     ]
                 },
@@ -209,7 +210,6 @@ scenarios = {
                                 {"label": "변경", "description": "새 설정 적용"},
                             ],
                             "multiSelect": False,
-                            "allowFreeText": True,
                         }
                     ]
                 },
@@ -914,6 +914,280 @@ async fn wait_for_thread_surface(
     }
 }
 
+fn question_store<'a>(
+    app: &'a DeskApp,
+    surface: &str,
+    cx: &'a App,
+) -> Result<&'a SessionQuestionDraftStore, String> {
+    match surface {
+        "thread" => Ok(&app.thread_question_drafts),
+        "inbox-detail" => Ok(&app.inbox_pane.read(cx).question_drafts),
+        other => Err(format!("unsupported question surface: {other}")),
+    }
+}
+
+fn advance_tab_step(win: &mut Window, cx: &mut App) {
+    let before = win.focused(cx);
+    win.dispatch_keystroke(keystroke("tab", false), cx);
+    if win.focused(cx) == before {
+        win.focus_next();
+    }
+    win.refresh();
+    win.draw(cx).clear();
+}
+
+fn focus_handle_via_tab(
+    win: &mut Window,
+    app_entity: &Entity<DeskApp>,
+    target: &FocusHandle,
+    label: &str,
+    cx: &mut App,
+) -> Result<(), String> {
+    const MAX_TAB_STEPS: usize = 256;
+    if target.is_focused(win) && win.focused(cx).as_ref() == Some(target) {
+        win.refresh();
+        win.draw(cx).clear();
+        if target.is_focused(win) && win.focused(cx).as_ref() == Some(target) {
+            return Ok(());
+        }
+    }
+    let mut visited: Vec<FocusHandle> = Vec::new();
+    for _ in 0..MAX_TAB_STEPS {
+        advance_tab_step(win, cx);
+        if target.is_focused(win) && win.focused(cx).as_ref() == Some(target) {
+            return Ok(());
+        }
+        if let Some(current) = win.focused(cx)
+            && !visited.contains(&current)
+        {
+            visited.push(current);
+        }
+    }
+    let app = app_entity.read(cx);
+    Err(format!(
+        "tab traversal did not reach {label} within {MAX_TAB_STEPS} steps \
+         (unique_stops={}, focused={}, mode={:?}, tab={:?}, starter={})",
+        visited.len(),
+        win.focused(cx).is_some(),
+        app.center_mode,
+        app.project_tab,
+        app.starter_surface_visible(cx),
+    ))
+}
+
+fn select_option_via_keyboard(
+    window: AnyWindowHandle,
+    app_entity: &Entity<DeskApp>,
+    surface: &str,
+    meta: &SessionQuestionMeta,
+    question_index: usize,
+    option_index: usize,
+    trigger_key: &str,
+    cx: &mut AsyncApp,
+) -> Result<FocusHandle, String> {
+    let q = meta.questions.get(question_index).ok_or_else(|| {
+        format!(
+            "missing question_index {question_index} for {surface}/{}",
+            meta.request_id
+        )
+    })?;
+    let opt = q.options.get(option_index).ok_or_else(|| {
+        format!(
+            "missing option_index {option_index} for {surface}/{}/{}",
+            meta.request_id, q.id
+        )
+    })?;
+    let q_id = q.id.clone();
+    let opt_id = opt.id.clone();
+    let draft_key = meta.draft_key();
+    let label = format!("question-opt-{question_index}-{option_index}");
+    let trigger = trigger_key.to_string();
+
+    window
+        .update(cx, |_, win, cx| -> Result<FocusHandle, String> {
+            win.refresh();
+            win.draw(cx).clear();
+            let target = {
+                let app = app_entity.read(cx);
+                let store = question_store(app, surface, cx)?;
+                store
+                    .option_focus_handle(&draft_key, question_index, option_index)
+                    .ok_or_else(|| {
+                        format!(
+                            "missing registered focus handle for {label} on {surface}/{}",
+                            meta.request_id
+                        )
+                    })?
+            };
+            win.blur();
+            focus_handle_via_tab(win, app_entity, &target, &label, cx)?;
+            if !target.is_focused(win) {
+                return Err(format!(
+                    "{label} lost focus before {trigger} on {surface}/{}",
+                    meta.request_id
+                ));
+            }
+            win.dispatch_keystroke(keystroke(&trigger, false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+
+            let (in_flight, matched) = {
+                let app = app_entity.read(cx);
+                let store = question_store(app, surface, cx)?;
+                let in_flight = store.is_in_flight(&meta.session_id, &meta.request_id);
+                let matched = store
+                    .draft_for(&draft_key)
+                    .and_then(|d| d.per_question.get(&q_id))
+                    .is_some_and(|qd| qd.selected_option_ids.iter().any(|id| id == &opt_id));
+                (in_flight, matched)
+            };
+            if in_flight {
+                return Err(format!(
+                    "{label} triggered unexpected submit on {surface}/{}",
+                    meta.request_id
+                ));
+            }
+            if !matched {
+                return Err(format!(
+                    "keyboard dispatch ({trigger}) did not select {label} ({q_id}/{opt_id}) on {surface}/{}",
+                    meta.request_id
+                ));
+            }
+            Ok(target)
+        })
+        .map_err(|e| format!("select option via keyboard: {e}"))?
+}
+
+fn toggle_custom_via_keyboard(
+    window: AnyWindowHandle,
+    app_entity: &Entity<DeskApp>,
+    surface: &str,
+    meta: &SessionQuestionMeta,
+    question_index: usize,
+    trigger_key: &str,
+    cx: &mut AsyncApp,
+) -> Result<FocusHandle, String> {
+    let q = meta.questions.get(question_index).ok_or_else(|| {
+        format!(
+            "missing question_index {question_index} for {surface}/{}",
+            meta.request_id
+        )
+    })?;
+    let q_id = q.id.clone();
+    let draft_key = meta.draft_key();
+    let label = format!("question-custom-toggle-{question_index}");
+    let trigger = trigger_key.to_string();
+
+    window
+        .update(cx, |_, win, cx| -> Result<FocusHandle, String> {
+            win.refresh();
+            win.draw(cx).clear();
+            let target = {
+                let app = app_entity.read(cx);
+                let store = question_store(app, surface, cx)?;
+                store
+                    .custom_toggle_focus_handle(&draft_key, question_index)
+                    .ok_or_else(|| {
+                        format!(
+                            "missing registered focus handle for {label} on {surface}/{}",
+                            meta.request_id
+                        )
+                    })?
+            };
+            win.blur();
+            focus_handle_via_tab(win, app_entity, &target, &label, cx)?;
+            if !target.is_focused(win) {
+                return Err(format!(
+                    "{label} lost focus before {trigger} on {surface}/{}",
+                    meta.request_id
+                ));
+            }
+            win.dispatch_keystroke(keystroke(&trigger, false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+
+            let (in_flight, opened) = {
+                let app = app_entity.read(cx);
+                let store = question_store(app, surface, cx)?;
+                let in_flight = store.is_in_flight(&meta.session_id, &meta.request_id);
+                let opened = store
+                    .draft_for(&draft_key)
+                    .and_then(|d| d.per_question.get(&q_id))
+                    .is_some_and(|qd| qd.custom_open);
+                (in_flight, opened)
+            };
+            if in_flight {
+                return Err(format!(
+                    "{label} triggered unexpected submit on {surface}/{}",
+                    meta.request_id
+                ));
+            }
+            if !opened {
+                return Err(format!(
+                    "keyboard dispatch ({trigger}) did not open custom input for {label} ({q_id}) on {surface}/{}",
+                    meta.request_id
+                ));
+            }
+            Ok(target)
+        })
+        .map_err(|e| format!("toggle custom via keyboard: {e}"))?
+}
+
+#[derive(Clone, Copy)]
+enum QuestionCardAction {
+    Cancel,
+    Submit,
+}
+
+fn activate_card_action_via_keyboard(
+    window: AnyWindowHandle,
+    app_entity: &Entity<DeskApp>,
+    surface: &str,
+    meta: &SessionQuestionMeta,
+    action: QuestionCardAction,
+    trigger_key: &str,
+    cx: &mut AsyncApp,
+) -> Result<FocusHandle, String> {
+    let draft_key = meta.draft_key();
+    let trigger = trigger_key.to_string();
+    window
+        .update(cx, |_, win, cx| -> Result<FocusHandle, String> {
+            let label = match action {
+                QuestionCardAction::Cancel => "question-cancel",
+                QuestionCardAction::Submit => "question-submit",
+            };
+            win.refresh();
+            win.draw(cx).clear();
+            let target = {
+                let app = app_entity.read(cx);
+                let store = question_store(app, surface, cx)?;
+                match action {
+                    QuestionCardAction::Cancel => store.cancel_focus_handle(&draft_key),
+                    QuestionCardAction::Submit => store.submit_focus_handle(&draft_key),
+                }
+                .ok_or_else(|| {
+                    format!(
+                        "missing registered focus handle for {label} on {surface}/{}",
+                        meta.request_id
+                    )
+                })?
+            };
+            win.blur();
+            focus_handle_via_tab(win, app_entity, &target, label, cx)?;
+            if !target.is_focused(win) {
+                return Err(format!(
+                    "{label} lost focus before {trigger} on {surface}/{}",
+                    meta.request_id
+                ));
+            }
+            win.dispatch_keystroke(keystroke(&trigger, false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            Ok(target)
+        })
+        .map_err(|e| format!("activate card action via keyboard: {e}"))?
+}
+
 fn focus_custom_input_via_tab_traversal(
     window: AnyWindowHandle,
     app_entity: &Entity<DeskApp>,
@@ -922,20 +1196,13 @@ fn focus_custom_input_via_tab_traversal(
     question_id: &str,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    const MAX_TAB_STEPS: usize = 256;
     window
         .update(cx, |_, win, cx| -> Result<(), String> {
+            win.refresh();
+            win.draw(cx).clear();
             let target_handle = {
                 let app = app_entity.read(cx);
-                let store = match surface {
-                    "thread" => &app.thread_question_drafts,
-                    "inbox-detail" => &app.inbox_pane.read(cx).question_drafts,
-                    other => {
-                        return Err(format!(
-                            "unsupported question surface for tab traversal: {other}"
-                        ));
-                    }
-                };
+                let store = question_store(app, surface, cx)?;
                 store
                     .custom_input_focus_handle(draft_key, question_id)
                     .cloned()
@@ -946,26 +1213,12 @@ fn focus_custom_input_via_tab_traversal(
                         )
                     })?
             };
-
             win.blur();
-            for _ in 0..MAX_TAB_STEPS {
-                win.focus_next();
-                if target_handle.is_focused(win) {
-                    win.refresh();
-                    win.draw(cx).clear();
-                    if !target_handle.is_focused(win) {
-                        return Err(format!(
-                            "custom input focus lost after draw for {surface}/{}/{question_id}",
-                            draft_key.request_id
-                        ));
-                    }
-                    return Ok(());
-                }
-            }
-            Err(format!(
-                "tab traversal did not reach custom input for {surface}/{}/{question_id} within {MAX_TAB_STEPS} steps",
+            let label = format!(
+                "custom input for {surface}/{}/{question_id}",
                 draft_key.request_id
-            ))
+            );
+            focus_handle_via_tab(win, app_entity, &target_handle, &label, cx)
         })
         .map_err(|e| format!("focus custom input via tab traversal: {e}"))?
 }
@@ -1024,6 +1277,104 @@ fn keystroke(key: &str, platform: bool) -> Keystroke {
     }
 }
 
+struct FailedDirectEntrySnapshot {
+    still_in_thread: bool,
+    still_in_inbox: bool,
+    preserved_text: Option<String>,
+    thread_inline_error: Option<String>,
+    inbox_inline_error: Option<String>,
+    thread_pane_error: Option<String>,
+    inbox_pane_error: Option<String>,
+    thread_status_notice: Option<String>,
+    inbox_status_notice: Option<String>,
+}
+
+fn verify_failed_direct_entry_status(
+    surface_label: &str,
+    message: &str,
+    conflict_message: &str,
+    bad_token: &str,
+) -> Result<(), String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{surface_label}: empty error status on 401 retry"));
+    }
+    if !trimmed
+        .chars()
+        .any(|ch| ('\u{AC00}'..='\u{D7A3}').contains(&ch))
+    {
+        return Err(format!(
+            "{surface_label}: error status must be user-facing Korean text, got {message:?}"
+        ));
+    }
+    let has_failure_context = [
+        "실패",
+        "인증",
+        "권한",
+        "만료",
+        "거부",
+        "저장",
+        "오류",
+        "처리하지 못",
+        "전송하지 못",
+        "유효하지",
+    ]
+    .iter()
+    .any(|cue| trimmed.contains(cue));
+    let has_user_guidance = [
+        "초안",
+        "유지",
+        "다시",
+        "확인",
+        "연결",
+        "로그인",
+        "재설정",
+    ]
+    .iter()
+    .any(|cue| trimmed.contains(cue));
+    if !has_failure_context || !has_user_guidance {
+        return Err(format!(
+            "{surface_label}: error status is not helpful enough for failed direct entry: {message:?}"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed == conflict_message.trim()
+        || [
+            "이미 다른 응답",
+            "이미 처리",
+            "충돌",
+            "request_already_settled",
+            "already settled",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return Err(format!(
+            "{surface_label}: failed direct entry status must be distinct from conflict ({conflict_message:?}), got {message:?}"
+        ));
+    }
+    if trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains('"')
+        || trimmed.contains(HOST_TOKEN)
+        || trimmed.contains(bad_token)
+        || [
+            "http error",
+            "unauthorized",
+            "bearer",
+            "authorization",
+            "token",
+        ]
+        .iter()
+        .any(|leak| lower.contains(leak))
+    {
+        return Err(format!(
+            "{surface_label}: error status must not expose raw server JSON or token details, got {message:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn text_keystroke(ch: char) -> Keystroke {
     let s = ch.to_string();
     Keystroke {
@@ -1031,81 +1382,6 @@ fn text_keystroke(ch: char) -> Keystroke {
         key: s.clone(),
         key_char: Some(s),
     }
-}
-
-fn dispatch_inbox_question_respond(
-    app_entity: &Entity<DeskApp>,
-    meta: &SessionQuestionMeta,
-    response: RuntimeResponse,
-    cx: &mut AsyncApp,
-) -> Result<(), String> {
-    app_entity
-        .read_with(cx, |app, _| {
-            let ui_gen = app.quota_connection_generation.load(Ordering::Acquire);
-            let live_gen = app.backend.connection_generation();
-            if ui_gen != live_gen {
-                return Err(format!(
-                    "inbox respond connection epoch mismatch: ui={ui_gen} live={live_gen}"
-                ));
-            }
-            app.pending_question_respond_epochs
-                .lock()
-                .expect("question_respond_epochs")
-                .insert((meta.session_id.clone(), meta.request_id.clone()), live_gen);
-            app.backend.respond_session_question(
-                meta.inbox_id.clone(),
-                meta.session_id.clone(),
-                meta.request_id.clone(),
-                response,
-            );
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?
-}
-
-fn dispatch_thread_question_respond(
-    app_entity: &Entity<DeskApp>,
-    meta: &SessionQuestionMeta,
-    response: RuntimeResponse,
-    cx: &mut AsyncApp,
-) -> Result<(), String> {
-    app_entity
-        .read_with(cx, |app, cx| {
-            let expected_gen = app.quota_connection_generation.load(Ordering::Acquire);
-            let live_gen = app.backend.connection_generation();
-            if live_gen != expected_gen {
-                return Err(format!(
-                    "thread respond connection epoch mismatch: expected={expected_gen} live={live_gen}"
-                ));
-            }
-            let live_sid = app.session_slot.lock().expect("sid").clone();
-            let expected_sid = app
-                .thread_pane
-                .read(cx)
-                .session_id
-                .clone()
-                .or_else(|| app.active_session_id.clone());
-            if live_sid.as_deref() != Some(meta.session_id.as_str())
-                || expected_sid.as_deref() != Some(meta.session_id.as_str())
-            {
-                return Err(format!(
-                    "thread respond session mismatch: live={live_sid:?} expected={expected_sid:?} meta={}",
-                    meta.session_id
-                ));
-            }
-            app.pending_question_respond_epochs
-                .lock()
-                .expect("question_respond_epochs")
-                .insert((meta.session_id.clone(), meta.request_id.clone()), live_gen);
-            app.backend.respond_session_question(
-                meta.inbox_id.clone(),
-                meta.session_id.clone(),
-                meta.request_id.clone(),
-                response,
-            );
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?
 }
 
 async fn run_journey(
@@ -1206,20 +1482,44 @@ async fn run_journey(
     })
     .await?;
 
-    let keep_payload = app_entity
-        .update(cx, |app, cx| -> Result<RuntimeResponse, String> {
+    app_entity
+        .update(cx, |app, cx| {
             app.inbox_pane.update(cx, |pane, cx| {
                 pane.selected_item_id = Some(keep_meta.inbox_id.clone());
+                cx.notify();
+            });
+        })
+        .map_err(|e| e.to_string())?;
+
+    verify_question_card_rendered(
+        window,
+        app_entity,
+        &QuestionCardRenderCheck {
+            surface: "inbox-detail",
+            meta: &keep_meta,
+            custom_open_qid: None,
+            expect_error: false,
+            bounds_target_id: None,
+        },
+        cx,
+    )?;
+
+    let _ = activate_card_action_via_keyboard(
+        window,
+        app_entity,
+        "inbox-detail",
+        &keep_meta,
+        QuestionCardAction::Submit,
+        "enter",
+        cx,
+    )?;
+
+    app_entity
+        .update(cx, |app, cx| -> Result<(), String> {
+            app.inbox_pane.update(cx, |pane, cx| {
                 let key = keep_meta.draft_key();
                 let q0 = &keep_meta.questions[0];
 
-                if pane
-                    .question_drafts
-                    .begin_submit(&keep_meta, None, None, false)
-                    .is_ok()
-                {
-                    return Err("empty selection must not submit".to_string());
-                }
                 if pane
                     .question_drafts
                     .is_in_flight(&keep_meta.session_id, &keep_meta.request_id)
@@ -1245,38 +1545,68 @@ async fn run_journey(
                 if pane.question_drafts.draft_for(&key).is_some() {
                     return Err("unregistered option label must be ignored".to_string());
                 }
-
-                pane.question_drafts.cycle_option_keyboard(&key, q0, 1);
-                pane.question_drafts.cycle_option_keyboard(&key, q0, 1);
-                pane.question_drafts.cycle_option_keyboard(&key, q0, -1);
-
-                let selected = pane
-                    .question_drafts
-                    .draft_for(&key)
-                    .and_then(|d| d.per_question.get("q0"))
-                    .map(|q| q.selected_option_ids.clone())
-                    .unwrap_or_default();
-                if selected != vec!["q0_o0".to_string()] {
-                    return Err(format!(
-                        "keyboard cycling must land on q0_o0, got {selected:?}"
-                    ));
-                }
-
-                let payload = pane
-                    .question_drafts
-                    .begin_submit(&keep_meta, None, None, false)?;
-                if pane
-                    .question_drafts
-                    .begin_submit(&keep_meta, None, None, false)
-                    .is_ok()
-                {
-                    return Err("duplicate submit while in-flight must be blocked".to_string());
-                }
                 cx.notify();
-                Ok(payload)
+                Ok(())
             })
         })
         .map_err(|e| e.to_string())??;
+
+    let keep_opt0_handle = select_option_via_keyboard(
+        window,
+        app_entity,
+        "inbox-detail",
+        &keep_meta,
+        0,
+        0,
+        "space",
+        cx,
+    )?;
+
+    window
+        .update(cx, |_, win, cx| -> Result<(), String> {
+            if !keep_opt0_handle.is_focused(win) {
+                return Err("question-opt-0-0 not focused before arrow cycling".to_string());
+            }
+            win.dispatch_keystroke(keystroke("down", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let after_down = app_entity
+                .read(cx)
+                .inbox_pane
+                .read(cx)
+                .question_drafts
+                .draft_for(&keep_meta.draft_key())
+                .and_then(|d| d.per_question.get("q0"))
+                .map(|q| q.selected_option_ids.clone())
+                .unwrap_or_default();
+            if after_down != vec!["q0_o1".to_string()] {
+                return Err(format!(
+                    "down arrow keystroke must select q0_o1, got {after_down:?}"
+                ));
+            }
+            if win.focused(cx).is_none() {
+                return Err("focus lost after down arrow keystroke".to_string());
+            }
+            win.dispatch_keystroke(keystroke("up", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let after_up = app_entity
+                .read(cx)
+                .inbox_pane
+                .read(cx)
+                .question_drafts
+                .draft_for(&keep_meta.draft_key())
+                .and_then(|d| d.per_question.get("q0"))
+                .map(|q| q.selected_option_ids.clone())
+                .unwrap_or_default();
+            if after_up != vec!["q0_o0".to_string()] {
+                return Err(format!(
+                    "up arrow keystroke must return to q0_o0, got {after_up:?}"
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("arrow cycle keep options: {e}"))??;
 
     verify_question_card_rendered(
         window,
@@ -1290,7 +1620,42 @@ async fn run_journey(
         },
         cx,
     )?;
-    dispatch_inbox_question_respond(app_entity, &keep_meta, keep_payload, cx)?;
+
+    let _ = activate_card_action_via_keyboard(
+        window,
+        app_entity,
+        "inbox-detail",
+        &keep_meta,
+        QuestionCardAction::Submit,
+        "enter",
+        cx,
+    )?;
+
+    app_entity
+        .update(cx, |app, cx| -> Result<(), String> {
+            app.inbox_pane.update(cx, |pane, _| {
+                let in_flight = pane
+                    .question_drafts
+                    .is_in_flight(&keep_meta.session_id, &keep_meta.request_id);
+                let still_open = pane
+                    .question_metas
+                    .values()
+                    .any(|m| m.request_id == "req-q-keep-1");
+                if !in_flight && still_open {
+                    return Err("question-submit did not dispatch keep response".to_string());
+                }
+                if in_flight
+                    && pane
+                        .question_drafts
+                        .begin_submit(&keep_meta, None, None, false)
+                        .is_ok()
+                {
+                    return Err("duplicate submit while in-flight must be blocked".to_string());
+                }
+                Ok(())
+            })
+        })
+        .map_err(|e| e.to_string())??;
 
     wait_for(
         cx,
@@ -1371,17 +1736,13 @@ async fn run_journey(
         cx,
     )?;
 
-    let change_payload = app_entity
-        .update(cx, |app, cx| -> Result<RuntimeResponse, String> {
-            let key = change_meta.draft_key();
-            let q0 = &change_meta.questions[0];
-            app.thread_question_drafts.toggle_option(&key, q0, "q0_o1");
+    app_entity
+        .read_with(cx, |app, _| -> Result<(), String> {
             let transcript_item = app
                 .thread_transcript_user_questions
                 .iter()
-                .find(|t| t.id == change_meta.item_id)
-                .cloned();
-            if let Some(ref t) = transcript_item
+                .find(|t| t.id == change_meta.item_id);
+            if let Some(t) = transcript_item
                 && t.status != ItemStatus::InProgress
             {
                 return Err(format!(
@@ -1389,19 +1750,42 @@ async fn run_journey(
                     t.status
                 ));
             }
-            let session_archived = app.thread_pane.read(cx).session_archived;
-            let payload = app.thread_question_drafts.begin_submit(
-                &change_meta,
-                Some(&sid_two),
-                transcript_item.as_ref(),
-                session_archived,
-            )?;
-            cx.notify();
-            Ok(payload)
+            Ok(())
         })
         .map_err(|e| e.to_string())??;
 
-    dispatch_thread_question_respond(app_entity, &change_meta, change_payload, cx)?;
+    let _ = select_option_via_keyboard(
+        window,
+        app_entity,
+        "thread",
+        &change_meta,
+        0,
+        1,
+        "enter",
+        cx,
+    )?;
+    let _ = activate_card_action_via_keyboard(
+        window,
+        app_entity,
+        "thread",
+        &change_meta,
+        QuestionCardAction::Submit,
+        "enter",
+        cx,
+    )?;
+    let change_dispatched = app_entity
+        .read_with(cx, |app, _| {
+            app.thread_question_drafts
+                .is_in_flight(&change_meta.session_id, &change_meta.request_id)
+                || !app
+                    .thread_pending_questions
+                    .iter()
+                    .any(|m| m.request_id == "req-q-change-1")
+        })
+        .map_err(|e| e.to_string())?;
+    if !change_dispatched {
+        return Err("question-submit did not dispatch req-q-change-1".to_string());
+    }
 
     wait_for_question_sync(
         cx,
@@ -1431,29 +1815,38 @@ async fn run_journey(
         },
         cx,
     )?;
-    let second_payload = app_entity
-        .update(cx, |app, cx| -> Result<RuntimeResponse, String> {
-            let key = second_meta.draft_key();
-            let q0 = &second_meta.questions[0];
-            app.thread_question_drafts.toggle_option(&key, q0, "q0_o0");
-            let transcript_item = app
-                .thread_transcript_user_questions
-                .iter()
-                .find(|t| t.id == second_meta.item_id)
-                .cloned();
-            let session_archived = app.thread_pane.read(cx).session_archived;
-            let payload = app.thread_question_drafts.begin_submit(
-                &second_meta,
-                Some(&sid_two),
-                transcript_item.as_ref(),
-                session_archived,
-            )?;
-            cx.notify();
-            Ok(payload)
+    let _ = select_option_via_keyboard(
+        window,
+        app_entity,
+        "thread",
+        &second_meta,
+        0,
+        0,
+        "space",
+        cx,
+    )?;
+    let _ = activate_card_action_via_keyboard(
+        window,
+        app_entity,
+        "thread",
+        &second_meta,
+        QuestionCardAction::Submit,
+        "space",
+        cx,
+    )?;
+    let second_dispatched = app_entity
+        .read_with(cx, |app, _| {
+            app.thread_question_drafts
+                .is_in_flight(&second_meta.session_id, &second_meta.request_id)
+                || !app
+                    .thread_pending_questions
+                    .iter()
+                    .any(|m| m.request_id == "req-q-second-2")
         })
-        .map_err(|e| e.to_string())??;
-
-    dispatch_thread_question_respond(app_entity, &second_meta, second_payload, cx)?;
+        .map_err(|e| e.to_string())?;
+    if !second_dispatched {
+        return Err("question-submit did not dispatch req-q-second-2".to_string());
+    }
 
     wait_for(
         cx,
@@ -1538,29 +1931,60 @@ async fn run_journey(
 
     let custom_meta = find_thread_question_meta(app_entity, "req-q-custom-1", cx)?
         .ok_or_else(|| "missing req-q-custom-1 in thread_pane".to_string())?;
+    if custom_meta.questions.len() != 2
+        || custom_meta.questions[0].allow_free_text
+        || !custom_meta.questions[1].allow_free_text
+    {
+        return Err(format!(
+            "unexpected custom question allow_free_text schema: {custom_meta:?}"
+        ));
+    }
     let custom_key = custom_meta.draft_key();
 
+    let _ = toggle_custom_via_keyboard(
+        window,
+        app_entity,
+        "thread",
+        &custom_meta,
+        1,
+        "space",
+        cx,
+    )?;
+    let _ = select_option_via_keyboard(
+        window,
+        app_entity,
+        "thread",
+        &custom_meta,
+        0,
+        0,
+        "space",
+        cx,
+    )?;
+    let _ = activate_card_action_via_keyboard(
+        window,
+        app_entity,
+        "thread",
+        &custom_meta,
+        QuestionCardAction::Submit,
+        "enter",
+        cx,
+    )?;
+
     app_entity
-        .update(cx, |app, cx| -> Result<(), String> {
-            let q0 = &custom_meta.questions[0];
-            let q1 = &custom_meta.questions[1];
-            app.thread_question_drafts
-                .toggle_option(&custom_key, q0, "q0_o0");
-            app.thread_question_drafts.toggle_custom(&custom_key, q1);
+        .read_with(cx, |app, _| -> Result<(), String> {
             if app
                 .thread_question_drafts
                 .is_in_flight(&custom_meta.session_id, &custom_meta.request_id)
             {
-                return Err("opening custom input must not submit".to_string());
+                return Err("empty custom input must not submit".to_string());
             }
             if app
                 .thread_question_drafts
-                .begin_submit(&custom_meta, Some(&sid_custom), None, false)
-                .is_ok()
+                .inline_error(&custom_meta.session_id, &custom_meta.request_id)
+                .is_none()
             {
-                return Err("empty custom input must not submit".to_string());
+                return Err("empty custom input must record inline error".to_string());
             }
-            cx.notify();
             Ok(())
         })
         .map_err(|e| e.to_string())??;
@@ -1643,9 +2067,10 @@ async fn run_journey(
         .expect("client_slot")
         .clone()
         .ok_or_else(|| "missing connected DeskClient".to_string())?;
-    let bad_client =
-        DeskClient::new(DeskConfig::new(base_url, "invalid-token-for-retry-check").map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let bad_client = DeskClient::new(
+        DeskConfig::new(base_url, BAD_RETRY_TOKEN).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     *backend.client_slot.lock().expect("client_slot") = Some(bad_client);
 
     window
@@ -1674,30 +2099,95 @@ async fn run_journey(
     )
     .await?;
 
-    let (still_in_thread, still_in_inbox, preserved_text) = app_entity
+    let failed_snapshot = app_entity
         .read_with(cx, |app, cx| {
             let inbox = app.inbox_pane.read(cx);
-            let t_open = app
-                .thread_pending_questions
-                .iter()
-                .any(|m| m.request_id == "req-q-custom-1");
-            let i_open = inbox
-                .question_metas
-                .values()
-                .any(|m| m.request_id == "req-q-custom-1");
-            let txt = app
-                .thread_question_drafts
-                .draft_for(&custom_key)
-                .and_then(|d| d.per_question.get("q1"))
-                .map(|q| q.custom_text.clone());
-            (t_open, i_open, txt)
+            let thread = app.thread_pane.read(cx);
+            FailedDirectEntrySnapshot {
+                still_in_thread: app
+                    .thread_pending_questions
+                    .iter()
+                    .any(|m| m.request_id == "req-q-custom-1"),
+                still_in_inbox: inbox
+                    .question_metas
+                    .values()
+                    .any(|m| m.request_id == "req-q-custom-1"),
+                preserved_text: app
+                    .thread_question_drafts
+                    .draft_for(&custom_key)
+                    .and_then(|d| d.per_question.get("q1"))
+                    .map(|q| q.custom_text.clone()),
+                thread_inline_error: app
+                    .thread_question_drafts
+                    .inline_error(&sid_custom, "req-q-custom-1")
+                    .map(str::to_owned),
+                inbox_inline_error: inbox
+                    .question_drafts
+                    .inline_error(&sid_custom, "req-q-custom-1")
+                    .map(str::to_owned),
+                thread_pane_error: thread.error_message.clone(),
+                inbox_pane_error: inbox.error_message.clone(),
+                thread_status_notice: app.thread_question_drafts.status_notice.clone(),
+                inbox_status_notice: inbox.status_notice.clone(),
+            }
         })
         .map_err(|e| e.to_string())?;
-    if !still_in_thread || !still_in_inbox || preserved_text.as_deref() != Some(expected_custom.as_str())
+    if !failed_snapshot.still_in_thread
+        || !failed_snapshot.still_in_inbox
+        || failed_snapshot.preserved_text.as_deref() != Some(expected_custom.as_str())
     {
         return Err(format!(
-            "error must preserve card and multiline draft: thread={still_in_thread} inbox={still_in_inbox} text={preserved_text:?}"
+            "error must preserve card and multiline draft: thread={} inbox={} text={:?}",
+            failed_snapshot.still_in_thread,
+            failed_snapshot.still_in_inbox,
+            failed_snapshot.preserved_text
         ));
+    }
+    if failed_snapshot.thread_status_notice.is_some()
+        || failed_snapshot.inbox_status_notice.is_some()
+    {
+        return Err(format!(
+            "failed direct entry must not report saved status notice: thread={:?} inbox={:?}",
+            failed_snapshot.thread_status_notice, failed_snapshot.inbox_status_notice
+        ));
+    }
+    let conflict_reference =
+        SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"request_already_settled","message":"already settled"}}"#
+                .to_string(),
+        });
+    let auth_retry_error = failed_snapshot
+        .thread_inline_error
+        .ok_or_else(|| "missing thread inline error after 401 submit".to_string())?;
+    verify_failed_direct_entry_status(
+        "thread_inline_error",
+        &auth_retry_error,
+        &conflict_reference.message,
+        BAD_RETRY_TOKEN,
+    )?;
+    for (surface_label, maybe_error) in [
+        (
+            "inbox_inline_error",
+            failed_snapshot.inbox_inline_error.as_deref(),
+        ),
+        (
+            "thread_pane.error_message",
+            failed_snapshot.thread_pane_error.as_deref(),
+        ),
+        (
+            "inbox_pane.error_message",
+            failed_snapshot.inbox_pane_error.as_deref(),
+        ),
+    ] {
+        if let Some(err_msg) = maybe_error {
+            verify_failed_direct_entry_status(
+                surface_label,
+                err_msg,
+                &conflict_reference.message,
+                BAD_RETRY_TOKEN,
+            )?;
+        }
     }
 
     *backend.client_slot.lock().expect("client_slot") = Some(valid_client);
@@ -1833,6 +2323,16 @@ async fn run_journey(
             "conflicting answer must return 409: {st_conflict} {conflict_resp}"
         ));
     }
+    let real_conflict_error =
+        SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: st_conflict,
+            message: conflict_resp.to_string(),
+        });
+    if auth_retry_error.trim() == real_conflict_error.message.trim() {
+        return Err(format!(
+            "401 failed direct entry status must differ from real-server 409 conflict status: {auth_retry_error:?}"
+        ));
+    }
 
     let sid_cancel = create_supervised_session(base_url, project_id, workspace_dir, "취소 확인 세션")?;
     wait_for(cx, "sid_cancel loaded in DeskApp", WAIT_TIMEOUT, |cx| {
@@ -1872,30 +2372,21 @@ async fn run_journey(
 
     let cancel_meta = find_inbox_question_meta(app_entity, "req-q-cancel-1", cx)?
         .ok_or_else(|| "missing req-q-cancel-1 in inbox_pane".to_string())?;
+    if cancel_meta.questions.len() != 1 || !cancel_meta.questions[0].allow_free_text {
+        return Err(format!(
+            "unexpected cancel question allow_free_text schema: {cancel_meta:?}"
+        ));
+    }
 
-    let cancel_payload = app_entity
-        .update(cx, |app, cx| -> Result<RuntimeResponse, String> {
+    app_entity
+        .update(cx, |app, cx| {
             app.inbox_pane.update(cx, |pane, cx| {
                 pane.selected_item_id = Some(cancel_meta.inbox_id.clone());
-                if pane
-                    .question_drafts
-                    .begin_cancel(&cancel_meta, None, None, true)
-                    .is_ok()
-                {
-                    return Err("gate_blocked cancel must be rejected".to_string());
-                }
-                let payload = pane
-                    .question_drafts
-                    .begin_cancel(&cancel_meta, None, None, false)?;
                 cx.notify();
-                Ok(payload)
-            })
+            });
         })
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())?;
 
-    if cancel_payload != RuntimeResponse::Cancel {
-        return Err(format!("expected RuntimeResponse::Cancel, got {cancel_payload:?}"));
-    }
     verify_question_card_rendered(
         window,
         app_entity,
@@ -1909,7 +2400,46 @@ async fn run_journey(
         cx,
     )?;
 
-    dispatch_inbox_question_respond(app_entity, &cancel_meta, cancel_payload, cx)?;
+    app_entity
+        .update(cx, |app, cx| -> Result<(), String> {
+            app.inbox_pane.update(cx, |pane, cx| {
+                if pane
+                    .question_drafts
+                    .begin_cancel(&cancel_meta, None, None, true)
+                    .is_ok()
+                {
+                    return Err("gate_blocked cancel must be rejected".to_string());
+                }
+                cx.notify();
+                Ok(())
+            })
+        })
+        .map_err(|e| e.to_string())??;
+
+    let _ = activate_card_action_via_keyboard(
+        window,
+        app_entity,
+        "inbox-detail",
+        &cancel_meta,
+        QuestionCardAction::Cancel,
+        "enter",
+        cx,
+    )?;
+
+    let cancel_dispatched = app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.inbox_pane.read(cx);
+            pane.question_drafts
+                .is_in_flight(&cancel_meta.session_id, &cancel_meta.request_id)
+                || !pane
+                    .question_metas
+                    .values()
+                    .any(|m| m.request_id == "req-q-cancel-1")
+        })
+        .map_err(|e| e.to_string())?;
+    if !cancel_dispatched {
+        return Err("question-cancel did not dispatch cancel response".to_string());
+    }
 
     wait_for(
         cx,

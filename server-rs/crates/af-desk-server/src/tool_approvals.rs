@@ -633,7 +633,10 @@ impl TurnToolApprovalContext {
         let wait_outcome = tokio::select! {
             biased;
             _ = wait_opt_cancel(cancel_rx) => WaitOutcome::Cancelled,
-            _ = waiter_rx => WaitOutcome::Signalled,
+            res = waiter_rx => match res {
+                Ok(()) => WaitOutcome::Signalled,
+                Err(_) => WaitOutcome::Cancelled,
+            },
             _ = tokio::time::sleep(ttl) => WaitOutcome::TimedOut,
         };
         drop(registration);
@@ -708,6 +711,21 @@ impl TurnToolApprovalContext {
                     message: "User cancelled the question".to_string(),
                 },
             ),
+            Ok(ConsumedLiveSessionQuestion::Expired(reason)) => {
+                if matches!(
+                    reason.as_deref(),
+                    Some("turn_cancelled" | "estop_active" | "process_exited")
+                ) {
+                    (json!({}), ToolApprovalVerdict::Cancelled)
+                } else {
+                    (
+                        json!({}),
+                        ToolApprovalVerdict::Deny {
+                            message: "User question request expired without a response".to_string(),
+                        },
+                    )
+                }
+            }
             Ok(ConsumedLiveSessionQuestion::Unavailable) | Err(_) => {
                 self.expire_question_and_notify(req_id, "settlement_unavailable")
                     .await;
@@ -1452,7 +1470,7 @@ fn parse_claude_ask_user_question_input(
             Some(_) => return Err("User question multiSelect must be a boolean"),
         };
         let allow_free_text = match q_obj.get("allowFreeText") {
-            None | Some(Value::Null) => false,
+            None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("User question allowFreeText must be a boolean"),
         };
@@ -2106,7 +2124,7 @@ mod tests {
                     "options": [
                         { "id": "none", "label": "없음" }
                     ],
-                    "allowFreeText": true
+                    "allowFreeText": false
                 }
             ]
         });
@@ -2116,20 +2134,25 @@ mod tests {
         assert_eq!(db_qs[0]["id"], "q0");
         assert_eq!(db_qs[0]["options"][0]["id"], "q0_o0");
         assert_eq!(db_qs[0]["options"][1]["id"], "q0_o1");
-        assert_eq!(db_qs[0]["allowFreeText"], false);
+        assert_eq!(db_qs[0]["allowFreeText"], true);
         assert!(db_qs[0].get("allowCustom").is_none());
         assert_eq!(db_qs[1]["id"], "notes");
         assert_eq!(db_qs[1]["options"][0]["id"], "none");
-        assert_eq!(db_qs[1]["allowFreeText"], true);
+        assert_eq!(db_qs[1]["allowFreeText"], false);
 
         let mut answers = BTreeMap::new();
-        answers.insert("q0".to_string(), vec!["q0_o0".to_string()]);
-        answers.insert("notes".to_string(), vec!["포트만 8080".to_string()]);
+        answers.insert("q0".to_string(), vec!["포트만 8080".to_string()]);
+        answers.insert("notes".to_string(), vec!["none".to_string()]);
         let updated = parsed.build_updated_input(&answers).expect("updatedInput");
-        assert_eq!(updated["answers"]["기존 설정을 유지할까요?"], "유지");
-        assert_eq!(updated["answers"]["추가 메모를 입력할까요?"], "포트만 8080");
+        assert_eq!(updated["answers"]["기존 설정을 유지할까요?"], "포트만 8080");
+        assert_eq!(updated["answers"]["추가 메모를 입력할까요?"], "없음");
         assert_eq!(updated["questions"][0]["options"][0]["label"], "유지");
         assert!(updated["questions"][0].get("id").is_none());
+
+        let mut disallowed_custom = BTreeMap::new();
+        disallowed_custom.insert("q0".to_string(), vec!["q0_o0".to_string()]);
+        disallowed_custom.insert("notes".to_string(), vec!["임의 텍스트".to_string()]);
+        assert!(parsed.build_updated_input(&disallowed_custom).is_err());
 
         assert!(
             parse_claude_ask_user_question_input(&json!({
@@ -2155,10 +2178,117 @@ mod tests {
         assert!(
             parse_claude_ask_user_question_input(&json!({
                 "questions": [
-                    { "question": "empty opts", "options": [] }
+                    { "question": "empty opts", "options": [], "allowFreeText": false }
                 ]
             }))
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open memory db"),
+        );
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "role": "agent",
+                    "provider": "claude",
+                    "title": "Expiry Attribution",
+                    "cwd": "/tmp"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES (?1, 'th-exp', '2026-12-07T00:00:00Z')",
+                [&sess.id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'turn-exp', 'th-exp', 'running', '2026-12-07T00:00:00Z')",
+                [&sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn");
+
+        let broker = Arc::new(ToolApprovalBroker::default());
+        broker.set_ttl_override(Some(Duration::from_secs(10)));
+        let realtime = Arc::new(Batch4State::default());
+        let ctx = TurnToolApprovalContext {
+            db: Arc::clone(&db),
+            broker: Arc::clone(&broker),
+            realtime,
+            session_id: sess.id.clone(),
+            turn_id: "turn-exp".to_string(),
+            provider: "claude".to_string(),
+            public_project_id: None,
+            cwd: Some(std::env::temp_dir()),
+            execution_cwd: None,
+        };
+
+        let ctx_bg = ctx.clone();
+        let handle = tokio::spawn(async move {
+            ctx_bg
+                .request_user_question(
+                    "req-exp-attr-1",
+                    &json!({
+                        "questions": [
+                            {
+                                "header": "설정 변경",
+                                "question": "기존 설정을 유지할까요?",
+                                "options": [
+                                    { "label": "유지" },
+                                    { "label": "변경" }
+                                ],
+                                "multiSelect": false
+                            }
+                        ]
+                    }),
+                    None,
+                )
+                .await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let has_row: bool = db
+                .with_conn(|conn| {
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM inbox_items WHERE session_id = ?1 AND request_id = 'req-exp-attr-1' AND status = 'open'",
+                        [&sess.id],
+                        |r| r.get(0),
+                    )?;
+                    Ok(count == 1)
+                })
+                .expect("check inbox row");
+            if has_row {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        ctx.expire_all_pending_for_turn("turn_cancelled").await;
+
+        let (_, verdict) = handle.await.expect("join question task");
+        assert_eq!(verdict, ToolApprovalVerdict::Cancelled);
+
+        let resolution_raw: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT resolution FROM inbox_items WHERE session_id = ?1 AND request_id = 'req-exp-attr-1'",
+                    [&sess.id],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read resolution");
+        let resolution: Value = serde_json::from_str(&resolution_raw).expect("parse resolution");
+        assert_eq!(resolution["kind"], "expired");
+        assert_eq!(resolution["reason"], "turn_cancelled");
     }
 }

@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     DeskError, InboxItem, InboxItemKind, InboxItemStatus, ItemStatus, RuntimeResponse,
@@ -12,8 +14,9 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, Div, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, ShapedLine, SharedString, Styled,
-    UTF16Selection, Window, div, point, prelude::*, px, relative, rgb, rgba, size,
+    MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, ScrollHandle, ShapedLine,
+    SharedString, Styled, UTF16Selection, Window, div, point, prelude::*, px, relative, rgb, rgba,
+    size,
 };
 
 use crate::composer::{ComposerBuffer, build_composer_text_runs};
@@ -23,7 +26,7 @@ use crate::theme::{
 };
 
 pub type SessionQuestionRespondHandler =
-    Arc<dyn Fn(String, String, String, RuntimeResponse) + Send + Sync>;
+    Arc<dyn Fn(String, String, String, RuntimeResponse) -> Result<(), String> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionQuestionMeta {
@@ -189,14 +192,63 @@ impl SessionQuestionRespondError {
                 is_not_found: false,
                 is_forbidden: false,
             }
+        } else if err.is_host_boot_hold() {
+            Self::plain(
+                "호스트가 시작 대기 상태여서 응답을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+            )
         } else {
-            Self {
-                message: format!("응답 저장에 실패했습니다. 초안은 유지됩니다. ({err})"),
-                should_refresh: false,
-                is_already_settled: false,
-                is_not_found: false,
-                is_forbidden: false,
+            match err {
+                DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+                    Self::plain(
+                        "인증이 만료되었거나 유효하지 않습니다. 다시 연결한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                    )
+                }
+                DeskError::HttpStatus { status: 409, .. } => Self::plain(
+                    "질문 상태가 변경되어 응답을 저장하지 못했습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
+                DeskError::HttpStatus { status: 404, .. } => Self::plain(
+                    "질문 응답 경로를 찾지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
+                DeskError::HttpStatus {
+                    status: 400 | 422, ..
+                } => Self::plain(
+                    "응답 형식을 처리하지 못했습니다. 입력을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
+                DeskError::HttpStatus { status: 429, .. } => Self::plain(
+                    "요청이 많아 응답을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
+                DeskError::HttpStatus {
+                    status: 500..=599, ..
+                } => Self::plain(
+                    "서버 오류로 응답을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
+                DeskError::HttpStatus { .. } => Self::plain(
+                    "응답 저장 요청이 완료되지 않았습니다. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
+                DeskError::Transport(_) | DeskError::Io(_) => Self::plain(
+                    "서버와 연결하지 못해 응답을 저장하지 못했습니다. 네트워크 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
+                DeskError::Decode(_)
+                | DeskError::Protocol(_)
+                | DeskError::InstanceMismatch { .. } => Self::plain(
+                    "서버 응답을 확인하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
+                DeskError::InvalidConfig(_) | DeskError::PtyAttachFailed { .. } => Self::plain(
+                    "연결 설정 문제로 응답을 저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                ),
             }
+        }
+    }
+
+    pub(crate) fn fallback_pane_error(&self, has_matching_card: bool) -> Option<String> {
+        if has_matching_card
+            && !self.should_refresh
+            && !self.is_already_settled
+            && !self.is_not_found
+        {
+            None
+        } else {
+            Some(self.message.clone())
         }
     }
 }
@@ -229,21 +281,54 @@ pub struct SessionQuestionDraft {
     pub per_question: BTreeMap<String, QuestionKeyDraft>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum QuestionControlFocusKey {
+    Option(SessionQuestionDraftKey, usize, usize),
+    CustomToggle(SessionQuestionDraftKey, usize),
+    CustomInput(SessionQuestionDraftKey, String),
+    Cancel(SessionQuestionDraftKey),
+    Submit(SessionQuestionDraftKey),
+}
+
+impl QuestionControlFocusKey {
+    fn draft_key(&self) -> &SessionQuestionDraftKey {
+        match self {
+            Self::Option(key, _, _)
+            | Self::CustomToggle(key, _)
+            | Self::CustomInput(key, _)
+            | Self::Cancel(key)
+            | Self::Submit(key) => key,
+        }
+    }
+}
+
+type RevealFocusSlot = Rc<RefCell<Option<FocusHandle>>>;
+
 #[derive(Default)]
 pub struct SessionQuestionDraftStore {
     drafts: HashMap<SessionQuestionDraftKey, SessionQuestionDraft>,
     custom_input_focus: HashMap<(SessionQuestionDraftKey, String), FocusHandle>,
-    in_flight: HashSet<(String, String)>,
+    control_focus: RefCell<HashMap<QuestionControlFocusKey, FocusHandle>>,
+    body_scroll: RefCell<HashMap<SessionQuestionDraftKey, ScrollHandle>>,
+    last_revealed_focus: RefCell<HashMap<SessionQuestionDraftKey, RevealFocusSlot>>,
+    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     inline_errors: HashMap<(String, String), String>,
     pub status_notice: Option<String>,
 }
 
 impl std::fmt::Debug for SessionQuestionDraftStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let in_flight = self
+            .in_flight
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         f.debug_struct("SessionQuestionDraftStore")
             .field("drafts", &self.drafts)
             .field("custom_input_focus_count", &self.custom_input_focus.len())
-            .field("in_flight", &self.in_flight)
+            .field("control_focus_count", &self.control_focus.borrow().len())
+            .field("body_scroll_count", &self.body_scroll.borrow().len())
+            .field("in_flight", &in_flight)
             .field("inline_errors", &self.inline_errors)
             .field("status_notice", &self.status_notice)
             .finish()
@@ -251,6 +336,13 @@ impl std::fmt::Debug for SessionQuestionDraftStore {
 }
 
 impl SessionQuestionDraftStore {
+    pub fn with_shared_in_flight(in_flight: Arc<Mutex<HashSet<(String, String)>>>) -> Self {
+        Self {
+            in_flight,
+            ..Self::default()
+        }
+    }
+
     pub fn draft_for(&self, key: &SessionQuestionDraftKey) -> Option<&SessionQuestionDraft> {
         self.drafts.get(key)
     }
@@ -262,6 +354,82 @@ impl SessionQuestionDraftStore {
     ) -> Option<&FocusHandle> {
         self.custom_input_focus
             .get(&(key.clone(), question_id.to_string()))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn option_focus_handle(
+        &self,
+        key: &SessionQuestionDraftKey,
+        question_index: usize,
+        option_index: usize,
+    ) -> Option<FocusHandle> {
+        self.control_focus
+            .borrow()
+            .get(&QuestionControlFocusKey::Option(
+                key.clone(),
+                question_index,
+                option_index,
+            ))
+            .cloned()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn custom_toggle_focus_handle(
+        &self,
+        key: &SessionQuestionDraftKey,
+        question_index: usize,
+    ) -> Option<FocusHandle> {
+        self.control_focus
+            .borrow()
+            .get(&QuestionControlFocusKey::CustomToggle(
+                key.clone(),
+                question_index,
+            ))
+            .cloned()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cancel_focus_handle(&self, key: &SessionQuestionDraftKey) -> Option<FocusHandle> {
+        self.control_focus
+            .borrow()
+            .get(&QuestionControlFocusKey::Cancel(key.clone()))
+            .cloned()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn submit_focus_handle(&self, key: &SessionQuestionDraftKey) -> Option<FocusHandle> {
+        self.control_focus
+            .borrow()
+            .get(&QuestionControlFocusKey::Submit(key.clone()))
+            .cloned()
+    }
+
+    fn ensure_control_focus<V: 'static>(
+        &self,
+        key: QuestionControlFocusKey,
+        cx: &mut Context<V>,
+    ) -> FocusHandle {
+        self.control_focus
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    fn ensure_body_scroll(&self, key: &SessionQuestionDraftKey) -> ScrollHandle {
+        self.body_scroll
+            .borrow_mut()
+            .entry(key.clone())
+            .or_insert_with(ScrollHandle::new)
+            .clone()
+    }
+
+    fn ensure_last_revealed_focus(&self, key: &SessionQuestionDraftKey) -> RevealFocusSlot {
+        self.last_revealed_focus
+            .borrow_mut()
+            .entry(key.clone())
+            .or_insert_with(|| Rc::new(RefCell::new(None)))
+            .clone()
     }
 
     fn register_custom_input_focus(
@@ -276,6 +444,8 @@ impl SessionQuestionDraftStore {
 
     pub fn is_in_flight(&self, session_id: &str, request_id: &str) -> bool {
         self.in_flight
+            .lock()
+            .expect("question_in_flight")
             .contains(&(session_id.to_string(), request_id.to_string()))
     }
 
@@ -440,12 +610,16 @@ impl SessionQuestionDraftStore {
             return Err(msg);
         }
         let flight_key = (meta.session_id.clone(), meta.request_id.clone());
-        if self.in_flight.contains(&flight_key) {
+        if self.is_in_flight(&meta.session_id, &meta.request_id) {
             return Err("이미 응답을 저장하는 중입니다.".to_string());
         }
         match self.build_validated_answer(meta, expected_session_id, transcript_item) {
             Ok(response) => {
-                self.in_flight.insert(flight_key.clone());
+                let mut in_flight = self.in_flight.lock().expect("question_in_flight");
+                if !in_flight.insert(flight_key.clone()) {
+                    return Err("이미 응답을 저장하는 중입니다.".to_string());
+                }
+                drop(in_flight);
                 self.inline_errors.remove(&flight_key);
                 Ok(response)
             }
@@ -481,12 +655,23 @@ impl SessionQuestionDraftStore {
             return Err(msg);
         }
         let flight_key = (meta.session_id.clone(), meta.request_id.clone());
-        if self.in_flight.contains(&flight_key) {
+        let mut in_flight = self.in_flight.lock().expect("question_in_flight");
+        if !in_flight.insert(flight_key.clone()) {
             return Err("이미 응답을 저장하는 중입니다.".to_string());
         }
-        self.in_flight.insert(flight_key.clone());
+        drop(in_flight);
         self.inline_errors.remove(&flight_key);
         Ok(RuntimeResponse::Cancel)
+    }
+
+    pub fn abort_in_flight(&mut self, session_id: &str, request_id: &str, error_message: String) {
+        let flight_key = (session_id.to_string(), request_id.to_string());
+        self.in_flight
+            .lock()
+            .expect("question_in_flight")
+            .remove(&flight_key);
+        self.status_notice = None;
+        self.inline_errors.insert(flight_key, error_message);
     }
 
     pub fn finish_respond(
@@ -496,7 +681,10 @@ impl SessionQuestionDraftStore {
         result: &Result<SessionRequestRespondReceipt, SessionQuestionRespondError>,
     ) {
         let flight_key = (session_id.to_string(), request_id.to_string());
-        self.in_flight.remove(&flight_key);
+        self.in_flight
+            .lock()
+            .expect("question_in_flight")
+            .remove(&flight_key);
         match result {
             Ok(receipt) => {
                 self.inline_errors.remove(&flight_key);
@@ -505,6 +693,16 @@ impl SessionQuestionDraftStore {
                 self.custom_input_focus.retain(|(k, _), _| {
                     !(k.session_id == session_id && k.request_id == request_id)
                 });
+                self.control_focus.borrow_mut().retain(|ck, _| {
+                    let k = ck.draft_key();
+                    !(k.session_id == session_id && k.request_id == request_id)
+                });
+                self.body_scroll
+                    .borrow_mut()
+                    .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
+                self.last_revealed_focus
+                    .borrow_mut()
+                    .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
                 self.status_notice = Some(format_question_receipt_notice(receipt));
             }
             Err(err) => {
@@ -515,6 +713,16 @@ impl SessionQuestionDraftStore {
                     self.custom_input_focus.retain(|(k, _), _| {
                         !(k.session_id == session_id && k.request_id == request_id)
                     });
+                    self.control_focus.borrow_mut().retain(|ck, _| {
+                        let k = ck.draft_key();
+                        !(k.session_id == session_id && k.request_id == request_id)
+                    });
+                    self.body_scroll
+                        .borrow_mut()
+                        .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
+                    self.last_revealed_focus
+                        .borrow_mut()
+                        .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
                 }
                 self.inline_errors.insert(flight_key, err.message.clone());
             }
@@ -522,26 +730,36 @@ impl SessionQuestionDraftStore {
     }
 
     pub fn retain_open(&mut self, open_metas: &[&SessionQuestionMeta]) {
+        let in_flight = self.in_flight.lock().expect("question_in_flight").clone();
         let open_keys: HashSet<SessionQuestionDraftKey> =
             open_metas.iter().map(|m| m.draft_key()).collect();
         self.drafts.retain(|k, _| {
             open_keys.contains(k)
-                || self
-                    .in_flight
-                    .contains(&(k.session_id.clone(), k.request_id.clone()))
+                || in_flight.contains(&(k.session_id.clone(), k.request_id.clone()))
         });
         self.custom_input_focus.retain(|(k, _), _| {
             open_keys.contains(k)
-                || self
-                    .in_flight
-                    .contains(&(k.session_id.clone(), k.request_id.clone()))
+                || in_flight.contains(&(k.session_id.clone(), k.request_id.clone()))
+        });
+        self.control_focus.borrow_mut().retain(|ck, _| {
+            let k = ck.draft_key();
+            open_keys.contains(k)
+                || in_flight.contains(&(k.session_id.clone(), k.request_id.clone()))
+        });
+        self.body_scroll.borrow_mut().retain(|k, _| {
+            open_keys.contains(k)
+                || in_flight.contains(&(k.session_id.clone(), k.request_id.clone()))
+        });
+        self.last_revealed_focus.borrow_mut().retain(|k, _| {
+            open_keys.contains(k)
+                || in_flight.contains(&(k.session_id.clone(), k.request_id.clone()))
         });
         let open_pairs: HashSet<(String, String)> = open_metas
             .iter()
             .map(|m| (m.session_id.clone(), m.request_id.clone()))
             .collect();
         self.inline_errors
-            .retain(|pair, _| open_pairs.contains(pair) || self.in_flight.contains(pair));
+            .retain(|pair, _| open_pairs.contains(pair) || in_flight.contains(pair));
     }
 }
 
@@ -592,6 +810,10 @@ pub fn session_question_error_id(surface: &str, request_id: &str) -> ElementId {
     ElementId::Name(format!("session-question-error-{surface}-{request_id}").into())
 }
 
+fn session_question_body_id(surface: &str, request_id: &str) -> ElementId {
+    ElementId::Name(format!("session-question-body-{surface}-{request_id}").into())
+}
+
 type TextChangeCallback = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 type TextSubmitCallback = Arc<dyn Fn(&mut App) + Send + Sync>;
 type FocusRegisterCallback = Arc<dyn Fn(FocusHandle, &mut App) + Send + Sync>;
@@ -635,10 +857,12 @@ impl SessionQuestionTextInputModel {
     fn sync_external(
         &mut self,
         external_value: &str,
+        focus_handle: FocusHandle,
         on_change: TextChangeCallback,
         on_submit: TextSubmitCallback,
         window: &Window,
     ) {
+        self.focus_handle = focus_handle;
         self.on_change = on_change;
         self.on_submit = on_submit;
         if !self.focus_handle.is_focused(window)
@@ -667,7 +891,7 @@ impl SessionQuestionTextInputModel {
         let ks = &event.keystroke;
         if is_primary_shortcut_modifier(&ks.modifiers) {
             match ks.key.as_str() {
-                "enter" => {
+                "enter" if !event.is_held => {
                     (self.on_submit)(&mut *cx);
                     return true;
                 }
@@ -709,7 +933,9 @@ impl SessionQuestionTextInputModel {
                 }
                 true
             }
-            "enter" => {
+            "enter"
+                if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform =>
+            {
                 self.buffer.insert_newline();
                 self.emit_change(cx);
                 cx.notify();
@@ -918,6 +1144,7 @@ impl EntityInputHandler for SessionQuestionTextInputModel {
 struct SessionQuestionTextInput {
     id: ElementId,
     state_id: ElementId,
+    focus_handle: FocusHandle,
     external_value: String,
     placeholder: String,
     palette: &'static ThemePalette,
@@ -929,18 +1156,25 @@ struct SessionQuestionTextInput {
 impl RenderOnce for SessionQuestionTextInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let initial_value = self.external_value.clone();
+        let init_focus = self.focus_handle.clone();
         let init_on_change = self.on_change.clone();
         let init_on_submit = self.on_submit.clone();
-        let model = window.use_keyed_state(self.state_id, cx, |_, cx| {
+        let model = window.use_keyed_state(self.state_id, cx, |_, _| {
             SessionQuestionTextInputModel::new(
-                cx.focus_handle().tab_stop(true),
+                init_focus,
                 &initial_value,
                 init_on_change,
                 init_on_submit,
             )
         });
         model.update(cx, |state, _| {
-            state.sync_external(&self.external_value, self.on_change, self.on_submit, window);
+            state.sync_external(
+                &self.external_value,
+                self.focus_handle.clone(),
+                self.on_change,
+                self.on_submit,
+                window,
+            );
         });
         let (focus_handle, line_count) = {
             let state = model.read(cx);
@@ -1208,10 +1442,145 @@ pub struct SessionQuestionCardConfig<V: 'static> {
     pub expected_session_id: Option<String>,
     pub transcript_item: Option<UserQuestionItemFields>,
     pub gate_blocked: bool,
+    pub body_max_height_px: Option<f32>,
     pub palette: &'static ThemePalette,
     pub draft_store: fn(&V) -> &SessionQuestionDraftStore,
     pub draft_store_mut: fn(&mut V) -> &mut SessionQuestionDraftStore,
     pub on_respond: SessionQuestionRespondHandler,
+}
+
+fn reveal_delta_y(viewport: Bounds<Pixels>, target: Bounds<Pixels>) -> Pixels {
+    if viewport.size.height <= Pixels::ZERO {
+        return Pixels::ZERO;
+    }
+    if target.top() < viewport.top() {
+        return viewport.top() - target.top();
+    }
+    if target.bottom() > viewport.bottom() {
+        return (viewport.bottom() - target.bottom()).max(viewport.top() - target.top());
+    }
+    Pixels::ZERO
+}
+
+fn wrap_scroll_reveal(
+    child: impl IntoElement,
+    focus_handle: FocusHandle,
+    scroll: Option<&ScrollHandle>,
+    last_revealed: Option<&RevealFocusSlot>,
+) -> gpui::AnyElement {
+    let (Some(scroll), Some(last_revealed)) = (scroll, last_revealed) else {
+        return child.into_any_element();
+    };
+    let scroll = scroll.clone();
+    let last_revealed = Rc::clone(last_revealed);
+    div()
+        .w_full()
+        .on_children_prepainted(move |children, window, _| {
+            let Some(target_bounds) = children.first().copied() else {
+                return;
+            };
+            if !focus_handle.is_focused(window) {
+                return;
+            }
+            let viewport = scroll.bounds();
+            if viewport.size.height <= Pixels::ZERO {
+                return;
+            }
+            let mut last = last_revealed.borrow_mut();
+            if last.as_ref() == Some(&focus_handle) {
+                return;
+            }
+            *last = Some(focus_handle.clone());
+            let delta = reveal_delta_y(viewport, target_bounds);
+            if delta != Pixels::ZERO {
+                let offset = scroll.offset();
+                let max_y = scroll.max_offset().height.max(Pixels::ZERO);
+                let next_y = (offset.y + delta).clamp(-max_y, Pixels::ZERO);
+                if next_y != offset.y {
+                    scroll.set_offset(point(offset.x, next_y));
+                    window.request_animation_frame();
+                }
+            }
+        })
+        .child(child)
+        .into_any_element()
+}
+
+fn handle_tab_key(event: &KeyDownEvent, window: &mut Window) -> bool {
+    let ks = &event.keystroke;
+    if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+        if ks.modifiers.shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        window.refresh();
+        true
+    } else {
+        false
+    }
+}
+
+fn is_plain_activation_key(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    !event.is_held
+        && !ks.modifiers.control
+        && !ks.modifiers.alt
+        && !ks.modifiers.platform
+        && matches!(ks.key.as_str(), "enter" | "space")
+}
+
+fn has_no_shortcut_modifiers(event: &KeyDownEvent) -> bool {
+    let mods = &event.keystroke.modifiers;
+    !mods.control && !mods.alt && !mods.platform
+}
+
+fn dispatch_question_submit<V: 'static>(
+    this: &mut V,
+    draft_store_mut: fn(&mut V) -> &mut SessionQuestionDraftStore,
+    meta: &SessionQuestionMeta,
+    expected_session_id: Option<&str>,
+    transcript_item: Option<&UserQuestionItemFields>,
+    gate_blocked: bool,
+    on_respond: &SessionQuestionRespondHandler,
+) {
+    if let Ok(payload) = draft_store_mut(this).begin_submit(
+        meta,
+        expected_session_id,
+        transcript_item,
+        gate_blocked,
+    ) && let Err(err_msg) = on_respond(
+        meta.inbox_id.clone(),
+        meta.session_id.clone(),
+        meta.request_id.clone(),
+        payload,
+    ) {
+        draft_store_mut(this).abort_in_flight(&meta.session_id, &meta.request_id, err_msg);
+    }
+}
+
+fn dispatch_question_cancel<V: 'static>(
+    this: &mut V,
+    draft_store_mut: fn(&mut V) -> &mut SessionQuestionDraftStore,
+    meta: &SessionQuestionMeta,
+    expected_session_id: Option<&str>,
+    transcript_item: Option<&UserQuestionItemFields>,
+    gate_blocked: bool,
+    on_respond: &SessionQuestionRespondHandler,
+) {
+    if let Ok(payload) = draft_store_mut(this).begin_cancel(
+        meta,
+        expected_session_id,
+        transcript_item,
+        gate_blocked,
+    ) && let Err(err_msg) = on_respond(
+        meta.inbox_id.clone(),
+        meta.session_id.clone(),
+        meta.request_id.clone(),
+        payload,
+    ) {
+        draft_store_mut(this).abort_in_flight(&meta.session_id, &meta.request_id, err_msg);
+    }
 }
 
 pub fn render_session_question_card<V: 'static>(
@@ -1240,6 +1609,7 @@ pub fn render_session_question_card<V: 'static>(
     let view_entity = cx.entity();
 
     let mut card = amber_rimmed_card(palette)
+        .id(session_question_card_id(config.surface, &meta.request_id))
         .flex_shrink_0()
         .w_full()
         .px(px(space::S4U))
@@ -1249,7 +1619,7 @@ pub fn render_session_question_card<V: 'static>(
         .gap(px(space::S3U))
         .child(
             div()
-                .id(session_question_card_id(config.surface, &meta.request_id))
+                .flex_shrink_0()
                 .w_full()
                 .flex()
                 .items_center()
@@ -1287,29 +1657,43 @@ pub fn render_session_question_card<V: 'static>(
         );
 
     if let Err(err) = verification {
-        return card.child(
-            div()
-                .id(session_question_error_id(config.surface, &meta.request_id))
-                .w_full()
-                .px(px(space::S2_5U))
-                .py(px(space::S2U))
-                .rounded(px(radius::SM))
-                .bg(palette.tint_bg(palette.failed))
-                .border_1()
-                .border_color(palette.tint_border(palette.failed))
-                .text_size(px(type_scale::XS2))
-                .text_color(rgb(palette.failed))
-                .child(err.to_string()),
+        return div().w_full().flex_shrink_0().child(
+            card.child(
+                div()
+                    .id(session_question_error_id(config.surface, &meta.request_id))
+                    .w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::SM))
+                    .bg(palette.tint_bg(palette.failed))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.failed))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.failed))
+                    .child(err.to_string()),
+            ),
         );
     }
 
-    for question in &meta.questions {
+    let body_scroll = config
+        .body_max_height_px
+        .map(|_| store.ensure_body_scroll(&draft_key));
+    let last_revealed = config
+        .body_max_height_px
+        .map(|_| store.ensure_last_revealed_focus(&draft_key));
+    let active_body_scroll = body_scroll.as_ref().filter(|_| can_interact);
+    let active_last_revealed = last_revealed.as_ref().filter(|_| can_interact);
+    let mut body_focus_handles: Vec<FocusHandle> = Vec::new();
+    let mut questions_col = div().w_full().flex().flex_col().gap(px(space::S2_5U));
+
+    for (q_ix, question) in meta.questions.iter().enumerate() {
         let q_draft = draft
             .per_question
             .get(&question.id)
             .cloned()
             .unwrap_or_default();
         let mut q_section = div()
+            .flex_shrink_0()
             .w_full()
             .flex()
             .flex_col()
@@ -1345,8 +1729,18 @@ pub fn render_session_question_card<V: 'static>(
                 .child(question.question.clone()),
         );
 
+        let opt_handles: Vec<FocusHandle> = (0..question.options.len())
+            .map(|opt_ix| {
+                store.ensure_control_focus(
+                    QuestionControlFocusKey::Option(draft_key.clone(), q_ix, opt_ix),
+                    cx,
+                )
+            })
+            .collect();
+        let opt_count = question.options.len();
+
         let mut options_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
-        for opt in &question.options {
+        for (opt_ix, opt) in question.options.iter().enumerate() {
             let selected = q_draft.selected_option_ids.iter().any(|id| id == &opt.id);
             let opt_id_click = opt.id.clone();
             let opt_id_key = opt.id.clone();
@@ -1354,6 +1748,18 @@ pub fn render_session_question_card<V: 'static>(
             let key_key = draft_key.clone();
             let q_click = question.clone();
             let q_key = question.clone();
+            let opt_focus = opt_handles[opt_ix].clone();
+            let opt_focus_click = opt_focus.clone();
+            let opt_focus_reveal = opt_focus.clone();
+            if can_interact {
+                body_focus_handles.push(opt_focus.clone());
+            }
+            let next_ix = (opt_ix + 1) % opt_count;
+            let prev_ix = (opt_ix + opt_count - 1) % opt_count;
+            let next_focus = opt_handles[next_ix].clone();
+            let prev_focus = opt_handles[prev_ix].clone();
+            let next_opt_id = question.options[next_ix].id.clone();
+            let prev_opt_id = question.options[prev_ix].id.clone();
 
             let mut opt_btn = div()
                 .id(session_question_option_id(
@@ -1381,9 +1787,17 @@ pub fn render_session_question_card<V: 'static>(
                 .flex_col()
                 .gap(px(space::S0_5U))
                 .when(can_interact, |d| {
-                    d.cursor_pointer()
+                    d.track_focus(&opt_focus)
+                        .tab_stop(true)
+                        .tab_index(0)
+                        .focus(|s| s.border_color(palette.active_border()).bg(rgb(palette.s3)))
+                        .cursor_pointer()
                         .hover(|s| s.bg(rgb(palette.s3)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            opt_focus_click.focus(window);
                             cx.stop_propagation();
                             draft_store_mut(this).toggle_option(
                                 &key_click,
@@ -1392,24 +1806,47 @@ pub fn render_session_question_card<V: 'static>(
                             );
                             cx.notify();
                         }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if handle_tab_key(event, window) {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if is_plain_activation_key(event) {
+                                cx.stop_propagation();
+                                draft_store_mut(this).toggle_option(
+                                    &key_key,
+                                    &q_key,
+                                    &opt_id_key,
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            if !has_no_shortcut_modifiers(event) {
+                                return;
+                            }
                             match event.keystroke.key.as_str() {
-                                "enter" | "space" => {
-                                    draft_store_mut(this).toggle_option(
-                                        &key_key,
-                                        &q_key,
-                                        &opt_id_key,
-                                    );
+                                "down" | "right" => {
+                                    cx.stop_propagation();
+                                    next_focus.focus(window);
+                                    if !q_key.multi_select {
+                                        draft_store_mut(this).toggle_option(
+                                            &key_key,
+                                            &q_key,
+                                            &next_opt_id,
+                                        );
+                                    }
                                     cx.notify();
                                 }
-                                "down" => {
-                                    draft_store_mut(this)
-                                        .cycle_option_keyboard(&key_key, &q_key, 1);
-                                    cx.notify();
-                                }
-                                "up" => {
-                                    draft_store_mut(this)
-                                        .cycle_option_keyboard(&key_key, &q_key, -1);
+                                "up" | "left" => {
+                                    cx.stop_propagation();
+                                    prev_focus.focus(window);
+                                    if !q_key.multi_select {
+                                        draft_store_mut(this).toggle_option(
+                                            &key_key,
+                                            &q_key,
+                                            &prev_opt_id,
+                                        );
+                                    }
                                     cx.notify();
                                 }
                                 _ => {}
@@ -1465,15 +1902,31 @@ pub fn render_session_question_card<V: 'static>(
                         .child(desc.to_string()),
                 );
             }
-            options_col = options_col.child(opt_btn);
+            options_col = options_col.child(wrap_scroll_reveal(
+                opt_btn,
+                opt_focus_reveal,
+                active_body_scroll,
+                active_last_revealed,
+            ));
         }
         q_section = q_section.child(options_col);
 
         if question.allow_free_text {
             let key_toggle = draft_key.clone();
             let q_toggle = question.clone();
+            let key_toggle_key = draft_key.clone();
+            let q_toggle_key = question.clone();
             let custom_open = q_draft.custom_open;
-            q_section = q_section.child(
+            let toggle_focus = store.ensure_control_focus(
+                QuestionControlFocusKey::CustomToggle(draft_key.clone(), q_ix),
+                cx,
+            );
+            let toggle_focus_click = toggle_focus.clone();
+            let toggle_focus_reveal = toggle_focus.clone();
+            if can_interact {
+                body_focus_handles.push(toggle_focus.clone());
+            }
+            q_section = q_section.child(wrap_scroll_reveal(
                 div()
                     .id(session_question_custom_toggle_id(
                         config.surface,
@@ -1499,20 +1952,48 @@ pub fn render_session_question_card<V: 'static>(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg2))
                     .when(can_interact, |d| {
-                        d.cursor_pointer()
+                        d.track_focus(&toggle_focus)
+                            .tab_stop(true)
+                            .tab_index(0)
+                            .focus(|s| {
+                                s.border_color(palette.active_border())
+                                    .bg(rgb(palette.s3))
+                            })
+                            .cursor_pointer()
                             .hover(|s| s.bg(rgb(palette.s3)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                toggle_focus_click.focus(window);
                                 cx.stop_propagation();
                                 draft_store_mut(this).toggle_custom(&key_toggle, &q_toggle);
                                 cx.notify();
                             }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, window, cx| {
+                                    if handle_tab_key(event, window) {
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    if is_plain_activation_key(event) {
+                                        cx.stop_propagation();
+                                        draft_store_mut(this)
+                                            .toggle_custom(&key_toggle_key, &q_toggle_key);
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                     })
                     .child(if custom_open {
                         "직접 답변 입력 중"
                     } else {
                         "직접 답변 입력"
                     }),
-            );
+                toggle_focus_reveal,
+                active_body_scroll,
+                active_last_revealed,
+            ));
 
             if custom_open && can_interact {
                 let entity_change = view_entity.clone();
@@ -1533,19 +2014,15 @@ pub fn render_session_question_card<V: 'static>(
                 let respond_submit = config.on_respond.clone();
                 let on_submit: TextSubmitCallback = Arc::new(move |app| {
                     let _ = entity_submit.update(app, |this, cx| {
-                        if let Ok(payload) = draft_store_mut(this).begin_submit(
+                        dispatch_question_submit(
+                            this,
+                            draft_store_mut,
                             &meta_submit,
                             expected_sid_submit.as_deref(),
                             transcript_submit.as_ref(),
                             gate_submit,
-                        ) {
-                            respond_submit(
-                                meta_submit.inbox_id.clone(),
-                                meta_submit.session_id.clone(),
-                                meta_submit.request_id.clone(),
-                                payload,
-                            );
-                        }
+                            &respond_submit,
+                        );
                         cx.notify();
                     });
                 });
@@ -1568,7 +2045,13 @@ pub fn render_session_question_card<V: 'static>(
                     }
                 });
 
-                q_section = q_section.child(
+                let input_focus = store.ensure_control_focus(
+                    QuestionControlFocusKey::CustomInput(draft_key.clone(), question.id.clone()),
+                    cx,
+                );
+                let input_focus_reveal = input_focus.clone();
+                body_focus_handles.push(input_focus.clone());
+                q_section = q_section.child(wrap_scroll_reveal(
                     SessionQuestionTextInput {
                         id: session_question_custom_input_id(
                             config.surface,
@@ -1586,6 +2069,7 @@ pub fn render_session_question_card<V: 'static>(
                             )
                             .into(),
                         ),
+                        focus_handle: input_focus,
                         external_value: q_draft.custom_text.clone(),
                         placeholder: "직접 답변을 입력하세요 (Enter 줄바꿈 · ⌘/Ctrl+Enter 전송)"
                             .to_string(),
@@ -1593,9 +2077,11 @@ pub fn render_session_question_card<V: 'static>(
                         on_change,
                         on_submit,
                         on_focus_ready,
-                    }
-                    .into_any_element(),
-                );
+                    },
+                    input_focus_reveal,
+                    active_body_scroll,
+                    active_last_revealed,
+                ));
             } else if custom_open {
                 q_section = q_section.child(
                     div()
@@ -1613,13 +2099,37 @@ pub fn render_session_question_card<V: 'static>(
             }
         }
 
-        card = card.child(q_section);
+        questions_col = questions_col.child(q_section);
+    }
+
+    if let (Some(max_h), Some(scroll), Some(last_revealed)) =
+        (config.body_max_height_px, body_scroll, last_revealed)
+    {
+        card = card.child(
+            div()
+                .on_children_prepainted(move |_, window, _| {
+                    if !body_focus_handles.iter().any(|h| h.is_focused(window)) {
+                        *last_revealed.borrow_mut() = None;
+                    }
+                })
+                .id(session_question_body_id(config.surface, &meta.request_id))
+                .block()
+                .w_full()
+                .min_h_0()
+                .max_h(px(max_h))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .child(questions_col),
+        );
+    } else {
+        card = card.child(questions_col);
     }
 
     if let Some(err_msg) = inline_error {
         card = card.child(
             div()
                 .id(session_question_error_id(config.surface, &meta.request_id))
+                .flex_shrink_0()
                 .w_full()
                 .px(px(space::S2_5U))
                 .py(px(space::S1_5U))
@@ -1633,100 +2143,181 @@ pub fn render_session_question_card<V: 'static>(
         );
     }
 
+    let cancel_focus = store.ensure_control_focus(
+        QuestionControlFocusKey::Cancel(draft_key.clone()),
+        cx,
+    );
+    let cancel_focus_click = cancel_focus.clone();
+    let submit_focus = store.ensure_control_focus(
+        QuestionControlFocusKey::Submit(draft_key),
+        cx,
+    );
+    let submit_focus_click = submit_focus.clone();
+
     let meta_submit_btn = meta.clone();
     let expected_sid_btn = config.expected_session_id.clone();
     let transcript_btn = config.transcript_item.clone();
     let gate_btn = config.gate_blocked;
     let respond_btn = config.on_respond.clone();
 
-    let meta_cancel_btn = meta.clone();
-    let expected_sid_cancel = config.expected_session_id;
-    let transcript_cancel = config.transcript_item;
-    let gate_cancel = config.gate_blocked;
-    let respond_cancel = config.on_respond;
+    let meta_submit_key = meta.clone();
+    let expected_sid_submit_key = config.expected_session_id.clone();
+    let transcript_submit_key = config.transcript_item.clone();
+    let respond_submit_key = config.on_respond.clone();
 
-    card.child(
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .id(session_question_cancel_id(config.surface, &meta.request_id))
-                    .px(px(space::S3U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::MD))
-                    .bg(cancel_bg)
-                    .border_1()
-                    .border_color(cancel_border)
-                    .text_size(px(type_scale::legacy::T12))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(cancel_fg)
-                    .when(can_interact, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.shadow(palette.lift_2()))
-                            .active(|s| s.shadow(palette.lift_1()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Ok(payload) = draft_store_mut(this).begin_cancel(
-                                    &meta_cancel_btn,
-                                    expected_sid_cancel.as_deref(),
-                                    transcript_cancel.as_ref(),
-                                    gate_cancel,
-                                ) {
-                                    respond_cancel(
-                                        meta_cancel_btn.inbox_id.clone(),
-                                        meta_cancel_btn.session_id.clone(),
-                                        meta_cancel_btn.request_id.clone(),
-                                        payload,
+    let meta_cancel_btn = meta.clone();
+    let expected_sid_cancel = config.expected_session_id.clone();
+    let transcript_cancel = config.transcript_item.clone();
+    let gate_cancel = config.gate_blocked;
+    let respond_cancel = config.on_respond.clone();
+
+    let meta_cancel_key = meta.clone();
+    let expected_sid_cancel_key = config.expected_session_id;
+    let transcript_cancel_key = config.transcript_item;
+    let respond_cancel_key = config.on_respond;
+
+    div().w_full().flex_shrink_0().child(
+        card.child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .id(session_question_cancel_id(config.surface, &meta.request_id))
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(cancel_bg)
+                        .border_1()
+                        .border_color(cancel_border)
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cancel_fg)
+                        .when(can_interact, |d| {
+                            d.track_focus(&cancel_focus)
+                                .tab_stop(true)
+                                .tab_index(0)
+                                .focus(|s| {
+                                    s.border_color(palette.active_border())
+                                        .shadow(palette.lift_2())
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cancel_focus_click.focus(window);
+                                    cx.stop_propagation();
+                                    dispatch_question_cancel(
+                                        this,
+                                        draft_store_mut,
+                                        &meta_cancel_btn,
+                                        expected_sid_cancel.as_deref(),
+                                        transcript_cancel.as_ref(),
+                                        gate_cancel,
+                                        &respond_cancel,
                                     );
-                                }
-                                cx.notify();
-                            }))
-                    })
-                    .child("취소"),
-            )
-            .child(
-                div()
-                    .id(session_question_submit_id(config.surface, &meta.request_id))
-                    .px(px(space::S3_5U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::MD))
-                    .bg(submit_bg)
-                    .shadow(palette.lift_1())
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(submit_fg)
-                    .when(can_interact, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.shadow(palette.lift_2()))
-                            .active(|s| s.shadow(palette.lift_1()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Ok(payload) = draft_store_mut(this).begin_submit(
-                                    &meta_submit_btn,
-                                    expected_sid_btn.as_deref(),
-                                    transcript_btn.as_ref(),
-                                    gate_btn,
-                                ) {
-                                    respond_btn(
-                                        meta_submit_btn.inbox_id.clone(),
-                                        meta_submit_btn.session_id.clone(),
-                                        meta_submit_btn.request_id.clone(),
-                                        payload,
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, window, cx| {
+                                        if handle_tab_key(event, window) {
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                        if is_plain_activation_key(event) {
+                                            cx.stop_propagation();
+                                            dispatch_question_cancel(
+                                                this,
+                                                draft_store_mut,
+                                                &meta_cancel_key,
+                                                expected_sid_cancel_key.as_deref(),
+                                                transcript_cancel_key.as_ref(),
+                                                gate_cancel,
+                                                &respond_cancel_key,
+                                            );
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                        })
+                        .child("취소"),
+                )
+                .child(
+                    div()
+                        .id(session_question_submit_id(config.surface, &meta.request_id))
+                        .px(px(space::S3_5U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(submit_bg)
+                        .shadow(palette.lift_1())
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(submit_fg)
+                        .when(can_interact, |d| {
+                            d.track_focus(&submit_focus)
+                                .tab_stop(true)
+                                .tab_index(0)
+                                .focus(|s| {
+                                    s.border_1()
+                                        .border_color(palette.active_border())
+                                        .shadow(palette.lift_2())
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    submit_focus_click.focus(window);
+                                    cx.stop_propagation();
+                                    dispatch_question_submit(
+                                        this,
+                                        draft_store_mut,
+                                        &meta_submit_btn,
+                                        expected_sid_btn.as_deref(),
+                                        transcript_btn.as_ref(),
+                                        gate_btn,
+                                        &respond_btn,
                                     );
-                                }
-                                cx.notify();
-                            }))
-                    })
-                    .child(if is_in_flight {
-                        "응답 저장 중…"
-                    } else {
-                        "답변 전송"
-                    }),
-            ),
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, window, cx| {
+                                        if handle_tab_key(event, window) {
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                        if is_plain_activation_key(event) {
+                                            cx.stop_propagation();
+                                            dispatch_question_submit(
+                                                this,
+                                                draft_store_mut,
+                                                &meta_submit_key,
+                                                expected_sid_submit_key.as_deref(),
+                                                transcript_submit_key.as_ref(),
+                                                gate_btn,
+                                                &respond_submit_key,
+                                            );
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                        })
+                        .child(if is_in_flight {
+                            "응답 저장 중…"
+                        } else {
+                            "답변 전송"
+                        }),
+                ),
+        ),
     )
 }
 
@@ -1921,5 +2512,317 @@ mod tests {
             .begin_cancel(&meta, Some("sess-1"), None, false)
             .expect("valid cancel");
         assert_eq!(cancel, RuntimeResponse::Cancel);
+    }
+
+    #[test]
+    fn shared_in_flight_blocks_cross_store_submit_and_abort_rolls_back() {
+        let meta = sample_meta();
+        let key = meta.draft_key();
+        let shared = Arc::new(Mutex::new(HashSet::new()));
+        let mut inbox_store = SessionQuestionDraftStore::with_shared_in_flight(shared.clone());
+        let mut thread_store = SessionQuestionDraftStore::with_shared_in_flight(shared);
+
+        inbox_store.toggle_option(&key, &meta.questions[0], "keep");
+        inbox_store.toggle_option(&key, &meta.questions[1], "local");
+        thread_store.toggle_option(&key, &meta.questions[0], "change");
+        thread_store.toggle_option(&key, &meta.questions[1], "all");
+
+        let _ = thread_store
+            .begin_submit(&meta, Some("sess-1"), None, false)
+            .expect("first submit succeeds");
+        assert!(inbox_store.is_in_flight(&meta.session_id, &meta.request_id));
+        assert!(
+            inbox_store
+                .begin_submit(&meta, Some("sess-1"), None, false)
+                .is_err()
+        );
+        assert!(
+            inbox_store
+                .begin_cancel(&meta, Some("sess-1"), None, false)
+                .is_err()
+        );
+
+        thread_store.abort_in_flight(
+            &meta.session_id,
+            &meta.request_id,
+            "연결 상태가 변경되었습니다.".to_string(),
+        );
+        assert!(!thread_store.is_in_flight(&meta.session_id, &meta.request_id));
+        assert!(!inbox_store.is_in_flight(&meta.session_id, &meta.request_id));
+        assert_eq!(
+            thread_store.inline_error(&meta.session_id, &meta.request_id),
+            Some("연결 상태가 변경되었습니다.")
+        );
+        assert!(thread_store.draft_for(&key).is_some());
+        assert!(
+            inbox_store
+                .begin_submit(&meta, Some("sess-1"), None, false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn from_desk_error_redacts_confidential_server_text_and_classifies_safely() {
+        let confidential_401 = DeskError::HttpStatus {
+            status: 401,
+            message: r#"{"error":{"code":"unauthorized","message":"Missing or invalid token","secret":"sk-live-secret-999","host":"internal.corp"}}"#.to_string(),
+        };
+        let err_401 = SessionQuestionRespondError::from_desk_error(&confidential_401);
+        assert!(err_401.message.contains("인증"));
+        assert!(err_401.message.contains("초안"));
+        assert!(!err_401.should_refresh);
+        assert!(!err_401.is_already_settled);
+        assert!(!err_401.is_not_found);
+        assert!(!err_401.is_forbidden);
+        for forbidden in [
+            "http error",
+            "401",
+            "Missing or invalid token",
+            "unauthorized",
+            "sk-live-secret-999",
+            "internal.corp",
+            "{",
+            "}",
+        ] {
+            assert!(
+                !err_401.message.contains(forbidden),
+                "401 error leaked {forbidden:?}: {}",
+                err_401.message
+            );
+        }
+
+        let err_revoked = SessionQuestionRespondError::from_desk_error(&DeskError::SessionRevoked);
+        assert!(err_revoked.message.contains("인증"));
+        assert!(!err_revoked.should_refresh);
+        assert!(!err_revoked.message.contains("revoked"));
+
+        let err_transport = SessionQuestionRespondError::from_desk_error(&DeskError::Transport(
+            "tcp connect failed to 10.0.4.12:8787 bearer=topsecret-token".to_string(),
+        ));
+        assert!(err_transport.message.contains("연결"));
+        assert!(err_transport.message.contains("초안"));
+        assert!(!err_transport.should_refresh);
+        assert!(!err_transport.is_already_settled);
+        for forbidden in ["10.0.4.12", "topsecret-token", "transport error", "tcp"] {
+            assert!(
+                !err_transport.message.contains(forbidden),
+                "transport error leaked {forbidden:?}: {}",
+                err_transport.message
+            );
+        }
+
+        let err_io = SessionQuestionRespondError::from_desk_error(&DeskError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "/private/var/secret.sock"),
+        ));
+        assert!(err_io.message.contains("연결"));
+        assert!(!err_io.message.contains("secret.sock"));
+
+        let err_409_settled = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"request_already_settled","detail":"confidential-409-body"}}"#
+                .to_string(),
+        });
+        assert!(err_409_settled.should_refresh);
+        assert!(err_409_settled.is_already_settled);
+        assert!(!err_409_settled.is_not_found);
+        assert!(!err_409_settled.is_forbidden);
+        assert!(err_409_settled.message.contains("이미 다른 응답"));
+        assert!(!err_409_settled.message.contains("confidential-409-body"));
+        assert!(!err_409_settled.message.contains("409"));
+        assert_ne!(err_409_settled.message, err_401.message);
+
+        let err_409_af = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"af_inbox_read_only","detail":"confidential-af-detail"}}"#
+                .to_string(),
+        });
+        assert!(err_409_af.should_refresh);
+        assert!(err_409_af.is_forbidden);
+        assert!(!err_409_af.is_already_settled);
+        assert!(!err_409_af.message.contains("confidential-af-detail"));
+
+        let err_409_hold = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"host_boot_hold","detail":"confidential-hold-detail"}}"#
+                .to_string(),
+        });
+        assert!(!err_409_hold.is_already_settled);
+        assert!(!err_409_hold.should_refresh);
+        assert!(!err_409_hold.message.contains("confidential-hold-detail"));
+
+        let err_409_other = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"other_conflict","detail":"confidential-conflict"}}"#
+                .to_string(),
+        });
+        assert!(!err_409_other.is_already_settled);
+        assert!(!err_409_other.message.contains("confidential-conflict"));
+        assert_ne!(err_409_other.message, err_401.message);
+        assert_ne!(err_409_other.message, err_transport.message);
+
+        let err_404 = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 404,
+            message: r#"{"error":{"code":"request_not_found","detail":"confidential-404"}}"#
+                .to_string(),
+        });
+        assert!(err_404.should_refresh);
+        assert!(err_404.is_not_found);
+        assert!(!err_404.message.contains("confidential-404"));
+
+        let err_403 = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 403,
+            message: r#"{"error":{"code":"forbidden","detail":"confidential-403"}}"#.to_string(),
+        });
+        assert!(err_403.is_forbidden);
+        assert!(!err_403.should_refresh);
+        assert!(!err_403.message.contains("confidential-403"));
+
+        let err_400 = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 400,
+            message: r#"{"error":{"code":"invalid_question_answer","detail":"confidential-400"}}"#
+                .to_string(),
+        });
+        assert!(!err_400.should_refresh);
+        assert!(!err_400.message.contains("confidential-400"));
+
+        let secret_cases = [
+            DeskError::HttpStatus {
+                status: 500,
+                message: "SQLite constraint failed at /Users/secret/db.sqlite".to_string(),
+            },
+            DeskError::HttpStatus {
+                status: 429,
+                message: "rate limit key=secret-rl-token".to_string(),
+            },
+            DeskError::HttpStatus {
+                status: 418,
+                message: "teapot secret-body-418".to_string(),
+            },
+            DeskError::Decode(
+                serde_json::from_str::<serde_json::Value>("secret-broken-json").unwrap_err(),
+            ),
+            DeskError::Protocol("secret-proto-frame".to_string()),
+            DeskError::InvalidConfig("secret-cfg-value".to_string()),
+            DeskError::PtyAttachFailed {
+                pty_id: "pty-secret-id".to_string(),
+                message: "secret-pty-body".to_string(),
+            },
+            DeskError::InstanceMismatch {
+                expected: "exp-secret-id".to_string(),
+                actual: "act-secret-id".to_string(),
+            },
+        ];
+        for case in &secret_cases {
+            let mapped = SessionQuestionRespondError::from_desk_error(case);
+            assert!(!mapped.message.is_empty());
+            for leak in [
+                "secret",
+                "SQLite",
+                "http error",
+                "transport error",
+                "500",
+                "429",
+                "418",
+            ] {
+                assert!(
+                    !mapped.message.contains(leak),
+                    "mapped error for {case:?} leaked {leak:?}: {}",
+                    mapped.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn errors_stay_scoped_per_question_preserve_draft_on_401_and_clear_on_409() {
+        let meta_a = sample_meta();
+        let mut meta_b = sample_meta();
+        meta_b.inbox_id = "inb-q-2".to_string();
+        meta_b.request_id = "req-q-2".to_string();
+        meta_b.item_id = "item-q-2".to_string();
+
+        let key_a = meta_a.draft_key();
+        let key_b = meta_b.draft_key();
+        let mut store = SessionQuestionDraftStore::default();
+
+        store.set_custom_text(&key_a, &meta_a.questions[0], "첫 질문 초안".to_string());
+        store.toggle_option(&key_a, &meta_a.questions[1], "local");
+        store.toggle_option(&key_b, &meta_b.questions[0], "keep");
+        store.toggle_option(&key_b, &meta_b.questions[1], "all");
+
+        let payload_a = store
+            .begin_submit(&meta_a, Some("sess-1"), None, false)
+            .expect("submit a");
+        let auth_err = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 401,
+            message: r#"{"error":{"code":"unauthorized","message":"Missing or invalid token"}}"#
+                .to_string(),
+        });
+        assert!(auth_err.fallback_pane_error(true).is_none());
+        assert_eq!(
+            auth_err.fallback_pane_error(false),
+            Some(auth_err.message.clone())
+        );
+
+        store.finish_respond(&meta_a.session_id, &meta_a.request_id, &Err(auth_err));
+        assert!(
+            store
+                .inline_error(&meta_a.session_id, &meta_a.request_id)
+                .is_some_and(|m| m.contains("인증") && !m.contains("Missing or invalid token"))
+        );
+        assert!(
+            store
+                .inline_error(&meta_b.session_id, &meta_b.request_id)
+                .is_none()
+        );
+        assert!(store.draft_for(&key_a).is_some());
+        assert!(store.draft_for(&key_b).is_some());
+
+        let retry_payload = store
+            .begin_submit(&meta_a, Some("sess-1"), None, false)
+            .expect("retry a with preserved draft");
+        assert_eq!(retry_payload, payload_a);
+
+        let settled_err = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"request_already_settled"}}"#.to_string(),
+        });
+        assert_eq!(
+            settled_err.fallback_pane_error(true),
+            Some(settled_err.message.clone())
+        );
+        let not_found_err = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 404,
+            message: r#"{"error":{"code":"request_not_found"}}"#.to_string(),
+        });
+        assert_eq!(
+            not_found_err.fallback_pane_error(true),
+            Some(not_found_err.message.clone())
+        );
+        let af_readonly_err = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"af_inbox_read_only"}}"#.to_string(),
+        });
+        assert_eq!(
+            af_readonly_err.fallback_pane_error(true),
+            Some(af_readonly_err.message.clone())
+        );
+        store.finish_respond(&meta_a.session_id, &meta_a.request_id, &Err(settled_err));
+        assert!(store.draft_for(&key_a).is_none());
+        assert!(store.draft_for(&key_b).is_some());
+    }
+
+    #[test]
+    fn reveal_delta_y_scrolls_only_when_target_is_outside_viewport() {
+        let vp = Bounds::new(point(px(0.0), px(100.0)), size(px(400.0), px(200.0)));
+        let inside = Bounds::new(point(px(0.0), px(120.0)), size(px(400.0), px(40.0)));
+        let above = Bounds::new(point(px(0.0), px(60.0)), size(px(400.0), px(40.0)));
+        let below = Bounds::new(point(px(0.0), px(280.0)), size(px(400.0), px(60.0)));
+        let empty_vp = Bounds::new(point(px(0.0), px(100.0)), size(px(400.0), px(0.0)));
+
+        assert_eq!(reveal_delta_y(vp, inside), px(0.0));
+        assert_eq!(reveal_delta_y(vp, above), px(40.0));
+        assert_eq!(reveal_delta_y(vp, below), px(-40.0));
+        assert_eq!(reveal_delta_y(empty_vp, below), px(0.0));
     }
 }

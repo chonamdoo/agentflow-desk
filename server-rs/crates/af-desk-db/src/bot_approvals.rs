@@ -71,6 +71,7 @@ pub struct ConsumeLiveSessionQuestionInput<'a> {
 pub enum ConsumedLiveSessionQuestion {
     Answered(BTreeMap<String, Vec<String>>),
     Cancelled,
+    Expired(Option<String>),
     Unavailable,
 }
 
@@ -823,14 +824,20 @@ impl DeskDb {
                         ),
                     });
                 }
-                if rows.len() > 1 {
+                let open_rows: Vec<&InboxRequestRow> =
+                    rows.iter().filter(|r| r.status == "open").collect();
+                if open_rows.len() > 1 {
                     return Err(DbError::Conflict {
                         code: "ambiguous_session_request",
-                        message: format!("Multiple inbox items match request {req_id}"),
+                        message: format!("Multiple open inbox items match request {req_id}"),
                     });
                 }
 
-                let row = &rows[0];
+                let row = if let Some(open_row) = open_rows.first() {
+                    *open_row
+                } else {
+                    rows.last().expect("non-empty rows")
+                };
                 match row.kind.as_str() {
                     "question" => {
                         if !matches!(
@@ -872,15 +879,17 @@ impl DeskDb {
                 let linked_question_item = if row.kind == "question"
                     && let Some(item_id) = row.item_id.as_deref()
                 {
-                    let item_row: Option<(String, String, String, String)> = tx
+                    let item_row: Option<(String, String, String, String, String)> = tx
                         .query_row(
-                            "SELECT kind, thread_id, turn_id, data FROM items \
+                            "SELECT kind, status, thread_id, turn_id, data FROM items \
                              WHERE session_id = ?1 AND id = ?2 LIMIT 1",
                             params![sid, item_id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                         )
                         .optional()?;
-                    let Some((item_kind, item_thread_id, item_turn_id, raw_data)) = item_row else {
+                    let Some((item_kind, item_status, item_thread_id, item_turn_id, raw_data)) =
+                        item_row
+                    else {
                         return Err(DbError::Conflict {
                             code: "question_item_missing",
                             message: format!("Linked question item {item_id} not found"),
@@ -918,6 +927,7 @@ impl DeskDb {
                     }
                     Some((
                         item_id.to_string(),
+                        item_status,
                         item_thread_id,
                         item_turn_id,
                         item_data,
@@ -964,6 +974,32 @@ impl DeskDb {
                     });
                 }
 
+                if let Some((ref item_id, ref item_status, _, ref item_turn_id, _)) =
+                    linked_question_item
+                {
+                    if item_status != "in_progress" {
+                        return Err(DbError::Conflict {
+                            code: "request_already_settled",
+                            message: format!(
+                                "Linked question item {item_id} is no longer in progress"
+                            ),
+                        });
+                    }
+                    let turn_status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                            params![sid, item_turn_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if !matches!(turn_status.as_deref(), Some("running" | "starting")) {
+                        return Err(DbError::Conflict {
+                            code: "turn_not_active",
+                            message: format!("Turn {item_turn_id} is no longer active"),
+                        });
+                    }
+                }
+
                 let updated = tx.execute(
                     "UPDATE inbox_items \
                      SET status = ?3, resolution = ?4, resolved_at = ?5, updated_at = ?5 \
@@ -978,7 +1014,7 @@ impl DeskDb {
                     });
                 }
 
-                if let Some((item_id, item_thread_id, item_turn_id, mut item_data)) =
+                if let Some((item_id, _, item_thread_id, item_turn_id, mut item_data)) =
                     linked_question_item
                 {
                     let item_status = if matches!(validated, ValidatedRuntimeResponse::Cancel) {
@@ -1263,7 +1299,25 @@ impl DeskDb {
             return Ok(ConsumedLiveSessionQuestion::Unavailable);
         };
         if inbox_status == "dismissed" {
-            return Ok(ConsumedLiveSessionQuestion::Cancelled);
+            let res_val = raw_resolution
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let kind = res_val
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str);
+            return match kind {
+                Some("cancel") => Ok(ConsumedLiveSessionQuestion::Cancelled),
+                Some("expired") => {
+                    let reason = res_val
+                        .as_ref()
+                        .and_then(|v| v.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    Ok(ConsumedLiveSessionQuestion::Expired(reason))
+                }
+                _ => Ok(ConsumedLiveSessionQuestion::Unavailable),
+            };
         }
         if inbox_status != "resolved" {
             return Ok(ConsumedLiveSessionQuestion::Unavailable);
@@ -1327,27 +1381,15 @@ impl DeskDb {
         if sid.is_empty() || tid.is_empty() {
             return Ok(Vec::new());
         }
-        let now = now_iso();
-        let resolution_str = serde_json::to_string(&json!({
-            "kind": "expired",
-            "reason": reason,
-        }))?;
 
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        struct OpenQuestionRow {
-            inbox_id: String,
-            item_id: String,
-            thread_id: String,
-            request_id: String,
-            raw_data: String,
-        }
-
         let rows = if let Some(req_id) = request_id {
             let mut stmt = tx.prepare(
-                "SELECT inbox_items.id, items.id, items.thread_id, inbox_items.request_id, items.data \
+                "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
+                        items.thread_id, inbox_items.request_id, items.data \
                  FROM inbox_items \
                  INNER JOIN items \
                    ON items.session_id = inbox_items.session_id \
@@ -1359,23 +1401,17 @@ impl DeskDb {
                    AND inbox_items.request_id = ?3 \
                    AND items.turn_id = ?2 \
                    AND items.kind = 'user_question' \
-                   AND items.status = 'in_progress'",
+                   AND items.status = 'in_progress' \
+                 ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
             )?;
             let mapped = stmt
-                .query_map(params![sid, tid, req_id], |r| {
-                    Ok(OpenQuestionRow {
-                        inbox_id: r.get(0)?,
-                        item_id: r.get(1)?,
-                        thread_id: r.get(2)?,
-                        request_id: r.get(3)?,
-                        raw_data: r.get(4)?,
-                    })
-                })?
+                .query_map(params![sid, tid, req_id], map_open_live_question_row)?
                 .collect::<Result<Vec<_>, _>>()?;
             mapped
         } else {
             let mut stmt = tx.prepare(
-                "SELECT inbox_items.id, items.id, items.thread_id, inbox_items.request_id, items.data \
+                "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
+                        items.thread_id, inbox_items.request_id, items.data \
                  FROM inbox_items \
                  INNER JOIN items \
                    ON items.session_id = inbox_items.session_id \
@@ -1384,76 +1420,149 @@ impl DeskDb {
                    AND inbox_items.kind = 'question' \
                    AND inbox_items.status = 'open' \
                    AND inbox_items.id NOT LIKE 'af:%' \
+                   AND inbox_items.request_id IS NOT NULL \
                    AND items.turn_id = ?2 \
                    AND items.kind = 'user_question' \
-                   AND items.status = 'in_progress'",
+                   AND items.status = 'in_progress' \
+                 ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
             )?;
             let mapped = stmt
-                .query_map(params![sid, tid], |r| {
-                    Ok(OpenQuestionRow {
-                        inbox_id: r.get(0)?,
-                        item_id: r.get(1)?,
-                        thread_id: r.get(2)?,
-                        request_id: r.get(3)?,
-                        raw_data: r.get(4)?,
-                    })
-                })?
+                .query_map(params![sid, tid], map_open_live_question_row)?
                 .collect::<Result<Vec<_>, _>>()?;
             mapped
         };
 
-        let mut expired_req_ids = Vec::with_capacity(rows.len());
-        for row in rows {
-            let updated = tx.execute(
-                "UPDATE inbox_items \
-                 SET status = 'dismissed', resolution = ?3, resolved_at = ?4, updated_at = ?4 \
-                 WHERE id = ?1 AND session_id = ?2 AND status = 'open' AND id NOT LIKE 'af:%'",
-                params![row.inbox_id, sid, resolution_str, now],
-            )?;
-            if updated != 1 {
-                continue;
-            }
-            let mut item_data: Value =
-                serde_json::from_str(&row.raw_data).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = item_data.as_object_mut() {
-                obj.insert("status".to_string(), Value::String("cancelled".to_string()));
-            }
-            let updated_item_data = serde_json::to_string(&item_data)?;
-            tx.execute(
-                "UPDATE items SET status = 'cancelled', data = ?3, updated_at = ?4 \
-                 WHERE session_id = ?1 AND id = ?2 AND kind = 'user_question'",
-                params![sid, row.item_id, updated_item_data, now],
-            )?;
-            append_event_on_conn(
-                &tx,
-                Some(sid),
-                "agent.item.completed",
-                &json!({
-                    "type": "item.completed",
-                    "sessionId": sid,
-                    "threadId": row.thread_id,
-                    "turnId": tid,
-                    "item": item_data,
-                }),
-            )?;
-            if let Ok(updated_inbox) = get_inbox_item_on_conn(&tx, &row.inbox_id) {
-                append_event_on_conn(
-                    &tx,
-                    None,
-                    "inbox.updated",
-                    &json!({
-                        "id": row.inbox_id,
-                        "status": "dismissed",
-                        "item": updated_inbox,
-                    }),
-                )?;
-            }
-            expired_req_ids.push(row.request_id);
-        }
-
+        let expired_req_ids = expire_open_live_question_rows_on_tx(&tx, rows, reason)?;
         tx.commit()?;
         Ok(expired_req_ids)
     }
+
+    pub fn expire_orphaned_live_session_questions_on_boot(
+        &self,
+        reason: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
+                        items.thread_id, inbox_items.request_id, items.data \
+                 FROM inbox_items \
+                 INNER JOIN items \
+                   ON items.session_id = inbox_items.session_id \
+                  AND items.id = inbox_items.item_id \
+                 WHERE inbox_items.kind = 'question' \
+                   AND inbox_items.status = 'open' \
+                   AND inbox_items.id NOT LIKE 'af:%' \
+                   AND inbox_items.request_id IS NOT NULL \
+                   AND items.kind = 'user_question' \
+                   AND items.status = 'in_progress' \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM turns \
+                       WHERE turns.session_id = items.session_id \
+                         AND turns.id = items.turn_id \
+                         AND turns.status IN ('running', 'starting') \
+                   ) \
+                 ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
+            )?;
+            let mapped = stmt
+                .query_map([], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        let expired_req_ids = expire_open_live_question_rows_on_tx(&tx, rows, reason)?;
+        tx.commit()?;
+        Ok(expired_req_ids)
+    }
+}
+
+struct OpenLiveQuestionRow {
+    session_id: String,
+    turn_id: String,
+    inbox_id: String,
+    item_id: String,
+    thread_id: String,
+    request_id: String,
+    raw_data: String,
+}
+
+fn map_open_live_question_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenLiveQuestionRow> {
+    Ok(OpenLiveQuestionRow {
+        session_id: r.get(0)?,
+        turn_id: r.get(1)?,
+        inbox_id: r.get(2)?,
+        item_id: r.get(3)?,
+        thread_id: r.get(4)?,
+        request_id: r.get(5)?,
+        raw_data: r.get(6)?,
+    })
+}
+
+fn expire_open_live_question_rows_on_tx(
+    tx: &Connection,
+    rows: Vec<OpenLiveQuestionRow>,
+    reason: &str,
+) -> Result<Vec<String>, DbError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = now_iso();
+    let resolution_str = serde_json::to_string(&json!({
+        "kind": "expired",
+        "reason": reason,
+    }))?;
+    let mut expired_req_ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        let updated = tx.execute(
+            "UPDATE inbox_items \
+             SET status = 'dismissed', resolution = ?3, resolved_at = ?4, updated_at = ?4 \
+             WHERE id = ?1 AND session_id = ?2 AND status = 'open' AND id NOT LIKE 'af:%'",
+            params![row.inbox_id, row.session_id, resolution_str, now],
+        )?;
+        if updated != 1 {
+            continue;
+        }
+        let mut item_data: Value =
+            serde_json::from_str(&row.raw_data).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = item_data.as_object_mut() {
+            obj.insert("status".to_string(), Value::String("cancelled".to_string()));
+        }
+        let updated_item_data = serde_json::to_string(&item_data)?;
+        tx.execute(
+            "UPDATE items SET status = 'cancelled', data = ?3, updated_at = ?4 \
+             WHERE session_id = ?1 AND id = ?2 AND kind = 'user_question'",
+            params![row.session_id, row.item_id, updated_item_data, now],
+        )?;
+        append_event_on_conn(
+            tx,
+            Some(&row.session_id),
+            "agent.item.completed",
+            &json!({
+                "type": "item.completed",
+                "sessionId": row.session_id,
+                "threadId": row.thread_id,
+                "turnId": row.turn_id,
+                "item": item_data,
+            }),
+        )?;
+        if let Ok(updated_inbox) = get_inbox_item_on_conn(tx, &row.inbox_id) {
+            append_event_on_conn(
+                tx,
+                None,
+                "inbox.updated",
+                &json!({
+                    "id": row.inbox_id,
+                    "status": "dismissed",
+                    "item": updated_inbox,
+                }),
+            )?;
+        }
+        expired_req_ids.push(row.request_id);
+    }
+    Ok(expired_req_ids)
 }
 
 const MAX_SESSION_REQUEST_ID_LEN: usize = 256;
@@ -1905,6 +2014,104 @@ pub(crate) fn validate_question_schema(
         });
     }
     Ok(rules)
+}
+
+pub(crate) fn canonicalize_hydrated_questions(
+    questions: &[Value],
+    fallback_prompt: Option<&str>,
+) -> Option<Vec<Value>> {
+    let rules = validate_question_schema(questions).ok()?;
+    let single_fallback = if questions.len() == 1 {
+        fallback_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= MAX_ANSWER_VALUE_BYTES)
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(questions.len());
+    for (raw_q, rule) in questions.iter().zip(rules.iter()) {
+        let q_obj = raw_q.as_object()?;
+        let header = q_obj
+            .get("header")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let prompt = q_obj
+            .get("question")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| header.clone())
+            .or_else(|| single_fallback.map(ToString::to_string))
+            .unwrap_or_else(|| rule.key.clone());
+
+        let mut canonical_options = Vec::new();
+        if let Some(options) = q_obj.get("options").and_then(Value::as_array) {
+            for opt in options {
+                match opt {
+                    Value::String(s) => {
+                        let mut o = serde_json::Map::new();
+                        o.insert("id".to_string(), Value::String(s.clone()));
+                        o.insert("label".to_string(), Value::String(s.clone()));
+                        canonical_options.push(Value::Object(o));
+                    }
+                    Value::Object(o) => {
+                        let opt_id = o.get("id").and_then(Value::as_str);
+                        let opt_label = o.get("label").and_then(Value::as_str);
+                        let effective_id = opt_id.or(opt_label)?;
+                        if effective_id.is_empty()
+                            || effective_id != effective_id.trim()
+                            || effective_id.len() > MAX_ANSWER_KEY_LEN
+                            || effective_id.chars().any(char::is_control)
+                        {
+                            return None;
+                        }
+                        let effective_label = opt_label.or(opt_id)?;
+                        if effective_label.trim().is_empty()
+                            || effective_label.contains('\0')
+                            || effective_label.len() > MAX_ANSWER_VALUE_BYTES
+                        {
+                            return None;
+                        }
+                        let mut opt_map = serde_json::Map::new();
+                        opt_map.insert("id".to_string(), Value::String(effective_id.to_string()));
+                        opt_map.insert(
+                            "label".to_string(),
+                            Value::String(effective_label.to_string()),
+                        );
+                        if let Some(desc) = o
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            opt_map.insert(
+                                "description".to_string(),
+                                Value::String(desc.to_string()),
+                            );
+                        }
+                        canonical_options.push(Value::Object(opt_map));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        let mut map = serde_json::Map::new();
+        map.insert("id".to_string(), Value::String(rule.key.clone()));
+        if let Some(hdr) = header {
+            map.insert("header".to_string(), Value::String(hdr));
+        }
+        map.insert("question".to_string(), Value::String(prompt));
+        map.insert("options".to_string(), Value::Array(canonical_options));
+        map.insert("multiSelect".to_string(), Value::Bool(rule.multi_select));
+        map.insert(
+            "allowFreeText".to_string(),
+            Value::Bool(rule.allow_free_text),
+        );
+        out.push(Value::Object(map));
+    }
+    Some(out)
 }
 
 fn validate_answers_against_questions(

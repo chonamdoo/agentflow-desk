@@ -2,8 +2,10 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,12 +15,15 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_without_af_projector};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const TS_HOST: &str = "desk-mac.tailnet.ts.net";
@@ -1912,14 +1917,16 @@ async fn claude_supervised_ask_user_question_live_transport_e2e() {
                             { "label": "유지", "description": "현재 설정 유지" },
                             { "label": "변경", "description": "새 설정 적용" }
                         ],
-                        "multiSelect": false
+                        "multiSelect": false,
+                        "allowFreeText": false
                     },
                     {
+                        "header": "추가 요청",
                         "question": "추가 요청을 적어주세요",
                         "options": [
-                            { "label": "없음" }
+                            { "label": "없음", "description": "추가 없음" }
                         ],
-                        "allowFreeText": true
+                        "multiSelect": false
                     }
                 ]
             }
@@ -2191,6 +2198,8 @@ async fn claude_supervised_ask_user_question_malformed_expiry_and_cancel_fail_cl
 
     assert_eq!(entries[1]["request_id"], "req-uq-expire");
     assert_eq!(entries[1]["behavior"], "deny");
+    let expire_msg = entries[1]["message"].as_str().unwrap_or("");
+    assert_ne!(expire_msg, "User cancelled the question");
 
     let (st_late, late_resp) = send_json(
         fx.port,
@@ -2232,5 +2241,752 @@ async fn claude_supervised_ask_user_question_malformed_expiry_and_cancel_fail_cl
     );
 
     fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+struct IsolatedServerProcess {
+    child: Option<Child>,
+    root: PathBuf,
+    home_dir: PathBuf,
+    lock_dir: PathBuf,
+    data_dir: PathBuf,
+    workspace: PathBuf,
+    token_path: PathBuf,
+    provider_bin: PathBuf,
+    port: u16,
+}
+
+impl Drop for IsolatedServerProcess {
+    fn drop(&mut self) {
+        self.terminate_server();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl IsolatedServerProcess {
+    async fn start(label: &str, provider_bin: PathBuf) -> Self {
+        let root = temp_dir(label);
+        let home_dir = root.join("home");
+        let lock_dir = root.join("lock");
+        let data_dir = root.join("data");
+        let workspace = root.join("workspace");
+        for dir in [&home_dir, &lock_dir, &data_dir, &workspace] {
+            fs::create_dir_all(dir).expect("mkdir isolated dir");
+        }
+        let token_path = root.join("token.txt");
+        fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token file");
+        let mut perms = fs::metadata(&token_path).expect("stat token").permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&token_path, perms).expect("chmod token");
+
+        let mut fx = Self {
+            child: None,
+            root,
+            home_dir,
+            lock_dir,
+            data_dir,
+            workspace,
+            token_path,
+            provider_bin,
+            port: 0,
+        };
+        fx.spawn_child();
+        fx.wait_healthy().await;
+        fx
+    }
+
+    fn spawn_child(&mut self) {
+        let stderr_file = fs::File::create(self.root.join("server.stderr")).expect("stderr log");
+        let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
+        cmd.env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env("HOME", &self.home_dir)
+        .env("AFDESK_NO_PATH_REFRESH", "1")
+        .env("AFDESK_TEST_PROVIDER_BIN", &self.provider_bin)
+        .env_remove("AF_BIN")
+        .env_remove("AGENT_FLOW_STATE_ROOT")
+        .env_remove("AGY_HOME")
+        .env_remove("AFDESK_B_OFF")
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            self.token_path.to_str().expect("token path"),
+            "--lock-home",
+            self.lock_dir.to_str().expect("lock dir"),
+            "--data-dir",
+            self.data_dir.to_str().expect("data dir"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file));
+        let mut child = cmd.spawn().expect("spawn isolated server");
+        let stdout = child.stdout.take().expect("server stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("read ready line");
+        assert!(read > 0, "isolated server exited before ready line");
+        let ready: Value = serde_json::from_str(line.trim()).expect("parse ready json");
+        self.port = u16::try_from(ready["port"].as_u64().expect("ready port")).expect("port range");
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut reader, &mut sink);
+        });
+        self.child = Some(child);
+    }
+
+    fn terminate_server(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    async fn wait_healthy(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() {
+                let (st, _) =
+                    send_json(self.port, "GET", "/api/health", None, Some(TEST_TOKEN), None).await;
+                if st == StatusCode::OK {
+                    return;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "isolated server did not become healthy"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn restart(&mut self) {
+        self.terminate_server();
+        self.spawn_child();
+        self.wait_healthy().await;
+    }
+}
+
+async fn fetch_ws_events(port: u16, from_seq: i64) -> Vec<Value> {
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let mut req = url.into_client_request().expect("ws client request");
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("auth header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect ws");
+
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("ws hello timeout")
+        .expect("ws hello stream")
+        .expect("ws hello ok");
+    let hello_json: Value =
+        serde_json::from_str(hello.to_text().expect("hello text")).expect("parse hello");
+    assert_eq!(hello_json["type"], "hello", "{hello_json}");
+
+    ws.send(WsMessage::Text(
+        json!({ "type": "subscribe", "fromSeq": from_seq })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send subscribe");
+    ws.send(WsMessage::Text(
+        json!({ "type": "ping", "id": "drain-end" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send ping");
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out draining ws events");
+        let frame = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("ws frame timeout")
+            .expect("ws frame stream")
+            .expect("ws frame ok");
+        let Ok(txt) = frame.to_text() else {
+            continue;
+        };
+        let parsed: Value = serde_json::from_str(txt).expect("parse ws frame");
+        match parsed["type"].as_str() {
+            Some("events") => {
+                if let Some(arr) = parsed["events"].as_array() {
+                    events.extend(arr.iter().cloned());
+                }
+            }
+            Some("pong") if parsed["id"].as_str() == Some("drain-end") => break,
+            _ => {}
+        }
+    }
+    let _ = ws.close(None).await;
+    events
+}
+
+fn relevant_question_events(
+    events: &[Value],
+    sid: &str,
+    live_inbox_id: &str,
+    request_id: &str,
+) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|ev| {
+            let ev_type = ev["type"].as_str().unwrap_or("");
+            let payload = &ev["payload"];
+            let matches_session = ev["sessionId"].as_str() == Some(sid)
+                || payload["sessionId"].as_str() == Some(sid);
+            let matches_inbox = payload["id"].as_str() == Some(live_inbox_id)
+                || payload["item"]["id"].as_str() == Some(live_inbox_id);
+            let matches_request = payload["requestId"].as_str() == Some(request_id)
+                || payload["item"]["requestId"].as_str() == Some(request_id);
+            matches_request
+                || matches_inbox
+                || (matches_session
+                    && matches!(
+                        ev_type,
+                        "agent.item.completed"
+                            | "session.request.responded"
+                            | "inbox.created"
+                            | "inbox.updated"
+                    ))
+        })
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_preserves_non_live_approvals_e2e() {
+    let stage = temp_dir("claude-ask-user-q-restart-stage");
+    let fake_claude = stage.join("bin/claude");
+    let reply_log = stage.join("reply_log.json");
+
+    let steps = json!([
+        {
+            "request_id": "req-uq-restart-1",
+            "tool_name": "AskUserQuestion",
+            "input": {
+                "questions": [
+                    {
+                        "header": "설정 변경",
+                        "question": "기존 설정을 유지할까요?",
+                        "options": [
+                            { "label": "유지", "description": "현재 설정 유지" },
+                            { "label": "변경", "description": "새 설정 적용" }
+                        ],
+                        "multiSelect": false,
+                        "allowFreeText": false
+                    }
+                ]
+            }
+        }
+    ]);
+    write_fake_claude_ask_user_question_script(&fake_claude, &reply_log, &steps);
+
+    let mut fx = IsolatedServerProcess::start("claude-uq-restart", fake_claude).await;
+
+    let (st_bot, bot_resp) = send_json(
+        fx.port,
+        "POST",
+        "/api/bots",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "slug": "restart-check-bot",
+            "displayName": "Restart Check Bot",
+            "kind": "specialist",
+            "role": "ops",
+            "autonomyLevel": 1
+        })),
+    )
+    .await;
+    assert_eq!(st_bot, StatusCode::CREATED, "create bot: {bot_resp}");
+    let bot_id = bot_resp["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot_resp["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let (st_bot_appr_create, bot_appr_create) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "runId": "run-restart-nonlive-1",
+            "stepId": "step-restart-nonlive-1",
+            "actionClass": "write_scoped",
+            "tool": "notes.update",
+            "target": "ops-checklist",
+            "botExplanation": "Update local ops checklist pending approval"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_bot_appr_create,
+        StatusCode::CREATED,
+        "create bot approval: {bot_appr_create}"
+    );
+    assert_eq!(bot_appr_create["status"], "pending");
+    let bot_approval_id = bot_appr_create["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+    let bot_approval_sha = bot_appr_create["payloadSha256"]
+        .as_str()
+        .expect("payloadSha256")
+        .to_string();
+    let bot_approval_epoch = bot_appr_create["policyEpoch"]
+        .as_i64()
+        .expect("policyEpoch");
+
+    let (st_proj, proj_resp) = send_json(
+        fx.port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "source": { "type": "local", "path": fx.workspace } })),
+    )
+    .await;
+    assert!(st_proj.is_success(), "create project: {proj_resp}");
+    let project_id = proj_resp["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st_triage, triage_resp) = send_json(
+        fx.port,
+        "POST",
+        "/api/automations/triage/report",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "projectId": project_id,
+            "issueNumber": 42,
+            "title": "Non-live triage card",
+            "decision": "ready"
+        })),
+    )
+    .await;
+    assert_eq!(st_triage, StatusCode::OK, "triage report: {triage_resp}");
+    assert_eq!(triage_resp["status"], "inbox");
+    let triage_inbox_id = triage_resp["item"]["id"]
+        .as_str()
+        .expect("triage inbox id")
+        .to_string();
+
+    let (st_sess, created) = send_json(
+        fx.port,
+        "POST",
+        "/api/sessions",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "provider": "claude",
+            "role": "worker",
+            "autonomy": "supervised",
+            "cwd": fx.workspace.to_str().unwrap(),
+            "title": "Restart orphan live question"
+        })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::CREATED, "create session: {created}");
+    let sid = created["sessionId"].as_str().expect("sessionId").to_string();
+
+    let (st_msg, msg_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/messages"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "text": "설정 변경을 진행해줘" })),
+    )
+    .await;
+    assert_eq!(st_msg, StatusCode::OK, "send message: {msg_resp}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let open_live_card = loop {
+        let (st, list) = send_json(
+            fx.port,
+            "GET",
+            &format!("/api/inbox?status=open&sessionId={sid}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "get open inbox: {list}");
+        if let Some(found) = list
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|it| it["requestId"].as_str() == Some("req-uq-restart-1"))
+            })
+            .cloned()
+        {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for live user_question inbox item, last={list}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(open_live_card["kind"], "question");
+    assert_eq!(
+        open_live_card["questions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let live_inbox_id = open_live_card["id"]
+        .as_str()
+        .expect("live inbox id")
+        .to_string();
+
+    fx.restart().await;
+
+    let (st_open_1, open_after_1) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/inbox?status=open&sessionId={sid}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_open_1, StatusCode::OK, "{open_after_1}");
+    assert!(
+        open_after_1.as_array().is_some_and(Vec::is_empty),
+        "orphaned live question must be gone from open inbox after restart: {open_after_1}"
+    );
+
+    let (st_all_1, all_after_1) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/inbox?sessionId={sid}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_all_1, StatusCode::OK, "{all_after_1}");
+    let all_arr_1 = all_after_1.as_array().expect("inbox array");
+    assert_eq!(all_arr_1.len(), 1, "{all_after_1}");
+    assert_eq!(all_arr_1[0]["id"], live_inbox_id);
+    assert_eq!(all_arr_1[0]["requestId"], "req-uq-restart-1");
+    assert_eq!(all_arr_1[0]["status"], "dismissed");
+    assert_eq!(all_arr_1[0]["resolution"]["kind"], "expired");
+    assert_eq!(all_arr_1[0]["resolution"]["reason"], "server_restarted");
+    let resolved_at_1 = all_arr_1[0]["resolvedAt"]
+        .as_str()
+        .expect("resolvedAt after restart")
+        .to_string();
+    let updated_at_1 = all_arr_1[0]["updatedAt"]
+        .as_str()
+        .expect("updatedAt after restart")
+        .to_string();
+
+    let (st_sess_1, sess_snap_1) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_sess_1, StatusCode::OK, "{sess_snap_1}");
+    let turns_1 = sess_snap_1["turns"].as_array().expect("turns");
+    assert_eq!(turns_1.len(), 1, "{sess_snap_1}");
+    assert_eq!(turns_1[0]["status"], "interrupted", "{sess_snap_1}");
+    let uq_items_1: Vec<&Value> = sess_snap_1["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|row| {
+            row["item"]["kind"] == "user_question"
+                && row["item"]["requestId"] == "req-uq-restart-1"
+        })
+        .collect();
+    assert_eq!(uq_items_1.len(), 1, "{sess_snap_1}");
+    assert_eq!(uq_items_1[0]["item"]["status"], "cancelled", "{sess_snap_1}");
+
+    let events_after_restart_1 = fetch_ws_events(fx.port, 0).await;
+    let relevant_after_restart_1 = relevant_question_events(
+        &events_after_restart_1,
+        &sid,
+        &live_inbox_id,
+        "req-uq-restart-1",
+    );
+    assert!(
+        !relevant_after_restart_1
+            .iter()
+            .any(|ev| ev["type"].as_str() == Some("session.request.responded")),
+        "restart expiry must not emit session.request.responded: {relevant_after_restart_1:?}"
+    );
+
+    let (st_ans, ans_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-uq-restart-1",
+            "response": {
+                "kind": "answer",
+                "answers": { "q0": ["q0_o0"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_ans, StatusCode::CONFLICT, "{ans_resp}");
+    assert_eq!(ans_resp["error"]["code"], "request_already_settled");
+
+    let (st_cancel, cancel_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-uq-restart-1",
+            "response": { "kind": "cancel" }
+        })),
+    )
+    .await;
+    assert_eq!(st_cancel, StatusCode::CONFLICT, "{cancel_resp}");
+    assert_eq!(cancel_resp["error"]["code"], "request_already_settled");
+
+    let events_after_respond = fetch_ws_events(fx.port, 0).await;
+    let relevant_after_respond = relevant_question_events(
+        &events_after_respond,
+        &sid,
+        &live_inbox_id,
+        "req-uq-restart-1",
+    );
+    assert_eq!(
+        relevant_after_respond, relevant_after_restart_1,
+        "rejected post-restart answer/cancel must not append question or inbox events"
+    );
+
+    if reply_log.exists() {
+        let recorded: Value =
+            serde_json::from_str(&fs::read_to_string(&reply_log).expect("read reply log"))
+                .expect("parse reply log");
+        assert!(
+            !recorded
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|e| e["behavior"] == "allow")),
+            "post-restart answer must never reach provider: {recorded}"
+        );
+    }
+
+    let (st_bot_appr_1, bot_appr_1) = send_json(
+        fx.port,
+        "GET",
+        "/api/bots/approvals",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_bot_appr_1, StatusCode::OK, "{bot_appr_1}");
+    let surviving_card_1 = bot_appr_1["cards"]
+        .as_array()
+        .and_then(|cards| cards.iter().find(|c| c["approvalId"] == bot_approval_id))
+        .unwrap_or_else(|| {
+            panic!("non-live bot approval must survive first restart: {bot_appr_1}")
+        });
+    assert_eq!(surviving_card_1["status"], "pending");
+    assert_eq!(surviving_card_1["actionClass"], "write_scoped");
+
+    let (st_global_open_1, global_open_1) = send_json(
+        fx.port,
+        "GET",
+        "/api/inbox?status=open",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_global_open_1, StatusCode::OK, "{global_open_1}");
+    let global_open_arr_1 = global_open_1.as_array().expect("global open inbox");
+    assert!(
+        global_open_arr_1.iter().any(|it| it["id"] == triage_inbox_id),
+        "non-live triage inbox item must survive first restart: {global_open_1}"
+    );
+    assert!(
+        !global_open_arr_1.iter().any(|it| it["id"] == live_inbox_id),
+        "stale live question must not appear in global open inbox: {global_open_1}"
+    );
+
+    fx.restart().await;
+
+    let (st_open_2, open_after_2) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/inbox?status=open&sessionId={sid}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_open_2, StatusCode::OK, "{open_after_2}");
+    assert!(
+        open_after_2.as_array().is_some_and(Vec::is_empty),
+        "open inbox must remain empty after second restart: {open_after_2}"
+    );
+
+    let (st_all_2, all_after_2) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/inbox?sessionId={sid}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_all_2, StatusCode::OK, "{all_after_2}");
+    let all_arr_2 = all_after_2.as_array().expect("inbox array");
+    assert_eq!(
+        all_arr_2.len(),
+        1,
+        "second restart must not duplicate inbox item: {all_after_2}"
+    );
+    assert_eq!(all_arr_2[0]["id"], live_inbox_id);
+    assert_eq!(all_arr_2[0]["status"], "dismissed");
+    assert_eq!(all_arr_2[0]["resolution"]["kind"], "expired");
+    assert_eq!(all_arr_2[0]["resolution"]["reason"], "server_restarted");
+    assert_eq!(all_arr_2[0]["resolvedAt"], resolved_at_1);
+    assert_eq!(all_arr_2[0]["updatedAt"], updated_at_1);
+
+    let (st_sess_2, sess_snap_2) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_sess_2, StatusCode::OK, "{sess_snap_2}");
+    assert_eq!(
+        sess_snap_2["turns"].as_array().map(Vec::len),
+        Some(1),
+        "{sess_snap_2}"
+    );
+    let uq_items_2: Vec<&Value> = sess_snap_2["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|row| {
+            row["item"]["kind"] == "user_question"
+                && row["item"]["requestId"] == "req-uq-restart-1"
+        })
+        .collect();
+    assert_eq!(uq_items_2.len(), 1, "{sess_snap_2}");
+    assert_eq!(uq_items_2[0]["item"]["status"], "cancelled", "{sess_snap_2}");
+
+    let events_after_restart_2 = fetch_ws_events(fx.port, 0).await;
+    let relevant_after_restart_2 = relevant_question_events(
+        &events_after_restart_2,
+        &sid,
+        &live_inbox_id,
+        "req-uq-restart-1",
+    );
+    assert_eq!(
+        relevant_after_restart_2, relevant_after_restart_1,
+        "second restart must not emit duplicate expiry events"
+    );
+
+    let (st_bot_appr_2, bot_appr_2) = send_json(
+        fx.port,
+        "GET",
+        "/api/bots/approvals",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_bot_appr_2, StatusCode::OK, "{bot_appr_2}");
+    let surviving_card_2 = bot_appr_2["cards"]
+        .as_array()
+        .and_then(|cards| cards.iter().find(|c| c["approvalId"] == bot_approval_id))
+        .unwrap_or_else(|| {
+            panic!("non-live bot approval must survive second restart: {bot_appr_2}")
+        });
+    assert_eq!(surviving_card_2["status"], "pending");
+    assert_eq!(surviving_card_2["actionClass"], "write_scoped");
+
+    let (st_global_open_2, global_open_2) = send_json(
+        fx.port,
+        "GET",
+        "/api/inbox?status=open",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_global_open_2, StatusCode::OK, "{global_open_2}");
+    assert!(
+        global_open_2
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|it| it["id"] == triage_inbox_id)),
+        "non-live triage inbox item must survive second restart: {global_open_2}"
+    );
+
+    let (st_deny, deny_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals/{bot_approval_id}/deny"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "expectedPayloadSha256": bot_approval_sha,
+            "expectedPolicyEpoch": bot_approval_epoch,
+            "reason": "verified_after_restart"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_deny,
+        StatusCode::OK,
+        "deny non-live approval: {deny_resp}"
+    );
+    assert_eq!(deny_resp["status"], "denied");
+
+    let (st_bot_appr_final, bot_appr_final) = send_json(
+        fx.port,
+        "GET",
+        "/api/bots/approvals",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_bot_appr_final, StatusCode::OK, "{bot_appr_final}");
+    assert!(
+        !bot_appr_final["cards"]
+            .as_array()
+            .is_some_and(|cards| cards.iter().any(|c| c["approvalId"] == bot_approval_id)),
+        "denied non-live approval must leave pending list: {bot_appr_final}"
+    );
+
+    drop(fx);
     let _ = fs::remove_dir_all(&stage);
 }

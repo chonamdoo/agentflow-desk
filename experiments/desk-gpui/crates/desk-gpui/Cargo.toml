@@ -40,6 +40,11 @@ unicode-width = "0.2"
 signal-hook = "0.4"
 
 [[test]]
+name = "session_question_answer_real_server_journey"
+path = "tests/entrypoints/run_session_question_answer_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "af_start_nav_real_server_journey"
 path = "tests/entrypoints/run_af_start_nav_real_server_journey.rs"
 harness = false
@@ -257,9 +262,4 @@ harness = false
 [[test]]
 name = "lsp_real_server_journey"
 path = "tests/entrypoints/run_lsp_real_server_journey.rs"
-harness = false
-
-[[test]]
-name = "session_question_answer_real_server_journey"
-path = "tests/entrypoints/run_session_question_answer_real_server_journey.rs"
 harness = false
