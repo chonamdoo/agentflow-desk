@@ -532,4 +532,73 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     expect(inspector.textContent).toContain("3".repeat(64));
     expect(onSignOff).not.toHaveBeenCalled();
   });
+
+  it("wires backup, bot command, recipe import actions, keyboard tab navigation, and fail-closed bot command disabling", () => {
+    const onOpenBackup = vi.fn();
+    const onOpenBotCommand = vi.fn();
+    const onImportRecipe = vi.fn();
+
+    render(
+      <StudioHub
+        studios={SAMPLE_STUDIOS}
+        recipes={SAMPLE_RECIPES}
+        canRunBotCommand={false}
+        onOpenBackup={onOpenBackup}
+        onOpenBotCommand={onOpenBotCommand}
+        onImportRecipe={onImportRecipe}
+      />,
+    );
+
+    const backupBtn = screen.getByTestId("studio-open-backup-btn");
+    const commandBtn = screen.getByTestId("studio-open-command-btn") as HTMLButtonElement;
+    expect(commandBtn.disabled).toBe(true);
+
+    fireEvent.click(backupBtn);
+    expect(onOpenBackup).toHaveBeenCalledTimes(1);
+    fireEvent.click(commandBtn);
+    expect(onOpenBotCommand).not.toHaveBeenCalled();
+
+    const studiosTab = screen.getByRole("tab", { name: "스튜디오" });
+    fireEvent.keyDown(studiosTab, { key: "ArrowRight" });
+    expect(screen.getByTestId("studio-recipes-tab")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("studio-import-recipe-btn"));
+    expect(onImportRecipe).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables session sign-off and composer controls fail-closed when handlers are undefined and syncs controlled activeTab", () => {
+    const { rerender } = render(
+      <StudioHub
+        studios={SAMPLE_STUDIOS}
+        recipes={SAMPLE_RECIPES}
+        sessionsByStudio={{ "tpl-shorts-sketch": [SAMPLE_SESSION] }}
+        deliverables={SAMPLE_VAULT_ENTRIES}
+        activeTab="sessions"
+        canRunBotCommand={false}
+      />,
+    );
+
+    const banner = screen.getByTestId("unverified-warning-banner");
+    expect(
+      (within(banner).getByRole("button", { name: "확인 완료" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect((screen.getByLabelText("스튜디오 지시 입력") as HTMLTextAreaElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByRole("button", { name: "전송" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "중지" }) as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(
+      <StudioHub
+        studios={SAMPLE_STUDIOS}
+        recipes={SAMPLE_RECIPES}
+        sessionsByStudio={{ "tpl-shorts-sketch": [SAMPLE_SESSION] }}
+        deliverables={SAMPLE_VAULT_ENTRIES}
+        activeTab="vault"
+        canRunBotCommand={false}
+      />,
+    );
+
+    expect(screen.getByTestId("studio-vault-tab")).toBeTruthy();
+  });
 });

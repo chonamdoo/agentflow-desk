@@ -25,6 +25,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "nav.orchestrator": "홈",
   "nav.think": "생각 / 아이디어",
   "nav.bots": "봇",
+  "nav.studios": "스튜디오",
   "nav.healthStudio": "운영 점검",
   "nav.schedules": "일정",
   "nav.inbox": "확인",

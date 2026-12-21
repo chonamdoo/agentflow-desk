@@ -21,6 +21,7 @@ export interface StudioVaultTabProps {
   entries: readonly StudioVaultEntry[];
   defaultReviewer?: string;
   readOnly?: boolean;
+  allowRecheck?: boolean;
   onSignOff?: (
     studioId: string,
     artifactId: string,
@@ -50,6 +51,7 @@ export function StudioVaultTab({
   entries,
   defaultReviewer = "",
   readOnly = false,
+  allowRecheck = true,
   onSignOff,
 }: StudioVaultTabProps) {
   const [categoryFilter, setCategoryFilter] = useState<StudioCategory | "all">("all");
@@ -296,7 +298,11 @@ export function StudioVaultTab({
                     <Button
                       type="button"
                       size="xs"
-                      disabled={readOnly || submitting}
+                      disabled={
+                        readOnly ||
+                        submitting ||
+                        !/^[0-9a-f]{64}$/.test(selectedEntry.deliverable.sha256)
+                      }
                       onClick={() => {
                         setSignOffError(null);
                         setPendingSignOff({ entry: selectedEntry, decision: "approved" });
@@ -305,19 +311,24 @@ export function StudioVaultTab({
                       <CheckCircle2 className="size-3" />
                       확인 완료
                     </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={readOnly || submitting}
-                      onClick={() => {
-                        setSignOffError(null);
-                        setPendingSignOff({ entry: selectedEntry, decision: "recheck_requested" });
-                      }}
-                    >
-                      <RotateCcw className="size-3" />
-                      재검수 요청
-                    </Button>
+                    {allowRecheck && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={readOnly || submitting}
+                        onClick={() => {
+                          setSignOffError(null);
+                          setPendingSignOff({
+                            entry: selectedEntry,
+                            decision: "recheck_requested",
+                          });
+                        }}
+                      >
+                        <RotateCcw className="size-3" />
+                        재검수 요청
+                      </Button>
+                    )}
                   </div>
                   {pendingSignOff && !readOnly && (
                     <div

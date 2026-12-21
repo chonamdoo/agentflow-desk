@@ -11,6 +11,7 @@ import {
   Inbox,
   Keyboard,
   Languages,
+  Layers,
   MessageSquare,
   MessageSquarePlus,
   MonitorPlay,
@@ -296,6 +297,12 @@ export function CommandPalette() {
               hint={t("palette.botsHint")}
               value="bots workspace needs you approvals estop"
               onSelect={run(() => navigate({ to: "/bots" }))}
+            />
+            <Row
+              icon={<Layers />}
+              label={t("nav.studios")}
+              value="studios backup verify bot command recipes vault"
+              onSelect={run(() => navigate({ to: "/studios" }))}
             />
             <Row
               icon={<Activity />}

@@ -2,6 +2,7 @@ import {
   Calendar,
   CheckCircle2,
   Home,
+  Layers,
   Link2,
   type LucideIcon,
   MessagesSquare,
@@ -123,6 +124,11 @@ export function WorkspaceLinks({
       to: "/schedules",
       icon: <WorkspaceIcon icon={Calendar} data-testid="sidebar-schedules" />,
       label: t("nav.schedules"),
+    },
+    {
+      to: "/studios",
+      icon: <WorkspaceIcon icon={Layers} data-testid="sidebar-studios" />,
+      label: t("nav.studios"),
     },
     {
       to: "/health-studio",

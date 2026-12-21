@@ -123,6 +123,7 @@ import type { AuthApi, NetworkApi } from "./network-api";
 import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
+import type { StudiosApi } from "./studios-api";
 import type {
   AfCompositionsApi,
   MentionCandidate,
@@ -436,6 +437,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   toggleAfDiagnostics(enabled: boolean): Promise<AfDiagnosticsToggle>;
   readonly incidents: IncidentsApi;
   readonly qa: QaApi;
+  readonly studios: StudiosApi;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;
