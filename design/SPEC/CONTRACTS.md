@@ -3118,7 +3118,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 자동 삭제는 보관된 세션 중 `worktree_origin = 'desk_created'`이고 제거 시각이 없으며 등록 지문과 현재 지문이 일치할 때만 허용한다. 삭제 권한을 확보할 때와 실제 제거 직전에 조건을 다시 확인한다.
 
-기간 정리는 설정이 켜져 있고 비활성 기한이 지났으며 열린 PR이 없는 세션만 선택한다. 출처와 보관 조건을 후보 수 제한(`LIMIT 200`)보다 먼저 SQL에서 적용한다. 열린 PR 제외는 SQL 안에서 처리하거나, 한 tick 안에서 keyset 커서(`(updated_at, id) > (last_updated_at, last_id)`)로 전체 후보를 끝까지 페이지 탐색한다. 실행 중 안전 검사나 지문 검증으로 거절된 행(dirty, 열린 터미널, 지문 불일치, 폴더 부재, 잠금 등)은 `worktree_removed_at`과 분리된 지연/점검 표지(예: `worktree_retire_checked_at` 백오프)로 다음 tick에서 뒤로 보내, 선행 부적격 행 200건 이상으로 뒤의 적격 후보가 영구히 누락되지 않게 한다.
+기간 정리는 설정이 켜져 있고 비활성 기한이 지났으며 열린 PR이 없는 세션만 선택한다. 출처와 보관 조건을 후보 수 제한(`LIMIT 200`)보다 먼저 SQL에서 적용한다. 열린 PR 제외는 SQL 안에서 처리하거나, 한 tick 안에서 keyset 커서(`(updated_at, id) > (last_updated_at, last_id)`)로 전체 후보를 끝까지 페이지 탐색한다. 실행 중 안전 검사나 지문 검증으로 거절된 행(dirty, 열린 터미널, 지문 불일치, 폴더 부재, 잠금 등)은 `worktree_removed_at`과 분리된 지연/점검 표지(예: `worktree_retire_checked_at`)로 기록하고 정렬 키 앞쪽에 두어(`ORDER BY worktree_retire_checked_at NULLS FIRST, updated_at, id`), 선행 부적격 행 200건 이상으로 뒤의 적격 후보가 영구히 누락되지 않게 한다.
 
 외부 또는 출처 불명 워크트리를 보관하면 세션 보관은 성공한다. 워크트리 결과는 `skipped_external`이며 보존 사유를 반환한다. 기간 정리는 해당 행을 건너뛴다.
 
@@ -3174,7 +3174,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 `worktree_removed_at`은 확인한 워크트리를 실제로 제거한 작업이 성공한 경우에만 새로 기록한다.
 
-외부 보존, 출처 불명, 지문 불일치, 경로 부재, 경로 교체, 잠금과 검사 실패에는 제거 시각을 기록하지 않는다. 보관 해제(`POST /api/sessions/:id/unarchive`) 시 등록 지문이 교체되었으면 `409 worktree_identity_mismatch`, 폴더가 사라졌으면 `409 worktree_missing`으로 거절하며 남의 폴더에 세션을 다시 붙이지 않는다. 부재·교체 상태는 `worktree_removed_at`과 분리된 별도 표지(지연/종결 상태)로 추적해 TTL 후보에서 제외하되, 이 표지는 삭제 권한을 부여하거나 `worktree_removed_at`을 대체하지 않는다. 검증된 `desk_created` 워크트리의 자동 제거가 성공해도 같은 경로를 공유하는 `external`/`unknown` peer 세션에는 `worktree_removed_at`을 연쇄 기록하지 않는다.
+외부 보존, 출처 불명, 지문 불일치, 경로 부재, 경로 교체, 잠금과 검사 실패에는 제거 시각을 기록하지 않는다. 보관 해제(`POST /api/sessions/:id/unarchive`)는 `worktree_removed_at IS NULL`인 행에서 등록 지문이 교체된 경우에만 `409 worktree_identity_mismatch`로 거절하며 남의 폴더에 세션을 다시 붙이지 않는다. 워크트리 폴더가 없는 행(자동 제거된 `worktree_removed_at IS NOT NULL` 행과 외부에서 사라진 `worktree_removed_at IS NULL` 행 모두)은 보관 해제를 허용하고, 미제거 부재 행의 별도 표지는 유지하며 `worktree_removed_at`을 새로 기록하지 않는다. 수동 삭제(`GET`/`POST /api/sessions/:id/worktree-removal`)에서 폴더가 없을 때의 `worktree_missing` 상태 코드는 §49.5의 `404`로 통일한다. 부재·교체 상태는 `worktree_removed_at`과 분리된 별도 표지(지연/종결 상태)로 추적해 TTL 후보에서 제외하되, 이 표지는 삭제 권한을 부여하거나 `worktree_removed_at`을 대체하지 않는다. 검증된 `desk_created` 워크트리의 자동 제거가 성공해도 같은 경로를 공유하는 `external`/`unknown` peer 세션에는 `worktree_removed_at`을 연쇄 기록하지 않는다.
 
 보관 응답의 `worktree.status`는 `removed`, `kept_changes`, `skipped_external`, `none`, `failed` 중 하나다. `worktree.reason`은 구조화된 사유(`external_origin`, `unknown_origin`, `unapproved_repository`, `identity_unavailable`, `identity_mismatch`, `active_session`, `open_terminal`, `dirty_files`, `ignored_files`, `git_locked`, `cleanup_busy`, `open_handles`, `unsafe_worktree`, `missing`, `inspection_failed`, `session_unarchived`, `path_changed`, `already_removed`)다. 화면은 오류 문구를 분석해 동작을 결정하지 않는다.
 

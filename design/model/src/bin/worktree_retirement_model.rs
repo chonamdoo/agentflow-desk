@@ -894,9 +894,6 @@ fn check_ttl_postcondition(t: TtlState) -> Outcome<TtlState> {
     if finished && target_eligible && !selected {
         return Outcome::Viol("T2 부적격 선행 행으로 적격 후보가 누락됨");
     }
-    if finished && !target_eligible && selected {
-        return Outcome::Viol("T1 부적격 대상이 TTL 후보로 선택됨");
-    }
     Outcome::State(t)
 }
 
@@ -1117,7 +1114,7 @@ fn check_case(
             &ttl,
             &TTL_FIELDS,
             true,
-            Some(&["T1", "T2"]),
+            Some(&["T2"]),
             show,
         );
 

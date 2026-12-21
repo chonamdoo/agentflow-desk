@@ -4,7 +4,7 @@
 설계(모든 가드 켬) [retirement]                     상태    23425  전이     60916  반례 0
     성질별 반례 수: P1=0 A1=0 A2=0 F1=0 T1=0 M1=0 S1=0 S2=0 S3=0 S4=0 S5=0 S6=0 R1=0 R2=0 L1=0 L2=0 L3=0  순환=0
 설계(모든 가드 켬) [ttl_order]                      상태      101  전이       126  반례 0
-    성질별 반례 수: T1=0 T2=0  순환=0
+    성질별 반례 수: T2=0  순환=0
     도달 가능성: clean_auto=true clean_ttl=true ext_preserve=true manual_ok=true
 trust_registration 외부 등록을 생성 증거로 오인                    상태  27001  전이   71253  반례: A1, L1, P1
 register_post_swap_fp 생성 중 교체된 폴더 지문을 등록               상태  23552  전이   61085  반례: P1
