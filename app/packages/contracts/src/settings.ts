@@ -288,6 +288,9 @@ const SettingsObject = z.object({
           }),
         )
         .default({}),
+      multiAccountLogin: z.boolean().optional(),
+      agyReadOnlySandbox: z.boolean().nullable().optional(),
+      claudeForceLivePreflight: z.boolean().optional(),
     })
     .prefault({}),
   /** Small, cheap model for side jobs (§7.4). */
@@ -453,6 +456,8 @@ const SettingsObject = z.object({
        * a usage limit (a minute after it resets). Off: such a turn fails the session as before.
        */
       autoRetry: z.boolean().default(true),
+      conversationQuote: z.boolean().optional(),
+      approvedRecall: z.boolean().optional(),
     })
     .prefault({}),
   /** The token saver note in agent system prompts (#602); see `TokenSaverSettings`. */
@@ -527,6 +532,18 @@ const SettingsObject = z.object({
       allowConversationAccountSwitch: z.boolean().default(false),
     })
     .prefault({}),
+  lsp: z
+    .object({
+      enabled: z.boolean().optional(),
+      bridgeEnabled: z.boolean().optional(),
+      directDownload: z.boolean().optional(),
+    })
+    .optional(),
+  bots: z
+    .object({
+      memoryRestoreReview: z.boolean().optional(),
+    })
+    .optional(),
 });
 export const Settings = z.preprocess(normalizeSetupSettings, SettingsObject);
 export type Settings = z.infer<typeof SettingsObject>;

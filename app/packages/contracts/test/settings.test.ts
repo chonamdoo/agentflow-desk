@@ -428,3 +428,97 @@ describe("Settings.responseStyle and live snapshot compatibility", () => {
     expect(parsed.settings.responseStyle).toEqual({ preset: "concise", customText: "" });
   });
 });
+
+describe("Settings §50.1 opt-in feature preferences", () => {
+  it("preserves absence in defaults and older settings files without filling false", () => {
+    const defaults = defaultSettings();
+    expect(defaults.lsp).toBeUndefined();
+    expect(defaults.bots).toBeUndefined();
+    expect(defaults.sessions.conversationQuote).toBeUndefined();
+    expect(defaults.sessions.approvedRecall).toBeUndefined();
+    expect(defaults.providers.multiAccountLogin).toBeUndefined();
+    expect(defaults.providers.agyReadOnlySandbox).toBeUndefined();
+    expect(defaults.providers.claudeForceLivePreflight).toBeUndefined();
+
+    const legacy = Settings.parse({ appearance: { theme: "dark" } });
+    expect(legacy.lsp).toBeUndefined();
+    expect(legacy.bots).toBeUndefined();
+    expect(legacy.sessions.conversationQuote).toBeUndefined();
+    expect(legacy.providers.agyReadOnlySandbox).toBeUndefined();
+  });
+
+  it("round-trips explicit false, true, and nullable agyReadOnlySandbox", () => {
+    const explicitFalse = Settings.parse({
+      lsp: { enabled: false, bridgeEnabled: false, directDownload: false },
+      sessions: { conversationQuote: false, approvedRecall: false },
+      bots: { memoryRestoreReview: false },
+      providers: {
+        multiAccountLogin: false,
+        agyReadOnlySandbox: false,
+        claudeForceLivePreflight: false,
+      },
+    });
+    expect(Settings.parse(JSON.parse(JSON.stringify(explicitFalse)))).toEqual(explicitFalse);
+    expect(explicitFalse.lsp).toEqual({
+      enabled: false,
+      bridgeEnabled: false,
+      directDownload: false,
+    });
+    expect(explicitFalse.sessions.conversationQuote).toBe(false);
+    expect(explicitFalse.sessions.approvedRecall).toBe(false);
+    expect(explicitFalse.bots).toEqual({ memoryRestoreReview: false });
+    expect(explicitFalse.providers.multiAccountLogin).toBe(false);
+    expect(explicitFalse.providers.agyReadOnlySandbox).toBe(false);
+    expect(explicitFalse.providers.claudeForceLivePreflight).toBe(false);
+
+    const nullableAgy = Settings.parse({
+      providers: { agyReadOnlySandbox: null },
+    });
+    expect(nullableAgy.providers.agyReadOnlySandbox).toBeNull();
+    expect(Settings.parse(JSON.parse(JSON.stringify(nullableAgy)))).toEqual(nullableAgy);
+
+    const explicitTrue = Settings.parse({
+      lsp: { enabled: true, bridgeEnabled: true, directDownload: true },
+      sessions: { conversationQuote: true, approvedRecall: true },
+      bots: { memoryRestoreReview: true },
+      providers: {
+        multiAccountLogin: true,
+        agyReadOnlySandbox: true,
+        claudeForceLivePreflight: true,
+      },
+    });
+    expect(explicitTrue.lsp).toEqual({
+      enabled: true,
+      bridgeEnabled: true,
+      directDownload: true,
+    });
+    expect(explicitTrue.bots).toEqual({ memoryRestoreReview: true });
+    expect(explicitTrue.providers.claudeForceLivePreflight).toBe(true);
+  });
+
+  it("rejects non-boolean opt-in values and non-object parent bypasses", () => {
+    for (const bad of ["true", 1, null, {}]) {
+      expect(Settings.safeParse({ lsp: { enabled: bad } }).success).toBe(false);
+      expect(Settings.safeParse({ lsp: { bridgeEnabled: bad } }).success).toBe(false);
+      expect(Settings.safeParse({ lsp: { directDownload: bad } }).success).toBe(false);
+      expect(Settings.safeParse({ sessions: { conversationQuote: bad } }).success).toBe(false);
+      expect(Settings.safeParse({ sessions: { approvedRecall: bad } }).success).toBe(false);
+      expect(Settings.safeParse({ bots: { memoryRestoreReview: bad } }).success).toBe(false);
+      expect(Settings.safeParse({ providers: { multiAccountLogin: bad } }).success).toBe(false);
+      expect(Settings.safeParse({ providers: { claudeForceLivePreflight: bad } }).success).toBe(
+        false,
+      );
+    }
+
+    for (const badAgy of ["true", 1, {}]) {
+      expect(Settings.safeParse({ providers: { agyReadOnlySandbox: badAgy } }).success).toBe(false);
+    }
+
+    for (const badParent of [null, "off", 0, false, []]) {
+      expect(Settings.safeParse({ lsp: badParent }).success).toBe(false);
+      expect(Settings.safeParse({ bots: badParent }).success).toBe(false);
+      expect(Settings.safeParse({ sessions: badParent }).success).toBe(false);
+      expect(Settings.safeParse({ providers: badParent }).success).toBe(false);
+    }
+  });
+});

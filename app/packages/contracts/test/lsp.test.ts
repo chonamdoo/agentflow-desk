@@ -125,6 +125,89 @@ describe("lsp contract", () => {
     });
     expect(parsed.servers[0]?.compatibility).toBe("not_installed");
     expect(parsed.servers[0]?.manualGuide.recommendedCommand).toContain("typescript");
+    expect(parsed.servers[0]?.platformSupported).toBeUndefined();
+    expect(parsed.servers[0]?.installMode).toBeUndefined();
+    expect(parsed.servers[0]?.unavailableCode).toBeUndefined();
+  });
+
+  it("parses additive §50.3 availability fields and rejects unknown enum values", () => {
+    const baseServer = {
+      language: "swift" as const,
+      serverName: "sourcekit-lsp",
+      installed: false,
+      binaryPath: null,
+      compatibility: "unsupported_platform" as const,
+      compatibilityReason: "macOS only",
+      detectedVersion: null,
+      requiredRuntime: "xcrun",
+      runtimeAvailable: false,
+      directInstallSupported: false,
+      manualGuide: {
+        officialUrl: "https://example.invalid/swift",
+        recommendedCommand: "xcode-select --install",
+        reason: "unsupported_platform",
+        rediscoverEndpoint: "/api/lsp/rediscover",
+      },
+      installState: "not_installed" as const,
+      lastInstallError: null,
+    };
+
+    const parsed = LspManagerStatusSchema.parse({
+      enabled: true,
+      disabledReason: null,
+      policyDisabled: false,
+      activeInstances: 0,
+      servers: [
+        {
+          ...baseServer,
+          platformSupported: false,
+          queryAvailable: false,
+          directDownloadEnabled: false,
+          installMode: "unsupported",
+          unavailableCode: "unsupported_platform",
+        },
+        {
+          ...baseServer,
+          language: "rust",
+          serverName: "rust-analyzer",
+          installed: true,
+          compatibility: "compatible",
+          runtimeAvailable: true,
+          directInstallSupported: true,
+          installState: "installed",
+          platformSupported: true,
+          queryAvailable: true,
+          directDownloadEnabled: true,
+          installMode: "direct",
+          unavailableCode: null,
+        },
+      ],
+    });
+    expect(parsed.servers[0]?.platformSupported).toBe(false);
+    expect(parsed.servers[0]?.installMode).toBe("unsupported");
+    expect(parsed.servers[0]?.unavailableCode).toBe("unsupported_platform");
+    expect(parsed.servers[1]?.queryAvailable).toBe(true);
+    expect(parsed.servers[1]?.installMode).toBe("direct");
+    expect(parsed.servers[1]?.unavailableCode).toBeNull();
+
+    expect(
+      LspManagerStatusSchema.safeParse({
+        enabled: true,
+        disabledReason: null,
+        policyDisabled: false,
+        activeInstances: 0,
+        servers: [{ ...baseServer, installMode: "auto" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      LspManagerStatusSchema.safeParse({
+        enabled: true,
+        disabledReason: null,
+        policyDisabled: false,
+        activeInstances: 0,
+        servers: [{ ...baseServer, unavailableCode: "invented_code" }],
+      }).success,
+    ).toBe(false);
   });
 
   it("reads nested and flat error bodies with fallback", () => {

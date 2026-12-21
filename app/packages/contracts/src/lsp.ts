@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { LspInstallModeSchema, LspUnavailableCodeSchema } from "./feature-discovery";
 
 const nullableString = z
   .string()
@@ -165,6 +166,11 @@ export const LspServerDiscoverySchema = z.object({
   manualGuide: LspManualInstallGuideSchema,
   installState: LspInstallStateSchema,
   lastInstallError: nullableString,
+  platformSupported: z.boolean().optional(),
+  queryAvailable: z.boolean().optional(),
+  directDownloadEnabled: z.boolean().optional(),
+  installMode: LspInstallModeSchema.optional(),
+  unavailableCode: LspUnavailableCodeSchema.nullable().optional(),
 });
 export type LspServerDiscovery = z.infer<typeof LspServerDiscoverySchema>;
 
