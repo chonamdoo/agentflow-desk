@@ -9734,14 +9734,20 @@ pub fn spawn_session_turn_with_provenance(
                 .ok()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            if should_retry_session_not_found(
-                &ev_snapshot,
-                err.code,
-                session.resume_token.is_some(),
-                cancelled,
-                stop_active,
-                0,
-            ) {
+            let headroom_confirmed_reseed =
+                crate::provider_headroom::session_has_headroom_selection_confirmed(
+                    session.start_meta.as_ref(),
+                );
+            if !headroom_confirmed_reseed
+                && should_retry_session_not_found(
+                    &ev_snapshot,
+                    err.code,
+                    session.resume_token.is_some(),
+                    cancelled,
+                    stop_active,
+                    0,
+                )
+            {
                 let sid_clear = session.id.clone();
                 let cleared = run_db(&db, move |d| d.clear_session_resume_token(&sid_clear))
                     .await
@@ -9918,8 +9924,12 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
         }
+        let headroom_confirmed = crate::provider_headroom::session_has_headroom_selection_confirmed(
+            session.start_meta.as_ref(),
+        );
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
-        if read_sessions_settings(&read_settings_json(&data_dir)).auto_retry {
+        if !headroom_confirmed && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry
+        {
             for delay in auto_retry_delays {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
@@ -10898,7 +10908,10 @@ pub fn spawn_session_turn_with_provenance(
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
-                if error.code == "usage_limit_reached" && !is_compacted_turn(&session, &prompt) {
+                if !headroom_confirmed
+                    && error.code == "usage_limit_reached"
+                    && !is_compacted_turn(&session, &prompt)
+                {
                     maybe_schedule_usage_limit_auto_retry(
                         &db,
                         &state,
@@ -10950,6 +10963,11 @@ fn is_eligible_for_usage_limit_retry(
     failed_tid: &str,
 ) -> Result<bool, DbError> {
     let session = d.get_session(sid)?;
+    if crate::provider_headroom::session_has_headroom_selection_confirmed(
+        session.start_meta.as_ref(),
+    ) {
+        return Ok(false);
+    }
     if session.archived_at.is_some() || session.status != "idle" {
         return Ok(false);
     }

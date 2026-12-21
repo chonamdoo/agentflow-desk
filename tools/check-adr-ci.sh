@@ -217,6 +217,7 @@ SERVER_TEST_TARGETS=(
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"
   "codex_multi_login_e2e"
+  "provider_headroom_e2e"
   "cache_prefix_hygiene"
   "decision_card_hostile_fixtures"
   "factory_ports_fakes"

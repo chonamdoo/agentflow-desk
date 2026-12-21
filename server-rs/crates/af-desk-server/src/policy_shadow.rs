@@ -335,11 +335,15 @@ pub fn strip_client_policy_start_meta(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
+    obj.remove("headroomSelectionConfirmed");
+    obj.remove("headroom_selection_confirmed");
     for key in ["startMeta", "start_meta"] {
         if let Some(meta) = obj.get_mut(key).and_then(Value::as_object_mut) {
             meta.remove("elevationGrant");
             meta.remove("elevation_grant");
             meta.remove("blackbox");
+            meta.remove("headroomSelectionConfirmed");
+            meta.remove("headroom_selection_confirmed");
         }
     }
 }

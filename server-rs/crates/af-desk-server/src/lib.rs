@@ -55,6 +55,7 @@ pub mod policy_shadow;
 pub mod power_gate;
 pub mod project_materials;
 pub mod prompt_compaction;
+pub(crate) mod provider_headroom;
 pub mod provider_secrets_store;
 pub mod provider_update;
 pub mod provider_update_auto;
