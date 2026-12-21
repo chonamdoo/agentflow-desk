@@ -2569,14 +2569,26 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     act(() => {
       useConnectionStore.setState({ disconnected: true });
     });
-    const offlineCard = screen.getByTestId("home-project-ambiguity-card");
-    const offlineConfirmBtn = offlineCard.querySelector(
-      '[data-slot="genui-choice-confirm"]',
-    ) as HTMLButtonElement;
+    await waitFor(() => {
+      const offlineCard = screen.getByTestId("home-project-ambiguity-card");
+      const offlineOptions = Array.from(
+        offlineCard.querySelectorAll('[data-slot="genui-choice-item"] button'),
+      ) as HTMLButtonElement[];
+      const offlineConfirmBtn = offlineCard.querySelector(
+        '[data-slot="genui-choice-confirm"]',
+      ) as HTMLButtonElement | null;
+      expect(offlineOptions).toHaveLength(2);
+      for (const btn of offlineOptions) {
+        expect(btn.disabled).toBe(true);
+      }
+      expect(offlineConfirmBtn?.disabled).toBe(true);
+      const offlineAlert = within(offlineCard).getByRole("alert");
+      expect(offlineAlert.textContent?.toLowerCase()).toMatch(/offline|오프라인/);
+    });
+    const offlineConfirmBtn = screen
+      .getByTestId("home-project-ambiguity-card")
+      .querySelector('[data-slot="genui-choice-confirm"]') as HTMLButtonElement;
     fireEvent.click(offlineConfirmBtn);
-    expect(confirmCalls).toHaveLength(0);
-    const offlineErr = await screen.findByTestId("home-project-ambiguity-error");
-    expect(offlineErr.textContent?.toLowerCase()).toMatch(/offline|오프라인/);
     expect(confirmCalls).toHaveLength(0);
 
     act(() => {
@@ -2584,11 +2596,13 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     });
     await waitFor(() => {
       const onlineCard = screen.getByTestId("home-project-ambiguity-card");
-      const onlineOpt0 = onlineCard.querySelector(
-        '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
-      ) as HTMLButtonElement | null;
-      expect(onlineOpt0).toBeTruthy();
-      expect(onlineOpt0?.disabled).toBe(false);
+      const onlineOptions = Array.from(
+        onlineCard.querySelectorAll('[data-slot="genui-choice-item"] button'),
+      ) as HTMLButtonElement[];
+      expect(onlineOptions).toHaveLength(2);
+      for (const btn of onlineOptions) {
+        expect(btn.disabled).toBe(false);
+      }
     });
     const onlineCard = screen.getByTestId("home-project-ambiguity-card");
     const onlineOpt0 = onlineCard.querySelector(
@@ -2613,23 +2627,40 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
 
     await waitFor(() => expect(confirmCalls).toHaveLength(1));
     await waitFor(() => {
+      const deniedCard = screen.getByTestId("home-project-ambiguity-card");
       const deniedErr = screen.getByTestId("home-project-ambiguity-error");
       expect(deniedErr.textContent).toContain("읽기 전용 권한");
+      const deniedOptions = Array.from(
+        deniedCard.querySelectorAll('[data-slot="genui-choice-item"] button'),
+      ) as HTMLButtonElement[];
+      expect(deniedOptions).toHaveLength(2);
+      for (const btn of deniedOptions) {
+        expect(btn.disabled).toBe(true);
+      }
+      const deniedConfirmBtn = deniedCard.querySelector(
+        '[data-slot="genui-choice-confirm"]',
+      ) as HTMLButtonElement | null;
+      expect(deniedConfirmBtn).toBeTruthy();
+      expect(deniedConfirmBtn?.disabled).toBe(true);
     });
     expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
 
-    await waitFor(() => {
-      const repeatCard = screen.getByTestId("home-project-ambiguity-card");
-      const repeatConfirmBtn = repeatCard.querySelector(
-        '[data-slot="genui-choice-confirm"]',
-      ) as HTMLButtonElement | null;
-      expect(repeatConfirmBtn).toBeTruthy();
-      expect(repeatConfirmBtn?.disabled).toBe(false);
-    });
-    const repeatConfirmBtn = screen
-      .getByTestId("home-project-ambiguity-card")
-      .querySelector('[data-slot="genui-choice-confirm"]') as HTMLButtonElement;
+    const deniedCard = screen.getByTestId("home-project-ambiguity-card");
+    const repeatConfirmBtn = deniedCard.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
     fireEvent.click(repeatConfirmBtn);
+    expect(confirmCalls).toHaveLength(1);
+    expect(screen.getByTestId("home-project-ambiguity-error").textContent).toContain(
+      "읽기 전용 권한",
+    );
+
+    const dismissBtn = within(deniedCard).getByRole("button", {
+      name: "선택 취소",
+    }) as HTMLButtonElement;
+    expect(dismissBtn.disabled).toBe(false);
+    fireEvent.click(dismissBtn);
+    expect(screen.queryByTestId("home-project-ambiguity-card")).toBeNull();
     expect(confirmCalls).toHaveLength(1);
   });
 
@@ -2802,13 +2833,13 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
   });
 
   it("refuses delivery when a candidate project was deleted and recreated with the same ID and a newer targetEpoch", async () => {
-    const confirmCalls: Array<Record<string, unknown>> = [];
+    const confirmCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
         if (url.endsWith("/confirm")) {
-          confirmCalls.push(body);
+          confirmCalls.push({ url, body });
           return new Response(
             JSON.stringify({
               error: { code: "target_epoch_mismatch", message: "Target project epoch mismatch" },
@@ -2839,7 +2870,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
       }),
     );
 
-    const { client } = createHomeWireClient({
+    const { client, sendOrchestrator } = createHomeWireClient({
       mapProjects: (projects) =>
         projects.map((p) =>
           p.id === "p-storefront" ? { ...p, createdAt: "2026-12-20T00:00:00Z" } : p,
@@ -2861,13 +2892,99 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     fireEvent.click(opt0);
     fireEvent.click(confirmBtn);
 
+    await waitFor(() => expect(confirmCalls).toHaveLength(1));
+    expect(confirmCalls[0]).toEqual({
+      url: "http://127.0.0.1:4321/api/orchestration/home/project-request/hb-recreated-1/confirm",
+      body: {
+        content: "재생성 검증",
+        targetProjectId: "p-storefront",
+        targetEpoch: "2026-12-01T00:00:00Z",
+      },
+    });
+    expect(confirmCalls[0]?.body.targetEpoch).not.toBe("2026-12-20T00:00:00Z");
+
     const err = await screen.findByTestId("home-project-ambiguity-error");
-    expect(err.textContent).toBeTruthy();
+    expect(err.textContent).toContain("프로젝트 상태가 바뀌어");
+    expect(err.textContent).not.toContain("target_epoch_mismatch");
     expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
-    for (const sent of confirmCalls) {
-      expect(sent.targetEpoch).toBe("2026-12-01T00:00:00Z");
-      expect(sent.targetEpoch).not.toBe("2026-12-20T00:00:00Z");
-    }
+    expect(sendOrchestrator).not.toHaveBeenCalled();
+    expect(confirmCalls).toHaveLength(1);
+  });
+
+  it("surfaces server-expired 409 binding_not_pending error without silent redirect or reuse", async () => {
+    const initialPath = window.location.pathname;
+    const projectRequestCalls: string[] = [];
+    const confirmCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url.endsWith("/confirm")) {
+          confirmCalls.push({ url, body });
+          return new Response(
+            JSON.stringify({
+              error: { code: "binding_not_pending", message: "Binding is no longer pending" },
+            }),
+            { status: 409 },
+          );
+        }
+        projectRequestCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            kind: "ambiguous_project_target",
+            bindingId: "hb-expired-1",
+            homeMessageId: "hm-expired-1",
+            reason: "multiple_matches",
+            candidates: [
+              { projectId: "p-storefront", name: "Storefront", targetEpoch: "ep-1" },
+              { projectId: "p-billing", name: "Billing", targetEpoch: "ep-2" },
+            ],
+            wakes: 0,
+            a2ui: buildAmbiguousA2UiSurface("만료 바인딩 확인", [
+              { id: "cand_0", title: "Storefront" },
+              { id: "cand_1", title: "Billing" },
+            ]),
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const { client, sendOrchestrator } = createHomeWireClient();
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm dup 만료 요청 검증" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const card = await screen.findByTestId("home-project-ambiguity-card");
+    const opt0 = card.querySelector(
+      '[data-slot="genui-choice-item"][data-option-id="cand_0"] button',
+    ) as HTMLButtonElement;
+    const confirmBtn = card.querySelector(
+      '[data-slot="genui-choice-confirm"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(opt0);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(confirmCalls).toHaveLength(1));
+    expect(confirmCalls[0]).toEqual({
+      url: "http://127.0.0.1:4321/api/orchestration/home/project-request/hb-expired-1/confirm",
+      body: {
+        content: "만료 요청 검증",
+        targetProjectId: "p-storefront",
+        targetEpoch: "ep-1",
+      },
+    });
+
+    const err = await screen.findByTestId("home-project-ambiguity-error");
+    expect(err.textContent).toContain("이미 처리된 요청이에요");
+    expect(err.textContent).not.toContain("binding_not_pending");
+    expect(screen.queryByTestId("home-project-request-delivered")).toBeNull();
+    expect(window.location.pathname).toBe(initialPath);
+    expect(projectRequestCalls).toHaveLength(1);
+    expect(confirmCalls).toHaveLength(1);
+    expect(sendOrchestrator).not.toHaveBeenCalled();
   });
 
   it("preserves title-return behavior on CoreChoiceSurface for existing decision cards", () => {

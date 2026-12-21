@@ -676,6 +676,24 @@ test.describe("Home ambiguous_project_target server A2UI choice_list E2E (#2244)
       };
       expect(Object.keys(snapBeforeConfirm.roleSessions?.pms ?? {})).toHaveLength(0);
 
+      await page.context().setOffline(true);
+      try {
+        await expect(card).toBeVisible();
+        await expect(opt0).toBeDisabled();
+        await expect(opt1).toBeDisabled();
+        await expect(confirmBtn).toBeDisabled();
+        await expect(card.getByRole("alert")).toBeVisible();
+        expect(confirmRequests).toHaveLength(0);
+      } finally {
+        await page.context().setOffline(false);
+      }
+
+      await expect(opt0).toBeEnabled();
+      await expect(opt1).toBeEnabled();
+      await expect(opt1).toHaveAttribute("aria-pressed", "true");
+      await expect(opt0).toHaveAttribute("aria-pressed", "false");
+      await expect(confirmBtn).toBeEnabled();
+
       const [confirmRes] = await Promise.all([
         page.waitForResponse(
           (res) =>

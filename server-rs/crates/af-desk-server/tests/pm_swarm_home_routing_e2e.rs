@@ -1344,3 +1344,95 @@ async fn home_bound_queued_pm_turn_rejects_edit_and_preserves_bound_prompt_on_de
     assert!(!argv2.contains("SECOND_BOUND_TO_DELETE"), "{argv2}");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn archived_and_recreated_dup_candidate_rejects_stale_and_replacement_confirm_without_wake() {
+    let h = Harness::start("ambiguous-archived-dup").await;
+    let (dup_a, dup_a_epoch) = h.project("Dup").await;
+    let (dup_b, _) = h.project("Dup").await;
+    let content = "Fix the recreated dup target";
+
+    let (st, card) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({ "content": content, "projectName": "Dup" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{card}");
+    assert_eq!(card["kind"], "ambiguous_project_target");
+    assert_eq!(card["reason"], "multiple_matches");
+    assert_eq!(card["wakes"], 0);
+    let binding_id = card["bindingId"].as_str().expect("bindingId").to_string();
+    let cand_a = card["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|c| c["projectId"] == dup_a)
+        .expect("dup_a candidate");
+    assert_eq!(cand_a["targetEpoch"], dup_a_epoch);
+
+    let (st, archived) = h
+        .req(Method::DELETE, &format!("/api/projects/{dup_a}"), None)
+        .await;
+    assert!(st.is_success(), "{archived}");
+
+    let (dup_replacement, dup_replacement_epoch) = h.project("Dup").await;
+    assert_ne!(dup_replacement, dup_a);
+    assert_ne!(dup_replacement, dup_b);
+
+    let confirm_path = format!("/api/orchestration/home/project-request/{binding_id}/confirm");
+    let (st, stale) = h
+        .req(
+            Method::POST,
+            &confirm_path,
+            Some(json!({
+                "content": content,
+                "targetProjectId": dup_a,
+                "targetEpoch": dup_a_epoch,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"]["code"], "target_epoch_mismatch");
+    assert_eq!(h.call_count(), 0);
+    let overview = h.role_sessions().await;
+    assert!(overview["orchestrator"].is_null(), "{overview}");
+    assert!(overview["pms"].get(&dup_a).is_none(), "{overview}");
+    assert!(
+        overview["pms"].get(&dup_replacement).is_none(),
+        "{overview}"
+    );
+    assert!(
+        overview["pms"].as_object().is_none_or(|m| m.is_empty()),
+        "{overview}"
+    );
+
+    let (st, outsider) = h
+        .req(
+            Method::POST,
+            &confirm_path,
+            Some(json!({
+                "content": content,
+                "targetProjectId": dup_replacement,
+                "targetEpoch": dup_replacement_epoch,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{outsider}");
+    assert_eq!(outsider["error"]["code"], "target_not_candidate");
+    assert_eq!(h.call_count(), 0);
+    let overview = h.role_sessions().await;
+    assert!(overview["orchestrator"].is_null(), "{overview}");
+    assert!(overview["pms"].get(&dup_a).is_none(), "{overview}");
+    assert!(
+        overview["pms"].get(&dup_replacement).is_none(),
+        "{overview}"
+    );
+    assert!(
+        overview["pms"].as_object().is_none_or(|m| m.is_empty()),
+        "{overview}"
+    );
+
+    h.finish().await;
+}

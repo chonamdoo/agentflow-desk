@@ -7,6 +7,11 @@ import type { HomeProjectCandidate, HomeProjectChoiceSurface } from "@/lib/api/f
 import { resolveHomeProjectChoiceSurface } from "@/lib/home-project-choice";
 import { useI18n } from "@/lib/i18n";
 import {
+  isClientDisconnected,
+  offlineActionErrorMessage,
+  useClientDisconnected,
+} from "@/lib/offline-guard";
+import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
@@ -239,18 +244,23 @@ export function HomeProjectTargetPicker({
 
 export function HomeProjectRequestCard({
   state,
+  isLocked = false,
   onConfirmCandidate,
   onDismiss,
   onOpenSession,
 }: {
   state: HomeProjectRequestUiState;
+  isLocked?: boolean;
   onConfirmCandidate: (candidate: HomeProjectCandidate) => Promise<void>;
   onDismiss: () => void;
   onOpenSession?: (projectId: string, sessionId: string) => void;
 }) {
   const router = useRouter({ warn: false });
+  const { lang } = useI18n();
   const epoch = useComposerDraftAuthEpoch();
-  const locked = useConnectionStore(draftsLocked);
+  const authLocked = useConnectionStore(draftsLocked);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
   const inFlightRef = useRef<ConfirmingSelection | null>(null);
   const [confirming, setConfirming] = useState<ConfirmingSelection | null>(null);
   const ambiguousA2Ui = state.phase === "ambiguous" ? state.a2ui : undefined;
@@ -263,7 +273,7 @@ export function HomeProjectRequestCard({
     [ambiguousA2Ui, ambiguousCandidates],
   );
 
-  if (locked || state.phase === "idle") return null;
+  if (authLocked || state.phase === "idle") return null;
 
   const canAct = () =>
     epoch === getComposerDraftAuthEpoch() && !draftsLocked(useConnectionStore.getState());
@@ -301,9 +311,19 @@ export function HomeProjectRequestCard({
           c.projectId === confirming.candidate.projectId &&
           c.targetEpoch === confirming.candidate.targetEpoch,
       );
+    const locked = isLocked || viewOnly;
+    const surfaceOffline = resolvedSurface !== null && disconnected;
+    const legacyDisabled = busy || locked;
+    const surfaceDisabled = busy || locked || disconnected;
+    const errorMessage = surfaceOffline ? offlineActionErrorMessage(lang) : state.error;
+    const errorFailedAt = surfaceOffline ? null : state.errorFailedAt;
     const handleCandidateClick = async (candidate: HomeProjectCandidate) => {
+      const connection = useConnectionStore.getState();
       if (
         !canAct() ||
+        isLocked ||
+        connection.viewOnly ||
+        connection.hostMode !== "normal" ||
         (inFlightRef.current !== null && inFlightRef.current.bindingId === activeBindingId)
       ) {
         return;
@@ -321,7 +341,7 @@ export function HomeProjectRequestCard({
       }
     };
     const handleSurfaceOptionConfirm = (optionId: string) => {
-      if (!resolvedSurface) return;
+      if (!resolvedSurface || isClientDisconnected()) return;
       const candidate = resolvedSurface.candidatesByOptionId.get(optionId);
       if (!candidate) return;
       void handleCandidateClick(candidate);
@@ -373,8 +393,8 @@ export function HomeProjectRequestCard({
                 <CoreChoiceSurface
                   key={activeBindingId}
                   indexedSurface={resolvedSurface.indexed}
-                  selectable={!busy}
-                  pending={busy}
+                  selectable={!surfaceDisabled}
+                  pending={busy && !disconnected}
                   submitted={false}
                   error={false}
                   strictSurface
@@ -404,7 +424,7 @@ export function HomeProjectRequestCard({
                     type="button"
                     size="sm"
                     variant="secondary"
-                    disabled={busy}
+                    disabled={legacyDisabled}
                     data-testid={`home-project-candidate-${candidate.projectId}`}
                     onClick={() => void handleCandidateClick(candidate)}
                     className="h-8 gap-1.5 rounded-[var(--r-md,9px)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3 text-xs font-medium text-[var(--fg,var(--foreground))] hover:bg-[var(--s3,var(--accent))]"
@@ -425,22 +445,22 @@ export function HomeProjectRequestCard({
             </p>
           )}
 
-          {state.error ? (
+          {errorMessage ? (
             <div
               role="alert"
               data-testid="home-project-ambiguity-error"
-              data-failed-at={state.errorFailedAt ?? ""}
+              data-failed-at={errorFailedAt ?? ""}
               className="flex flex-wrap items-center gap-[var(--s2u)] text-2xs text-[var(--failed,var(--destructive))]"
             >
               <AlertCircle className="size-3.5 shrink-0" />
-              <span>{state.error}</span>
-              {state.errorFailedAt ? (
+              <span>{errorMessage}</span>
+              {errorFailedAt ? (
                 <time
-                  dateTime={state.errorFailedAt}
+                  dateTime={errorFailedAt}
                   data-testid="home-project-ambiguity-error-time"
                   className="font-mono text-3xs text-[var(--fg3,var(--muted-foreground))]"
                 >
-                  실패 시각 {formatHomeTimestamp(state.errorFailedAt)}
+                  실패 시각 {formatHomeTimestamp(errorFailedAt)}
                 </time>
               ) : null}
             </div>
