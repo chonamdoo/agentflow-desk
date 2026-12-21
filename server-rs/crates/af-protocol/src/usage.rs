@@ -288,8 +288,10 @@ pub enum HeadroomQueryMode {
 #[serde(rename_all = "camelCase")]
 pub struct NewTaskHeadroomQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
     pub headroom: Option<HeadroomQueryMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
     pub project_id: Option<String>,
 }
 
@@ -302,6 +304,7 @@ pub struct LimitingWindowSummary {
     pub limiting_resets_at: Option<String>,
     pub limiting_used_percent_at: Option<String>,
     pub earliest_resets_at: Option<String>,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number | null"))]
     pub auth_generation: Option<i64>,
 }
 
@@ -316,6 +319,9 @@ pub struct ProviderHeadroomCandidate {
     pub limiting_remaining_percent: Option<f64>,
     pub limiting_resets_at: Option<String>,
     pub limiting_used_percent_at: Option<String>,
+    pub earliest_resets_at: Option<String>,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number | null"))]
+    pub auth_generation: Option<i64>,
     pub validity: UsageValidity,
 }
 
@@ -336,6 +342,7 @@ pub struct NewTaskHeadroomSelection {
     pub provider: String,
     pub limiting_window_id: String,
     pub limiting_used_percent_at: String,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
     pub auth_generation: i64,
     pub evaluated_at: String,
 }
@@ -357,7 +364,44 @@ pub enum UsageHeadroomValidationError {
     RecommendedRequiresAtLeastTwoEligible,
     RecommendedMissingProvider,
     RecommendedProviderNotEligible(String),
+    RecommendedProviderNotHighest(String),
+    RecommendedTopTied,
+    TieRequiresTiedTopProviders,
+    InsufficientDataHasEnoughEligible,
     UnexpectedRecommendedProvider,
+}
+
+impl UsageHeadroomValidationError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyField(_) => "empty_field",
+            Self::InvalidPercent(_) => "invalid_percent",
+            Self::InvalidTimestamp(_) => "invalid_timestamp",
+            Self::InvalidAuthGeneration(_) => "invalid_auth_generation",
+            Self::MissingLimitingWindowId => "missing_limiting_window_id",
+            Self::UnexpectedLimitingFieldWithoutRemaining(_) => {
+                "unexpected_limiting_field_without_remaining"
+            }
+            Self::EligibleCandidateHasReason => "eligible_candidate_has_reason",
+            Self::IneligibleCandidateMissingReason => "ineligible_candidate_missing_reason",
+            Self::EligibleCandidateInvalidValidity => "eligible_candidate_invalid_validity",
+            Self::EligibleCandidateMissingField(_) => "eligible_candidate_missing_field",
+            Self::EligibleCandidateNotPositiveRemaining => {
+                "eligible_candidate_not_positive_remaining"
+            }
+            Self::DuplicateProvider(_) => "duplicate_provider",
+            Self::RecommendedRequiresAtLeastTwoEligible => {
+                "recommended_requires_at_least_two_eligible"
+            }
+            Self::RecommendedMissingProvider => "recommended_missing_provider",
+            Self::RecommendedProviderNotEligible(_) => "recommended_provider_not_eligible",
+            Self::RecommendedProviderNotHighest(_) => "recommended_provider_not_highest",
+            Self::RecommendedTopTied => "recommended_top_tied",
+            Self::TieRequiresTiedTopProviders => "tie_requires_tied_top_providers",
+            Self::InsufficientDataHasEnoughEligible => "insufficient_data_has_enough_eligible",
+            Self::UnexpectedRecommendedProvider => "unexpected_recommended_provider",
+        }
+    }
 }
 
 impl fmt::Display for UsageHeadroomValidationError {
@@ -419,6 +463,30 @@ impl fmt::Display for UsageHeadroomValidationError {
                 write!(
                     f,
                     "recommendedProvider is not an eligible candidate: {provider}"
+                )
+            }
+            Self::RecommendedProviderNotHighest(provider) => {
+                write!(
+                    f,
+                    "recommendedProvider does not have the highest limitingRemainingPercent: {provider}"
+                )
+            }
+            Self::RecommendedTopTied => {
+                write!(
+                    f,
+                    "recommended headroom requires a unique highest limitingRemainingPercent"
+                )
+            }
+            Self::TieRequiresTiedTopProviders => {
+                write!(
+                    f,
+                    "tie headroom requires at least two eligible providers tied at the highest limitingRemainingPercent"
+                )
+            }
+            Self::InsufficientDataHasEnoughEligible => {
+                write!(
+                    f,
+                    "insufficient_data headroom requires fewer than two eligible providers"
                 )
             }
             Self::UnexpectedRecommendedProvider => {
@@ -627,6 +695,14 @@ impl ProviderHeadroomCandidate {
             self.limiting_resets_at.as_deref(),
             self.limiting_used_percent_at.as_deref(),
         )?;
+        validate_optional_timestamp(self.earliest_resets_at.as_deref(), "earliestResetsAt")?;
+        if let Some(generation) = self.auth_generation
+            && generation < 0
+        {
+            return Err(UsageHeadroomValidationError::InvalidAuthGeneration(
+                "authGeneration",
+            ));
+        }
 
         match self.eligibility {
             HeadroomEligibility::Eligible => {
@@ -661,6 +737,16 @@ impl ProviderHeadroomCandidate {
                         "limitingUsedPercentAt",
                     ));
                 }
+                let Some(generation) = self.auth_generation else {
+                    return Err(UsageHeadroomValidationError::EligibleCandidateMissingField(
+                        "authGeneration",
+                    ));
+                };
+                if generation < 1 {
+                    return Err(UsageHeadroomValidationError::InvalidAuthGeneration(
+                        "authGeneration",
+                    ));
+                }
             }
             HeadroomEligibility::Unknown | HeadroomEligibility::Blocked => {
                 if self.reason.is_none() {
@@ -681,16 +767,30 @@ impl NewTaskHeadroom {
         }
         let mut seen_providers = BTreeSet::new();
         let mut eligible_providers = BTreeSet::new();
+        let mut eligible_scores: Vec<(String, f64)> = Vec::new();
         for candidate in &self.candidates {
             candidate.validate()?;
             let normalized = normalize_provider_key(&candidate.provider);
             if !seen_providers.insert(normalized.clone()) {
                 return Err(UsageHeadroomValidationError::DuplicateProvider(normalized));
             }
-            if candidate.eligibility == HeadroomEligibility::Eligible {
-                eligible_providers.insert(normalized);
+            if candidate.eligibility == HeadroomEligibility::Eligible
+                && let Some(remaining) = candidate.limiting_remaining_percent
+            {
+                eligible_providers.insert(normalized.clone());
+                eligible_scores.push((normalized, remaining));
             }
         }
+
+        let max_remaining = eligible_scores
+            .iter()
+            .map(|(_, remaining)| *remaining)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let top_providers: Vec<&str> = eligible_scores
+            .iter()
+            .filter(|(_, remaining)| *remaining == max_remaining)
+            .map(|(provider, _)| provider.as_str())
+            .collect();
 
         match self.state {
             HeadroomState::Recommended => {
@@ -698,6 +798,9 @@ impl NewTaskHeadroom {
                     return Err(
                         UsageHeadroomValidationError::RecommendedRequiresAtLeastTwoEligible,
                     );
+                }
+                if top_providers.len() != 1 {
+                    return Err(UsageHeadroomValidationError::RecommendedTopTied);
                 }
                 let Some(recommended) = self.recommended_provider.as_deref() else {
                     return Err(UsageHeadroomValidationError::RecommendedMissingProvider);
@@ -715,8 +818,29 @@ impl NewTaskHeadroom {
                         ),
                     );
                 }
+                if top_providers[0] != normalized_recommended {
+                    return Err(UsageHeadroomValidationError::RecommendedProviderNotHighest(
+                        normalized_recommended,
+                    ));
+                }
             }
-            HeadroomState::InsufficientData | HeadroomState::Tie | HeadroomState::Unavailable => {
+            HeadroomState::Tie => {
+                if self.recommended_provider.is_some() {
+                    return Err(UsageHeadroomValidationError::UnexpectedRecommendedProvider);
+                }
+                if eligible_providers.len() < 2 || top_providers.len() < 2 {
+                    return Err(UsageHeadroomValidationError::TieRequiresTiedTopProviders);
+                }
+            }
+            HeadroomState::InsufficientData => {
+                if self.recommended_provider.is_some() {
+                    return Err(UsageHeadroomValidationError::UnexpectedRecommendedProvider);
+                }
+                if eligible_providers.len() >= 2 {
+                    return Err(UsageHeadroomValidationError::InsufficientDataHasEnoughEligible);
+                }
+            }
+            HeadroomState::Unavailable => {
                 if self.recommended_provider.is_some() {
                     return Err(UsageHeadroomValidationError::UnexpectedRecommendedProvider);
                 }
