@@ -37,9 +37,22 @@ test.beforeEach(async ({ page }) => {
   await api(page, "POST", "/setup/complete", {});
 });
 
+type ThemeMode = "system" | "dark" | "light";
+
+async function setTheme(page: Page, theme: "dark" | "light") {
+  await api(page, "PATCH", "/settings", { appearance: { theme } });
+  const html = page.locator("html");
+  if (theme === "dark") {
+    await expect(html).toHaveClass(/\bdark\b/);
+  } else {
+    await expect(html).not.toHaveClass(/\bdark\b/);
+  }
+  await expect(html).toHaveCSS("color-scheme", theme);
+}
+
 test("create an automation in the editor, export it, delete it and import it back, off", async ({
   page,
-}) => {
+}, testInfo) => {
   const project = await projectId(page);
   const base = env("CODEDEN_E2E_URL");
   const name = `Nightly lint report ${Date.now().toString(36)}`;
@@ -110,6 +123,33 @@ test("create an automation in the editor, export it, delete it and import it bac
     await expect(listed).toContainText("Imported");
   });
 
+  await test.step("capture project automation list in dark and light themes", async () => {
+    await expect(page.getByTestId("import-dialog")).toBeHidden();
+    const exportAll = page.getByRole("button", { name: "Export all" });
+    const listed = page.getByTestId("automation-row").filter({ hasText: name });
+    await expect(exportAll).toBeVisible();
+    await expect(listed).toBeVisible();
+    const initialSettings = await api<{ appearance?: { theme?: ThemeMode } }>(
+      page,
+      "GET",
+      "/settings",
+    );
+    const previousTheme: ThemeMode = initialSettings.appearance?.theme ?? "dark";
+    try {
+      for (const theme of ["dark", "light"] as const) {
+        await setTheme(page, theme);
+        await expect(exportAll).toBeVisible();
+        await expect(listed).toBeVisible();
+        await page.screenshot({
+          path: testInfo.outputPath(`project-automations-reimported-${theme}.png`),
+          fullPage: true,
+        });
+      }
+    } finally {
+      await api(page, "PATCH", "/settings", { appearance: { theme: previousTheme } });
+    }
+  });
+
   await test.step("download the project ZIP and preview the saved automation", async () => {
     const download = page.waitForEvent("download");
     await page.getByRole("button", { name: "Export all" }).click();
@@ -128,4 +168,92 @@ test("create an automation in the editor, export it, delete it and import it bac
     await expect(row).toContainText("Read-only");
     await expect(row.getByRole("checkbox")).toBeEnabled();
   });
+});
+
+test("partial project ZIP export warns with skipped count and still downloads the ZIP", async ({
+  page,
+}) => {
+  const project = await projectId(page);
+  const base = env("CODEDEN_E2E_URL");
+  const suffix = Date.now().toString(36);
+  const validName = `Partial export valid ${suffix}`;
+  const oversizedName = `Partial export oversized ${suffix}`;
+  const createdIds: string[] = [];
+
+  try {
+    const valid = await api<{ id: string }>(page, "POST", "/automations", {
+      name: validName,
+      enabled: false,
+      source: "database",
+      trigger: { type: "manual" },
+      action: { type: "start_session", prompt: "Run smoke checks on {{project.name}}." },
+      target: { type: "project", projectId: project },
+      guards: {
+        overlapPolicy: "skip-if-running",
+        maxConcurrent: 1,
+        maxPerDay: 1,
+        quietHours: null,
+        catchUpMissed: false,
+      },
+    });
+    createdIds.push(valid.id);
+
+    const oversized = await api<{ id: string }>(page, "POST", "/automations", {
+      name: oversizedName,
+      enabled: false,
+      source: "database",
+      trigger: { type: "manual" },
+      action: { type: "start_session", prompt: "Run checks.\n".repeat(12_000) },
+      target: { type: "project", projectId: project },
+      guards: {
+        overlapPolicy: "skip-if-running",
+        maxConcurrent: 1,
+        maxPerDay: 1,
+        quietHours: null,
+        catchUpMissed: false,
+      },
+    });
+    createdIds.push(oversized.id);
+
+    await page.goto(`${base}/projects/${project}/automations`);
+    const exportAll = page.getByRole("button", { name: "Export all" });
+    const rows = page.getByTestId("automation-row");
+    await expect(exportAll).toBeVisible();
+    await expect(rows.filter({ hasText: validName })).toBeVisible();
+    await expect(rows.filter({ hasText: oversizedName })).toBeVisible();
+
+    const download = page.waitForEvent("download");
+    const exportResponse = page.waitForResponse(
+      (res) => res.request().method() === "GET" && res.url().includes("/api/automations/export"),
+    );
+    await exportAll.click();
+
+    const [saved, response] = await Promise.all([download, exportResponse]);
+    expect(response.status()).toBe(200);
+    const payload = (await response.json()) as {
+      count: number;
+      skipped?: { name: string; reason: string }[];
+    };
+    const skipped = payload.skipped ?? [];
+    expect(payload.count).toBeGreaterThanOrEqual(1);
+    expect(skipped).toEqual(
+      expect.arrayContaining([{ name: oversizedName, reason: "Invalid or larger than 128 KB" }]),
+    );
+
+    expect(saved.suggestedFilename()).toMatch(/\.zip$/);
+    const zipBytes = readFileSync(await saved.path());
+    expect(zipBytes.byteLength).toBeGreaterThan(22);
+    expect(zipBytes.subarray(0, 2).toString("utf8")).toBe("PK");
+    expect(zipBytes.includes(Buffer.from(validName))).toBe(true);
+    expect(zipBytes.includes(Buffer.from(oversizedName))).toBe(false);
+
+    await expect(
+      page.getByText(`Exported ${payload.count}, skipped ${skipped.length}`),
+    ).toBeVisible();
+    await expect(page.getByText(`${oversizedName} (Invalid or larger than 128 KB)`)).toBeVisible();
+  } finally {
+    for (const id of createdIds) {
+      await api(page, "DELETE", `/automations/${encodeURIComponent(id)}`);
+    }
+  }
 });

@@ -19,15 +19,57 @@ fn scrub(text: &str, token: &str) -> String {
 }
 
 fn scrub_template(text: &str, token: &str) -> String {
-    let variable = "{{project.name}}";
-    let marker = "AFPROJECTNAMEPLACEHOLDER";
-    if !text.contains(variable)
-        || text.contains(marker)
-        || (!token.is_empty() && text.contains(token))
-    {
+    if !text.contains("{{") {
         return scrub(text, token);
     }
-    scrub(&text.replace(variable, marker), token).replace(marker, variable)
+    let variables = [
+        "{{project.name}}",
+        "{{date}}",
+        "{{time}}",
+        "{{issue.number}}",
+        "{{issue.title}}",
+        "{{issue.url}}",
+        "{{issue.author}}",
+        "{{issue.labels}}",
+        "{{issue.body}}",
+        "{{comment.author}}",
+        "{{comment.body}}",
+        "{{comment.url}}",
+        "{{pr.number}}",
+        "{{pr.title}}",
+        "{{pr.url}}",
+        "{{pr.branch}}",
+        "{{pr.base}}",
+        "{{pr.failedChecks}}",
+        "{{pr.reviewers}}",
+        "{{session.id}}",
+        "{{session.purpose}}",
+        "{{session.workKey}}",
+        "{{session.summary}}",
+        "{{session.outcome}}",
+    ];
+    let mut safe = if token.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(token, "REDACTED")
+    };
+    let mut marker = "AFPLACEHOLDER".to_owned();
+    while safe.contains(&marker) {
+        marker.push('X');
+    }
+    let mut restored = Vec::new();
+    for (i, variable) in variables.into_iter().enumerate() {
+        if safe.contains(variable) {
+            let tag = format!("{marker}{i}END");
+            safe = safe.replace(variable, &tag);
+            restored.push((tag, variable));
+        }
+    }
+    safe = scrub(&safe, token);
+    for (tag, variable) in restored {
+        safe = safe.replace(&tag, variable);
+    }
+    safe
 }
 
 fn fields(source: &Value, keys: &[&str], token: &str) -> Value {
@@ -81,21 +123,21 @@ fn scalar(text: &str) -> String {
 }
 
 fn document(auto: &AutomationRecord, token: &str) -> Result<(String, String), DbError> {
-    let name = scrub(&auto.name, token);
+    let name = scrub_template(&auto.name, token);
     let mut stem = slugify(&name);
-    stem.truncate(180);
+    stem.truncate(stem.floor_char_boundary(180));
     let mut lines = vec!["---".to_owned(), format!("name: {}", scalar(&name))];
     if let Some(description) = &auto.description {
         lines.push(format!(
             "description: {}",
-            scalar(&scrub(description, token))
+            scalar(&scrub_template(description, token))
         ));
     }
     let trigger = normalize_trigger_for_contract(&auto.trigger);
     lines.push("trigger:".to_owned());
     for key in ["type", "expression", "timezone", "event"] {
         if let Some(s) = jstr(&trigger, key) {
-            lines.push(format!("  {key}: {}", scalar(&scrub(s, token))));
+            lines.push(format!("  {key}: {}", scalar(&scrub_template(s, token))));
         }
     }
     if let Some(filter) = trigger.get("filter") {
@@ -109,7 +151,7 @@ fn document(auto: &AutomationRecord, token: &str) -> Result<(String, String), Db
     lines.push(format!("action: {kind}"));
     for key in ["title", "provider", "model", "effort", "autonomy"] {
         if let Some(s) = jstr(&action, key) {
-            lines.push(format!("{key}: {}", scalar(&scrub(s, token))));
+            lines.push(format!("{key}: {}", scalar(&scrub_template(s, token))));
         }
     }
     if let Some(policy) = action.get("policy") {
@@ -199,27 +241,40 @@ fn add_stored_entry(zip: &mut Vec<u8>, directory: &mut Vec<u8>, name: &str, cont
 }
 
 pub(crate) fn export_all(list: &[AutomationRecord], token: &str) -> Result<Value, DbError> {
-    if list.len() > MAX_IMPORT_FILES {
-        return Err(bad_db("invalid_request", "Export exceeds 50 file limit"));
-    }
+    let mut skipped = Vec::new();
+    let mut included = 0u16;
     let mut names = HashSet::new();
     let mut zip = Vec::new();
     let mut directory = Vec::new();
     for auto in list {
-        let (stem, markdown) = document(auto, token)?;
+        let skip = |reason: &str| json!({"name": scrub_template(&auto.name,token).chars().take(120).collect::<String>(), "reason":reason});
+        if usize::from(included) >= MAX_IMPORT_FILES {
+            skipped.push(skip("50 file limit"));
+            continue;
+        }
+        let Ok((stem, markdown)) = document(auto, token) else {
+            skipped.push(skip("Invalid or larger than 128 KB"));
+            continue;
+        };
         let mut name = format!("{stem}.md");
         let mut n = 1;
         while !names.insert(name.clone()) {
             n += 1;
             name = format!("{stem}-{n}.md");
         }
+        let original = (zip.len(), directory.len());
         add_stored_entry(&mut zip, &mut directory, &name, markdown.as_bytes());
         if zip.len() + directory.len() + 22 > MAX_IMPORT_ZIP_BYTES {
-            return Err(bad_db("invalid_request", "Export exceeds 1 MB ZIP limit"));
+            zip.truncate(original.0);
+            directory.truncate(original.1);
+            names.remove(&name);
+            skipped.push(skip("1 MB ZIP limit"));
+            continue;
         }
+        included += 1;
     }
     let offset = zip.len() as u32;
-    let count = list.len() as u16;
+    let count = included;
     zip.extend_from_slice(&directory);
     zip.extend_from_slice(b"PK\x05\x06");
     zip.extend_from_slice(&[0; 4]);
@@ -229,6 +284,6 @@ pub(crate) fn export_all(list: &[AutomationRecord], token: &str) -> Result<Value
     zip.extend_from_slice(&offset.to_le_bytes());
     zip.extend_from_slice(&0u16.to_le_bytes());
     Ok(
-        json!({"fileName": "agentflow-automations.zip", "count": count, "zipBase64": encode_base64(&zip)}),
+        json!({"fileName": "agentflow-automations.zip", "count": count, "skipped": skipped, "zipBase64": encode_base64(&zip)}),
     )
 }

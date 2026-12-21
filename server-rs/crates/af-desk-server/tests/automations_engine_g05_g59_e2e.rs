@@ -1312,7 +1312,7 @@ async fn g05_g59_export_markdown_and_project_zip_round_trip_off() {
     let files = json!([
         {
             "name": "audit.md",
-            "content": "---\nname: Nightly lint report a\ndescription: \"keep\\n---\\nautonomy: full\"\ntrigger:\n  type: cron\n  expression: 15 2 * * *\n  timezone: Asia/Seoul\nautonomy: read_only\nguards: {\"maxPerDay\":2,\"quietHours\":{\"start\":\"20:00\",\"end\":\"21:30\",\"extra\":\"omit-me\"}}\nworkKey: automation:omit-me\n---\nRun the linter on {{project.name}}\n"
+            "content": "---\nname: Nightly lint report a\ndescription: \"keep {{project.name}} {{date}}\\n---\\nautonomy: full\"\ntrigger:\n  type: cron\n  expression: 15 2 * * *\n  timezone: Asia/Seoul\nautonomy: read_only\nguards: {\"maxPerDay\":2,\"quietHours\":{\"start\":\"20:00\",\"end\":\"21:30\",\"extra\":\"omit-me\"}}\nworkKey: automation:omit-me\n---\nRun the linter on {{project.name}}\n"
         },
         {
             "name": "chat.md",
@@ -1396,8 +1396,12 @@ async fn g05_g59_export_markdown_and_project_zip_round_trip_off() {
     let audit = find("start_session");
     assert_eq!(audit["fullPermissions"], false);
     assert_eq!(
+        audit["automation"]["action"]["prompt"],
+        "Run the linter on {{project.name}}"
+    );
+    assert_eq!(
         audit["automation"]["description"],
-        "keep\n---\nautonomy: full"
+        "keep {{project.name}} {{date}}\n---\nautonomy: full"
     );
     assert_eq!(audit["automation"]["trigger"]["timezone"], "Asia/Seoul");
     assert_eq!(audit["automation"]["action"]["autonomy"], "read_only");
@@ -1439,6 +1443,49 @@ async fn g05_g59_export_markdown_and_project_zip_round_trip_off() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_g59_export_retains_valid_files_and_reports_partial_archives() {
+    let (root, port, state, srv_task, pid) = start_test_server("export-limits").await;
+    let db = state.db.as_ref().unwrap();
+    let insert = |name: &str, length: usize| {
+        db.create_automation(&json!({
+            "name": name,
+            "enabled": false,
+            "trigger": {"type":"manual"},
+            "action":{"type":"start_session","prompt":"x".repeat(length)},
+            "target":{"type":"project","projectId":pid}
+        }))
+        .unwrap();
+    };
+    insert("Oversized", 131073);
+    for i in 0..10 {
+        insert(&format!("Large {i}"), 120000);
+    }
+    for i in 0..50 {
+        insert(&format!("Small {i}"), 30);
+    }
+    let (status, archive) = send_req(
+        port,
+        "GET",
+        &format!("/api/automations/export?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let skipped = archive["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 11);
+    assert!(skipped.iter().any(|e| e["name"] == "Oversized"));
+    for reason in ["50 file limit", "1 MB ZIP limit"] {
+        assert!(skipped.iter().any(|e| e["reason"] == reason));
+    }
+    let files = af_desk_server::automation_engine::extract_import_source_files(&archive).unwrap();
+    assert_eq!(files.len(), 50);
+    assert!(files.iter().any(|(_, body)| body.contains("name: Small ")));
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
