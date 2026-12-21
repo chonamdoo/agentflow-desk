@@ -4,14 +4,14 @@
   arith MutWrappingAdd -> A4a_checked_add_overflow_accepted
   arith MutAsCast -> A4b_i64_cast_overflow_accepted
 정수 금액 반올림 검증: 반례 0  변이 검출: 5 / 5
-직접 API 호출 계약 #2418  상태 7740  전이 28484  반례 0
+직접 API 호출 계약 #2418  상태 6282  전이 22862  반례 0
   MutSkipCapGate -> B8_dispatched_while_cap_disabled
   MutOpenCapOnRegister -> B8_cap_opened_on_registration
   MutAllowConcurrentOverCap -> B1_budget_over_cap
   MutExcludeUnknownFromBudget -> B1_budget_over_cap
   MutAutoRetryAfterUnknown -> B2_duplicate_send
   MutAllowDuplicateSettle -> B3_duplicate_settle
-  MutReleaseAfterDispatch -> B4_ambiguous_release
+  MutReleaseAfterDispatch -> B4_released_after_dispatch
   MutReleaseOnRestart -> B6_restart_released_reserved
   MutTruncateActualToReserved -> B10_overrun_truncated
   MutIgnoreBudgetLock -> B13_reserve_while_budget_locked

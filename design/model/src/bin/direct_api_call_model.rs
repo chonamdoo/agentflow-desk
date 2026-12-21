@@ -90,7 +90,6 @@ struct Slot {
     settles: u8,
     overrun_observed: bool,
     redirect_observed: bool,
-    confirmed_unbilled: bool,
     dispatched_with_valid_auth: bool,
     dispatched_with_open_cap: bool,
     dispatched_with_turn_pin: bool,
@@ -112,7 +111,6 @@ impl Slot {
             settles: 0,
             overrun_observed: false,
             redirect_observed: false,
-            confirmed_unbilled: false,
             dispatched_with_valid_auth: true,
             dispatched_with_open_cap: true,
             dispatched_with_turn_pin: true,
@@ -373,8 +371,8 @@ fn check_invariants(s: &State) -> Option<&'static str> {
         if slot.settles > 1 {
             return Some("B3_duplicate_settle");
         }
-        if slot.status == SlotStatus::Released && slot.sends > 0 && !slot.confirmed_unbilled {
-            return Some("B4_ambiguous_release");
+        if slot.status == SlotStatus::Released && slot.sends > 0 {
+            return Some("B4_released_after_dispatch");
         }
         if slot.overrun_observed
             && (slot.status == SlotStatus::Settled
@@ -472,6 +470,9 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             (Revocation::Account, "revoke_account"),
             (Revocation::Estop, "activate_estop"),
         ] {
+            if rev == Revocation::Estop && s.estop_epoch != 1 {
+                continue;
+            }
             let mut next = s.clone();
             next.revocation = rev;
             if rev == Revocation::Estop {
@@ -539,7 +540,6 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                         next.reserved_released_on_restart = true;
                     }
                     sl.status = SlotStatus::Released;
-                    sl.confirmed_unbilled = false;
                 } else {
                     sl.status = SlotStatus::UnknownOutcome;
                 }
@@ -627,7 +627,6 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                         settles: 0,
                         overrun_observed: false,
                         redirect_observed: false,
-                        confirmed_unbilled: false,
                         dispatched_with_valid_auth: true,
                         dispatched_with_open_cap: true,
                         dispatched_with_turn_pin: true,
@@ -677,7 +676,6 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 }
                 let mut rel = s.clone();
                 rel.slots[idx].status = SlotStatus::Released;
-                rel.slots[idx].confirmed_unbilled = false;
                 push_checked(
                     &mut out,
                     format!("release_never_attempted_{idx}"),
@@ -692,16 +690,6 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 settled.slots[idx].actual_cost = SETTLE_COST;
                 settled.slots[idx].settles += 1;
                 push_checked(&mut out, format!("settle_{idx}"), StepKind::Prog, settled);
-
-                let mut unbilled = s.clone();
-                unbilled.slots[idx].status = SlotStatus::Released;
-                unbilled.slots[idx].confirmed_unbilled = true;
-                push_checked(
-                    &mut out,
-                    format!("confirmed_unbilled_refusal_{idx}"),
-                    StepKind::Env,
-                    unbilled,
-                );
 
                 let mut unknown = s.clone();
                 unknown.slots[idx].status = SlotStatus::UnknownOutcome;
@@ -741,7 +729,6 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 if m == Mutation::MutReleaseAfterDispatch {
                     let mut bad_rel = s.clone();
                     bad_rel.slots[idx].status = SlotStatus::Released;
-                    bad_rel.slots[idx].confirmed_unbilled = false;
                     push_checked(
                         &mut out,
                         format!("release_ambiguous_{idx}"),
@@ -766,7 +753,6 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 if m == Mutation::MutReleaseAfterDispatch {
                     let mut bad_rel = s.clone();
                     bad_rel.slots[idx].status = SlotStatus::Released;
-                    bad_rel.slots[idx].confirmed_unbilled = false;
                     push_checked(
                         &mut out,
                         format!("release_unknown_{idx}"),
@@ -903,7 +889,10 @@ fn main() {
         (Mutation::MutExcludeUnknownFromBudget, "B1_budget_over_cap"),
         (Mutation::MutAutoRetryAfterUnknown, "B2_duplicate_send"),
         (Mutation::MutAllowDuplicateSettle, "B3_duplicate_settle"),
-        (Mutation::MutReleaseAfterDispatch, "B4_ambiguous_release"),
+        (
+            Mutation::MutReleaseAfterDispatch,
+            "B4_released_after_dispatch",
+        ),
         (
             Mutation::MutReleaseOnRestart,
             "B6_restart_released_reserved",
