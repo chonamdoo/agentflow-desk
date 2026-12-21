@@ -13,19 +13,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::backend::{BackendController, BackendMsg};
 use crate::failover_toast::{FailoverToastState, render_failover_toast};
 use crate::provider_accounts_view::{
-    AccountFailoverSettings, ProviderAccountsViewState, ProviderSettingsAction,
-    render_provider_accounts_settings_observed,
+    ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
 use crate::settings_pane::{
-    SettingsPane, SettingsPaneCallbacks, SettingsTab, measure_settings_pane_layout_in_window,
+    SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
+    measure_settings_pane_layout_in_window,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::factory_stop::{
     FactoryCommand, FactoryRequest, FactoryStopControl, StopState,
 };
 use desk_protocol::{
-    CreateProviderAccountRequest, DeskClient, DeskConfig, KillSwitchResponse,
-    ProviderAccountAuthMode, RawEventEnvelope, parse_provider_failover_event,
+    CapabilityId, CreateProviderAccountRequest, DeskClient, DeskConfig, KillSwitchResponse,
+    ProviderAccountAuthMode, RawEventEnvelope, Snapshot, is_capability_available,
+    parse_provider_failover_event,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
@@ -109,7 +110,18 @@ fn start_isolated_desk_server(
         "migrations_dir missing: {}",
         migrations_dir.display()
     );
-    let child = Command::new(bin)
+    let empty_bin = root.join("empty-bin");
+    let xdg_config = fake_host_home.join(".config");
+    let xdg_state = fake_host_home.join(".local/state");
+    let xdg_data = fake_host_home.join(".local/share");
+    let xdg_cache = fake_host_home.join(".cache");
+    std::fs::create_dir_all(&empty_bin).expect("create empty_bin");
+    std::fs::create_dir_all(&xdg_config).expect("create xdg_config");
+    std::fs::create_dir_all(&xdg_state).expect("create xdg_state");
+    std::fs::create_dir_all(&xdg_data).expect("create xdg_data");
+    std::fs::create_dir_all(&xdg_cache).expect("create xdg_cache");
+    let mut cmd = Command::new(bin);
+    cmd.env_clear()
         .args([
             "--host",
             "127.0.0.1",
@@ -122,15 +134,30 @@ fn start_isolated_desk_server(
             "--migrations-dir",
             migrations_dir.to_str().expect("migrations_dir utf8"),
         ])
+        .env("PATH", &empty_bin)
+        .env("HOME", fake_host_home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
         .env("AFDESK_TOKEN", token)
         .env("AFDESK_HOME", root)
         .env("AF_DESK_HOME", root)
-        .env("HOME", fake_host_home)
-        .env_remove("AGY_HOME")
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn af-desk-server");
+        .stderr(Stdio::inherit());
+    for key in ["TMPDIR", "LANG", "LC_ALL"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    let child = cmd.spawn().expect("spawn af-desk-server");
     let mut guard = ChildGuard(Some(child));
     let stdout = guard
         .0
@@ -268,69 +295,716 @@ fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), Str
     Ok(())
 }
 
-fn pump_backend_until(
-    rx: &async_channel::Receiver<BackendMsg>,
-    settings_pane: &gpui::Entity<SettingsPane>,
-    accounts_state: &mut ProviderAccountsViewState,
-    cx: &mut App,
-    timeout: Duration,
-    mut done: impl FnMut(&SettingsPane, &ProviderAccountsViewState) -> bool,
-) -> Result<(), String> {
-    let started = Instant::now();
-    while !settings_pane.read_with(cx, |p, _| done(p, accounts_state)) {
-        if started.elapsed() > timeout {
-            return Err("timed out waiting for backend message settlement".to_string());
+#[derive(Default)]
+struct BackendPumpCounters {
+    snapshots: usize,
+    settings_loads_ok: usize,
+    settings_loads_err: usize,
+    settings_patches_ok: usize,
+    settings_patches_err: usize,
+    provider_accounts_ok: usize,
+    provider_accounts_err: usize,
+    usage_limits_ok: usize,
+    provider_actions_ok: usize,
+    provider_actions_err: usize,
+}
+
+struct BackendPump<'a> {
+    rx: &'a async_channel::Receiver<BackendMsg>,
+    pane: &'a gpui::Entity<SettingsPane>,
+    accounts_state: &'a mut ProviderAccountsViewState,
+    counters: BackendPumpCounters,
+    last_snapshot_settings: Option<Value>,
+}
+
+impl<'a> BackendPump<'a> {
+    fn new(
+        rx: &'a async_channel::Receiver<BackendMsg>,
+        pane: &'a gpui::Entity<SettingsPane>,
+        accounts_state: &'a mut ProviderAccountsViewState,
+    ) -> Self {
+        Self {
+            rx,
+            pane,
+            accounts_state,
+            counters: BackendPumpCounters::default(),
+            last_snapshot_settings: None,
         }
-        match rx.try_recv() {
-            Ok(msg) => match msg {
-                BackendMsg::ConnectionSnapshotUpdated(_, state) => {
-                    if let Some(snap) = &state.snapshot {
-                        settings_pane.update(cx, |p, cx| {
-                            p.sync_from_snapshot(
-                                &snap.settings,
-                                &snap.runner.providers,
-                                &snap.projects,
-                                snap.af.as_ref(),
-                                &snap.server_version,
-                                cx,
-                            );
-                        });
-                        accounts_state.sync_from_snapshot(snap);
-                    }
-                }
-                BackendMsg::SettingsDocumentLoaded {
-                    from_patch, result, ..
-                } => {
-                    settings_pane.update(cx, |p, cx| match result {
-                        Ok(doc) => p.apply_settings_document(*doc, from_patch, cx),
-                        Err(err) => p.apply_settings_error(err, from_patch, cx),
+    }
+
+    fn sync_snapshot(&mut self, snap: &Snapshot, cx: &mut App) {
+        self.last_snapshot_settings = Some(snap.settings.clone());
+        self.pane.update(cx, |p, cx| {
+            p.sync_from_snapshot(
+                &snap.settings,
+                &snap.runner.providers,
+                &snap.projects,
+                snap.af.as_ref(),
+                &snap.server_version,
+                cx,
+            );
+        });
+        self.accounts_state.sync_from_snapshot(snap);
+    }
+
+    fn apply_msg(&mut self, msg: BackendMsg, cx: &mut App) {
+        match msg {
+            BackendMsg::ConnectionSnapshotUpdated(_, state) => {
+                if let Some(snap) = &state.snapshot {
+                    self.counters.snapshots += 1;
+                    self.last_snapshot_settings = Some(snap.settings.clone());
+                    self.pane.update(cx, |p, cx| {
+                        p.sync_from_snapshot(
+                            &snap.settings,
+                            &snap.runner.providers,
+                            &snap.projects,
+                            snap.af.as_ref(),
+                            &snap.server_version,
+                            cx,
+                        );
                     });
+                    self.accounts_state.sync_from_snapshot(snap);
                 }
-                BackendMsg::ProviderAccountsLoaded(_, _, Ok(list)) => {
-                    accounts_state.host_kind = list.host_kind;
-                    accounts_state.is_b_off = list.is_b_off;
-                    accounts_state.accounts = list.accounts;
-                }
-                BackendMsg::ProviderAccountsLoaded(_, _, Err(err)) => {
-                    accounts_state.error_message = Some(err);
-                }
-                BackendMsg::UsageLimitsLoaded(_, _, Ok(limits)) => {
-                    accounts_state.windows = limits.windows;
-                }
-                BackendMsg::ProviderAccountActionResult(_, _, res) => {
-                    accounts_state.error_message = res.err();
-                }
-                _ => {}
-            },
-            Err(async_channel::TryRecvError::Empty) => {
-                std::thread::sleep(Duration::from_millis(10));
             }
-            Err(async_channel::TryRecvError::Closed) => {
-                return Err("backend ui_rx closed unexpectedly".to_string());
+            BackendMsg::SettingsDocumentLoaded {
+                from_patch, result, ..
+            } => {
+                match (&result, from_patch) {
+                    (Ok(_), true) => self.counters.settings_patches_ok += 1,
+                    (Err(_), true) => self.counters.settings_patches_err += 1,
+                    (Ok(_), false) => self.counters.settings_loads_ok += 1,
+                    (Err(_), false) => self.counters.settings_loads_err += 1,
+                }
+                self.pane.update(cx, |p, cx| match result {
+                    Ok(doc) => p.apply_settings_document(*doc, from_patch, cx),
+                    Err(err) => p.apply_settings_error(err, from_patch, cx),
+                });
+            }
+            BackendMsg::ProviderAccountsLoaded(_, _, Ok(list)) => {
+                self.counters.provider_accounts_ok += 1;
+                self.accounts_state.host_kind = list.host_kind;
+                self.accounts_state.is_b_off = list.is_b_off;
+                self.accounts_state.accounts = list.accounts;
+            }
+            BackendMsg::ProviderAccountsLoaded(_, _, Err(err)) => {
+                self.counters.provider_accounts_err += 1;
+                self.accounts_state.error_message = Some(err);
+            }
+            BackendMsg::UsageLimitsLoaded(_, _, Ok(limits)) => {
+                self.counters.usage_limits_ok += 1;
+                self.accounts_state.windows = limits.windows;
+            }
+            BackendMsg::ProviderAccountActionResult(_, _, res) => {
+                match &res {
+                    Ok(()) => self.counters.provider_actions_ok += 1,
+                    Err(_) => self.counters.provider_actions_err += 1,
+                }
+                self.accounts_state.error_message = res.err();
+            }
+            _ => {}
+        }
+    }
+
+    fn drain(&mut self, phase: &str, cx: &mut App) -> Result<(), String> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(msg) => self.apply_msg(msg, cx),
+                Err(async_channel::TryRecvError::Empty) => return Ok(()),
+                Err(async_channel::TryRecvError::Closed) => {
+                    return Err(format!("{phase}: backend ui_rx closed unexpectedly"));
+                }
             }
         }
     }
+
+    fn wait_until(
+        &mut self,
+        phase: &str,
+        cx: &mut App,
+        timeout: Duration,
+        mut done: impl FnMut(&SettingsPane, &ProviderAccountsViewState, &BackendPumpCounters) -> bool,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        while !self
+            .pane
+            .read_with(cx, |p, _| done(p, self.accounts_state, &self.counters))
+        {
+            if started.elapsed() > timeout {
+                return Err(format!(
+                    "{phase}: timed out waiting for backend message settlement (snapshots={}, settings_ok={}, settings_err={}, patch_ok={}, patch_err={}, accounts_ok={}, accounts_err={}, usage_ok={}, action_ok={}, action_err={})",
+                    self.counters.snapshots,
+                    self.counters.settings_loads_ok,
+                    self.counters.settings_loads_err,
+                    self.counters.settings_patches_ok,
+                    self.counters.settings_patches_err,
+                    self.counters.provider_accounts_ok,
+                    self.counters.provider_accounts_err,
+                    self.counters.usage_limits_ok,
+                    self.counters.provider_actions_ok,
+                    self.counters.provider_actions_err,
+                ));
+            }
+            match self.rx.try_recv() {
+                Ok(msg) => self.apply_msg(msg, cx),
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(async_channel::TryRecvError::Closed) => {
+                    return Err(format!("{phase}: backend ui_rx closed unexpectedly"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn legacy_failover_patch(
+    provider: &str,
+    auto_switch_on_limit: Option<bool>,
+    backup_account_ids: Option<&[String]>,
+) -> Value {
+    let mut entry = serde_json::Map::new();
+    if let Some(enabled) = auto_switch_on_limit {
+        entry.insert("autoSwitchOnLimit".to_string(), Value::Bool(enabled));
+    }
+    if let Some(ids) = backup_account_ids {
+        entry.insert("backupAccountIds".to_string(), json!(ids));
+    }
+    json!({
+        "providers": {
+            "accountFailover": {
+                provider: Value::Object(entry)
+            }
+        }
+    })
+}
+
+fn assert_failover_json_disabled(phase: &str, settings: &Value) -> Result<(), String> {
+    let providers = settings
+        .get("providers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{phase}: settings.providers missing"))?;
+    if let Some(legacy) = providers.get("autoSwitchOnLimit")
+        && legacy != &Value::Bool(false)
+    {
+        return Err(format!(
+            "{phase}: providers.autoSwitchOnLimit must be false"
+        ));
+    }
+    let failover = providers
+        .get("accountFailover")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{phase}: providers.accountFailover missing"))?;
+    for provider in ["claude", "codex", "agy"] {
+        let entry = failover
+            .get(provider)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{phase}: accountFailover.{provider} missing"))?;
+        if entry.get("autoSwitchOnLimit") != Some(&Value::Bool(false)) {
+            return Err(format!(
+                "{phase}: accountFailover.{provider}.autoSwitchOnLimit must be false"
+            ));
+        }
+        if entry
+            .get("backupAccountIds")
+            .and_then(Value::as_array)
+            .is_none_or(|ids| !ids.is_empty())
+        {
+            return Err(format!(
+                "{phase}: accountFailover.{provider}.backupAccountIds must be empty"
+            ));
+        }
+        if let Some(downgrade) = entry.get("autoDowngradeModelOnLimit")
+            && downgrade != &Value::Bool(false)
+        {
+            return Err(format!(
+                "{phase}: accountFailover.{provider}.autoDowngradeModelOnLimit must be false"
+            ));
+        }
+    }
     Ok(())
+}
+
+fn assert_ui_failover_disabled(
+    phase: &str,
+    pane: &gpui::Entity<SettingsPane>,
+    snapshot_settings: Option<&Value>,
+    cx: &App,
+) -> Result<(), String> {
+    pane.read_with(cx, |p, _| {
+        if p.settings.providers.auto_switch_on_limit {
+            return Err(format!(
+                "{phase}: pane.settings.providers.auto_switch_on_limit must be false"
+            ));
+        }
+        Ok(())
+    })?;
+    let settings =
+        snapshot_settings.ok_or_else(|| format!("{phase}: missing synced snapshot settings"))?;
+    assert_failover_json_disabled(phase, settings)?;
+    Ok(())
+}
+
+fn assert_provider_actions_zero(phase: &str, counters: &BackendPumpCounters) -> Result<(), String> {
+    if counters.provider_actions_ok != 0 || counters.provider_actions_err != 0 {
+        return Err(format!(
+            "{phase}: expected 0 provider actions, got ok={} err={}",
+            counters.provider_actions_ok, counters.provider_actions_err
+        ));
+    }
+    Ok(())
+}
+
+fn fetch_fresh_snapshot(
+    runtime: &tokio::runtime::Runtime,
+    client: &DeskClient,
+    phase: &str,
+) -> Result<Snapshot, String> {
+    runtime
+        .block_on(client.get_snapshot())
+        .map_err(|err| format!("{phase}: fresh GET /api/snapshot failed: {err}"))
+}
+
+fn verify_fresh_post_write_and_reconcile_ui(
+    phase: &str,
+    runtime: &tokio::runtime::Runtime,
+    check_client: &DeskClient,
+    backend: &BackendController,
+    pump: &mut BackendPump<'_>,
+    cx: &mut App,
+) -> Result<Snapshot, String> {
+    pump.drain(phase, cx)?;
+    let fresh_snap = fetch_fresh_snapshot(runtime, check_client, phase)?;
+    assert_failover_json_disabled(phase, &fresh_snap.settings)?;
+
+    let expected_loads_ok = pump.counters.settings_loads_ok + 1;
+    let expected_loads_err = pump.counters.settings_loads_err;
+    backend.refresh_settings_document();
+    pump.wait_until(phase, cx, Duration::from_secs(10), |_, _, c| {
+        c.settings_loads_ok >= expected_loads_ok || c.settings_loads_err > expected_loads_err
+    })?;
+    if pump.counters.settings_loads_err != expected_loads_err {
+        return Err(format!(
+            "{phase}: post-write GET /api/settings returned error"
+        ));
+    }
+
+    pump.sync_snapshot(&fresh_snap, cx);
+    assert_ui_failover_disabled(phase, pump.pane, Some(&fresh_snap.settings), cx)?;
+    assert_provider_actions_zero(phase, &pump.counters)?;
+    Ok(fresh_snap)
+}
+
+fn is_forbidden_failover_probe_tag(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    lower.contains("failover")
+        || lower.contains("auto-switch")
+        || lower.contains("auto_switch")
+        || lower.contains("backup")
+}
+
+#[cfg(feature = "gallery-observe")]
+const ALLOWED_NO_AUTO_SWITCH_GUIDE: &str = "다른 계정으로 자동 전환하지 않습니다";
+
+#[cfg(feature = "gallery-observe")]
+fn contains_raw_forbidden_failover_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.contains("자동 전환")
+        || text.contains("자동전환")
+        || text.contains("백업 후보")
+        || text.contains("백업 계정")
+        || text.contains("대체 후보")
+        || text.contains("대체 계정")
+        || text.contains("전환 후보")
+        || lower.contains("auto-switch")
+        || lower.contains("auto switch")
+        || lower.contains("auto_switch")
+        || lower.contains("failover")
+        || lower.contains("backup candidate")
+        || lower.contains("backup-candidate")
+        || lower.contains("backup account")
+        || lower.contains("backup-account")
+        || lower.contains("backup_account")
+}
+
+#[cfg(feature = "gallery-observe")]
+fn is_forbidden_failover_text(text: &str) -> bool {
+    text.split(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+        .any(contains_raw_forbidden_failover_text)
+}
+
+#[cfg(feature = "gallery-observe")]
+fn assert_observed_no_failover_controls(
+    surface: &str,
+    nodes: &[gpui::observe::ObservedNode],
+    required_texts: &[&str],
+) -> Result<(), String> {
+    if nodes.is_empty() {
+        return Err(format!("{surface}: gallery-observe captured 0 nodes"));
+    }
+    let mut rendered_texts: Vec<(&str, &str)> = Vec::new();
+    for node in nodes {
+        if let Some(id) = node.id.as_deref()
+            && is_forbidden_failover_probe_tag(id)
+        {
+            return Err(format!(
+                "{surface}: rendered forbidden failover element id '{id}'"
+            ));
+        }
+        if let Some(text) = node.text.as_ref() {
+            if text.text.contains(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+                && !text.shown.contains(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+            {
+                return Err(format!(
+                    "{surface}: allowed negative guide truncated in shown text '{}'",
+                    text.shown
+                ));
+            }
+            for candidate in [text.text.as_str(), text.shown.as_str()] {
+                if is_forbidden_failover_text(candidate) {
+                    return Err(format!(
+                        "{surface}: rendered forbidden failover text '{candidate}'"
+                    ));
+                }
+            }
+            rendered_texts.push((text.text.as_str(), text.shown.as_str()));
+        }
+    }
+    if rendered_texts.is_empty() {
+        return Err(format!("{surface}: gallery-observe captured 0 text nodes"));
+    }
+    for required in required_texts {
+        if !rendered_texts
+            .iter()
+            .any(|(full, shown)| full.contains(required) && shown.contains(required))
+        {
+            return Err(format!(
+                "{surface}: gallery-observe missing expected visible text '{required}' (captured {} text nodes)",
+                rendered_texts.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gallery-observe")]
+fn observe_synthetic_text_element(
+    text: &str,
+    width: f32,
+    truncate: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<gpui::observe::ObservedNode> {
+    let mut el = div().w(px(width)).text_size(px(14.0));
+    if truncate {
+        el = el.truncate();
+    }
+    let mut root = el.child(text.to_string()).into_any_element();
+    window.observe_begin();
+    root.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(width)),
+            AvailableSpace::MinContent,
+        ),
+        window,
+        cx,
+    );
+    window.observe_take()
+}
+
+#[cfg(feature = "gallery-observe")]
+fn verify_failover_text_observer_controls(window: &mut Window, cx: &mut App) -> Result<(), String> {
+    match assert_observed_no_failover_controls(
+        "synthetic-empty-observation",
+        &[],
+        &[ALLOWED_NO_AUTO_SWITCH_GUIDE],
+    ) {
+        Err(err) if err.contains("captured 0 nodes") => {}
+        other => {
+            return Err(format!(
+                "synthetic empty observation control: expected 0-node failure, got {other:?}"
+            ));
+        }
+    }
+
+    let synthetic_marker = "합성 관찰 마커 · 자동 전환";
+    let marker_nodes = observe_synthetic_text_element(synthetic_marker, 360.0, false, window, cx);
+    let marker_observed = marker_nodes.iter().any(|node| {
+        node.text.as_ref().is_some_and(|text| {
+            text.text.contains(synthetic_marker) && text.shown.contains(synthetic_marker)
+        })
+    });
+    if !marker_observed {
+        return Err(format!(
+            "synthetic failover marker: gallery-observe did not capture '{synthetic_marker}' (nodes={})",
+            marker_nodes.len()
+        ));
+    }
+    match assert_observed_no_failover_controls(
+        "synthetic-failover-marker",
+        &marker_nodes,
+        &[synthetic_marker],
+    ) {
+        Ok(()) => {
+            return Err(
+                "synthetic failover marker: forbidden text unexpectedly passed".to_string(),
+            );
+        }
+        Err(err) if err.contains("rendered forbidden failover text") => {}
+        Err(err) => {
+            return Err(format!(
+                "synthetic failover marker: unexpected rejection reason: {err}"
+            ));
+        }
+    }
+
+    for (label, sample) in [
+        (
+            "extra-forbidden",
+            format!("{ALLOWED_NO_AUTO_SWITCH_GUIDE} · 백업 계정"),
+        ),
+        (
+            "adjoining-suffix-ko",
+            format!("{ALLOWED_NO_AUTO_SWITCH_GUIDE}자동 전환"),
+        ),
+        (
+            "adjoining-prefix-ko",
+            format!("자동 전환{ALLOWED_NO_AUTO_SWITCH_GUIDE}"),
+        ),
+        (
+            "adjoining-prefix-en",
+            format!("failover{ALLOWED_NO_AUTO_SWITCH_GUIDE}"),
+        ),
+        (
+            "adjoining-suffix-en",
+            format!("{ALLOWED_NO_AUTO_SWITCH_GUIDE}failover"),
+        ),
+    ] {
+        let nodes = observe_synthetic_text_element(&sample, 520.0, false, window, cx);
+        let observed = nodes.iter().any(|node| {
+            node.text
+                .as_ref()
+                .is_some_and(|text| text.text.contains(&sample) && text.shown.contains(&sample))
+        });
+        if !observed {
+            return Err(format!(
+                "synthetic {label}: gallery-observe did not capture '{sample}' (nodes={})",
+                nodes.len()
+            ));
+        }
+        match assert_observed_no_failover_controls(
+            &format!("synthetic-{label}"),
+            &nodes,
+            &[sample.as_str()],
+        ) {
+            Ok(()) => {
+                return Err(format!(
+                    "synthetic {label}: forbidden text alongside allowed guide unexpectedly passed"
+                ));
+            }
+            Err(err) if err.contains("rendered forbidden failover text") => {}
+            Err(err) => {
+                return Err(format!(
+                    "synthetic {label}: unexpected rejection reason: {err}"
+                ));
+            }
+        }
+    }
+
+    let truncated_nodes =
+        observe_synthetic_text_element(ALLOWED_NO_AUTO_SWITCH_GUIDE, 64.0, true, window, cx);
+    let truncation_observed = truncated_nodes.iter().any(|node| {
+        node.text.as_ref().is_some_and(|text| {
+            text.text.contains(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+                && !text.shown.contains(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+        })
+    });
+    if !truncation_observed {
+        return Err(format!(
+            "synthetic truncated guide: gallery-observe did not capture truncated negative guide (nodes={})",
+            truncated_nodes.len()
+        ));
+    }
+    match assert_observed_no_failover_controls(
+        "synthetic-truncated-guide",
+        &truncated_nodes,
+        &[ALLOWED_NO_AUTO_SWITCH_GUIDE],
+    ) {
+        Ok(()) => {
+            return Err(
+                "synthetic truncated guide: truncated negative guide unexpectedly passed"
+                    .to_string(),
+            );
+        }
+        Err(err)
+            if err.contains("allowed negative guide truncated")
+                || err.contains("rendered forbidden failover text") => {}
+        Err(err) => {
+            return Err(format!(
+                "synthetic truncated guide: unexpected rejection reason: {err}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn measure_rendered_live_settings_pane(
+    pane: &gpui::Entity<SettingsPane>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let prev_state = pane.read_with(cx, |p, _| (p.theme_mode, p.active_tab));
+    let expected_models_cards = pane.read_with(cx, |p, _| {
+        if is_capability_available(p.capabilities.as_ref(), CapabilityId::SettingsUtilityModel) {
+            5
+        } else {
+            4
+        }
+    });
+    let expected_general_cards = 7usize;
+
+    let outcome = (|| -> Result<(), String> {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for tab in [SettingsTab::Models, SettingsTab::General] {
+                for width in [640.0_f32, 1020.0] {
+                    let probe_slot: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+                    let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> =
+                        Rc::new(RefCell::new(None));
+                    let outer_cap = Rc::clone(&outer_slot);
+
+                    let content = pane.update(cx, |p, cx| {
+                        p.theme_mode = mode;
+                        p.active_tab = tab;
+                        p.layout_probe = Some(Rc::clone(&probe_slot));
+                        p.render_pane_content(palette, true, true, cx)
+                    });
+                    let measured_content = div()
+                        .w_full()
+                        .max_w(px(crate::theme::settings_layout::CARD_MAX_WIDTH_PX))
+                        .min_w_0()
+                        .child(content);
+                    let mut root = div()
+                        .w(px(width))
+                        .px(px(crate::theme::space::S6U))
+                        .py(px(crate::theme::space::S6U))
+                        .flex()
+                        .justify_center()
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Some(first) = children.first().copied() {
+                                *outer_cap.borrow_mut() = Some(first);
+                            }
+                        })
+                        .child(measured_content)
+                        .into_any_element();
+                    #[cfg(feature = "gallery-observe")]
+                    window.observe_begin();
+                    root.prepaint_as_root(
+                        point(px(0.0), px(0.0)),
+                        size(
+                            AvailableSpace::Definite(px(width)),
+                            AvailableSpace::Definite(px(800.0)),
+                        ),
+                        window,
+                        cx,
+                    );
+                    #[cfg(feature = "gallery-observe")]
+                    let observed_nodes = window.observe_take();
+                    pane.update(cx, |p, _| {
+                        p.layout_probe = None;
+                    });
+
+                    let outer = outer_slot.borrow().ok_or_else(|| {
+                        format!("live settings pane missing root bounds {tab:?}/{mode:?}@{width}")
+                    })?;
+                    let root_left = f32::from(outer.left());
+                    let root_right = f32::from(outer.right());
+                    if f32::from(outer.size.width) <= 0.0 || f32::from(outer.size.height) <= 0.0 {
+                        return Err(format!(
+                            "live settings pane collapsed bounds {tab:?}/{mode:?}@{width}: {outer:?}"
+                        ));
+                    }
+
+                    let probed = probe_slot.borrow();
+                    if !probed.iter().any(|(tag, _)| tag == "settings-header[0]") {
+                        return Err(format!(
+                            "live settings pane missing settings-header[0] on {tab:?}/{mode:?}@{width}"
+                        ));
+                    }
+                    let body_cards_count = probed
+                        .iter()
+                        .filter(|(tag, _)| tag.starts_with("settings-body["))
+                        .count();
+                    if tab == SettingsTab::Models && body_cards_count != expected_models_cards {
+                        return Err(format!(
+                            "live settings pane Models expected {expected_models_cards} body cards, got {body_cards_count} at {mode:?}@{width}"
+                        ));
+                    }
+                    if tab == SettingsTab::General && body_cards_count != expected_general_cards {
+                        return Err(format!(
+                            "live settings pane General expected {expected_general_cards} body cards, got {body_cards_count} at {mode:?}@{width}"
+                        ));
+                    }
+                    if let Some((bad_tag, _)) = probed
+                        .iter()
+                        .find(|(tag, _)| is_forbidden_failover_probe_tag(tag))
+                    {
+                        return Err(format!(
+                            "live settings pane rendered forbidden failover probe '{bad_tag}' on {tab:?}/{mode:?}@{width}"
+                        ));
+                    }
+                    for (tag, pb) in probed.iter() {
+                        let pw = f32::from(pb.size.width);
+                        let ph = f32::from(pb.size.height);
+                        if pw <= 0.0 || ph <= 0.0 {
+                            return Err(format!(
+                                "live settings pane zero-size probe '{tag}' on {tab:?}/{mode:?}@{width}: {pw}x{ph}"
+                            ));
+                        }
+                        if f32::from(pb.left()) < root_left - 0.5
+                            || f32::from(pb.right()) > root_right + 0.5
+                        {
+                            return Err(format!(
+                                "live settings pane probe '{tag}' overflow on {tab:?}/{mode:?}@{width}"
+                            ));
+                        }
+                    }
+                    #[cfg(feature = "gallery-observe")]
+                    {
+                        let required_texts: &[&str] = match tab {
+                            SettingsTab::Models => &[
+                                "환경 및 상세 설정",
+                                "모바일 계정 전환 허용",
+                                "사용자 지정 모델",
+                            ],
+                            SettingsTab::General => &[
+                                "환경 및 상세 설정",
+                                "외관 · 언어",
+                                "후속 제안 · 세션 동작",
+                                "AgentFlow 데이터 폴더",
+                            ],
+                            _ => &["환경 및 상세 설정"],
+                        };
+                        assert_observed_no_failover_controls(
+                            &format!("live settings pane {tab:?}/{mode:?}@{width}"),
+                            &observed_nodes,
+                            required_texts,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    pane.update(cx, |p, _| {
+        p.layout_probe = None;
+        p.theme_mode = prev_state.0;
+        p.active_tab = prev_state.1;
+    });
+    outcome
 }
 
 fn measure_rendered_accounts_and_toast(
@@ -370,46 +1044,132 @@ fn measure_rendered_accounts_and_toast(
         return Err(format!("unexpected FailoverToast detail: {}", toast.detail));
     }
 
+    #[cfg(feature = "gallery-observe")]
+    verify_failover_text_observer_controls(window, cx)?;
+
+    let mut limit_accounts_state = accounts_state.clone();
+    let first_account = limit_accounts_state
+        .accounts
+        .first_mut()
+        .ok_or_else(|| "provider accounts limit state: missing account".to_string())?;
+    first_account.status.failure_class = Some("subscription_limit_exhausted".to_string());
+
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         let palette = ThemePalette::for_mode(mode);
-        for width in [380.0_f32, 760.0] {
-            let probe = Arc::new(Mutex::new(BTreeMap::new()));
-            let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
-            let outer_cap = Rc::clone(&outer_slot);
-            let card = render_provider_accounts_settings_observed(
-                accounts_state,
-                palette,
-                |_| {},
-                Some(Arc::clone(&probe)),
-            );
-            let mut root = div()
-                .w(px(width))
+        for (surface_prefix, state) in [
+            ("provider accounts", accounts_state),
+            ("provider accounts limit state", &limit_accounts_state),
+        ] {
+            for width in [380.0_f32, 760.0] {
+                let probe = Arc::new(Mutex::new(BTreeMap::new()));
+                let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+                let outer_cap = Rc::clone(&outer_slot);
+                let sections_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let sections_cap = Rc::clone(&sections_slot);
+                let card = render_provider_accounts_settings_observed(
+                    state,
+                    palette,
+                    |_| {},
+                    Some(Arc::clone(&probe)),
+                )
                 .on_children_prepainted(move |children, _, _| {
-                    if let Some(first) = children.first().copied() {
-                        *outer_cap.borrow_mut() = Some(first);
+                    *sections_cap.borrow_mut() = children;
+                });
+                let mut root = div()
+                    .w(px(width))
+                    .on_children_prepainted(move |children, _, _| {
+                        if let Some(first) = children.first().copied() {
+                            *outer_cap.borrow_mut() = Some(first);
+                        }
+                    })
+                    .child(card)
+                    .into_any_element();
+                #[cfg(feature = "gallery-observe")]
+                window.observe_begin();
+                root.prepaint_as_root(
+                    point(px(0.0), px(0.0)),
+                    size(
+                        AvailableSpace::Definite(px(width)),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                );
+                #[cfg(feature = "gallery-observe")]
+                let observed_nodes = window.observe_take();
+                let outer = outer_slot
+                    .borrow()
+                    .ok_or_else(|| format!("missing {surface_prefix} bounds {mode:?}@{width}"))?;
+                if f32::from(outer.size.width) <= 0.0
+                    || f32::from(outer.size.height) <= 0.0
+                    || f32::from(outer.right()) > width + 1.0
+                {
+                    return Err(format!(
+                        "{surface_prefix} bounds invalid at {mode:?}@{width}: {outer:?}"
+                    ));
+                }
+                let sections = sections_slot.borrow();
+                if sections.len() != 3 {
+                    return Err(format!(
+                        "{surface_prefix} expected 3 top-level sections at {mode:?}@{width}, got {}",
+                        sections.len()
+                    ));
+                }
+                for (ix, sb) in sections.iter().enumerate() {
+                    if f32::from(sb.size.width) <= 0.0
+                        || f32::from(sb.size.height) <= 0.0
+                        || f32::from(sb.right()) > f32::from(outer.right()) + 1.0
+                    {
+                        return Err(format!(
+                            "{surface_prefix} section #{ix} invalid at {mode:?}@{width}: {sb:?}"
+                        ));
                     }
-                })
-                .child(card)
-                .into_any_element();
-            root.prepaint_as_root(
-                point(px(0.0), px(0.0)),
-                size(
-                    AvailableSpace::Definite(px(width)),
-                    AvailableSpace::MinContent,
-                ),
-                window,
-                cx,
-            );
-            let outer = outer_slot
-                .borrow()
-                .ok_or_else(|| format!("missing provider accounts bounds {mode:?}@{width}"))?;
-            if f32::from(outer.size.width) <= 0.0
-                || f32::from(outer.size.height) <= 0.0
-                || f32::from(outer.right()) > width + 1.0
-            {
-                return Err(format!(
-                    "provider accounts bounds invalid at {mode:?}@{width}: {outer:?}"
-                ));
+                }
+                let probe_map = probe.lock().expect("provider accounts probe");
+                for required_key in [
+                    "accounts-card-first",
+                    "accounts-card-last",
+                    "acct-row-0-info",
+                    "acct-row-0-actions",
+                ] {
+                    let pb = probe_map.get(required_key).copied().ok_or_else(|| {
+                        format!(
+                            "missing {surface_prefix} probe key '{required_key}' at {mode:?}@{width}"
+                        )
+                    })?;
+                    if f32::from(pb.size.width) <= 0.0
+                        || f32::from(pb.size.height) <= 0.0
+                        || f32::from(pb.right()) > f32::from(outer.right()) + 1.0
+                    {
+                        return Err(format!(
+                            "invalid {surface_prefix} probe '{required_key}' at {mode:?}@{width}: {pb:?}"
+                        ));
+                    }
+                }
+                if probe_map.keys().any(|k| is_forbidden_failover_probe_tag(k)) {
+                    return Err(format!(
+                        "unexpected failover control probe key at {surface_prefix} {mode:?}@{width}: {:?}",
+                        probe_map.keys().collect::<Vec<_>>()
+                    ));
+                }
+                #[cfg(feature = "gallery-observe")]
+                {
+                    let mut required_texts = vec![
+                        "프로바이더 및 계정",
+                        "Claude Main",
+                        "Claude Backup",
+                        "Codex Main",
+                    ];
+                    if surface_prefix == "provider accounts limit state" {
+                        required_texts.push(ALLOWED_NO_AUTO_SWITCH_GUIDE);
+                    }
+                    assert_observed_no_failover_controls(
+                        &format!("{surface_prefix} {mode:?}@{width}"),
+                        &observed_nodes,
+                        &required_texts,
+                    )?;
+                }
             }
         }
 
@@ -471,64 +1231,87 @@ fn verify_account_failover_real_server_e2e(
     let runtime =
         Arc::new(tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?);
 
-    let (c1_id, c2_id, x1_id) = runtime.block_on(async {
-        let client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
-            .expect("DeskClient");
-        let health = DeskClient::probe_health(&base_url_1)
-            .await
-            .expect("probe_health");
-        assert!(health.ok, "af-desk-server health not ok: {health:?}");
+    let (c1_id, c2_id, x1_id) =
+        runtime.block_on(async {
+            let client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
+                .expect("DeskClient");
+            let health = DeskClient::probe_health(&base_url_1)
+                .await
+                .expect("probe_health");
+            assert!(health.ok, "af-desk-server health not ok: {health:?}");
 
-        let c1 = client
-            .create_provider_account(&CreateProviderAccountRequest {
-                provider_kind: "claude".to_string(),
-                label: Some("Claude Main".to_string()),
-                display_alias: None,
-                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-                profile_isolation: Some("isolated_dir".to_string()),
-                api_key: None,
-                endpoint_url: None,
-                default_model: None,
-                default_effort: None,
-            })
-            .await
-            .expect("create c1");
-        let c2 = client
-            .create_provider_account(&CreateProviderAccountRequest {
-                provider_kind: "claude".to_string(),
-                label: Some("Claude Backup".to_string()),
-                display_alias: None,
-                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-                profile_isolation: Some("isolated_dir".to_string()),
-                api_key: None,
-                endpoint_url: None,
-                default_model: None,
-                default_effort: None,
-            })
-            .await
-            .expect("create c2");
-        let x1 = client
-            .create_provider_account(&CreateProviderAccountRequest {
-                provider_kind: "codex".to_string(),
-                label: Some("Codex Main".to_string()),
-                display_alias: None,
-                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-                profile_isolation: Some("isolated_dir".to_string()),
-                api_key: None,
-                endpoint_url: None,
-                default_model: None,
-                default_effort: None,
-            })
-            .await
-            .expect("create x1");
+            let c1 = client
+                .create_provider_account(&CreateProviderAccountRequest {
+                    provider_kind: "claude".to_string(),
+                    label: Some("Claude Main".to_string()),
+                    display_alias: None,
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: Some("isolated_dir".to_string()),
+                    api_key: None,
+                    endpoint_url: None,
+                    default_model: None,
+                    default_effort: None,
+                })
+                .await
+                .expect("create c1");
+            let c2 = client
+                .create_provider_account(&CreateProviderAccountRequest {
+                    provider_kind: "claude".to_string(),
+                    label: Some("Claude Backup".to_string()),
+                    display_alias: None,
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: Some("isolated_dir".to_string()),
+                    api_key: None,
+                    endpoint_url: None,
+                    default_model: None,
+                    default_effort: None,
+                })
+                .await
+                .expect("create c2");
+            let x1 = client
+                .create_provider_account(&CreateProviderAccountRequest {
+                    provider_kind: "codex".to_string(),
+                    label: Some("Codex Main".to_string()),
+                    display_alias: None,
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: Some("isolated_dir".to_string()),
+                    api_key: None,
+                    endpoint_url: None,
+                    default_model: None,
+                    default_effort: None,
+                })
+                .await
+                .expect("create x1");
 
-        client
-            .patch_settings(&json!({ "providers": { "autoSwitchOnLimit": true } }))
-            .await
-            .expect("patch legacy autoSwitchOnLimit");
+            let legacy_resp = client
+                .patch_settings(&json!({ "providers": { "autoSwitchOnLimit": true } }))
+                .await
+                .map_err(|_| "legacy-global-patch: PATCH /api/settings failed".to_string())?;
+            assert_failover_json_disabled("legacy-global-patch", &legacy_resp)?;
+            if legacy_resp["providers"]["autoSwitchOnLimit"] != Value::Bool(false) {
+                return Err(
+                    "legacy-global-patch: expected autoSwitchOnLimit=false in response".to_string(),
+                );
+            }
+            let legacy_snap = client.get_snapshot().await.map_err(|_| {
+                "legacy-global-patch: post-write GET /api/snapshot failed".to_string()
+            })?;
+            assert_failover_json_disabled("legacy-global-patch", &legacy_snap.settings)?;
+            let legacy_doc = client.get_settings_document().await.map_err(|_| {
+                "legacy-global-patch: post-write GET /api/settings failed".to_string()
+            })?;
+            if legacy_doc.providers.auto_switch_on_limit {
+                return Err(
+                    "legacy-global-patch: GET /api/settings auto_switch_on_limit must be false"
+                        .to_string(),
+                );
+            }
 
-        (c1.account.id, c2.account.id, x1.account.id)
-    });
+            Ok::<_, String>((c1.account.id, c2.account.id, x1.account.id))
+        })?;
+
+    let check_client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
+        .expect("DeskClient");
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
@@ -558,241 +1341,508 @@ fn verify_account_failover_real_server_e2e(
         p
     });
     let mut accounts_state = ProviderAccountsViewState::default();
+    let mut pump = BackendPump::new(&ui_rx, &pane, &mut accounts_state);
 
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |p, a| {
-            a.accounts.iter().any(|item| item.account.id == c1_id)
-                && a.accounts.iter().any(|item| item.account.id == c2_id)
-                && a.accounts.iter().any(|item| item.account.id == x1_id)
-                && p.settings.providers.auto_switch_on_limit
-        },
-    )?;
-
+    pump.wait_until("initial-load", cx, Duration::from_secs(10), |_, a, c| {
+        c.snapshots >= 1
+            && c.settings_loads_ok >= 1
+            && c.provider_accounts_ok >= 1
+            && c.usage_limits_ok >= 1
+            && a.accounts.iter().any(|item| item.account.id == c1_id)
+            && a.accounts.iter().any(|item| item.account.id == c2_id)
+            && a.accounts.iter().any(|item| item.account.id == x1_id)
+    })?;
+    if pump.counters.settings_loads_err != 0 || pump.counters.provider_accounts_err != 0 {
+        return Err("initial-load: unexpected backend load error".to_string());
+    }
     pane.read_with(cx, |p, _| {
-        assert!(!p.account_failover.is_enabled("claude"));
-        assert!(!p.account_failover.is_enabled("codex"));
-        assert!(!p.account_failover.is_enabled("agy"));
-    });
-    assert!(
-        !accounts_state
-            .account_failover
-            .is_auto_switch_enabled("claude")
-    );
-    assert!(
-        !accounts_state
-            .account_failover
-            .is_auto_switch_enabled("codex")
-    );
-    assert!(
-        !accounts_state
-            .account_failover
-            .is_auto_switch_enabled("agy")
-    );
-
-    pane.update(cx, |p, cx| p.toggle_account_failover("codex", cx));
-    pump_backend_until(
-        &ui_rx,
+        if p.settings.mobile.allow_conversation_account_switch {
+            return Err(
+                "initial-load: mobile.allow_conversation_account_switch must default to false"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "initial-load",
         &pane,
-        &mut accounts_state,
+        pump.last_snapshot_settings.as_ref(),
         cx,
-        Duration::from_secs(10),
-        |p, a| {
-            p.account_failover.is_enabled("codex")
-                && a.account_failover.is_auto_switch_enabled("codex")
-        },
     )?;
+    assert_provider_actions_zero("initial-load", &pump.counters)?;
+    let initial_fresh_snap = fetch_fresh_snapshot(&runtime, &check_client, "initial-load")?;
+    assert_failover_json_disabled("initial-load", &initial_fresh_snap.settings)?;
 
-    pane.update(cx, |p, cx| p.toggle_account_failover("agy", cx));
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |p, a| {
-            p.account_failover.is_enabled("agy") && a.account_failover.is_auto_switch_enabled("agy")
-        },
-    )?;
+    let conn_gen = backend.connection_generation();
+    for (phase, provider, enable) in [
+        ("codex-enable-patch", "codex", true),
+        ("agy-enable-patch", "agy", true),
+        ("agy-disable-patch", "agy", false),
+    ] {
+        pump.drain(phase, cx)?;
+        pump.last_snapshot_settings = None;
+        let expected_ok = pump.counters.settings_patches_ok + 1;
+        let expected_err = pump.counters.settings_patches_err;
+        backend.patch_settings_document(
+            conn_gen,
+            legacy_failover_patch(provider, Some(enable), None),
+        );
+        pump.wait_until(phase, cx, Duration::from_secs(10), |_, _, c| {
+            c.settings_patches_ok >= expected_ok || c.settings_patches_err > expected_err
+        })?;
+        if pump.counters.settings_patches_err != expected_err {
+            return Err(format!("{phase}: PATCH /api/settings returned error"));
+        }
+        verify_fresh_post_write_and_reconcile_ui(
+            phase,
+            &runtime,
+            &check_client,
+            &backend,
+            &mut pump,
+            cx,
+        )?;
+    }
 
-    pane.update(cx, |p, cx| p.toggle_account_failover("agy", cx));
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |p, a| {
-            !p.account_failover.is_enabled("agy")
-                && !a.account_failover.is_auto_switch_enabled("agy")
-        },
-    )?;
-
-    assert!(
-        accounts_state
-            .append_backup_account("claude", &x1_id)
-            .is_none()
-    );
     runtime.block_on(async {
-        let check_client =
-            DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
-                .expect("DeskClient");
         let cross_provider_err = check_client
-            .patch_settings(&AccountFailoverSettings::patch_for_provider(
+            .patch_settings(&legacy_failover_patch(
                 "claude",
                 Some(true),
                 Some(std::slice::from_ref(&x1_id)),
             ))
             .await;
-        assert!(
-            cross_provider_err.is_err(),
-            "expected server to reject cross-provider backup account id"
-        );
-    });
-
-    let conn_gen = backend.connection_generation();
-    let added_1 = accounts_state
-        .append_backup_account("claude", &c2_id)
-        .ok_or_else(|| "append_backup_account c2 returned None".to_string())?;
-    let add_patch_1 =
-        AccountFailoverSettings::patch_for_provider("claude", Some(true), Some(&added_1));
-    let action = ProviderSettingsAction::PatchFailoverSettings(add_patch_1);
-    if let ProviderSettingsAction::PatchFailoverSettings(patch) = action {
-        backend.patch_provider_settings(conn_gen, patch);
-    }
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |p, a| {
-            p.account_failover.is_enabled("claude")
-                && a.account_failover.is_auto_switch_enabled("claude")
-                && a.account_failover.claude.backup_account_ids == vec![c2_id.clone()]
-        },
-    )?;
-
-    let added_2 = accounts_state
-        .append_backup_account("claude", &c1_id)
-        .ok_or_else(|| "append_backup_account c1 returned None".to_string())?;
-    assert_eq!(added_2, vec![c2_id.clone(), c1_id.clone()]);
-    backend.patch_provider_settings(
-        conn_gen,
-        AccountFailoverSettings::patch_for_provider("claude", None, Some(&added_2)),
-    );
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |_, a| a.account_failover.claude.backup_account_ids == vec![c2_id.clone(), c1_id.clone()],
-    )?;
-
-    let reordered = accounts_state
-        .move_backup_account("claude", 0, 1)
-        .ok_or_else(|| "move_backup_account returned None".to_string())?;
-    assert_eq!(reordered, vec![c1_id.clone(), c2_id.clone()]);
-    backend.patch_provider_settings(
-        conn_gen,
-        AccountFailoverSettings::patch_for_provider("claude", None, Some(&reordered)),
-    );
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone(), c2_id.clone()],
-    )?;
-
-    let removed_1 = accounts_state
-        .remove_backup_account("claude", 1)
-        .ok_or_else(|| "remove_backup_account returned None".to_string())?;
-    assert_eq!(removed_1, vec![c1_id.clone()]);
-    backend.patch_provider_settings(
-        conn_gen,
-        AccountFailoverSettings::patch_for_provider("claude", None, Some(&removed_1)),
-    );
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone()],
-    )?;
-
-    let re_added = accounts_state
-        .append_backup_account("claude", &c2_id)
-        .ok_or_else(|| "re-append c2 returned None".to_string())?;
-    assert_eq!(re_added, vec![c1_id.clone(), c2_id.clone()]);
-    backend.patch_provider_settings(
-        conn_gen,
-        AccountFailoverSettings::patch_for_provider("claude", None, Some(&re_added)),
-    );
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone(), c2_id.clone()],
-    )?;
-
-    measure_rendered_accounts_and_toast(&accounts_state, window, cx)?;
-
-    server_1.shutdown();
-    pane.update(cx, |p, cx| {
-        p.toggle_account_failover("agy", cx);
-        assert!(p.account_failover.is_enabled("agy"));
-    });
-    let rollback_deadline = Instant::now();
-    let mut saw_patch_err = false;
-    while rollback_deadline.elapsed() < Duration::from_secs(10) {
-        match ui_rx.try_recv() {
-            Ok(BackendMsg::SettingsDocumentLoaded {
-                from_patch: true,
-                result: Err(err),
-                ..
-            }) => {
-                pane.update(cx, |p, cx| {
-                    p.apply_settings_error(err, true, cx);
-                    assert!(
-                        !p.account_failover.is_enabled("agy"),
-                        "apply_settings_error must immediately roll back optimistic agy toggle"
-                    );
-                });
-                saw_patch_err = true;
-                break;
-            }
-            Ok(_) => {}
-            Err(async_channel::TryRecvError::Empty) => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(async_channel::TryRecvError::Closed) => {
-                return Err("backend ui_rx closed while awaiting patch rollback".to_string());
-            }
+        if cross_provider_err.is_ok() {
+            return Err(
+                "cross-provider-backup-reject: expected server to reject cross-provider backup account id"
+                    .to_string(),
+            );
         }
+        Ok::<_, String>(())
+    })?;
+    verify_fresh_post_write_and_reconcile_ui(
+        "cross-provider-backup-reject",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
+
+    pump.drain("claude-add-first-backup", cx)?;
+    pump.last_snapshot_settings = None;
+    let expected_ok = pump.counters.settings_patches_ok + 1;
+    let expected_err = pump.counters.settings_patches_err;
+    backend.patch_settings_document(
+        conn_gen,
+        legacy_failover_patch("claude", Some(true), Some(std::slice::from_ref(&c2_id))),
+    );
+    pump.wait_until(
+        "claude-add-first-backup",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| c.settings_patches_ok >= expected_ok || c.settings_patches_err > expected_err,
+    )?;
+    if pump.counters.settings_patches_err != expected_err {
+        return Err("claude-add-first-backup: PATCH /api/settings returned error".to_string());
     }
-    if !saw_patch_err {
-        return Err("timed out waiting for patch error rollback".to_string());
+    verify_fresh_post_write_and_reconcile_ui(
+        "claude-add-first-backup",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
+
+    for (phase, ids) in [
+        (
+            "claude-add-second-backup",
+            vec![c2_id.clone(), c1_id.clone()],
+        ),
+        ("claude-reorder-backup", vec![c1_id.clone(), c2_id.clone()]),
+        ("claude-remove-backup", vec![c1_id.clone()]),
+        ("claude-readd-backup", vec![c1_id.clone(), c2_id.clone()]),
+    ] {
+        let resp = runtime
+            .block_on(check_client.patch_settings(&legacy_failover_patch(
+                "claude",
+                Some(true),
+                Some(&ids),
+            )))
+            .map_err(|_| format!("{phase}: PATCH /api/settings failed"))?;
+        assert_failover_json_disabled(phase, &resp)?;
+        verify_fresh_post_write_and_reconcile_ui(
+            phase,
+            &runtime,
+            &check_client,
+            &backend,
+            &mut pump,
+            cx,
+        )?;
+    }
+
+    let combined_resp = runtime
+        .block_on(check_client.patch_settings(&json!({
+            "worktrees": { "afterDays": 14 },
+            "providers": {
+                "autoSwitchOnLimit": true,
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": [c1_id.clone(), c2_id.clone()]
+                    },
+                    "codex": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": [x1_id.clone()]
+                    }
+                }
+            }
+        })))
+        .map_err(|_| "legacy-combined-with-unrelated: PATCH /api/settings failed".to_string())?;
+    assert_failover_json_disabled("legacy-combined-with-unrelated", &combined_resp)?;
+    if combined_resp["worktrees"]["afterDays"] != json!(14) {
+        return Err(
+            "legacy-combined-with-unrelated: unrelated worktrees.afterDays not saved".to_string(),
+        );
+    }
+    let combined_snap = verify_fresh_post_write_and_reconcile_ui(
+        "legacy-combined-with-unrelated",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
+    if combined_snap.settings["worktrees"]["afterDays"] != json!(14) {
+        return Err(
+            "legacy-combined-with-unrelated: post-write GET missing worktrees.afterDays=14"
+                .to_string(),
+        );
     }
     pane.read_with(cx, |p, _| {
-        assert!(p.account_failover.is_enabled("claude"));
-        assert!(p.account_failover.is_enabled("codex"));
-        assert!(!p.account_failover.is_enabled("agy"));
+        if p.settings.worktrees.after_days != 14 {
+            return Err(
+                "legacy-combined-with-unrelated: reconciled pane worktrees.after_days != 14"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    })?;
+
+    let reordered = runtime
+        .block_on(check_client.reorder_provider_accounts(&[
+            c2_id.clone(),
+            c1_id.clone(),
+            x1_id.clone(),
+        ]))
+        .map_err(|_| "manual-account-reorder: POST reorder failed".to_string())?;
+    if reordered.first().map(|a| a.account.id.as_str()) != Some(c2_id.as_str()) {
+        return Err("manual-account-reorder: expected c2 first after reorder".to_string());
+    }
+    pump.drain("manual-account-reorder", cx)?;
+    let expected_accounts_ok = pump.counters.provider_accounts_ok + 1;
+    let expected_accounts_err = pump.counters.provider_accounts_err;
+    backend.refresh_provider_accounts();
+    pump.wait_until(
+        "manual-account-reorder",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| {
+            c.provider_accounts_ok >= expected_accounts_ok
+                || c.provider_accounts_err > expected_accounts_err
+        },
+    )?;
+    if pump.counters.provider_accounts_err != expected_accounts_err {
+        return Err("manual-account-reorder: GET /api/provider-accounts failed".to_string());
+    }
+    if pump
+        .accounts_state
+        .accounts
+        .first()
+        .map(|a| a.account.id.as_str())
+        != Some(c2_id.as_str())
+    {
+        return Err(
+            "manual-account-reorder: reconciled accounts_state missing c2 first".to_string(),
+        );
+    }
+    verify_fresh_post_write_and_reconcile_ui(
+        "manual-account-reorder",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
+
+    pump.drain("unrelated-mobile-setting-patch", cx)?;
+    pump.last_snapshot_settings = None;
+    let expected_patch_ok = pump.counters.settings_patches_ok + 1;
+    let expected_patch_err = pump.counters.settings_patches_err;
+    backend.patch_settings_document(
+        conn_gen,
+        json!({ "mobile": { "allowConversationAccountSwitch": true } }),
+    );
+    pump.wait_until(
+        "unrelated-mobile-setting-patch",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| {
+            c.settings_patches_ok >= expected_patch_ok
+                || c.settings_patches_err > expected_patch_err
+        },
+    )?;
+    if pump.counters.settings_patches_err != expected_patch_err {
+        return Err("unrelated-mobile-setting-patch: PATCH failed".to_string());
+    }
+    let mobile_snap = verify_fresh_post_write_and_reconcile_ui(
+        "unrelated-mobile-setting-patch",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
+    if mobile_snap.settings["worktrees"]["afterDays"] != json!(14) {
+        return Err(
+            "unrelated-mobile-setting-patch: post-write GET worktrees.afterDays != 14".to_string(),
+        );
+    }
+    if mobile_snap.settings["mobile"]["allowConversationAccountSwitch"] != Value::Bool(true) {
+        return Err(
+            "unrelated-mobile-setting-patch: post-write GET mobile.allowConversationAccountSwitch != true"
+                .to_string(),
+        );
+    }
+    pane.read_with(cx, |p, _| {
+        if p.settings.worktrees.after_days != 14 {
+            return Err("unrelated-mobile-setting-patch: worktrees.after_days != 14".to_string());
+        }
+        if !p.settings.mobile.allow_conversation_account_switch {
+            return Err(
+                "unrelated-mobile-setting-patch: mobile.allow_conversation_account_switch != true"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    })?;
+
+    measure_rendered_accounts_and_toast(pump.accounts_state, window, cx)?;
+    measure_rendered_live_settings_pane(&pane, window, cx)?;
+
+    pump.drain("offline-pre-shutdown-drain", cx)?;
+    let confirmed_compaction_before = pane.read_with(cx, |p, _| p.confirmed_compaction_threshold());
+    let compaction_input_before = pane.read_with(cx, |p, _| {
+        p.global_compaction_threshold_input.text().to_string()
     });
+    let optimistic_compaction_pct = if confirmed_compaction_before == Some(75) {
+        40
+    } else {
+        75
+    };
+    let ok_before_shutdown = pump.counters.settings_patches_ok;
+    let err_before_shutdown = pump.counters.settings_patches_err;
+    server_1.shutdown();
+
+    pane.update(cx, |p, cx| {
+        p.apply_global_compaction_threshold(optimistic_compaction_pct, cx);
+    });
+    pane.read_with(cx, |p, _| {
+        if p.settings.effective_auto_compact_threshold_percent() != Some(optimistic_compaction_pct)
+        {
+            return Err(format!(
+                "offline-pane-rollback: expected optimistic compaction threshold {optimistic_compaction_pct}, got {:?}",
+                p.settings.effective_auto_compact_threshold_percent()
+            ));
+        }
+        if p.confirmed_compaction_threshold() != confirmed_compaction_before {
+            return Err(format!(
+                "offline-pane-rollback: confirmed compaction mutated before ack: {:?}",
+                p.confirmed_compaction_threshold()
+            ));
+        }
+        if p.global_compaction_threshold_input.text()
+            != optimistic_compaction_pct.to_string().as_str()
+        {
+            return Err(format!(
+                "offline-pane-rollback: expected optimistic compaction input {optimistic_compaction_pct}, got {}",
+                p.global_compaction_threshold_input.text()
+            ));
+        }
+        Ok(())
+    })?;
+    pump.wait_until(
+        "offline-pane-rollback",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| {
+            c.settings_patches_err > err_before_shutdown
+                || c.settings_patches_ok > ok_before_shutdown
+        },
+    )?;
+    if pump.counters.settings_patches_ok != ok_before_shutdown {
+        return Err(
+            "offline-pane-rollback: unexpected successful settings patch after shutdown"
+                .to_string(),
+        );
+    }
+    if pump.counters.settings_patches_err != err_before_shutdown + 1 {
+        return Err("offline-pane-rollback: missing expected patch error".to_string());
+    }
+    pane.read_with(cx, |p, _| {
+        if p.settings.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
+            return Err(format!(
+                "offline-pane-rollback: compaction threshold did not roll back to {:?}, got {:?}",
+                confirmed_compaction_before,
+                p.settings.effective_auto_compact_threshold_percent()
+            ));
+        }
+        if p.confirmed_compaction_threshold() != confirmed_compaction_before {
+            return Err(format!(
+                "offline-pane-rollback: confirmed compaction mutated on failure: {:?}",
+                p.confirmed_compaction_threshold()
+            ));
+        }
+        if p.global_compaction_threshold_input.text() != compaction_input_before.as_str() {
+            return Err(format!(
+                "offline-pane-rollback: compaction input did not roll back to '{compaction_input_before}', got '{}'",
+                p.global_compaction_threshold_input.text()
+            ));
+        }
+        if p.settings.worktrees.after_days != 14 {
+            return Err(
+                "offline-pane-rollback: worktrees.after_days mutated on failure".to_string(),
+            );
+        }
+        if !p.settings.mobile.allow_conversation_account_switch {
+            return Err("offline-pane-rollback: mobile switch mutated on failure".to_string());
+        }
+        if !p
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, is_err)| *is_err && !msg.trim().is_empty())
+        {
+            return Err("offline-pane-rollback: expected error notice on pane".to_string());
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "offline-pane-rollback",
+        &pane,
+        pump.last_snapshot_settings.as_ref(),
+        cx,
+    )?;
+    assert_provider_actions_zero("offline-pane-rollback", &pump.counters)?;
+
+    pump.drain("offline-patch-error-pre", cx)?;
+    pane.update(cx, |p, _| {
+        p.notice = None;
+    });
+    pane.read_with(cx, |p, _| {
+        if p.notice.is_some() {
+            return Err("offline-patch-error: failed to clear prior error notice".to_string());
+        }
+        Ok(())
+    })?;
+
+    let ok_before_direct_offline = pump.counters.settings_patches_ok;
+    let err_before_direct_offline = pump.counters.settings_patches_err;
+    backend.patch_settings_document(conn_gen, json!({ "worktrees": { "afterDays": 21 } }));
+    pump.wait_until(
+        "offline-patch-error",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| {
+            c.settings_patches_err > err_before_direct_offline
+                || c.settings_patches_ok > ok_before_direct_offline
+        },
+    )?;
+    if pump.counters.settings_patches_ok != ok_before_direct_offline {
+        return Err(
+            "offline-patch-error: unexpected successful settings patch after shutdown".to_string(),
+        );
+    }
+    if pump.counters.settings_patches_err != err_before_direct_offline + 1 {
+        return Err("offline-patch-error: missing expected patch error".to_string());
+    }
+    pane.read_with(cx, |p, _| {
+        if p.settings.worktrees.after_days != 14 {
+            return Err("offline-patch-error: worktrees.after_days mutated on failure".to_string());
+        }
+        if !p.settings.mobile.allow_conversation_account_switch {
+            return Err("offline-patch-error: mobile switch mutated on failure".to_string());
+        }
+        if p.settings.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
+            return Err("offline-patch-error: compaction threshold mutated on failure".to_string());
+        }
+        if !p
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, is_err)| *is_err && !msg.trim().is_empty())
+        {
+            return Err("offline-patch-error: expected fresh error notice on pane".to_string());
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "offline-patch-error",
+        &pane,
+        pump.last_snapshot_settings.as_ref(),
+        cx,
+    )?;
+    assert_provider_actions_zero("offline-patch-error", &pump.counters)?;
 
     drop(backend);
 
     let (base_url_2, mut server_2) =
         start_isolated_desk_server(&root, &data_dir, &fake_host_home, token);
+    let client_2_check = DeskClient::new(DeskConfig::new(&base_url_2, token).expect("DeskConfig"))
+        .expect("DeskClient");
+    runtime.block_on(async {
+        let snap_2 = client_2_check
+            .get_snapshot()
+            .await
+            .map_err(|_| "restart-api-check: GET /api/snapshot failed".to_string())?;
+        assert_failover_json_disabled("restart-api-check", &snap_2.settings)?;
+        let doc_2 = client_2_check
+            .get_settings_document()
+            .await
+            .map_err(|_| "restart-api-check: GET /api/settings failed".to_string())?;
+        if doc_2.providers.auto_switch_on_limit {
+            return Err("restart-api-check: auto_switch_on_limit must be false".to_string());
+        }
+        if doc_2.worktrees.after_days != 14 {
+            return Err("restart-api-check: worktrees.after_days not persisted".to_string());
+        }
+        if !doc_2.mobile.allow_conversation_account_switch {
+            return Err(
+                "restart-api-check: mobile.allow_conversation_account_switch not persisted"
+                    .to_string(),
+            );
+        }
+        if doc_2.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
+            return Err(format!(
+                "restart-api-check: offline compaction threshold unexpectedly persisted: {:?}",
+                doc_2.effective_auto_compact_threshold_percent()
+            ));
+        }
+        let accounts_2 = client_2_check
+            .list_provider_accounts()
+            .await
+            .map_err(|_| "restart-api-check: GET /api/provider-accounts failed".to_string())?;
+        if accounts_2.accounts.len() != 3 {
+            return Err(format!(
+                "restart-api-check: expected 3 accounts after restart, got {}",
+                accounts_2.accounts.len()
+            ));
+        }
+        if accounts_2.accounts.first().map(|a| a.account.id.as_str()) != Some(c2_id.as_str()) {
+            return Err("restart-api-check: expected c2 first after restart".to_string());
+        }
+        Ok::<_, String>(())
+    })?;
+
     let (ui_tx_2, ui_rx_2) = async_channel::unbounded();
     let backend_2 = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx_2));
     let client_2 = DeskClient::new(DeskConfig::new(&base_url_2, token).expect("DeskConfig"))
@@ -805,30 +1855,56 @@ fn verify_account_failover_real_server_e2e(
     let pane_2 =
         cx.new(|cx| SettingsPane::new(cx, factory_stop_2, SettingsPaneCallbacks::default()));
     let mut accounts_state_2 = ProviderAccountsViewState::default();
+    let mut pump_2 = BackendPump::new(&ui_rx_2, &pane_2, &mut accounts_state_2);
 
-    pump_backend_until(
-        &ui_rx_2,
+    pump_2.wait_until("restart-reload", cx, Duration::from_secs(10), |_, a, c| {
+        c.snapshots >= 1
+            && c.settings_loads_ok >= 1
+            && c.provider_accounts_ok >= 1
+            && a.accounts.len() == 3
+    })?;
+    if pump_2.counters.settings_loads_err != 0 || pump_2.counters.provider_accounts_err != 0 {
+        return Err("restart-reload: unexpected backend load error".to_string());
+    }
+    pane_2.read_with(cx, |p, _| {
+        if p.settings.worktrees.after_days != 14 {
+            return Err("restart-reload: pane_2 worktrees.after_days != 14".to_string());
+        }
+        if !p.settings.mobile.allow_conversation_account_switch {
+            return Err(
+                "restart-reload: pane_2 mobile.allow_conversation_account_switch != true"
+                    .to_string(),
+            );
+        }
+        if p.settings.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
+            return Err(
+                "restart-reload: pane_2 compaction threshold unexpectedly mutated".to_string(),
+            );
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "restart-reload",
         &pane_2,
-        &mut accounts_state_2,
+        pump_2.last_snapshot_settings.as_ref(),
         cx,
-        Duration::from_secs(10),
-        |p, a| {
-            p.account_failover.is_enabled("claude")
-                && p.account_failover.is_enabled("codex")
-                && !p.account_failover.is_enabled("agy")
-                && a.account_failover.is_auto_switch_enabled("claude")
-                && a.account_failover.is_auto_switch_enabled("codex")
-                && !a.account_failover.is_auto_switch_enabled("agy")
-                && a.account_failover.claude.backup_account_ids
-                    == vec![c1_id.clone(), c2_id.clone()]
-                && a.accounts.len() == 3
-        },
     )?;
+    assert_provider_actions_zero("restart-reload", &pump_2.counters)?;
+    verify_fresh_post_write_and_reconcile_ui(
+        "restart-reload",
+        &runtime,
+        &client_2_check,
+        &backend_2,
+        &mut pump_2,
+        cx,
+    )?;
+    measure_rendered_accounts_and_toast(pump_2.accounts_state, window, cx)?;
+    measure_rendered_live_settings_pane(&pane_2, window, cx)?;
 
     drop(backend_2);
     server_2.shutdown();
     println!(
-        "account_failover_real_server_e2e: PASSED persisted claude=[{c1_id},{c2_id}] codex=true agy=false"
+        "account_failover_real_server_e2e: PASSED effective_auto_switch=false backup_ids=[] worktrees.afterDays=14 mobile.allowConversationAccountSwitch=true accounts=3"
     );
     Ok(())
 }
@@ -1354,6 +2430,12 @@ impl Render for ProbeRoot {
 }
 
 pub fn run() {
+    if !cfg!(feature = "gallery-observe") {
+        eprintln!(
+            "FAIL: settings_pane_layout requires --features gallery-observe to verify rendered UI; build on Mac with: python3 tools/dev-check.py --force gpui -p desk-gpui --test settings_pane_layout --no-run"
+        );
+        std::process::exit(1);
+    }
     Application::new().run(move |cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         if let Err(err) = cx.open_window(

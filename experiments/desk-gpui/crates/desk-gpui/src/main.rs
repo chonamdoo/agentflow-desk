@@ -21207,9 +21207,6 @@ impl DeskApp {
                         ProviderSettingsAction::DismissLoginCommand => {
                             backend.dismiss_account_login_command(view_generation);
                         }
-                        ProviderSettingsAction::PatchFailoverSettings(patch) => {
-                            backend.patch_provider_settings(view_generation, patch);
-                        }
                         ProviderSettingsAction::TriggerProviderCliUpdate(id) => {
                             backend.trigger_provider_cli_update(view_generation, id);
                         }

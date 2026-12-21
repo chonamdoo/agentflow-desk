@@ -18,8 +18,7 @@ use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*,
     px, rgb, rgba,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
@@ -531,7 +530,6 @@ pub enum ProviderSettingsAction {
         account_id: Option<String>,
     },
     DismissLoginCommand,
-    PatchFailoverSettings(Value),
     TriggerProviderCliUpdate(String),
     ReinstallAfRoot {
         provider_id: String,
@@ -544,129 +542,6 @@ pub enum ProviderSettingsAction {
         provider_id: String,
         enabled: bool,
     },
-}
-
-pub const ACCOUNT_FAILOVER_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
-pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderAccountFailoverPolicy {
-    #[serde(default)]
-    pub auto_switch_on_limit: bool,
-    #[serde(default)]
-    pub backup_account_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountFailoverSettings {
-    #[serde(default)]
-    pub claude: ProviderAccountFailoverPolicy,
-    #[serde(default)]
-    pub codex: ProviderAccountFailoverPolicy,
-    #[serde(default)]
-    pub agy: ProviderAccountFailoverPolicy,
-}
-
-fn normalize_failover_provider_id(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "claude-code" => "claude".to_string(),
-        "antigravity" => "agy".to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn normalize_failover_provider(registry: &ProviderRegistry, raw: &str) -> String {
-    normalize_failover_provider_id(&registry.normalize_or_raw(raw))
-}
-
-fn dedup_trimmed_backup_ids(values: &[Value]) -> Vec<String> {
-    let mut out = Vec::with_capacity(values.len().min(ACCOUNT_FAILOVER_MAX_BACKUPS));
-    for id in values
-        .iter()
-        .filter_map(|v| v.as_str().map(str::trim))
-        .filter(|s| !s.is_empty())
-    {
-        if !out.iter().any(|existing| existing == id) {
-            out.push(id.to_string());
-            if out.len() >= ACCOUNT_FAILOVER_MAX_BACKUPS {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn read_provider_failover_policy(
-    section: Option<&serde_json::Map<String, Value>>,
-    provider: &str,
-) -> ProviderAccountFailoverPolicy {
-    let entry = section
-        .and_then(|map| map.get(provider))
-        .and_then(Value::as_object);
-    ProviderAccountFailoverPolicy {
-        auto_switch_on_limit: entry
-            .and_then(|obj| obj.get("autoSwitchOnLimit"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        backup_account_ids: entry
-            .and_then(|obj| obj.get("backupAccountIds"))
-            .and_then(Value::as_array)
-            .map(|arr| dedup_trimmed_backup_ids(arr))
-            .unwrap_or_default(),
-    }
-}
-
-impl AccountFailoverSettings {
-    pub fn from_settings_value(settings: &Value) -> Self {
-        let section = settings
-            .get("providers")
-            .and_then(Value::as_object)
-            .and_then(|providers| providers.get("accountFailover"))
-            .and_then(Value::as_object);
-        Self {
-            claude: read_provider_failover_policy(section, "claude"),
-            codex: read_provider_failover_policy(section, "codex"),
-            agy: read_provider_failover_policy(section, "agy"),
-        }
-    }
-
-    pub fn policy_for(&self, provider: &str) -> Option<&ProviderAccountFailoverPolicy> {
-        match normalize_failover_provider_id(provider).as_str() {
-            "claude" => Some(&self.claude),
-            "codex" => Some(&self.codex),
-            "agy" => Some(&self.agy),
-            _ => None,
-        }
-    }
-
-    pub fn is_auto_switch_enabled(&self, provider: &str) -> bool {
-        self.policy_for(provider)
-            .is_some_and(|policy| policy.auto_switch_on_limit)
-    }
-
-    pub fn patch_for_provider(
-        provider: &str,
-        auto_switch_on_limit: Option<bool>,
-        backup_account_ids: Option<&[String]>,
-    ) -> Value {
-        let canonical = normalize_failover_provider_id(provider);
-        let mut entry = serde_json::Map::new();
-        if let Some(enabled) = auto_switch_on_limit {
-            entry.insert("autoSwitchOnLimit".to_string(), Value::Bool(enabled));
-        }
-        if let Some(ids) = backup_account_ids {
-            entry.insert("backupAccountIds".to_string(), json!(ids));
-        }
-        json!({
-            "providers": {
-                "accountFailover": {
-                    canonical: Value::Object(entry)
-                }
-            }
-        })
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -683,7 +558,6 @@ pub struct ProviderAccountsViewState {
     pub usage_refresh_at: Option<Instant>,
     pub usage_failed: bool,
     pub account_list_loaded: Option<bool>,
-    pub account_failover: AccountFailoverSettings,
     pub busy: bool,
     pub error_message: Option<String>,
     pub probing_account_id: Option<String>,
@@ -725,7 +599,6 @@ impl Default for ProviderAccountsViewState {
             usage_refresh_at: None,
             usage_failed: false,
             account_list_loaded: None,
-            account_failover: AccountFailoverSettings::default(),
             busy: false,
             error_message: None,
             probing_account_id: None,
@@ -904,7 +777,6 @@ impl ProviderAccountsViewState {
 
     pub fn sync_from_settings(&mut self, settings: &Value) {
         self.disabled_providers = extract_disabled_providers_from_settings(settings);
-        self.account_failover = AccountFailoverSettings::from_settings_value(settings);
         self.cli_auto_update_settings = settings
             .get("providers")
             .and_then(|p| p.get("cliAutoUpdate"))
@@ -1059,182 +931,6 @@ impl ProviderAccountsViewState {
             }
         }
         rows
-    }
-
-    pub fn eligible_failover_accounts(&self, provider: &str) -> Vec<&ProviderAccountWithStatus> {
-        let target = normalize_failover_provider(&self.registry, provider);
-        if !ACCOUNT_FAILOVER_PROVIDERS.contains(&target.as_str())
-            || self.is_provider_disabled(&target)
-        {
-            return Vec::new();
-        }
-        let mut items: Vec<&ProviderAccountWithStatus> = self
-            .accounts
-            .iter()
-            .filter(|item| {
-                item.account.enabled
-                    && item.account.archived_at.is_none()
-                    && item.account.auth_mode == ProviderAccountAuthMode::SubscriptionCli
-                    && normalize_failover_provider(&self.registry, &item.account.provider_kind)
-                        == target
-                    && !matches!(
-                        item.status.auth_state,
-                        AccountAuthState::NotConnected
-                            | AccountAuthState::NeedsLogin
-                            | AccountAuthState::MissingKey
-                            | AccountAuthState::Error
-                    )
-            })
-            .collect();
-        items.sort_by(|a, b| {
-            a.account
-                .priority
-                .cmp(&b.account.priority)
-                .then_with(|| a.account.id.cmp(&b.account.id))
-        });
-        items
-    }
-
-    pub fn backup_accounts_for_provider(
-        &self,
-        provider: &str,
-    ) -> Vec<(String, Option<&ProviderAccountWithStatus>)> {
-        let target = normalize_failover_provider(&self.registry, provider);
-        let Some(policy) = self.account_failover.policy_for(&target) else {
-            return Vec::new();
-        };
-        policy
-            .backup_account_ids
-            .iter()
-            .map(|id| {
-                let found = self.accounts.iter().find(|item| {
-                    item.account.id == *id
-                        && item.account.archived_at.is_none()
-                        && normalize_failover_provider(&self.registry, &item.account.provider_kind)
-                            == target
-                });
-                (id.clone(), found)
-            })
-            .collect()
-    }
-
-    fn account_quota_summary(
-        &self,
-        item: &ProviderAccountWithStatus,
-        quota_windows: &AccountWindows<'_>,
-        now: i64,
-    ) -> (Option<u8>, bool) {
-        let target_provider =
-            normalize_failover_provider(&self.registry, &item.account.provider_kind);
-        let mut matched: Vec<&RateLimitWindow> = Vec::new();
-        for ((prov, acct_id), list) in quota_windows {
-            if acct_id.as_ref() == item.account.id
-                && normalize_failover_provider(&self.registry, prov) == target_provider
-            {
-                matched.extend(list.iter().copied());
-            }
-        }
-        let has_matched_windows = !matched.is_empty();
-        let mut min_rem: Option<u8> = None;
-        let mut is_limited = false;
-        for w in matched {
-            if window_expired(w, now) {
-                continue;
-            }
-            let (rem, _, tone) = quota_reading(
-                if w.stale { "stale" } else { &w.status },
-                w.used_percent,
-                false,
-                80.0,
-            );
-            if tone == StatusTone::Failed {
-                is_limited = true;
-            }
-            if let Some(r) = rem {
-                min_rem = Some(min_rem.map_or(r, |cur| cur.min(r)));
-            }
-        }
-        let snap_status = item.status.quota_snapshot.status.trim();
-        let snap_stale_or_expired = snap_status.eq_ignore_ascii_case("stale")
-            || snap_status.eq_ignore_ascii_case("expired")
-            || quota_reset_passed(item.status.quota_snapshot.resets_at.as_deref(), now);
-        if !has_matched_windows && !snap_stale_or_expired {
-            if let Some(worst) = item.status.quota_snapshot.worst_remaining_percent
-                && worst.is_finite()
-            {
-                min_rem = Some(worst.round().clamp(0.0, 100.0) as u8);
-            }
-            if snap_status.eq_ignore_ascii_case("limited") {
-                is_limited = true;
-            }
-        }
-        (min_rem, is_limited)
-    }
-
-    fn account_quota_badge(
-        &self,
-        item: Option<&ProviderAccountWithStatus>,
-        quota_windows: &AccountWindows<'_>,
-        now: i64,
-    ) -> Option<(String, StatusTone)> {
-        if self.is_b_off {
-            return None;
-        }
-        let Some(acct) = item else {
-            return Some(("잔여량 미확인".to_string(), StatusTone::Idle));
-        };
-        let (rem, is_limited) = self.account_quota_summary(acct, quota_windows, now);
-        if is_limited {
-            Some(("한도 도달".to_string(), StatusTone::Failed))
-        } else if let Some(pct) = rem {
-            let tone = if pct <= 20 {
-                StatusTone::Needs
-            } else {
-                StatusTone::Idle
-            };
-            Some((format!("잔여 {pct}%"), tone))
-        } else {
-            Some(("잔여량 미확인".to_string(), StatusTone::Idle))
-        }
-    }
-
-    pub fn available_backup_candidates(&self, provider: &str) -> Vec<&ProviderAccountWithStatus> {
-        self.available_backup_candidates_at(provider, chrono::Utc::now().timestamp())
-    }
-
-    fn available_backup_candidates_at(
-        &self,
-        provider: &str,
-        now: i64,
-    ) -> Vec<&ProviderAccountWithStatus> {
-        let target = normalize_failover_provider(&self.registry, provider);
-        let existing: HashSet<&str> = self
-            .account_failover
-            .policy_for(&target)
-            .map(|p| p.backup_account_ids.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        let mut candidates: Vec<&ProviderAccountWithStatus> = self
-            .eligible_failover_accounts(&target)
-            .into_iter()
-            .filter(|item| !existing.contains(item.account.id.as_str()))
-            .collect();
-        if !self.is_b_off {
-            let quota_windows = self.account_windows(now);
-            candidates.sort_by(|a, b| {
-                let (a_rem, a_lim) = self.account_quota_summary(a, &quota_windows, now);
-                let (b_rem, b_lim) = self.account_quota_summary(b, &quota_windows, now);
-                a_lim
-                    .cmp(&b_lim)
-                    .then_with(|| {
-                        let a_score = a_rem.map(i16::from).unwrap_or(-1);
-                        let b_score = b_rem.map(i16::from).unwrap_or(-1);
-                        b_score.cmp(&a_score)
-                    })
-                    .then_with(|| a.account.priority.cmp(&b.account.priority))
-                    .then_with(|| a.account.id.cmp(&b.account.id))
-            });
-        }
-        candidates
     }
 
     pub fn active_account_ids_by_provider(&self) -> HashMap<String, String> {
@@ -1632,54 +1328,6 @@ impl ProviderAccountsViewState {
         let mut ids: Vec<String> = self.accounts.iter().map(|a| a.account.id.clone()).collect();
         ids.swap(index, target as usize);
         Some(ids)
-    }
-
-    pub fn append_backup_account(&self, provider: &str, account_id: &str) -> Option<Vec<String>> {
-        let target = normalize_failover_provider(&self.registry, provider);
-        let policy = self.account_failover.policy_for(&target)?;
-        if policy.backup_account_ids.len() >= ACCOUNT_FAILOVER_MAX_BACKUPS
-            || policy.backup_account_ids.iter().any(|id| id == account_id)
-        {
-            return None;
-        }
-        let _ = self
-            .eligible_failover_accounts(&target)
-            .into_iter()
-            .find(|c| c.account.id == account_id)?;
-        let mut next = policy.backup_account_ids.clone();
-        next.push(account_id.to_string());
-        Some(next)
-    }
-
-    pub fn move_backup_account(
-        &self,
-        provider: &str,
-        index: usize,
-        delta: isize,
-    ) -> Option<Vec<String>> {
-        let target = normalize_failover_provider(&self.registry, provider);
-        let policy = self.account_failover.policy_for(&target)?;
-        let dest = index as isize + delta;
-        if index >= policy.backup_account_ids.len()
-            || dest < 0
-            || (dest as usize) >= policy.backup_account_ids.len()
-        {
-            return None;
-        }
-        let mut next = policy.backup_account_ids.clone();
-        next.swap(index, dest as usize);
-        Some(next)
-    }
-
-    pub fn remove_backup_account(&self, provider: &str, index: usize) -> Option<Vec<String>> {
-        let target = normalize_failover_provider(&self.registry, provider);
-        let policy = self.account_failover.policy_for(&target)?;
-        if index >= policy.backup_account_ids.len() {
-            return None;
-        }
-        let mut next = policy.backup_account_ids.clone();
-        next.remove(index);
-        Some(next)
     }
 }
 
@@ -3352,6 +3000,7 @@ mod tests {
         AccountQuotaSnapshot, HostCompatibility, ProfileIsolation, ProviderAccount,
         ProviderAccountStatus,
     };
+    use serde_json::json;
 
     use super::*;
 
@@ -3696,8 +3345,8 @@ mod tests {
     }
 
     #[test]
-    fn separates_per_account_status_bar_meters_and_filters_chain_candidates() {
-        let mut state = ProviderAccountsViewState {
+    fn separates_per_account_status_bar_meters_and_tracks_active_accounts_and_reorder() {
+        let state = ProviderAccountsViewState {
             registry: sample_accounts_test_registry(),
             accounts: vec![
                 mk_acct("a1", "claude", "Claude 개인", AccountAuthState::Ready, true),
@@ -3767,25 +3416,18 @@ mod tests {
         assert!(!meters[2].is_warning);
         assert!(!meters[2].is_limited);
 
-        let claude_eligible: Vec<&str> = state
-            .eligible_failover_accounts("claude")
-            .into_iter()
-            .map(|c| c.account.id.as_str())
-            .collect();
-        assert_eq!(claude_eligible, vec!["a1"]);
-        let codex_eligible: Vec<&str> = state
-            .eligible_failover_accounts("codex")
-            .into_iter()
-            .map(|c| c.account.id.as_str())
-            .collect();
-        assert_eq!(codex_eligible, vec!["a3"]);
-        assert!(state.eligible_failover_accounts("agy").is_empty());
+        let active = state.active_account_ids_by_provider();
+        assert_eq!(active.get("claude").map(String::as_str), Some("a1"));
+        assert_eq!(active.get("codex").map(String::as_str), Some("a3"));
+        assert!(!active.contains_key("agy"));
+        assert!(state.is_active_account("a1"));
+        assert!(!state.is_active_account("a2"));
+        assert!(!state.is_active_account("a4"));
 
-        let next = state.append_backup_account("claude", "a1").unwrap();
-        state.account_failover.claude.backup_account_ids = next;
-        assert!(state.append_backup_account("claude", "a1").is_none());
-        let removed = state.remove_backup_account("claude", 0).unwrap();
-        assert!(removed.is_empty());
+        let reordered = state.reorder_accounts_ids(0, 1).unwrap();
+        assert_eq!(reordered, vec!["a2", "a1", "a3", "a4"]);
+        assert!(state.reorder_accounts_ids(0, -1).is_none());
+        assert!(state.reorder_accounts_ids(3, 1).is_none());
     }
 
     #[test]
@@ -3977,20 +3619,19 @@ mod tests {
         assert_eq!(single_meters.len(), 1);
         assert_eq!(single_meters[0].label, "Claude (기본)");
 
-        let claude_eligible: Vec<&str> = state
-            .eligible_failover_accounts("claude")
-            .into_iter()
-            .map(|c| c.account.id.as_str())
-            .collect();
-        assert_eq!(claude_eligible, vec!["default:claude"]);
-        let codex_eligible: Vec<&str> = state
-            .eligible_failover_accounts("codex")
-            .into_iter()
-            .map(|c| c.account.id.as_str())
-            .collect();
-        assert_eq!(codex_eligible, vec!["default:codex"]);
-        assert!(state.eligible_failover_accounts("agy").is_empty());
-        assert!(state.eligible_failover_accounts("grok").is_empty());
+        let active = state.active_account_ids_by_provider();
+        assert_eq!(
+            active.get("claude").map(String::as_str),
+            Some("default:claude")
+        );
+        assert_eq!(
+            active.get("codex").map(String::as_str),
+            Some("default:codex")
+        );
+        assert!(!active.contains_key("agy"));
+        assert!(!active.contains_key("gemini"));
+        assert!(!active.contains_key("cursor"));
+        assert!(!active.contains_key("grok"));
 
         assert_eq!(
             auth_state_badge(AccountAuthState::NotConnected),
@@ -4087,17 +3728,19 @@ mod tests {
         assert!(rows[3].is_disabled);
         assert!(!rows[3].can_toggle);
 
-        let codex_eligible: Vec<&str> = state
-            .eligible_failover_accounts("codex")
+        let active = state.active_account_ids_by_provider();
+        assert_eq!(active.get("codex").map(String::as_str), Some("a-codex"));
+        assert!(!active.contains_key("claude"));
+        let meter_ids: Vec<String> = state
+            .status_bar_meters()
             .into_iter()
-            .map(|c| c.account.id.as_str())
+            .map(|m| m.account_key)
             .collect();
-        assert_eq!(codex_eligible, vec!["a-codex"]);
-        assert!(state.eligible_failover_accounts("claude").is_empty());
+        assert_eq!(meter_ids, vec!["a-codex"]);
     }
 
     #[test]
-    fn account_failover_syncs_live_contract_isolates_legacy_and_respects_b_off() {
+    fn settings_sync_ignores_legacy_failover_keys_and_preserves_per_account_quota_rendering() {
         let mut state = ProviderAccountsViewState {
             registry: test_registry(),
             accounts: vec![
@@ -4147,105 +3790,76 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(!state.account_failover.is_auto_switch_enabled("claude"));
-        assert!(!state.account_failover.is_auto_switch_enabled("codex"));
-        assert!(!state.account_failover.is_auto_switch_enabled("agy"));
-
         state.sync_from_settings(&json!({
             "providers": {
+                "disabled": ["agy"],
                 "autoSwitchOnLimit": true,
                 "returnOnReset": true,
                 "autoFailoverScopes": { "roles": true, "bots": true, "sessions": true, "afPreStart": true },
-                "failoverChain": [{ "provider": "claude", "model": "sonnet", "accountId": "c1" }]
-            }
-        }));
-        assert!(!state.account_failover.is_auto_switch_enabled("claude"));
-        assert!(state.account_failover.claude.backup_account_ids.is_empty());
-
-        state.sync_from_settings(&json!({
-            "providers": {
+                "failoverChain": [{ "provider": "claude", "model": "sonnet", "accountId": "c1" }],
                 "accountFailover": {
                     "claude": {
                         "autoSwitchOnLimit": true,
                         "backupAccountIds": [" c2 ", "c3", "c2", ""]
                     },
                     "codex": {
-                        "autoSwitchOnLimit": false,
+                        "autoSwitchOnLimit": true,
                         "backupAccountIds": ["x1"]
                     }
+                },
+                "cliAutoUpdate": {
+                    "claude": { "enabled": true }
                 }
             }
         }));
-        assert!(state.account_failover.is_auto_switch_enabled("claude"));
-        assert!(!state.account_failover.is_auto_switch_enabled("codex"));
-        assert!(!state.account_failover.is_auto_switch_enabled("agy"));
+        assert!(state.is_provider_disabled("agy"));
+        assert!(!state.is_provider_disabled("claude"));
+        assert!(!state.is_provider_disabled("codex"));
+        assert_eq!(state.cli_auto_update_settings.get("claude"), Some(&true));
         assert_eq!(
-            state.account_failover.claude.backup_account_ids,
-            vec!["c2", "c3"]
+            state.reorder_accounts_ids(0, 1),
+            Some(vec![
+                "c2".to_string(),
+                "c1".to_string(),
+                "c3".to_string(),
+                "x1".to_string(),
+            ])
         );
 
-        let swapped = state.move_backup_account("claude", 0, 1).unwrap();
-        assert_eq!(swapped, vec!["c3", "c2"]);
-        let patch =
-            AccountFailoverSettings::patch_for_provider("claude-code", Some(false), Some(&swapped));
-        assert_eq!(
-            patch,
-            json!({
-                "providers": {
-                    "accountFailover": {
-                        "claude": {
-                            "autoSwitchOnLimit": false,
-                            "backupAccountIds": ["c3", "c2"]
-                        }
-                    }
-                }
-            })
-        );
-        assert_eq!(
-            AccountFailoverSettings::patch_for_provider("antigravity", Some(true), None),
-            json!({
-                "providers": {
-                    "accountFailover": {
-                        "agy": {
-                            "autoSwitchOnLimit": true
-                        }
-                    }
-                }
-            })
-        );
-
-        state.account_failover.claude.backup_account_ids.clear();
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-07T00:01:00Z")
             .unwrap()
             .timestamp();
-        let sorted_ids: Vec<&str> = state
-            .available_backup_candidates_at("claude", now)
-            .into_iter()
-            .map(|c| c.account.id.as_str())
+        let meters = state.status_bar_meters_at(now, None);
+        assert_eq!(meters.len(), 4);
+        assert_eq!(meters[0].account_key, "c1");
+        assert_eq!(meters[0].remaining_percent, Some(0));
+        assert!(meters[0].is_limited);
+        assert_eq!(meters[1].account_key, "c2");
+        assert_eq!(meters[1].remaining_percent, Some(30));
+        assert!(!meters[1].is_limited);
+        assert_eq!(meters[2].account_key, "c3");
+        assert_eq!(meters[2].remaining_percent, Some(85));
+        assert!(!meters[2].is_limited);
+        assert_eq!(meters[3].account_key, "x1");
+        assert_eq!(meters[3].remaining_percent, None);
+        assert!(!meters[3].is_limited);
+
+        state.accounts[0].status.failure_class = Some("subscription_limit_exhausted".to_string());
+        let claude_items: Vec<&ProviderAccountWithStatus> = state
+            .accounts
+            .iter()
+            .filter(|item| item.account.provider_kind == "claude")
             .collect();
-        assert_eq!(sorted_ids, vec!["c3", "c2", "c1"]);
+        let guide =
+            classify_account_recovery(&state.accounts[0], "Claude", &claude_items, false).unwrap();
+        assert_eq!(guide.kind, ProviderAccountRecoveryKind::LimitExhausted);
+        assert!(
+            guide
+                .detail
+                .contains("다른 계정으로 자동 전환하지 않습니다")
+        );
+        assert!(!guide.allow_cli_relogin);
 
-        {
-            let windows = state.account_windows(now);
-            assert_eq!(
-                state
-                    .account_quota_badge(Some(&state.accounts[2]), &windows, now)
-                    .map(|(t, _)| t),
-                Some("잔여 85%".to_string())
-            );
-            assert_eq!(
-                state
-                    .account_quota_badge(Some(&state.accounts[0]), &windows, now)
-                    .map(|(t, _)| t),
-                Some("한도 도달".to_string())
-            );
-        }
-
-        state.accounts[1].status.quota_snapshot.status = "limited".to_string();
-        state.accounts[1]
-            .status
-            .quota_snapshot
-            .worst_remaining_percent = Some(0.0);
         state
             .windows
             .retain(|w| w.account_id.as_deref() != Some("c2"));
@@ -4261,49 +3875,16 @@ mod tests {
             label: "5h".to_string(),
             stale: false,
         });
-        {
-            let windows = state.account_windows(now);
-            assert_eq!(
-                state
-                    .account_quota_badge(Some(&state.accounts[1]), &windows, now)
-                    .map(|(t, _)| t),
-                Some("잔여량 미확인".to_string())
-            );
-        }
-
-        state.accounts[3].status.quota_snapshot.status = "limited".to_string();
-        state.accounts[3]
-            .status
-            .quota_snapshot
-            .worst_remaining_percent = Some(5.0);
-        state.accounts[3].status.quota_snapshot.resets_at =
-            Some("2026-12-07T00:00:30Z".to_string());
-        {
-            let windows = state.account_windows(now);
-            assert_eq!(
-                state
-                    .account_quota_badge(Some(&state.accounts[3]), &windows, now)
-                    .map(|(t, _)| t),
-                Some("잔여량 미확인".to_string())
-            );
-        }
+        let updated_meters = state.status_bar_meters_at(now, None);
+        assert_eq!(updated_meters[1].account_key, "c2");
+        assert_eq!(updated_meters[1].remaining_percent, None);
+        assert!(!updated_meters[1].is_limited);
+        assert_eq!(
+            updated_meters[1].status_label_ko.as_deref(),
+            Some("주간 한도 미확인")
+        );
 
         state.is_b_off = true;
-        let b_off_ids: Vec<&str> = state
-            .available_backup_candidates_at("claude", now)
-            .into_iter()
-            .map(|c| c.account.id.as_str())
-            .collect();
-        assert_eq!(b_off_ids, vec!["c1", "c2", "c3"]);
-        {
-            let windows = state.account_windows(now);
-            assert!(
-                state
-                    .account_quota_badge(Some(&state.accounts[2]), &windows, now)
-                    .is_none()
-            );
-        }
-
         for mode in [
             crate::theme::ThemeMode::Dark,
             crate::theme::ThemeMode::Light,

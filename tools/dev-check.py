@@ -1,5 +1,6 @@
 import argparse
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import ExitStack
 
@@ -24,12 +26,16 @@ TASKS = {
                                      "--project", "@codeden/contracts", "--project", "scripts"]),
 }
 
+GPUI_OBSERVE_SCRIPT = "tools/gallery/apply-gpui-observe.sh"
+GPUI_OBSERVE_PATCH = "tools/gallery/gpui-observe.patch"
+
 READS = {
     "web": ("app", "design", "docs"),
     "web-shared": ("app", "design", "docs"),
     "ios": ("mobile/ios", "design", "server-rs"),
     "android": ("mobile/android", "design", "docs", "server-rs"),
-    "gpui": ("experiments/desk-gpui", "server-rs", "design", "tests", "skills"),
+    "gpui": ("experiments/desk-gpui", "server-rs", "design", "tests", "skills",
+             GPUI_OBSERVE_SCRIPT, GPUI_OBSERVE_PATCH),
     "server": ("",),
 }
 
@@ -283,6 +289,72 @@ def surroundings(task):
     return [variables, binaries, env_files, extra, state]
 
 
+def gpui_observe_required(task, args):
+    if task != "gpui" or sys.platform != "darwin":
+        return False
+    flags = iter(args[:args.index("--")] if "--" in args else args)
+    packages, excluded, named_tests = [], [], []
+    workspace = all_tests = other_targets = False
+    for flag in flags:
+        if flag in ("-h", "--help", "-V", "--version"):
+            return False
+        if flag in ("--workspace", "--all"):
+            workspace = True
+        elif flag in ("-p", "--package"):
+            packages.append(next(flags, ""))
+        elif flag.startswith(("--package=", "-p")) and len(flag) > 2:
+            packages.append(flag.split("=", 1)[1] if "=" in flag else flag[2:])
+        elif flag == "--exclude":
+            excluded.append(next(flags, ""))
+        elif flag.startswith("--exclude="):
+            excluded.append(flag.split("=", 1)[1])
+        elif flag in ("--all-targets", "--tests"):
+            all_tests = True
+        elif flag == "--test":
+            named_tests.append(next(flags, ""))
+        elif flag.startswith("--test="):
+            named_tests.append(flag.split("=", 1)[1])
+        elif flag in ("--bin", "--example", "--bench"):
+            other_targets = True
+            next(flags, None)
+        elif flag in ("--lib", "--bins", "--examples", "--benches", "--doc") or flag.startswith(
+            ("--bin=", "--example=", "--bench=")
+        ):
+            other_targets = True
+
+    def match_pkg(spec):
+        return fnmatch.fnmatchcase("desk-gpui", spec.split("@", 1)[0].split(":", 1)[0])
+
+    if any(match_pkg(spec) for spec in excluded) or (
+        packages and not workspace and not any(match_pkg(spec) for spec in packages)
+    ):
+        return False
+    if all_tests or not (named_tests or other_targets):
+        return True
+    return any(fnmatch.fnmatchcase("settings_pane_layout", name) for name in named_tests)
+
+
+def gpui_observe_inputs():
+    script = ROOT / GPUI_OBSERVE_SCRIPT
+    patch = ROOT / (os.environ.get("GPUI_OBSERVE_PATCH") or GPUI_OBSERVE_PATCH)
+    lock = os.environ.get("GPUI_OBSERVE_LOCK")
+    inputs = [[str(script), content(script)], [str(patch), content(patch)]]
+    if lock:
+        inputs.append([str(ROOT / lock), content(ROOT / lock)])
+    return inputs
+
+
+def gpui_observe_args(stack, env):
+    script = ROOT / GPUI_OBSERVE_SCRIPT
+    dest = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="af-gpui-observe-"))).resolve() / "gpui-observe"
+    done = subprocess.run(["sh", str(script), str(dest)], cwd=ROOT, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
+    if done.returncode != 0 or not (dest / "Cargo.toml").is_file():
+        detail = (done.stderr or done.stdout).strip()
+        raise ValueError(f"gpui-observe setup failed: {detail or f'exit {done.returncode}'}")
+    return ["--features", "desk-gpui/gallery-observe", "--config", f"paths=[{json.dumps(str(dest))}]"]
+
+
 def fingerprint(task, args, tools=None):
     if not cacheable(task, args):
         return None
@@ -311,8 +383,11 @@ def fingerprint(task, args, tools=None):
         files.update(blobs(changed + untracked))
     except OSError:
         return None
+    observe = gpui_observe_inputs() if gpui_observe_required(task, args) else None
     material = [task, TASKS[task][2] + list(args), toolchain(task) if tools is None else tools,
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
+    if observe is not None:
+        material.append(observe)
     digest = hashlib.sha256(json.dumps(material).encode())
     for name in sorted(files):
         mode, oid = files[name]
@@ -483,7 +558,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             spent.append(admitted - start)
         if record and fingerprint(task, args, tools) != key:
             record = None
-        code, rss, cpu = execute(command + args, ROOT / directory if directory else None, env)
+        extra = gpui_observe_args(stack, env) if gpui_observe_required(task, args) else []
+        code, rss, cpu = execute(command + extra + args, ROOT / directory if directory else None, env)
         if record and code == 0 and fingerprint(task, args, tools) == key:
             mark(record)
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
