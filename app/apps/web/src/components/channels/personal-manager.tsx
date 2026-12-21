@@ -52,6 +52,40 @@ type Preview = Awaited<ReturnType<typeof api.preview>>;
 type Grant = PersonalConnection["grants"][number];
 type Expected = Pick<Grant, "botId" | "contextKind" | "contextId" | "operation">;
 
+const SNAPSHOT_VERIFY_TIMEOUT_MS = 5000;
+
+function settleWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  deadline: number,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const remaining = Math.max(0, deadline - Date.now());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(new Error("snapshot_timeout"));
+    }, remaining);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function PersonalManager({ blocked }: { blocked: boolean }) {
   if (blocked)
     return (
@@ -90,10 +124,22 @@ function AccountPanel() {
   const verifyReads = useCallback(
     async (signal?: AbortSignal) => {
       if (!queryClient || !client) return false;
-      const snap = await queryClient.fetchQuery({
+      signal?.throwIfAborted();
+      const deadline = Date.now() + SNAPSHOT_VERIFY_TIMEOUT_MS;
+      const opts = {
         ...snapshotQueryOptions(client, queryClient),
         staleTime: 0,
-      });
+        retry: false,
+      };
+      if (queryClient.getQueryState<Snapshot>(snapshotKey)?.fetchStatus === "fetching") {
+        await settleWithSignal(
+          queryClient.fetchQuery(opts).catch(() => undefined),
+          signal,
+          deadline,
+        );
+        signal?.throwIfAborted();
+      }
+      const snap = await settleWithSignal(queryClient.fetchQuery(opts), signal, deadline);
       signal?.throwIfAborted();
       return api.canRead(snap.capabilities);
     },
@@ -436,9 +482,10 @@ function Account({
   const toggle = (g: Grant, allow: boolean) =>
     change(async (signal) => {
       await api.setGrant(signal, a, g, allow);
-      void verifyReads(signal).catch(() => undefined);
+      const usable = await verifyReads(signal).catch(() => false);
+      signal.throwIfAborted();
       if (!allow) return "조회 허용을 해제했습니다.";
-      return readRound() >= 0
+      return usable && readRound() >= 0
         ? "조회 허용을 저장했습니다."
         : "조회 허용을 저장했습니다. 개인 데이터 조회는 서버가 허용할 때 사용할 수 있습니다.";
     });
@@ -481,7 +528,20 @@ function Account({
       ]);
       if (!current) return undefined;
       if (!usable || readRound() !== start) return reasons.connector_read_unavailable;
-      const show = await send(signal);
+      let show: (round: number) => void;
+      try {
+        show = await send(signal);
+      } catch (error) {
+        if (
+          error instanceof api.PersonalFailure &&
+          error.message === api.CONNECTOR_READ_UNAVAILABLE
+        ) {
+          await verifyReads(signal).catch(() => false);
+          signal.throwIfAborted();
+          return reasons.connector_read_unavailable;
+        }
+        throw error;
+      }
       const [still, latest] = await Promise.all([
         verifyReads(signal).catch(() => false),
         check(signal, reqSeq, expected),

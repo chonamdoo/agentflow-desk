@@ -30,8 +30,11 @@ const path = (account: PersonalConnection, action: string) =>
   `/connectors/${encodeURIComponent(account.connectorId)}/oauth/${action}`;
 const bot = (id: string) => `/bots/${encodeURIComponent(id)}`;
 
+const CONNECTOR_READ_CAPABILITY = "personal_assist.connector_read";
+export const CONNECTOR_READ_UNAVAILABLE = "connector_read_unavailable";
+
 export const canRead = (capabilities: Capabilities | undefined) =>
-  isCapabilityAvailable(capabilities, "personal_assist.connector_read");
+  isCapabilityAvailable(capabilities, CONNECTOR_READ_CAPABILITY);
 
 export class PersonalFailure extends Error {}
 async function call<T>(
@@ -53,8 +56,15 @@ async function call<T>(
   });
   const data = await response.json().catch(() => null);
   signal.throwIfAborted();
-  if (!response.ok)
+  if (!response.ok) {
+    if (
+      data?.error?.code === "capability_unavailable" &&
+      data?.error?.capability === CONNECTOR_READ_CAPABILITY
+    ) {
+      throw new PersonalFailure(CONNECTOR_READ_UNAVAILABLE);
+    }
     throw new PersonalFailure(data?.error?.reason ?? data?.error?.code ?? "unavailable");
+  }
   return schema.parse(data);
 }
 export const loadAccounts = (signal: AbortSignal) =>

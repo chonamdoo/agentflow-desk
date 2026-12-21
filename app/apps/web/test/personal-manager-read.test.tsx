@@ -160,7 +160,15 @@ async function setup(initial: Serve, initialGrants: Grant[] = [mailGrant]) {
   let serve = initial;
   let grants = [...initialGrants];
   let gate: Promise<unknown> = Promise.resolve();
-  const getSnapshot = vi.fn(async () => serve(base));
+  let revokeAtRead = false;
+  let disabledSnapshots = 0;
+  const getSnapshot = vi.fn(async () => {
+    const next = await serve(base);
+    if (next.capabilities?.items["personal_assist.connector_read"]?.state !== "available") {
+      disabledSnapshots += 1;
+    }
+    return next;
+  });
   client.getSnapshot = getSnapshot;
   const serverAllowsRead = async () =>
     (await serve(base)).capabilities?.items["personal_assist.connector_read"]?.state ===
@@ -170,8 +178,9 @@ async function setup(initial: Serve, initialGrants: Grant[] = [mailGrant]) {
       {
         error: {
           code: "capability_unavailable",
-          capability: "personal_assist.connector_read",
           reason: "disabled",
+          capability: "personal_assist.connector_read",
+          message: "Personal connector read is unavailable",
         },
       },
       { status: 503 },
@@ -200,11 +209,19 @@ async function setup(initial: Serve, initialGrants: Grant[] = [mailGrant]) {
     if (url.endsWith("/api/bots/bot-1/messages?limit=1")) return Response.json({ conversationId });
     if (url.endsWith("/api/bots/bot-1/workflows")) return Response.json({ workflows: [workflow] });
     if (url.endsWith("/api/bots/bot-1/messages") && method === "POST") {
+      if (revokeAtRead) {
+        serve = unavailableSnapshot;
+        return readDisabled();
+      }
       if (!(await serverAllowsRead())) return readDisabled();
       await gate;
       return Response.json(answer(body.personalRead.requestId));
     }
     if (url.endsWith("/api/bots/bot-1/workflows/wf-1/run") && method === "POST") {
+      if (revokeAtRead) {
+        serve = unavailableSnapshot;
+        return readDisabled();
+      }
       if (!(await serverAllowsRead())) return readDisabled();
       await gate;
       return Response.json({ outcome: { readCount: 3, filteredCount: 1 } });
@@ -227,6 +244,10 @@ async function setup(initial: Serve, initialGrants: Grant[] = [mailGrant]) {
     serveSnapshot(next: Serve) {
       serve = next;
     },
+    revokeAtReadPost() {
+      revokeAtRead = true;
+    },
+    disabledSnapshots: () => disabledSnapshots,
     holdReads() {
       const held = Promise.withResolvers<void>();
       gate = held.promise;
@@ -246,6 +267,9 @@ async function setup(initial: Serve, initialGrants: Grant[] = [mailGrant]) {
       await act(async () => {
         await queryClient.refetchQueries({ queryKey: snapshotKey });
       });
+    },
+    startSnapshotRefetch() {
+      return queryClient.refetchQueries({ queryKey: snapshotKey });
     },
   };
 }
@@ -383,29 +407,93 @@ it.each([
   expect(ctx.reads()).toHaveLength(1);
 });
 
+it.each([
+  { name: "비공개 대화 메일 조회", button: "메일 목록 조회", secret: secretSummary },
+  { name: "워크플로 실행", button: "새로 조회", secret: "조회 3건 · 필터 통과 1건" },
+])(
+  "$name: 응답 전 철회 후 재활성화돼도 이전 응답을 표시하지 않는다",
+  async ({ button, secret }) => {
+    const ctx = await setup(availableSnapshot, [mailGrant, flowGrant]);
+    await openScope();
+    const release = ctx.holdReads();
+    fireEvent.click(await enabled(button));
+    await waitFor(() => expect(ctx.reads()).toHaveLength(1));
+
+    ctx.serveSnapshot(unavailableSnapshot);
+    await ctx.refetchSnapshot();
+    expectReadsHidden();
+
+    ctx.serveSnapshot(availableSnapshot);
+    await ctx.refetchSnapshot();
+    await screen.findByRole("button", { name: button });
+
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await enabled("별칭 저장");
+    await enabled(button);
+    expect(screen.queryByText(secret, { exact: false })).toBeNull();
+    expect(screen.queryByText(secretSummary)).toBeNull();
+    expect(screen.queryByText("비밀 제목")).toBeNull();
+    expect(screen.queryByText(/필터 통과/)).toBeNull();
+    expect(ctx.reads()).toHaveLength(1);
+  },
+);
+
 it("허용을 저장하면 최신 snapshot을 다시 읽고 그 결과로만 조회를 연다", async () => {
   const ctx = await setup(availableSnapshot, []);
   await openScope();
   expectReadsHidden();
 
-  ctx.serveSnapshot(unavailableSnapshot);
+  const unavailableHeld = Promise.withResolvers<Snapshot>();
+  ctx.serveSnapshot(() => unavailableHeld.promise);
   const beforeMailGrant = ctx.getSnapshot.mock.calls.length;
   fireEvent.click(await enabled("메일 목록 허용"));
-  await screen.findAllByText(grantSaved);
+  await waitFor(() => expect(ctx.permissions()).toHaveLength(1));
   await waitFor(() => expect(ctx.getSnapshot.mock.calls.length).toBeGreaterThan(beforeMailGrant));
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expectReadsHidden();
+
+  await act(async () => {
+    unavailableHeld.resolve(unavailableSnapshot(ctx.base));
+  });
+  await screen.findAllByText(grantSaved);
   await revokeButton(directMailListRow);
   await enabled("별칭 저장");
   expectReadsHidden();
+  const unavailableStatus = screen.getByRole("status").textContent ?? "";
+  expect(unavailableStatus).toMatch(grantSaved);
+  expect(unavailableStatus).not.toBe("조회 허용을 저장했습니다.");
+  const unavailableNotice =
+    "조회 허용을 저장했습니다. 개인 데이터 조회는 서버가 허용할 때 사용할 수 있습니다.";
+  expect(unavailableStatus).toBe(unavailableNotice);
   expect(ctx.permissions()).toEqual([
     expect.objectContaining({ operation: "mail.list", conversationId, allow: true }),
   ]);
 
-  ctx.serveSnapshot(availableSnapshot);
+  const availableHeld = Promise.withResolvers<Snapshot>();
+  ctx.serveSnapshot(() => availableHeld.promise);
   const beforeFlowGrant = ctx.getSnapshot.mock.calls.length;
   fireEvent.click(await enabled("워크플로 허용"));
+  await waitFor(() => expect(ctx.permissions()).toHaveLength(2));
+  await waitFor(() => expect(ctx.getSnapshot.mock.calls.length).toBeGreaterThan(beforeFlowGrant));
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expectReadsHidden();
+
+  await act(async () => {
+    availableHeld.resolve(availableSnapshot(ctx.base));
+  });
   await screen.findByRole("button", { name: "새로 조회" });
   expect(ctx.getSnapshot.mock.calls.length).toBeGreaterThan(beforeFlowGrant);
   expect(screen.getByRole("button", { name: "메일 목록 조회" })).toBeTruthy();
+  expect(await screen.findByText("조회 허용을 저장했습니다.")).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toBe("조회 허용을 저장했습니다.");
+  expect(screen.queryByText(unavailableNotice)).toBeNull();
   expect(ctx.reads()).toHaveLength(0);
 });
 
@@ -442,5 +530,69 @@ it("서버가 먼저 connector_read를 끄면 화면에 남은 조회 버튼을 
   await enabled("별칭 저장");
   expectReadsHidden();
   expect(ctx.reads()).toHaveLength(0);
+  expect(ctx.permissions()).toHaveLength(0);
+});
+
+it("이전 available snapshot 요청이 늦게 끝나도 서버 비활성화 뒤 조회 클릭 시 POST를 보내지 않고 최신 상태를 유지한다", async () => {
+  const ctx = await setup(availableSnapshot);
+  await openScope();
+  const read = await enabled("메일 목록 조회");
+  expect(ctx.reads()).toHaveLength(0);
+
+  const olderSnapshot = Promise.withResolvers<Snapshot>();
+  ctx.serveSnapshot(() => olderSnapshot.promise);
+  const beforeOlder = ctx.getSnapshot.mock.calls.length;
+  const olderRefetch = ctx.startSnapshotRefetch();
+  await waitFor(() => expect(ctx.getSnapshot.mock.calls.length).toBe(beforeOlder + 1));
+
+  ctx.serveSnapshot(unavailableSnapshot);
+  fireEvent.click(read);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  await act(async () => {
+    olderSnapshot.resolve(availableSnapshot(ctx.base));
+    await olderRefetch.catch(() => undefined);
+  });
+
+  await waitFor(expectReadsHidden);
+  await enabled("별칭 저장");
+  expectReadsHidden();
+  expect(ctx.disabledSnapshots()).toBeGreaterThan(0);
+  expect(ctx.reads()).toHaveLength(0);
+  expect(ctx.permissions()).toHaveLength(0);
+});
+
+it("사전 확인 통과 뒤 조회 POST에서 connector_read가 503으로 철회되면 조회를 숨기고 계정 관리를 유지한다", async () => {
+  const ctx = await setup(availableSnapshot);
+  await openScope();
+  const read = await enabled("메일 목록 조회");
+  expect(ctx.reads()).toHaveLength(0);
+  expect(ctx.disabledSnapshots()).toBe(0);
+
+  ctx.revokeAtReadPost();
+  fireEvent.click(read);
+
+  await waitFor(() => expect(ctx.reads()).toHaveLength(1));
+  await waitFor(() => expect(ctx.disabledSnapshots()).toBeGreaterThan(0));
+  await waitFor(expectReadsHidden);
+  await enabled("별칭 저장");
+  await revokeButton(directMailListRow);
+  await enabled("연결 해제 및 재인증");
+  expect(screen.getByRole("button", { name: /Gmail #1/ }).getAttribute("aria-pressed")).toBe(
+    "true",
+  );
+  expectReadsHidden();
+  if (!screen.queryByText("비서 · 비공개 대화 conv-1")) {
+    fireEvent.click(await enabled("봇 목록 불러오기"));
+    await waitFor(() => expect(screen.getByRole("combobox")).toHaveProperty("disabled", false));
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "bot-1" } });
+    await screen.findByText("비서 · 비공개 대화 conv-1");
+    await enabled("별칭 저장");
+    await revokeButton(directMailListRow);
+    expectReadsHidden();
+  }
+  expect(ctx.reads()).toHaveLength(1);
   expect(ctx.permissions()).toHaveLength(0);
 });
