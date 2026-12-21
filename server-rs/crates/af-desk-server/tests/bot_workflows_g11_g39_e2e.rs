@@ -82,12 +82,12 @@ impl TestHarness {
         self.req_with_token(method, path, Some(TOKEN), body).await
     }
 
-    async fn req_with_token(
+    async fn req_raw(
         &self,
         method: Method,
         path: &str,
         token: Option<&str>,
-        body: Option<Value>,
+        payload: Vec<u8>,
     ) -> (StatusCode, Value) {
         let port = self.port();
         let stream = TcpStream::connect(("127.0.0.1", port))
@@ -99,9 +99,6 @@ impl TestHarness {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let payload = body
-            .map(|v| serde_json::to_vec(&v).expect("serialize body"))
-            .unwrap_or_default();
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
@@ -125,6 +122,19 @@ impl TestHarness {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    async fn req_with_token(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let payload = body
+            .map(|v| serde_json::to_vec(&v).expect("serialize body"))
+            .unwrap_or_default();
+        self.req_raw(method, path, token, payload).await
     }
 
     async fn shutdown(self) {
@@ -1500,5 +1510,1194 @@ async fn g11_bot_completion_ignores_forged_legacy_link() {
     assert_eq!(forged_status, "WAITING_HANDOFF");
     assert_eq!(forged_comp, 0);
 
+    h.shutdown().await;
+}
+
+fn invalid_predicate_cases() -> Vec<Value> {
+    vec![
+        json!({"stateKey": "k", "op": "equals"}),
+        json!({"stateKey": "k", "op": "not_equals"}),
+        json!({"stateKey": "k", "op": "not_equals", "expecetd": null}),
+        json!({"stateKey": "k", "op": "equals", "expected": null, "expecetd": 1}),
+        json!({"stateKey": "k", "op": "gt", "expected": null}),
+        json!({"stateKey": "k", "op": "gte", "expected": "0"}),
+        json!({"stateKey": "k", "op": "lt", "expected": false}),
+        json!({"stateKey": "k", "op": "lte", "expected": []}),
+        json!({"stateKey": "k", "op": "gt", "expected": {}}),
+        json!({"stateKey": "k", "op": "exists", "expected": null}),
+        json!({"stateKey": "k", "op": "non_empty", "expected": false}),
+    ]
+}
+
+fn bot_workspace_file(h: &TestHarness, bot_id: &str, rel: &str) -> PathBuf {
+    h.data_dir
+        .join("bots")
+        .join(bot_id)
+        .join("workspace")
+        .join(rel)
+}
+
+fn remove_expected_from_step_in_db(
+    db: &DeskDb,
+    bot_id: &str,
+    wf_id: &str,
+    step_index: usize,
+    run_id_to_pin: Option<&str>,
+) -> String {
+    let mut def = db
+        .get_bot_workflow_definition(bot_id, wf_id)
+        .expect("get def")["definition"]
+        .clone();
+    def["steps"][step_index]["predicate"]
+        .as_object_mut()
+        .expect("predicate object")
+        .remove("expected");
+    let raw = serde_json::to_string(&def).expect("serialize legacy def");
+    let sha = af_desk_db::write::sha256_lower_hex(raw.as_bytes());
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_definitions SET definition_sha256 = ?1, definition_json = ?2 WHERE workflow_id = ?3",
+            af_desk_db::rusqlite::params![sha, raw, wf_id],
+        )?;
+        if let Some(rid) = run_id_to_pin {
+            conn.execute(
+                "UPDATE workflow_runs SET definition_sha256 = ?1 WHERE workflow_run_id = ?2",
+                af_desk_db::rusqlite::params![sha, rid],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("inject legacy predicate");
+    sha
+}
+
+fn count_handoff_completed_events(db: &DeskDb, run_id: &str) -> i64 {
+    db.with_conn(|conn| {
+        let mut stmt =
+            conn.prepare("SELECT payload FROM events WHERE type = 'workflow.handoff.completed'")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = rows
+            .into_iter()
+            .filter(|raw| {
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|v| v["workflowRunId"].as_str().map(|id| id == run_id))
+                    .unwrap_or(false)
+            })
+            .count() as i64;
+        Ok(count)
+    })
+    .expect("count handoff completed events")
+}
+
+async fn run_check_case(
+    h: &TestHarness,
+    bot_id: &str,
+    predicate: Value,
+    initial_state: Value,
+) -> (StatusCode, Value) {
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Predicate Check",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "check",
+                        "stepName": "c1",
+                        "predicate": predicate,
+                        "outputKey": "chk_out"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"].as_str().expect("wf_id");
+    h.req(
+        Method::POST,
+        &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+        Some(json!({
+            "dryRun": false,
+            "initialState": initial_state
+        })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn g11_predicate_create_rejects_invalid_definitions() {
+    let h = TestHarness::start("pred-create-reject", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-create").await;
+
+    let mut cases = invalid_predicate_cases();
+    cases.push(json!({"stateKey": "", "op": "exists"}));
+    cases.push(json!({"stateKey": "   ", "op": "exists"}));
+    cases.push(json!({"stateKey": "k".repeat(129), "op": "exists"}));
+    cases.push(json!({"stateKey": "k", "op": "unknown_op", "expected": 1}));
+    cases.push(json!("not-an-object"));
+
+    for (idx, pred) in cases.iter().enumerate() {
+        let (st, check_resp) = h
+            .req(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/workflows"),
+                Some(json!({
+                    "name": format!("Bad Check {idx}"),
+                    "trigger": { "type": "manual" },
+                    "steps": [{ "kind": "check", "stepName": "c1", "predicate": pred }]
+                })),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "check case {idx} ({pred}): {check_resp}"
+        );
+        assert_eq!(
+            check_resp["error"]["code"], "invalid_workflow_definition",
+            "check case {idx} ({pred}): {check_resp}"
+        );
+
+        let (st, decide_resp) = h
+            .req(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/workflows"),
+                Some(json!({
+                    "name": format!("Bad Decide {idx}"),
+                    "trigger": { "type": "manual" },
+                    "steps": [
+                        {
+                            "kind": "decide_rule",
+                            "stepName": "d1",
+                            "predicate": pred,
+                            "thenNextIndex": 2,
+                            "elseNextIndex": 1
+                        },
+                        {
+                            "kind": "ask_owner",
+                            "stepName": "a1",
+                            "question": "Continue?",
+                            "outputKey": "ans"
+                        }
+                    ]
+                })),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "decide_rule case {idx} ({pred}): {decide_resp}"
+        );
+        assert_eq!(
+            decide_resp["error"]["code"], "invalid_workflow_definition",
+            "decide_rule case {idx} ({pred}): {decide_resp}"
+        );
+    }
+
+    let (st, missing_pred) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Missing Pred",
+                "trigger": { "type": "manual" },
+                "steps": [{ "kind": "check", "stepName": "c1" }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{missing_pred}");
+    assert_eq!(missing_pred["error"]["code"], "invalid_workflow_definition");
+
+    for raw_token in ["NaN", "Infinity"] {
+        let raw_body = format!(
+            "{{\"name\":\"Raw\",\"trigger\":{{\"type\":\"manual\"}},\"steps\":[{{\"kind\":\"check\",\"stepName\":\"c1\",\"predicate\":{{\"stateKey\":\"k\",\"op\":\"gt\",\"expected\":{raw_token}}}}}]}}"
+        );
+        let (st, raw_resp) = h
+            .req_raw(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/workflows"),
+                Some(TOKEN),
+                raw_body.into_bytes(),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{raw_token}: {raw_resp}");
+        assert_eq!(raw_resp["error"]["code"], "invalid_json", "{raw_resp}");
+    }
+
+    let (st, list_resp) = h
+        .req(Method::GET, &format!("/api/bots/{bot_id}/workflows"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{list_resp}");
+    assert_eq!(list_resp["workflows"], json!([]));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_patch_is_atomic() {
+    let h = TestHarness::start("pred-patch-atomic", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-patch").await;
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Original Name",
+                "trigger": { "type": "manual" },
+                "steps": [{
+                    "kind": "check",
+                    "stepName": "c1",
+                    "predicate": { "stateKey": "k", "op": "equals", "expected": null }
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"]
+        .as_str()
+        .expect("wf_id")
+        .to_string();
+    let orig_version = created["workflow"]["version"].clone();
+    let orig_sha = created["workflow"]["definitionSha256"].clone();
+    let orig_def = created["workflow"]["definition"].clone();
+
+    for (idx, bad_pred) in invalid_predicate_cases().into_iter().enumerate() {
+        let (st, patch_resp) = h
+            .req(
+                Method::PATCH,
+                &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+                Some(json!({
+                    "name": format!("Should Not Save {idx}"),
+                    "steps": [{ "kind": "check", "stepName": "c1", "predicate": bad_pred }]
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "patch {idx}: {patch_resp}");
+        assert_eq!(
+            patch_resp["error"]["code"], "invalid_workflow_definition",
+            "patch {idx}: {patch_resp}"
+        );
+    }
+
+    let (st, after) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{after}");
+    assert_eq!(after["workflow"]["name"], "Original Name");
+    assert_eq!(after["workflow"]["version"], orig_version);
+    assert_eq!(after["workflow"]["definitionSha256"], orig_sha);
+    assert_eq!(after["workflow"]["definition"], orig_def);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_null_round_trip() {
+    let h = TestHarness::start("pred-null-rt", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-null").await;
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Null Round Trip",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "check",
+                        "stepName": "eq_null",
+                        "predicate": { "stateKey": "k", "op": "equals", "expected": null }
+                    },
+                    {
+                        "kind": "check",
+                        "stepName": "ne_null",
+                        "predicate": { "stateKey": "k2", "op": "not_equals", "expected": null }
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"]
+        .as_str()
+        .expect("wf_id")
+        .to_string();
+
+    let assert_explicit_null = |wf: &Value| {
+        for idx in [0usize, 1usize] {
+            let pred = &wf["definition"]["steps"][idx]["predicate"];
+            assert!(pred.get("expected").is_some(), "step {idx}: {pred}");
+            assert_eq!(
+                pred.get("expected"),
+                Some(&Value::Null),
+                "step {idx}: {pred}"
+            );
+        }
+    };
+
+    let (st, got1) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{got1}");
+    assert_explicit_null(&got1["workflow"]);
+
+    let (st, patched) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "name": "Null Round Trip Renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["workflow"]["version"], 1);
+    assert_explicit_null(&patched["workflow"]);
+
+    let (st, got2) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{got2}");
+    assert_eq!(got2["workflow"]["name"], "Null Round Trip Renamed");
+    assert_explicit_null(&got2["workflow"]);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_json_equality_matrix() {
+    let h = TestHarness::start("pred-eq-matrix", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-eq").await;
+
+    let cases = vec![
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": null}),
+            json!({"k": null}),
+            "SUCCEEDED",
+            None,
+        ),
+        (
+            json!({"stateKey": "k", "op": "not_equals", "expected": null}),
+            json!({"k": "x"}),
+            "SUCCEEDED",
+            None,
+        ),
+        (
+            json!({"stateKey": "k", "op": "not_equals", "expected": null}),
+            json!({"k": null}),
+            "FAILED",
+            Some("E_WORKFLOW_CHECK_FAILED"),
+        ),
+        (
+            json!({"stateKey": "k", "op": "not_equals", "expected": null}),
+            json!({}),
+            "FAILED",
+            Some("E_WORKFLOW_PREDICATE_STATE_MISSING"),
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": false}),
+            json!({"k": 0}),
+            "FAILED",
+            Some("E_WORKFLOW_CHECK_FAILED"),
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": 0}),
+            json!({"k": ""}),
+            "FAILED",
+            Some("E_WORKFLOW_CHECK_FAILED"),
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": ""}),
+            json!({"k": []}),
+            "FAILED",
+            Some("E_WORKFLOW_CHECK_FAILED"),
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": []}),
+            json!({"k": {}}),
+            "FAILED",
+            Some("E_WORKFLOW_CHECK_FAILED"),
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": {}}),
+            json!({"k": null}),
+            "FAILED",
+            Some("E_WORKFLOW_CHECK_FAILED"),
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": false}),
+            json!({"k": false}),
+            "SUCCEEDED",
+            None,
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": 0}),
+            json!({"k": 0}),
+            "SUCCEEDED",
+            None,
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": ""}),
+            json!({"k": ""}),
+            "SUCCEEDED",
+            None,
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": []}),
+            json!({"k": []}),
+            "SUCCEEDED",
+            None,
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": {}}),
+            json!({"k": {}}),
+            "SUCCEEDED",
+            None,
+        ),
+        (
+            json!({"stateKey": "k", "op": "equals", "expected": 1}),
+            json!({"k": 1.0}),
+            "SUCCEEDED",
+            None,
+        ),
+    ];
+
+    for (pred, state, want_status, want_code) in cases {
+        let (st, resp) = run_check_case(&h, &bot_id, pred.clone(), state.clone()).await;
+        assert_eq!(st, StatusCode::CREATED, "{pred} vs {state}: {resp}");
+        assert_eq!(
+            resp["workflowRun"]["status"], want_status,
+            "{pred} vs {state}: {resp}"
+        );
+        if let Some(code) = want_code {
+            assert_eq!(
+                resp["outcome"]["failureCode"], code,
+                "{pred} vs {state}: {resp}"
+            );
+        }
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_numeric_boundaries() {
+    let h = TestHarness::start("pred-num-bounds", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-num").await;
+
+    let matrix = [
+        ("gt", -1, false),
+        ("gt", 0, false),
+        ("gt", 1, true),
+        ("gte", -1, false),
+        ("gte", 0, true),
+        ("gte", 1, true),
+        ("lt", -1, true),
+        ("lt", 0, false),
+        ("lt", 1, false),
+        ("lte", -1, true),
+        ("lte", 0, true),
+        ("lte", 1, false),
+    ];
+
+    for (op, actual, pass) in matrix {
+        let (st, resp) = run_check_case(
+            &h,
+            &bot_id,
+            json!({"stateKey": "k", "op": op, "expected": 0}),
+            json!({"k": actual}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{op} {actual}: {resp}");
+        if pass {
+            assert_eq!(
+                resp["workflowRun"]["status"], "SUCCEEDED",
+                "{op} {actual}: {resp}"
+            );
+        } else {
+            assert_eq!(
+                resp["workflowRun"]["status"], "FAILED",
+                "{op} {actual}: {resp}"
+            );
+            assert_eq!(
+                resp["outcome"]["failureCode"], "E_WORKFLOW_CHECK_FAILED",
+                "{op} {actual}: {resp}"
+            );
+        }
+    }
+
+    for (state, code) in [
+        (json!({"k": "0"}), "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER"),
+        (json!({"k": null}), "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER"),
+        (json!({"k": false}), "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER"),
+        (json!({}), "E_WORKFLOW_PREDICATE_STATE_MISSING"),
+    ] {
+        let (st, resp) = run_check_case(
+            &h,
+            &bot_id,
+            json!({"stateKey": "k", "op": "gte", "expected": 0}),
+            state.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{state}: {resp}");
+        assert_eq!(resp["workflowRun"]["status"], "FAILED", "{state}: {resp}");
+        assert_eq!(resp["outcome"]["failureCode"], code, "{state}: {resp}");
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_unary_missing_and_null() {
+    let h = TestHarness::start("pred-unary", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-unary").await;
+
+    let cases = [
+        ("exists", json!({}), false),
+        ("exists", json!({"k": null}), false),
+        ("exists", json!({"k": false}), true),
+        ("exists", json!({"k": 0}), true),
+        ("exists", json!({"k": ""}), true),
+        ("non_empty", json!({}), false),
+        ("non_empty", json!({"k": null}), false),
+        ("non_empty", json!({"k": " "}), false),
+        ("non_empty", json!({"k": ""}), false),
+        ("non_empty", json!({"k": []}), false),
+        ("non_empty", json!({"k": {}}), false),
+        ("non_empty", json!({"k": false}), false),
+        ("non_empty", json!({"k": 0}), false),
+        ("non_empty", json!({"k": "x"}), true),
+        ("non_empty", json!({"k": [0]}), true),
+        ("non_empty", json!({"k": {"a": 1}}), true),
+    ];
+
+    for (op, state, pass) in cases {
+        let (st, resp) = run_check_case(
+            &h,
+            &bot_id,
+            json!({"stateKey": "k", "op": op}),
+            state.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{op} {state}: {resp}");
+        if pass {
+            assert_eq!(
+                resp["workflowRun"]["status"], "SUCCEEDED",
+                "{op} {state}: {resp}"
+            );
+        } else {
+            assert_eq!(
+                resp["workflowRun"]["status"], "FAILED",
+                "{op} {state}: {resp}"
+            );
+            assert_eq!(
+                resp["outcome"]["failureCode"], "E_WORKFLOW_CHECK_FAILED",
+                "{op} {state}: {resp}"
+            );
+        }
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_missing_key_fails_check() {
+    let h = TestHarness::start("pred-missing-check", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-miss").await;
+
+    let (st, resp) = run_check_case(
+        &h,
+        &bot_id,
+        json!({"stateKey": "missing_k", "op": "not_equals", "expected": null}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{resp}");
+    assert_eq!(resp["workflowRun"]["status"], "FAILED");
+    assert_eq!(resp["workflowRun"]["completedSteps"], 0);
+    assert_eq!(resp["workflowRun"]["currentStepIndex"], 0);
+    assert_eq!(
+        resp["outcome"]["failureCode"],
+        "E_WORKFLOW_PREDICATE_STATE_MISSING"
+    );
+
+    let run_id = resp["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run_id");
+    let (st, trace) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{trace}");
+    let step = &trace["steps"][0];
+    assert_eq!(step["status"], "failed");
+    assert_eq!(
+        step["output"]["errorCode"],
+        "E_WORKFLOW_PREDICATE_STATE_MISSING"
+    );
+    assert_eq!(step["output"]["stateKey"], "missing_k");
+    assert_eq!(step["output"]["op"], "not_equals");
+    assert!(
+        step["output"]["message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_error_never_routes_else() {
+    let h = TestHarness::start("pred-err-no-else", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-noelse").await;
+    let target = bot_workspace_file(&h, &bot_id, "err-else.txt");
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Error No Else",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "decide_rule",
+                        "stepName": "branch",
+                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
+                        "thenNextIndex": 2,
+                        "elseNextIndex": 1
+                    },
+                    {
+                        "kind": "file",
+                        "stepName": "write",
+                        "mode": "write",
+                        "relPath": "err-else.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "kind": "ask_owner",
+                        "stepName": "done",
+                        "question": "Done?",
+                        "outputKey": "ans"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"].as_str().expect("wf_id");
+
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({
+                "dryRun": false,
+                "initialState": { "payload": "NO" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    assert_eq!(started["workflowRun"]["status"], "FAILED");
+    assert_eq!(started["workflowRun"]["completedSteps"], 0);
+    assert_eq!(started["workflowRun"]["currentStepIndex"], 0);
+    assert_eq!(
+        started["outcome"]["failureCode"],
+        "E_WORKFLOW_PREDICATE_STATE_MISSING"
+    );
+    assert!(!target.exists());
+
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run_id");
+    let (st, trace) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{trace}");
+    assert_eq!(trace["steps"].as_array().map(Vec::len), Some(1));
+    assert_eq!(trace["steps"][0]["status"], "failed");
+    assert_eq!(trace["handoffs"], json!([]));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_false_routes_else() {
+    let h = TestHarness::start("pred-false-else", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-else").await;
+    let target = bot_workspace_file(&h, &bot_id, "false-else.txt");
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "False Takes Else",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "decide_rule",
+                        "stepName": "branch",
+                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
+                        "thenNextIndex": 2,
+                        "elseNextIndex": 1
+                    },
+                    {
+                        "kind": "file",
+                        "stepName": "write",
+                        "mode": "write",
+                        "relPath": "false-else.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "kind": "ask_owner",
+                        "stepName": "done",
+                        "question": "Done?",
+                        "outputKey": "ans"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"].as_str().expect("wf_id");
+
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({
+                "dryRun": false,
+                "initialState": { "k": null, "payload": "YES" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    assert_eq!(started["workflowRun"]["status"], "WAITING_HANDOFF");
+    assert_eq!(started["workflowRun"]["completedSteps"], 2);
+    assert_eq!(fs::read_to_string(&target).expect("read target"), "YES");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_legacy_predicate_rejected_before_effects() {
+    let h = TestHarness::start("pred-leg-effects", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-legeff").await;
+    let target = bot_workspace_file(&h, &bot_id, "legacy-effects.txt");
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Legacy Effects",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "decide_rule",
+                        "stepName": "branch",
+                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
+                        "thenNextIndex": 2,
+                        "elseNextIndex": 1
+                    },
+                    {
+                        "kind": "file",
+                        "stepName": "write",
+                        "mode": "write",
+                        "relPath": "legacy-effects.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "kind": "ask_owner",
+                        "stepName": "done",
+                        "question": "Done?",
+                        "outputKey": "ans"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"]
+        .as_str()
+        .expect("wf_id")
+        .to_string();
+
+    let db = DeskDb::open(&h.data_dir.join("agentflow.db"), None).expect("open db");
+    remove_expected_from_step_in_db(&db, &bot_id, &wf_id, 0, None);
+
+    let (st, fetched) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fetched}");
+
+    let (st, dry) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{dry}");
+    assert_eq!(dry["error"]["code"], "invalid_workflow_definition");
+
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({
+                "dryRun": false,
+                "initialState": { "k": null, "payload": "NO" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{started}");
+    assert_eq!(started["error"]["code"], "invalid_workflow_definition");
+
+    let (st, patch_meta) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "name": "Metadata Only" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{patch_meta}");
+    assert_eq!(patch_meta["error"]["code"], "invalid_workflow_definition");
+
+    let (st, runs) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows?botId={bot_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{runs}");
+    assert_eq!(runs["workflows"], json!([]));
+    assert!(!target.exists());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_legacy_predicate_rejected_before_consumption() {
+    let h = TestHarness::start("pred-leg-consume", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-legcons").await;
+    let target = bot_workspace_file(&h, &bot_id, "legacy-resume.txt");
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Legacy Resume",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "ask_owner",
+                        "stepName": "gate",
+                        "question": "Approve?",
+                        "outputKey": "gate_ans"
+                    },
+                    {
+                        "kind": "decide_rule",
+                        "stepName": "branch",
+                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
+                        "thenNextIndex": 3,
+                        "elseNextIndex": 2
+                    },
+                    {
+                        "kind": "file",
+                        "stepName": "write",
+                        "mode": "write",
+                        "relPath": "legacy-resume.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "kind": "ask_owner",
+                        "stepName": "done",
+                        "question": "Done?",
+                        "outputKey": "done_ans"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"]
+        .as_str()
+        .expect("wf_id")
+        .to_string();
+
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({
+                "dryRun": false,
+                "initialState": { "k": null, "payload": "NO" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run_id")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid")
+        .to_string();
+
+    let (st, before_trace) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{before_trace}");
+    let before_run = &before_trace["workflowRun"];
+    let before_steps_len = before_trace["steps"].as_array().map(Vec::len);
+
+    let db = DeskDb::open(&h.data_dir.join("agentflow.db"), None).expect("open db");
+    let before_events = count_handoff_completed_events(&db, &run_id);
+    remove_expected_from_step_in_db(&db, &bot_id, &wf_id, 1, Some(&run_id));
+
+    let (st, resumed) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "output": { "approved": true } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resumed}");
+    assert_eq!(resumed["error"]["code"], "invalid_workflow_definition");
+
+    let (st, after_trace) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{after_trace}");
+    let after_run = &after_trace["workflowRun"];
+    assert_eq!(after_run["status"], "WAITING_HANDOFF");
+    assert_eq!(after_trace["handoffs"][0]["state"], "dispatched");
+    assert_eq!(after_run["stateSeq"], before_run["stateSeq"]);
+    assert_eq!(after_run["stateJson"], before_run["stateJson"]);
+    assert_eq!(after_run["stateSha256"], before_run["stateSha256"]);
+    assert_eq!(after_run["completedSteps"], before_run["completedSteps"]);
+    assert_eq!(
+        after_run["currentStepIndex"],
+        before_run["currentStepIndex"]
+    );
+    assert_eq!(
+        after_trace["steps"].as_array().map(Vec::len),
+        before_steps_len
+    );
+    assert_eq!(count_handoff_completed_events(&db, &run_id), before_events);
+    assert!(!target.exists());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_predicate_runtime_error_after_handoff() {
+    let h = TestHarness::start("pred-err-after-ho", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-afterho").await;
+    let target = bot_workspace_file(&h, &bot_id, "after-err.txt");
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Runtime Error After Handoff",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "ask_owner",
+                        "stepName": "gate",
+                        "question": "Approve?",
+                        "outputKey": "gate_ans"
+                    },
+                    {
+                        "kind": "decide_rule",
+                        "stepName": "amount_gate",
+                        "predicate": { "stateKey": "amount", "op": "gte", "expected": 0 },
+                        "thenNextIndex": 3,
+                        "elseNextIndex": 2
+                    },
+                    {
+                        "kind": "file",
+                        "stepName": "write",
+                        "mode": "write",
+                        "relPath": "after-err.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "kind": "ask_owner",
+                        "stepName": "done",
+                        "question": "Done?",
+                        "outputKey": "done_ans"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"].as_str().expect("wf_id");
+
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({
+                "dryRun": false,
+                "initialState": { "amount": "not-a-number", "payload": "NO" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run_id")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid")
+        .to_string();
+
+    let (st, resumed) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "output": { "approved": true } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["workflowRun"]["status"], "FAILED");
+    assert_eq!(resumed["workflowRun"]["completedSteps"], 1);
+    assert_eq!(resumed["workflowRun"]["currentStepIndex"], 1);
+    assert_eq!(resumed["handoffs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(resumed["handoffs"][0]["state"], "consumed");
+    assert!(!target.exists());
+
+    let steps = resumed["steps"].as_array().expect("steps array");
+    assert!(
+        steps
+            .iter()
+            .any(|s| { s["stepIndex"] == 0 && s["attempt"] == 2 && s["status"] == "succeeded" })
+    );
+    let failed_step = steps
+        .iter()
+        .find(|s| s["stepIndex"] == 1 && s["kind"] == "decide_rule")
+        .expect("failed decide_rule step");
+    assert_eq!(failed_step["status"], "failed");
+    assert_eq!(
+        failed_step["output"]["errorCode"],
+        "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER"
+    );
+    assert_eq!(failed_step["output"]["stateKey"], "amount");
+    assert_eq!(failed_step["output"]["op"], "gte");
+    assert!(
+        failed_step["output"]["message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    let (st, retry) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "output": { "approved": true } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{retry}");
+    assert_eq!(retry["error"]["code"], "workflow_run_terminal");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn g11_connector_route_rejects_invalid_predicate() {
+    let h = TestHarness::start("pred-conn-route", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-pred-conn").await;
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Mixed Connector Workflow",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    {
+                        "kind": "connector_read",
+                        "stepName": "read_mail",
+                        "connectorId": "conn-missing",
+                        "operation": "mail.list",
+                        "outputKey": "mail"
+                    },
+                    {
+                        "kind": "check",
+                        "stepName": "guard",
+                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null }
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"]
+        .as_str()
+        .expect("wf_id")
+        .to_string();
+
+    let db = DeskDb::open(&h.data_dir.join("agentflow.db"), None).expect("open db");
+    remove_expected_from_step_in_db(&db, &bot_id, &wf_id, 1, None);
+
+    let (st, run_resp) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{run_resp}");
+    assert_eq!(run_resp["error"]["code"], "invalid_workflow_definition");
+
+    let (st, runs) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows?botId={bot_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{runs}");
+    assert_eq!(runs["workflows"], json!([]));
     h.shutdown().await;
 }

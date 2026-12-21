@@ -253,6 +253,15 @@ pub async fn handle_bot_workflows_subroute(
         if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
             return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
         }
+        let (bot, workflow) = (bid.clone(), wf_id.clone());
+        let def = match run_db(ctx.db, move |db| {
+            db.get_validated_bot_workflow_definition(&bot, &workflow)
+        })
+        .await
+        {
+            Ok(def) => def,
+            Err(e) => return Some(db_error_response(e, &ctx.as_batch1())),
+        };
         let shadow_db = std::sync::Arc::clone(ctx.db);
         let shadow_bid = bid.clone();
         let shadow_wf_id = wf_id.clone();
@@ -303,15 +312,6 @@ pub async fn handle_bot_workflows_subroute(
                 },
             );
         });
-        let (bot, workflow) = (bid.clone(), wf_id.clone());
-        let def = match run_db(ctx.db, move |db| {
-            db.get_bot_workflow_definition(&bot, &workflow)
-        })
-        .await
-        {
-            Ok(def) => def,
-            Err(e) => return Some(db_error_response(e, &ctx.as_batch1())),
-        };
         if def["definition"]["steps"]
             .as_array()
             .is_some_and(|steps| steps.iter().any(|s| s["kind"] == "connector_read"))
