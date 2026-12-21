@@ -33,71 +33,79 @@ const MCP_STATE_KEYS: Record<McpServerLiveState, MessageKey> = {
   disabled: "details.loaded.mcpState.disabled",
 };
 
-const RESPONSE_STYLE_PRESET_KEYS: Record<ResponseStylePreset, MessageKey> = {
+type ActiveResponseStylePreset = Exclude<ResponseStylePreset, "none">;
+
+const RESPONSE_STYLE_PRESET_KEYS: Record<ActiveResponseStylePreset, MessageKey> = {
   default: "settings.responseStyle.preset.default.label",
   concise: "settings.responseStyle.preset.concise.label",
   friendly: "settings.responseStyle.preset.friendly.label",
   custom: "settings.responseStyle.preset.custom.label",
-  none: "settings.responseStyle.preset.none.label",
 };
 
-function isResponseStyleFile(file: Pick<AgentConfigFile, "path" | "role">): boolean {
-  return file.role === "response_style" || file.path === RESPONSE_STYLE_PATH;
+function isResponseStyleFile(file: AgentConfigFile): boolean {
+  return (
+    file.root === "agentflow" &&
+    file.provider === "all" &&
+    file.scope === "user" &&
+    file.kind === "instructions" &&
+    file.role === "response_style" &&
+    file.path === RESPONSE_STYLE_PATH &&
+    !file.projectId
+  );
 }
 
-function inferResponseStylePreset(
-  file: Pick<AgentConfigFile, "name" | "description" | "isDefault">,
-  fallbackPreset?: ResponseStylePreset,
-): ResponseStylePreset {
-  const haystack = `${file.name} ${file.description ?? ""}`;
-  if (haystack.includes("실용 · 핵심형") || haystack.includes("Practical & brief")) {
-    return "concise";
+function resolveResponseStylePreset(
+  file: Pick<AgentConfigFile, "isDefault">,
+  snapshotPreset?: ResponseStylePreset,
+): ActiveResponseStylePreset | undefined {
+  if (snapshotPreset === "custom") {
+    return file.isDefault === true ? undefined : "custom";
   }
-  if (haystack.includes("친근 · 협업형") || haystack.includes("Friendly & collaborative")) {
-    return "friendly";
+  if (
+    snapshotPreset === "default" ||
+    snapshotPreset === "concise" ||
+    snapshotPreset === "friendly"
+  ) {
+    return file.isDefault === false ? undefined : snapshotPreset;
   }
-  if (haystack.includes("직접 입력") || haystack.includes("Custom")) {
-    return "custom";
+  if (snapshotPreset === "none") {
+    return undefined;
   }
-  if (haystack.includes("사용 안 함") || haystack.includes("None")) {
-    return "none";
-  }
-  if (haystack.includes("쉬운 설명 · 간결체") || haystack.includes("Plain & concise")) {
-    return "default";
-  }
-  if (fallbackPreset) return fallbackPreset;
-  return file.isDefault === false ? "custom" : "default";
+  return file.isDefault === false ? "custom" : undefined;
 }
 
-function fileRow(
+function fileRow(f: AgentConfigFile, t: TranslateFn): LoadedRow {
+  const scope = t(SCOPE_KEYS[f.scope]);
+  const detail = f.onDemand ? `${scope} · ${t("details.loaded.onDemand")}` : scope;
+  return {
+    key: `${f.root}:${f.projectId ?? ""}:${f.path}:${f.absolutePath}`,
+    label: f.kind === "skill" || f.kind === "subagent" ? f.name : f.path,
+    detail,
+    title: f.absolutePath,
+  };
+}
+
+function memoryFileRow(
   f: AgentConfigFile,
   t: TranslateFn,
   responseStylePreset?: ResponseStylePreset,
 ): LoadedRow {
-  const scope = t(SCOPE_KEYS[f.scope]);
-  const detail = f.onDemand ? `${scope} · ${t("details.loaded.onDemand")}` : scope;
-  const key = `${f.root}:${f.projectId ?? ""}:${f.path}:${f.absolutePath}`;
-  if (isResponseStyleFile(f)) {
-    const preset = inferResponseStylePreset(f, responseStylePreset);
-    const label = t("details.loaded.responseStyleName", {
-      title: t("settings.responseStyle.title"),
-      preset: t(RESPONSE_STYLE_PRESET_KEYS[preset]),
-    });
-    const title = f.absolutePath.includes(f.path) ? f.absolutePath : `${f.absolutePath}\n${f.path}`;
-    return {
-      key,
-      label,
-      plainLabel: true,
-      detail,
-      sub: f.path,
-      title,
-    };
-  }
+  const base = fileRow(f, t);
+  if (!isResponseStyleFile(f)) return base;
+  const preset = resolveResponseStylePreset(f, responseStylePreset);
+  const label = preset
+    ? t("details.loaded.responseStyleName", {
+        title: t("settings.responseStyle.title"),
+        preset: t(RESPONSE_STYLE_PRESET_KEYS[preset]),
+      })
+    : t("settings.responseStyle.title");
+  const title = f.absolutePath.includes(f.path) ? f.absolutePath : `${f.absolutePath}\n${f.path}`;
   return {
-    key,
-    label: f.kind === "skill" || f.kind === "subagent" ? f.name : f.path,
-    detail,
-    title: f.absolutePath,
+    ...base,
+    label,
+    plainLabel: true,
+    sub: f.path,
+    title,
   };
 }
 
@@ -217,7 +225,7 @@ export function LoadedConfig({ session }: { session: Session }) {
         icon={<FileText />}
         title={t("agents.tab.memory")}
         loading={loaded.isLoading}
-        rows={(d?.memory ?? []).map((f) => fileRow(f, t, responseStylePreset))}
+        rows={(d?.memory ?? []).map((f) => memoryFileRow(f, t, responseStylePreset))}
         testId="loaded-memory"
       />
       <LoadedList

@@ -920,7 +920,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "details.status.failed": "실패",
   "details.status.stopped": "중지됨",
   "details.startedBy.user": "나",
-  "details.startedBy.orchestrator": "홈",
+  "details.startedBy.orchestrator": "오케스트레이터",
   "details.startedBy.pm": "프로젝트 매니저",
   "details.startedBy.automation": "자동화",
   "details.checks.limit": "· 제한 {duration}",

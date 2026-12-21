@@ -202,6 +202,50 @@ test("renders session details diagnostics in ko/en dark/light", async ({ browser
         await context.close();
       }
     }
+
+    for (const language of ["ko", "en"] as const) {
+      const settingsRes = await fetch(`${server.url}/api/settings`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          appearance: { language, theme: "dark" },
+          responseStyle: { preset: "friendly" },
+        }),
+      });
+      expect(settingsRes.ok).toBeTruthy();
+
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      try {
+        await page.goto(server.launchUrl);
+        await page.goto(`${server.url}/sessions/${sessionId}`);
+
+        await expect.poll(() => page.evaluate(() => document.documentElement.lang)).toBe(language);
+
+        const detailsTab = page.getByRole("tab", {
+          name: language === "ko" ? "세부 정보" : "Details",
+        });
+        await expect(detailsTab).toBeVisible();
+        await detailsTab.click();
+
+        const diagnostics = page.getByTestId("details-panel").getByTestId("details-diagnostics");
+        await diagnostics.locator("summary").click();
+
+        const memory = diagnostics.getByTestId("loaded-config").getByTestId("loaded-memory");
+        await expect(memory).toContainText(
+          language === "ko"
+            ? "응답 말투 (친근 · 협업형)"
+            : "Response style (Friendly & collaborative)",
+        );
+        await expect(memory).toContainText("settings.json#responseStyle");
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await context.close();
+      }
+    }
   } finally {
     await server.stop();
   }

@@ -1,11 +1,12 @@
-import type { LoadedAgentConfig, LoadedHooks, Session } from "@codeden/contracts";
-import { screen, within } from "@testing-library/react";
+import type { AgentConfigFile, LoadedAgentConfig, LoadedHooks, Session } from "@codeden/contracts";
+import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DetailsPanel } from "@/components/workbench/details-panel";
 import { LoadedConfig } from "@/components/workbench/loaded-config";
 import { hookNotices, hookRows } from "@/components/workbench/loaded-hooks";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { snapshotKey } from "@/lib/queries";
 import { applyLocale, useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -52,27 +53,32 @@ function makeRichSession(overrides: Partial<Session> = {}): Session {
   });
 }
 
+function makeResponseStyleFile(overrides: Partial<AgentConfigFile> = {}): AgentConfigFile {
+  return {
+    root: "agentflow",
+    path: "settings.json#responseStyle",
+    role: "response_style",
+    provider: "all",
+    scope: "user",
+    kind: "instructions",
+    name: "응답 말투 (쉬운 설명 · 간결체)",
+    description: "기본 응답 말투 · 쉬운 설명 · 간결체",
+    exists: false,
+    isDefault: true,
+    absolutePath: "/tmp/af-data/settings.json",
+    sizeBytes: 0,
+    modifiedAt: null,
+    ...overrides,
+  };
+}
+
 function makeLoadedPayload(overrides: Partial<LoadedAgentConfig> = {}): LoadedAgentConfig {
   return {
     sessionId: "s-diag-1",
     provider: "claude",
     cwd: "/tmp/wt/storefront/fix-1042",
     memory: [
-      {
-        root: "agentflow",
-        path: "settings.json#responseStyle",
-        role: "response_style",
-        provider: "all",
-        scope: "user",
-        kind: "instructions",
-        name: "응답 말투 (쉬운 설명 · 간결체)",
-        description: "기본 응답 말투 · 쉬운 설명 · 간결체",
-        exists: false,
-        isDefault: true,
-        absolutePath: "/tmp/af-data/settings.json",
-        sizeBytes: 0,
-        modifiedAt: null,
-      },
+      makeResponseStyleFile(),
       {
         root: "project",
         projectId: "p-storefront",
@@ -181,7 +187,7 @@ function makeLoadedPayload(overrides: Partial<LoadedAgentConfig> = {}): LoadedAg
 }
 
 describe("DetailsPanel and LoadedConfig i18n (#1042)", () => {
-  it("localizes DetailsPanel and LoadedConfig in ko with friendly response style", async () => {
+  it("localizes DetailsPanel and LoadedConfig in ko with default response style", async () => {
     setLanguage("ko");
     const client = createMockClient();
     vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(makeLoadedPayload());
@@ -218,7 +224,7 @@ describe("DetailsPanel and LoadedConfig i18n (#1042)", () => {
     expect(await loaded.findByText("claude · 기준 경로 /tmp/wt/storefront/fix-1042")).toBeTruthy();
 
     const memory = within(screen.getByTestId("loaded-memory"));
-    expect(memory.getByText("응답 말투 (쉬운 설명 · 간결체)")).toBeTruthy();
+    expect(await memory.findByText("응답 말투 (쉬운 설명 · 간결체)")).toBeTruthy();
     expect(memory.getByText("settings.json#responseStyle")).toBeTruthy();
     expect(memory.getByText("CLAUDE.md")).toBeTruthy();
     expect(memory.getByText("프로젝트 · 필요 시")).toBeTruthy();
@@ -271,27 +277,40 @@ describe("DetailsPanel and LoadedConfig i18n (#1042)", () => {
     }
   });
 
-  it("renders friendly response style and read-only links in en", async () => {
+  it.each([
+    ["ko", "시작 주체", "오케스트레이터", "홈"],
+    ["en", "Started by", "Orchestrator", "Home"],
+  ] as const)(
+    "renders orchestrator actor label in %s",
+    async (language, fieldLabel, expectedActor, forbiddenActor) => {
+      setLanguage(language);
+      const client = createMockClient();
+      vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(makeLoadedPayload());
+
+      renderWithClient(
+        <DetailsPanel session={makeRichSession({ startedBy: { kind: "orchestrator" } })} />,
+        client,
+        { withRouter: true },
+      );
+
+      const diagnostics = within(await screen.findByTestId("details-diagnostics"));
+      const rowText = diagnostics.getByText(fieldLabel).parentElement?.textContent ?? "";
+      expect(rowText).toContain(expectedActor);
+      expect(rowText).not.toContain(forbiddenActor);
+    },
+  );
+
+  it("renders concise response style and read-only links in en", async () => {
     setLanguage("en");
     const client = createMockClient();
+    await client.updateSettings({ responseStyle: { preset: "concise" } });
     vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(
       makeLoadedPayload({
         memory: [
-          {
-            root: "agentflow",
-            path: "settings.json#responseStyle",
-            role: "response_style",
-            provider: "all",
-            scope: "user",
-            kind: "instructions",
+          makeResponseStyleFile({
             name: "응답 말투 (실용 · 핵심형)",
             description: "기본 응답 말투 · 실용 · 핵심형",
-            exists: false,
-            isDefault: true,
-            absolutePath: "/tmp/af-data/settings.json",
-            sizeBytes: 0,
-            modifiedAt: null,
-          },
+          }),
         ],
       }),
     );
@@ -318,6 +337,278 @@ describe("DetailsPanel and LoadedConfig i18n (#1042)", () => {
       expect(loaded.queryByText(forbidden)).toBeNull();
     }
   });
+
+  it.each([
+    ["en", "Response style (Friendly & collaborative)"],
+    ["ko", "응답 말투 (친근 · 협업형)"],
+  ] as const)(
+    "renders friendly response style from typed settings snapshot in %s",
+    async (language, expectedLabel) => {
+      setLanguage(language);
+      const client = createMockClient();
+      await client.updateSettings({ responseStyle: { preset: "friendly" } });
+      vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(
+        makeLoadedPayload({
+          memory: [
+            makeResponseStyleFile({
+              name: "응답 말투 (친근 · 협업형)",
+              description: "기본 응답 말투 · 친근 · 협업형",
+            }),
+          ],
+        }),
+      );
+
+      renderWithClient(<LoadedConfig session={makeRichSession()} />, client, { withRouter: true });
+
+      const memory = within(await screen.findByTestId("loaded-memory"));
+      const labelEl = await memory.findByText(expectedLabel);
+      expect(labelEl).toBeTruthy();
+      expect(memory.getByText("settings.json#responseStyle")).toBeTruthy();
+      const rowTitle = labelEl.closest("[title]")?.getAttribute("title") ?? "";
+      expect(rowTitle).toContain("/tmp/af-data/settings.json");
+      expect(rowTitle).toContain("settings.json#responseStyle");
+    },
+  );
+
+  it.each([
+    ["en", "Response style (Friendly & collaborative)", ["Practical & brief", "Custom"]],
+    ["ko", "응답 말투 (친근 · 협업형)", ["실용 · 핵심형", "직접 입력"]],
+  ] as const)(
+    "ignores discordant name and description in %s and uses typed settings snapshot",
+    async (language, expectedLabel, forbiddenLabels) => {
+      setLanguage(language);
+      const client = createMockClient();
+      await client.updateSettings({ responseStyle: { preset: "friendly" } });
+      vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(
+        makeLoadedPayload({
+          memory: [
+            makeResponseStyleFile({
+              name: "응답 말투 (실용 · 핵심형)",
+              description: "Practical & brief · Custom · 직접 입력",
+              isDefault: true,
+            }),
+          ],
+        }),
+      );
+
+      renderWithClient(<LoadedConfig session={makeRichSession()} />, client, { withRouter: true });
+
+      const memoryEl = await screen.findByTestId("loaded-memory");
+      const memory = within(memoryEl);
+      expect(await memory.findByText(expectedLabel)).toBeTruthy();
+      expect(memory.getByText("settings.json#responseStyle")).toBeTruthy();
+      for (const forbidden of forbiddenLabels) {
+        expect(memoryEl.textContent ?? "").not.toContain(forbidden);
+      }
+    },
+  );
+
+  it.each([
+    ["en", "Response style", "Response style (Custom)"],
+    ["ko", "응답 말투", "응답 말투 (직접 입력)"],
+  ] as const)(
+    "shows generic label or unambiguous custom when snapshot is unavailable in %s",
+    async (language, genericLabel, customLabel) => {
+      setLanguage(language);
+      const defaultClient = createMockClient();
+      vi.spyOn(defaultClient, "getSnapshot").mockRejectedValue(new Error("offline"));
+      vi.spyOn(defaultClient.agentConfig, "loaded").mockResolvedValue(
+        makeLoadedPayload({
+          memory: [
+            makeResponseStyleFile({
+              name: "응답 말투 (친근 · 협업형)",
+              description: "Friendly & collaborative · Practical & brief",
+              isDefault: true,
+            }),
+          ],
+        }),
+      );
+
+      const first = renderWithClient(<LoadedConfig session={makeRichSession()} />, defaultClient, {
+        withRouter: true,
+      });
+      await waitFor(() =>
+        expect(first.queryClient.getQueryState(snapshotKey)?.status).toBe("error"),
+      );
+      const defaultMemoryEl = await screen.findByTestId("loaded-memory");
+      const defaultMemory = within(defaultMemoryEl);
+      expect(await defaultMemory.findByText(genericLabel)).toBeTruthy();
+      expect(defaultMemory.getByText("settings.json#responseStyle")).toBeTruthy();
+      for (const presetText of [
+        "Plain & concise",
+        "Practical & brief",
+        "Friendly & collaborative",
+        "Custom",
+        "쉬운 설명 · 간결체",
+        "실용 · 핵심형",
+        "친근 · 협업형",
+        "직접 입력",
+      ]) {
+        expect(defaultMemoryEl.textContent ?? "").not.toContain(presetText);
+      }
+      first.unmount();
+
+      const customClient = createMockClient();
+      vi.spyOn(customClient, "getSnapshot").mockRejectedValue(new Error("offline"));
+      vi.spyOn(customClient.agentConfig, "loaded").mockResolvedValue(
+        makeLoadedPayload({
+          memory: [
+            makeResponseStyleFile({
+              name: "응답 말투 (친근 · 협업형)",
+              description: "Friendly & collaborative",
+              isDefault: false,
+            }),
+          ],
+        }),
+      );
+
+      const second = renderWithClient(<LoadedConfig session={makeRichSession()} />, customClient, {
+        withRouter: true,
+      });
+      await waitFor(() =>
+        expect(second.queryClient.getQueryState(snapshotKey)?.status).toBe("error"),
+      );
+      const customMemory = within(await screen.findByTestId("loaded-memory"));
+      expect(await customMemory.findByText(customLabel)).toBeTruthy();
+      expect(customMemory.getByText("settings.json#responseStyle")).toBeTruthy();
+    },
+  );
+
+  it.each([
+    ["friendly", false],
+    ["custom", true],
+    ["none", false],
+  ] as const)(
+    "shows generic response style when snapshot preset %s conflicts with file.isDefault=%s",
+    async (preset, isDefault) => {
+      setLanguage("en");
+      const client = createMockClient();
+      await client.updateSettings({ responseStyle: { preset } });
+      vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(
+        makeLoadedPayload({
+          memory: [
+            makeResponseStyleFile({
+              name: "응답 말투 (친근 · 협업형)",
+              description: "Friendly & collaborative",
+              isDefault,
+            }),
+          ],
+        }),
+      );
+
+      const session = makeRichSession();
+      const { queryClient } = renderWithClient(<LoadedConfig session={session} />, client, {
+        withRouter: true,
+      });
+      await waitFor(() => expect(queryClient.getQueryData(snapshotKey)).toBeDefined());
+      const memoryEl = await screen.findByTestId("loaded-memory");
+      const memory = within(memoryEl);
+      expect(await memory.findByText("Response style")).toBeTruthy();
+      expect(memory.getByText("settings.json#responseStyle")).toBeTruthy();
+      for (const presetText of ["Friendly & collaborative", "Custom", "None", "Plain & concise"]) {
+        expect(memoryEl.textContent ?? "").not.toContain(presetText);
+      }
+    },
+  );
+
+  it.each(["en", "ko"] as const)(
+    "does not treat untrusted paths or spoofed roles as response style in %s",
+    async (language) => {
+      setLanguage(language);
+      const client = createMockClient();
+      await client.updateSettings({ responseStyle: { preset: "friendly" } });
+      vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(
+        makeLoadedPayload({
+          memory: [
+            {
+              root: "project",
+              projectId: "p-storefront",
+              path: "settings.json#responseStyle",
+              role: "response_style",
+              provider: "claude",
+              scope: "project",
+              kind: "memory",
+              name: "응답 말투 (친근 · 협업형)",
+              description: "Friendly & collaborative",
+              exists: true,
+              isDefault: true,
+              absolutePath: "/tmp/wt/storefront/fix-1042/settings.json#responseStyle",
+              sizeBytes: 32,
+              modifiedAt: null,
+            },
+            {
+              root: "home",
+              path: "settings.json#responseStyle",
+              role: "response_style",
+              provider: "claude",
+              scope: "user",
+              kind: "memory",
+              name: "응답 말투 (실용 · 핵심형)",
+              description: "Practical & brief",
+              exists: true,
+              isDefault: false,
+              absolutePath: "/tmp/home/settings.json#responseStyle",
+              sizeBytes: 16,
+              modifiedAt: null,
+            },
+            {
+              root: "agentflow",
+              path: "INSTRUCTIONS.md",
+              role: "response_style",
+              provider: "all",
+              scope: "user",
+              kind: "instructions",
+              name: "응답 말투 (친근 · 협업형)",
+              description: "Friendly & collaborative",
+              exists: true,
+              isDefault: true,
+              absolutePath: "/tmp/af-data/INSTRUCTIONS.md",
+              sizeBytes: 40,
+              modifiedAt: null,
+            },
+            {
+              root: "agentflow",
+              projectId: "p-storefront",
+              path: "settings.json#responseStyle",
+              role: "response_style",
+              provider: "all",
+              scope: "project",
+              kind: "instructions",
+              name: "응답 말투 (친근 · 협업형)",
+              description: "Friendly & collaborative",
+              exists: true,
+              isDefault: true,
+              absolutePath: "/tmp/wt/storefront/fix-1042/.agent-flow/settings.json#responseStyle",
+              sizeBytes: 40,
+              modifiedAt: null,
+            },
+          ],
+        }),
+      );
+
+      const session = makeRichSession();
+      const { queryClient } = renderWithClient(<LoadedConfig session={session} />, client, {
+        withRouter: true,
+      });
+      await waitFor(() => expect(queryClient.getQueryData(snapshotKey)).toBeDefined());
+      const memoryEl = await screen.findByTestId("loaded-memory");
+      const memory = within(memoryEl);
+      expect(await memory.findByText("INSTRUCTIONS.md")).toBeTruthy();
+      expect(memory.getAllByText("settings.json#responseStyle")).toHaveLength(3);
+      for (const forbidden of [
+        "Response style",
+        "응답 말투",
+        "Friendly & collaborative",
+        "친근 · 협업형",
+        "Practical & brief",
+        "실용 · 핵심형",
+        "Custom",
+        "직접 입력",
+      ]) {
+        expect(memoryEl.textContent ?? "").not.toContain(forbidden);
+      }
+    },
+  );
 
   it("localizes hookRows and hookNotices when invoked directly in ko locale", () => {
     setLanguage("ko");
