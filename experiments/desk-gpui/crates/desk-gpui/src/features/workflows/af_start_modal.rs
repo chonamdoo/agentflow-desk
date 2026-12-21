@@ -483,11 +483,42 @@ impl AfStartModalState {
         } else {
             None
         };
+        let availability = if !self.manual_provider_available()
+            || self.disabled_providers.contains(&wire_provider)
+        {
+            ModelAvailabilityStatus::ProviderDisabled
+        } else if !explicit_accepted {
+            ModelAvailabilityStatus::ExplicitModelNotApplied
+        } else if provider_info
+            .is_some_and(|p| p.models.is_empty() && p.discovery_status.as_deref() == Some("failed"))
+        {
+            ModelAvailabilityStatus::DiscoveryFailed {
+                error: provider_info.and_then(|p| p.discovery_error.clone()),
+            }
+        } else if provider_info.is_some_and(|p| {
+            p.models.is_empty() && matches!(p.discovery_status.as_deref(), None | Some("pending"))
+        }) {
+            ModelAvailabilityStatus::DiscoveryPending
+        } else if self.needs_reselection
+            || (self.selected_model.is_some() && listed_model.is_none())
+        {
+            let requested = self
+                .selected_model
+                .clone()
+                .or_else(|| saved.and_then(|d| d.model.clone()))
+                .unwrap_or_else(|| wire_provider.clone());
+            ModelAvailabilityStatus::UnsupportedModel { requested }
+        } else if effective_model.is_none() {
+            ModelAvailabilityStatus::UseProviderDefault
+        } else {
+            ModelAvailabilityStatus::Ready
+        };
         let requested_workflow_effort = saved
             .and_then(|d| d.effort.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let effort_clamp = if self.model_source == AfStartModelSource::WorkflowDefault
+        let effort_clamp = if !availability.is_unverified_or_blocked()
+            && self.model_source == AfStartModelSource::WorkflowDefault
             && effective_model.is_some()
             && let Some(req) = requested_workflow_effort
         {
@@ -509,36 +540,6 @@ impl AfStartModalState {
             }
         } else {
             None
-        };
-        let availability = if !explicit_accepted {
-            ModelAvailabilityStatus::ExplicitModelNotApplied
-        } else if !self.manual_provider_available()
-            || self.disabled_providers.contains(&wire_provider)
-        {
-            ModelAvailabilityStatus::ProviderDisabled
-        } else if self.needs_reselection
-            || (self.selected_model.is_some() && listed_model.is_none())
-        {
-            let requested = self
-                .selected_model
-                .clone()
-                .or_else(|| saved.and_then(|d| d.model.clone()))
-                .unwrap_or_else(|| wire_provider.clone());
-            ModelAvailabilityStatus::UnsupportedModel { requested }
-        } else if provider_info
-            .is_some_and(|p| p.models.is_empty() && p.discovery_status.as_deref() == Some("failed"))
-        {
-            ModelAvailabilityStatus::DiscoveryFailed {
-                error: provider_info.and_then(|p| p.discovery_error.clone()),
-            }
-        } else if provider_info.is_some_and(|p| {
-            p.models.is_empty() && p.discovery_status.as_deref() == Some("pending")
-        }) {
-            ModelAvailabilityStatus::DiscoveryPending
-        } else if effective_model.is_none() {
-            ModelAvailabilityStatus::UseProviderDefault
-        } else {
-            ModelAvailabilityStatus::Ready
         };
         let provider_source = match self.model_source {
             AfStartModelSource::ManualOverride => ModelSelectionSource::RunManualOverride,
@@ -3390,5 +3391,115 @@ mod tests {
         assert_eq!(cold.build_request().unwrap().model, None);
         cold.select_model(Some("removed".into()));
         assert_eq!(cold.build_request().unwrap().model, None);
+    }
+
+    #[test]
+    fn resolve_execution_preview_prioritizes_disabled_and_discovery_over_hidden_and_unsupported() {
+        let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(false));
+        state.reset_for_project("p1".into(), "Demo".into(), "claude".into());
+        state.title_composer.replace_text_in_range(None, "우선순위");
+        let claude_models = vec![PickerModelOption {
+            id: "haiku".into(),
+            label: "Haiku".into(),
+            resolved_id: Some("claude-haiku".into()),
+            is_default: true,
+            efforts: vec!["low".into()],
+            default_effort: Some("low".into()),
+            description: None,
+        }];
+        let base_catalog = vec![
+            PickerProvider {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                supports_effort: true,
+                models: claude_models,
+                discovery_status: Some("live".into()),
+                discovery_error: None,
+            },
+            PickerProvider {
+                id: "codex".into(),
+                display_name: "Codex".into(),
+                supports_effort: true,
+                models: vec![],
+                discovery_status: Some("live".into()),
+                discovery_error: None,
+            },
+        ];
+        state.set_runner_catalog(base_catalog.clone(), |_| false);
+
+        state.select_provider(AfStartProviderChoice::Provider("codex".into()));
+        assert_eq!(
+            state.resolve_execution_preview().availability,
+            ModelAvailabilityStatus::ExplicitModelNotApplied
+        );
+        state.set_runner_catalog(base_catalog.clone(), |id| id == "codex");
+        assert_eq!(
+            state.resolve_execution_preview().availability,
+            ModelAvailabilityStatus::ProviderDisabled
+        );
+        assert!(state.build_request().is_err());
+
+        state.set_runner_catalog(base_catalog.clone(), |_| false);
+        state.select_provider(AfStartProviderChoice::Provider("claude".into()));
+        state.select_model(Some("haiku".into()));
+        assert_eq!(
+            state.resolve_execution_preview().availability,
+            ModelAvailabilityStatus::Ready
+        );
+
+        let failed_catalog = vec![PickerProvider {
+            id: "claude".into(),
+            display_name: "Claude".into(),
+            supports_effort: true,
+            models: vec![],
+            discovery_status: Some("failed".into()),
+            discovery_error: Some("offline".into()),
+        }];
+        state.set_runner_catalog(failed_catalog, |_| false);
+        assert_eq!(
+            state.resolve_execution_preview().availability,
+            ModelAvailabilityStatus::DiscoveryFailed {
+                error: Some("offline".into()),
+            }
+        );
+
+        let pending_catalog = vec![PickerProvider {
+            id: "claude".into(),
+            display_name: "Claude".into(),
+            supports_effort: true,
+            models: vec![],
+            discovery_status: Some("pending".into()),
+            discovery_error: None,
+        }];
+        state.set_runner_catalog(pending_catalog, |_| false);
+        assert_eq!(
+            state.resolve_execution_preview().availability,
+            ModelAvailabilityStatus::DiscoveryPending
+        );
+
+        let populated_missing_catalog = vec![PickerProvider {
+            id: "claude".into(),
+            display_name: "Claude".into(),
+            supports_effort: true,
+            models: vec![PickerModelOption {
+                id: "sonnet".into(),
+                label: "Sonnet".into(),
+                resolved_id: Some("claude-sonnet".into()),
+                is_default: true,
+                efforts: vec!["medium".into()],
+                default_effort: Some("medium".into()),
+                description: None,
+            }],
+            discovery_status: Some("live".into()),
+            discovery_error: None,
+        }];
+        state.set_runner_catalog(populated_missing_catalog, |_| false);
+        assert_eq!(
+            state.resolve_execution_preview().availability,
+            ModelAvailabilityStatus::UnsupportedModel {
+                requested: "haiku".into(),
+            }
+        );
     }
 }

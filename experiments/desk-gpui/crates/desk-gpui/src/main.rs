@@ -2289,13 +2289,19 @@ pub(crate) fn classify_provider_availability(
     };
     let explicit = model.map(str::trim).filter(|s| !s.is_empty());
     if p.models.is_empty() {
-        return match p.discovery_status.as_deref() {
-            Some("failed") => ModelAvailabilityStatus::DiscoveryFailed {
+        if p.discovery_status.as_deref() == Some("failed") {
+            return ModelAvailabilityStatus::DiscoveryFailed {
                 error: p.discovery_error.clone(),
+            };
+        }
+        if !catalog_loaded || matches!(p.discovery_status.as_deref(), None | Some("pending")) {
+            return ModelAvailabilityStatus::DiscoveryPending;
+        }
+        return match explicit {
+            Some(m) => ModelAvailabilityStatus::UnsupportedModel {
+                requested: m.to_string(),
             },
-            Some("pending") => ModelAvailabilityStatus::DiscoveryPending,
-            _ if explicit.is_some() => ModelAvailabilityStatus::Ready,
-            _ => ModelAvailabilityStatus::UseProviderDefault,
+            None => ModelAvailabilityStatus::UseProviderDefault,
         };
     }
     if let Some(m) = explicit {
@@ -2360,6 +2366,10 @@ pub(crate) fn resolve_active_session_selection_with_source(
                 .or(Some(ModelSelectionSource::RoleDefault)),
         )
     } else {
+        let availability = role_def
+            .filter(|r| r.availability.is_unverified_or_blocked())
+            .map(|r| r.availability.clone())
+            .unwrap_or(ModelAvailabilityStatus::UseProviderDefault);
         return ResolvedModelSelection {
             selection: None,
             apply_scope: ModelApplyScope::CurrentSession,
@@ -2367,7 +2377,7 @@ pub(crate) fn resolve_active_session_selection_with_source(
             model_source: None,
             effort_source: None,
             effort_clamp: None,
-            availability: ModelAvailabilityStatus::UseProviderDefault,
+            availability,
             observed_model,
         };
     };
@@ -2430,24 +2440,24 @@ pub(crate) fn resolve_active_session_selection_with_source(
     } else {
         (None, None)
     };
-    let (effort, effort_clamp) = match provider_info {
-        Some(p) => {
-            let clamped = clamp_effort_for_model_with_reason(p, model.as_deref(), req_effort);
-            (clamped.value, Some(clamped.reason))
-        }
-        None => (meta.effort.clone(), None),
-    };
-    let effort_source = req_effort_source.or_else(|| {
-        effort
-            .as_ref()
-            .map(|_| ModelSelectionSource::ProviderDefault)
-    });
     let availability = classify_provider_availability(
         provider_info,
         provider_disabled,
         model.as_deref(),
         catalog_loaded,
     );
+    let (effort, effort_clamp) = match provider_info {
+        Some(p) if !availability.is_unverified_or_blocked() => {
+            let clamped = clamp_effort_for_model_with_reason(p, model.as_deref(), req_effort);
+            (clamped.value, Some(clamped.reason))
+        }
+        _ => (req_effort.map(ToOwned::to_owned), None),
+    };
+    let effort_source = req_effort_source.or_else(|| {
+        effort
+            .as_ref()
+            .map(|_| ModelSelectionSource::ProviderDefault)
+    });
     ResolvedModelSelection {
         selection: Some(ModelSelection {
             provider: provider_info.map(|p| p.id.clone()).unwrap_or(provider),
@@ -4043,17 +4053,14 @@ impl DeskApp {
         cx.subscribe(
             &thread_pane,
             |this, _, _: &thread_pane::ModelPickerResetToDefault, cx| {
-                if this.active_session_id.is_none() {
-                    if this.center_mode == CenterMode::Project
-                        && let Some(pid) = this.active_project_id.as_deref()
-                    {
-                        this.draft_models_by_project
-                            .lock()
-                            .expect("draft_models_by_project")
-                            .remove(pid);
-                    } else {
-                        *this.draft_home_model.lock().expect("draft_home_model") = None;
-                    }
+                if this.active_session_id.is_none()
+                    && this.center_mode == CenterMode::Project
+                    && let Some(pid) = this.active_project_id.as_deref()
+                {
+                    this.draft_models_by_project
+                        .lock()
+                        .expect("draft_models_by_project")
+                        .remove(pid);
                     this.sync_thread_model_picker(cx);
                 }
             },
@@ -6395,13 +6402,14 @@ impl DeskApp {
 
     fn resolve_role_default_with_source(&self, role: &str) -> ResolvedModelSelection {
         let enabled_providers = self.enabled_picker_providers();
-        self.resolve_role_default_with_source_for_providers(role, &enabled_providers)
+        self.resolve_role_default_with_source_for_providers(role, &enabled_providers, false)
     }
 
     fn resolve_role_default_with_source_for_providers(
         &self,
         role: &str,
         enabled_providers: &[PickerProvider],
+        require_listed_provider: bool,
     ) -> ResolvedModelSelection {
         let key = if role == "pm" {
             "pm"
@@ -6418,11 +6426,19 @@ impl DeskApp {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
             .map(ToOwned::to_owned);
-        let (provider, provider_source) = if let Some(cp) = configured_provider
+        let configured_provider_norm = configured_provider
             .as_deref()
-            .filter(|s| !self.is_provider_disabled(s))
+            .map(|s| normalize_session_provider_id(&self.provider_registry, s));
+        let (provider, provider_source) = if let Some(cp) = configured_provider_norm
+            .as_deref()
             .filter(|s| {
-                enabled_providers.is_empty() || enabled_providers.iter().any(|p| p.id == *s)
+                self.is_provider_disabled(s)
+                    || !require_listed_provider
+                    || enabled_providers.is_empty()
+                    || enabled_providers.iter().any(|p| {
+                        normalize_session_provider_id(&self.provider_registry, &p.id)
+                            .eq_ignore_ascii_case(s)
+                    })
             }) {
             (cp.to_string(), Some(ModelSelectionSource::RoleDefault))
         } else if let Some(first) = enabled_providers.first() {
@@ -6431,14 +6447,6 @@ impl DeskApp {
                 Some(ModelSelectionSource::ProviderDefault),
             )
         } else {
-            let availability = if configured_provider
-                .as_deref()
-                .is_some_and(|s| self.is_provider_disabled(s))
-            {
-                ModelAvailabilityStatus::ProviderDisabled
-            } else {
-                ModelAvailabilityStatus::UseProviderDefault
-            };
             return ResolvedModelSelection {
                 selection: None,
                 apply_scope,
@@ -6446,23 +6454,37 @@ impl DeskApp {
                 model_source: None,
                 effort_source: None,
                 effort_clamp: None,
-                availability,
+                availability: ModelAvailabilityStatus::UseProviderDefault,
                 observed_model: None,
             };
         };
-        let configured_model = entry
-            .and_then(|v| v.get("model"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let configured_effort = entry
-            .and_then(|v| v.get("effort"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let provider_info = enabled_providers.iter().find(|p| p.id == provider);
+        let configured_provider_matches = configured_provider_norm
+            .as_deref()
+            .is_none_or(|cp| cp.eq_ignore_ascii_case(&provider));
+        let configured_model = configured_provider_matches
+            .then(|| {
+                entry
+                    .and_then(|v| v.get("model"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .flatten();
+        let configured_effort = configured_provider_matches
+            .then(|| {
+                entry
+                    .and_then(|v| v.get("effort"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .flatten();
+        let provider_info = enabled_providers.iter().find(|p| {
+            normalize_session_provider_id(&self.provider_registry, &p.id)
+                .eq_ignore_ascii_case(&provider)
+        });
         let (resolved_model, model_source) = if let Some(m) = configured_model {
             (Some(m), Some(ModelSelectionSource::RoleDefault))
         } else if let Some(m) = provider_info
@@ -6473,8 +6495,14 @@ impl DeskApp {
         } else {
             (None, None)
         };
+        let availability = classify_provider_availability(
+            provider_info,
+            self.is_provider_disabled(&provider),
+            resolved_model.as_deref(),
+            self.picker_catalog_loaded,
+        );
         let (resolved_effort, effort_clamp, effort_source) = match provider_info {
-            Some(p) => {
+            Some(p) if !availability.is_unverified_or_blocked() => {
                 let clamped = clamp_effort_for_model_with_reason(
                     p,
                     resolved_model.as_deref(),
@@ -6489,14 +6517,13 @@ impl DeskApp {
                 };
                 (clamped.value, Some(clamped.reason), src)
             }
-            None => (None, None, None),
+            _ => {
+                let src = configured_effort
+                    .as_ref()
+                    .map(|_| ModelSelectionSource::RoleDefault);
+                (configured_effort, None, src)
+            }
         };
-        let availability = classify_provider_availability(
-            provider_info,
-            self.is_provider_disabled(&provider),
-            resolved_model.as_deref(),
-            self.picker_catalog_loaded,
-        );
         ResolvedModelSelection {
             selection: Some(ModelSelection {
                 provider,
@@ -6570,8 +6597,11 @@ impl DeskApp {
         ];
         let mut previews = Vec::with_capacity(roles.len());
         for (role_key, role_label) in roles {
-            let resolved = self
-                .resolve_role_default_with_source_for_providers(role_key, &ready_picker_providers);
+            let resolved = self.resolve_role_default_with_source_for_providers(
+                role_key,
+                &ready_picker_providers,
+                true,
+            );
             let value_summary = if resolved.availability.is_unverified_or_blocked() {
                 resolved.availability.label_ko()
             } else if let Some(sel) = resolved.selection.as_ref() {
@@ -6597,7 +6627,9 @@ impl DeskApp {
                 "기본값 사용".to_string()
             };
             let source_summary = resolved.source_summary_ko();
-            let clamp_note = resolved.effort_clamp.as_ref().and_then(|c| c.summary_ko());
+            let clamp_note = (!resolved.availability.is_unverified_or_blocked())
+                .then(|| resolved.effort_clamp.as_ref().and_then(|c| c.summary_ko()))
+                .flatten();
             previews.push(SetupRoleModelPreview {
                 role_key,
                 role_label,
@@ -6623,7 +6655,7 @@ impl DeskApp {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            if let Some(pending) = self
+            if let Some(mut pending) = self
                 .pending_session_model_patches
                 .lock()
                 .expect("pending_model_patches")
@@ -6631,14 +6663,11 @@ impl DeskApp {
                 .map(|(_, sel)| sel.clone())
             {
                 let disabled = self.is_provider_disabled(&pending.provider);
-                let p_info = enabled_providers.iter().find(|p| p.id == pending.provider);
-                let effort_clamp = p_info.map(|p| {
-                    clamp_effort_for_model_with_reason(
-                        p,
-                        pending.model.as_deref(),
-                        pending.effort.as_deref(),
-                    )
-                    .reason
+                let pending_prov_norm =
+                    normalize_session_provider_id(&self.provider_registry, &pending.provider);
+                let p_info = enabled_providers.iter().find(|p| {
+                    normalize_session_provider_id(&self.provider_registry, &p.id)
+                        .eq_ignore_ascii_case(&pending_prov_norm)
                 });
                 let availability = classify_provider_availability(
                     p_info,
@@ -6646,16 +6675,38 @@ impl DeskApp {
                     pending.model.as_deref(),
                     self.picker_catalog_loaded,
                 );
+                let requested_effort = pending
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let effort_clamp = match p_info {
+                    Some(p) if !availability.is_unverified_or_blocked() => {
+                        let clamped = clamp_effort_for_model_with_reason(
+                            p,
+                            pending.model.as_deref(),
+                            requested_effort.as_deref(),
+                        );
+                        pending.effort = clamped.value;
+                        Some(clamped.reason)
+                    }
+                    _ => None,
+                };
+                let effort_source = if requested_effort.is_some() {
+                    Some(ModelSelectionSource::Session)
+                } else if pending.effort.is_some() {
+                    Some(ModelSelectionSource::ProviderDefault)
+                } else {
+                    None
+                };
                 ResolvedModelSelection {
                     provider_source: Some(ModelSelectionSource::Session),
                     model_source: pending
                         .model
                         .as_ref()
                         .map(|_| ModelSelectionSource::Session),
-                    effort_source: pending
-                        .effort
-                        .as_ref()
-                        .map(|_| ModelSelectionSource::Session),
+                    effort_source,
                     effort_clamp,
                     availability,
                     apply_scope: ModelApplyScope::CurrentSession,
@@ -6705,16 +6756,13 @@ impl DeskApp {
                 .expect("draft_models_by_project")
                 .get(pid)
                 .cloned();
-            if let Some(saved) = saved_project_draft {
+            if let Some(mut saved) = saved_project_draft {
                 let disabled = self.is_provider_disabled(&saved.provider);
-                let p_info = enabled_providers.iter().find(|p| p.id == saved.provider);
-                let effort_clamp = p_info.map(|p| {
-                    clamp_effort_for_model_with_reason(
-                        p,
-                        saved.model.as_deref(),
-                        saved.effort.as_deref(),
-                    )
-                    .reason
+                let saved_prov_norm =
+                    normalize_session_provider_id(&self.provider_registry, &saved.provider);
+                let p_info = enabled_providers.iter().find(|p| {
+                    normalize_session_provider_id(&self.provider_registry, &p.id)
+                        .eq_ignore_ascii_case(&saved_prov_norm)
                 });
                 let availability = classify_provider_availability(
                     p_info,
@@ -6722,16 +6770,38 @@ impl DeskApp {
                     saved.model.as_deref(),
                     self.picker_catalog_loaded,
                 );
+                let requested_effort = saved
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let effort_clamp = match p_info {
+                    Some(p) if !availability.is_unverified_or_blocked() => {
+                        let clamped = clamp_effort_for_model_with_reason(
+                            p,
+                            saved.model.as_deref(),
+                            requested_effort.as_deref(),
+                        );
+                        saved.effort = clamped.value;
+                        Some(clamped.reason)
+                    }
+                    _ => None,
+                };
+                let effort_source = if requested_effort.is_some() {
+                    Some(ModelSelectionSource::SavedDraft)
+                } else if saved.effort.is_some() {
+                    Some(ModelSelectionSource::ProviderDefault)
+                } else {
+                    None
+                };
                 ResolvedModelSelection {
                     provider_source: Some(ModelSelectionSource::SavedDraft),
                     model_source: saved
                         .model
                         .as_ref()
                         .map(|_| ModelSelectionSource::SavedDraft),
-                    effort_source: saved
-                        .effort
-                        .as_ref()
-                        .map(|_| ModelSelectionSource::SavedDraft),
+                    effort_source,
                     effort_clamp,
                     availability,
                     apply_scope: ModelApplyScope::ProjectDraft,
@@ -6741,11 +6811,16 @@ impl DeskApp {
             } else {
                 let role_def = self.resolve_role_default_with_source("pm");
                 let proj_def = self.project_defaults.get(pid);
-                let proj_provider_raw = proj_def.and_then(|d| d.provider.clone());
-                let proj_provider_enabled = proj_provider_raw
-                    .clone()
-                    .filter(|p| !self.is_provider_disabled(p));
-                let (provider, provider_source) = if let Some(p) = proj_provider_enabled {
+                let proj_provider_raw = proj_def
+                    .and_then(|d| d.provider.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                    .map(ToOwned::to_owned);
+                let proj_provider_norm = proj_provider_raw
+                    .as_deref()
+                    .map(|p| normalize_session_provider_id(&self.provider_registry, p))
+                    .filter(|p| !p.is_empty());
+                let (provider, provider_source) = if let Some(p) = proj_provider_norm.clone() {
                     (Some(p), Some(ModelSelectionSource::ProjectDefault))
                 } else if let Some(rs) = role_def.selection.as_ref() {
                     (
@@ -6763,15 +6838,30 @@ impl DeskApp {
                     (None, None)
                 };
                 if let Some(prov) = provider {
-                    let provider_info = enabled_providers.iter().find(|p| p.id == prov);
+                    let prov_norm =
+                        normalize_session_provider_id(&self.provider_registry, &prov);
+                    let provider_info = enabled_providers.iter().find(|p| {
+                        normalize_session_provider_id(&self.provider_registry, &p.id)
+                            .eq_ignore_ascii_case(&prov_norm)
+                    });
+                    let proj_provider_matches = proj_provider_norm
+                        .as_deref()
+                        .is_none_or(|p| p.eq_ignore_ascii_case(&prov_norm));
                     let role_matches = role_def
                         .selection
                         .as_ref()
-                        .is_some_and(|d| d.provider == prov)
+                        .is_some_and(|d| {
+                            normalize_session_provider_id(&self.provider_registry, &d.provider)
+                                .eq_ignore_ascii_case(&prov_norm)
+                        })
                         .then_some(&role_def);
-                    let (model, model_source) = if let Some(m) = proj_def
-                        .and_then(|d| d.model.clone())
-                        .filter(|s| !s.trim().is_empty())
+                    let (model, model_source) = if let Some(m) = proj_provider_matches
+                        .then(|| {
+                            proj_def
+                                .and_then(|d| d.model.clone())
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .flatten()
                     {
                         (Some(m), Some(ModelSelectionSource::ProjectDefault))
                     } else if let Some(m) = role_matches
@@ -6792,10 +6882,14 @@ impl DeskApp {
                     } else {
                         (None, None)
                     };
-                    let proj_eff = proj_def
-                        .and_then(|d| d.effort.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                    let proj_eff = proj_provider_matches
+                        .then(|| {
+                            proj_def
+                                .and_then(|d| d.effort.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .flatten();
                     let role_eff = role_matches
                         .and_then(|r| r.selection.as_ref()?.effort.as_deref())
                         .map(str::trim)
@@ -6812,8 +6906,14 @@ impl DeskApp {
                     } else {
                         (None, None)
                     };
+                    let availability = classify_provider_availability(
+                        provider_info,
+                        self.is_provider_disabled(&prov),
+                        model.as_deref(),
+                        self.picker_catalog_loaded,
+                    );
                     let (effort, effort_clamp, effort_source) = match provider_info {
-                        Some(p) => {
+                        Some(p) if !availability.is_unverified_or_blocked() => {
                             let clamped = clamp_effort_for_model_with_reason(
                                 p,
                                 model.as_deref(),
@@ -6827,14 +6927,8 @@ impl DeskApp {
                             });
                             (clamped.value, Some(clamped.reason), src)
                         }
-                        None => (None, None, req_effort_source),
+                        _ => (req_effort.map(ToOwned::to_owned), None, req_effort_source),
                     };
-                    let availability = classify_provider_availability(
-                        provider_info,
-                        self.is_provider_disabled(&prov),
-                        model.as_deref(),
-                        self.picker_catalog_loaded,
-                    );
                     ResolvedModelSelection {
                         selection: Some(ModelSelection {
                             provider: prov,
@@ -6850,11 +6944,13 @@ impl DeskApp {
                         observed_model: None,
                     }
                 } else {
-                    let availability = if proj_provider_raw
+                    let availability = if proj_provider_norm
                         .as_deref()
                         .is_some_and(|p| self.is_provider_disabled(p))
                     {
                         ModelAvailabilityStatus::ProviderDisabled
+                    } else if role_def.availability.is_unverified_or_blocked() {
+                        role_def.availability.clone()
                     } else {
                         ModelAvailabilityStatus::UseProviderDefault
                     };
@@ -6877,16 +6973,13 @@ impl DeskApp {
                 .lock()
                 .expect("draft_home_model")
                 .clone();
-            if let Some(saved) = saved_home_draft {
+            if let Some(mut saved) = saved_home_draft {
                 let disabled = self.is_provider_disabled(&saved.provider);
-                let p_info = enabled_providers.iter().find(|p| p.id == saved.provider);
-                let effort_clamp = p_info.map(|p| {
-                    clamp_effort_for_model_with_reason(
-                        p,
-                        saved.model.as_deref(),
-                        saved.effort.as_deref(),
-                    )
-                    .reason
+                let saved_prov_norm =
+                    normalize_session_provider_id(&self.provider_registry, &saved.provider);
+                let p_info = enabled_providers.iter().find(|p| {
+                    normalize_session_provider_id(&self.provider_registry, &p.id)
+                        .eq_ignore_ascii_case(&saved_prov_norm)
                 });
                 let availability = classify_provider_availability(
                     p_info,
@@ -6894,16 +6987,38 @@ impl DeskApp {
                     saved.model.as_deref(),
                     self.picker_catalog_loaded,
                 );
+                let requested_effort = saved
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let effort_clamp = match p_info {
+                    Some(p) if !availability.is_unverified_or_blocked() => {
+                        let clamped = clamp_effort_for_model_with_reason(
+                            p,
+                            saved.model.as_deref(),
+                            requested_effort.as_deref(),
+                        );
+                        saved.effort = clamped.value;
+                        Some(clamped.reason)
+                    }
+                    _ => None,
+                };
+                let effort_source = if requested_effort.is_some() {
+                    Some(ModelSelectionSource::RoleDefault)
+                } else if saved.effort.is_some() {
+                    Some(ModelSelectionSource::ProviderDefault)
+                } else {
+                    None
+                };
                 ResolvedModelSelection {
-                    provider_source: Some(ModelSelectionSource::SavedDraft),
+                    provider_source: Some(ModelSelectionSource::RoleDefault),
                     model_source: saved
                         .model
                         .as_ref()
-                        .map(|_| ModelSelectionSource::SavedDraft),
-                    effort_source: saved
-                        .effort
-                        .as_ref()
-                        .map(|_| ModelSelectionSource::SavedDraft),
+                        .map(|_| ModelSelectionSource::RoleDefault),
+                    effort_source,
                     effort_clamp,
                     availability,
                     apply_scope: ModelApplyScope::HomeRoleDefault,
@@ -14455,8 +14570,8 @@ impl DeskApp {
                 .unwrap_or(serde_json::Value::Null);
             if self.settings_providers != next_settings_providers {
                 self.settings_providers = next_settings_providers;
-                *self.draft_home_model.lock().expect("draft_home_model") = None;
             }
+            *self.draft_home_model.lock().expect("draft_home_model") = None;
             self.af_workflow_defaults =
                 af_workflow_codec::parse_workflow_defaults_from_settings(&registry, &snap.settings);
             self.project_default_accounts = snap

@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    AfStartRunOutcome, CapabilityId, CapabilityState, DeskClient, DeskConfig, HostMode,
-    ProjectSettingsPatch, SessionContextUsageSummary, SetupCheck, SetupCheckState,
-    SetupStatusResponse,
+    AfStartRunOutcome, DeskClient, DeskConfig, DeskError, HostMode, ProjectSettingsPatch,
+    SessionContextUsageSummary, SetupCheck, SetupCheckState, SetupStatusResponse,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Entity, Keystroke, WindowBounds,
@@ -22,7 +23,8 @@ use crate::bench::BenchTracker;
 use crate::bots_pane::LayoutProbe;
 use crate::cli::Args;
 use crate::features::workflows::af_start_modal::{
-    AfStartClickProbe, AfStartModelSource, AfStartProviderChoice,
+    AfStartClickProbe, AfStartModalState, AfStartModelSource, AfStartProviderChoice,
+    AfStartResolvedModelPreview,
 };
 use crate::icons::DeskAssets;
 use crate::model_picker::{
@@ -282,6 +284,67 @@ fn start_isolated_desk_server(
     (url, ChildGuard(Some(child)))
 }
 
+fn http_json(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let addr = base_url.strip_prefix("http://").expect("http:// base_url");
+    let mut stream = TcpStream::connect(addr).expect("connect server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set timeout");
+    let payload = body
+        .map(|v| serde_json::to_vec(v).expect("encode body"))
+        .unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n"
+    );
+    if !payload.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).expect("write headers");
+    if !payload.is_empty() {
+        stream.write_all(&payload).expect("write payload");
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_raw) = text.split_once("\r\n\r\n").expect("split HTTP response");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("parse HTTP status");
+    let trimmed = body_raw.trim();
+    let parsed = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut decoded = String::new();
+        let mut rest = body_raw;
+        while let Some((size_hex, after)) = rest.split_once("\r\n") {
+            let chunk_len = usize::from_str_radix(size_hex.trim(), 16).unwrap_or(0);
+            if chunk_len == 0 || after.len() < chunk_len {
+                break;
+            }
+            decoded.push_str(&after[..chunk_len]);
+            rest = after[chunk_len..]
+                .strip_prefix("\r\n")
+                .unwrap_or(&after[chunk_len..]);
+        }
+        serde_json::from_str(&decoded).unwrap_or(Value::Null)
+    } else {
+        serde_json::from_str(trimmed).unwrap_or(Value::Null)
+    };
+    (status, parsed)
+}
+
 async fn wait_for_ui<F>(cx: &mut gpui::AsyncApp, label: &str, mut predicate: F)
 where
     F: FnMut(&mut gpui::AsyncApp) -> bool,
@@ -297,6 +360,107 @@ where
         );
         cx.background_executor().timer(Duration::from_millis(15)).await;
     }
+}
+
+async fn wait_for_ui_diag<F, D>(
+    cx: &mut gpui::AsyncApp,
+    label: &str,
+    mut predicate: F,
+    mut diag: D,
+) where
+    F: FnMut(&mut gpui::AsyncApp) -> bool,
+    D: FnMut(&mut gpui::AsyncApp) -> String,
+{
+    let deadline = Instant::now();
+    loop {
+        if predicate(cx) {
+            return;
+        }
+        if deadline.elapsed() >= Duration::from_secs(10) {
+            let detail = diag(cx);
+            panic!("timed out waiting for {label}: {detail}");
+        }
+        cx.background_executor().timer(Duration::from_millis(15)).await;
+    }
+}
+
+fn af_start_diag(
+    state: &AfStartModalState,
+    preview: &AfStartResolvedModelPreview,
+) -> String {
+    format!(
+        "selector={:?} caps=(present={}, stage_models={}, effort_max={}, unverified_start={}) state=(provider_choice={:?}, selected_model={:?}, selected_effort={:?}, model_source={:?}, needs_reselection={}, wf_defaults_keys={}) preview=(scope={:?}, wire_provider={:?}, model={:?}, effort={:?}, provider_source={:?}, model_source={:?}, effort_source={:?}, availability={:?}, step_overrides={:?}, can_reset={})",
+        state.selected_selector,
+        state.capabilities.is_some(),
+        state.stage_models_available(),
+        state.effort_max_available(),
+        state.unverified_start_models_available(),
+        state.provider_choice,
+        state.selected_model.as_deref(),
+        state.selected_effort.as_deref(),
+        state.model_source,
+        state.needs_reselection,
+        state.workflow_defaults.len(),
+        preview.apply_scope,
+        preview.wire_provider,
+        preview.model.as_deref(),
+        preview.effort.as_deref(),
+        preview.provider_source,
+        preview.model_source,
+        preview.effort_source,
+        preview.availability,
+        preview.step_overrides,
+        preview.can_reset_to_default,
+    )
+}
+
+fn app_thread_diag(cx: &mut gpui::AsyncApp, app_entity: &Entity<DeskApp>) -> String {
+    app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            let resolved = pane.effective_resolved_model().map(|r| {
+                let selection = r
+                    .selection
+                    .as_ref()
+                    .map(|s| (s.provider.clone(), s.model.clone(), s.effort.clone()));
+                (
+                    r.apply_scope,
+                    r.provider_source,
+                    r.model_source,
+                    r.effort_source,
+                    r.effort_clamp,
+                    r.availability,
+                    selection,
+                )
+            });
+            format!(
+                "center={:?} session_active={} project={:?} can_start_work={} catalog_loaded={} picker_open={} resolved={:?}",
+                app.center_mode,
+                app.active_session_id.is_some(),
+                app.active_project_id.as_deref(),
+                app.surface_state.can_start_work(),
+                app.picker_catalog_loaded,
+                pane.is_model_picker_open(),
+                resolved,
+            )
+        })
+        .unwrap_or_else(|_| "app_entity unavailable".to_string())
+}
+
+fn open_project_draft(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    ui_tx: &async_channel::Sender<BackendMsg>,
+    project_id: &str,
+) {
+    app_entity
+        .read_with(cx, |app, _| {
+            *app.pending_new_task_project_slot
+                .lock()
+                .expect("new_task_proj") = Some(project_id.to_string());
+        })
+        .expect("set pending_new_task_project_slot");
+    let _ = ui_tx.try_send(BackendMsg::OpenNewSessionModal);
 }
 
 fn make_setup_check(id: &str, label: &str, ready: bool) -> SetupCheck {
@@ -406,7 +570,7 @@ pub fn run() {
     }));
 
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let client = runtime.block_on(async {
+    let (client, pm_sid) = runtime.block_on(async {
         let health = DeskClient::probe_health(&base_url)
             .await
             .expect("probe_health");
@@ -437,66 +601,31 @@ pub fn run() {
                         { "provider": "claude", "model": CLAUDE_FAST, "account": "default" },
                         { "provider": "claude", "model": CLAUDE_LONG, "account": "default" },
                         { "provider": "codex", "model": CODEX_MODEL, "account": "default" }
-                    ],
-                    "orchestrator": {
-                        "provider": "claude",
-                        "model": CLAUDE_OPUS,
-                        "effort": "medium"
-                    },
-                    "pm": {
-                        "provider": "claude",
-                        "model": CLAUDE_OPUS,
-                        "effort": "high"
-                    },
-                    "agent": {
-                        "provider": "claude",
-                        "model": CLAUDE_OPUS,
-                        "effort": "high"
-                    }
-                },
-                "af": {
-                    "workflowDefaults": {
-                        "core-stage1": {
-                            "provider": "claude",
-                            "model": CLAUDE_OPUS,
-                            "effort": "high",
-                            "steps": {
-                                "work": {
-                                    "model": CLAUDE_FAST,
-                                    "effort": "medium"
-                                }
-                            }
-                        }
-                    }
+                    ]
                 }
             }))
             .await
-            .expect("seed role and workflow defaults");
-        client
-            .patch_project_settings(
-                "proj-alpha",
-                &ProjectSettingsPatch {
-                    default_provider: Some(Some("claude".to_string())),
-                    default_model: Some(Some(CLAUDE_OPUS.to_string())),
-                    default_effort: Some(Some("high".to_string())),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("seed proj-alpha defaults");
-        client
-            .patch_project_settings(
-                "proj-beta",
-                &ProjectSettingsPatch {
-                    default_provider: Some(Some("codex".to_string())),
-                    default_model: Some(Some(CODEX_MODEL.to_string())),
-                    default_effort: Some(Some("low".to_string())),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("seed proj-beta defaults");
-        client
+            .expect("seed allowlist");
+        let (pm_st, pm_body) = http_json(
+            &base_url,
+            "POST",
+            "/api/sessions",
+            token,
+            Some(&json!({
+                "projectId": "proj-alpha",
+                "role": "pm",
+                "provider": "claude",
+                "purpose": "pm model source journey",
+                "title": "Journey PM Session"
+            })),
+        );
+        assert!(matches!(pm_st, 200 | 201), "create pm session: {pm_st} {pm_body}");
+        let pm_sid = pm_body["sessionId"]
+            .as_str()
+            .or_else(|| pm_body["session"]["id"].as_str())
+            .expect("pm session id")
+            .to_string();
+        (client, pm_sid)
     });
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
@@ -574,15 +703,23 @@ pub fn run() {
             let ui_tx_flow = ui_tx.clone();
             let rt_flow = Arc::clone(&runtime);
             let client_flow = client.clone();
+            let backend_flow = Arc::clone(&backend);
+            let base_url_flow = base_url.clone();
+            let root_flow = root.clone();
+            let data_dir_flow = data_dir.clone();
+            let fake_host_home_flow = fake_host_home.clone();
+            let af_bin_flow = af_bin.clone();
+            let pm_sid_flow = pm_sid.clone();
 
             cx.spawn(async move |cx| {
                 let any_win: AnyWindowHandle = win.into();
 
-                wait_for_ui(cx, "both projects hydrated", |cx| {
+                wait_for_ui(cx, "both projects and pm session hydrated", |cx| {
                     app_entity
                         .read_with(cx, |app, _| {
                             app.has_project("proj-alpha")
                                 && app.has_project("proj-beta")
+                                && app.sessions_meta.contains_key(&pm_sid_flow)
                                 && app.picker_catalog_loaded
                                 && app
                                     .picker_providers
@@ -634,11 +771,34 @@ pub fn run() {
                         app.sync_setup_model_preview();
                         assert_eq!(app.setup_state.ready_provider_names.len(), 1);
                         assert_eq!(app.setup_state.role_model_previews.len(), 3);
-                        assert!(
-                            app.setup_state.role_model_previews[0]
-                                .value_summary
-                                .contains("Journey Opus")
-                        );
+                        for preview in &app.setup_state.role_model_previews {
+                            assert_eq!(
+                                preview.resolved.provider_source,
+                                Some(ModelSelectionSource::ProviderDefault)
+                            );
+                            assert_eq!(
+                                preview.resolved.model_source,
+                                Some(ModelSelectionSource::ProviderDefault)
+                            );
+                            assert_eq!(
+                                preview.resolved.availability,
+                                ModelAvailabilityStatus::Ready
+                            );
+                            let sel = preview
+                                .resolved
+                                .selection
+                                .as_ref()
+                                .expect("unseeded 1-provider selection");
+                            assert_eq!(sel.provider, "claude");
+                            assert!(
+                                matches!(
+                                    sel.model.as_deref(),
+                                    Some(CLAUDE_OPUS | CLAUDE_FAST | CLAUDE_LONG)
+                                ),
+                                "unexpected unseeded model: {:?}",
+                                sel.model
+                            );
+                        }
 
                         app.setup_state.status = Some(SetupStatusResponse {
                             checked_at: None,
@@ -654,9 +814,15 @@ pub fn run() {
                         app.sync_setup_model_preview();
                         assert_eq!(app.setup_state.ready_provider_names.len(), 2);
                         assert_eq!(app.setup_state.role_model_previews.len(), 3);
+                        assert_eq!(
+                            app.setup_state.role_model_previews[0]
+                                .resolved
+                                .provider_source,
+                            Some(ModelSelectionSource::ProviderDefault)
+                        );
                         cx.notify();
                     })
-                    .expect("verify setup 0/1/multi providers");
+                    .expect("verify unseeded setup 0/1/multi providers");
                 capture_stage_frame(cx, any_win, "setup-role-preview").await;
 
                 let _ = ui_tx_flow.try_send(BackendMsg::SetupUiAction(
@@ -691,12 +857,243 @@ pub fn run() {
                     "opening/closing setup must not trigger execution"
                 );
 
-                let _ = ui_tx_flow.try_send(BackendMsg::SelectProject("proj-alpha".to_string()));
-                wait_for_ui(cx, "select proj-alpha", |cx| {
+                app_entity
+                    .update(cx, |app, cx| {
+                        let slot = Arc::clone(&app.session_slot);
+                        app.navigate_home(&slot, cx);
+                        app.active_session_id = None;
+                        app.center_mode = CenterMode::Home;
+                        app.sync_thread_model_picker(cx);
+                    })
+                    .expect("switch to unseeded Home");
+
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let resolved = app
+                            .thread_pane
+                            .read(cx)
+                            .effective_resolved_model()
+                            .expect("unseeded home resolved");
+                        assert_eq!(resolved.apply_scope, ModelApplyScope::HomeRoleDefault);
+                        assert_eq!(
+                            resolved.provider_source,
+                            Some(ModelSelectionSource::ProviderDefault)
+                        );
+                        assert_eq!(
+                            resolved.model_source,
+                            Some(ModelSelectionSource::ProviderDefault)
+                        );
+                        assert!(!resolved.can_reset_to_default());
+                    })
+                    .expect("assert unseeded Home uses ProviderDefault");
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(pm_sid_flow.clone()));
+                wait_for_ui(cx, "select unseeded pm session", |cx| {
                     app_entity
-                        .read_with(cx, |app, _| {
-                            app.center_mode == CenterMode::Project
-                                && app.active_project_id.as_deref() == Some("proj-alpha")
+                        .read_with(cx, |app, cx| {
+                            app.active_session_id.as_deref() == Some(pm_sid_flow.as_str())
+                                && app
+                                    .thread_pane
+                                    .read(cx)
+                                    .effective_resolved_model()
+                                    .is_some_and(|r| {
+                                        r.apply_scope == ModelApplyScope::CurrentSession
+                                            && r.model_source
+                                                == Some(ModelSelectionSource::ProviderDefault)
+                                    })
+                        })
+                        .unwrap_or(false)
+                })
+                .await;
+
+                let gen_sid = rt_flow.block_on(async {
+                    client_flow
+                        .patch_settings(&json!({
+                            "providers": {
+                                "allowlist": [
+                                    { "provider": "claude", "model": CLAUDE_OPUS, "account": "default" },
+                                    { "provider": "claude", "model": CLAUDE_FAST, "account": "default" },
+                                    { "provider": "claude", "model": CLAUDE_LONG, "account": "default" },
+                                    { "provider": "codex", "model": CODEX_MODEL, "account": "default" }
+                                ],
+                                "orchestrator": {
+                                    "provider": "claude",
+                                    "model": CLAUDE_OPUS,
+                                    "effort": "medium"
+                                },
+                                "pm": {
+                                    "provider": "claude",
+                                    "model": CLAUDE_OPUS,
+                                    "effort": "high"
+                                },
+                                "agent": {
+                                    "provider": "claude",
+                                    "model": CLAUDE_OPUS,
+                                    "effort": "high"
+                                }
+                            },
+                            "af": {
+                                "workflowDefaults": {
+                                    "core-stage1": {
+                                        "provider": "claude",
+                                        "model": CLAUDE_OPUS,
+                                        "effort": "high",
+                                        "steps": {
+                                            "work": {
+                                                "model": CLAUDE_FAST,
+                                                "effort": "medium"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }))
+                        .await
+                        .expect("seed role and workflow defaults");
+                    client_flow
+                        .patch_project_settings(
+                            "proj-alpha",
+                            &ProjectSettingsPatch {
+                                default_provider: Some(Some("claude".to_string())),
+                                default_model: Some(Some(CLAUDE_OPUS.to_string())),
+                                default_effort: Some(Some("high".to_string())),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("seed proj-alpha defaults");
+                    client_flow
+                        .patch_project_settings(
+                            "proj-beta",
+                            &ProjectSettingsPatch {
+                                default_provider: Some(Some("codex".to_string())),
+                                default_model: Some(Some(CODEX_MODEL.to_string())),
+                                default_effort: Some(Some("low".to_string())),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("seed proj-beta defaults");
+                    let (gen_st, gen_body) = http_json(
+                        &base_url_flow,
+                        "POST",
+                        "/api/sessions",
+                        token,
+                        Some(&json!({
+                            "projectId": "proj-beta",
+                            "role": "worker",
+                            "provider": "codex",
+                            "model": CODEX_MODEL,
+                            "effort": "low",
+                            "purpose": "general model source journey",
+                            "title": "Journey General Session"
+                        })),
+                    );
+                    assert!(
+                        matches!(gen_st, 200 | 201),
+                        "create general session: {gen_st} {gen_body}"
+                    );
+                    gen_body["sessionId"]
+                        .as_str()
+                        .or_else(|| gen_body["session"]["id"].as_str())
+                        .expect("general session id")
+                        .to_string()
+                });
+
+                wait_for_ui(cx, "seeded role defaults and general session hydrated", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.sessions_meta.contains_key(&gen_sid)
+                                && app
+                                    .thread_pane
+                                    .read(cx)
+                                    .effective_resolved_model()
+                                    .is_some_and(|r| {
+                                        r.apply_scope == ModelApplyScope::CurrentSession
+                                            && r.model_source
+                                                == Some(ModelSelectionSource::RoleDefault)
+                                            && r.effort_source
+                                                == Some(ModelSelectionSource::RoleDefault)
+                                    })
+                        })
+                        .unwrap_or(false)
+                })
+                .await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            let resolved = pane
+                                .effective_resolved_model()
+                                .expect("pm session resolved");
+                            assert_eq!(resolved.apply_scope, ModelApplyScope::CurrentSession);
+                            assert_eq!(
+                                resolved.provider_source,
+                                Some(ModelSelectionSource::Session)
+                            );
+                            assert_eq!(
+                                resolved.model_source,
+                                Some(ModelSelectionSource::RoleDefault)
+                            );
+                            assert_eq!(
+                                resolved.effort_source,
+                                Some(ModelSelectionSource::RoleDefault)
+                            );
+                            assert_eq!(resolved.availability, ModelAvailabilityStatus::Ready);
+                            assert_eq!(
+                                resolved.selection.as_ref().and_then(|s| s.model.as_deref()),
+                                Some(CLAUDE_OPUS)
+                            );
+                            assert_eq!(
+                                resolved.selection.as_ref().and_then(|s| s.effort.as_deref()),
+                                Some("high")
+                            );
+                            pane.set_session_context_usage(
+                                Some(1200),
+                                Some(SessionContextUsageSummary {
+                                    model: Some("claude-observed-after-turn".to_string()),
+                                    usage_status: "observed".to_string(),
+                                    used_tokens: Some(1200),
+                                    ..Default::default()
+                                }),
+                                false,
+                                cx,
+                            );
+                            let observed_resolved = pane
+                                .effective_resolved_model()
+                                .expect("active session resolved with observed");
+                            assert_eq!(
+                                observed_resolved
+                                    .selection
+                                    .as_ref()
+                                    .and_then(|s| s.model.as_deref()),
+                                Some(CLAUDE_OPUS)
+                            );
+                            assert_eq!(
+                                observed_resolved.observed_model.as_deref(),
+                                Some("claude-observed-after-turn")
+                            );
+                            pane.set_session_context_usage(None, None, false, cx);
+                        });
+                    })
+                    .expect("assert active PM session inheritance and observed model");
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(gen_sid.clone()));
+                wait_for_ui(cx, "select general active session", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.active_session_id.as_deref() == Some(gen_sid.as_str())
+                                && app
+                                    .thread_pane
+                                    .read(cx)
+                                    .effective_resolved_model()
+                                    .is_some_and(|r| {
+                                        r.apply_scope == ModelApplyScope::CurrentSession
+                                            && r.selection
+                                                .as_ref()
+                                                .map(|s| s.provider.as_str())
+                                                == Some("codex")
+                                    })
                         })
                         .unwrap_or(false)
                 })
@@ -708,27 +1105,88 @@ pub fn run() {
                             .thread_pane
                             .read(cx)
                             .effective_resolved_model()
-                            .expect("proj-alpha resolved");
-                        assert_eq!(resolved.apply_scope, ModelApplyScope::ProjectDraft);
+                            .expect("general session resolved");
+                        assert_eq!(resolved.apply_scope, ModelApplyScope::CurrentSession);
                         assert_eq!(
-                            resolved.model_source,
-                            Some(ModelSelectionSource::ProjectDefault)
+                            resolved.provider_source,
+                            Some(ModelSelectionSource::Session)
                         );
+                        assert_eq!(resolved.model_source, Some(ModelSelectionSource::Session));
+                        assert_eq!(resolved.effort_source, Some(ModelSelectionSource::Session));
+                        assert_eq!(resolved.availability, ModelAvailabilityStatus::Ready);
                         assert_eq!(
-                            resolved.effort_source,
-                            Some(ModelSelectionSource::ProjectDefault)
+                            resolved.selection.as_ref().map(|s| s.provider.as_str()),
+                            Some("codex")
                         );
-                        assert_eq!(resolved.effort_clamp, Some(EffortClampReason::Exact));
                         assert_eq!(
                             resolved.selection.as_ref().and_then(|s| s.model.as_deref()),
-                            Some(CLAUDE_OPUS)
+                            Some(CODEX_MODEL)
                         );
                         assert_eq!(
                             resolved.selection.as_ref().and_then(|s| s.effort.as_deref()),
-                            Some("high")
+                            Some("low")
                         );
                     })
-                    .expect("assert proj-alpha default");
+                    .expect("assert general active session isolated from PM session");
+
+                open_project_draft(cx, &app_entity, &ui_tx_flow, "proj-alpha");
+                wait_for_ui(cx, "select proj-alpha", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.is_none()
+                                && app.active_project_id.as_deref() == Some("proj-alpha")
+                        })
+                        .unwrap_or(false)
+                })
+                .await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            let resolved = pane
+                                .effective_resolved_model()
+                                .expect("proj-alpha resolved");
+                            assert_eq!(resolved.apply_scope, ModelApplyScope::ProjectDraft);
+                            assert_eq!(
+                                resolved.model_source,
+                                Some(ModelSelectionSource::ProjectDefault)
+                            );
+                            assert_eq!(
+                                resolved.effort_source,
+                                Some(ModelSelectionSource::ProjectDefault)
+                            );
+                            assert_eq!(resolved.effort_clamp, Some(EffortClampReason::Exact));
+                            assert_eq!(
+                                resolved.selection.as_ref().and_then(|s| s.model.as_deref()),
+                                Some(CLAUDE_OPUS)
+                            );
+                            assert_eq!(
+                                resolved.selection.as_ref().and_then(|s| s.effort.as_deref()),
+                                Some("high")
+                            );
+                            pane.set_session_context_usage(
+                                Some(1200),
+                                Some(SessionContextUsageSummary {
+                                    model: Some("claude-stale-draft-observed".to_string()),
+                                    usage_status: "observed".to_string(),
+                                    used_tokens: Some(1200),
+                                    ..Default::default()
+                                }),
+                                false,
+                                cx,
+                            );
+                            let draft_with_stale = pane
+                                .effective_resolved_model()
+                                .expect("proj-alpha draft with stale usage");
+                            assert_eq!(
+                                draft_with_stale.observed_model, None,
+                                "draft mode must not show stale observed model from previous session"
+                            );
+                            pane.set_session_context_usage(None, None, false, cx);
+                        });
+                    })
+                    .expect("assert proj-alpha default and draft observed-model guard");
 
                 app_entity
                     .update(cx, |app, cx| {
@@ -737,15 +1195,15 @@ pub fn run() {
                                 ModelSelection {
                                     provider: "claude".into(),
                                     model: Some(CLAUDE_FAST.into()),
-                                    effort: Some("low".into()),
+                                    effort: Some("high".into()),
                                 },
                                 cx,
                             );
                         });
                     })
-                    .expect("select proj-alpha draft");
+                    .expect("select proj-alpha draft with unsupported effort tier");
 
-                wait_for_ui(cx, "proj-alpha saved draft source", |cx| {
+                wait_for_ui(cx, "proj-alpha saved draft source and clamped effort", |cx| {
                     app_entity
                         .read_with(cx, |app, cx| {
                             app.thread_pane
@@ -754,17 +1212,41 @@ pub fn run() {
                                 .is_some_and(|r| {
                                     r.model_source == Some(ModelSelectionSource::SavedDraft)
                                         && r.can_reset_to_default()
+                                        && r.selection.as_ref().and_then(|s| s.model.as_deref())
+                                            == Some(CLAUDE_FAST)
+                                        && r.selection.as_ref().and_then(|s| s.effort.as_deref())
+                                            == Some("medium")
                                 })
                         })
                         .unwrap_or(false)
                 })
                 .await;
 
-                let _ = ui_tx_flow.try_send(BackendMsg::SelectProject("proj-beta".to_string()));
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let resolved = app
+                            .thread_pane
+                            .read(cx)
+                            .effective_resolved_model()
+                            .expect("clamped saved draft resolved");
+                        assert_eq!(resolved.effort_clamp, Some(EffortClampReason::Exact));
+                        let draft_wire = app
+                            .draft_model_slot
+                            .lock()
+                            .expect("draft_model")
+                            .clone()
+                            .expect("draft_model set");
+                        assert_eq!(draft_wire.model.as_deref(), Some(CLAUDE_FAST));
+                        assert_eq!(draft_wire.effort.as_deref(), Some("medium"));
+                    })
+                    .expect("assert saved draft clamped wire effort");
+
+                open_project_draft(cx, &app_entity, &ui_tx_flow, "proj-beta");
                 wait_for_ui(cx, "select proj-beta", |cx| {
                     app_entity
                         .read_with(cx, |app, _| {
                             app.center_mode == CenterMode::Project
+                                && app.active_session_id.is_none()
                                 && app.active_project_id.as_deref() == Some("proj-beta")
                         })
                         .unwrap_or(false)
@@ -822,6 +1304,7 @@ pub fn run() {
                             .expect("home resolved");
                         assert_eq!(resolved.apply_scope, ModelApplyScope::HomeRoleDefault);
                         assert_eq!(resolved.model_source, Some(ModelSelectionSource::RoleDefault));
+                        assert!(!resolved.can_reset_to_default());
                         assert_eq!(
                             resolved.selection.as_ref().map(|s| s.provider.as_str()),
                             Some("claude")
@@ -837,11 +1320,12 @@ pub fn run() {
                     })
                     .expect("assert Home has no project leakage");
 
-                let _ = ui_tx_flow.try_send(BackendMsg::SelectProject("proj-alpha".to_string()));
+                open_project_draft(cx, &app_entity, &ui_tx_flow, "proj-alpha");
                 wait_for_ui(cx, "return to proj-alpha", |cx| {
                     app_entity
                         .read_with(cx, |app, _| {
                             app.center_mode == CenterMode::Project
+                                && app.active_session_id.is_none()
                                 && app.active_project_id.as_deref() == Some("proj-alpha")
                         })
                         .unwrap_or(false)
@@ -883,23 +1367,33 @@ pub fn run() {
                     ))
                     .expect("patch proj-alpha to model-only override");
 
-                wait_for_ui(cx, "mixed source model=ProjectDefault effort=RoleDefault clamped", |cx| {
-                    app_entity
-                        .read_with(cx, |app, cx| {
-                            app.thread_pane
-                                .read(cx)
-                                .effective_resolved_model()
-                                .is_some_and(|r| {
-                                    r.model_source == Some(ModelSelectionSource::ProjectDefault)
-                                        && r.effort_source == Some(ModelSelectionSource::RoleDefault)
-                                        && r.selection.as_ref().and_then(|s| s.model.as_deref())
-                                            == Some(CLAUDE_FAST)
-                                        && r.selection.as_ref().and_then(|s| s.effort.as_deref())
-                                            == Some("medium")
-                                })
-                        })
-                        .unwrap_or(false)
-                })
+                wait_for_ui(
+                    cx,
+                    "mixed source model=ProjectDefault effort=RoleDefault clamped",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, cx| {
+                                app.thread_pane
+                                    .read(cx)
+                                    .effective_resolved_model()
+                                    .is_some_and(|r| {
+                                        r.model_source
+                                            == Some(ModelSelectionSource::ProjectDefault)
+                                            && r.effort_source
+                                                == Some(ModelSelectionSource::RoleDefault)
+                                            && r.selection
+                                                .as_ref()
+                                                .and_then(|s| s.model.as_deref())
+                                                == Some(CLAUDE_FAST)
+                                            && r.selection
+                                                .as_ref()
+                                                .and_then(|s| s.effort.as_deref())
+                                                == Some("medium")
+                                    })
+                            })
+                            .unwrap_or(false)
+                    },
+                )
                 .await;
 
                 app_entity
@@ -930,91 +1424,445 @@ pub fn run() {
                     })
                     .expect("assert mixed source and clamped wire effort");
 
-                app_entity
-                    .update(cx, |app, cx| {
-                        app.thread_pane.update(cx, |pane, cx| {
-                            pane.set_session_context_usage(
-                                Some(1200),
-                                Some(SessionContextUsageSummary {
-                                    model: Some("claude-observed-after-turn".to_string()),
-                                    usage_status: "observed".to_string(),
-                                    used_tokens: Some(1200),
-                                    ..Default::default()
-                                }),
-                                false,
-                                cx,
-                            );
-                            let resolved = pane
-                                .effective_resolved_model()
-                                .expect("resolved with observed");
-                            assert_eq!(
-                                resolved.selection.as_ref().and_then(|s| s.model.as_deref()),
-                                Some(CLAUDE_FAST)
-                            );
-                            assert_eq!(
-                                resolved.observed_model.as_deref(),
-                                Some("claude-observed-after-turn")
-                            );
-                            pane.set_session_context_usage(None, None, false, cx);
-                        });
-                    })
-                    .expect("assert pre-run configured vs post-run observed model");
+                let snap_before_disable = rt_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("snapshot before disable");
+                rt_flow
+                    .block_on(client_flow.patch_settings(&json!({
+                        "providers": { "disabled": ["claude", "codex"] }
+                    })))
+                    .expect("disable claude and codex");
 
-                let _ = ui_tx_flow.try_send(BackendMsg::OpenAfStartModal {
-                    project_id: "proj-alpha".to_string(),
-                });
-                wait_for_ui(cx, "open af start modal", |cx| {
+                wait_for_ui(cx, "disabled providers settings received", |cx| {
                     app_entity
-                        .read_with(cx, |app, _| app.show_af_start_modal)
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.is_none()
+                                && app.active_project_id.as_deref() == Some("proj-alpha")
+                                && app.is_provider_disabled("claude")
+                                && app.is_provider_disabled("codex")
+                        })
                         .unwrap_or(false)
                 })
                 .await;
 
-                let (manual_req, reset_req) = app_entity
+                app_entity
+                    .update(cx, |app, cx| {
+                        let resolved = app
+                            .thread_pane
+                            .read(cx)
+                            .effective_resolved_model()
+                            .expect("disabled inherited resolved");
+                        let enabled_provider_ids: Vec<&str> = app
+                            .picker_providers
+                            .iter()
+                            .filter(|p| !app.is_provider_disabled(&p.id))
+                            .map(|p| p.id.as_str())
+                            .collect();
+                        let provider_statuses: Vec<(&str, bool, Option<&str>, usize)> = app
+                            .picker_providers
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.id.as_str(),
+                                    app.is_provider_disabled(&p.id),
+                                    p.discovery_status.as_deref(),
+                                    p.models.len(),
+                                )
+                            })
+                            .collect();
+                        let observed_state = format!(
+                            "scope=({:?}, session_active={}, project={:?}, apply_scope={:?}) flags=(catalog_loaded={}, claude_disabled={}, codex_disabled={}, can_reset={}) sources=(provider={:?}, model={:?}, effort={:?}, clamp={:?}) status=(availability={:?}, selected_provider={:?}, selected_model={:?}, selected_effort={:?}, enabled_providers={:?}, providers={:?})",
+                            app.center_mode,
+                            app.active_session_id.is_some(),
+                            app.active_project_id.as_deref(),
+                            resolved.apply_scope,
+                            app.picker_catalog_loaded,
+                            app.is_provider_disabled("claude"),
+                            app.is_provider_disabled("codex"),
+                            resolved.can_reset_to_default(),
+                            resolved.provider_source,
+                            resolved.model_source,
+                            resolved.effort_source,
+                            resolved.effort_clamp,
+                            resolved.availability,
+                            resolved.selection.as_ref().map(|s| s.provider.as_str()),
+                            resolved.selection.as_ref().and_then(|s| s.model.as_deref()),
+                            resolved.selection.as_ref().and_then(|s| s.effort.as_deref()),
+                            enabled_provider_ids,
+                            provider_statuses,
+                        );
+                        assert_eq!(
+                            resolved.apply_scope,
+                            ModelApplyScope::ProjectDraft,
+                            "proj-alpha disabled resolution scope mismatch: {observed_state}"
+                        );
+                        assert_eq!(
+                            resolved.availability,
+                            ModelAvailabilityStatus::ProviderDisabled,
+                            "proj-alpha inherited disabled role provider did not resolve to ProviderDisabled: {observed_state}"
+                        );
+                        assert!(
+                            resolved.availability.is_unverified_or_blocked(),
+                            "proj-alpha disabled availability must be blocked: {observed_state}"
+                        );
+                        assert_ne!(
+                            resolved.provider_source,
+                            Some(ModelSelectionSource::ProviderDefault),
+                            "disabled role provider must not silently fall back to another enabled provider: {observed_state}"
+                        );
+                        assert!(
+                            resolved
+                                .selection
+                                .as_ref()
+                                .is_none_or(|s| s.provider.eq_ignore_ascii_case("claude")),
+                            "disabled role provider must not silently substitute another provider: {observed_state}"
+                        );
+                        app.setup_state.status = Some(SetupStatusResponse {
+                            checked_at: None,
+                            setup_completed: false,
+                            setup: None,
+                            ready: true,
+                            checks: vec![
+                                make_setup_check("claude", "Claude", true),
+                                make_setup_check("codex", "Codex", true),
+                            ],
+                            warnings: Vec::new(),
+                        });
+                        app.sync_setup_model_preview();
+                        assert!(app.setup_state.ready_provider_names.is_empty());
+                        assert!(app.setup_state.role_model_previews.is_empty());
+                        cx.notify();
+                    })
+                    .expect("assert ThreadPane disabled inheritance and Setup all-disabled guard");
+
+                rt_flow
+                    .block_on(client_flow.patch_settings(&json!({
+                        "providers": { "disabled": [] }
+                    })))
+                    .expect("re-enable claude and codex");
+
+                wait_for_ui(cx, "re-enabled providers settings received", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.is_none()
+                                && app.active_project_id.as_deref() == Some("proj-alpha")
+                                && !app.is_provider_disabled("claude")
+                                && !app.is_provider_disabled("codex")
+                        })
+                        .unwrap_or(false)
+                })
+                .await;
+
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let resolved = app
+                            .thread_pane
+                            .read(cx)
+                            .effective_resolved_model()
+                            .expect("re-enabled proj-alpha resolved");
+                        assert_eq!(resolved.apply_scope, ModelApplyScope::ProjectDraft);
+                        assert_eq!(resolved.availability, ModelAvailabilityStatus::Ready);
+                        assert_eq!(
+                            resolved.provider_source,
+                            Some(ModelSelectionSource::RoleDefault)
+                        );
+                        assert_eq!(
+                            resolved.model_source,
+                            Some(ModelSelectionSource::ProjectDefault)
+                        );
+                        assert_eq!(
+                            resolved.effort_source,
+                            Some(ModelSelectionSource::RoleDefault)
+                        );
+                        assert_eq!(
+                            resolved.selection.as_ref().map(|s| s.provider.as_str()),
+                            Some("claude")
+                        );
+                        assert_eq!(
+                            resolved.selection.as_ref().and_then(|s| s.model.as_deref()),
+                            Some(CLAUDE_FAST)
+                        );
+                        assert_eq!(
+                            resolved.selection.as_ref().and_then(|s| s.effort.as_deref()),
+                            Some("medium")
+                        );
+                    })
+                    .expect("assert proj-alpha restored after re-enabling providers");
+
+                let snap_after_reenable = rt_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("snapshot after re-enable");
+                assert_eq!(
+                    snap_before_disable.settings["providers"]["pm"],
+                    snap_after_reenable.settings["providers"]["pm"],
+                    "disabling provider must not substitute role defaults"
+                );
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        let orig_providers = app.picker_providers.clone();
+                        if let Some(p) = app.picker_providers.iter_mut().find(|p| p.id == "claude")
+                        {
+                            p.models.retain(|m| m.id != CLAUDE_FAST);
+                        }
+                        app.sync_thread_model_picker(cx);
+                        let unsupported = app
+                            .thread_pane
+                            .read(cx)
+                            .effective_resolved_model()
+                            .expect("thread pane unsupported model");
+                        assert!(
+                            matches!(
+                                unsupported.availability,
+                                ModelAvailabilityStatus::UnsupportedModel { .. }
+                            ),
+                            "{:?}",
+                            unsupported.availability
+                        );
+                        assert!(unsupported.availability.is_unverified_or_blocked());
+
+                        if let Some(p) = app.picker_providers.iter_mut().find(|p| p.id == "claude")
+                        {
+                            p.models.clear();
+                            p.discovery_status = Some("failed".into());
+                            p.discovery_error = Some("cli offline".into());
+                        }
+                        app.sync_thread_model_picker(cx);
+                        let failed = app
+                            .thread_pane
+                            .read(cx)
+                            .effective_resolved_model()
+                            .expect("thread pane discovery failed");
+                        assert!(
+                            matches!(
+                                failed.availability,
+                                ModelAvailabilityStatus::DiscoveryFailed { .. }
+                            ),
+                            "{:?}",
+                            failed.availability
+                        );
+                        assert!(failed.availability.is_unverified_or_blocked());
+
+                        app.picker_providers = orig_providers;
+                        app.sync_thread_model_picker(cx);
+                        let restored = app
+                            .thread_pane
+                            .read(cx)
+                            .effective_resolved_model()
+                            .expect("thread pane restored");
+                        assert_eq!(restored.availability, ModelAvailabilityStatus::Ready);
+                    })
+                    .expect("assert ThreadPane unsupported and discovery-failed guards");
+
+                let _ = ui_tx_flow.try_send(BackendMsg::OpenAfStartModal {
+                    project_id: "proj-alpha".to_string(),
+                });
+                wait_for_ui_diag(
+                    cx,
+                    "open af start modal with real server capabilities",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, cx| {
+                                app.show_af_start_modal
+                                    && app.af_start_modal.read(cx).state.capabilities.is_some()
+                            })
+                            .unwrap_or(false)
+                    },
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, cx| {
+                                let state = &app.af_start_modal.read(cx).state;
+                                let preview = state.resolve_execution_preview();
+                                format!(
+                                    "show_af_start_modal={} {}",
+                                    app.show_af_start_modal,
+                                    af_start_diag(state, &preview)
+                                )
+                            })
+                            .unwrap_or_else(|_| "app_entity unavailable".to_string())
+                    },
+                )
+                .await;
+
+                let (stage_models_available, high_req, manual_req, reset_req) = app_entity
                     .update(cx, |app, cx| {
                         app.af_start_modal.update(cx, |modal, cx| {
-                            assert_eq!(
-                                modal
-                                    .state
-                                    .workflow_defaults
-                                    .get("core-stage1")
-                                    .and_then(|d| d.model.as_deref()),
-                                Some(CLAUDE_OPUS)
-                            );
-                            let mut caps = modal
+                            let core_default = modal
                                 .state
-                                .capabilities
-                                .clone()
-                                .expect("server capabilities hydrated");
-                            caps.items.insert(
-                                CapabilityId::AfStageModels.id().to_string(),
-                                CapabilityState::Available,
-                            );
-                            modal.state.set_capabilities(Some(caps));
+                                .workflow_defaults
+                                .get("core-stage1")
+                                .expect("core-stage1 workflow default synced");
+                            assert_eq!(core_default.provider.as_deref(), Some("claude"));
+                            assert_eq!(core_default.model.as_deref(), Some(CLAUDE_OPUS));
+                            assert_eq!(core_default.effort.as_deref(), Some("high"));
+                            let work_step = core_default
+                                .steps
+                                .get("work")
+                                .expect("core-stage1 work step override synced");
+                            assert_eq!(work_step.model.as_deref(), Some(CLAUDE_FAST));
+                            assert_eq!(work_step.effort.as_deref(), Some("medium"));
 
+                            modal.state.select_composition("core-stage1".to_string());
+                            let stage_models_available = modal.state.stage_models_available();
                             let preview = modal.state.resolve_execution_preview();
-                            assert_eq!(preview.apply_scope, ModelApplyScope::ThisRun);
-                            assert_eq!(preview.model.as_deref(), Some(CLAUDE_OPUS));
-                            assert_eq!(preview.effort.as_deref(), Some("high"));
+                            let preview_diag = af_start_diag(&modal.state, &preview);
                             assert_eq!(
-                                preview.model_source,
-                                Some(ModelSelectionSource::WorkflowDefault)
+                                preview.apply_scope,
+                                ModelApplyScope::ThisRun,
+                                "initial af start scope mismatch: {preview_diag}"
+                            );
+                            assert_eq!(
+                                preview.wire_provider,
+                                "claude",
+                                "initial af start wire provider mismatch: {preview_diag}"
                             );
                             assert!(
-                                preview.step_overrides.iter().any(|(k, _)| k == "work"),
-                                "{:?}",
-                                preview.step_overrides
+                                !preview.can_reset_to_default,
+                                "initial af start must not offer reset: {preview_diag}"
                             );
-                            assert!(!preview.can_reset_to_default);
+                            if stage_models_available {
+                                assert_eq!(
+                                    preview.model.as_deref(),
+                                    Some(CLAUDE_OPUS),
+                                    "stage-models enabled preview model mismatch: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.effort.as_deref(),
+                                    Some("high"),
+                                    "stage-models enabled preview effort mismatch: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.model_source,
+                                    Some(ModelSelectionSource::WorkflowDefault),
+                                    "stage-models enabled preview model_source mismatch: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.effort_source,
+                                    Some(ModelSelectionSource::WorkflowDefault),
+                                    "stage-models enabled preview effort_source mismatch: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.availability,
+                                    ModelAvailabilityStatus::Ready,
+                                    "stage-models enabled preview availability mismatch: {preview_diag}"
+                                );
+                                assert!(
+                                    preview.step_overrides.iter().any(|(k, _)| k == "work"),
+                                    "stage-models enabled step_overrides missing work: {preview_diag}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    modal.state.model_source,
+                                    AfStartModelSource::None,
+                                    "gated server must not auto-apply workflow default: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.model,
+                                    None,
+                                    "gated server preview model must stay None: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.effort,
+                                    None,
+                                    "gated server preview effort must stay None: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.provider_source,
+                                    ModelSelectionSource::ProviderDefault,
+                                    "gated server preview provider_source mismatch: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.model_source,
+                                    None,
+                                    "gated server preview model_source must stay None: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.effort_source,
+                                    None,
+                                    "gated server preview effort_source must stay None: {preview_diag}"
+                                );
+                                assert_eq!(
+                                    preview.availability,
+                                    ModelAvailabilityStatus::UseProviderDefault,
+                                    "gated server preview availability mismatch: {preview_diag}"
+                                );
+                                assert!(
+                                    preview.step_overrides.is_empty(),
+                                    "step overrides must stay hidden when real server lacks AfStageModels: {preview_diag}"
+                                );
+                            }
+
+                            modal.state.select_model(Some(CLAUDE_OPUS.to_string()));
+                            modal.state.select_effort(Some("high".to_string()));
+                            let high_preview = modal.state.resolve_execution_preview();
+                            let high_diag = af_start_diag(&modal.state, &high_preview);
+                            assert_eq!(
+                                high_preview.model.as_deref(),
+                                Some(CLAUDE_OPUS),
+                                "explicit opus preview model mismatch: {high_diag}"
+                            );
+                            assert_eq!(
+                                high_preview.effort.as_deref(),
+                                Some("high"),
+                                "explicit high preview effort mismatch: {high_diag}"
+                            );
+                            assert_eq!(
+                                high_preview.model_source,
+                                Some(ModelSelectionSource::RunManualOverride),
+                                "explicit opus preview model_source mismatch: {high_diag}"
+                            );
+                            assert_eq!(
+                                high_preview.effort_source,
+                                Some(ModelSelectionSource::RunManualOverride),
+                                "explicit high preview effort_source mismatch: {high_diag}"
+                            );
+                            assert_eq!(
+                                high_preview.availability,
+                                ModelAvailabilityStatus::Ready,
+                                "explicit opus preview availability mismatch: {high_diag}"
+                            );
+                            assert!(
+                                high_preview.can_reset_to_default,
+                                "explicit opus preview must allow reset: {high_diag}"
+                            );
+                            modal
+                                .state
+                                .title_composer
+                                .replace_text_in_range(None, "journey-high-explicit");
+                            let high_req = modal
+                                .state
+                                .build_request()
+                                .expect("build explicit high effort request");
+                            assert_eq!(high_req.provider, "claude");
+                            assert_eq!(high_req.model.as_deref(), Some(CLAUDE_OPUS));
+                            assert_eq!(high_req.effort.as_deref(), Some("worker=high"));
+                            assert_eq!(high_req.managed, Some(true));
 
                             modal.state.select_model(Some(CLAUDE_FAST.to_string()));
                             modal.state.select_effort(Some("low".to_string()));
                             let manual_preview = modal.state.resolve_execution_preview();
+                            let manual_diag = af_start_diag(&modal.state, &manual_preview);
+                            assert_eq!(
+                                manual_preview.model.as_deref(),
+                                Some(CLAUDE_FAST),
+                                "manual override preview model mismatch: {manual_diag}"
+                            );
+                            assert_eq!(
+                                manual_preview.effort.as_deref(),
+                                Some("low"),
+                                "manual override preview effort mismatch: {manual_diag}"
+                            );
                             assert_eq!(
                                 manual_preview.model_source,
-                                Some(ModelSelectionSource::RunManualOverride)
+                                Some(ModelSelectionSource::RunManualOverride),
+                                "manual override preview model_source mismatch: {manual_diag}"
                             );
-                            assert!(manual_preview.can_reset_to_default);
+                            assert!(
+                                manual_preview.can_reset_to_default,
+                                "manual override preview must allow reset: {manual_diag}"
+                            );
                             modal
                                 .state
                                 .title_composer
@@ -1023,18 +1871,18 @@ pub fn run() {
                                 .state
                                 .build_request()
                                 .expect("build manual override request");
+                            assert_eq!(manual_req.provider, "claude");
                             assert_eq!(manual_req.model.as_deref(), Some(CLAUDE_FAST));
                             assert_eq!(manual_req.effort.as_deref(), Some("worker=low"));
+                            assert_eq!(manual_req.managed, Some(true));
 
                             modal.state.reset_to_workflow_default();
                             let reset_preview = modal.state.resolve_execution_preview();
-                            assert_eq!(
-                                modal.state.model_source,
-                                AfStartModelSource::WorkflowDefault
+                            let reset_diag = af_start_diag(&modal.state, &reset_preview);
+                            assert!(
+                                !reset_preview.can_reset_to_default,
+                                "reset preview must clear can_reset_to_default: {reset_diag}"
                             );
-                            assert_eq!(reset_preview.model.as_deref(), Some(CLAUDE_OPUS));
-                            assert_eq!(reset_preview.effort.as_deref(), Some("high"));
-                            assert!(!reset_preview.can_reset_to_default);
                             modal
                                 .state
                                 .title_composer
@@ -1043,32 +1891,118 @@ pub fn run() {
                                 .state
                                 .build_request()
                                 .expect("build reset default request");
-                            assert_eq!(reset_req.model.as_deref(), Some(CLAUDE_OPUS));
-                            assert_eq!(reset_req.effort.as_deref(), Some("worker=high"));
+                            if stage_models_available {
+                                assert_eq!(
+                                    modal.state.model_source,
+                                    AfStartModelSource::WorkflowDefault,
+                                    "reset model_source mismatch: {reset_diag}"
+                                );
+                                assert_eq!(
+                                    reset_preview.model.as_deref(),
+                                    Some(CLAUDE_OPUS),
+                                    "reset preview model mismatch: {reset_diag}"
+                                );
+                                assert_eq!(
+                                    reset_preview.effort.as_deref(),
+                                    Some("high"),
+                                    "reset preview effort mismatch: {reset_diag}"
+                                );
+                                assert_eq!(reset_req.model.as_deref(), Some(CLAUDE_OPUS));
+                                assert_eq!(reset_req.effort.as_deref(), Some("worker=high"));
+                                assert_eq!(reset_req.managed, Some(true));
+                            } else {
+                                assert_eq!(
+                                    modal.state.model_source,
+                                    AfStartModelSource::None,
+                                    "gated reset model_source mismatch: {reset_diag}"
+                                );
+                                assert_eq!(
+                                    reset_preview.model,
+                                    None,
+                                    "gated reset preview model mismatch: {reset_diag}"
+                                );
+                                assert_eq!(
+                                    reset_preview.effort,
+                                    None,
+                                    "gated reset preview effort mismatch: {reset_diag}"
+                                );
+                                assert_eq!(
+                                    reset_preview.provider_source,
+                                    ModelSelectionSource::ProviderDefault,
+                                    "gated reset preview provider_source mismatch: {reset_diag}"
+                                );
+                                assert_eq!(
+                                    reset_preview.model_source,
+                                    None,
+                                    "gated reset preview model_source mismatch: {reset_diag}"
+                                );
+                                assert_eq!(
+                                    reset_preview.availability,
+                                    ModelAvailabilityStatus::UseProviderDefault,
+                                    "gated reset preview availability mismatch: {reset_diag}"
+                                );
+                                assert_eq!(reset_req.provider, "claude");
+                                assert_eq!(reset_req.model, None);
+                                assert_eq!(reset_req.effort, None);
+                                assert_eq!(reset_req.managed, None);
+                            }
 
-                            let settings_snapshot_before_errors = modal.state.workflow_defaults.clone();
+                            let settings_snapshot_before_errors =
+                                modal.state.workflow_defaults.clone();
+                            let orig_catalog = modal.state.picker_providers.clone();
                             modal
                                 .state
                                 .select_provider(AfStartProviderChoice::Provider("codex".into()));
                             let hidden_preview = modal.state.resolve_execution_preview();
+                            let hidden_diag = af_start_diag(&modal.state, &hidden_preview);
                             assert_eq!(
                                 hidden_preview.availability,
-                                ModelAvailabilityStatus::ExplicitModelNotApplied
+                                ModelAvailabilityStatus::ExplicitModelNotApplied,
+                                "codex explicit-model-not-applied mismatch: {hidden_diag}"
                             );
-                            assert_eq!(hidden_preview.model, None);
+                            assert_eq!(
+                                hidden_preview.model,
+                                None,
+                                "codex hidden model mismatch: {hidden_diag}"
+                            );
 
+                            modal
+                                .state
+                                .set_runner_catalog(orig_catalog.clone(), |id| id == "codex");
+                            let disabled_hidden_preview = modal.state.resolve_execution_preview();
+                            let disabled_hidden_diag =
+                                af_start_diag(&modal.state, &disabled_hidden_preview);
+                            assert_eq!(
+                                disabled_hidden_preview.availability,
+                                ModelAvailabilityStatus::ProviderDisabled,
+                                "codex disabled preview mismatch: {disabled_hidden_diag}"
+                            );
+                            assert!(
+                                modal.state.build_request().is_err(),
+                                "codex disabled request must fail: {disabled_hidden_diag}"
+                            );
+
+                            modal.state.set_runner_catalog(orig_catalog.clone(), |_| false);
                             modal.state.reset_to_workflow_default();
-                            let orig_catalog = modal.state.picker_providers.clone();
                             modal
                                 .state
                                 .set_runner_catalog(orig_catalog.clone(), |id| id == "claude");
                             let disabled_preview = modal.state.resolve_execution_preview();
+                            let disabled_diag = af_start_diag(&modal.state, &disabled_preview);
                             assert_eq!(
                                 disabled_preview.availability,
-                                ModelAvailabilityStatus::ProviderDisabled
+                                ModelAvailabilityStatus::ProviderDisabled,
+                                "claude disabled preview mismatch: {disabled_diag}"
                             );
-                            assert!(modal.state.build_request().is_err());
+                            assert!(
+                                modal.state.build_request().is_err(),
+                                "claude disabled request must fail: {disabled_diag}"
+                            );
 
+                            modal.state.set_runner_catalog(orig_catalog.clone(), |_| false);
+                            if modal.state.selected_model.is_none() {
+                                modal.state.select_model(Some(CLAUDE_OPUS.to_string()));
+                            }
                             let mut missing_model_catalog = orig_catalog.clone();
                             if let Some(p) = missing_model_catalog
                                 .iter_mut()
@@ -1080,11 +2014,19 @@ pub fn run() {
                                 .state
                                 .set_runner_catalog(missing_model_catalog, |_| false);
                             let unsupported_preview = modal.state.resolve_execution_preview();
-                            assert!(matches!(
-                                unsupported_preview.availability,
-                                ModelAvailabilityStatus::UnsupportedModel { .. }
-                            ));
-                            assert!(modal.state.build_request().is_err());
+                            let unsupported_diag =
+                                af_start_diag(&modal.state, &unsupported_preview);
+                            assert!(
+                                matches!(
+                                    unsupported_preview.availability,
+                                    ModelAvailabilityStatus::UnsupportedModel { .. }
+                                ),
+                                "missing model must surface UnsupportedModel: {unsupported_diag}"
+                            );
+                            assert!(
+                                modal.state.build_request().is_err(),
+                                "missing model request must fail: {unsupported_diag}"
+                            );
 
                             let mut failed_catalog = orig_catalog.clone();
                             if let Some(p) = failed_catalog.iter_mut().find(|p| p.id == "claude") {
@@ -1093,12 +2035,15 @@ pub fn run() {
                                 p.discovery_error = Some("cli offline".into());
                             }
                             modal.state.set_runner_catalog(failed_catalog, |_| false);
-                            modal.state.reset_to_workflow_default();
                             let failed_preview = modal.state.resolve_execution_preview();
-                            assert!(matches!(
-                                failed_preview.availability,
-                                ModelAvailabilityStatus::DiscoveryFailed { .. }
-                            ));
+                            let failed_diag = af_start_diag(&modal.state, &failed_preview);
+                            assert!(
+                                matches!(
+                                    failed_preview.availability,
+                                    ModelAvailabilityStatus::DiscoveryFailed { .. }
+                                ),
+                                "DiscoveryFailed must take precedence without manual reset: {failed_diag}"
+                            );
 
                             modal.state.set_runner_catalog(orig_catalog, |_| false);
                             modal.state.reset_to_workflow_default();
@@ -1107,11 +2052,45 @@ pub fn run() {
                                 settings_snapshot_before_errors
                             );
                             cx.notify();
-                            (manual_req, reset_req)
+                            (stage_models_available, high_req, manual_req, reset_req)
                         })
                     })
                     .expect("verify workflow defaults, manual override, reset, and error guards");
                 capture_stage_frame(cx, any_win, "af-start-modal-source").await;
+
+                let _ = std::fs::remove_file(&marker_path);
+                let high_outcome = rt_flow
+                    .block_on(client_flow.start_af_run(&high_req))
+                    .expect("start explicit high effort run");
+                assert!(
+                    matches!(high_outcome, AfStartRunOutcome::Started(ref op) if op.code == 0),
+                    "expected explicit high effort run to start cleanly, got {high_outcome:?}"
+                );
+                let high_log =
+                    std::fs::read_to_string(&marker_path).expect("read explicit high start args");
+                let high_argv: Vec<&str> = high_log.lines().collect();
+                assert!(
+                    high_argv
+                        .windows(2)
+                        .any(|p| p == ["--provider", "claude"]),
+                    "high_req missing --provider claude: {high_argv:?}"
+                );
+                assert!(
+                    high_argv
+                        .windows(2)
+                        .any(|p| p == ["--model", &format!("worker=claude:{CLAUDE_OPUS}")]),
+                    "high_req missing opus worker model: {high_argv:?}"
+                );
+                assert!(
+                    high_argv
+                        .windows(2)
+                        .any(|p| p == ["--effort", "worker=high"]),
+                    "high_req missing worker=high effort: {high_argv:?}"
+                );
+                assert!(
+                    high_argv.contains(&"--managed"),
+                    "high_req missing --managed: {high_argv:?}"
+                );
 
                 let _ = std::fs::remove_file(&marker_path);
                 let manual_outcome = rt_flow
@@ -1128,21 +2107,24 @@ pub fn run() {
                     manual_argv
                         .windows(2)
                         .any(|p| p == ["--provider", "claude"]),
-                    "{manual_argv:?}"
+                    "manual_req missing --provider claude: {manual_argv:?}"
                 );
                 assert!(
                     manual_argv
                         .windows(2)
                         .any(|p| p == ["--model", &format!("worker=claude:{CLAUDE_FAST}")]),
-                    "{manual_argv:?}"
+                    "manual_req missing fast worker model: {manual_argv:?}"
                 );
                 assert!(
                     manual_argv
                         .windows(2)
                         .any(|p| p == ["--effort", "worker=low"]),
-                    "{manual_argv:?}"
+                    "manual_req missing worker=low effort: {manual_argv:?}"
                 );
-                assert!(manual_argv.contains(&"--managed"), "{manual_argv:?}");
+                assert!(
+                    manual_argv.contains(&"--managed"),
+                    "manual_req missing --managed: {manual_argv:?}"
+                );
 
                 let _ = std::fs::remove_file(&marker_path);
                 let reset_outcome = rt_flow
@@ -1157,21 +2139,75 @@ pub fn run() {
                 let reset_argv: Vec<&str> = reset_log.lines().collect();
                 assert!(
                     reset_argv.windows(2).any(|p| p == ["--provider", "claude"]),
-                    "{reset_argv:?}"
+                    "reset_req missing --provider claude: {reset_argv:?}"
+                );
+                if stage_models_available {
+                    assert!(
+                        reset_argv
+                            .windows(2)
+                            .any(|p| p == ["--model", &format!("worker=claude:{CLAUDE_OPUS}")]),
+                        "reset_req missing opus worker model: {reset_argv:?}"
+                    );
+                    assert!(
+                        reset_argv
+                            .windows(2)
+                            .any(|p| p == ["--effort", "worker=high"]),
+                        "reset_req missing worker=high effort: {reset_argv:?}"
+                    );
+                    assert!(
+                        reset_argv
+                            .windows(2)
+                            .any(|p| p == ["--model", &format!("work=claude:{CLAUDE_FAST}")]),
+                        "reset_req missing work step model: {reset_argv:?}"
+                    );
+                    assert!(
+                        reset_argv
+                            .windows(2)
+                            .any(|p| p == ["--effort", "work=medium"]),
+                        "reset_req missing work step effort: {reset_argv:?}"
+                    );
+                    assert!(
+                        reset_argv.contains(&"--managed"),
+                        "reset_req missing --managed: {reset_argv:?}"
+                    );
+                } else {
+                    assert!(
+                        !reset_argv.contains(&"--model"),
+                        "gated reset_req must not pass explicit --model: {reset_argv:?}"
+                    );
+                    assert!(
+                        !reset_argv.contains(&"--effort"),
+                        "gated reset_req must not pass explicit --effort: {reset_argv:?}"
+                    );
+                    assert!(
+                        !reset_argv.contains(&"--managed"),
+                        "gated reset_req must not pass --managed without explicit model: {reset_argv:?}"
+                    );
+                    assert!(
+                        !reset_argv.iter().any(|arg| arg.contains("work=")),
+                        "unexpected step override arg without AfStageModels capability: {reset_argv:?}"
+                    );
+                }
+
+                let _ = std::fs::remove_file(&marker_path);
+                let mut unsupported_req = reset_req.clone();
+                unsupported_req.model = Some("claude-unsupported-journey-model".to_string());
+                let unsupported_result = rt_flow.block_on(client_flow.start_af_run(&unsupported_req));
+                assert!(
+                    matches!(
+                        unsupported_result,
+                        Ok(AfStartRunOutcome::Refused { .. })
+                            | Err(DeskError::HttpStatus {
+                                status: 400 | 409 | 422,
+                                ..
+                            })
+                    ),
+                    "server must reject unsupported explicit model, got {unsupported_result:?}"
                 );
                 assert!(
-                    reset_argv
-                        .windows(2)
-                        .any(|p| p == ["--model", &format!("worker=claude:{CLAUDE_OPUS}")]),
-                    "{reset_argv:?}"
+                    !marker_path.exists(),
+                    "unsupported explicit model must not execute fake af"
                 );
-                assert!(
-                    reset_argv
-                        .windows(2)
-                        .any(|p| p == ["--effort", "worker=high"]),
-                    "{reset_argv:?}"
-                );
-                assert!(reset_argv.contains(&"--managed"), "{reset_argv:?}");
 
                 app_entity
                     .update(cx, |app, cx| {
@@ -1180,30 +2216,214 @@ pub fn run() {
                     })
                     .expect("close start modal");
 
+                if let Ok(mut guard) = server_guard_exit.lock()
+                    && let Some(mut running) = guard.take()
+                {
+                    running.shutdown();
+                }
+                let (restarted_url, restarted_guard) = start_isolated_desk_server(
+                    &root_flow,
+                    &data_dir_flow,
+                    &fake_host_home_flow,
+                    &af_bin_flow,
+                    token,
+                );
+                if let Ok(mut guard) = server_guard_exit.lock() {
+                    *guard = Some(restarted_guard);
+                }
+                let restarted_client = rt_flow.block_on(async {
+                    let health = DeskClient::probe_health(&restarted_url)
+                        .await
+                        .expect("probe_health after restart");
+                    assert!(health.ok, "restarted server health not ok: {health:?}");
+                    DeskClient::new(DeskConfig::new(&restarted_url, token).expect("DeskConfig"))
+                        .expect("restarted DeskClient")
+                });
+                let gen_before = backend_flow.connection_generation();
+                backend_flow.connect_client(restarted_client.clone());
+
+                wait_for_ui_diag(
+                    cx,
+                    "reconnected after server restart",
+                    |cx| {
+                        backend_flow.connection_generation() > gen_before
+                            && app_entity
+                                .read_with(cx, |app, _| {
+                                    app.quota_connection_generation.load(Ordering::Acquire)
+                                        == backend_flow.connection_generation()
+                                        && app.surface_state.can_start_work()
+                                        && app.has_project("proj-alpha")
+                                        && app.has_project("proj-beta")
+                                        && app.sessions_meta.contains_key(&pm_sid_flow)
+                                        && app.sessions_meta.contains_key(&gen_sid)
+                                        && app.picker_catalog_loaded
+                                        && app
+                                            .picker_providers
+                                            .iter()
+                                            .any(|p| p.id == "claude" && !p.models.is_empty())
+                                        && app
+                                            .picker_providers
+                                            .iter()
+                                            .any(|p| p.id == "codex" && !p.models.is_empty())
+                                })
+                                .unwrap_or(false)
+                    },
+                    |cx| {
+                        let backend_gen = backend_flow.connection_generation();
+                        app_entity
+                            .read_with(cx, |app, _| {
+                                let claude_models = app
+                                    .picker_providers
+                                    .iter()
+                                    .find(|p| p.id == "claude")
+                                    .map(|p| p.models.len())
+                                    .unwrap_or(0);
+                                let codex_models = app
+                                    .picker_providers
+                                    .iter()
+                                    .find(|p| p.id == "codex")
+                                    .map(|p| p.models.len())
+                                    .unwrap_or(0);
+                                format!(
+                                    "gen=(before={}, backend={}, quota={}) can_start_work={} projects=(alpha={}, beta={}) sessions=(pm={}, gen={}) catalog_loaded={} models=(claude={}, codex={})",
+                                    gen_before,
+                                    backend_gen,
+                                    app.quota_connection_generation.load(Ordering::Acquire),
+                                    app.surface_state.can_start_work(),
+                                    app.has_project("proj-alpha"),
+                                    app.has_project("proj-beta"),
+                                    app.sessions_meta.contains_key(&pm_sid_flow),
+                                    app.sessions_meta.contains_key(&gen_sid),
+                                    app.picker_catalog_loaded,
+                                    claude_models,
+                                    codex_models,
+                                )
+                            })
+                            .unwrap_or_else(|_| "app_entity unavailable".to_string())
+                    },
+                )
+                .await;
+
                 let persisted_snap = rt_flow
-                    .block_on(client_flow.get_snapshot())
-                    .expect("persisted snapshot");
+                    .block_on(restarted_client.get_snapshot())
+                    .expect("persisted snapshot after restart");
                 assert_eq!(
                     persisted_snap.settings["providers"]["orchestrator"]["model"].as_str(),
-                    Some(CLAUDE_OPUS)
+                    Some(CLAUDE_OPUS),
+                    "persisted orchestrator model mismatch: {:?}",
+                    persisted_snap.settings["providers"]["orchestrator"]
                 );
                 assert_eq!(
                     persisted_snap.settings["af"]["workflowDefaults"]["core-stage1"]["model"]
                         .as_str(),
-                    Some(CLAUDE_OPUS)
+                    Some(CLAUDE_OPUS),
+                    "persisted workflowDefault model mismatch: {:?}",
+                    persisted_snap.settings["af"]["workflowDefaults"]["core-stage1"]
                 );
                 let alpha_persisted = persisted_snap
                     .projects
                     .iter()
                     .find(|p| p.id == "proj-alpha")
                     .expect("proj-alpha persisted");
-                assert_eq!(alpha_persisted.default_model.as_deref(), Some(CLAUDE_FAST));
+                assert_eq!(
+                    alpha_persisted.default_provider,
+                    None,
+                    "proj-alpha default_provider changed across restart"
+                );
+                assert_eq!(
+                    alpha_persisted.default_model.as_deref(),
+                    Some(CLAUDE_FAST),
+                    "proj-alpha default_model changed across restart"
+                );
+                assert_eq!(
+                    alpha_persisted.default_effort,
+                    None,
+                    "proj-alpha default_effort changed across restart"
+                );
                 let beta_persisted = persisted_snap
                     .projects
                     .iter()
                     .find(|p| p.id == "proj-beta")
                     .expect("proj-beta persisted");
-                assert_eq!(beta_persisted.default_model.as_deref(), Some(CODEX_MODEL));
+                assert_eq!(
+                    beta_persisted.default_provider.as_deref(),
+                    Some("codex"),
+                    "proj-beta default_provider changed across restart"
+                );
+                assert_eq!(
+                    beta_persisted.default_model.as_deref(),
+                    Some(CODEX_MODEL),
+                    "proj-beta default_model changed across restart"
+                );
+                assert_eq!(
+                    beta_persisted.default_effort.as_deref(),
+                    Some("low"),
+                    "proj-beta default_effort changed across restart"
+                );
+
+                open_project_draft(cx, &app_entity, &ui_tx_flow, "proj-beta");
+                wait_for_ui_diag(
+                    cx,
+                    "proj-beta hydrated after restart",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, cx| {
+                                app.center_mode == CenterMode::Project
+                                    && app.active_session_id.is_none()
+                                    && app.active_project_id.as_deref() == Some("proj-beta")
+                                    && app
+                                        .thread_pane
+                                        .read(cx)
+                                        .effective_resolved_model()
+                                        .is_some_and(|r| {
+                                            r.model_source
+                                                == Some(ModelSelectionSource::ProjectDefault)
+                                                && r.selection
+                                                    .as_ref()
+                                                    .and_then(|s| s.model.as_deref())
+                                                    == Some(CODEX_MODEL)
+                                        })
+                            })
+                            .unwrap_or(false)
+                    },
+                    |cx| app_thread_diag(cx, &app_entity),
+                )
+                .await;
+
+                open_project_draft(cx, &app_entity, &ui_tx_flow, "proj-alpha");
+                wait_for_ui_diag(
+                    cx,
+                    "proj-alpha hydrated after restart",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, cx| {
+                                app.center_mode == CenterMode::Project
+                                    && app.active_session_id.is_none()
+                                    && app.active_project_id.as_deref() == Some("proj-alpha")
+                                    && app
+                                        .thread_pane
+                                        .read(cx)
+                                        .effective_resolved_model()
+                                        .is_some_and(|r| {
+                                            r.model_source
+                                                == Some(ModelSelectionSource::ProjectDefault)
+                                                && r.effort_source
+                                                    == Some(ModelSelectionSource::RoleDefault)
+                                                && r.selection
+                                                    .as_ref()
+                                                    .and_then(|s| s.model.as_deref())
+                                                    == Some(CLAUDE_FAST)
+                                                && r.selection
+                                                    .as_ref()
+                                                    .and_then(|s| s.effort.as_deref())
+                                                    == Some("medium")
+                                        })
+                            })
+                            .unwrap_or(false)
+                    },
+                    |cx| app_thread_diag(cx, &app_entity),
+                )
+                .await;
 
                 any_win
                     .update(cx, |_, window, cx| {
@@ -1229,37 +2449,64 @@ pub fn run() {
 
                 any_win
                     .update(cx, |_, window, cx| {
-                        let focus = app_entity
+                        let thread_focus =
+                            app_entity.read(cx).thread_pane.read(cx).focus_handle.clone();
+                        let picker_focus = app_entity
                             .read(cx)
                             .thread_pane
                             .read(cx)
                             .model_picker_focus_handle()
                             .clone();
-                        focus.focus(window);
+                        thread_focus.focus(window);
                         window.draw(cx).clear();
+                        window.draw(cx).clear();
+                        assert!(
+                            !picker_focus.is_focused(window),
+                            "model picker trigger must not be focused before Tab navigation"
+                        );
+                        let mut reached_via_tab = false;
+                        let mut tab_steps = 0usize;
+                        for step in 1..=64 {
+                            tab_steps = step;
+                            window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), cx);
+                            window.draw(cx).clear();
+                            if picker_focus.is_focused(window) {
+                                reached_via_tab = true;
+                                break;
+                            }
+                        }
+                        assert!(
+                            reached_via_tab,
+                            "Tab keystrokes must reach model picker trigger in narrow window (steps={tab_steps}, picker_open={})",
+                            app_entity.read(cx).thread_pane.read(cx).is_model_picker_open()
+                        );
                         window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
                         window.draw(cx).clear();
                     })
-                    .expect("open model picker with keyboard enter");
+                    .expect("reach model picker via Tab and open with keyboard enter");
 
                 app_entity
                     .read_with(cx, |app, cx| {
                         let pane = app.thread_pane.read(cx);
-                        assert!(
-                            pane.is_model_picker_open(),
-                            "keyboard Enter must open model picker in narrow window"
-                        );
                         let resolved = pane
                             .effective_resolved_model()
                             .expect("resolved in narrow window");
+                        let tooltip = resolved.scope_and_source_tooltip_ko(CLAUDE_LONG);
+                        assert!(
+                            pane.is_model_picker_open(),
+                            "keyboard Enter must open model picker in narrow window (model={:?}, availability={:?})",
+                            resolved.selection.as_ref().and_then(|s| s.model.as_deref()),
+                            resolved.availability
+                        );
                         assert_eq!(
                             resolved.selection.as_ref().and_then(|s| s.model.as_deref()),
-                            Some(CLAUDE_LONG)
+                            Some(CLAUDE_LONG),
+                            "narrow window selected model mismatch (availability={:?})",
+                            resolved.availability
                         );
                         assert!(
-                            resolved
-                                .scope_and_source_tooltip_ko(CLAUDE_LONG)
-                                .contains("적용 범위:")
+                            tooltip.contains("적용 범위:"),
+                            "narrow window tooltip missing scope label: {tooltip:?}"
                         );
                     })
                     .expect("verify keyboard popover open and scope/source visible");
@@ -1282,7 +2529,7 @@ pub fn run() {
                     .expect("verify keyboard escape closed popover");
 
                 println!(
-                    "model_defaults_source_real_server_journey: PASSED setup_0_1_multi=true no_leakage=true mixed_source_clamp=true workflow_and_reset_args=true error_guards=true narrow_keyboard=true"
+                    "model_defaults_source_real_server_journey: PASSED setup_0_1_multi=true no_leakage=true mixed_source_clamp=true workflow_and_reset_args=true error_guards=true restart_persistence=true narrow_keyboard=true"
                 );
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     drop(guard.take());

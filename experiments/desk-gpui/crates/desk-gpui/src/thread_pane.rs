@@ -2165,7 +2165,7 @@ impl ThreadPane {
             active_account_label: None,
             can_switch_account_new_session: false,
             model_picker: ThreadModelPickerController::default(),
-            model_picker_focus: cx.focus_handle(),
+            model_picker_focus: cx.focus_handle().tab_stop(true),
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             home_mode_active: Arc::default(),
             mention_candidates: Vec::new(),
@@ -3641,7 +3641,8 @@ impl ThreadPane {
 
     pub fn effective_resolved_model(&self) -> Option<ResolvedModelSelection> {
         let mut resolved = self.model_picker.resolved_model.clone()?;
-        if resolved.observed_model.is_none()
+        if self.session_id.is_some()
+            && resolved.observed_model.is_none()
             && let Some(usage) = self.session_context_usage.as_ref()
             && usage.usage_status == "observed"
             && let Some(model) = usage
@@ -8158,8 +8159,10 @@ impl Render for ThreadPane {
                                     let trigger_bounds = self.model_picker_trigger_bounds.clone();
                                     d.child(
                                         div()
+                                            .id("thread-model-picker-wrap")
                                             .relative()
                                             .track_focus(&self.model_picker_focus)
+                                            .tab_index(0)
                                             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                                                 let key = ev.keystroke.key.as_str();
                                                 if matches!(key, "enter" | "space") {

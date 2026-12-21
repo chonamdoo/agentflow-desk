@@ -66,7 +66,7 @@ impl ModelSelectionSource {
             Self::SavedDraft => "저장된 초안",
             Self::ProjectDefault => "프로젝트 기본값",
             Self::RoleDefault => "역할 기본값",
-            Self::ProviderDefault => "공급자 기본값",
+            Self::ProviderDefault => "프로바이더 기본값",
             Self::WorkflowDefault => "흐름 기본값",
             Self::WorkflowStepOverride => "단계 예외",
             Self::RunManualOverride => "이번 실행에서 변경",
@@ -225,7 +225,9 @@ impl ResolvedModelSelection {
             format!("적용 범위: {}", self.apply_scope.label_ko()),
             format!("출처: {}", self.source_summary_ko()),
         ];
-        if let Some(clamp) = self.effort_clamp.as_ref().and_then(|c| c.summary_ko()) {
+        if !self.availability.is_unverified_or_blocked()
+            && let Some(clamp) = self.effort_clamp.as_ref().and_then(|c| c.summary_ko())
+        {
             parts.push(clamp);
         }
         if let Some(obs) = self
@@ -1503,7 +1505,9 @@ pub fn render_model_picker_popover_with_meta(
     }
 
     if let Some(meta) = resolved_meta {
-        let clamp_note = meta.effort_clamp.as_ref().and_then(|c| c.summary_ko());
+        let clamp_note = (!meta.availability.is_unverified_or_blocked())
+            .then(|| meta.effort_clamp.as_ref().and_then(|c| c.summary_ko()))
+            .flatten();
         let observed = meta
             .observed_model
             .as_deref()

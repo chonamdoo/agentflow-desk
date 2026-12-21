@@ -1183,12 +1183,17 @@ pub fn render_setup_body_observed(
 
     let toggle_preview_cb = on_action.clone();
     let open_settings_cb = on_action.clone();
-    let ready_summary = if state.ready_provider_names.is_empty() {
-        format!("준비된 프로바이더 {ready_count}개")
+    let active_ready_count = if state.status.is_some() {
+        state.ready_provider_names.len()
+    } else {
+        0
+    };
+    let ready_summary = if active_ready_count == 0 {
+        "준비된 프로바이더 0개".to_string()
     } else {
         format!(
             "준비된 프로바이더 {}개 ({})",
-            state.ready_provider_names.len(),
+            active_ready_count,
             state.ready_provider_names.join(", ")
         )
     };
@@ -1231,7 +1236,7 @@ pub fn render_setup_body_observed(
                             palette,
                             "•",
                             ready_summary,
-                            if ready_count > 0 {
+                            if active_ready_count > 0 {
                                 StatusTone::Done
                             } else {
                                 StatusTone::Idle
@@ -1292,7 +1297,7 @@ pub fn render_setup_body_observed(
         );
 
     if !state.model_preview_collapsed {
-        if ready_count == 0 {
+        if active_ready_count == 0 {
             preview_box = preview_box.child(
                 div()
                     .id("setup-model-preview-empty")
