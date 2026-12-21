@@ -5,7 +5,7 @@ use crate::ui_components::{
     render_wrap_row_between_tight_clamped, render_wrap_row_tight_clamped,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -738,168 +738,6 @@ const DICTATION_LANGUAGES: &[(&str, &str)] = &[
 
 const WHISPER_MODELS: &[&str] = &["tiny", "tiny.en", "base", "base.en", "small", "small.en"];
 
-const ACCOUNT_FAILOVER_PROVIDERS: [(&str, &str, &str); 3] = [
-    ("claude", "Claude: 켜짐", "Claude: 꺼짐"),
-    ("codex", "Codex: 켜짐", "Codex: 꺼짐"),
-    ("agy", "Antigravity: 켜짐", "Antigravity: 꺼짐"),
-];
-
-fn normalize_account_failover_provider(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "claude-code" => "claude".to_string(),
-        "antigravity" => "agy".to_string(),
-        other => other.to_string(),
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AccountFailoverToggleState {
-    pub claude: bool,
-    pub codex: bool,
-    pub agy: bool,
-}
-
-impl AccountFailoverToggleState {
-    pub fn from_snapshot_value(settings: &Value) -> Self {
-        let section = settings
-            .get("providers")
-            .and_then(Value::as_object)
-            .and_then(|providers| providers.get("accountFailover"))
-            .and_then(Value::as_object);
-        let read = |provider: &str| {
-            section
-                .and_then(|map| map.get(provider))
-                .and_then(Value::as_object)
-                .and_then(|obj| obj.get("autoSwitchOnLimit"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        };
-        Self {
-            claude: read("claude"),
-            codex: read("codex"),
-            agy: read("agy"),
-        }
-    }
-
-    pub fn is_enabled(&self, provider: &str) -> bool {
-        match normalize_account_failover_provider(provider).as_str() {
-            "claude" => self.claude,
-            "codex" => self.codex,
-            "agy" => self.agy,
-            _ => false,
-        }
-    }
-
-    pub fn set_enabled(&mut self, provider: &str, enabled: bool) {
-        match normalize_account_failover_provider(provider).as_str() {
-            "claude" => self.claude = enabled,
-            "codex" => self.codex = enabled,
-            "agy" => self.agy = enabled,
-            _ => {}
-        }
-    }
-
-    pub fn patch_auto_switch(provider: &str, enabled: bool) -> Value {
-        let canonical = normalize_account_failover_provider(provider);
-        json!({
-            "providers": {
-                "accountFailover": {
-                    canonical: { "autoSwitchOnLimit": enabled }
-                }
-            }
-        })
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct AccountFailoverUiSync {
-    confirmed: AccountFailoverToggleState,
-    pending: VecDeque<Option<(String, bool)>>,
-}
-
-impl AccountFailoverUiSync {
-    fn toggle(
-        &mut self,
-        current: &mut AccountFailoverToggleState,
-        provider_id: &str,
-    ) -> (String, bool, Option<(String, bool)>) {
-        let canonical = normalize_account_failover_provider(provider_id);
-        let next = !current.is_enabled(&canonical);
-        current.set_enabled(&canonical, next);
-        let intent = ACCOUNT_FAILOVER_PROVIDERS
-            .iter()
-            .any(|(id, _, _)| *id == canonical)
-            .then(|| (canonical.clone(), next));
-        (canonical, next, intent)
-    }
-
-    fn rebuild_optimistic(&self) -> AccountFailoverToggleState {
-        let mut state = self.confirmed.clone();
-        for (provider, enabled) in self.pending.iter().flatten() {
-            state.set_enabled(provider, *enabled);
-        }
-        state
-    }
-
-    fn apply_patch_dispatch(
-        &mut self,
-        current: &mut AccountFailoverToggleState,
-        dispatched: bool,
-        intent: Option<(String, bool)>,
-    ) {
-        if dispatched {
-            self.pending.push_back(intent);
-        } else {
-            *current = self.rebuild_optimistic();
-        }
-    }
-
-    fn apply_snapshot(
-        &mut self,
-        current: &mut AccountFailoverToggleState,
-        incoming: AccountFailoverToggleState,
-        pending_patches: usize,
-    ) {
-        if pending_patches > 0 {
-            return;
-        }
-        self.confirmed = incoming.clone();
-        *current = incoming;
-    }
-
-    fn apply_settings_document(
-        &mut self,
-        current: &mut AccountFailoverToggleState,
-        from_patch: bool,
-        pending_patches: usize,
-    ) {
-        if from_patch && let Some(Some((provider, enabled))) = self.pending.pop_front() {
-            self.confirmed.set_enabled(&provider, enabled);
-        }
-        if pending_patches == 0 {
-            self.pending.clear();
-            *current = self.confirmed.clone();
-        } else {
-            *current = self.rebuild_optimistic();
-        }
-    }
-
-    fn apply_settings_error(
-        &mut self,
-        current: &mut AccountFailoverToggleState,
-        popped_patch: bool,
-        pending_patches: usize,
-    ) {
-        if popped_patch {
-            let _ = self.pending.pop_front();
-        }
-        if pending_patches == 0 {
-            self.pending.clear();
-        }
-        *current = self.rebuild_optimistic();
-    }
-}
-
 /// Native GPUI tabbed Settings workspace achieving full Web `components/settings/*` parity.
 pub struct SettingsPane {
     pub focus_handle: FocusHandle,
@@ -909,8 +747,6 @@ pub struct SettingsPane {
     pub(crate) grouped_navigation: bool,
     pub settings: SettingsDocument,
     settings_sync: SettingsSyncState,
-    pub account_failover: AccountFailoverToggleState,
-    account_failover_sync: AccountFailoverUiSync,
     personal: settings_reply_style::Editor,
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
@@ -983,8 +819,6 @@ impl SettingsPane {
             grouped_navigation: false,
             settings: SettingsDocument::default(),
             settings_sync: SettingsSyncState::default(),
-            account_failover: AccountFailoverToggleState::default(),
-            account_failover_sync: AccountFailoverUiSync::default(),
             personal: Default::default(),
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
@@ -1152,23 +986,10 @@ impl SettingsPane {
     }
 
     fn dispatch_settings_patch(&mut self, patch: Value) {
-        self.dispatch_settings_patch_with_failover(patch, None);
-    }
-
-    fn dispatch_settings_patch_with_failover(
-        &mut self,
-        patch: Value,
-        intent: Option<(String, bool)>,
-    ) {
         let dispatched = (self.callbacks.on_patch_settings)(patch);
         let accepted = self
             .settings_sync
             .apply_patch_dispatch(&mut self.settings, dispatched);
-        self.account_failover_sync.apply_patch_dispatch(
-            &mut self.account_failover,
-            accepted,
-            intent,
-        );
         if !accepted {
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
@@ -1192,14 +1013,8 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) {
         let incoming_doc = SettingsDocument::from_snapshot_value(settings_val);
-        let incoming_failover = AccountFailoverToggleState::from_snapshot_value(settings_val);
         let incoming_style = incoming_doc.response_style.clone();
         let preserved_style = self.settings.response_style.clone();
-        self.account_failover_sync.apply_snapshot(
-            &mut self.account_failover,
-            incoming_failover,
-            self.settings_sync.pending_patches,
-        );
         self.settings_sync
             .apply_snapshot(&mut self.settings, incoming_doc);
         if self.response_style_ui.pending_patch {
@@ -1350,11 +1165,6 @@ impl SettingsPane {
         let incoming_style = doc.response_style.clone();
         self.settings_sync
             .apply_settings_document(&mut self.settings, doc, from_patch);
-        self.account_failover_sync.apply_settings_document(
-            &mut self.account_failover,
-            from_patch,
-            self.settings_sync.pending_patches,
-        );
         let saved_style = if from_patch || self.settings_sync.pending_patches == 0 {
             self.response_style_ui.apply_settings_document(
                 &mut self.settings.response_style,
@@ -1378,31 +1188,15 @@ impl SettingsPane {
     pub fn apply_settings_error(&mut self, err: String, from_patch: bool, cx: &mut Context<Self>) {
         if from_patch {
             self.busy = false;
-            let popped = self
+            let _ = self
                 .settings_sync
                 .apply_settings_error(&mut self.settings, true);
-            self.account_failover_sync.apply_settings_error(
-                &mut self.account_failover,
-                popped,
-                self.settings_sync.pending_patches,
-            );
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
             self.sync_compaction_input();
             self.notify_sidebar_update_notice();
         }
         self.notice = Some((err, true));
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_account_failover(&mut self, provider_id: &str, cx: &mut Context<Self>) {
-        let (canonical, next, intent) = self
-            .account_failover_sync
-            .toggle(&mut self.account_failover, provider_id);
-        self.dispatch_settings_patch_with_failover(
-            AccountFailoverToggleState::patch_auto_switch(&canonical, next),
-            intent,
-        );
         cx.notify();
     }
 
@@ -7681,118 +7475,97 @@ mod tests {
     }
 
     #[test]
-    fn account_failover_toggle_state_defaults_off_isolates_legacy_and_patches_per_provider() {
-        let defaults = AccountFailoverToggleState::default();
-        assert!(!defaults.is_enabled("claude"));
-        assert!(!defaults.is_enabled("codex"));
-        assert!(!defaults.is_enabled("agy"));
+    fn settings_snapshot_ignores_legacy_account_failover_and_preserves_active_controls() {
+        let defaults = SettingsDocument::default();
+        assert!(!defaults.providers.auto_switch_on_limit);
+        assert!(!defaults.mobile.allow_conversation_account_switch);
 
-        let legacy = AccountFailoverToggleState::from_snapshot_value(&json!({
+        let parsed = SettingsDocument::from_snapshot_value(&json!({
             "providers": {
-                "autoSwitchOnLimit": true,
-                "returnOnReset": true
+                "default": "codex",
+                "autoSwitchOnLimit": false,
+                "disabled": ["agy"],
+                "accountFailover": {
+                    "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["c1", "c2"] },
+                    "codex": { "autoSwitchOnLimit": true, "backupAccountIds": ["x1"] },
+                    "agy": { "autoSwitchOnLimit": true, "backupAccountIds": ["a1"] }
+                }
+            },
+            "mobile": {
+                "allowConversationAccountSwitch": true
             }
         }));
-        assert_eq!(legacy, AccountFailoverToggleState::default());
+        assert!(!parsed.providers.auto_switch_on_limit);
+        assert_eq!(parsed.providers.default, "codex");
+        assert_eq!(parsed.providers.disabled, vec!["agy".to_string()]);
+        assert!(parsed.mobile.allow_conversation_account_switch);
 
-        let parsed = AccountFailoverToggleState::from_snapshot_value(&json!({
+        let serialized = serde_json::to_value(&parsed).expect("serialize settings document");
+        let providers_obj = serialized
+            .get("providers")
+            .and_then(Value::as_object)
+            .expect("providers object");
+        assert!(!providers_obj.contains_key("accountFailover"));
+        assert_eq!(
+            providers_obj.get("autoSwitchOnLimit").and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let legacy_only = SettingsDocument::from_snapshot_value(&json!({
             "providers": {
                 "accountFailover": {
-                    "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["c1"] },
-                    "codex": { "autoSwitchOnLimit": false },
-                    "agy": { "autoSwitchOnLimit": true }
+                    "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["c1"] }
                 }
             }
         }));
-        assert!(parsed.is_enabled("claude"));
-        assert!(parsed.is_enabled("claude-code"));
-        assert!(!parsed.is_enabled("codex"));
-        assert!(parsed.is_enabled("agy"));
-        assert!(parsed.is_enabled("antigravity"));
-
-        assert_eq!(
-            AccountFailoverToggleState::patch_auto_switch("codex", true),
-            json!({
-                "providers": {
-                    "accountFailover": {
-                        "codex": { "autoSwitchOnLimit": true }
-                    }
-                }
-            })
-        );
-        assert_eq!(
-            AccountFailoverToggleState::patch_auto_switch("claude-code", true),
-            json!({
-                "providers": {
-                    "accountFailover": {
-                        "claude": { "autoSwitchOnLimit": true }
-                    }
-                }
-            })
-        );
-        assert_eq!(
-            AccountFailoverToggleState::patch_auto_switch("antigravity", false),
-            json!({
-                "providers": {
-                    "accountFailover": {
-                        "agy": { "autoSwitchOnLimit": false }
-                    }
-                }
-            })
-        );
+        assert!(!legacy_only.providers.auto_switch_on_limit);
+        assert!(!legacy_only.mobile.allow_conversation_account_switch);
     }
 
     #[test]
-    fn account_failover_ui_sync_rolls_back_on_dispatch_or_server_error_and_survives_stale_snapshot_race()
-     {
+    fn settings_sync_rolls_back_unrelated_controls_on_error_and_survives_stale_snapshot_race() {
         let mut settings_sync = SettingsSyncState::default();
-        let mut doc = SettingsDocument::default();
-        let mut current = AccountFailoverToggleState::default();
-        let mut failover_sync = AccountFailoverUiSync::default();
+        let mut current = SettingsDocument::default();
 
-        let (_, _, intent) = failover_sync.toggle(&mut current, "agy");
-        assert!(current.is_enabled("agy"));
-        let dispatched_ok = settings_sync.apply_patch_dispatch(&mut doc, false);
-        failover_sync.apply_patch_dispatch(&mut current, dispatched_ok, intent);
-        assert!(!current.is_enabled("agy"));
-        assert!(!failover_sync.confirmed.is_enabled("agy"));
+        current.mobile.allow_conversation_account_switch = true;
+        assert!(!settings_sync.apply_patch_dispatch(&mut current, false));
+        assert_eq!(settings_sync.pending_patches, 0);
+        assert!(!current.mobile.allow_conversation_account_switch);
 
-        let (_, _, claude_intent) = failover_sync.toggle(&mut current, "claude");
-        assert!(current.is_enabled("claude"));
-        let accepted_1 = settings_sync.apply_patch_dispatch(&mut doc, true);
-        failover_sync.apply_patch_dispatch(&mut current, accepted_1, claude_intent);
+        current.mobile.allow_conversation_account_switch = true;
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
         assert_eq!(settings_sync.pending_patches, 1);
 
-        failover_sync.apply_snapshot(
-            &mut current,
-            AccountFailoverToggleState {
-                claude: false,
-                codex: true,
-                agy: true,
+        let stale_snapshot = SettingsDocument::from_snapshot_value(&json!({
+            "providers": {
+                "default": "agy",
+                "autoSwitchOnLimit": false,
+                "accountFailover": {
+                    "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["c1"] }
+                }
             },
-            settings_sync.pending_patches,
-        );
-        assert!(!failover_sync.confirmed.is_enabled("claude"));
-        assert!(!failover_sync.confirmed.is_enabled("codex"));
-        assert!(current.is_enabled("claude"));
-        assert!(!current.is_enabled("codex"));
+            "mobile": {
+                "allowConversationAccountSwitch": false
+            }
+        }));
+        settings_sync.apply_snapshot(&mut current, stale_snapshot);
+        assert!(current.mobile.allow_conversation_account_switch);
+        assert_eq!(current.providers.default, "claude");
+        assert!(!current.providers.auto_switch_on_limit);
 
-        settings_sync.apply_settings_document(&mut doc, SettingsDocument::default(), true);
-        failover_sync.apply_settings_document(&mut current, true, settings_sync.pending_patches);
+        let mut confirmed_mobile = SettingsDocument::default();
+        confirmed_mobile.mobile.allow_conversation_account_switch = true;
+        settings_sync.apply_settings_document(&mut current, confirmed_mobile, true);
         assert_eq!(settings_sync.pending_patches, 0);
-        assert!(failover_sync.confirmed.is_enabled("claude"));
-        assert!(current.is_enabled("claude"));
+        assert!(current.mobile.allow_conversation_account_switch);
 
-        let (_, _, agy_intent) = failover_sync.toggle(&mut current, "agy");
-        assert!(current.is_enabled("agy"));
-        let accepted_2 = settings_sync.apply_patch_dispatch(&mut doc, true);
-        failover_sync.apply_patch_dispatch(&mut current, accepted_2, agy_intent);
-        let popped = settings_sync.apply_settings_error(&mut doc, true);
-        failover_sync.apply_settings_error(&mut current, popped, settings_sync.pending_patches);
+        current.providers.default = "codex".to_string();
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
+        assert!(settings_sync.apply_settings_error(&mut current, true));
         assert_eq!(settings_sync.pending_patches, 0);
-        assert!(!current.is_enabled("agy"));
-        assert!(current.is_enabled("claude"));
-        assert!(!failover_sync.confirmed.is_enabled("agy"));
+        assert_eq!(current.providers.default, "claude");
+        assert!(current.mobile.allow_conversation_account_switch);
+        assert!(!current.providers.auto_switch_on_limit);
     }
 
     #[test]

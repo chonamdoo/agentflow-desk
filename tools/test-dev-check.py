@@ -881,5 +881,139 @@ class SameContentRuns(unittest.TestCase):
         self.assertEqual(self.runs(), 6)
 
 
+class GpuiObserveGate(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.root = base / "repo"
+        self.folder = base / "locks"
+        self.bin_dir = base / "bin"
+        (self.root / "experiments" / "desk-gpui").mkdir(parents=True)
+        (self.root / "tools" / "gallery").mkdir(parents=True)
+        self.folder.mkdir()
+        self.bin_dir.mkdir()
+        self.patch_log = base / "patch.log"
+        self.cargo_log = base / "cargo.log"
+        self.patch_file = self.root / "tools" / "gallery" / "gpui-observe.patch"
+        self.patch_file.write_text("dummy\n")
+        self.patch_script = self.root / "tools" / "gallery" / "apply-gpui-observe.sh"
+        self.patch_script.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+            'PATCH=${GPUI_OBSERVE_PATCH:-"$SCRIPT_DIR/gpui-observe.patch"}\n'
+            'if [ ! -f "$PATCH" ]; then\n'
+            '  echo "missing patch" >&2\n'
+            "  exit 2\n"
+            "fi\n"
+            'mkdir -p "$1"\n'
+            'printf \'[package]\\nname = "gpui"\\n\' > "$1/Cargo.toml"\n'
+            'printf \'%s\\n\' "$1" >> "$FAKE_PATCH_LOG"\n'
+            'echo "$1"\n'
+        )
+        self.patch_script.chmod(0o755)
+        cargo_py = base / "fake_cargo.py"
+        cargo_py.write_text(
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['-V']:\n"
+            "    print('cargo 1.85.0')\n"
+            "    sys.exit(0)\n"
+            "paths_exists = {}\n"
+            "for i, arg in enumerate(args):\n"
+            "    if arg == '--config' and i + 1 < len(args) and args[i + 1].startswith('paths='):\n"
+            "        for item in json.loads(args[i + 1][len('paths='):]):\n"
+            "            paths_exists[item] = (pathlib.Path(item) / 'Cargo.toml').is_file()\n"
+            "pathlib.Path(os.environ['FAKE_CARGO_LOG']).write_text(\n"
+            "    json.dumps({'args': args, 'paths_exists': paths_exists})\n"
+            ")\n"
+        )
+        cargo_sh = self.bin_dir / "cargo"
+        cargo_sh.write_text('#!/bin/sh\nexec "$FAKE_PYTHON" "$FAKE_CARGO_PY" "$@"\n')
+        cargo_sh.chmod(0o755)
+        rustc_sh = self.bin_dir / "rustc"
+        rustc_sh.write_text("#!/bin/sh\necho 'rustc 1.85.0'\n")
+        rustc_sh.chmod(0o755)
+        env = {
+            "PATH": os.pathsep.join([str(self.bin_dir), "/usr/bin", "/bin"]),
+            "FAKE_PYTHON": sys.executable,
+            "FAKE_CARGO_PY": str(cargo_py),
+            "FAKE_PATCH_LOG": str(self.patch_log),
+            "FAKE_CARGO_LOG": str(self.cargo_log),
+        }
+        self.api_patch = patch.dict(API, ROOT=self.root, pressure=lambda: 1)
+        self.env_patch = patch.dict(os.environ, env)
+        self.api_patch.start()
+        self.env_patch.start()
+        os.environ.pop("GPUI_OBSERVE_PATCH", None)
+        os.environ.pop("GPUI_OBSERVE_LOCK", None)
+        self.addCleanup(self.env_patch.stop)
+        self.addCleanup(self.api_patch.stop)
+
+    def run_gpui(self, args, platform="darwin"):
+        for log in (self.patch_log, self.cargo_log):
+            if log.exists():
+                log.unlink()
+        with patch.object(API["sys"], "platform", platform), contextlib.redirect_stderr(io.StringIO()):
+            return RUN("gpui", args, 0, False, self.folder)
+
+    def test_selected_gpui_invocations_apply_patch_and_pass_locked_paths_and_feature(self):
+        cases = [
+            ["-p", "desk-gpui", "--test", "settings_pane_layout", "--no-run", "--", "--nocapture"],
+            ["-p", "desk-gpui", "--test=settings_pane_layout", "--no-run"],
+            ["-p", "desk-gpui", "--tests"],
+            ["-p", "desk-gpui"],
+            [],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                self.assertEqual(self.run_gpui(args), 0)
+                patched = self.patch_log.read_text().splitlines()
+                self.assertEqual(len(patched), 1)
+                dest = patched[0]
+                self.assertTrue(os.path.isabs(dest))
+                recorded = json.loads(self.cargo_log.read_text())
+                argv = recorded["args"]
+                flags = argv[:argv.index("--")] if "--" in argv else argv
+                self.assertEqual(argv[:2], ["test", "--locked"])
+                self.assertEqual(flags[flags.index("--features") + 1], "desk-gpui/gallery-observe")
+                self.assertEqual(flags[flags.index("--config") + 1], f"paths=[{json.dumps(dest)}]")
+                if args:
+                    self.assertEqual(argv[-len(args):], args)
+                self.assertEqual(recorded["paths_exists"], {dest: True})
+                self.assertFalse(Path(dest).exists())
+
+    def test_missing_patch_fails_closed_without_running_cargo(self):
+        self.patch_file.unlink()
+        with self.assertRaises(ValueError):
+            self.run_gpui(["-p", "desk-gpui", "--test", "settings_pane_layout", "--no-run"])
+        self.assertFalse(self.cargo_log.exists())
+        self.patch_file.write_text("dummy\n")
+        self.patch_script.unlink()
+        with self.assertRaises(ValueError):
+            self.run_gpui(["-p", "desk-gpui", "--test", "settings_pane_layout", "--no-run"])
+        self.assertFalse(self.cargo_log.exists())
+
+    def test_non_selected_gpui_invocations_bypass_observer(self):
+        for args in [
+            ["-p", "desk-gpui", "--test", "mention_bubble_layout", "--no-run"],
+            ["-p", "desk-gpui", "--test=mention_bubble_layout", "--no-run"],
+            ["--workspace", "--exclude", "desk-gpui"],
+            ["-p", "desk-gpui", "--lib"],
+            ["--lib"],
+            ["-p", "desk-protocol"],
+            ["--help"],
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(self.run_gpui(args), 0)
+                self.assertFalse(self.patch_log.exists())
+                self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *args])
+        args = ["-p", "desk-gpui", "--test", "settings_pane_layout", "--no-run"]
+        self.assertEqual(self.run_gpui(args, platform="linux"), 0)
+        self.assertFalse(self.patch_log.exists())
+        self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *args])
+
+
 if __name__ == "__main__":
     unittest.main()
