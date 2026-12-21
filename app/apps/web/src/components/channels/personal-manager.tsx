@@ -5,7 +5,7 @@ import type {
   PersonalTarget,
   Snapshot,
 } from "@codeden/contracts";
-import { hashKey, QueryClientContext } from "@tanstack/react-query";
+import { hashKey, type QueryClient, QueryClientContext } from "@tanstack/react-query";
 import { useCallback, useContext, useReducer, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -53,6 +53,7 @@ type Grant = PersonalConnection["grants"][number];
 type Expected = Pick<Grant, "botId" | "contextKind" | "contextId" | "operation">;
 
 const SNAPSHOT_VERIFY_TIMEOUT_MS = 5000;
+const lockedClients = new WeakSet<QueryClient>();
 
 function settleWithSignal<T>(
   promise: Promise<T>,
@@ -111,12 +112,35 @@ function AccountPanel() {
   const client = useOptionalClient();
   useOptionalSnapshotData((s) => s.capabilities, undefined);
   const [, rerender] = useReducer((n: number) => n + 1, 0);
-  const gate = useRef({ reads: false, round: 0 });
-  const shift = useCallback((reads: boolean) => {
-    if (gate.current.reads !== reads) gate.current = { reads, round: gate.current.round + 1 };
-  }, []);
+  const gate = useRef({ reads: false, round: 0, eligible: false });
+  const verifySeq = useRef(0);
+  const shift = useCallback(
+    (reads: boolean) => {
+      const next = !queryClient || lockedClients.has(queryClient) ? false : reads;
+      if (gate.current.reads !== next) {
+        gate.current = { ...gate.current, reads: next, round: gate.current.round + 1 };
+      }
+    },
+    [queryClient],
+  );
+  const closeReads = useCallback(() => {
+    verifySeq.current += 1;
+    const wasLocked = !queryClient || lockedClients.has(queryClient);
+    if (queryClient) lockedClients.add(queryClient);
+    const shouldBump = gate.current.reads || !wasLocked;
+    gate.current = {
+      reads: false,
+      round: shouldBump ? gate.current.round + 1 : gate.current.round,
+      eligible: false,
+    };
+    if (shouldBump) rerender();
+  }, [queryClient]);
   const readRound = useCallback(() => {
-    const state = queryClient?.getQueryState<Snapshot>(snapshotKey);
+    if (!queryClient || lockedClients.has(queryClient)) {
+      shift(false);
+      return -1;
+    }
+    const state = queryClient.getQueryState<Snapshot>(snapshotKey);
     const reads = state?.status === "success" && api.canRead(state.data?.capabilities);
     shift(reads);
     return reads ? gate.current.round : -1;
@@ -125,25 +149,40 @@ function AccountPanel() {
     async (signal?: AbortSignal) => {
       if (!queryClient || !client) return false;
       signal?.throwIfAborted();
+      const myVerify = ++verifySeq.current;
       const deadline = Date.now() + SNAPSHOT_VERIFY_TIMEOUT_MS;
       const opts = {
         ...snapshotQueryOptions(client, queryClient),
         staleTime: 0,
         retry: false,
       };
-      if (queryClient.getQueryState<Snapshot>(snapshotKey)?.fetchStatus === "fetching") {
-        await settleWithSignal(
-          queryClient.fetchQuery(opts).catch(() => undefined),
-          signal,
-          deadline,
-        );
+      try {
+        if (queryClient.getQueryState<Snapshot>(snapshotKey)?.fetchStatus === "fetching") {
+          await settleWithSignal(
+            queryClient.fetchQuery(opts).catch(() => undefined),
+            signal,
+            deadline,
+          );
+          signal?.throwIfAborted();
+          if (verifySeq.current !== myVerify) return false;
+        }
+        const snap = await settleWithSignal(queryClient.fetchQuery(opts), signal, deadline);
         signal?.throwIfAborted();
+        if (verifySeq.current !== myVerify) return false;
+        const before = gate.current.round;
+        lockedClients.delete(queryClient);
+        gate.current = { ...gate.current, eligible: false };
+        const usable = readRound() >= 0 && api.canRead(snap.capabilities);
+        if (gate.current.round !== before) rerender();
+        return usable;
+      } catch (error) {
+        if (!signal?.aborted && verifySeq.current === myVerify) {
+          closeReads();
+        }
+        throw error;
       }
-      const snap = await settleWithSignal(queryClient.fetchQuery(opts), signal, deadline);
-      signal?.throwIfAborted();
-      return api.canRead(snap.capabilities);
     },
-    [queryClient, client],
+    [queryClient, client, closeReads, readRound],
   );
   const cancel = useCallback(() => {
     seq.current += 1;
@@ -191,22 +230,49 @@ function AccountPanel() {
       if (!node) return;
       void sync();
       const hash = hashKey(snapshotKey);
-      const off = queryClient?.getQueryCache().subscribe((event) => {
-        if (event.query.queryHash !== hash) return;
-        const before = gate.current.round;
-        if (event.type === "updated") {
-          const { action } = event;
-          if (action.type === "error") shift(false);
-          else if (action.type === "success") shift(api.canRead(action.data?.capabilities));
-          else if (action.type !== "setState") return;
-        } else if (event.type !== "added" && event.type !== "removed") return;
-        readRound();
-        if (gate.current.round === before) return;
-        if (event.type === "added") queueMicrotask(rerender);
-        else rerender();
-      });
+      let off: (() => void) | undefined;
+      if (queryClient) {
+        off = queryClient.getQueryCache().subscribe((event) => {
+          if (event.query.queryHash !== hash) return;
+          const before = gate.current.round;
+          if (event.type === "updated") {
+            const { action } = event;
+            if (action.type === "fetch") {
+              if (lockedClients.has(queryClient) && event.query.state.fetchStatus === "fetching") {
+                gate.current = { ...gate.current, eligible: true };
+              }
+              return;
+            }
+            if (action.type === "error") {
+              if (gate.current.eligible) {
+                gate.current = { ...gate.current, eligible: false };
+              }
+              shift(false);
+            } else if (action.type === "success") {
+              if (!action.manual && gate.current.eligible) {
+                lockedClients.delete(queryClient);
+                gate.current = { ...gate.current, eligible: false };
+              }
+              shift(api.canRead(action.data?.capabilities));
+            } else if (action.type === "setState") {
+              if (event.query.state.fetchStatus !== "fetching" && gate.current.eligible) {
+                gate.current = { ...gate.current, eligible: false };
+              }
+            } else return;
+          } else if (event.type === "added" || event.type === "removed") {
+            if (gate.current.eligible) {
+              gate.current = { ...gate.current, eligible: false };
+            }
+          } else return;
+          readRound();
+          if (gate.current.round === before) return;
+          if (event.type === "added") queueMicrotask(rerender);
+          else rerender();
+        });
+      }
       return () => {
         off?.();
+        verifySeq.current += 1;
         seq.current += 1;
         ticket.current?.abort();
       };
@@ -413,6 +479,7 @@ function AccountPanel() {
           isCurrentSeq={isCurrentSeq}
           round={readRound()}
           readRound={readRound}
+          closeReads={closeReads}
           verifyReads={verifyReads}
           sync={sync}
           replace={() => {
@@ -432,6 +499,7 @@ type Props = {
   isCurrentSeq: (reqSeq: number) => boolean;
   round: number;
   readRound: () => number;
+  closeReads: () => void;
   verifyReads: (signal: AbortSignal) => Promise<boolean>;
   sync: (action: Action) => Promise<void>;
   replace: () => void;
@@ -444,6 +512,7 @@ function Account({
   isCurrentSeq,
   round,
   readRound,
+  closeReads,
   verifyReads,
   sync,
   replace,
@@ -482,9 +551,10 @@ function Account({
   const toggle = (g: Grant, allow: boolean) =>
     change(async (signal) => {
       await api.setGrant(signal, a, g, allow);
-      const usable = await verifyReads(signal).catch(() => false);
       signal.throwIfAborted();
       if (!allow) return "조회 허용을 해제했습니다.";
+      const usable = await verifyReads(signal).catch(() => false);
+      signal.throwIfAborted();
       return usable && readRound() >= 0
         ? "조회 허용을 저장했습니다."
         : "조회 허용을 저장했습니다. 개인 데이터 조회는 서버가 허용할 때 사용할 수 있습니다.";
@@ -536,6 +606,7 @@ function Account({
           error instanceof api.PersonalFailure &&
           error.message === api.CONNECTOR_READ_UNAVAILABLE
         ) {
+          closeReads();
           await verifyReads(signal).catch(() => false);
           signal.throwIfAborted();
           return reasons.connector_read_unavailable;

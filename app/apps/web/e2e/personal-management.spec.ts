@@ -221,6 +221,7 @@ test("personal management uses a local owner and rechecks authorizations", async
     await panel.getByRole("combobox").selectOption(botId);
     await panel.getByLabel("조회 날짜 · 서울").fill("2025-01-01");
     await page.setViewportSize({ width: 360, height: 740 });
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
     expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
     await ask("expired", 409);
     await expect(panel.getByText(/제공자 재인증 필요/)).toBeVisible();
