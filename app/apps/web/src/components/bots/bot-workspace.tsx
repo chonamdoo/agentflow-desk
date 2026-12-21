@@ -4848,20 +4848,18 @@ export function BotWorkspace({
                         className="justify-between"
                       >
                         {ambientQueryClient && !promptLocked ? (
-                          !voice.active ? (
-                            <ComposerContextToolsButton
-                              key={`${activeBot.botId}:${authEpoch}`}
-                              data-testid="bot-attach-btn"
-                              disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
-                              onAttach={() => botFileInputRef.current?.click()}
-                              source={{
-                                usageSessionId: `bot:${activeBot.botId}`,
-                                conversationId:
-                                  activeBotConversationId ?? `conv-${activeBot.botId}`,
-                                refreshKey: lastFinishedAnswerId ?? "",
-                              }}
-                            />
-                          ) : null
+                          <ComposerContextToolsButton
+                            key={`${activeBot.botId}:${authEpoch}`}
+                            data-testid="bot-attach-btn"
+                            disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
+                            recording={voice.active}
+                            onAttach={() => botFileInputRef.current?.click()}
+                            source={{
+                              usageSessionId: `bot:${activeBot.botId}`,
+                              conversationId: activeBotConversationId ?? `conv-${activeBot.botId}`,
+                              refreshKey: lastFinishedAnswerId ?? "",
+                            }}
+                          />
                         ) : (
                           <ComposerToolsMenu
                             data-testid="bot-attach-btn"
@@ -5961,18 +5959,17 @@ export function BotWorkspace({
                               className="@container"
                             >
                               {ambientQueryClient && !promptLocked ? (
-                                !voice.active ? (
-                                  <ComposerContextToolsButton
-                                    key={`${activeRoom.roomId}:${authEpoch}`}
-                                    data-testid="room-attach-btn"
-                                    disabled={draftLocked}
-                                    onAttach={() => roomFileInputRef.current?.click()}
-                                    source={{
-                                      usageSessionId: `room:${activeRoom.roomId}`,
-                                      refreshKey: `${activeRoom.turnSeq}:${phase}:${baseRoomMessages.at(-1)?.messageId}`,
-                                    }}
-                                  />
-                                ) : null
+                                <ComposerContextToolsButton
+                                  key={`${activeRoom.roomId}:${authEpoch}`}
+                                  data-testid="room-attach-btn"
+                                  disabled={draftLocked}
+                                  recording={voice.active}
+                                  onAttach={() => roomFileInputRef.current?.click()}
+                                  source={{
+                                    usageSessionId: `room:${activeRoom.roomId}`,
+                                    refreshKey: `${activeRoom.turnSeq}:${phase}:${baseRoomMessages.at(-1)?.messageId}`,
+                                  }}
+                                />
                               ) : (
                                 <ComposerToolsMenu
                                   data-testid="room-attach-btn"

@@ -1,10 +1,74 @@
-import { expect, test } from "@playwright/test";
+import {
+  type APIRequestContext,
+  expect,
+  type Locator,
+  type Page,
+  type Request,
+  test,
+} from "@playwright/test";
+import { discoveredModel } from "./support/claude-discovery";
 import {
   CANCEL_LABEL,
   installFakeSpeechRecognition,
   setupVoiceWorkspace,
   trackMessagePosts,
 } from "./support/voice-2298";
+
+function isUsageSessionGet(method: string, url: string, sessionId: string) {
+  if (method !== "GET") return false;
+  const pathname = new URL(url).pathname;
+  return (
+    pathname === `/api/usage/sessions/${sessionId}` ||
+    pathname === `/api/usage/sessions/${encodeURIComponent(sessionId)}`
+  );
+}
+
+function trackUsageSessionGets(page: Page, sessionId: string) {
+  let count = 0;
+  const onRequest = (req: Request) => {
+    if (isUsageSessionGet(req.method(), req.url(), sessionId)) {
+      count += 1;
+    }
+  };
+  page.on("request", onRequest);
+  return {
+    count: () => count,
+    stop: () => page.off("request", onRequest),
+  };
+}
+
+async function createOrdinaryAgentSession(
+  request: APIRequestContext,
+  server: { url: string; token: string; repo: string },
+) {
+  const call = async <T>(method: string, path: string, data?: object): Promise<T> => {
+    const response = await request.fetch(`${server.url}/api${path}`, {
+      method,
+      headers: { authorization: `Bearer ${server.token}` },
+      data,
+    });
+    const text = await response.text();
+    expect(response.ok(), `${method} ${path} ${response.status()}: ${text}`).toBe(true);
+    return JSON.parse(text) as T;
+  };
+
+  const { project } = await call<{ project: { id: string } }>("POST", "/projects", {
+    name: "Voice Portal Session",
+    path: server.repo,
+    defaultBranch: "main",
+  });
+  const { session } = await call<{ session: { id: string } }>("POST", "/sessions", {
+    projectId: project.id,
+    provider: "claude",
+    model: discoveredModel,
+    purpose: "Verify dictation closes composer portals",
+    role: "agent",
+    workKey: "issue:2298",
+    autonomy: "supervised",
+    cwd: server.repo,
+  });
+  return session;
+}
 
 test("room composer preserves synchronous same-tick onresult, onend interim flush, and cancel rollback under React batching", async ({
   page,
@@ -96,13 +160,14 @@ test("room composer preserves synchronous same-tick onresult, onend interim flus
   }
 });
 
-test("starting dictation via keyboard shortcut closes open input tools menu and context popover in bot and room composers", async ({
+test("starting dictation via keyboard shortcut closes open input tools menu and context popover in bot, room, and ordinary session composers", async ({
   page,
   request,
 }) => {
   test.setTimeout(90_000);
   const server = await setupVoiceWorkspace(request);
   try {
+    const ordinarySession = await createOrdinaryAgentSession(request, server);
     await page.addInitScript(installFakeSpeechRecognition);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
@@ -120,111 +185,155 @@ test("starting dictation via keyboard shortcut closes open input tools menu and 
     });
     const dictateShortcut = isMac ? "Meta+Shift+M" : "Control+Shift+M";
 
-    const targets = [
+    const botForm = page.getByTestId("bot-run-form");
+    const roomForm = page.getByTestId("room-composer-form");
+    const sessionForm = page.locator(".message-box").first();
+
+    const targets: Array<{
+      label: string;
+      url: string;
+      usageSessionId: string;
+      form: Locator;
+      input: Locator;
+      toolsTrigger: Locator;
+      refetchesUsageOnContextOpen: boolean;
+      expectSessionCompactionControls?: boolean;
+    }> = [
       {
         label: "bot",
         url: `${server.url}/bots/alpha-voice`,
         usageSessionId: "bot:alpha-voice",
-        formTestId: "bot-run-form",
-        inputTestId: "bot-run-prompt-input",
-        attachTestId: "bot-attach-btn",
+        form: botForm,
+        input: page.getByTestId("bot-run-prompt-input"),
+        toolsTrigger: botForm.getByTestId("bot-attach-btn"),
+        refetchesUsageOnContextOpen: true,
       },
       {
         label: "room",
         url: `${server.url}/bots?room=voice-room`,
         usageSessionId: "room:voice-room",
-        formTestId: "room-composer-form",
-        inputTestId: "room-composer-input",
-        attachTestId: "room-attach-btn",
+        form: roomForm,
+        input: page.getByTestId("room-composer-input"),
+        toolsTrigger: roomForm.getByTestId("room-attach-btn"),
+        refetchesUsageOnContextOpen: true,
       },
-    ] as const;
+      {
+        label: "session",
+        url: `${server.url}/sessions/${encodeURIComponent(ordinarySession.id)}`,
+        usageSessionId: ordinarySession.id,
+        form: sessionForm,
+        input: sessionForm.locator(".message-body").first(),
+        toolsTrigger: sessionForm.locator(".message-tools button.message-attach").first(),
+        refetchesUsageOnContextOpen: false,
+        expectSessionCompactionControls: true,
+      },
+    ];
 
     for (const target of targets) {
-      const usageReady = page.waitForResponse((res) => {
-        const pathname = new URL(res.url()).pathname;
-        return (
-          pathname === `/api/usage/sessions/${target.usageSessionId}` ||
-          pathname === `/api/usage/sessions/${encodeURIComponent(target.usageSessionId)}`
+      const usageGets = trackUsageSessionGets(page, target.usageSessionId);
+      try {
+        const usageReady = page.waitForResponse((res) =>
+          isUsageSessionGet(res.request().method(), res.url(), target.usageSessionId),
         );
-      });
-      await page.goto(target.url);
-      await usageReady;
+        await page.goto(target.url);
+        await usageReady;
 
-      const form = page.getByTestId(target.formTestId);
-      const input = page.getByTestId(target.inputTestId);
-      const micButton = form.locator(".message-voice button").first();
-      const toolsTrigger = form.getByTestId(target.attachTestId);
-      const standardTools = form.locator(".message-tools").first();
-      const dictationToolbar = form.getByTestId("dictation-toolbar");
-      const menu = page.getByRole("menu");
-      const contextDialog = page.getByRole("dialog", { name: /컨텍스트|Context/ });
+        const { form, input, toolsTrigger } = target;
+        const micButton = form.locator(".message-voice button").first();
+        const standardTools = form.locator(".message-tools").first();
+        const dictationToolbar = form.getByTestId("dictation-toolbar");
+        const menu = page.getByRole("menu");
+        const contextDialog = page.getByRole("dialog", { name: /컨텍스트|Context/ });
 
-      await expect(input).toBeEditable();
-      await expect(micButton).toBeVisible();
-      await expect(micButton).toBeEnabled();
-      await expect(toolsTrigger).toBeVisible();
-      await expect(toolsTrigger).toHaveAttribute("aria-haspopup", "menu");
+        await expect(input).toBeEditable();
+        await expect(micButton).toBeVisible();
+        await expect(micButton).toBeEnabled();
+        await expect(toolsTrigger).toBeVisible();
+        await expect(toolsTrigger).toHaveAttribute("aria-haspopup", "menu");
 
-      await toolsTrigger.click();
-      await expect(menu, `${target.label}: input tools menu should open`).toBeVisible();
-      await expect(menu.locator('[data-composer-picker="context"]')).toBeVisible();
+        await toolsTrigger.click();
+        await expect(menu, `${target.label}: input tools menu should open`).toBeVisible();
+        await expect(menu.locator('[data-composer-picker="context"]')).toBeVisible();
 
-      await page.keyboard.press(dictateShortcut);
-      await expect(
-        dictationToolbar,
-        `${target.label}: keyboard shortcut should start dictation while menu is open`,
-      ).toBeVisible();
-      await expect(
-        standardTools,
-        `${target.label}: standard toolbar should hide during dictation`,
-      ).toBeHidden();
-      await expect(
-        menu,
-        `${target.label}: input tools menu portal must close when dictation starts`,
-      ).toBeHidden();
-      await expect(
-        contextDialog,
-        `${target.label}: context popover must remain closed`,
-      ).toBeHidden();
+        const usageGetsBeforeMenuDictation = usageGets.count();
+        await page.keyboard.press(dictateShortcut);
+        await expect(
+          dictationToolbar,
+          `${target.label}: keyboard shortcut should start dictation while menu is open`,
+        ).toBeVisible();
+        await expect(
+          standardTools,
+          `${target.label}: standard toolbar should hide during dictation`,
+        ).toBeHidden();
+        await expect(
+          menu,
+          `${target.label}: input tools menu portal must close when dictation starts`,
+        ).toBeHidden();
+        await expect(
+          contextDialog,
+          `${target.label}: context popover must remain closed`,
+        ).toBeHidden();
 
-      await dictationToolbar.getByRole("button", { name: CANCEL_LABEL }).click();
-      await expect(dictationToolbar).toHaveCount(0);
-      await expect(standardTools).toBeVisible();
-      await expect(micButton).toBeEnabled();
-      await expect(menu).toBeHidden();
-      await expect(contextDialog).toBeHidden();
+        await dictationToolbar.getByRole("button", { name: CANCEL_LABEL }).click();
+        await expect(dictationToolbar).toHaveCount(0);
+        await expect(standardTools).toBeVisible();
+        await expect(micButton).toBeEnabled();
+        await expect(menu).toBeHidden();
+        await expect(contextDialog).toBeHidden();
+        expect(
+          usageGets.count(),
+          `${target.label}: dictation start and cancel from input tools menu must not trigger spurious usage reads`,
+        ).toBe(usageGetsBeforeMenuDictation);
 
-      await toolsTrigger.click();
-      await expect(menu).toBeVisible();
-      await menu.locator('[data-composer-picker="context"]').click();
-      await expect(menu).toBeHidden();
-      await expect(
-        contextDialog,
-        `${target.label}: context popover should open from input tools menu`,
-      ).toBeVisible();
-      await expect(contextDialog.getByTestId("context-window-reading")).toBeVisible();
+        await toolsTrigger.click();
+        await expect(menu).toBeVisible();
+        const contextUsageReady = target.refetchesUsageOnContextOpen
+          ? page.waitForResponse((res) =>
+              isUsageSessionGet(res.request().method(), res.url(), target.usageSessionId),
+            )
+          : null;
+        await menu.locator('[data-composer-picker="context"]').click();
+        if (contextUsageReady) await contextUsageReady;
+        await expect(menu).toBeHidden();
+        await expect(
+          contextDialog,
+          `${target.label}: context popover should open from input tools menu`,
+        ).toBeVisible();
+        await expect(contextDialog.getByTestId("context-window-reading")).toBeVisible();
+        if (target.expectSessionCompactionControls) {
+          await expect(contextDialog.getByTestId("session-compaction-controls")).toBeVisible();
+        }
 
-      await page.keyboard.press(dictateShortcut);
-      await expect(
-        dictationToolbar,
-        `${target.label}: keyboard shortcut should start dictation while context popover is open`,
-      ).toBeVisible();
-      await expect(
-        standardTools,
-        `${target.label}: standard toolbar should hide during dictation`,
-      ).toBeHidden();
-      await expect(
-        contextDialog,
-        `${target.label}: context popover portal must close when dictation starts`,
-      ).toBeHidden();
-      await expect(menu, `${target.label}: input tools menu must stay closed`).toBeHidden();
+        const usageGetsBeforeContextDictation = usageGets.count();
+        await page.keyboard.press(dictateShortcut);
+        await expect(
+          dictationToolbar,
+          `${target.label}: keyboard shortcut should start dictation while context popover is open`,
+        ).toBeVisible();
+        await expect(
+          standardTools,
+          `${target.label}: standard toolbar should hide during dictation`,
+        ).toBeHidden();
+        await expect(
+          contextDialog,
+          `${target.label}: context popover portal must close when dictation starts`,
+        ).toBeHidden();
+        await expect(menu, `${target.label}: input tools menu must stay closed`).toBeHidden();
 
-      await dictationToolbar.getByRole("button", { name: CANCEL_LABEL }).click();
-      await expect(dictationToolbar).toHaveCount(0);
-      await expect(standardTools).toBeVisible();
-      await expect(contextDialog).toBeHidden();
-      await expect(menu).toBeHidden();
-      expect(messagePosts).toEqual([]);
+        await dictationToolbar.getByRole("button", { name: CANCEL_LABEL }).click();
+        await expect(dictationToolbar).toHaveCount(0);
+        await expect(standardTools).toBeVisible();
+        await expect(micButton).toBeEnabled();
+        await expect(contextDialog).toBeHidden();
+        await expect(menu).toBeHidden();
+        expect(
+          usageGets.count(),
+          `${target.label}: dictation start and cancel from context popover must not trigger spurious usage reads`,
+        ).toBe(usageGetsBeforeContextDictation);
+        expect(messagePosts).toEqual([]);
+      } finally {
+        usageGets.stop();
+      }
     }
   } finally {
     await server.stop();

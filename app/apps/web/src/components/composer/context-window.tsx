@@ -347,16 +347,19 @@ export function ComposerContextToolsButton({
   onAttach,
   disabled,
   overflow,
+  recording = false,
   "data-testid": testId,
 }: {
   source: ContextSource;
   onAttach: () => void;
   disabled?: boolean;
   overflow?: ComposerToolsOverflow;
+  recording?: boolean;
   "data-testid"?: string;
 }) {
   const { lang } = useI18n();
   const usage = useContextReading(source);
+  if (recording) return null;
   const hasContext = Boolean(usage.session || usage.sessionUsage?.contextUsage);
   const { label, previous, description } = contextSummary(usage, lang);
   return (

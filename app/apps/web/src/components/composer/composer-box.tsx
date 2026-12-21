@@ -440,6 +440,7 @@ export function ComposerBox({
             {contextSession ? (
               <ComposerContextToolsButton
                 source={{ session: contextSession }}
+                recording={activeVoice}
                 onAttach={() => fileInput.current?.click()}
                 overflow={
                   hasOverflow && narrow
@@ -454,7 +455,7 @@ export function ComposerBox({
               <ComposerToolsMenu
                 onAttach={() => fileInput.current?.click()}
                 overflow={
-                  hasOverflow && narrow
+                  !activeVoice && hasOverflow && narrow
                     ? {
                         expanded: more,
                         onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),
