@@ -1490,3 +1490,40 @@ async fn g05_g59_export_retains_valid_files_and_reports_partial_archives() {
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn g05_g59_export_handles_marker_prefix_and_collisions_regression() {
+    let (root, port, state, srv_task, pid) = start_test_server("export-markers").await;
+    let db = state.db.as_ref().expect("db");
+    let prefix = format!("AFPLACEHOLDER{}", "X".repeat(120_000));
+    let suffix = [
+        "{{date}} {{project.name}} 한글 🚀 ",
+        "AFPLACEHOLDER0X AFPLACEHOLDER0X1END ",
+        "Bearer supersecrettoken9876 ",
+        TOKEN,
+    ];
+    let prompt = format!("{prefix} {}", suffix.concat());
+    let auto = db
+        .create_automation(&json!({
+            "name": "Marker Regression",
+            "enabled": false,
+            "trigger": { "type": "manual" },
+            "action": { "type": "start_session", "prompt": prompt },
+            "target": { "type": "project", "projectId": pid }
+        }))
+        .expect("automation");
+    let id = auto.id;
+    let (status, single) =
+        send_req(port, "GET", &format!("/api/automations/{id}/export"), None).await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(single["fileName"], "marker-regression.md");
+    let markdown = single["markdown"].as_str().unwrap();
+    assert!(markdown.contains(&prefix));
+    assert!(markdown.contains("{{date}} {{project.name}} 한글 🚀"));
+    assert!(markdown.contains("AFPLACEHOLDER0X AFPLACEHOLDER0X1END"));
+    assert!(!markdown.contains("supersecrettoken9876"));
+    assert!(!markdown.contains(TOKEN));
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}

@@ -10,12 +10,55 @@ use super::{
     parse_yaml_scalar, slugify,
 };
 
+const MARKER_PREFIX: &str = "AFPLACEHOLDER";
+
 fn scrub(text: &str, token: &str) -> String {
     if token.is_empty() {
         redact_sensitive_text_untruncated(text)
     } else {
         redact_sensitive_text_untruncated(&text.replace(token, "[REDACTED]"))
     }
+}
+
+fn parse_marker_nonce(rest: &[u8], max_nonce: usize) -> Option<usize> {
+    let first = *rest.first()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    if first == b'0' {
+        return (rest.get(1) == Some(&b'X')).then_some(0);
+    }
+    let mut value = 0usize;
+    for &byte in rest {
+        if byte == b'X' {
+            return Some(value);
+        }
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        let digit = usize::from(byte - b'0');
+        value = value.checked_mul(10)?.checked_add(digit)?;
+        if value > max_nonce {
+            return None;
+        }
+    }
+    None
+}
+
+fn select_marker(text: &str) -> String {
+    let max_nonce = text.len() / MARKER_PREFIX.len();
+    let bytes = text.as_bytes();
+    let mut used = HashSet::new();
+    for (pos, _) in text.match_indices(MARKER_PREFIX) {
+        let rest = &bytes[pos + MARKER_PREFIX.len()..];
+        if let Some(nonce) = parse_marker_nonce(rest, max_nonce) {
+            used.insert(nonce);
+        }
+    }
+    let nonce = (0..=max_nonce)
+        .find(|candidate| !used.contains(candidate))
+        .unwrap_or(max_nonce + 1);
+    format!("{MARKER_PREFIX}{nonce}X")
 }
 
 fn scrub_template(text: &str, token: &str) -> String {
@@ -53,19 +96,23 @@ fn scrub_template(text: &str, token: &str) -> String {
     } else {
         text.replace(token, "REDACTED")
     };
-    let mut marker = "AFPLACEHOLDER".to_owned();
-    while safe.contains(&marker) {
-        marker.push('X');
-    }
-    let mut restored = Vec::new();
+    let mut present = Vec::new();
     for (i, variable) in variables.into_iter().enumerate() {
         if safe.contains(variable) {
-            let tag = format!("{marker}{i}END");
-            safe = safe.replace(variable, &tag);
-            restored.push((tag, variable));
+            present.push((i, variable));
         }
     }
-    safe = scrub(&safe, token);
+    if present.is_empty() {
+        return redact_sensitive_text_untruncated(&safe);
+    }
+    let marker = select_marker(&safe);
+    let mut restored = Vec::with_capacity(present.len());
+    for (i, variable) in present {
+        let tag = format!("{marker}{i}END");
+        safe = safe.replace(variable, &tag);
+        restored.push((tag, variable));
+    }
+    safe = redact_sensitive_text_untruncated(&safe);
     for (tag, variable) in restored {
         safe = safe.replace(&tag, variable);
     }
@@ -286,4 +333,95 @@ pub(crate) fn export_all(list: &[AutomationRecord], token: &str) -> Result<Value
     Ok(
         json!({"fileName": "agentflow-automations.zip", "count": count, "skipped": skipped, "zipBase64": encode_base64(&zip)}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::{MARKER_PREFIX, scrub_template, select_marker};
+
+    #[test]
+    fn select_marker_is_bounded_for_repeated_x_and_prefixes() {
+        let long_x = format!("{MARKER_PREFIX}{} {{{{date}}}}", "X".repeat(120_000));
+        let marker = select_marker(&long_x);
+        assert!(marker.len() <= 32, "marker len={}", marker.len());
+        assert!(!long_x.contains(&marker));
+
+        let repeated_prefix = format!("{} {{{{date}}}}", MARKER_PREFIX.repeat(10_000));
+        let prefix_marker = select_marker(&repeated_prefix);
+        assert!(
+            prefix_marker.len() <= 32,
+            "marker len={}",
+            prefix_marker.len()
+        );
+        assert!(!repeated_prefix.contains(&prefix_marker));
+    }
+
+    #[test]
+    fn select_marker_skips_used_nonces_and_ignores_non_canonical_forms() {
+        let mut collided = String::new();
+        for i in 0..64 {
+            let _ = write!(collided, "{MARKER_PREFIX}{i}X ");
+        }
+        let _ = write!(collided, "{MARKER_PREFIX}00X ");
+        let _ = write!(collided, "{MARKER_PREFIX}999999999999999999999999X ");
+        let _ = write!(collided, "{MARKER_PREFIX}한글 {{{{date}}}}");
+        let marker = select_marker(&collided);
+        assert_eq!(marker, format!("{MARKER_PREFIX}64X"));
+        assert!(!collided.contains(&marker));
+    }
+
+    #[test]
+    fn scrub_template_preserves_long_x_prefix_placeholders_and_avoids_amplification() {
+        let prefix = format!("{MARKER_PREFIX}{}", "X".repeat(120_000));
+        let repeats = " {{date}}".repeat(200);
+        let input = format!("{prefix}{repeats}");
+        let output = scrub_template(&input, "desk-token-secret");
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn scrub_template_preserves_literal_markers_unicode_and_masks_secrets() {
+        let token = "AFPLACEHOLDER0X";
+        let parts = [
+            "한글 🚀 café AFPLACEHOLDER AFPLACEHOLDER0X1END AFPLACEHOLDER1X0END ",
+            "AFPL{{date}} AFPLACEHOLDER{{date}} {{date}}0X1END ",
+            "{{project.name}} Bearer supersecrettoken9876 ",
+            "api_key=supersecretvalue12345 https://alice:topsecret@example.com/repo ",
+            "AFPLACEHOLDER0X",
+        ];
+        let input = parts.concat();
+        let output = scrub_template(&input, token);
+        assert!(output.contains("한글 🚀 café"), "{output}");
+        assert!(output.contains("AFPLACEHOLDER "), "{output}");
+        assert!(output.contains("AFPLACEHOLDER1X0END"), "{output}");
+        assert!(output.contains("AFPL{{date}}"), "{output}");
+        assert!(output.contains("AFPLACEHOLDER{{date}}"), "{output}");
+        assert!(output.contains("{{date}}0X1END"), "{output}");
+        assert!(output.contains("{{project.name}}"), "{output}");
+        assert!(!output.contains("supersecrettoken9876"), "{output}");
+        assert!(!output.contains("supersecretvalue12345"), "{output}");
+        assert!(!output.contains("topsecret"), "{output}");
+        assert!(!output.contains(token), "{output}");
+    }
+
+    #[test]
+    fn scrub_template_preserves_literal_marker_collisions_without_token_overlap() {
+        let parts = [
+            "한글 ✨ AFPLACEHOLDER AFPLACEHOLDER0X AFPLACEHOLDER0X0END ",
+            "AFPLACEHOLDER0X1END AFPLACEHOLDER1X1END {{project.name}} {{date}} ",
+            "desk-auth-token-9999",
+        ];
+        let input = parts.concat();
+        let output = scrub_template(&input, "desk-auth-token-9999");
+        assert!(output.contains("한글 ✨"), "{output}");
+        assert!(output.contains("AFPLACEHOLDER "), "{output}");
+        assert!(output.contains("AFPLACEHOLDER0X "), "{output}");
+        assert!(output.contains("AFPLACEHOLDER0X0END "), "{output}");
+        assert!(output.contains("AFPLACEHOLDER0X1END "), "{output}");
+        assert!(output.contains("AFPLACEHOLDER1X1END "), "{output}");
+        assert!(output.contains("{{project.name}} {{date}}"), "{output}");
+        assert!(!output.contains("desk-auth-token-9999"), "{output}");
+    }
 }
