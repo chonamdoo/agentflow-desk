@@ -293,17 +293,17 @@ export function AfIncidentDraftPanel({
         </h4>
 
         <div className="mt-3 grid gap-3 md:grid-cols-2">
-          <div className="flex flex-col gap-2">
+          <div className="flex min-w-0 flex-col gap-2">
             <label className="text-xs font-medium" htmlFor="incident-owner-repo">
               책임 저장소 (owner_repo)
             </label>
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <select
                 id="incident-owner-repo"
                 data-testid="incident-owner-repo-select"
                 value={ownerRepo}
                 onChange={(e) => setOwnerRepo(e.target.value as AfIncidentOwnerRepo)}
-                className="h-9 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+                className="h-9 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs sm:flex-1"
               >
                 <option value="core">core (agentflow-core)</option>
                 <option value="desk">desk (agentflow-desk)</option>
@@ -314,6 +314,7 @@ export function AfIncidentDraftPanel({
                 variant="outline"
                 disabled={busy}
                 data-testid="incident-reassign-btn"
+                className="w-full shrink-0 sm:w-auto"
                 onClick={() =>
                   runAction(async () => {
                     await client.incidents.reassign({ draftId: draft.draft_id, ownerRepo });
@@ -476,8 +477,13 @@ export function AfIncidentDraftPanel({
             공용 발송 (#180 승인 · 발송 · 재시도)
           </h4>
           {!publishSupported && (
-            <Badge tone="needs" icon="warn" data-testid="incident-local-only-badge">
-              #180 공용 발송기 미연결 — 로컬 초안 동작만 확인 가능
+            <Badge
+              tone="needs"
+              icon="warn"
+              data-testid="incident-local-only-badge"
+              className="max-w-full whitespace-normal rounded-lg"
+            >
+              외부 발행을 지원하지 않는 서버입니다. 로컬 초안은 계속 관리할 수 있습니다.
             </Badge>
           )}
         </div>
@@ -668,7 +674,8 @@ export function AfIncidentDraftPanel({
                     const recIssueNumber =
                       rec.action === "create" ? null : (rec.issue_number ?? null);
                     const canRetry = Boolean(
-                      rec.state !== "confirmed" &&
+                      publishSupported &&
+                        rec.state !== "confirmed" &&
                         approval &&
                         isApprovalValidForDraft(
                           approval,
