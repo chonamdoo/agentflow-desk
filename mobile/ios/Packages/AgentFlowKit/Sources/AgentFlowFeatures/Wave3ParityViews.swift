@@ -1,0 +1,557 @@
+import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+struct ChannelPairingsSectionView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connection: ConnectionStore
+    @State private var overview: ChannelPairingsOverview?
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let scope = DirectoryScope(connection.state)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            SectionHeading(text: "채널 연결 상태")
+            if let errorMessage {
+                RefusalNoticeBanner(title: "채널 연결을 불러오지 못했습니다", detail: errorMessage)
+            }
+            if isLoading && overview == nil {
+                ProgressView("채널 연결 확인 중")
+            } else if let overview {
+                let active = overview.activePairings()
+                let pending = overview.pendingPairings()
+                let expired = overview.expiredPairings()
+                let revoked = overview.revokedPairings()
+                let expiredPending = overview.expiredPending()
+                if active.isEmpty && pending.isEmpty && expired.isEmpty && revoked.isEmpty && expiredPending.isEmpty {
+                    EmptyStateCard(
+                        title: "등록된 채널 연결이 없습니다",
+                        detail: "새 채널 연결 요청과 승인은 데스크톱에서 진행하세요."
+                    )
+                } else {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        if !active.isEmpty {
+                            Text("연결됨 (\(active.count))").font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg2)
+                            ForEach(active) { row in
+                                pairedRow(row, status: .connected, palette: palette)
+                            }
+                        }
+                        if !pending.isEmpty {
+                            Text("대기 중 (\(pending.count))").font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg2)
+                            ForEach(pending) { row in
+                                pendingRow(row, status: .pending, palette: palette)
+                            }
+                        }
+                        if !expired.isEmpty || !expiredPending.isEmpty {
+                            Text("만료됨 (\(expired.count + expiredPending.count))").font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg3)
+                            ForEach(expired) { row in
+                                pairedRow(row, status: .expired, palette: palette)
+                            }
+                            ForEach(expiredPending) { row in
+                                pendingRow(row, status: .expired, palette: palette)
+                            }
+                        }
+                        if !revoked.isEmpty {
+                            Text("철회됨 (\(revoked.count))").font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg3)
+                            ForEach(revoked) { row in
+                                pairedRow(row, status: .revoked, palette: palette)
+                            }
+                        }
+                    }
+                }
+                Text("모바일에서는 연결 상태만 조회합니다. 연결 요청과 승인은 데스크톱에서만 허용됩니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+        }
+        .task(id: scope) {
+            await load(expectedScope: scope)
+        }
+    }
+
+    private func pairedRow(_ row: PairedChannelSummary, status: ChannelPairingStatus, palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            HStack {
+                Text(row.displayName.isEmpty ? row.senderId : row.displayName)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: AgentFlowSpace.u2)
+                KindTag(status.localizedLabelKo)
+            }
+            Text("\(row.provider) · 권한 \(row.scopes.joined(separator: ", "))")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+            Text("만료: \(row.expiresAt)")
+                .font(AgentFlowFont.monoSmall)
+                .foregroundStyle(palette.fg3)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+
+    private func pendingRow(_ row: PendingChannelPairingSummary, status: ChannelPairingStatus, palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            HStack {
+                Text(row.displayName.isEmpty ? row.senderId : row.displayName)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: AgentFlowSpace.u2)
+                KindTag(status.localizedLabelKo)
+            }
+            Text("\(row.provider) · 요청 권한 \(row.requestedScopes.joined(separator: ", "))")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+            Text("만료: \(row.expiresAt)")
+                .font(AgentFlowFont.monoSmall)
+                .foregroundStyle(palette.fg3)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+
+    @MainActor
+    private func load(expectedScope: DirectoryScope) async {
+        guard let client = connection.state.workspace?.wave3ParityClient() else {
+            overview = nil
+            errorMessage = nil
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let loaded = try await client.fetchChannelPairings()
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            overview = loaded
+        } catch {
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            overview = nil
+            errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "채널 연결 정보를 불러오지 못했습니다."
+        }
+    }
+}
+
+struct ImageEnginesSectionView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connection: ConnectionStore
+    var projectId: String? = nil
+    @State private var overview: ImageEngineOverview?
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let scope = DirectoryScope(connection.state)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            SectionHeading(text: "이미지 엔진 상태")
+            if let errorMessage {
+                RefusalNoticeBanner(title: "이미지 엔진 상태를 불러오지 못했습니다", detail: errorMessage)
+            }
+            if isLoading && overview == nil {
+                ProgressView("이미지 엔진 확인 중")
+            } else if let overview {
+                KeyValueCard(rows: [
+                    ("활성 엔진", overview.active.engine ?? "없음"),
+                    ("오늘 생성", "\(overview.usage.total) / \(overview.dailyCap)장"),
+                    ("기준 날짜", overview.usage.date)
+                ])
+                if let reason = overview.active.reason, !reason.isEmpty {
+                    Text(reason)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                VStack(spacing: AgentFlowSpace.u2) {
+                    ForEach(overview.engines) { engine in
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            HStack {
+                                Text(engine.label)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                Spacer(minLength: AgentFlowSpace.u2)
+                                KindTag(engine.isSelectable ? "사용 가능" : "사용 불가")
+                            }
+                            Text("기본 모델: \(engine.defaultModel)")
+                                .font(AgentFlowFont.monoSmall)
+                                .foregroundStyle(palette.fg3)
+                            if let reason = engine.reason, !reason.isEmpty {
+                                Text(reason)
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(engine.available ? palette.fg2 : palette.failed)
+                            }
+                        }
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
+                    }
+                }
+            }
+        }
+        .task(id: "\(scope.hashValue)-\(projectId ?? "")") {
+            await load(expectedScope: scope)
+        }
+    }
+
+    @MainActor
+    private func load(expectedScope: DirectoryScope) async {
+        guard let client = connection.state.workspace?.wave3ParityClient() else {
+            overview = nil
+            errorMessage = nil
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let loaded = try await client.fetchImageEngines(projectId: projectId)
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            overview = loaded
+        } catch {
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            overview = nil
+            errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "이미지 엔진 정보를 불러오지 못했습니다."
+        }
+    }
+}
+
+struct UsageSettingsSectionView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connection: ConnectionStore
+    @State private var preferences: UsagePreferences?
+    @State private var timezoneDraft = ""
+    @State private var warnPercentDraft = ""
+    @State private var isLoading = false
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    @State private var statusMessage: String?
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let scope = DirectoryScope(connection.state)
+        let canEdit = Wave3ParityPolicy.canSaveUsageSettings(scope: connection.state.activeProfile?.scope)
+            && connection.state.canEditWorkspace
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            SectionHeading(text: "사용량 · 예산 설정")
+            if let errorMessage {
+                RefusalNoticeBanner(title: "사용량 설정 오류", detail: errorMessage)
+            }
+            if let statusMessage {
+                InlineNotice(tone: .done, icon: "checkmark.circle", title: "저장됨", detail: statusMessage)
+            }
+            if isLoading && preferences == nil {
+                ProgressView("사용량 설정 불러오는 중")
+            } else if let preferences {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    TextField("시간대 (예: Asia/Seoul)", text: $timezoneDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(!canEdit || isSaving)
+                    TextField("한도 경고 비율 (1~100)", text: $warnPercentDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(!canEdit || isSaving)
+                    KeyValueCard(rows: [
+                        ("등록 예산", "\((preferences.settings.budgets ?? []).count)건"),
+                        ("사용자 가격표", "\((preferences.settings.prices ?? []).count)건"),
+                        ("기본 가격표", "\(preferences.bundledPrices.count)건")
+                    ])
+                    if canEdit {
+                        Button(isSaving ? "저장 중..." : "사용량 설정 저장") {
+                            Task { await save(expectedScope: scope) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isSaving)
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("usage-settings-save")
+                    } else {
+                        InlineNotice(
+                            tone: .failed,
+                            icon: "lock",
+                            title: "읽기 전용 연결",
+                            detail: "사용량 설정을 변경하려면 표준 권한 연결이 필요합니다."
+                        )
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .agentFlowCard()
+            } else {
+                Text("호스트에 연결하면 사용량 설정을 확인하고 수정할 수 있습니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+        }
+        .task(id: scope) {
+            await load(expectedScope: scope)
+        }
+    }
+
+    @MainActor
+    private func load(expectedScope: DirectoryScope) async {
+        guard let client = connection.state.workspace?.wave3ParityClient() else {
+            preferences = nil
+            errorMessage = nil
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isLoading = false }
+        do {
+            let loaded = try await client.fetchUsageSettings()
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            preferences = loaded
+            timezoneDraft = loaded.settings.timezone ?? ""
+            warnPercentDraft = loaded.settings.rateLimitWarnPercent.map(String.init) ?? ""
+        } catch {
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            preferences = nil
+            errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "사용량 설정을 불러오지 못했습니다."
+        }
+    }
+
+    @MainActor
+    private func save(expectedScope: DirectoryScope) async {
+        guard let current = preferences,
+              let client = connection.state.workspace?.wave3ParityClient() else { return }
+        let trimmedTz = timezoneDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPct = warnPercentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedPct: Int?
+        if trimmedPct.isEmpty {
+            parsedPct = nil
+        } else if let value = Int(trimmedPct) {
+            parsedPct = value
+        } else {
+            errorMessage = "한도 경고 비율은 1~100 사이 정수여야 합니다."
+            return
+        }
+        let payload = UsagePreferencesPayload(
+            timezone: trimmedTz.isEmpty ? nil : trimmedTz,
+            rateLimitWarnPercent: parsedPct,
+            budgets: current.settings.budgets,
+            prices: current.settings.prices,
+            extraFields: current.settings.extraFields
+        )
+        isSaving = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isSaving = false }
+        do {
+            let saved = try await client.saveUsageSettings(payload)
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            preferences = saved
+            timezoneDraft = saved.settings.timezone ?? ""
+            warnPercentDraft = saved.settings.rateLimitWarnPercent.map(String.init) ?? ""
+            statusMessage = "사용량 설정을 저장했습니다."
+        } catch {
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "사용량 설정을 저장하지 못했습니다."
+        }
+    }
+}
+
+struct HostSetupStatusSectionView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connection: ConnectionStore
+    @State private var status: HostSetupStatus?
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let scope = DirectoryScope(connection.state)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack {
+                SectionHeading(text: "호스트 준비 상태")
+                Spacer(minLength: AgentFlowSpace.u2)
+                Button(isLoading ? "확인 중..." : "다시 점검") {
+                    Task { await load(refresh: true, expectedScope: scope) }
+                }
+                .disabled(isLoading || connection.state.workspace == nil)
+                .accessibilityIdentifier("setup-status-refresh")
+            }
+            if let errorMessage {
+                RefusalNoticeBanner(title: "준비 상태를 확인하지 못했습니다", detail: errorMessage)
+            }
+            if isLoading && status == nil {
+                ProgressView("호스트 상태 점검 중")
+            } else if let status {
+                KeyValueCard(rows: [
+                    ("전체 준비", status.isVerifiedReady ? "준비 완료" : "조치 필요"),
+                    ("설정 완료", status.setupCompleted ? "예" : "아니오"),
+                    ("점검 시각", status.checkedAt)
+                ])
+                ForEach(status.checks) { check in
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        HStack {
+                            Text(check.label)
+                                .font(AgentFlowFont.ui.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                            Spacer(minLength: AgentFlowSpace.u2)
+                            KindTag(check.loginStatusLabelKo)
+                        }
+                        Text(check.message)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                        if let fix = check.fix, !fix.command.isEmpty {
+                            Text("권장 명령(자동 실행 안 함): \(fix.command)")
+                                .font(AgentFlowFont.monoSmall)
+                                .foregroundStyle(palette.fg3)
+                        }
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+                }
+                if !status.warnings.isEmpty {
+                    ForEach(status.warnings) { warning in
+                        InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: "안내", detail: warning.message)
+                    }
+                }
+            }
+        }
+        .task(id: scope) {
+            await load(refresh: false, expectedScope: scope)
+        }
+    }
+
+    @MainActor
+    private func load(refresh: Bool, expectedScope: DirectoryScope) async {
+        guard let client = connection.state.workspace?.wave3ParityClient() else {
+            status = nil
+            errorMessage = nil
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let loaded = try await client.fetchSetupStatus(refresh: refresh)
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            status = loaded
+        } catch {
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            status = nil
+            errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "호스트 준비 상태를 불러오지 못했습니다."
+        }
+    }
+}
+
+struct SettingsSignOutGate: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connection: ConnectionStore
+    @State private var confirmingSignOut = false
+
+    var body: some View {
+        let hasProfile = connection.state.activeProfile != nil
+        if Wave3ParityPolicy.canSignOut(hasActiveProfile: hasProfile) {
+            let palette = AgentFlowPalette.resolved(for: colorScheme)
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                Button("현재 호스트 로그아웃") { confirmingSignOut = true }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .accessibilityIdentifier("settings-sign-out-button")
+                Text("서버 세션과 푸시 등록을 정리한 뒤 이 기기의 로컬 연결 정보를 지웁니다. 읽기 전용 연결에서도 실행할 수 있습니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+            .confirmationDialog("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut, titleVisibility: .visible) {
+                Button("로그아웃", role: .destructive) {
+                    connection.send(.signOutThisDevice)
+                }
+                Button("취소", role: .cancel) {}
+            }
+        }
+    }
+}
+
+struct HarnessProgressSectionView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connection: ConnectionStore
+    var projectId: String? = nil
+    var provider: String? = nil
+    @State private var overview: HarnessProgressOverview?
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let scope = DirectoryScope(connection.state)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack {
+                SectionHeading(text: "실행 진행 상황")
+                Spacer(minLength: AgentFlowSpace.u2)
+                Button(isLoading ? "조회 중..." : "새로고침") {
+                    Task { await load(expectedScope: scope) }
+                }
+                .disabled(isLoading || connection.state.workspace == nil)
+                .accessibilityIdentifier("harness-progress-refresh")
+            }
+            if let errorMessage {
+                RefusalNoticeBanner(title: "실행 진행 상황을 불러오지 못했습니다", detail: errorMessage)
+            }
+            if isLoading && overview == nil {
+                ProgressView("실행 진행 상황 조회 중")
+            } else if let overview {
+                if overview.runs.isEmpty {
+                    EmptyStateCard(
+                        title: "진행 중인 실행이 없습니다",
+                        detail: "원장·세션·봇 실행이 시작되면 이곳에 상태가 표시됩니다."
+                    )
+                } else {
+                    ForEach(overview.runs) { run in
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            HStack {
+                                Text(run.runId)
+                                    .font(AgentFlowFont.monoSmall.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                Spacer(minLength: AgentFlowSpace.u2)
+                                KindTag(run.source.localizedLabelKo)
+                            }
+                            Text("\(run.provider) · \(run.state) · \(run.connected ? "연결됨" : "비연결")")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg2)
+                            if let model = run.model, !model.isEmpty {
+                                Text("모델: \(model)")
+                                    .font(AgentFlowFont.monoSmall)
+                                    .foregroundStyle(palette.fg3)
+                            }
+                            if let observed = run.lastObservedAt {
+                                Text("최근 관측: \(observed.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                            }
+                        }
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
+                    }
+                }
+            }
+        }
+        .task(id: "\(scope.hashValue)-\(projectId ?? "")-\(provider ?? "")") {
+            await load(expectedScope: scope)
+        }
+    }
+
+    @MainActor
+    private func load(expectedScope: DirectoryScope) async {
+        guard let client = connection.state.workspace?.wave3ParityClient() else {
+            overview = nil
+            errorMessage = nil
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let loaded = try await client.listHarnessProgress(projectId: projectId, provider: provider)
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            overview = loaded
+        } catch {
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            overview = nil
+            errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "실행 진행 상황을 불러오지 못했습니다."
+        }
+    }
+}

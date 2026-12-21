@@ -342,9 +342,14 @@ public struct PersonalActionRecord: Identifiable, Sendable, Equatable, Hashable,
     public let approvedAtMs: Int64?
     public let approvedBy: String?
     public let approvedDevice: String?
+    public let claimedAtMs: Int64?
+    public let dispatchAttemptedAtMs: Int64?
     public let completedAtMs: Int64?
     public let outcomeCode: String?
     public let externalRef: String?
+    public let externalLink: String?
+    public let confirmedStart: String?
+    public let confirmedEnd: String?
     public let createdAtMs: Int64
     public let updatedAtMs: Int64
 
@@ -377,9 +382,14 @@ public struct PersonalActionRecord: Identifiable, Sendable, Equatable, Hashable,
         approvedAtMs: Int64?,
         approvedBy: String?,
         approvedDevice: String?,
+        claimedAtMs: Int64? = nil,
+        dispatchAttemptedAtMs: Int64? = nil,
         completedAtMs: Int64?,
         outcomeCode: String?,
         externalRef: String?,
+        externalLink: String? = nil,
+        confirmedStart: String? = nil,
+        confirmedEnd: String? = nil,
         createdAtMs: Int64,
         updatedAtMs: Int64
     ) {
@@ -409,9 +419,14 @@ public struct PersonalActionRecord: Identifiable, Sendable, Equatable, Hashable,
         self.approvedAtMs = approvedAtMs
         self.approvedBy = approvedBy
         self.approvedDevice = approvedDevice
+        self.claimedAtMs = claimedAtMs
+        self.dispatchAttemptedAtMs = dispatchAttemptedAtMs
         self.completedAtMs = completedAtMs
         self.outcomeCode = outcomeCode
         self.externalRef = externalRef
+        self.externalLink = externalLink
+        self.confirmedStart = confirmedStart
+        self.confirmedEnd = confirmedEnd
         self.createdAtMs = createdAtMs
         self.updatedAtMs = updatedAtMs
     }
@@ -430,8 +445,108 @@ public struct PersonalActionRecord: Identifiable, Sendable, Equatable, Hashable,
         Int64(now.timeIntervalSince1970 * 1000) >= expiresAtMs
     }
 
+    public func canExecute(at now: Date = Date()) -> Bool {
+        rawState == PersonalActionState.pendingApproval.rawValue
+            && approvedAtMs != nil
+            && approvalId?.isEmpty == false
+            && !isExpired(at: now)
+    }
+
+    public var needsReconcile: Bool {
+        state == .outcomeUncertain
+    }
+
     public var description: String { "PersonalActionRecord(id:\(actionId),state:\(rawState))" }
     public var debugDescription: String { "PersonalActionRecord(id:\(actionId),state:\(rawState))" }
+}
+
+public struct PersonalActionExecutionOutcome: Sendable, Equatable {
+    public let ok: Bool
+    public let reconcileRequired: Bool
+    public let state: PersonalActionState
+    public let rawState: String
+    public let actionId: String
+    public let effectId: String
+    public let externalRef: String?
+    public let externalLink: String?
+    public let confirmedStart: String?
+    public let confirmedEnd: String?
+    public let outcomeCode: String?
+    public let action: PersonalActionRecord
+    public let httpStatus: Int
+
+    public init(
+        ok: Bool,
+        reconcileRequired: Bool,
+        state: PersonalActionState,
+        rawState: String,
+        actionId: String,
+        effectId: String,
+        externalRef: String?,
+        externalLink: String?,
+        confirmedStart: String?,
+        confirmedEnd: String?,
+        outcomeCode: String?,
+        action: PersonalActionRecord,
+        httpStatus: Int
+    ) {
+        self.ok = ok
+        self.reconcileRequired = reconcileRequired
+        self.state = state
+        self.rawState = rawState
+        self.actionId = actionId
+        self.effectId = effectId
+        self.externalRef = externalRef
+        self.externalLink = externalLink
+        self.confirmedStart = confirmedStart
+        self.confirmedEnd = confirmedEnd
+        self.outcomeCode = outcomeCode
+        self.action = action
+        self.httpStatus = httpStatus
+    }
+}
+
+public struct PersonalActionReconciliationOutcome: Sendable, Equatable {
+    public let reconciled: Bool
+    public let state: PersonalActionState
+    public let rawState: String
+    public let actionId: String
+    public let effectId: String
+    public let externalRef: String?
+    public let externalLink: String?
+    public let confirmedStart: String?
+    public let confirmedEnd: String?
+    public let outcomeCode: String?
+    public let action: PersonalActionRecord
+    public let httpStatus: Int
+
+    public init(
+        reconciled: Bool,
+        state: PersonalActionState,
+        rawState: String,
+        actionId: String,
+        effectId: String,
+        externalRef: String?,
+        externalLink: String?,
+        confirmedStart: String?,
+        confirmedEnd: String?,
+        outcomeCode: String?,
+        action: PersonalActionRecord,
+        httpStatus: Int
+    ) {
+        self.reconciled = reconciled
+        self.state = state
+        self.rawState = rawState
+        self.actionId = actionId
+        self.effectId = effectId
+        self.externalRef = externalRef
+        self.externalLink = externalLink
+        self.confirmedStart = confirmedStart
+        self.confirmedEnd = confirmedEnd
+        self.outcomeCode = outcomeCode
+        self.action = action
+        self.httpStatus = httpStatus
+    }
 }
 
 public struct PersonalActionAuditEntry: Identifiable, Sendable, Equatable, Hashable {

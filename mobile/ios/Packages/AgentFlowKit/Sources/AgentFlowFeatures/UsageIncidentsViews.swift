@@ -6,9 +6,11 @@ import SwiftUI
 public struct UsageView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let store: UsageStore
+    private let connection: ConnectionStore?
 
-    public init(store: UsageStore) {
+    public init(store: UsageStore, connection: ConnectionStore? = nil) {
         self.store = store
+        self.connection = connection
     }
 
     public var body: some View {
@@ -92,12 +94,17 @@ public struct UsageView: View {
                 } else if state.isLoading {
                     ProgressView().frame(maxWidth: .infinity)
                 }
-                InlineNotice(
-                    tone: .failed,
-                    icon: "lock",
-                    title: "모바일에서는 읽기만 합니다",
-                    detail: "예산을 더하거나 고치는 것, 가격표를 바꾸는 것, CSV를 받는 것은 데스크톱에서만 됩니다."
-                )
+                if let connection {
+                    UsageSettingsSectionView(connection: connection)
+                        .id(DirectoryScope(connection.state))
+                } else {
+                    InlineNotice(
+                        tone: .failed,
+                        icon: "lock",
+                        title: "모바일에서는 읽기만 합니다",
+                        detail: "예산을 더하거나 고치는 것, 가격표를 바꾸는 것, CSV를 받는 것은 데스크톱에서만 됩니다."
+                    )
+                }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)

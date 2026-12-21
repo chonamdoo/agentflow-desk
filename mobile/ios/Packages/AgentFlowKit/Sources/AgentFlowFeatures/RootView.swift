@@ -910,7 +910,7 @@ public struct RootView: View {
             case .tokens: TokensReferenceView()
             }
         case .usage:
-            UsageView(store: stores.usage).onAppear { stores.usage.send(.load) }
+            UsageView(store: stores.usage, connection: stores.connection).onAppear { stores.usage.send(.load) }
         case .incidents:
             IncidentsView(store: stores.incidents).onAppear { stores.incidents.send(.load) }
         case .halt:

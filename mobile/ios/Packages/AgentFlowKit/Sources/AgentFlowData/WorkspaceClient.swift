@@ -55,17 +55,22 @@ package struct WorkspaceClient: Sendable {
         }
     }
 
-    package func setArchived(_ archived: Bool, session: ProjectSessionSummary) async throws {
+    package func setArchivedOutcome(_ archived: Bool, session: ProjectSessionSummary) async throws -> SessionArchiveOutcome {
         try await execute(write: true) { context in
-            struct Receipt: Decodable { let session: SnapshotResponseDTO.SessionDTO }
             let action = archived ? "archive" : "unarchive"
-            let receipt: Receipt = try await api.post(
+            let receipt: ArchiveReceiptDTO = try await api.post(
                 baseURL: context.profile.baseURL, path: "/api/sessions/\(try segment(session.id))/\(action)",
                 body: EmptyBody(), bearerToken: context.token
             )
-            guard receipt.session.id == session.id, receipt.session.projectId == session.projectId,
-                  DtoMapper.mapProjectSession(receipt.session).isArchived == archived else { throw Self.mismatch }
+            let outcome = Wave3ParityMapper.mapArchiveReceipt(receipt)
+            guard outcome.session.id == session.id, outcome.session.projectId == session.projectId,
+                  outcome.session.isArchived == archived else { throw Self.mismatch }
+            return outcome
         }
+    }
+
+    package func setArchived(_ archived: Bool, session: ProjectSessionSummary) async throws {
+        _ = try await setArchivedOutcome(archived, session: session)
     }
 
     package func rename(_ session: ProjectSessionSummary, title: String) async throws {

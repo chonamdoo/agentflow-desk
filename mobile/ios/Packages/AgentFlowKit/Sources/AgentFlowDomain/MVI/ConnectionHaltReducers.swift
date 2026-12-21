@@ -161,6 +161,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case pushRegistration(PushRegistrationStatus)
     case sessionUnauthorized
     case disconnectThisDevice
+    case signOutThisDevice
     case disconnected(String)
 }
 
@@ -174,6 +175,7 @@ public enum ConnectionEffect: Sendable, Equatable {
     case fetchHostEnvironment(URL, attemptId: UInt64)
     case registerPendingPush
     case disconnectCurrent(profileId: String)
+    case signOutCurrent(profileId: String)
 }
 
 public struct ConnectionReducer: MviReducer {
@@ -518,6 +520,11 @@ public struct ConnectionReducer: MviReducer {
             guard let active = next.activeProfile else { return ReduceResult(state: next) }
             next.devicesError = nil
             return ReduceResult(state: next, effects: [.disconnectCurrent(profileId: active.id)])
+
+        case .signOutThisDevice:
+            guard let active = next.activeProfile else { return ReduceResult(state: next) }
+            next.devicesError = nil
+            return ReduceResult(state: next, effects: [.signOutCurrent(profileId: active.id)])
 
         case .disconnected(let id):
             next.profiles.removeAll { $0.id == id }

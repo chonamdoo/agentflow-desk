@@ -102,15 +102,18 @@ public struct PersonalDeviceQueriesSlice: Sendable, Equatable {
 
 public struct PersonalActionsSlice: Sendable, Equatable {
     public let canApprove: Bool
+    public let canExecute: Bool
     public let actions: [PersonalActionRecord]
     public let busyActionId: String?
 
     public init(
         canApprove: Bool,
+        canExecute: Bool = false,
         actions: [PersonalActionRecord],
         busyActionId: String?
     ) {
         self.canApprove = canApprove
+        self.canExecute = canExecute
         self.actions = actions
         self.busyActionId = busyActionId
     }
@@ -145,6 +148,8 @@ public final class PersonalDeviceStore {
     public private(set) var isSubmittingQuery = false
     public private(set) var isRefreshingHandoff = false
     public private(set) var isLoadingActionDetail = false
+    public private(set) var isLoadingAudit = false
+    public private(set) var actionAuditById: [String: [PersonalActionAuditEntry]] = [:]
     public private(set) var busyActionId: String?
     public private(set) var activeConsentPreview: PersonalConsentPreview?
     public private(set) var activeContactPickerRequest: PersonalDevicePendingRequest?
@@ -193,6 +198,23 @@ public final class PersonalDeviceStore {
         boundary.isStandardVerified && (scenePhase == .active || (scenePhase == .inactive && isBiometricPromptActive))
     }
 
+    public func canExecuteAction(_ action: PersonalActionRecord) -> Bool {
+        Wave3ParityPolicy.canExecutePersonalAction(
+            scope: boundary.scope,
+            capabilities: capabilities,
+            action: action,
+            now: now()
+        ) && (scenePhase == .active || (scenePhase == .inactive && isBiometricPromptActive))
+    }
+
+    public func canReconcileAction(_ action: PersonalActionRecord) -> Bool {
+        Wave3ParityPolicy.canReconcilePersonalAction(
+            scope: boundary.scope,
+            capabilities: capabilities,
+            action: action
+        ) && scenePhase == .active
+    }
+
     public var headerSlice: PersonalDeviceHeaderSlice {
         PersonalDeviceHeaderSlice(
             scope: boundary.scope,
@@ -224,6 +246,7 @@ public final class PersonalDeviceStore {
     public var actionsSlice: PersonalActionsSlice {
         PersonalActionsSlice(
             canApprove: canPerformMutations,
+            canExecute: canPerformMutations && capabilities.schemaVerified && capabilities.assistAction == .available,
             actions: actions,
             busyActionId: busyActionId
         )
@@ -702,6 +725,118 @@ public final class PersonalDeviceStore {
         }
     }
 
+    public func executeAction(_ action: PersonalActionRecord) async {
+        guard canExecuteAction(action) else {
+            gate.recordDiscard(.scopeBlocked)
+            errorBanner = "현재 권한 또는 작업 상태에서는 외부 작업을 실행할 수 없습니다."
+            return
+        }
+        let token = gate.begin()
+        busyActionId = action.actionId
+        errorBanner = nil
+        defer {
+            if busyActionId == action.actionId {
+                busyActionId = nil
+            }
+        }
+        do {
+            let latest = try await runTracked { [client] in
+                try await client.fetchPersonalAction(actionId: action.actionId)
+            }
+            guard gate.isCurrent(token) else { return }
+            overviewSeq &+= 1
+            replaceAction(latest)
+            if reviewingAction?.actionId == latest.actionId {
+                reviewingAction = latest
+            }
+            guard canExecuteAction(latest) else {
+                errorBanner = "실행 직전 작업 상태가 변경되어 실행을 중단했습니다."
+                return
+            }
+            guard action.matchesApprovalBinding(latest) else {
+                errorBanner = "실행 직전 승인 정보가 변경되어 실행을 중단했습니다."
+                return
+            }
+            let outcome = try await runTracked { [client] in
+                try await client.executePersonalAction(latest)
+            }
+            guard gate.isCurrent(token) else { return }
+            overviewSeq &+= 1
+            replaceAction(outcome.action)
+            if reviewingAction?.actionId == outcome.action.actionId {
+                reviewingAction = outcome.action
+            }
+            if outcome.reconcileRequired || outcome.state == .outcomeUncertain {
+                errorBanner = "실행 결과를 확정하지 못했습니다. 자동 재실행하지 말고 결과 확인을 실행하세요."
+            } else if outcome.ok {
+                statusBanner = "외부 작업을 실행했습니다: \(outcome.state.localizedLabelKo)"
+            } else {
+                errorBanner = "외부 작업 실행에 실패했습니다: \(outcome.outcomeCode ?? outcome.rawState)"
+            }
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            handleNetworkError(error)
+        }
+    }
+
+    public func reconcileAction(_ action: PersonalActionRecord, providerResultId: String? = nil) async {
+        guard canReconcileAction(action) else {
+            gate.recordDiscard(.scopeBlocked)
+            errorBanner = "결과 확인은 불확실 상태의 작업에서만 실행할 수 있습니다."
+            return
+        }
+        let token = gate.begin()
+        busyActionId = action.actionId
+        errorBanner = nil
+        defer {
+            if busyActionId == action.actionId {
+                busyActionId = nil
+            }
+        }
+        do {
+            let outcome = try await runTracked { [client] in
+                try await client.reconcilePersonalAction(
+                    actionId: action.actionId,
+                    providerResultId: providerResultId
+                )
+            }
+            guard gate.isCurrent(token) else { return }
+            overviewSeq &+= 1
+            replaceAction(outcome.action)
+            if reviewingAction?.actionId == outcome.action.actionId {
+                reviewingAction = outcome.action
+            }
+            if outcome.reconciled {
+                statusBanner = "실행 결과를 확인했습니다: \(outcome.state.localizedLabelKo)"
+            } else {
+                errorBanner = "아직 외부 결과를 확정하지 못했습니다. 잠시 후 다시 확인하세요."
+            }
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            handleNetworkError(error)
+        }
+    }
+
+    public func loadActionAudit(_ actionId: String) async {
+        guard canPerformMutations, capabilities.schemaVerified, capabilities.assistAction == .available else {
+            errorBanner = "변경 기록을 조회할 권한이 없습니다."
+            return
+        }
+        let token = gate.begin()
+        isLoadingAudit = true
+        defer { isLoadingAudit = false }
+        do {
+            let entries = try await runTracked { [client] in
+                try await client.fetchPersonalActionAudit(actionId: actionId)
+            }
+            guard gate.isCurrent(token) else { return }
+            actionAuditById[actionId] = entries
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            handleNetworkError(error)
+        }
+    }
+
     public func rejectAction(_ action: PersonalActionRecord, reason: String? = nil) async {
         guard canPerformMutations else {
             gate.recordDiscard(.scopeBlocked)
@@ -806,12 +941,14 @@ public final class PersonalDeviceStore {
         isSubmittingQuery = false
         isRefreshingHandoff = false
         isLoadingActionDetail = false
+        isLoadingAudit = false
         busyActionId = nil
         if clearLoadedState {
             capabilities = .unverified
             connections = []
             pendingQueries = []
             actions = []
+            actionAuditById = [:]
             deviceId = nil
             isPresenceOnline = false
             webHandoffStatus = .ownerHostGuidance(capability: .unverified)

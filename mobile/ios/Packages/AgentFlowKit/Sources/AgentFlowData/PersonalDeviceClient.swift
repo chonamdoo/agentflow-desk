@@ -43,6 +43,8 @@ public protocol PersonalDeviceClientProtocol: Sendable {
     func fetchPersonalAction(actionId: String) async throws -> PersonalActionRecord
     func fetchPersonalActionAudit(actionId: String) async throws -> [PersonalActionAuditEntry]
     func approvePersonalAction(_ action: PersonalActionRecord) async throws -> PersonalActionRecord
+    func executePersonalAction(_ action: PersonalActionRecord) async throws -> PersonalActionExecutionOutcome
+    func reconcilePersonalAction(actionId: String, providerResultId: String?) async throws -> PersonalActionReconciliationOutcome
     func rejectPersonalAction(actionId: String, reason: String?) async throws -> PersonalActionRecord
     func fetchWebHandoffStatus(
         sessionId: String?,
@@ -198,9 +200,14 @@ private struct PersonalActionSummaryDTO: Decodable, Sendable {
     let approvedAt: Int64?
     let approvedBy: String?
     let approvedDevice: String?
+    let claimedAt: Int64?
+    let dispatchAttemptedAt: Int64?
     let completedAt: Int64?
     let outcomeCode: String?
     let externalRef: String?
+    let externalLink: String?
+    let confirmedStart: String?
+    let confirmedEnd: String?
     let createdAt: Int64
     let updatedAt: Int64
 }
@@ -213,11 +220,41 @@ private struct PersonalActionSingleResponseDTO: Decodable, Sendable {
     let action: PersonalActionSummaryDTO
 }
 
-private struct PersonalActionApproveRequestDTO: Encodable, Sendable {
+private struct PersonalBoundDecisionDTO: Encodable, Sendable {
     let approvalId: String
     let canonicalPayloadSha256: String
     let permissionVersion: Int64
     let effectId: String
+}
+
+private struct PersonalReconcileRequestDTO: Encodable, Sendable {
+    let providerResultId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case providerResultId
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let providerResultId {
+            try container.encode(providerResultId, forKey: .providerResultId)
+        }
+    }
+}
+
+private struct PersonalActionResultDTO: Decodable, Sendable {
+    let state: String
+    let actionId: String
+    let effectId: String
+    let externalRef: String?
+    let externalLink: String?
+    let confirmedStart: String?
+    let confirmedEnd: String?
+    let outcomeCode: String?
+    let action: PersonalActionSummaryDTO
+    let ok: Bool?
+    let reconcileRequired: Bool?
+    let reconciled: Bool?
 }
 
 private struct PersonalActionApproveResponseDTO: Decodable, Sendable {
@@ -538,7 +575,7 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
             let response: PersonalActionApproveResponseDTO = try await api.post(
                 baseURL: context.profile.baseURL,
                 path: "/api/personal-connections/actions/\(encoded)/approve",
-                body: PersonalActionApproveRequestDTO(
+                body: PersonalBoundDecisionDTO(
                     approvalId: approvalId,
                     canonicalPayloadSha256: action.canonicalPayloadSha256,
                     permissionVersion: action.permissionVersion,
@@ -548,6 +585,124 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
             )
             return Self.mapAction(response.action)
         }
+    }
+
+    public func executePersonalAction(_ action: PersonalActionRecord) async throws -> PersonalActionExecutionOutcome {
+        guard Wave3ParityPolicy.isValidActionId(action.actionId) else {
+            throw DomainError.invalidInput("작업 식별자 형식이 올바르지 않습니다.")
+        }
+        guard let approvalId = action.approvalId, !approvalId.isEmpty else {
+            throw DomainError.invalidInput("승인 식별자가 없습니다.")
+        }
+        guard action.approvedAtMs != nil else {
+            throw DomainError.invalidInput("승인이 완료되지 않은 작업은 실행할 수 없습니다.")
+        }
+        guard action.rawState == PersonalActionState.pendingApproval.rawValue else {
+            throw DomainError.invalidInput("실행 가능한 대기 상태가 아닙니다.")
+        }
+        guard !action.isExpired() else {
+            throw DomainError.serverRefused(code: "request_expired", message: "실행 유효 시간이 만료되었습니다.")
+        }
+        let encoded = try Self.encodeIdentifier(action.actionId, field: "actionId")
+        return try await execute(requireStandard: true) { context in
+            let raw = try await api.postRawAllowingStatuses(
+                baseURL: context.profile.baseURL,
+                path: "/api/personal-connections/actions/\(encoded)/execute",
+                body: PersonalBoundDecisionDTO(
+                    approvalId: approvalId,
+                    canonicalPayloadSha256: action.canonicalPayloadSha256,
+                    permissionVersion: action.permissionVersion,
+                    effectId: action.effectId
+                ),
+                bearerToken: context.token,
+                acceptedErrorStatuses: [502]
+            )
+            let dto = try Self.decodeActionResultOrThrow(data: raw.data, statusCode: raw.statusCode)
+            guard let ok = dto.ok, let reconcileRequired = dto.reconcileRequired else {
+                throw DomainError.networkFailure("실행 결과 응답에 필수 확인 필드가 없습니다.")
+            }
+            guard dto.actionId == action.actionId, dto.effectId == action.effectId else {
+                throw DomainError.invalidInput("실행 결과 식별자가 요청과 일치하지 않습니다.")
+            }
+            return PersonalActionExecutionOutcome(
+                ok: ok,
+                reconcileRequired: reconcileRequired,
+                state: PersonalActionState(wire: dto.state),
+                rawState: dto.state,
+                actionId: dto.actionId,
+                effectId: dto.effectId,
+                externalRef: dto.externalRef,
+                externalLink: dto.externalLink,
+                confirmedStart: dto.confirmedStart,
+                confirmedEnd: dto.confirmedEnd,
+                outcomeCode: dto.outcomeCode,
+                action: Self.mapAction(dto.action),
+                httpStatus: raw.statusCode
+            )
+        }
+    }
+
+    public func reconcilePersonalAction(
+        actionId: String,
+        providerResultId: String? = nil
+    ) async throws -> PersonalActionReconciliationOutcome {
+        guard Wave3ParityPolicy.isValidActionId(actionId) else {
+            throw DomainError.invalidInput("작업 식별자 형식이 올바르지 않습니다.")
+        }
+        let cleanedProviderId: String?
+        if let rawId = providerResultId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawId.isEmpty {
+            guard Wave3ParityPolicy.isValidProviderResultId(rawId) else {
+                throw DomainError.invalidInput("외부 결과 식별자 형식이 올바르지 않습니다.")
+            }
+            cleanedProviderId = rawId
+        } else {
+            cleanedProviderId = nil
+        }
+        let encoded = try Self.encodeIdentifier(actionId, field: "actionId")
+        return try await execute(requireStandard: true) { context in
+            let raw = try await api.postRawAllowingStatuses(
+                baseURL: context.profile.baseURL,
+                path: "/api/personal-connections/actions/\(encoded)/reconcile",
+                body: PersonalReconcileRequestDTO(providerResultId: cleanedProviderId),
+                bearerToken: context.token,
+                acceptedErrorStatuses: [503]
+            )
+            let dto = try Self.decodeActionResultOrThrow(data: raw.data, statusCode: raw.statusCode)
+            guard let reconciled = dto.reconciled else {
+                throw DomainError.networkFailure("결과 확인 응답에 reconciled 필드가 없습니다.")
+            }
+            guard dto.actionId == actionId else {
+                throw DomainError.invalidInput("결과 확인 식별자가 요청과 일치하지 않습니다.")
+            }
+            return PersonalActionReconciliationOutcome(
+                reconciled: reconciled,
+                state: PersonalActionState(wire: dto.state),
+                rawState: dto.state,
+                actionId: dto.actionId,
+                effectId: dto.effectId,
+                externalRef: dto.externalRef,
+                externalLink: dto.externalLink,
+                confirmedStart: dto.confirmedStart,
+                confirmedEnd: dto.confirmedEnd,
+                outcomeCode: dto.outcomeCode,
+                action: Self.mapAction(dto.action),
+                httpStatus: raw.statusCode
+            )
+        }
+    }
+
+    private static func decodeActionResultOrThrow(data: Data, statusCode: Int) throws -> PersonalActionResultDTO {
+        if let dto = try? JSONDecoder().decode(PersonalActionResultDTO.self, from: data) {
+            return dto
+        }
+        if let envelope = try? JSONDecoder().decode(ApiErrorEnvelope.self, from: data),
+           let detail = envelope.error {
+            throw DomainError.serverRefused(
+                code: detail.code ?? "http_\(statusCode)",
+                message: detail.message ?? "Server returned status \(statusCode)"
+            )
+        }
+        throw DomainError.networkFailure("HTTP \(statusCode)")
     }
 
     public func rejectPersonalAction(actionId: String, reason: String?) async throws -> PersonalActionRecord {
@@ -787,9 +942,14 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
             approvedAtMs: dto.approvedAt,
             approvedBy: dto.approvedBy,
             approvedDevice: dto.approvedDevice,
+            claimedAtMs: dto.claimedAt,
+            dispatchAttemptedAtMs: dto.dispatchAttemptedAt,
             completedAtMs: dto.completedAt,
             outcomeCode: dto.outcomeCode,
             externalRef: dto.externalRef,
+            externalLink: dto.externalLink,
+            confirmedStart: dto.confirmedStart,
+            confirmedEnd: dto.confirmedEnd,
             createdAtMs: dto.createdAt,
             updatedAtMs: dto.updatedAt
         )

@@ -227,6 +227,28 @@ public final class AgentFlowAPIClient: Sendable {
         )
     }
 
+    func postRawAllowingStatuses<Body: Encodable & Sendable>(
+        baseURL: URL,
+        path: String,
+        body: Body,
+        bearerToken: String?,
+        acceptedErrorStatuses: Set<Int>
+    ) async throws -> (data: Data, statusCode: Int) {
+        let request = try buildRequest(
+            baseURL: baseURL,
+            path: path,
+            method: "POST",
+            queryItems: [],
+            bearerToken: bearerToken,
+            bodyData: encoder.encode(body)
+        )
+        let result = try await sendRaw(
+            request,
+            passthroughStatuses: acceptedErrorStatuses
+        )
+        return (result.data, result.response.statusCode)
+    }
+
     func postEncoded<Response: Decodable & Sendable>(
         baseURL: URL,
         path: String,
@@ -394,7 +416,8 @@ public final class AgentFlowAPIClient: Sendable {
         classifyRecall: Bool = false,
         classifyRecallSend: Bool = false,
         classifyReplyStyle: Bool = false,
-        classifyPersonalDraft: Bool = false
+        classifyPersonalDraft: Bool = false,
+        passthroughStatuses: Set<Int> = []
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
@@ -467,7 +490,7 @@ public final class AgentFlowAPIClient: Sendable {
             throw DomainError.serverRefused(code: code, message: envelope?.error?.message ?? "Server returned status 401")
         }
 
-        guard (200..<300).contains(http.statusCode) else {
+        guard (200..<300).contains(http.statusCode) || passthroughStatuses.contains(http.statusCode) else {
             let detail = envelope?.error
             let shouldClassifyAsRecall = classifyRecall
                 || (classifyRecallSend

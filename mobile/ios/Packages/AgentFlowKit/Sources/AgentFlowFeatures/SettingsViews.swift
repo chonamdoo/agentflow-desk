@@ -325,6 +325,10 @@ public struct SettingsView: View {
                     SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
                     SettingsConnectionStatusContainer(connection: connection, actions: actionRelay)
                     SettingsDeviceListGate(connection: connection)
+                    if page == .device {
+                        HostSetupStatusSectionView(connection: connection).id(DirectoryScope(connection.state))
+                    }
+                    SettingsSignOutGate(connection: connection)
                     SettingsDisconnectGate(connection: connection)
                 }
                 if let accountFailover, page == nil {
@@ -351,6 +355,7 @@ public struct SettingsView: View {
                     WorkflowDirectory(connection: connection, bots: bots?.state.bots ?? [], router: controls.router) {
                         controls.onSelectPage?(.connectors)
                     }.id(DirectoryScope(connection.state))
+                    HarnessProgressSectionView(connection: connection).id(DirectoryScope(connection.state))
                 }
                 if page == nil || page == .flow {
                     SettingsBrowseSectionView(
@@ -369,6 +374,7 @@ public struct SettingsView: View {
                         pair: onPair,
                         device: { controls?.onSelectPage?(.device) }
                     )
+                    ChannelPairingsSectionView(connection: connection).id(DirectoryScope(connection.state))
                 } else if page == nil {
                     SettingsMcpContainer(bots: bots, fallbackInstalls: mcpInstalls)
                     SettingsConnectorsContainer(

@@ -213,6 +213,110 @@ private actor MockPersonalDeviceClient: PersonalDeviceClientProtocol {
         return updated
     }
 
+    func executePersonalAction(_ action: PersonalActionRecord) async throws -> PersonalActionExecutionOutcome {
+        let updated = PersonalActionRecord(
+            actionId: action.actionId,
+            approvalId: action.approvalId,
+            owner: action.owner,
+            deviceScope: action.deviceScope,
+            botId: action.botId,
+            conversationId: action.conversationId,
+            connectionId: action.connectionId,
+            connectorId: action.connectorId,
+            serviceKind: action.serviceKind,
+            accountId: action.accountId,
+            actionKind: action.actionKind,
+            rawActionKind: action.rawActionKind,
+            state: .succeeded,
+            rawState: "succeeded",
+            canonicalPayloadSha256: action.canonicalPayloadSha256,
+            effectFingerprint: action.effectFingerprint,
+            effectId: action.effectId,
+            permissionVersion: action.permissionVersion,
+            policyEpoch: action.policyEpoch,
+            expiresAtMs: action.expiresAtMs,
+            confirmRepeat: action.confirmRepeat,
+            targetRef: action.targetRef,
+            previewSummaryLines: action.previewSummaryLines,
+            approvedAtMs: action.approvedAtMs,
+            approvedBy: action.approvedBy,
+            approvedDevice: action.approvedDevice,
+            completedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            outcomeCode: "ok",
+            externalRef: "ext-1",
+            createdAtMs: action.createdAtMs,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        actionById[action.actionId] = updated
+        return PersonalActionExecutionOutcome(
+            ok: true,
+            reconcileRequired: false,
+            state: .succeeded,
+            rawState: "succeeded",
+            actionId: updated.actionId,
+            effectId: updated.effectId,
+            externalRef: updated.externalRef,
+            externalLink: nil,
+            confirmedStart: nil,
+            confirmedEnd: nil,
+            outcomeCode: "ok",
+            action: updated,
+            httpStatus: 200
+        )
+    }
+
+    func reconcilePersonalAction(actionId: String, providerResultId: String?) async throws -> PersonalActionReconciliationOutcome {
+        let base = try await fetchPersonalAction(actionId: actionId)
+        let updated = PersonalActionRecord(
+            actionId: base.actionId,
+            approvalId: base.approvalId,
+            owner: base.owner,
+            deviceScope: base.deviceScope,
+            botId: base.botId,
+            conversationId: base.conversationId,
+            connectionId: base.connectionId,
+            connectorId: base.connectorId,
+            serviceKind: base.serviceKind,
+            accountId: base.accountId,
+            actionKind: base.actionKind,
+            rawActionKind: base.rawActionKind,
+            state: .succeeded,
+            rawState: "succeeded",
+            canonicalPayloadSha256: base.canonicalPayloadSha256,
+            effectFingerprint: base.effectFingerprint,
+            effectId: base.effectId,
+            permissionVersion: base.permissionVersion,
+            policyEpoch: base.policyEpoch,
+            expiresAtMs: base.expiresAtMs,
+            confirmRepeat: base.confirmRepeat,
+            targetRef: base.targetRef,
+            previewSummaryLines: base.previewSummaryLines,
+            approvedAtMs: base.approvedAtMs,
+            approvedBy: base.approvedBy,
+            approvedDevice: base.approvedDevice,
+            completedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            outcomeCode: "reconciled_ok",
+            externalRef: providerResultId ?? "ext-reconciled",
+            createdAtMs: base.createdAtMs,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        actionById[actionId] = updated
+        return PersonalActionReconciliationOutcome(
+            reconciled: true,
+            state: .succeeded,
+            rawState: "succeeded",
+            actionId: updated.actionId,
+            effectId: updated.effectId,
+            externalRef: updated.externalRef,
+            externalLink: nil,
+            confirmedStart: nil,
+            confirmedEnd: nil,
+            outcomeCode: "reconciled_ok",
+            action: updated,
+            httpStatus: 200
+        )
+    }
+
     func rejectPersonalAction(actionId: String, reason: String?) async throws -> PersonalActionRecord {
         rejectCallCount += 1
         let base = try await fetchPersonalAction(actionId: actionId)

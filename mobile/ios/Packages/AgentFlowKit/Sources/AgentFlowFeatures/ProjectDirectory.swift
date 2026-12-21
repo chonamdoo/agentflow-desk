@@ -124,6 +124,14 @@ final class WorkspaceAction {
     var failure: String?
 
     func run(_ connection: ConnectionStore, operation: @escaping @Sendable (WorkspaceClient) async throws -> Void, success: @escaping @MainActor () -> Void) {
+        runResult(connection, operation: operation, success: { _ in success() })
+    }
+
+    func runResult<T: Sendable>(
+        _ connection: ConnectionStore,
+        operation: @escaping @Sendable (WorkspaceClient) async throws -> T,
+        success: @escaping @MainActor (T) -> Void
+    ) {
         guard !busy, connection.state.canEditWorkspace, let client = connection.state.workspace else { return }
         let request = WorkspaceRequest(connection.state)
         busy = true
@@ -131,9 +139,9 @@ final class WorkspaceAction {
         Task {
             defer { busy = false }
             do {
-                try await operation(client)
+                let value = try await operation(client)
                 guard request.accepts(connection) else { return }
-                success()
+                success(value)
             } catch {
                 guard request.accepts(connection, error: error) else { return }
                 failure = (error as? DomainError)?.userFacingMessageKo ?? "변경 결과를 확인하지 못했습니다. 새로고침 후 다시 확인하세요."

@@ -73,6 +73,7 @@ public struct PersonalDeviceHubView: View {
     @Environment(\.scenePhase) private var scenePhase
     private let store: PersonalDeviceStore
     @State private var rejectionReason = ""
+    @State private var providerResultId = ""
 
     public init(store: PersonalDeviceStore) {
         self.store = store
@@ -123,6 +124,7 @@ public struct PersonalDeviceHubView: View {
                     slice: store.actionsSlice,
                     onReviewAction: { action in
                         rejectionReason = ""
+                        providerResultId = ""
                         Task { await store.openActionReview(action) }
                     }
                 )
@@ -177,12 +179,33 @@ public struct PersonalDeviceHubView: View {
             PersonalActionReviewSheet(
                 action: latest,
                 canApprove: store.canPerformMutations,
+                canExecute: store.canExecuteAction(latest),
+                canReconcile: store.canReconcileAction(latest),
                 isLoadingDetail: store.isLoadingActionDetail,
+                isLoadingAudit: store.isLoadingAudit,
+                auditEntries: store.actionAuditById[latest.actionId],
                 isBusy: store.busyActionId == latest.actionId,
                 rejectionReason: $rejectionReason,
+                providerResultId: $providerResultId,
                 onApprove: {
                     Task {
                         await store.confirmActionApproval(latest)
+                    }
+                },
+                onExecute: {
+                    Task {
+                        await store.executeAction(latest)
+                    }
+                },
+                onReconcile: {
+                    let resultId = providerResultId
+                    Task {
+                        await store.reconcileAction(latest, providerResultId: resultId)
+                    }
+                },
+                onLoadAudit: {
+                    Task {
+                        await store.loadActionAudit(latest.actionId)
                     }
                 },
                 onReject: {
@@ -544,13 +567,29 @@ private struct PersonalActionsSectionView: View, Equatable {
                         }
 
                         if slice.canApprove && action.state.isActionable {
-                            Button("내용 확인 및 승인") {
+                            let label = action.approvedAtMs != nil ? "실행 확인" : "내용 확인 및 승인"
+                            Button(label) {
                                 onReviewAction(action)
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(slice.busyActionId == action.actionId)
                             .frame(minHeight: 44)
                             .accessibilityIdentifier("personal-action-review-\(action.actionId)")
+                        } else if slice.canExecute && action.needsReconcile {
+                            Button("실행 결과 확인") {
+                                onReviewAction(action)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(slice.busyActionId == action.actionId)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("personal-action-reconcile-\(action.actionId)")
+                        } else if slice.canExecute {
+                            Button("변경 기록 보기") {
+                                onReviewAction(action)
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("personal-action-audit-\(action.actionId)")
                         }
                     }
                     .padding(AgentFlowSpace.u3)
@@ -683,10 +722,18 @@ private struct PersonalActionReviewSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let action: PersonalActionRecord
     let canApprove: Bool
+    let canExecute: Bool
+    let canReconcile: Bool
     let isLoadingDetail: Bool
+    let isLoadingAudit: Bool
+    let auditEntries: [PersonalActionAuditEntry]?
     let isBusy: Bool
     @Binding var rejectionReason: String
+    @Binding var providerResultId: String
     let onApprove: () -> Void
+    let onExecute: () -> Void
+    let onReconcile: () -> Void
+    let onLoadAudit: () -> Void
     let onReject: () -> Void
     let onClose: () -> Void
 
@@ -747,7 +794,33 @@ private struct PersonalActionReviewSheet: View {
                     .padding(AgentFlowSpace.u3)
                     .agentFlowCard()
 
-                    if canApprove && action.state.isActionable {
+                    if canExecute {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "play.circle",
+                            title: "명시 실행 대기",
+                            detail: "승인 직후 자동 실행되지 않습니다. 내용을 확인한 뒤 직접 실행하세요."
+                        )
+                        Button(isBusy ? "실행 중..." : "외부 작업 실행", action: onExecute)
+                            .buttonStyle(.borderedProminent)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .disabled(isBusy || isLoadingDetail)
+                            .accessibilityIdentifier("personal-action-execute-button")
+                    } else if canReconcile {
+                        InlineNotice(
+                            tone: .failed,
+                            icon: "questionmark.circle",
+                            title: "실행 결과 불확실",
+                            detail: "자동 재실행하지 말고 외부 결과 확인을 먼저 진행하세요."
+                        )
+                        TextField("외부 결과 ID (선택)", text: $providerResultId)
+                            .textFieldStyle(.roundedBorder)
+                        Button(isBusy ? "확인 중..." : "실행 결과 확인", action: onReconcile)
+                            .buttonStyle(.borderedProminent)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .disabled(isBusy)
+                            .accessibilityIdentifier("personal-action-reconcile-button")
+                    } else if canApprove && action.state.isActionable && action.approvedAtMs == nil {
                         TextField("거절 사유 (선택)", text: $rejectionReason)
                             .textFieldStyle(.roundedBorder)
                         VStack(spacing: AgentFlowSpace.u2) {
@@ -759,6 +832,35 @@ private struct PersonalActionReviewSheet: View {
                                 .buttonStyle(.bordered)
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .disabled(isBusy)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        Button(isLoadingAudit ? "기록 불러오는 중..." : "변경 기록 조회", action: onLoadAudit)
+                            .buttonStyle(.bordered)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .disabled(isLoadingAudit)
+                            .accessibilityIdentifier("personal-action-load-audit")
+                        if let auditEntries {
+                            if auditEntries.isEmpty {
+                                Text("기록된 변경 내역이 없습니다.")
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                            } else {
+                                ForEach(auditEntries) { entry in
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                        Text("\(entry.eventKind) · \(entry.outcome)")
+                                            .font(AgentFlowFont.xxs.weight(.semibold))
+                                            .foregroundStyle(palette.fg)
+                                        Text("\(entry.actor) · \(entry.outcomeCode)")
+                                            .font(AgentFlowFont.monoSmall)
+                                            .foregroundStyle(palette.fg3)
+                                    }
+                                    .padding(AgentFlowSpace.u2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .agentFlowCard()
+                                }
+                            }
                         }
                     }
                 }

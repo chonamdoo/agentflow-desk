@@ -110,6 +110,8 @@ struct ProjectWorkspace: View {
                     .accessibilityIdentifier("project-new-session-button")
                 }
                 SectionHeading(text: "최근 대화")
+                HarnessProgressSectionView(connection: connection, projectId: project.id)
+                    .id("\(DirectoryScope(connection.state).hashValue)-\(project.id)")
             case .tasks:
                 SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)
             case .archive:
@@ -263,6 +265,7 @@ struct SessionActions: View {
     @State private var title = ""
     @State private var renaming = false
     @State private var confirming = false
+    @State private var archiveNotice: String?
 
     var body: some View {
         if connection.state.canEditWorkspace {
@@ -294,12 +297,24 @@ struct SessionActions: View {
             }
             .frame(minHeight: 44)
             .disabled(action.busy)
+            if let archiveNotice {
+                InlineNotice(tone: .needs, icon: "folder", title: "보관 결과", detail: archiveNotice)
+            }
             if let failure = action.failure { RefusalNoticeBanner(title: "대화를 확인하세요", detail: failure) }
         }
     }
 
     private func archive(_ value: Bool) {
-        action.run(connection, operation: { [session] in try await $0.setArchived(value, session: session) }, success: reload)
+        archiveNotice = nil
+        action.runResult(connection, operation: { [session] in
+            try await $0.setArchivedOutcome(value, session: session)
+        }, success: { outcome in
+            if outcome.worktree.status.isPreserved {
+                archiveNotice = outcome.worktree.message ?? outcome.worktree.status.localizedLabelKo
+            } else {
+                reload()
+            }
+        })
     }
 }
 

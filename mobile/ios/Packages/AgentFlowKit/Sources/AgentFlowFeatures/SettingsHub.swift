@@ -325,6 +325,7 @@ struct PreferenceControls: View {
             KeyValueCard(rows: [("홈에서 전체 검색", "⌘ K"), ("검색 결과가 한 개일 때 선택", "Return"), ("검색 닫기", "Esc")])
         case .images:
             images
+            ImageEnginesSectionView(connection: connection).id(DirectoryScope(connection.state))
         case .permissions:
             Button("모바일 권한 확인") { router.push(.capabilities) }
             Button("프로젝트와 새 세션 기본값") { router.projectsPath.removeAll(); router.selectedTab = .projects }
