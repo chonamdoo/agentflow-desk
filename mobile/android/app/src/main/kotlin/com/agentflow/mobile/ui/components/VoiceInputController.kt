@@ -73,6 +73,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -86,6 +87,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
@@ -673,6 +675,7 @@ internal fun VoiceMicButton(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    tag: String = "composer-voice-mic",
 ) {
     val tokens = AgentFlowTokens.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -697,8 +700,8 @@ internal fun VoiceMicButton(
 
     Box(
         modifier = modifier
-            .size(44.dp)
-            .testTag("composer-voice-mic")
+            .size(AgentFlowComponentSize.controlMd)
+            .testTag(tag)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -708,19 +711,17 @@ internal fun VoiceMicButton(
                 contentDescription = buttonLabel
                 selected = isListening
                 stateDescription = stateLabel
+                if (!enabled) {
+                    disabled()
+                }
             }
-            .then(
-                if (enabled) {
-                    Modifier.clickable(
-                        interactionSource = interactionSource,
-                        indication = null,
-                        role = Role.Button,
-                        onClickLabel = buttonLabel,
-                        onClick = onClick,
-                    )
-                } else {
-                    Modifier
-                },
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClickLabel = buttonLabel,
+                onClick = onClick,
             ),
         contentAlignment = Alignment.Center,
     ) {

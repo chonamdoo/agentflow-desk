@@ -115,7 +115,6 @@ enum ComposerLayoutMetrics {
         return toolTopInset + buttonTouchTarget + primary + toolGroupGap + secondary + toolInset
     }
     static let modelLabelMinWidth = buttonTouchTarget * 6
-    static let effortPickerMinWidth = buttonTouchTarget * 9
     static let attachedInset = AgentFlowSpace.u2_5
     static let attachedTextHeight = inputMinHeight * 3 + AgentFlowSpace.u1
     static let attachmentGap = AgentFlowSpace.u1 - AgentFlowBorder.hairline
@@ -452,11 +451,9 @@ struct UnifiedChatComposer: View {
 
             VStack(alignment: .leading, spacing: hasFiles ? contentInset : AgentFlowSpace.u1) {
 
-                if let replyTargetConfig, !inRoom || (replyTargetConfig.visibilityMemberCount ?? 0) > 0 {
+                if let replyTargetConfig {
                     HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
-                        if !inRoom {
-                            replyTargetMenu(replyTargetConfig, palette: palette)
-                        }
+                        replyTargetMenu(replyTargetConfig, palette: palette)
 
                         Spacer(minLength: AgentFlowSpace.u2)
 
@@ -573,9 +570,7 @@ struct UnifiedChatComposer: View {
                         },
                         model: modelConfig
                     ) {
-                        if inRoom, let replyTargetConfig {
-                            replyTargetMenu(replyTargetConfig, palette: palette)
-                        } else if modelConfig == nil, let model = projectModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+                        if modelConfig == nil, let model = projectModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
                             Text(model)
                                 .font(AgentFlowFont.ui)
                                 .foregroundStyle(palette.fg)
@@ -584,6 +579,14 @@ struct UnifiedChatComposer: View {
                                 .accessibilityLabel("프로젝트 기본 모델")
                                 .accessibilityValue(model)
                                 .accessibilityIdentifier("project-default-model")
+                        }
+                    } mic: {
+                        VoiceMicButton(
+                            isListening: voiceController.state.isActive,
+                            isDisabled: !canUseVoice,
+                            identifier: voiceButtonIdentifier
+                        ) {
+                            toggleVoiceDictation()
                         }
                     } primary: {
                         primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
@@ -903,8 +906,7 @@ struct UnifiedChatComposer: View {
             if case .photos = pendingTool { showPhotosPicker = true }
             if case .file = pendingTool { showFileImporter = true }
         case .voice:
-            guard canUseVoice else { return }
-            voiceController.startDictation(currentText: text, destination: voiceDestination) { text = $0 }
+            toggleVoiceDictation()
         case .recall:
             guard !isInputDisabled else { return }
             onRecallQuote?()
@@ -941,7 +943,7 @@ struct UnifiedChatComposer: View {
                     title: voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
                     icon: voiceController.state.isActive ? "mic.slash" : "mic"
                 ) { selectTool(.voice) }
-                .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
+                .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : "composer-voice-menu-item")
             }
             if (allowsFiles || canUseVoice) && (!shortcuts.isEmpty || !extraActions.isEmpty || !roomTools.isEmpty || allowsRecall || usageSource != nil) {
                 toolDivider(palette)
@@ -1122,6 +1124,11 @@ struct UnifiedChatComposer: View {
             && !isSending
             && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && attachments.isEmpty
+    }
+
+    private func toggleVoiceDictation() {
+        guard canUseVoice else { return }
+        voiceController.startDictation(currentText: text, destination: voiceDestination) { text = $0 }
     }
 
     private func submitFinalDictation() {

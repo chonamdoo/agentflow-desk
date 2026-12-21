@@ -1985,7 +1985,7 @@ impl ComposerLayout {
     pub fn tools(
         self,
         button: impl IntoElement,
-        extras: Div,
+        extras: Option<Div>,
         folded: bool,
         open: bool,
         palette: &'static ThemePalette,
@@ -2000,15 +2000,16 @@ impl ComposerLayout {
             .gap(px(layout::ACTION_GAP))
             .child(button);
         if !folded {
-            return (strip.child(extras), None);
+            return (strip.children(extras), None);
         }
         let tray = open.then(|| {
+            let content = extras.unwrap_or_else(|| self.extras(true));
             div()
                 .w_full()
                 .min_w_0()
                 .px(px(layout::INSET))
                 .pb(px(space::S1U))
-                .child(extras.when_some(pick, |d, pick| {
+                .child(content.when_some(pick, |d, pick| {
                     d.child(
                         div()
                             .id("composer-pick-file")
@@ -2618,11 +2619,20 @@ pub(crate) fn render_attach_button(
             Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg })),
         ));
     if !disabled {
+        let on_click = Rc::new(on_click);
+        let on_key = Rc::clone(&on_click);
         btn = btn
+            .focusable()
             .tab_index(0)
             .focus(|s| s.border_color(rgb(palette.ring)))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(palette.s3)))
+            .on_key_down(move |event, window, cx| {
+                if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    on_key(window, cx);
+                }
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })

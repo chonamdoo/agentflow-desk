@@ -337,9 +337,9 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     page.off("request", onManualRetryPost);
     expect(manualRetryPosts).toBe(1);
 
-    await expect.poll(() => persistedInputs(retriedSessionId)).toEqual([
-      { text: manualRetryText, attachments: ["u07-new-session.txt"] },
-    ]);
+    await expect
+      .poll(() => persistedInputs(retriedSessionId))
+      .toEqual([{ text: manualRetryText, attachments: ["u07-new-session.txt"] }]);
 
     await page.goto(`${server.url}/projects/${projectB.id}/new`);
     await page.waitForLoadState("networkidle");
@@ -378,9 +378,9 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     expect(quotaCreatePosts).toBe(1);
     const quotaSessionId = page.url().match(/\/sessions\/([^/?#]+)/)?.[1] ?? "";
     expect(quotaSessionId).not.toBe("");
-    await expect.poll(() => persistedInputs(quotaSessionId)).toEqual([
-      { text: quotaText, attachments: ["u07-quota-guard.txt"] },
-    ]);
+    await expect
+      .poll(() => persistedInputs(quotaSessionId))
+      .toEqual([{ text: quotaText, attachments: ["u07-quota-guard.txt"] }]);
     expect(pageErrors).toEqual([]);
   });
 });

@@ -14562,7 +14562,7 @@ impl BotsPane {
 
         let (left, tray) = layout.tools(
             attach_btn,
-            hint_col.children(usage),
+            Some(hint_col.children(usage)),
             folded,
             self.composer_tools_open,
             palette,
@@ -14973,7 +14973,7 @@ impl BotsPane {
         let extras = left_hints.when(!layout.full, |d| d.children(usage.take()));
         let (left_hints, tray) = layout.tools(
             attach_btn,
-            extras,
+            Some(extras),
             folded,
             self.composer_tools_open,
             palette,

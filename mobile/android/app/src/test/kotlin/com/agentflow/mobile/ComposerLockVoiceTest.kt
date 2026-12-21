@@ -14,6 +14,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -276,7 +277,11 @@ class ComposerLockVoiceTest {
     fun toolbarCancelKeepsDraftAndAttachmentAndIgnoresLateResult() {
         draft = "기존 초안"
         show(listOf(ChatAttachmentDraft(id = "item", name = "spec.png", mimeType = "image/png", dataBase64 = "AA==", sizeBytes = 1L)))
-        compose.runOnIdle { voice.toggleListening() }
+        compose.onNodeWithTag("composer-voice-trigger").assertIsDisplayed().assertIsEnabled().performClick()
+        compose.runOnIdle {
+            assertEquals(1, speechLaunches)
+            assertTrue(voice.state is VoiceInputState.Listening)
+        }
         compose.onNodeWithTag("composer-primary-action").assertDoesNotExist()
         compose.onNodeWithTag("composer-voice-send").performClick()
         compose.onNodeWithTag("composer-voice-finishing").assertIsDisplayed()
@@ -419,6 +424,23 @@ class ComposerLockVoiceTest {
             assertEquals(VoiceInputState.Idle(), voice.state)
             assertEquals(emptyList<String>(), emitted)
         }
+    }
+
+    @Test
+    fun disabledVoiceTriggerTapCannotStartRecording() {
+        enabled = false
+        draft = "잠긴 초안"
+        show()
+        compose.onNodeWithTag("composer-voice-trigger").assertIsDisplayed().performTouchInput { click() }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            assertEquals(0, speechLaunches)
+            assertEquals(VoiceInputState.Idle(), voice.state)
+            assertEquals("잠긴 초안", draft)
+            assertTrue(emitted.isEmpty())
+        }
+        compose.onNodeWithTag("composer-voice-cancel").assertDoesNotExist()
+        compose.onNodeWithTag("composer-voice-stop").assertDoesNotExist()
     }
 
     @Test

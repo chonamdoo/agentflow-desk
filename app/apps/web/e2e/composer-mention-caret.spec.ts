@@ -320,9 +320,14 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
           animations: "disabled",
         });
 
-        const more = tools.locator("button.message-more");
-        await expect(more).toBeVisible();
-        await more.click();
+        await expect(tools.locator("button.message-more")).toHaveCount(0);
+        const inputTools = tools.getByRole("button", { name: /^(입력 도구|Input tools)$/ });
+        await expect(inputTools).toBeVisible();
+        await inputTools.click();
+        await expect(
+          page.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }),
+        ).toBeVisible();
+        await page.getByRole("menuitem", { name: /^(더보기|More)$/ }).click();
         await expect(tools).toHaveAttribute("data-expanded", "true");
         await expectNoShortcutButtons(page);
         if (viewport.width === 390) {
@@ -331,7 +336,8 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
             animations: "disabled",
           });
         }
-        await more.click();
+        await inputTools.click();
+        await page.getByRole("menuitem", { name: /^(더보기|More)$/ }).click();
         await expect(tools).toHaveAttribute("data-expanded", "false");
       }
 

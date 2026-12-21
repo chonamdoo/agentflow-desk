@@ -204,7 +204,7 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
     expect(selSpy).not.toHaveBeenCalled();
   });
 
-  it("omits @ and / shortcut buttons across Composer and RoleChat (#2241)", async () => {
+  it("omits @ and / shortcut buttons across Composer and RoleChat and routes narrow overflow through Input tools (#2241)", async () => {
     const client = createMockClient();
     const snapshot = await client.getSnapshot();
     const freshClient: CodeDenClient = {
@@ -216,15 +216,31 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
       }),
     };
 
+    const setComposerWidth = (width: number) => {
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        bottom: 120,
+        right: width,
+        width,
+        height: 120,
+        toJSON: () => ({}),
+      } as DOMRect);
+    };
+
     for (const language of ["en", "ko"] as const) {
       act(() => {
         useLocaleStore.getState().setLanguage(language);
       });
       const attachLabel = language === "ko" ? "파일 첨부" : "Attach files";
+      const inputToolsLabel = language === "ko" ? "입력 도구" : "Input tools";
       const moreLabel = language === "ko" ? "더보기" : "More";
       const sendLabel = language === "ko" ? "전송" : "Send";
       const voicePattern = language === "ko" ? /받아쓰기/ : /Dictat/i;
 
+      setComposerWidth(720);
       const { container } = renderWithClient(
         <Composer
           draftKey={`${KEY}-${language}`}
@@ -252,6 +268,7 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
       );
       cleanup();
 
+      setComposerWidth(360);
       const { container: overflowContainer } = renderWithClient(
         <Composer
           draftKey={`${KEY}-overflow-${language}`}
@@ -269,16 +286,18 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
         freshClient,
       );
       expect(overflowContainer.querySelector(".message-shortcuts")).toBeNull();
-      const moreButton = screen.getByRole("button", { name: moreLabel });
-      expect(moreButton).toBe(overflowContainer.querySelector("button.message-more"));
-      expect(moreButton.getAttribute("aria-expanded")).toBe("false");
+      expect(overflowContainer.querySelector("button.message-more")).toBeNull();
+      expect(screen.queryByRole("button", { name: moreLabel })).toBeNull();
       const tools = overflowContainer.querySelector(".message-tools");
       expect(tools?.getAttribute("data-expanded")).toBe("false");
-      fireEvent.click(moreButton);
-      expect(moreButton.getAttribute("aria-expanded")).toBe("true");
+      const inputTools = screen.getByRole("button", { name: inputToolsLabel });
+      expect(inputTools).toBe(overflowContainer.querySelector("button.message-attach"));
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      expect(await screen.findByRole("menuitem", { name: attachLabel })).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: moreLabel }));
       expect(tools?.getAttribute("data-expanded")).toBe("true");
-      fireEvent.click(moreButton);
-      expect(moreButton.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitem", { name: moreLabel }));
       expect(tools?.getAttribute("data-expanded")).toBe("false");
       cleanup();
 
@@ -295,30 +314,30 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
         />,
         freshClient,
       );
-      expect(screen.getByRole("button", { name: moreLabel })).toBe(
-        steerContainer.querySelector("button.message-more"),
+      expect(steerContainer.querySelector("button.message-more")).toBeNull();
+      expect(screen.getByRole("button", { name: inputToolsLabel })).toBe(
+        steerContainer.querySelector("button.message-attach"),
       );
       cleanup();
     }
 
+    setComposerWidth(360);
     const { container: roleContainer } = renderWithClient(
       <RoleChat kind="pm" projectId={PROJECT} focusedStart empty={() => null} />,
       freshClient,
       { withRouter: true },
     );
     await screen.findByTestId("role-chat-start");
-    const roleMore = await screen.findByRole("button", { name: "더보기" });
     expect(roleContainer.querySelector(".message-shortcuts")).toBeNull();
     expect(screen.queryByRole("button", { name: /^@\s*(Mention|멘션)$/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /^\/\s*(Skills|스킬)$/ })).toBeNull();
-    expect(roleContainer.querySelector("button.message-attach")).not.toBeNull();
-    expect(roleMore).toBe(roleContainer.querySelector("button.message-more"));
-    expect(roleMore.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(roleMore);
-    expect(roleMore.getAttribute("aria-expanded")).toBe("true");
-    expect(roleContainer.querySelector(".message-tools")?.getAttribute("data-expanded")).toBe(
-      "true",
+    expect(roleContainer.querySelector("button.message-more")).toBeNull();
+    expect(screen.queryByRole("button", { name: "더보기" })).toBeNull();
+    expect(screen.getByRole("button", { name: "파일 첨부" })).toBe(
+      roleContainer.querySelector("button.message-attach"),
     );
+    expect(roleContainer.querySelectorAll('button[data-composer-picker="model"]')).toHaveLength(1);
+    expect(roleContainer.querySelector(".message-tools a")).toBeNull();
     expect(roleContainer.querySelector(".message-voice button")).not.toBeNull();
     cleanup();
 
@@ -331,6 +350,11 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
     expect(homeContainer.querySelector(".message-shortcuts")).toBeNull();
     expect(homeContainer.querySelector("button.message-more")).toBeNull();
     expect(screen.queryByRole("button", { name: "더보기" })).toBeNull();
+    expect(screen.getByRole("button", { name: "파일 첨부" })).toBe(
+      homeContainer.querySelector("button.message-attach"),
+    );
+    expect(homeContainer.querySelectorAll('button[data-composer-picker="model"]')).toHaveLength(1);
+    expect(homeContainer.querySelector('[data-composer-picker="context"]')).toBeNull();
   });
 
   it("opens, dismisses, reopens, and inserts @ and / via real typing (#2241)", async () => {

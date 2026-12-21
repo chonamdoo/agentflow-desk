@@ -440,7 +440,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
         roleSessions: { orchestrator: null, pms: {} },
       }),
     };
-    renderWithClient(<PmPage projectId={project.id} embedded focused />, client, {
+    const view = renderWithClient(<PmPage projectId={project.id} embedded focused />, client, {
       withRouter: true,
     });
     expect((await screen.findByTestId("pm-project-context-pill")).textContent).toContain(
@@ -450,11 +450,15 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
     expect(box.placeholder).toBe(MESSAGES.ko["pm.start.placeholder"]);
-    const permission = screen.getByRole("button", { name: MESSAGES.ko["role.readonly"] });
-    fireEvent.click(permission);
-    expect(await screen.findByText(MESSAGES.ko["role.readonlyTip"])).toBeTruthy();
-    fireEvent.keyDown(document, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByText(MESSAGES.ko["role.readonlyTip"])).toBeNull());
+    expect(screen.queryByRole("button", { name: "읽기 전용" })).toBeNull();
+    expect(screen.queryByText("읽기 전용")).toBeNull();
+    expect(screen.queryByText(/저장소를 읽고 읽기 전용 명령만 실행합니다/)).toBeNull();
+    expect(view.container.querySelector(".pm-permission")).toBeNull();
+    expect(view.container.querySelector(".message-more")).toBeNull();
+    expect(
+      view.container.querySelectorAll('.message-tools button[data-composer-picker="model"]'),
+    ).toHaveLength(1);
+    expect(view.container.querySelector(".message-tools a")).toBeNull();
     fireEvent.click(screen.getByTestId("pm-starter-structure"));
     expect(box.value).toBe(MESSAGES.ko["pm.start.structureDraft"]);
     expect(send).not.toHaveBeenCalled();

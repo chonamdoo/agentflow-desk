@@ -7931,9 +7931,7 @@ impl Render for ThreadPane {
                     }))
             });
         let folded = !layout.full && usage.is_some();
-        let extras = layout
-            .extras(folded)
-            .when(folded, |d| d.children(usage.take()));
+        let extras = folded.then(|| layout.extras(true).children(usage.take()));
         let (left, tray) = layout.tools(
             render_attach_button(
                 "thread-attach-btn",
@@ -8047,6 +8045,7 @@ impl Render for ThreadPane {
                 };
                 layout
                     .toolbar()
+                    .px(px(crate::theme::voice_toolbar::FIELD_INSET))
                     .pt(px(crate::theme::border::HAIRLINE + extra))
                     .pb(px(crate::theme::border::HAIRLINE + pad + extra))
                     .when_some(self.layout_probe.clone(), |el, probe| {

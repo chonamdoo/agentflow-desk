@@ -136,20 +136,6 @@
     max-width: 20ch;
   }
 }
-.pm-workspace .pm-options {
-  width: var(--composer-control);
-  height: var(--composer-control);
-  border-radius: var(--r-lg);
-  flex-shrink: 0;
-}
-.pm-workspace .pm-provider {
-  max-width: 100%;
-  min-width: 0;
-  height: var(--composer-control);
-  border-radius: var(--r-lg);
-  font-size: var(--t-ui);
-  font-weight: 500;
-}
 .pm-workspace .message-tools :is(a, button):focus-visible {
   outline: var(--border-thick) solid var(--ring);
   outline-offset: var(--s0_5u);

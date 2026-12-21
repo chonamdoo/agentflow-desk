@@ -176,6 +176,20 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
     (url, server)
 }
 
+fn seed_completed_onboarding(runtime: &tokio::runtime::Runtime, client: &DeskClient) {
+    let completed = runtime
+        .block_on(client.complete_setup())
+        .expect("POST /api/setup/complete");
+    assert!(
+        completed.setup_completed == Some(true)
+            && completed
+                .setup
+                .as_ref()
+                .is_some_and(|setup| setup.completed && setup.completed_at.is_some()),
+        "POST /api/setup/complete did not confirm completed onboarding: {completed:?}"
+    );
+}
+
 fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) -> String {
     let project_dir = root.join("gpui-owner-workspace");
     std::fs::create_dir_all(&project_dir).expect("create project_dir");
@@ -573,6 +587,8 @@ pub fn run() {
         DeskConfig::new(base_url_s2.clone(), token_s2.clone()).expect("desk s2 config"),
     )
     .expect("desk s2 client");
+    seed_completed_onboarding(&runtime, &client);
+    seed_completed_onboarding(&runtime, &client_s2);
     let project_id_s2 =
         create_local_project(&root_s2, &base_url_s2, &token_s2, "GPUI 타 서버 프로젝트");
     let bot_s2 = runtime

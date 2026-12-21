@@ -73,9 +73,6 @@ export const enPages = {
   "role.pm": "Project chat",
   "role.pmShort": "Project",
   "role.worker": "Worker",
-  "role.readonly": "Read-only",
-  "role.readonlyTip":
-    "Reads the repo and runs read-only commands. Code changes happen in isolated coding tasks.",
   "role.notStarted": "Not started",
   "role.projectPmTitle": "{project} · Chat",
   "role.projectFallback": "Project",
@@ -567,6 +564,7 @@ export const enPages = {
   "composer.attachImageAria": "Attach image",
   "composer.attachAria": "Attach files",
   "composer.attachTooltip": "Add",
+  "composer.inputTools": "Input tools",
   "composer.tooLargeTitle": "Files can be up to {maxMb} MB each.",
   "composer.whileRunning": "While a turn runs",
   "composer.mode.queue": "queue",

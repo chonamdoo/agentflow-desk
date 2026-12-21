@@ -13,7 +13,7 @@ struct ComposerCircleFace<Icon: View>: View {
     }
 }
 
-struct ComposerActionRow<Reply: View, Primary: View>: View {
+struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var width = ComposerLayoutMetrics.maxWidth
@@ -21,7 +21,8 @@ struct ComposerActionRow<Reply: View, Primary: View>: View {
     let toolsID: String
     let onTools: () -> Void
     let model: UnifiedComposerModelConfig?
-    @ViewBuilder let reply: () -> Reply
+    @ViewBuilder let trailing: () -> Trailing
+    @ViewBuilder let mic: () -> Mic
     @ViewBuilder let primary: () -> Primary
 
     var body: some View {
@@ -48,7 +49,7 @@ struct ComposerActionRow<Reply: View, Primary: View>: View {
                 .accessibilityIdentifier(toolsID)
                 .layoutPriority(1)
             }
-            reply()
+            Spacer(minLength: 0)
             if let model {
                 if let target = model.target {
                     ComposerModelPicker(
@@ -57,8 +58,7 @@ struct ComposerActionRow<Reply: View, Primary: View>: View {
                         currentProvider: model.currentProvider,
                         currentModel: model.currentModel,
                         selection: model.selection,
-                        compact: compact,
-                        showEffort: !compact && width >= ComposerLayoutMetrics.effortPickerMinWidth
+                        compact: compact
                     )
                     .composerDisabled(model.isDisabled)
                 } else {
@@ -75,7 +75,9 @@ struct ComposerActionRow<Reply: View, Primary: View>: View {
                     .composerDisabled(true)
                 }
             }
-            Spacer(minLength: 0)
+            trailing()
+            mic()
+                .layoutPriority(1)
             primary()
                 .layoutPriority(1)
         }

@@ -70,6 +70,63 @@ function StaleConfirmHarness() {
   );
 }
 
+function ReadOnlyLatchHarness({
+  onResult,
+  onIntercept,
+}: {
+  onResult: (outcome: { ok: boolean; code: string | null }) => void;
+  onIntercept: (
+    decision: ReturnType<ReturnType<typeof useHomeProjectRequestController>["checkIntercept"]>,
+  ) => void;
+}) {
+  const ctrl = useHomeProjectRequestController(roleDraftKey("orchestrator", null));
+  const submit = (text: string) => {
+    void ctrl
+      .sendTargeted({ text, attachments: [] })
+      .then(() => onResult({ ok: true, code: null }))
+      .catch((error: unknown) =>
+        onResult({
+          ok: false,
+          code: error instanceof ApiRequestError ? error.code : null,
+        }),
+      );
+  };
+  return (
+    <div>
+      <span data-testid="ro-ready">
+        {String(ctrl.projects.some((p) => p.id === "p-storefront"))}
+      </span>
+      <span data-testid="ro-selected">{ctrl.selectedProjectId ?? ""}</span>
+      <span data-testid="ro-locked">{String(ctrl.isLocked)}</span>
+      <span data-testid="ro-phase">{ctrl.state.phase}</span>
+      <span data-testid="ro-error-code">
+        {ctrl.state.phase === "error" ? (ctrl.state.errorCode ?? "") : ""}
+      </span>
+      <span data-testid="ro-content">
+        {ctrl.state.phase === "error" || ctrl.state.phase === "delivered" ? ctrl.state.content : ""}
+      </span>
+      <button
+        type="button"
+        data-testid="ro-select"
+        onClick={() => ctrl.setSelectedProjectId("p-storefront")}
+      />
+      <button
+        type="button"
+        data-testid="ro-check"
+        onClick={() =>
+          onIntercept(ctrl.checkIntercept({ text: "두 번째 새 요청", attachments: [] }))
+        }
+      />
+      <button
+        type="button"
+        data-testid="ro-send-1"
+        onClick={() => submit("첫 번째 읽기 전용 요청")}
+      />
+      <button type="button" data-testid="ro-send-2" onClick={() => submit("두 번째 새 요청")} />
+    </div>
+  );
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   useConnectionStore.getState().resetHostConnection();
@@ -1035,6 +1092,93 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     expect(sendHomeProjectRequest).toHaveBeenCalledTimes(3);
   });
 
+  it("latches readOnlyDenied after 403 forbidden and blocks a new recipient-bound submission in the same auth epoch with zero writes", async () => {
+    const baseClient = createMockClient();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockRejectedValueOnce(new ApiRequestError(403, "forbidden", "Read-only session"))
+      .mockResolvedValueOnce({
+        kind: "delivered",
+        bindingId: "hb-readonly-bypass",
+        homeMessageId: "hm-readonly-bypass",
+        projectId: "p-storefront",
+        sessionId: "sess-pm-readonly-bypass",
+        wake: { provenance: "user" },
+      });
+    const sendOrchestrator = vi.fn(baseClient.orchestration.send);
+    const confirmHomeProjectRequest = vi.fn(baseClient.orchestration.confirmHomeProjectRequest);
+    const onResult = vi.fn();
+    const onIntercept = vi.fn();
+
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        send: sendOrchestrator,
+        sendHomeProjectRequest,
+        confirmHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(
+      <ReadOnlyLatchHarness onResult={onResult} onIntercept={onIntercept} />,
+      client,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("ro-ready").textContent).toBe("true");
+    });
+    expect(screen.getByTestId("ro-locked").textContent).toBe("false");
+
+    fireEvent.click(screen.getByTestId("ro-select"));
+    await waitFor(() => {
+      expect(screen.getByTestId("ro-selected").textContent).toBe("p-storefront");
+    });
+
+    fireEvent.click(screen.getByTestId("ro-send-1"));
+    await waitFor(() => expect(onResult).toHaveBeenCalledTimes(1));
+    expect(onResult).toHaveBeenNthCalledWith(1, { ok: false, code: "forbidden" });
+    expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1);
+    expect(sendHomeProjectRequest.mock.calls[0]?.[0]).toMatchObject({
+      targetProjectId: "p-storefront",
+      content: "첫 번째 읽기 전용 요청",
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("ro-locked").textContent).toBe("true");
+    });
+    expect(screen.getByTestId("ro-phase").textContent).toBe("error");
+    expect(screen.getByTestId("ro-error-code").textContent).toBe("forbidden");
+    expect(screen.getByTestId("ro-content").textContent).toBe("첫 번째 읽기 전용 요청");
+
+    fireEvent.click(screen.getByTestId("ro-check"));
+    expect(onIntercept).toHaveBeenCalledTimes(1);
+    expect(onIntercept).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "blocked",
+        content: "두 번째 새 요청",
+      }),
+    );
+
+    fireEvent.click(screen.getByTestId("ro-send-2"));
+    await waitFor(() => expect(onResult).toHaveBeenCalledTimes(2));
+    expect(onResult).toHaveBeenNthCalledWith(2, { ok: false, code: "forbidden" });
+    expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1);
+    expect(sendOrchestrator).not.toHaveBeenCalled();
+    expect(confirmHomeProjectRequest).not.toHaveBeenCalled();
+    expect(screen.getByTestId("ro-locked").textContent).toBe("true");
+    expect(screen.getByTestId("ro-phase").textContent).toBe("error");
+    expect(screen.getByTestId("ro-error-code").textContent).toBe("forbidden");
+    expect(screen.getByTestId("ro-content").textContent).toBe("두 번째 새 요청");
+  });
+
   it("blocks confirmCandidate offline with timestamp and zero side effects (#831)", async () => {
     const baseClient = createMockClient();
     const sendHomeProjectRequest = vi.fn(
@@ -1643,7 +1787,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       expect(box.value).toBe("");
       expect(reopenedPicker.getAttribute("data-selected")).toBe("true");
       expect(reopenedSelect.value).toBe("p-billing");
-      expect(screen.getByTestId("home-project-target-label").textContent).toBe("Billing");
+      expect(screen.getByTestId("home-project-target-label").textContent).toBe("Billing API");
 
       fireEvent.click(screen.getByTestId("home-project-target-clear"));
       expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
@@ -1832,7 +1976,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       const restoredSelect = screen.getByTestId("home-project-target-select") as HTMLSelectElement;
       expect(restoredPicker.getAttribute("data-selected")).toBe("true");
       expect(restoredSelect.value).toBe("p-billing");
-      expect(screen.getByTestId("home-project-target-label").textContent).toBe("Billing");
+      expect(screen.getByTestId("home-project-target-label").textContent).toBe("Billing API");
       expect(restoredBox.value).toBe("Keep this draft text");
 
       fireEvent.click(screen.getByTestId("home-project-target-clear"));
@@ -1855,10 +1999,12 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     for (const mode of ["empty", "ongoing"] as const) {
       useComposerStore.setState({ drafts: {} });
       useLocaleStore.setState({ language: "en" });
-      const sendOrchestrator = vi.fn(async () => ({
-        sessionId: orchSession.id,
-        status: "sent" as const,
-      }));
+      const sendOrchestrator = vi.fn(
+        async (..._args: Parameters<typeof baseClient.orchestration.send>) => ({
+          sessionId: orchSession.id,
+          status: "sent" as const,
+        }),
+      );
       const sendHomeProjectRequest = vi.fn(
         async (req: HomeProjectRequestInput): Promise<HomeProjectRequestResult> => ({
           kind: "delivered",

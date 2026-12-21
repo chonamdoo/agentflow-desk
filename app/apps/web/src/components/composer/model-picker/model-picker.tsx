@@ -335,7 +335,7 @@ export function ModelPicker({
         ref={contentRef}
         align={align}
         collisionPadding={8}
-        className="w-auto max-w-[calc(100vw-1rem)] gap-0 overflow-hidden p-0"
+        className="max-h-(--radix-popover-content-available-height) w-auto max-w-[calc(100vw-1rem)] gap-0 overflow-y-auto p-0"
         onOpenAutoFocus={(e) => {
           e.preventDefault();
           inputRef.current?.focus();

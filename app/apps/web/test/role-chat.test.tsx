@@ -1,5 +1,5 @@
 import { SessionSnapshot } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
 import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
@@ -284,19 +284,27 @@ describe("RoleChat before the role session exists", () => {
     expect(screen.queryByText("Couldn't load this session")).toBeNull();
   });
 
-  it("renders shared icon-only + and ↑ actions without default readonly label or idle ellipsis across Home, PM start, focused PM start, ongoing role chat, and Think (#2241)", async () => {
+  it("renders shared icon-only + and ↑ actions with real model picker and footer controls across Home, PM start, focused PM start, ongoing role chat, and Think (#2241)", async () => {
     const assertSharedIconActions = (
       container: HTMLElement,
       {
         attachName,
         submitName,
-        expectMore,
-      }: { attachName: string; submitName: string; expectMore: boolean },
+        expectModel = false,
+        expectStandaloneContext = false,
+      }: {
+        attachName: string;
+        submitName: string;
+        expectModel?: boolean;
+        expectStandaloneContext?: boolean;
+      },
     ) => {
       const tools = container.querySelector(".message-tools");
       expect(tools).toBeTruthy();
       const attach = tools?.querySelector("button.message-attach") as HTMLButtonElement | null;
-      const submit = tools?.querySelector("button[data-composer-submit]") as HTMLButtonElement | null;
+      const submit = tools?.querySelector(
+        "button[data-composer-submit]",
+      ) as HTMLButtonElement | null;
       expect(attach).toBeTruthy();
       expect(submit).toBeTruthy();
       expect(attach?.getAttribute("aria-label")).toBe(attachName);
@@ -310,8 +318,19 @@ describe("RoleChat before the role session exists", () => {
       expect(dock).toBeTruthy();
       expect(container.querySelector(".message-submit-label")).toBeNull();
       expect(container.querySelector(".pm-permission")).toBeNull();
+      expect(container.querySelector(".pm-provider")).toBeNull();
+      expect(container.querySelector(".pm-options")).toBeNull();
       expect(dock?.textContent).not.toMatch(/Read-only|읽기 전용/);
-      expect(tools?.querySelector(".message-more") !== null).toBe(expectMore);
+      expect(tools?.querySelector(".message-more")).toBeNull();
+      expect(tools?.querySelector('a[href="/settings/providers"]')).toBeNull();
+      expect(tools?.querySelector('[data-composer-picker="context"]') !== null).toBe(
+        expectStandaloneContext,
+      );
+      if (expectModel) {
+        expect(tools?.querySelectorAll('button[data-composer-picker="model"]')).toHaveLength(1);
+        expect(tools?.querySelector(".message-voice button")).toBeTruthy();
+        expect(tools?.querySelector("a")).toBeNull();
+      }
       const firstAction = tools?.querySelector("button, a");
       expect(firstAction).toBe(attach);
     };
@@ -319,24 +338,42 @@ describe("RoleChat before the role session exists", () => {
     const homeEmpty = renderWithClient(
       <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
       freshInstall(),
+      { withRouter: true },
+    );
+    await waitFor(() =>
+      expect(
+        (
+          homeEmpty.container.querySelector(
+            'button[data-composer-picker="model"]',
+          ) as HTMLButtonElement | null
+        )?.disabled,
+      ).toBe(false),
     );
     assertSharedIconActions(homeEmpty.container, {
       attachName: "Attach files",
       submitName: "Send",
-      expectMore: false,
+      expectModel: true,
     });
     homeEmpty.unmount();
 
     const pmStart = renderWithClient(
       <RoleChat kind="pm" projectId="p-storefront" empty={() => null} />,
       freshInstall(),
+      { withRouter: true },
     );
     await screen.findByText("Storefront · Chat");
+    const pmStartModel = pmStart.container.querySelector(
+      'button[data-composer-picker="model"]',
+    ) as HTMLButtonElement;
+    await waitFor(() => expect(pmStartModel.disabled).toBe(false));
     assertSharedIconActions(pmStart.container, {
       attachName: "Attach files",
       submitName: "Send",
-      expectMore: false,
+      expectModel: true,
     });
+    fireEvent.click(pmStartModel);
+    const pmStartPicker = await screen.findByTestId("model-picker");
+    expect(within(pmStartPicker).getByRole("button", { name: "Settings" })).toBeTruthy();
     pmStart.unmount();
 
     const pmFocused = renderWithClient(
@@ -344,20 +381,31 @@ describe("RoleChat before the role session exists", () => {
       freshInstall(),
       { withRouter: true },
     );
-    await waitFor(() => expect(pmFocused.container.querySelector(".pm-provider")).toBeTruthy());
+    const pmFocusedModel = (await waitFor(() => {
+      const btn = pmFocused.container.querySelector(
+        'button[data-composer-picker="model"]',
+      ) as HTMLButtonElement | null;
+      expect(btn).toBeTruthy();
+      expect(btn?.disabled).toBe(false);
+      return btn;
+    })) as HTMLButtonElement;
     assertSharedIconActions(pmFocused.container, {
       attachName: "Attach files",
       submitName: "Send",
-      expectMore: true,
+      expectModel: true,
     });
-    expect(pmFocused.container.querySelector(".message-settings .pm-options")).toBeTruthy();
-    expect(pmFocused.container.querySelector(".message-settings .pm-provider")).toBeTruthy();
+    fireEvent.click(pmFocusedModel);
+    const pmFocusedPicker = await screen.findByTestId("model-picker");
+    expect(within(pmFocusedPicker).getByRole("button", { name: "Settings" })).toBeTruthy();
+    fireEvent.keyDown(pmFocusedPicker, { key: "Escape" });
     const focusedSubmit = pmFocused.container.querySelector(
       "button[data-composer-submit]",
     ) as HTMLButtonElement;
     expect(focusedSubmit.disabled).toBe(true);
     act(() => {
-      useComposerStore.getState().setText(roleDraftKey("pm", "p-storefront"), "Check release scope");
+      useComposerStore
+        .getState()
+        .setText(roleDraftKey("pm", "p-storefront"), "Check release scope");
     });
     expect(focusedSubmit.disabled).toBe(false);
     pmFocused.unmount();
@@ -368,14 +416,36 @@ describe("RoleChat before the role session exists", () => {
       baseClient,
       { withRouter: true },
     );
-    await waitFor(() =>
-      expect(homeOngoing.container.querySelector(".message-role-options")).toBeTruthy(),
-    );
+    const homeOngoingModel = await waitFor(() => {
+      expect(homeOngoing.container.querySelector('[data-composer-surface="home"]')).toBeTruthy();
+      const btn = homeOngoing.container.querySelector(
+        'button[data-composer-picker="model"]',
+      ) as HTMLButtonElement | null;
+      expect(btn).toBeTruthy();
+      expect(btn?.disabled).toBe(false);
+      return btn as HTMLButtonElement;
+    });
     assertSharedIconActions(homeOngoing.container, {
       attachName: "Attach files",
       submitName: "Send",
-      expectMore: false,
+      expectModel: true,
     });
+    expect(homeOngoingModel.getAttribute("title")).toContain("Claude Code Opus");
+    fireEvent.click(homeOngoingModel);
+    const homeOngoingPicker = await screen.findByTestId("model-picker");
+    expect(homeOngoingPicker.querySelector('[data-composer-picker="context"]')).toBeNull();
+    expect(within(homeOngoingPicker).getByRole("heading", { name: "Context window" })).toBeTruthy();
+    const homeReading = within(homeOngoingPicker).getByTestId("context-window-reading");
+    expect(homeReading.textContent).toBe("—");
+    expect(homeReading.getAttribute("title")).toBe("Not reported by the provider yet");
+    const homeCost = await within(homeOngoingPicker).findByTestId("details-cost");
+    expect(homeCost.textContent).toContain("$1.84");
+    expect(homeCost.getAttribute("title")).toContain("API-equivalent cost");
+    const homeTotals = await within(homeOngoingPicker).findByTestId("details-total-tokens");
+    expect(homeTotals.textContent).toContain("754k tok");
+    expect(homeTotals.getAttribute("title")).toContain("input");
+    expect(within(homeOngoingPicker).getByTestId("compact-now")).toBeTruthy();
+    expect(within(homeOngoingPicker).getByRole("button", { name: "Change provider" })).toBeTruthy();
     homeOngoing.unmount();
 
     const pmOngoing = renderWithClient(
@@ -383,14 +453,36 @@ describe("RoleChat before the role session exists", () => {
       baseClient,
       { withRouter: true },
     );
-    await waitFor(() =>
-      expect(pmOngoing.container.querySelector(".message-role-options")).toBeTruthy(),
-    );
+    const pmOngoingModel = await waitFor(() => {
+      expect(pmOngoing.container.querySelector('[data-composer-surface="session"]')).toBeTruthy();
+      const btn = pmOngoing.container.querySelector(
+        'button[data-composer-picker="model"]',
+      ) as HTMLButtonElement | null;
+      expect(btn).toBeTruthy();
+      expect(btn?.disabled).toBe(false);
+      return btn as HTMLButtonElement;
+    });
     assertSharedIconActions(pmOngoing.container, {
       attachName: "Attach files",
       submitName: "Send",
-      expectMore: false,
+      expectModel: true,
     });
+    expect(pmOngoingModel.getAttribute("title")).toContain("Claude Code Opus");
+    fireEvent.click(pmOngoingModel);
+    const pmOngoingPicker = await screen.findByTestId("model-picker");
+    expect(pmOngoingPicker.querySelector('[data-composer-picker="context"]')).toBeNull();
+    expect(within(pmOngoingPicker).getByRole("heading", { name: "Context window" })).toBeTruthy();
+    const pmReading = within(pmOngoingPicker).getByTestId("context-window-reading");
+    expect(pmReading.textContent).toBe("—");
+    expect(pmReading.getAttribute("title")).toBe("Not reported by the provider yet");
+    const pmCost = await within(pmOngoingPicker).findByTestId("details-cost");
+    expect(pmCost.textContent).toContain("$1.84");
+    expect(pmCost.getAttribute("title")).toContain("API-equivalent cost");
+    const pmTotals = await within(pmOngoingPicker).findByTestId("details-total-tokens");
+    expect(pmTotals.textContent).toContain("754k tok");
+    expect(pmTotals.getAttribute("title")).toContain("input");
+    expect(within(pmOngoingPicker).getByTestId("compact-now")).toBeTruthy();
+    expect(within(pmOngoingPicker).getByRole("button", { name: "Change provider" })).toBeTruthy();
     pmOngoing.unmount();
 
     const steerable = renderWithClient(
@@ -412,7 +504,6 @@ describe("RoleChat before the role session exists", () => {
     assertSharedIconActions(steerable.container, {
       attachName: "Attach files",
       submitName: "Queue message",
-      expectMore: true,
     });
     steerable.unmount();
 

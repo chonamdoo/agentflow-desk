@@ -1,5 +1,5 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
-import { Ellipsis } from "lucide-react";
+import { Paperclip, Plus, SlidersHorizontal } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -14,6 +14,12 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
@@ -214,14 +220,26 @@ export function ComposerBox({
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
   const [expandedDraft, setExpandedDraft] = useState<string | null>(null);
-  const more = hasOverflow && expandedDraft === draftKey;
-  const observeToggle = useCallback((button: HTMLButtonElement | null) => {
-    if (!button || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (!button.getClientRects().length) setExpandedDraft(null);
+  const [narrow, setNarrow] = useState(false);
+  const more = hasOverflow && narrow && expandedDraft === draftKey;
+  const bindBoxRef = useCallback((node: HTMLFieldSetElement | null) => {
+    box.current = node;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const update = (width: number) => {
+      const next = width > 0 && width <= 556;
+      setNarrow(next);
+      if (!next) setExpandedDraft(null);
+    };
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? node.getBoundingClientRect().width;
+      update(width);
     });
-    observer.observe(button);
-    return () => observer.disconnect();
+    observer.observe(node);
+    update(node.getBoundingClientRect().width);
+    return () => {
+      observer.disconnect();
+      if (box.current === node) box.current = null;
+    };
   }, []);
   const [dragging, setDragging] = useState(false);
   // Toasts are lifted clear of the box (its Send, Stop and pickers) wherever they would cover it.
@@ -289,7 +307,7 @@ export function ComposerBox({
           </div>
         ) : null}
         <ComposerFrame
-          ref={box}
+          ref={bindBoxRef}
           disabled={locked}
           aria-label={t("composer.boxAria")}
           onDragOver={(e) => {
@@ -396,20 +414,32 @@ export function ComposerBox({
                 void attach(picked);
               }}
             />
-            <ComposerAttachButton onClick={() => fileInput.current?.click()} />
-            {hasOverflow && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                ref={expandedDraft !== null ? observeToggle : undefined}
-                className="message-more"
-                aria-label={t("thread.more")}
-                aria-expanded={more}
-                onClick={() => setExpandedDraft(more ? null : draftKey)}
-              >
-                <Ellipsis aria-hidden="true" />
-              </Button>
+            {hasOverflow && narrow ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="message-attach"
+                    aria-label={t("composer.inputTools")}
+                  >
+                    <Plus aria-hidden="true" className="size-[var(--sz-icon-lg)]" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent side="top" align="start">
+                  <DropdownMenuItem onSelect={() => fileInput.current?.click()}>
+                    <Paperclip aria-hidden="true" />
+                    {t("composer.attachAria")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setExpandedDraft(more ? null : draftKey)}>
+                    <SlidersHorizontal aria-hidden="true" />
+                    {t("thread.more")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <ComposerAttachButton onClick={() => fileInput.current?.click()} />
             )}
             {options}
             <div className="message-send">

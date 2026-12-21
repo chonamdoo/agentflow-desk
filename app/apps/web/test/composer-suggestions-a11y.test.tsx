@@ -139,7 +139,7 @@ describe("the composer's `/` and `@` menu for screen readers", () => {
     expect(box.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("names icon controls without toolbar shortcuts and shows More only on overflow", () => {
+  it("names icon controls without toolbar shortcuts and routes narrow overflow through Input tools", async () => {
     renderComposer();
     expect(document.querySelector(".message-shortcuts")).toBeNull();
     expect(screen.queryByRole("button", { name: /^@\s*(Mention|멘션)$/ })).toBeNull();
@@ -154,22 +154,44 @@ describe("the composer's `/` and `@` menu for screen readers", () => {
     expect(screen.queryByRole("button", { name: "More" })).toBeNull();
     cleanup();
 
-    renderComposer({
-      hasOverflowOptions: true,
-      options: (
-        <div className="message-settings">
-          <button type="button">Permissions</button>
-        </div>
-      ),
-    });
-    expect(document.querySelector(".message-shortcuts")).toBeNull();
-    const more = screen.getByRole("button", { name: "More" });
-    expect(more.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
-    expect(more.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(more);
-    expect(more.getAttribute("aria-expanded")).toBe("true");
-    fireEvent.click(more);
-    expect(more.getAttribute("aria-expanded")).toBe("false");
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      bottom: 120,
+      right: 360,
+      width: 360,
+      height: 120,
+      toJSON: () => ({}),
+    } as DOMRect);
+    try {
+      renderComposer({
+        hasOverflowOptions: true,
+        options: (
+          <div className="message-settings">
+            <button type="button">Permissions</button>
+          </div>
+        ),
+      });
+      expect(document.querySelector(".message-shortcuts")).toBeNull();
+      expect(document.querySelector("button.message-more")).toBeNull();
+      expect(screen.queryByRole("button", { name: "More" })).toBeNull();
+      const inputTools = screen.getByRole("button", { name: "Input tools" });
+      expect(inputTools.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+      expect(inputTools.getAttribute("aria-expanded")).toBe("false");
+      const tools = document.querySelector(".message-tools");
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      expect(await screen.findByRole("menuitem", { name: "Attach files" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: "More" }));
+      expect(tools?.getAttribute("data-expanded")).toBe("true");
+      fireEvent.keyDown(inputTools, { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "More" }));
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 
   it("is a collapsed list combobox until a trigger is typed", () => {

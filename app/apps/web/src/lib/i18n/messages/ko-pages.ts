@@ -74,9 +74,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "role.pm": "프로젝트 대화",
   "role.pmShort": "프로젝트",
   "role.worker": "워커",
-  "role.readonly": "읽기 전용",
-  "role.readonlyTip":
-    "저장소를 읽고 읽기 전용 명령만 실행합니다. 실제 코드 변경은 격리된 코딩 작업에서 이루어집니다.",
   "role.notStarted": "시작 전",
   "role.projectPmTitle": "{project} · 대화",
   "role.projectFallback": "프로젝트",
@@ -566,6 +563,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.attachImageAria": "이미지 첨부",
   "composer.attachAria": "파일 첨부",
   "composer.attachTooltip": "추가",
+  "composer.inputTools": "입력 도구",
   "composer.tooLargeTitle": "파일당 최대 {maxMb} MB까지 첨부할 수 있습니다.",
   "composer.whileRunning": "응답이 진행 중일 때",
   "composer.mode.queue": "대기열",

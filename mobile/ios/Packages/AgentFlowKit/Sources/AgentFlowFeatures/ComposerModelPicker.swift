@@ -195,22 +195,18 @@ struct ComposerModelChipLabel: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
     let isDisabled: Bool
-    var isEmphasized: Bool = false
-    var isEffort: Bool = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-            if !isEffort {
-                Image(systemName: "cpu")
-                    .font(.system(size: AgentFlowComponentSize.iconSm))
-                    .foregroundStyle(palette.fg2)
-                    .accessibilityHidden(true)
-                    .fixedSize()
-            }
+            Image(systemName: "cpu")
+                .font(.system(size: AgentFlowComponentSize.iconSm))
+                .foregroundStyle(palette.fg2)
+                .accessibilityHidden(true)
+                .fixedSize()
             Text(title)
                 .font(AgentFlowFont.ui.weight(.semibold))
-                .foregroundStyle(isEmphasized ? palette.accentTintInk : palette.fg)
+                .foregroundStyle(palette.fg)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Image(systemName: "chevron.down")
@@ -221,7 +217,7 @@ struct ComposerModelChipLabel: View {
                     GeometryReader { proxy in
                         Color.clear.preference(
                             key: ComposerActionFramePreferenceKey.self,
-                            value: [isEffort ? "composer-effort-chevron" : "composer-model-chevron": proxy.frame(in: .global)]
+                            value: ["composer-model-chevron": proxy.frame(in: .global)]
                         )
                     }
                 )
@@ -232,7 +228,7 @@ struct ComposerModelChipLabel: View {
             GeometryReader { proxy in
                 Color.clear.preference(
                     key: ComposerActionFramePreferenceKey.self,
-                    value: [isEffort ? "composer-effort-chip-box" : "composer-model-chip-box": proxy.frame(in: .global)]
+                    value: ["composer-model-chip-box": proxy.frame(in: .global)]
                 )
             }
         )
@@ -280,50 +276,26 @@ struct ComposerModelPicker: View {
     let currentModel: String?
     @Binding var selection: ComposerModel?
     var compact = false
-    var showEffort = true
 
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     @State private var presented = false
-    @State private var effortPresented = false
     @State private var models: [ComposerModel]?
     @State private var error: String?
 
     var body: some View {
         let chipTitle = ComposerModelFormatters.chipTitle(selection: selection, current: currentModel)
-        HStack(spacing: AgentFlowSpace.u1_5) {
-            Button {
-                models = nil
-                error = nil
-                presented = true
-            } label: {
-                ComposerModelControlLabel(title: chipTitle, compact: compact, isDisabled: !isEnabled)
-            }
-            .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel("대화 모델")
-            .accessibilityValue(chipTitle)
-            .accessibilityHint(!showEffort && selection?.efforts.isEmpty == false ? "모델과 추론 강도를 선택합니다" : "모델을 선택합니다")
-            .accessibilityIdentifier("composer-model-chip")
-
-            if showEffort, let activeSelection = selection, !activeSelection.isDefaultReset, !activeSelection.efforts.isEmpty {
-                let effortTitle = ComposerModelFormatters.effortLabelKo(activeSelection.effort)
-                Button {
-                    effortPresented = true
-                } label: {
-                    ComposerModelChipLabel(
-                        title: effortTitle,
-                        isDisabled: !isEnabled,
-                        isEmphasized: activeSelection.effort != nil,
-                        isEffort: true
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(TactilePillButtonStyle())
-                .accessibilityLabel("추론 강도")
-                .accessibilityValue(effortTitle)
-                .accessibilityIdentifier("composer-effort-chip")
-            }
+        Button {
+            models = nil
+            error = nil
+            presented = true
+        } label: {
+            ComposerModelControlLabel(title: chipTitle, compact: compact, isDisabled: !isEnabled)
         }
+        .buttonStyle(TactilePillButtonStyle())
+        .accessibilityLabel("대화 모델")
+        .accessibilityValue(chipTitle)
+        .accessibilityHint(selection?.efforts.isEmpty == false ? "모델과 추론 강도를 선택합니다" : "모델을 선택합니다")
+        .accessibilityIdentifier("composer-model-chip")
         .sheet(isPresented: $presented) {
             ComposerModelSheet(
                 target: target,
@@ -352,22 +324,6 @@ struct ComposerModelPicker: View {
                         self.error = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
                     }
                 }
-            }
-        }
-        .sheet(isPresented: $effortPresented) {
-            if let activeSelection = selection, !activeSelection.efforts.isEmpty {
-                ComposerEffortSheet(
-                    selectedModel: activeSelection,
-                    onSelectEffort: { nextEffort in
-                        selection = activeSelection.withEffort(nextEffort)
-                        effortPresented = false
-                    },
-                    onClose: { effortPresented = false }
-                )
-                .presentationDetents([.medium, .large])
-                .presentationContentInteraction(.scrolls)
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(AgentFlowRadius.xl2)
             }
         }
     }
@@ -588,85 +544,5 @@ private struct ComposerModelSheet: View {
         }
         .buttonStyle(TactileCardButtonStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-private struct ComposerEffortSheet: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let selectedModel: ComposerModel
-    let onSelectEffort: (String?) -> Void
-    let onClose: () -> Void
-
-    var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let choices: [String?] = [nil] + selectedModel.efforts
-
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    ForEach(Array(choices.enumerated()), id: \.offset) { _, choice in
-                        let isSelected: Bool = {
-                            if let choice {
-                                return selectedModel.effort?.caseInsensitiveCompare(choice) == .orderedSame
-                            }
-                            return selectedModel.effort == nil
-                        }()
-                        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                        Button {
-                            onSelectEffort(choice)
-                        } label: {
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
-                                    Text(ComposerModelFormatters.effortLabelKo(choice))
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
-                                    Text(ComposerModelFormatters.effortCaptionKo(choice))
-                                        .font(AgentFlowFont.xxs)
-                                        .foregroundStyle(palette.fg3)
-                                }
-                                Spacer(minLength: 0)
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                                        .foregroundStyle(palette.action)
-                                }
-                            }
-                            .padding(.horizontal, AgentFlowSpace.u3)
-                            .padding(.vertical, AgentFlowSpace.u3)
-                            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-                            .background(shape.fill(palette.s1))
-                            .overlay(
-                                shape.strokeBorder(
-                                    isSelected ? palette.action : palette.line2,
-                                    lineWidth: isSelected ? AgentFlowBorder.focus : AgentFlowBorder.hairline
-                                )
-                            )
-                            .contentShape(shape)
-                        }
-                        .buttonStyle(TactileCardButtonStyle())
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u3)
-                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .screenBackground(palette)
-            .navigationTitle("추론 강도")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                            .foregroundStyle(palette.fg2)
-                    }
-                    .accessibilityLabel("닫기")
-                }
-            }
-        }
     }
 }

@@ -6,15 +6,7 @@ import {
   type UserInputInit,
 } from "@codeden/contracts";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
-import {
-  Archive,
-  FolderTree,
-  GitBranch,
-  ListPlus,
-  Shield,
-  Square,
-  Zap,
-} from "lucide-react";
+import { Archive, FolderTree, GitBranch, ListPlus, Shield, Square, Zap } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -237,6 +229,7 @@ export function Composer({
         <Button
           size="icon-sm"
           variant="secondary"
+          data-composer-stop=""
           className="rounded-full"
           disabled={stopping}
           onClick={onStop}
@@ -360,6 +353,7 @@ export function SessionComposer({
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
   const archived = useProjectArchived(session.projectId);
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
+  const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
   const homeMentions = useComposerStore(
@@ -541,7 +535,8 @@ export function SessionComposer({
     send.isPending ||
     sideChatPending ||
     interceptedSend.isPending ||
-    interceptSending;
+    interceptSending ||
+    updatingOptions;
 
   const submitSessionInput = async (input: UserInputInit, sendMode: SendMode) => {
     const targetSession = session;
@@ -727,9 +722,7 @@ export function SessionComposer({
             </div>
           )
         }
-        hasOverflowOptions={
-          !compact && session.role !== "orchestrator" && session.role !== "pm"
-        }
+        hasOverflowOptions={!compact && session.role !== "orchestrator" && session.role !== "pm"}
         aboveBox={compact ? undefined : aboveBox}
         pinnedBanner={
           missingContext ? (
