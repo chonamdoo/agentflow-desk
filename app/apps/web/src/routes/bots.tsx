@@ -55,6 +55,7 @@ import {
   approveAndCommitPackInstall,
   type BotChatMessageRow,
   type BotGenUiBlockRow,
+  type BotModelSelection,
   type BotRunSummaryRow,
   type BotsStatusPayload,
   type BotUpload,
@@ -162,6 +163,7 @@ export async function dispatchBotMessageOrFallback(
     readonly attachments?: BotUpload["attachments"];
     readonly projectId?: string;
     readonly materialRef?: import("@codeden/contracts").MaterialRef;
+    readonly modelSelection?: BotModelSelection | null;
   },
 ): Promise<
   | {
@@ -187,11 +189,17 @@ export async function dispatchBotMessageOrFallback(
     ...(opts.attachments?.length ? { attachments: opts.attachments } : {}),
     ...(opts.projectId ? { projectId: opts.projectId } : {}),
     ...(opts.materialRef ? { materialRef: opts.materialRef } : {}),
+    ...(opts.modelSelection ? { modelSelection: opts.modelSelection } : {}),
   });
   if (chatResult.ok) {
     return { kind: "chat", result: chatResult };
   }
-  if (!chatResult.fallbackToRuns || opts.materialRef || opts.attachments?.length) {
+  if (
+    !chatResult.fallbackToRuns ||
+    opts.materialRef ||
+    opts.attachments?.length ||
+    opts.modelSelection
+  ) {
     return {
       kind: "error",
       error: chatResult.error,
@@ -1451,6 +1459,7 @@ function ScopedBotsPage({
       projectId?: string,
       materialRef?: import("@codeden/contracts").MaterialRef,
       upload?: BotUpload,
+      modelSelection?: BotModelSelection | null,
     ): Promise<true | false | { ok: false; error: string; code?: string; statusCode?: number }> => {
       const trimmed = prompt.trim();
       if ((!trimmed && !upload?.attachments.length) || runBusyByBotIdRef.current[botId])
@@ -1471,6 +1480,7 @@ function ScopedBotsPage({
           attachments: upload?.attachments,
           projectId,
           materialRef,
+          ...(modelSelection ? { modelSelection } : {}),
         });
         if (outcome.kind === "chat") {
           const chatResult = outcome.result;

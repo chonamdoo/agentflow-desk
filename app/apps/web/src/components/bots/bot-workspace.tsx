@@ -13,7 +13,7 @@ import {
 } from "@codeden/contracts";
 import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { ChevronDown, Square } from "lucide-react";
+import { ChevronDown, Square, X } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -158,6 +158,7 @@ import {
   toneSurfaceStyle,
 } from "./bot-design-tokens";
 import { BotMessageSearch } from "./bot-message-search";
+import { BotModelPicker } from "./bot-model-picker";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { useBotPauseConfirmation } from "./bot-pause-dialog";
@@ -174,6 +175,7 @@ import {
 import {
   type BotChatMessageRow,
   type BotGenUiBlockRow,
+  type BotModelSelection,
   type BotResultChecklistResult,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
@@ -447,6 +449,7 @@ export interface BotWorkspaceProps {
     projectId?: string,
     materialRef?: MaterialRef,
     upload?: BotUpload,
+    modelSelection?: BotModelSelection | null,
   ) => unknown;
   readonly onToggleRoutine?: (botId: string, routineId: string, paused: boolean) => void;
   readonly onOpenCreateBot?: () => void;
@@ -652,8 +655,16 @@ function prepareBotUpload(
   botId: string,
   text: string,
   material?: MaterialRef,
+  modelSelection?: BotModelSelection | null,
 ): BotUpload {
-  const key = JSON.stringify([botId, text, material]);
+  const key = JSON.stringify([
+    botId,
+    text,
+    material,
+    modelSelection
+      ? [modelSelection.provider, modelSelection.accountId, modelSelection.model]
+      : null,
+  ]);
   let request = uploadRequests.get(files);
   if (request?.key !== key) {
     request = { key, clientMessageId: roomRequestId() };
@@ -1581,6 +1592,9 @@ export function BotWorkspace({
     () => (activeBot ? resolveLocalizedPackCopy(activeBot, lang) : null),
     [activeBot, lang],
   );
+  const directBotRecipientLabel = activeBot
+    ? t("bots.workspace.toBot", { name: activeBot.name })
+    : "";
 
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const changesLocked = estopActive || viewOnly;
@@ -1627,6 +1641,42 @@ export function BotWorkspace({
     changesLocked ||
     runBusy ||
     Boolean(controlledBotId && controlledBotId !== activeBotId);
+  const activeBotModelScopeKey =
+    selectedView === "bot" && activeBotId && !promptLocked
+      ? `${activeBotId}:${draftEpoch}:${authEpoch}`
+      : null;
+  const [botModelSelectionState, setBotModelSelectionState] = useState<{
+    readonly scopeKey: string;
+    readonly value: BotModelSelection;
+  } | null>(null);
+  const activeBotModelScopeKeyRef = useRef<string | null>(activeBotModelScopeKey);
+  activeBotModelScopeKeyRef.current = activeBotModelScopeKey;
+  const botModelPickerBaseDisabled = directSendDisabled || runPromptInputDisabled || !activeHandle;
+  const botModelChangeBlockedRef = useRef(botModelPickerBaseDisabled);
+  botModelChangeBlockedRef.current = botModelPickerBaseDisabled;
+  const selectedBotModel: BotModelSelection | null =
+    activeBotModelScopeKey && botModelSelectionState?.scopeKey === activeBotModelScopeKey
+      ? botModelSelectionState.value
+      : null;
+  useLayoutEffect(() => {
+    setBotModelSelectionState((prev) => (prev?.scopeKey === activeBotModelScopeKey ? prev : null));
+  }, [activeBotModelScopeKey]);
+  const handleBotModelChange = useCallback(
+    (targetScopeKey: string, next: BotModelSelection | null) => {
+      if (
+        !targetScopeKey ||
+        activeBotModelScopeKeyRef.current !== targetScopeKey ||
+        botModelChangeBlockedRef.current ||
+        draftEpoch !== getComposerDraftAuthEpoch() ||
+        draftsLocked(useConnectionStore.getState()) ||
+        useConnectionStore.getState().viewOnly
+      ) {
+        return;
+      }
+      setBotModelSelectionState(next ? { scopeKey: targetScopeKey, value: next } : null);
+    },
+    [draftEpoch],
+  );
 
   const prevFocusBotTriggerRef = useRef(focusBotTrigger);
   const wasStopped = useRef(estopActive);
@@ -1655,6 +1705,7 @@ export function BotWorkspace({
     const el = runPromptRef.current;
     if (shouldFocus && el && document.activeElement !== el) {
       el.focus();
+      el.form?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       useBotDraftStore.getState().writeFocus(activeHandle, true);
       if (saved) {
         const pos = Math.min(Math.max(0, saved.caret), el.value.length);
@@ -3315,10 +3366,15 @@ export function BotWorkspace({
     const submittedHandle = activeHandle;
     const submittedDraft = runPrompt;
     const attachedBotMaterial = botMaterialRef;
+    const submittedModelEntry =
+      activeBotModelScopeKey && botModelSelectionState?.scopeKey === activeBotModelScopeKey
+        ? botModelSelectionState
+        : null;
+    const submittedModelSelection = submittedModelEntry?.value;
     setBotMaterialBlocked(null);
     const material = attachedBotMaterial ? toWireMaterialRef(attachedBotMaterial) : undefined;
     const upload = botFiles?.length
-      ? prepareBotUpload(botFiles, submittedBotId, trimmed, material)
+      ? prepareBotUpload(botFiles, submittedBotId, trimmed, material, submittedModelSelection)
       : undefined;
     const submitToken =
       attachedBotMaterial && !upload ? null : useBotDraftStore.getState().beginSubmit(activeHandle);
@@ -3361,6 +3417,9 @@ export function BotWorkspace({
           return;
         }
       }
+      if (submittedModelEntry) {
+        setBotModelSelectionState((prev) => (prev === submittedModelEntry ? null : prev));
+      }
       if (attachedBotMaterial) {
         const currentEntry = useBotDraftStore.getState().readDraft(submittedHandle);
         if (!upload && currentEntry?.text === submittedDraft) {
@@ -3381,11 +3440,13 @@ export function BotWorkspace({
     };
     let result: unknown;
     try {
-      result = upload
-        ? onRunBot(submittedBotId, trimmed, undefined, material, upload)
-        : attachedBotMaterial
-          ? onRunBot(submittedBotId, trimmed, undefined, material)
-          : onRunBot(submittedBotId, trimmed);
+      result = submittedModelSelection
+        ? onRunBot(submittedBotId, trimmed, undefined, material, upload, submittedModelSelection)
+        : upload
+          ? onRunBot(submittedBotId, trimmed, undefined, material, upload)
+          : attachedBotMaterial
+            ? onRunBot(submittedBotId, trimmed, undefined, material)
+            : onRunBot(submittedBotId, trimmed);
     } catch {
       restoreSubmittedDraft();
       return;
@@ -3399,8 +3460,10 @@ export function BotWorkspace({
     }
   }, [
     activeBot,
+    activeBotModelScopeKey,
     activeHandle,
     botMaterialRef,
+    botModelSelectionState,
     botFiles,
     clearRunPromptInput,
     directSendDisabled,
@@ -4548,36 +4611,19 @@ export function BotWorkspace({
                   />
                 </div>
               )}
-              <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
-                <div className="flex items-center gap-2">
-                  <p className="min-w-0 break-all text-xs font-semibold text-foreground">
-                    {t("bots.workspace.toBot", { name: activeBot.name })}
-                  </p>
-                  {runPrompt.length > 0 ? (
-                    <button
-                      type="button"
-                      data-testid="bot-run-clear-btn"
-                      disabled={runPromptInputDisabled}
-                      onClick={() => {
-                        clearRunPromptInput();
-                        schedulePromptSelection("", 0);
-                      }}
-                      className="ds-press inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-transparent px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50"
-                    >
-                      {t("bots.workspace.clearPrompt")}
-                    </button>
-                  ) : null}
+              {estopActive || activeBot.status === "paused" ? (
+                <div className="flex items-center justify-end gap-2 px-3.5 pt-3 pb-2">
+                  {estopActive ? (
+                    <ToneBadge tone="failed" glyph="lock">
+                      전체 봇 멈춤
+                    </ToneBadge>
+                  ) : (
+                    <ToneBadge tone="refusal" glyph="paused">
+                      멈춤
+                    </ToneBadge>
+                  )}
                 </div>
-                {estopActive ? (
-                  <ToneBadge tone="failed" glyph="lock">
-                    전체 봇 멈춤
-                  </ToneBadge>
-                ) : activeBot.status === "paused" ? (
-                  <ToneBadge tone="refusal" glyph="paused">
-                    멈춤
-                  </ToneBadge>
-                ) : null}
-              </div>
+              ) : null}
               {pendingStarter && !promptLocked && (
                 <StarterOverwriteDialog
                   open
@@ -4652,7 +4698,8 @@ export function BotWorkspace({
               {disconnected && !promptLocked && (
                 <ComposerOfflineNotice hasDraft={Boolean(runPrompt || botFiles?.length)} />
               )}
-              <ComposerFrame aria-label={t("bots.workspace.toBot", { name: activeBot.name })}>
+              <ComposerFrame aria-label={directBotRecipientLabel}>
+                <legend className="sr-only">{directBotRecipientLabel}</legend>
                 <input
                   key={activeHandle?.editGen}
                   ref={botFileInputRef}
@@ -4721,7 +4768,7 @@ export function BotWorkspace({
                 >
                   {(voice) => (
                     <>
-                      <div className="relative w-full">
+                      <div className="relative flex w-full items-start">
                         {!voice.active && slashMenuOpen && (
                           <SuggestionMenu
                             id={slashListId}
@@ -4881,13 +4928,29 @@ export function BotWorkspace({
                               ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
                               : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
                           }
-                          className="message-body keep disabled:opacity-45"
+                          className="message-body keep min-w-0 flex-1 disabled:opacity-45 [@container_writing_(width<=556px)]:min-h-[max(var(--sz-control-lg),2lh)]"
                         />
+                        {runPrompt.length > 0 && !voice.active ? (
+                          <button
+                            type="button"
+                            data-testid="bot-run-clear-btn"
+                            aria-label={t("bots.workspace.clearPrompt")}
+                            title={t("bots.workspace.clearPrompt")}
+                            disabled={runPromptInputDisabled}
+                            onClick={() => {
+                              clearRunPromptInput();
+                              schedulePromptSelection("", 0);
+                            }}
+                            className="ds-press mr-1.5 inline-flex size-9 min-h-9 min-w-9 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-[var(--s2,var(--secondary))] hover:text-foreground disabled:opacity-50"
+                          >
+                            <X className="size-3.5" aria-hidden="true" />
+                          </button>
+                        ) : null}
                       </div>
                       {voice.toolbar}
                       <ComposerToolbar
                         style={voice.active ? { display: "none" } : undefined}
-                        className="justify-between"
+                        className="message-responsive"
                       >
                         {ambientQueryClient && !promptLocked ? (
                           <ComposerContextToolsButton
@@ -4910,12 +4973,20 @@ export function BotWorkspace({
                             onAttach={() => botFileInputRef.current?.click()}
                           />
                         )}
-                        <span
-                          className="ml-auto min-w-0 truncate text-xs text-muted-foreground"
-                          title={activeBot.modelLabel}
-                        >
-                          {activeBot.modelLabel}
-                        </span>
+                        <div className="message-options message-role-options flex items-center gap-1.5">
+                          <BotModelPicker
+                            key={activeBot.botId}
+                            botId={activeBot.botId}
+                            defaultLabel={activeBot.modelLabel}
+                            value={selectedBotModel}
+                            disabled={botModelPickerBaseDisabled || voice.active}
+                            onChange={(next) => {
+                              if (activeBotModelScopeKey) {
+                                handleBotModelChange(activeBotModelScopeKey, next);
+                              }
+                            }}
+                          />
+                        </div>
                         <div className="message-send">
                           {voice.button}
                           {(Boolean(streamingChatMessage) || runBusy) &&

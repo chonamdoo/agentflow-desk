@@ -106,7 +106,7 @@ for (const theme of ["light", "dark"] as const) {
         await expect(submit).toBeVisible();
         await expect(add).toHaveCSS("width", width === 1280 ? "36px" : "40px");
         await expect(add).toHaveCSS("height", width === 1280 ? "36px" : "40px");
-        const label = form.locator(".message-tools span[title]");
+        const label = form.locator('.message-tools button[data-composer-picker="model"]');
         await assertNoStandaloneBotComposerContext(form, `bot-attachment-${theme}-${width}`);
         await expect(label).toBeVisible();
         const boxes = await form.evaluate(async (node) => {
@@ -116,7 +116,7 @@ for (const theme of ["light", "dark"] as const) {
           await Promise.allSettled(transitions.map((animation) => animation.finished));
           return [
             '[data-testid="bot-attach-btn"]',
-            ".message-tools span[title]",
+            '.message-tools button[data-composer-picker="model"]',
             '[data-testid="bot-run-submit-btn"]',
           ].map((selector) => {
             const controls = node.querySelectorAll(selector);

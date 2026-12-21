@@ -1164,7 +1164,9 @@ for (const theme of ["dark", "light"] as const) {
           await expect(submitButton).toBeEnabled();
           try {
             const toolsTrigger = await touchBox(page.getByTestId("bot-attach-btn"));
-            const label = await visibleBox(form.locator(".message-tools span[title]"));
+            const label = await visibleBox(
+              form.locator('.message-tools button[data-composer-picker="model"]'),
+            );
             const send = await touchBox(submitButton);
             expect(toolsTrigger.right).toBeLessThanOrEqual(label.left);
             expect(label.right).toBeLessThanOrEqual(send.left);
