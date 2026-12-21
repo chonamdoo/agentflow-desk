@@ -713,12 +713,13 @@ impl DeskDb {
             self.disable_personal_assist_work()?;
             return Ok(saved);
         }
+        let opt_in_touch = crate::settings::inspect_opt_in_settings_patch(patch);
         if !is_owner
-            && patch.get("providers").is_some_and(|p| {
-                !p.is_object()
-                    || p.get("agyReadOnlySandbox").is_some()
-                    || p.get("cliAutoUpdate").is_some()
-            })
+            && (opt_in_touch.touches_any()
+                || patch
+                    .get("providers")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| p.get("cliAutoUpdate").is_some()))
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
