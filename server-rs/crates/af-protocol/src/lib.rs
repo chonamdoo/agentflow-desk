@@ -6,6 +6,7 @@ pub mod bots;
 pub mod capabilities;
 pub mod delegation;
 pub mod factory;
+pub mod feature_discovery;
 pub mod host_mode;
 pub mod lsp_document;
 pub mod policy;
@@ -54,6 +55,11 @@ pub use capabilities::{
 };
 pub use delegation::{AF_DELEGATION_REQUEST_ID_NAMESPACE, af_delegation_request_id};
 pub use factory::{FactoryStartThrottle, FactoryThrottleReason};
+pub use feature_discovery::{
+    DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
+    FEATURE_STATUS_SCHEMA, FeatureSettingReason, FeatureSettingSource, FeatureSettingStatus,
+    FeatureStatusResponse, LspInstallMode, LspServerAvailability, LspUnavailableCode,
+};
 pub use host_mode::{
     HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, ParseHostModeError,
 };
