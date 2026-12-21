@@ -1,28 +1,34 @@
   arith MutDoubleCeiling -> A2_single_ceiling_violation
   arith MutFloorRounding -> A2_single_ceiling_violation
   arith MutAllowNegativeTokens -> A3_negative_input_accepted
-정수 금액 반올림 검증: 반례 0  변이 검출: 3 / 3
-직접 API 호출 계약 #2418  상태 684  전이 1700  반례 0
+  arith MutWrappingAdd -> A4a_checked_add_overflow_accepted
+  arith MutAsCast -> A4b_i64_cast_overflow_accepted
+정수 금액 반올림 검증: 반례 0  변이 검출: 5 / 5
+직접 API 호출 계약 #2418  상태 7740  전이 28484  반례 0
+  MutSkipCapGate -> B8_dispatched_while_cap_disabled
+  MutOpenCapOnRegister -> B8_cap_opened_on_registration
   MutAllowConcurrentOverCap -> B1_budget_over_cap
+  MutExcludeUnknownFromBudget -> B1_budget_over_cap
   MutAutoRetryAfterUnknown -> B2_duplicate_send
   MutAllowDuplicateSettle -> B3_duplicate_settle
-  MutReleaseAfterDispatch -> B4_released_after_dispatch
-  MutExcludeUnknownFromBudget -> B1_budget_over_cap
-  MutReleaseOnRestart -> B4_released_after_dispatch
+  MutReleaseAfterDispatch -> B4_ambiguous_release
+  MutReleaseOnRestart -> B6_restart_released_reserved
   MutTruncateActualToReserved -> B10_overrun_truncated
-  MutKeyGenInPrimaryKey -> B2_duplicate_send
+  MutIgnoreBudgetLock -> B13_reserve_while_budget_locked
+  MutKeyGenInPrimaryKey -> B2_duplicate_reserve_permit
   MutFollowRedirect -> B9_redirect_followed
-  MutSkipFollowupReeval -> B7_dispatched_while_revoked
+  MutFollowupBeforeSettled -> B14_followup_before_settled
+  MutFollowupPinsCurrent -> B7_turn_pin_mismatch
+  MutSkipFollowupReeval -> B7_turn_pin_mismatch
   MutSkipOwnerRecheck -> B7_dispatched_while_revoked
   MutSkipHostRecheck -> B7_dispatched_while_revoked
   MutSkipAccountRecheck -> B7_dispatched_while_revoked
-  MutSkipKeyGenRecheck -> B7_dispatched_while_revoked
-  MutSkipBindingGenRecheck -> B7_dispatched_while_revoked
-  MutSkipPolicyEpochRecheck -> B7_dispatched_while_revoked
+  MutSkipKeyGenRecheck -> B7_turn_pin_mismatch
+  MutSkipBindingGenRecheck -> B7_turn_pin_mismatch
+  MutSkipEstopEpochRecheck -> B7_turn_pin_mismatch
   MutSkipEstopRecheck -> B7_dispatched_while_revoked
-  MutOpenCapOnRegister -> B8_cap_opened_on_registration
   MutAllowQueryKeyAuth -> B11_query_key_auth_used
-  MutAllowSeamInProd -> B12_seam_enabled_in_prod
-  MutAllowNonLoopbackSeam -> B12_non_loopback_seam_used
-상태 기계 변이 검출: 21 / 21
+  MutAllowSeamInProd -> B12_seam_violation
+  MutAllowNonLoopbackSeam -> B12_seam_violation
+상태 기계 변이 검출: 25 / 25
 결과: 기대대로
