@@ -1,6 +1,7 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
 
 type Box = { x: number; y: number; width: number; height: number };
+type ContentMetrics = Box & { overflowed: string[] };
 
 const env = (name: string) => {
   const value = process.env[name];
@@ -15,32 +16,78 @@ async function requireBox(locator: Locator, label: string): Promise<Box> {
   return box;
 }
 
-async function visibleContentBox(locator: Locator, label: string): Promise<Box> {
+async function isSameElement(a: Locator, b: Locator): Promise<boolean> {
+  const handle = await a.elementHandle();
+  if (!handle) return false;
+  try {
+    return await b.evaluate((el, other) => el === other, handle);
+  } finally {
+    await handle.dispose();
+  }
+}
+
+async function visibleContentBox(locator: Locator, label: string): Promise<ContentMetrics> {
   await expect(locator, `${label} should be visible`).toBeVisible();
-  const box = await locator.evaluate((el) => {
-    const clip = el.getBoundingClientRect();
-    const rects = Array.from(el.children)
-      .filter((child) => {
+  const metrics = await locator.evaluate((el) => {
+    const rects: { left: number; top: number; right: number; bottom: number }[] = [];
+    const overflowed: string[] = [];
+    const isClippedAxis = (value: string) =>
+      value === "hidden" || value === "clip" || value === "scroll" || value === "auto";
+    const checkHorizontalOverflow = (element: Element) => {
+      const style = getComputedStyle(element);
+      if (isClippedAxis(style.overflowX) && element.scrollWidth > element.clientWidth + 1) {
+        overflowed.push(
+          `${element.tagName.toLowerCase()}(${Math.round(element.scrollWidth)}>${Math.round(element.clientWidth)})`,
+        );
+      }
+    };
+    checkHorizontalOverflow(el);
+    const visit = (parent: Element) => {
+      for (const node of Array.from(parent.childNodes)) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          if (!node.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of Array.from(range.getClientRects())) {
+            if (rect.width > 0 && rect.height > 0) {
+              rects.push({
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+              });
+            }
+          }
+          continue;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const child = node as Element;
         const style = getComputedStyle(child);
-        return style.display !== "none" && style.visibility !== "hidden";
-      })
-      .map((child) => child.getBoundingClientRect())
-      .map((rect) => ({
-        left: Math.max(rect.left, clip.left),
-        top: Math.max(rect.top, clip.top),
-        right: Math.min(rect.right, clip.right),
-        bottom: Math.min(rect.bottom, clip.bottom),
-      }))
-      .filter((rect) => rect.right > rect.left && rect.bottom > rect.top);
+        if (style.display === "none" || style.visibility === "hidden") continue;
+        const rect = child.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          rects.push({
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+          });
+        }
+        if (child.tagName.toLowerCase() === "svg") continue;
+        checkHorizontalOverflow(child);
+        visit(child);
+      }
+    };
+    visit(el);
     if (rects.length === 0) return null;
     const left = Math.min(...rects.map((r) => r.left));
     const top = Math.min(...rects.map((r) => r.top));
     const right = Math.max(...rects.map((r) => r.right));
     const bottom = Math.max(...rects.map((r) => r.bottom));
-    return { x: left, y: top, width: right - left, height: bottom - top };
+    return { x: left, y: top, width: right - left, height: bottom - top, overflowed };
   });
-  if (!box) throw new Error(`${label} missing visible content bounds`);
-  return box;
+  if (!metrics) throw new Error(`${label} missing visible content bounds`);
+  return metrics;
 }
 
 async function assertToolbarRow(
@@ -50,6 +97,7 @@ async function assertToolbarRow(
   voice: Locator,
   submit: Locator,
   label: string,
+  inputTools?: Locator,
 ) {
   const bounds = await requireBox(frame, `${label} composer`);
   const [addBox, modelBox, voiceBox, submitBox] = await Promise.all([
@@ -58,10 +106,26 @@ async function assertToolbarRow(
     requireBox(voice, `${label} voice`),
     requireBox(submit, `${label} submit`),
   ]);
-  const controls = [addBox, modelBox, voiceBox, submitBox];
+  const controls: Box[] = [addBox];
+  let leftAnchorRight = addBox.x + addBox.width;
+  if (inputTools) {
+    const inputToolsBox = await requireBox(inputTools, `${label} input tools`);
+    const sameAsAdd = await isSameElement(add, inputTools);
+    if (sameAsAdd) {
+      controls[0] = inputToolsBox;
+    } else {
+      controls.push(inputToolsBox);
+    }
+    leftAnchorRight = inputToolsBox.x + inputToolsBox.width;
+  }
+  controls.push(modelBox, voiceBox, submitBox);
   let right = bounds.x;
   for (const control of controls) {
+    expect(control.width).toBeGreaterThan(0);
+    expect(control.height).toBeGreaterThan(0);
     expect(control.x).toBeGreaterThanOrEqual(right);
+    expect(control.y).toBeGreaterThanOrEqual(bounds.y);
+    expect(control.y + control.height).toBeLessThanOrEqual(bounds.y + bounds.height);
     expect(control.y + control.height / 2).toBeCloseTo(addBox.y + addBox.height / 2, 0);
     right = control.x + control.width;
   }
@@ -69,14 +133,20 @@ async function assertToolbarRow(
   expect(submitBox.x - (voiceBox.x + voiceBox.width)).toBeLessThanOrEqual(12);
 
   const modelContent = await visibleContentBox(model, `${label} model content`);
+  expect(modelContent.overflowed, `${label} model content should not clip`).toEqual([]);
   expect(modelContent.x).toBeGreaterThanOrEqual(modelBox.x - 1);
   expect(modelContent.x + modelContent.width).toBeLessThanOrEqual(modelBox.x + modelBox.width + 1);
+  expect(modelContent.y).toBeGreaterThanOrEqual(modelBox.y - 1);
+  expect(modelContent.y + modelContent.height).toBeLessThanOrEqual(
+    modelBox.y + modelBox.height + 1,
+  );
   expect(
     Math.abs(modelContent.y + modelContent.height / 2 - (addBox.y + addBox.height / 2)),
   ).toBeLessThanOrEqual(2);
-  const leftGap = modelContent.x - (addBox.x + addBox.width);
+  const leftGap = modelContent.x - leftAnchorRight;
   const rightGap = voiceBox.x - (modelContent.x + modelContent.width);
-  const slack = voiceBox.x - (addBox.x + addBox.width) - modelContent.width;
+  const slack = voiceBox.x - leftAnchorRight - modelContent.width;
+  expect(rightGap).toBeGreaterThanOrEqual(0);
   expect(rightGap).toBeLessThanOrEqual(24);
   if (slack > 40) {
     expect(rightGap).toBeLessThan(leftGap);
@@ -275,7 +345,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
     await expect(permission).toBeHidden();
     await expect(voice).toBeVisible();
     await expect(model).toHaveCount(1);
-    await assertToolbarRow(frame, add, model, voice, submit, `compressed ${distance}`);
+    await assertToolbarRow(frame, add, model, voice, submit, `compressed ${distance}`, inputTools);
   }
   await page.mouse.up();
   await inputTools.click();
@@ -312,7 +382,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   await expect(model).toHaveCount(1);
   await expect(model).toBeVisible();
   await expect(submit).toBeVisible();
-  await assertToolbarRow(frame, add, model, voice, submit, "1024 session");
+  await assertToolbarRow(frame, add, model, voice, submit, "1024 session", inputTools);
   await expect(sessionInput).toHaveValue("/ 초안 @");
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/`, { waitUntil: "networkidle" });
