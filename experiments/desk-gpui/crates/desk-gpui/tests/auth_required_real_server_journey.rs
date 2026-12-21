@@ -903,17 +903,76 @@ async fn run_connected_journey(
     ))?;
     wait_for(
         cx,
-        "ambiguous claude session metadata synced",
+        "ambiguous claude session metadata and task_pane synced",
         Duration::from_secs(10),
         |cx| {
-            app.read_with(cx, |a, _| {
+            app.read_with(cx, |a, cx| {
                 a.sessions_meta
                     .get(&ambiguous_sid)
                     .is_some_and(|m| m.account_id.as_deref() == Some(claude_a_id.as_str()))
+                    && a.projects.iter().any(|p| p.id == project_id)
+                    && a.task_pane.read(cx).sessions.iter().any(|s| {
+                        s.id == ambiguous_sid
+                            && s.project_id.as_deref() == Some(project_id.as_str())
+                    })
             })
             .unwrap_or(false)
         },
-        |cx| describe_session_meta(&app, cx, &ambiguous_sid, &claude_a_id),
+        |cx| {
+            let meta_summary = describe_session_meta(&app, cx, &ambiguous_sid, &claude_a_id);
+            let pane_summary = app
+                .read_with(cx, |a, cx| {
+                    let has_project = a.projects.iter().any(|p| p.id == project_id);
+                    let pane_session = a
+                        .task_pane
+                        .read(cx)
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == ambiguous_sid)
+                        .map(|s| s.project_id.clone());
+                    format!(
+                        "has_project={has_project} total_projects={} pane_session_project={pane_session:?}",
+                        a.projects.len()
+                    )
+                })
+                .unwrap_or_else(|e| format!("read_err={e}"));
+            format!("{meta_summary} {pane_summary}")
+        },
+    )
+    .await?;
+
+    ui_tx
+        .try_send(BackendMsg::SelectSession(ambiguous_sid.clone()))
+        .map_err(|e| format!("select ambiguous claude session: {e}"))?;
+    wait_for(
+        cx,
+        "ambiguous claude session selected in thread_pane",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let pane = a.thread_pane.read(cx);
+                a.active_session_id.as_deref() == Some(ambiguous_sid.as_str())
+                    && pane.session_id.as_deref() == Some(ambiguous_sid.as_str())
+                    && pane.displayed_session_id.as_deref() == Some(ambiguous_sid.as_str())
+                    && !pane.loading
+            })
+            .unwrap_or(false)
+        },
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let pane = a.thread_pane.read(cx);
+                format!(
+                    "active_sid_match={} pane_sid_match={} displayed_match={} loading={} items={} pane_error={:?}",
+                    a.active_session_id.as_deref() == Some(ambiguous_sid.as_str()),
+                    pane.session_id.as_deref() == Some(ambiguous_sid.as_str()),
+                    pane.displayed_session_id.as_deref() == Some(ambiguous_sid.as_str()),
+                    pane.loading,
+                    pane.items.len(),
+                    pane.error_message
+                )
+            })
+            .unwrap_or_else(|e| format!("read_err={e}"))
+        },
     )
     .await?;
 
@@ -958,6 +1017,76 @@ async fn run_connected_journey(
             claude_after_ambiguous.logged_in
         ));
     }
+    let ambiguous_err_id = ambiguous_snap
+        .items
+        .iter()
+        .find_map(|row| match &row.item {
+            Item::Error(err) if err.error.code.as_deref() == Some("auth_check_delayed") => {
+                Some(err.id.clone())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            format!(
+                "auth_check_delayed error item id missing in session {}",
+                ambiguous_snap.session.id
+            )
+        })?;
+    let ambiguous_expected_status = format!("{:?}", ambiguous_snap.session.status).to_lowercase();
+    wait_for(
+        cx,
+        "DeskApp reflects ambiguous 401 auth_check_delayed failure in thread_pane",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let pane = a.thread_pane.read(cx);
+                a.active_session_id.as_deref() == Some(ambiguous_sid.as_str())
+                    && pane.session_id.as_deref() == Some(ambiguous_sid.as_str())
+                    && pane.displayed_session_id.as_deref() == Some(ambiguous_sid.as_str())
+                    && !pane.loading
+                    && pane.session_status == ambiguous_expected_status
+                    && a.sessions_meta
+                        .get(&ambiguous_sid)
+                        .is_some_and(|m| m.status == ambiguous_expected_status)
+                    && pane.items.iter().any(|item| {
+                        item.id == ambiguous_err_id
+                            && item.role_kind == thread_pane::ThreadRoleKind::Error
+                            && item.meta.as_deref() == Some("auth_check_delayed")
+                    })
+            })
+            .unwrap_or(false)
+        },
+        |cx| {
+            let pane_summary = app
+                .read_with(cx, |a, cx| {
+                    let pane = a.thread_pane.read(cx);
+                    let error_items: Vec<String> = pane
+                        .items
+                        .iter()
+                        .filter(|item| item.role_kind == thread_pane::ThreadRoleKind::Error)
+                        .map(|item| format!("{}:{:?}", item.id, item.meta))
+                        .collect();
+                    format!(
+                        "active_sid_match={} pane_sid_match={} displayed_match={} loading={} pane_status={} meta_status={:?} expected_status={} expected_err_id={} error_items={:?}",
+                        a.active_session_id.as_deref() == Some(ambiguous_sid.as_str()),
+                        pane.session_id.as_deref() == Some(ambiguous_sid.as_str()),
+                        pane.displayed_session_id.as_deref() == Some(ambiguous_sid.as_str()),
+                        pane.loading,
+                        pane.session_status,
+                        a.sessions_meta.get(&ambiguous_sid).map(|m| m.status.as_str()),
+                        ambiguous_expected_status,
+                        ambiguous_err_id,
+                        error_items
+                    )
+                })
+                .unwrap_or_else(|e| format!("read_err={e}"));
+            format!(
+                "{pane_summary} {}",
+                describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id)
+            )
+        },
+    )
+    .await?;
     if needs_login_of(&app, cx, "claude")?
         || account_expired_of(&app, cx, &claude_a_id)?
         || needs_login_of(&app, cx, "codex")?
