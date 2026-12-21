@@ -1211,7 +1211,12 @@ impl DeskDb {
                 ));
             }
             let retire_state = WorktreeRetireState::from_db(&retire_state_raw);
-            if retire_state != claim.initial_retire_state {
+            if retire_state != claim.initial_retire_state
+                && matches!(
+                    retire_state,
+                    WorktreeRetireState::Missing | WorktreeRetireState::Replaced
+                )
+            {
                 return Err(conflict(
                     "worktree_binding_mismatch",
                     "Worktree retirement state changed before completion",
@@ -3355,6 +3360,51 @@ mod tests {
         assert!(finished.worktree_removed_at.is_some());
         assert_eq!(fixture.retire_state(&owner), WorktreeRetireState::Idle);
         assert!(!fixture.is_detached(&ext_peer));
+    }
+
+    #[test]
+    fn manual_finish_succeeds_after_sweep_flips_idle_to_pending() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        fixture
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET updated_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                    [&owner],
+                )?;
+                Ok(())
+            })
+            .expect("backdate updated_at");
+        let recorded = fixture.recorded(&owner).expect("recorded");
+        let expected = expected_worktree_fingerprint(&owner, "proj-a", &fixture.path(), &recorded)
+            .expect("expected");
+        let claim = fixture
+            .db
+            .claim_worktree_retirement_for(
+                &owner,
+                &fixture.path(),
+                RetirementIntent::Manual {
+                    project_id: "proj-a",
+                    expected_fingerprint: &expected,
+                },
+            )
+            .expect("manual claim on idle row");
+        assert_eq!(fixture.retire_state(&owner), WorktreeRetireState::Idle);
+        assert!(
+            fixture
+                .db
+                .begin_worktree_retirement_sweep("2026-02-01T00:00:00Z")
+                .expect("sweep admits idle row")
+        );
+        assert_eq!(fixture.retire_state(&owner), WorktreeRetireState::Pending);
+        let finished = fixture
+            .db
+            .finish_worktree_retirement(&claim)
+            .expect("finish succeeds despite benign idle->pending flip");
+        assert!(finished.worktree_removed_at.is_some());
+        assert_eq!(fixture.retire_state(&owner), WorktreeRetireState::Idle);
     }
 
     #[test]
