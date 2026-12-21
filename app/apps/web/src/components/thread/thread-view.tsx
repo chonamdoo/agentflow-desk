@@ -168,9 +168,11 @@ export function ThreadView({
   const threadId = transcript?.rootThreadId ?? session?.rootThreadId ?? null;
   const running = Boolean(transcript && threadId && activeTurn(transcript, threadId));
   const checking = Boolean(transcript && threadId && checksRunning(transcript, threadId));
+  const followupsEnabled = useSnapshotData((s) => s.settings.followups.enabled, false);
   const followups = useMemo(
-    () => (transcript && threadId ? latestFollowups(transcript, threadId) : null),
-    [transcript, threadId],
+    () =>
+      followupsEnabled && transcript && threadId ? latestFollowups(transcript, threadId) : null,
+    [followupsEnabled, transcript, threadId],
   );
   const { pendingQuestion, runningSubagents } = useMemo(() => {
     if (!transcript || !threadId) {
