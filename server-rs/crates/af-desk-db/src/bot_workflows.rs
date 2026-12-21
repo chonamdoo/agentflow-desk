@@ -189,13 +189,38 @@ fn valid_trigger(val: &Value) -> Result<Value, DbError> {
     }
 }
 
+fn finite_number(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|n| n.is_finite())
+}
+
 fn req_pred(v: Option<&Value>) -> Result<(), DbError> {
     let p = v
         .and_then(Value::as_object)
-        .ok_or_else(|| bd("predicate"))?;
+        .ok_or_else(|| bd("predicate object"))?;
+    if p.keys()
+        .any(|k| !matches!(k.as_str(), "stateKey" | "op" | "expected"))
+    {
+        return Err(bd("predicate unknown field"));
+    }
     req_str(p, "stateKey", 128)?;
-    match p.get("op").and_then(Value::as_str).unwrap_or("") {
-        "equals" | "not_equals" | "gt" | "gte" | "lt" | "lte" | "exists" | "non_empty" => Ok(()),
+    let expected = p.get("expected");
+    match p.get("op").and_then(Value::as_str) {
+        Some("equals" | "not_equals") => {
+            expected.ok_or_else(|| bd("predicate.expected required"))?;
+            Ok(())
+        }
+        Some("gt" | "gte" | "lt" | "lte") => {
+            expected
+                .and_then(finite_number)
+                .ok_or_else(|| bd("predicate.expected finite number required"))?;
+            Ok(())
+        }
+        Some("exists" | "non_empty") => {
+            if expected.is_some() {
+                return Err(bd("predicate.expected forbidden"));
+            }
+            Ok(())
+        }
         _ => Err(bd("predicate op")),
     }
 }
@@ -293,6 +318,37 @@ fn get_def_json(c: &Connection, bot_id: &str, wf_id: &str) -> Result<Value, DbEr
         .ok_or_else(|| nf("workflow_not_found", format!("Workflow {wf_id} not found")))
 }
 
+fn load_validated_def_on_conn(
+    c: &Connection,
+    bot_id: &str,
+    wf_id: &str,
+) -> Result<(Value, Vec<Value>), DbError> {
+    let q = format!(
+        "SELECT {DEF_COLS} FROM workflow_definitions WHERE workflow_id=?1 AND bot_id=?2 LIMIT 1"
+    );
+    let (def, raw_def, sha) = c
+        .query_row(&q, params![wf_id, bot_id], |r| {
+            Ok((
+                def_row_to_json(r)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .optional()?
+        .ok_or_else(|| nf("workflow_not_found", format!("Workflow {wf_id} not found")))?;
+    if sha256_lower_hex(raw_def.as_bytes()) != sha {
+        return Err(bd("definition hash mismatch"));
+    }
+    let parsed: Value =
+        serde_json::from_str(&raw_def).map_err(|_| bd("definition json invalid"))?;
+    let steps = parsed
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bd("steps array required"))?;
+    let validated = validate_steps(steps)?;
+    Ok((def, validated))
+}
+
 pub(crate) fn get_definition_steps_on_conn(
     c: &Connection,
     wf_id: &str,
@@ -361,6 +417,7 @@ fn load_pinned_workflow_steps_on_conn(
     if steps.len() as i64 != rs.count {
         return Err(stale(format!("Workflow {} step count mismatch", rs.wf_id)));
     }
+    validate_steps(&steps)?;
     Ok(steps)
 }
 
@@ -447,30 +504,91 @@ fn invalidate_pending_handoffs_on_def_change(
     Ok(())
 }
 
-fn eval_pred(state: &Map<String, Value>, pred: &Value) -> bool {
-    let (act, exp) = (state.get(jstr(pred, "stateKey")), pred.get("expected"));
-    let eq = |a: &Value, b: &Value| {
-        matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if a.is_number() && b.is_number() && (x - y).abs() < f64::EPSILON)
-            || a == b
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PredicateError {
+    InvalidDefinition,
+    MissingStateKey,
+    NonNumericState,
+}
+
+impl PredicateError {
+    fn code(self) -> &'static str {
+        match self {
+            Self::InvalidDefinition => "E_WORKFLOW_PREDICATE_INVALID",
+            Self::MissingStateKey => "E_WORKFLOW_PREDICATE_STATE_MISSING",
+            Self::NonNumericState => "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::InvalidDefinition => "Invalid workflow predicate",
+            Self::MissingStateKey => "Required workflow state key is missing",
+            Self::NonNumericState => "Workflow state value must be a finite number",
+        }
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    matches!(
+        (a.as_f64(), b.as_f64()),
+        (Some(x), Some(y))
+            if a.is_number()
+                && b.is_number()
+                && x.is_finite()
+                && y.is_finite()
+                && (x - y).abs() < f64::EPSILON
+    ) || a == b
+}
+
+fn eval_pred(state: &Map<String, Value>, pred: &Value) -> Result<bool, PredicateError> {
+    req_pred(Some(pred)).map_err(|_| PredicateError::InvalidDefinition)?;
+    let key = jstr(pred, "stateKey");
+    let actual = state.get(key);
+    let expected = pred.get("expected");
+    let required = || actual.ok_or(PredicateError::MissingStateKey);
+    let numbers = || {
+        let a = required()?
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or(PredicateError::NonNumericState)?;
+        let e = expected
+            .and_then(finite_number)
+            .ok_or(PredicateError::InvalidDefinition)?;
+        Ok::<(f64, f64), PredicateError>((a, e))
     };
-    let nf = |v: Option<&Value>| v.and_then(Value::as_f64);
     match jstr(pred, "op") {
-        "exists" => act.is_some_and(|v| !v.is_null()),
-        "non_empty" => {
-            matches!(act, Some(Value::String(s)) if !s.trim().is_empty())
-                || matches!(act, Some(Value::Array(a)) if !a.is_empty())
-                || matches!(act, Some(Value::Object(m)) if !m.is_empty())
+        "equals" => {
+            let e = expected.ok_or(PredicateError::InvalidDefinition)?;
+            Ok(values_equal(required()?, e))
         }
-        "equals" => act.is_some_and(|a| exp.is_some_and(|e| eq(a, e))),
         "not_equals" => {
-            !matches!((act, exp), (None, None))
-                && !matches!((act, exp), (Some(a), Some(e)) if eq(a, e))
+            let e = expected.ok_or(PredicateError::InvalidDefinition)?;
+            Ok(!values_equal(required()?, e))
         }
-        "gt" => nf(act).zip(nf(exp)).is_some_and(|(a, e)| a > e),
-        "gte" => nf(act).zip(nf(exp)).is_some_and(|(a, e)| a >= e),
-        "lt" => nf(act).zip(nf(exp)).is_some_and(|(a, e)| a < e),
-        "lte" => nf(act).zip(nf(exp)).is_some_and(|(a, e)| a <= e),
-        _ => false,
+        "gt" => {
+            let (a, e) = numbers()?;
+            Ok(a > e)
+        }
+        "gte" => {
+            let (a, e) = numbers()?;
+            Ok(a >= e)
+        }
+        "lt" => {
+            let (a, e) = numbers()?;
+            Ok(a < e)
+        }
+        "lte" => {
+            let (a, e) = numbers()?;
+            Ok(a <= e)
+        }
+        "exists" => Ok(actual.is_some_and(|v| !v.is_null())),
+        "non_empty" => Ok(
+            matches!(actual, Some(Value::String(s)) if !s.trim().is_empty())
+                || matches!(actual, Some(Value::Array(a)) if !a.is_empty())
+                || matches!(actual, Some(Value::Object(m)) if !m.is_empty()),
+        ),
+        _ => Err(PredicateError::InvalidDefinition),
     }
 }
 
@@ -1007,47 +1125,60 @@ fn execute_steps(
             return Ok((RunState::load(c, rid)?.0, Some(pending), None));
         }
         let (mut next_i, mut skip) = (rs.cur + 1, 0usize);
+        let mut predicate_error = None;
         let res: Result<Value, (String, &'static str)> = match kind {
             "delegate_af" => Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU")),
-            "check" => {
-                let ok = eval_pred(&rs.state, &step["predicate"]);
-                if let Some(k) = &okey {
-                    rs.state.insert(k.clone(), Value::Bool(ok));
-                }
-                if ok {
-                    Ok(json!({ "passed": true }))
-                } else {
-                    Err(sf("E_WORKFLOW_CHECK_FAILED"))
-                }
-            }
-            "decide_rule" => {
-                let m = eval_pred(&rs.state, &step["predicate"]);
-                let tgt = step[if m { "thenNextIndex" } else { "elseNextIndex" }]
-                    .as_u64()
-                    .unwrap_or(0) as usize;
-                match () {
-                    () if tgt <= rs.cur || tgt > steps.len() => {
-                        Err(sf("E_WORKFLOW_STEP_OUT_OF_RANGE"))
+            "check" => match eval_pred(&rs.state, &step["predicate"]) {
+                Ok(ok) => {
+                    if let Some(k) = &okey {
+                        rs.state.insert(k.clone(), Value::Bool(ok));
                     }
-                    () if steps[rs.cur + 1..tgt]
-                        .iter()
-                        .any(|s| jstr(s, "kind") == "check") =>
-                    {
-                        Err(sf("E_WORKFLOW_CANNOT_SKIP_CHECK"))
-                    }
-                    () if steps[rs.cur + 1..tgt]
-                        .iter()
-                        .any(|s| jstr(s, "kind") == "delegate_af") =>
-                    {
-                        Err(sf("E_WORKFLOW_CANNOT_SKIP_DELEGATE"))
-                    }
-                    _ => {
-                        skip = tgt - rs.cur - 1;
-                        next_i = tgt;
-                        Ok(json!({ "matched": m, "nextStepIndex": next_i, "skippedCount": skip }))
+                    if ok {
+                        Ok(json!({ "passed": true }))
+                    } else {
+                        Err(sf("E_WORKFLOW_CHECK_FAILED"))
                     }
                 }
-            }
+                Err(e) => {
+                    predicate_error = Some(e);
+                    Err(sf(e.code()))
+                }
+            },
+            "decide_rule" => match eval_pred(&rs.state, &step["predicate"]) {
+                Err(e) => {
+                    predicate_error = Some(e);
+                    Err(sf(e.code()))
+                }
+                Ok(m) => {
+                    let tgt = step[if m { "thenNextIndex" } else { "elseNextIndex" }]
+                        .as_u64()
+                        .unwrap_or(0) as usize;
+                    match () {
+                        () if tgt <= rs.cur || tgt > steps.len() => {
+                            Err(sf("E_WORKFLOW_STEP_OUT_OF_RANGE"))
+                        }
+                        () if steps[rs.cur + 1..tgt]
+                            .iter()
+                            .any(|s| jstr(s, "kind") == "check") =>
+                        {
+                            Err(sf("E_WORKFLOW_CANNOT_SKIP_CHECK"))
+                        }
+                        () if steps[rs.cur + 1..tgt]
+                            .iter()
+                            .any(|s| jstr(s, "kind") == "delegate_af") =>
+                        {
+                            Err(sf("E_WORKFLOW_CANNOT_SKIP_DELEGATE"))
+                        }
+                        _ => {
+                            skip = tgt - rs.cur - 1;
+                            next_i = tgt;
+                            Ok(
+                                json!({ "matched": m, "nextStepIndex": next_i, "skippedCount": skip }),
+                            )
+                        }
+                    }
+                }
+            },
             "tabular_query" => match execute_tabular_query(step, &rs.state) {
                 Ok((full, sum)) => {
                     if let Some(k) = &okey {
@@ -1068,14 +1199,13 @@ fn execute_steps(
         let mut out_v = match res {
             Ok(v) => v,
             Err((code, err_st)) => {
-                rs.rec(
-                    c,
-                    rs.cur,
-                    kind,
-                    "failed",
-                    &json!({ "stepName": sname, "errorCode": code }),
-                    (0, now, now),
-                )?;
+                let mut out = json!({ "stepName": sname, "errorCode": code });
+                if let Some(e) = predicate_error {
+                    out["message"] = json!(e.message());
+                    out["stateKey"] = json!(jstr(&step["predicate"], "stateKey"));
+                    out["op"] = json!(jstr(&step["predicate"], "op"));
+                }
+                rs.rec(c, rs.cur, kind, "failed", &out, (0, now, now))?;
                 rs.save(c, err_st, rs.comp, rs.cur, now)?;
                 return Ok((RunState::load(c, rid)?.0, None, Some(code)));
             }
@@ -1269,6 +1399,16 @@ impl DeskDb {
     pub fn get_bot_workflow_definition(&self, bot_id: &str, wf_id: &str) -> Result<Value, DbError> {
         self.with_conn(|c| get_def_json(c, &bot_info(c, bot_id)?.0, wf_id))
     }
+    pub fn get_validated_bot_workflow_definition(
+        &self,
+        bot_id: &str,
+        wf_id: &str,
+    ) -> Result<Value, DbError> {
+        self.with_conn(|c| {
+            let (bid, _) = bot_info(c, bot_id)?;
+            Ok(load_validated_def_on_conn(c, &bid, wf_id)?.0)
+        })
+    }
     pub fn create_bot_workflow_definition(
         &self,
         bot_id: &str,
@@ -1317,19 +1457,35 @@ impl DeskDb {
         bot_id: &str,
         wf_id: &str,
     ) -> Result<Value, DbError> {
-        self.with_conn(|c| {
-            let (bid, _) = bot_info(c, bot_id)?;
-            let steps = get_def_json(c, &bid, wf_id)?["definition"]["steps"].as_array().cloned().unwrap_or_default();
-            let (mut planned, mut approvals) = (Vec::with_capacity(steps.len()), Vec::new());
-            for (idx, step) in steps.iter().enumerate() {
-                let (k, req) = (jstr(step, "kind"), matches!(jstr(step, "kind"), "ask_owner" | "review" | "delegate_af"));
-                let lbl = opt_str(step.get("approvalLabel"), "approvalLabel", 200, true).ok().flatten().filter(|s| !s.is_empty()).or_else(|| match k { "ask_owner" | "review" => Some("승인/거절 필요".into()), "delegate_af" => Some("코딩 위임 실행 승인".into()), _ => None });
-                let e = json!({ "stepIndex": idx, "stepName": jstr(step, "stepName"), "kind": k, "requiresApproval": req, "approvalLabel": lbl });
-                if req { approvals.push(e.clone()); }
-                planned.push(e);
+        let def = self.get_validated_bot_workflow_definition(bot_id, wf_id)?;
+        let bid = jstr(&def, "botId");
+        let steps = def["definition"]["steps"]
+            .as_array()
+            .ok_or_else(|| bd("steps array required"))?;
+        let (mut planned, mut approvals) = (Vec::with_capacity(steps.len()), Vec::new());
+        for (idx, step) in steps.iter().enumerate() {
+            let (k, req) = (
+                jstr(step, "kind"),
+                matches!(jstr(step, "kind"), "ask_owner" | "review" | "delegate_af"),
+            );
+            let lbl = opt_str(step.get("approvalLabel"), "approvalLabel", 200, true)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .or_else(|| match k {
+                    "ask_owner" | "review" => Some("승인/거절 필요".into()),
+                    "delegate_af" => Some("코딩 위임 실행 승인".into()),
+                    _ => None,
+                });
+            let e = json!({ "stepIndex": idx, "stepName": jstr(step, "stepName"), "kind": k, "requiresApproval": req, "approvalLabel": lbl });
+            if req {
+                approvals.push(e.clone());
             }
-            Ok(json!({ "dryRun": true, "workflowId": wf_id, "botId": bid, "stepsPlanned": planned, "wouldRequireApproval": approvals }))
-        })
+            planned.push(e);
+        }
+        Ok(
+            json!({ "dryRun": true, "workflowId": wf_id, "botId": bid, "stepsPlanned": planned, "wouldRequireApproval": approvals }),
+        )
     }
 
     pub fn start_bot_workflow_run(
@@ -1381,10 +1537,10 @@ impl DeskDb {
             check_estop(tx)?;
             let (bid, bot_ep) = bot_info(tx, bot_id)?;
             let ep = effective_policy_epoch(tx, bot_ep)?;
-            let def = get_def_json(tx, &bid, wf_id)?;
-            let steps = def["definition"]["steps"].as_array().cloned().unwrap_or_default();
-            if steps.iter().any(|s|s["kind"]=="connector_read") {return Err(br("Use the authorized workflow read route")); }
-            if steps.is_empty() { return Err(bd("workflow has no steps")); }
+            let (def, steps) = load_validated_def_on_conn(tx, &bid, wf_id)?;
+            if steps.iter().any(|s| s["kind"] == "connector_read") {
+                return Err(br("Use the authorized workflow read route"));
+            }
             if taint == 0 && ceil > 1 && steps.iter().any(|s| jstr(s, "kind") == "delegate_af") {
                 return Err(delegate_af_unavailable());
             }
@@ -3357,6 +3513,975 @@ mod handoff_guard_tests {
             fail_code.as_deref(),
             Some("E_WORKFLOW_CANNOT_SKIP_DELEGATE")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn predicate_authoring_matrix_is_strict() {
+        let ops = [
+            "equals",
+            "not_equals",
+            "gt",
+            "gte",
+            "lt",
+            "lte",
+            "exists",
+            "non_empty",
+        ];
+        let expected_cases: [(&str, Option<Value>); 7] = [
+            ("absent", None),
+            ("null", Some(Value::Null)),
+            ("number", Some(json!(0))),
+            ("string", Some(json!("0"))),
+            ("bool", Some(json!(false))),
+            ("array", Some(json!([]))),
+            ("object", Some(json!({}))),
+        ];
+        let mut valid_count = 0usize;
+        let mut rejected_count = 0usize;
+        for op in ops {
+            for (label, exp) in &expected_cases {
+                let mut pred = json!({ "stateKey": "k", "op": op });
+                if let Some(val) = exp {
+                    pred["expected"] = val.clone();
+                }
+                let expected_ok = match op {
+                    "equals" | "not_equals" => exp.is_some(),
+                    "gt" | "gte" | "lt" | "lte" => *label == "number",
+                    "exists" | "non_empty" => exp.is_none(),
+                    _ => false,
+                };
+                let res = req_pred(Some(&pred));
+                if expected_ok {
+                    assert!(res.is_ok(), "op={op} expected={label} err={res:?}");
+                    valid_count += 1;
+                } else {
+                    assert!(
+                        matches!(
+                            res,
+                            Err(DbError::InvalidInput {
+                                code: "invalid_workflow_definition",
+                                ..
+                            })
+                        ),
+                        "op={op} expected={label} res={res:?}"
+                    );
+                    rejected_count += 1;
+                }
+                pred["expecetd"] = json!(1);
+                let typo_res = req_pred(Some(&pred));
+                assert!(
+                    matches!(
+                        typo_res,
+                        Err(DbError::InvalidInput {
+                            code: "invalid_workflow_definition",
+                            ..
+                        })
+                    ),
+                    "op={op} expected={label} typo must fail: {typo_res:?}"
+                );
+                rejected_count += 1;
+            }
+        }
+        assert_eq!(valid_count, 18);
+        assert_eq!(rejected_count, 94);
+    }
+
+    #[test]
+    fn predicate_rejects_structural_and_unknown_key_errors() {
+        let too_long = "k".repeat(129);
+        let invalid_cases = vec![
+            None,
+            Some(json!(null)),
+            Some(json!("k")),
+            Some(json!([])),
+            Some(json!({ "op": "exists" })),
+            Some(json!({ "stateKey": "", "op": "exists" })),
+            Some(json!({ "stateKey": "   ", "op": "exists" })),
+            Some(json!({ "stateKey": too_long, "op": "exists" })),
+            Some(json!({ "stateKey": 123, "op": "exists" })),
+            Some(json!({ "stateKey": "k" })),
+            Some(json!({ "stateKey": "k", "op": 1 })),
+            Some(json!({ "stateKey": "k", "op": "contains", "expected": "a" })),
+            Some(json!({ "stateKey": "k", "op": "equals", "expecetd": null })),
+            Some(json!({ "stateKey": "k", "op": "equals", "expected": null, "extra": 1 })),
+            Some(json!({ "stateKey": "k", "op": "not_equals", "expected": "x", "expecetd": "x" })),
+        ];
+        for case in invalid_cases {
+            let res = req_pred(case.as_ref());
+            assert!(
+                matches!(
+                    res,
+                    Err(DbError::InvalidInput {
+                        code: "invalid_workflow_definition",
+                        ..
+                    })
+                ),
+                "case={case:?} res={res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn predicate_equality_distinguishes_missing_and_null() {
+        let empty = Map::new();
+        let mut with_null = Map::new();
+        with_null.insert("k".into(), Value::Null);
+        let mut with_x = Map::new();
+        with_x.insert("k".into(), json!("x"));
+
+        assert_eq!(
+            eval_pred(
+                &with_null,
+                &json!({ "stateKey": "k", "op": "equals", "expected": null })
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            eval_pred(
+                &with_x,
+                &json!({ "stateKey": "k", "op": "not_equals", "expected": null })
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            eval_pred(
+                &with_null,
+                &json!({ "stateKey": "k", "op": "not_equals", "expected": null })
+            ),
+            Ok(false)
+        );
+        for op in ["equals", "not_equals"] {
+            for exp in [json!(null), json!("x")] {
+                assert_eq!(
+                    eval_pred(
+                        &empty,
+                        &json!({ "stateKey": "k", "op": op, "expected": exp })
+                    ),
+                    Err(PredicateError::MissingStateKey)
+                );
+            }
+            assert_eq!(
+                eval_pred(&with_x, &json!({ "stateKey": "k", "op": op })),
+                Err(PredicateError::InvalidDefinition)
+            );
+            assert_eq!(
+                eval_pred(&empty, &json!({ "stateKey": "k", "op": op })),
+                Err(PredicateError::InvalidDefinition)
+            );
+        }
+        assert_eq!(
+            eval_pred(
+                &with_x,
+                &json!({ "stateKey": "k", "op": "exists", "expected": null })
+            ),
+            Err(PredicateError::InvalidDefinition)
+        );
+    }
+
+    #[test]
+    fn predicate_equality_preserves_json_values_and_numeric_epsilon() {
+        let distinct = [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!(""),
+            json!([]),
+            json!({}),
+        ];
+        for (i, a) in distinct.iter().enumerate() {
+            for (j, b) in distinct.iter().enumerate() {
+                let mut state = Map::new();
+                state.insert("k".into(), a.clone());
+                assert_eq!(
+                    eval_pred(
+                        &state,
+                        &json!({ "stateKey": "k", "op": "equals", "expected": b })
+                    ),
+                    Ok(i == j),
+                    "a={a:?} b={b:?}"
+                );
+                assert_eq!(
+                    eval_pred(
+                        &state,
+                        &json!({ "stateKey": "k", "op": "not_equals", "expected": b })
+                    ),
+                    Ok(i != j),
+                    "a={a:?} b={b:?}"
+                );
+            }
+        }
+        let mut s_int = Map::new();
+        s_int.insert("k".into(), json!(1));
+        assert_eq!(
+            eval_pred(
+                &s_int,
+                &json!({ "stateKey": "k", "op": "equals", "expected": 1.0 })
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            eval_pred(
+                &s_int,
+                &json!({ "stateKey": "k", "op": "not_equals", "expected": 1.0 })
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            eval_pred(
+                &s_int,
+                &json!({ "stateKey": "k", "op": "equals", "expected": 1.0 + f64::EPSILON / 2.0 })
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            eval_pred(
+                &s_int,
+                &json!({ "stateKey": "k", "op": "equals", "expected": 2 })
+            ),
+            Ok(false)
+        );
+        let mut s_zero = Map::new();
+        s_zero.insert("k".into(), json!(0));
+        assert_eq!(
+            eval_pred(
+                &s_zero,
+                &json!({ "stateKey": "k", "op": "equals", "expected": -0.0 })
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn predicate_numeric_comparisons_require_numbers() {
+        let num_cases = [
+            (-1, [false, false, true, true]),
+            (0, [false, true, false, true]),
+            (1, [true, true, false, false]),
+        ];
+        let ops = ["gt", "gte", "lt", "lte"];
+        for (actual, expected_results) in num_cases {
+            let mut state = Map::new();
+            state.insert("k".into(), json!(actual));
+            for (op, expected) in ops.iter().zip(expected_results) {
+                assert_eq!(
+                    eval_pred(&state, &json!({ "stateKey": "k", "op": op, "expected": 0 })),
+                    Ok(expected),
+                    "op={op} actual={actual}"
+                );
+            }
+        }
+        let empty = Map::new();
+        for op in ops {
+            assert_eq!(
+                eval_pred(&empty, &json!({ "stateKey": "k", "op": op, "expected": 0 })),
+                Err(PredicateError::MissingStateKey)
+            );
+            for bad in [
+                json!(null),
+                json!("0"),
+                json!("1"),
+                json!(false),
+                json!(true),
+                json!([]),
+                json!({}),
+            ] {
+                let mut state = Map::new();
+                state.insert("k".into(), bad.clone());
+                assert_eq!(
+                    eval_pred(&state, &json!({ "stateKey": "k", "op": op, "expected": 0 })),
+                    Err(PredicateError::NonNumericState),
+                    "op={op} bad={bad:?}"
+                );
+                let mut num_state = Map::new();
+                num_state.insert("k".into(), json!(1));
+                assert_eq!(
+                    eval_pred(
+                        &num_state,
+                        &json!({ "stateKey": "k", "op": op, "expected": bad })
+                    ),
+                    Err(PredicateError::InvalidDefinition),
+                    "op={op} bad_expected={bad:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn predicate_unary_operators_preserve_existing_semantics() {
+        let cases: [(Option<Value>, bool, bool); 11] = [
+            (None, false, false),
+            (Some(Value::Null), false, false),
+            (Some(json!(false)), true, false),
+            (Some(json!(true)), true, false),
+            (Some(json!(0)), true, false),
+            (Some(json!("")), true, false),
+            (Some(json!("   ")), true, false),
+            (Some(json!([])), true, false),
+            (Some(json!({})), true, false),
+            (Some(json!("x")), true, true),
+            (Some(json!([0])), true, true),
+        ];
+        for (actual, exp_exists, exp_non_empty) in cases {
+            let mut state = Map::new();
+            if let Some(v) = &actual {
+                state.insert("k".into(), v.clone());
+            }
+            assert_eq!(
+                eval_pred(&state, &json!({ "stateKey": "k", "op": "exists" })),
+                Ok(exp_exists),
+                "exists actual={actual:?}"
+            );
+            assert_eq!(
+                eval_pred(&state, &json!({ "stateKey": "k", "op": "non_empty" })),
+                Ok(exp_non_empty),
+                "non_empty actual={actual:?}"
+            );
+        }
+        let mut obj_state = Map::new();
+        obj_state.insert("k".into(), json!({ "a": 0 }));
+        assert_eq!(
+            eval_pred(&obj_state, &json!({ "stateKey": "k", "op": "non_empty" })),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn predicate_runtime_matrix_matches_model() {
+        let actuals: [Option<Value>; 14] = [
+            None,
+            Some(Value::Null),
+            Some(json!(-1)),
+            Some(json!(0)),
+            Some(json!(1)),
+            Some(json!("x")),
+            Some(json!(" ")),
+            Some(json!(false)),
+            Some(json!(true)),
+            Some(json!("")),
+            Some(json!([])),
+            Some(json!({})),
+            Some(json!([0])),
+            Some(json!({ "k": 0 })),
+        ];
+        let eq_expected = [
+            json!(null),
+            json!(0),
+            json!("x"),
+            json!(false),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!(true),
+            json!([0]),
+            json!({ "k": 0 }),
+        ];
+        let mut preds = Vec::new();
+        for op in ["equals", "not_equals"] {
+            for e in &eq_expected {
+                preds.push(json!({ "stateKey": "k", "op": op, "expected": e }));
+            }
+        }
+        for op in ["gt", "gte", "lt", "lte"] {
+            preds.push(json!({ "stateKey": "k", "op": op, "expected": 0 }));
+        }
+        for op in ["exists", "non_empty"] {
+            preds.push(json!({ "stateKey": "k", "op": op }));
+        }
+        let mut total = 0usize;
+        let mut input_errors = 0usize;
+        for pred in &preds {
+            let op = jstr(pred, "op");
+            for actual in &actuals {
+                let mut state = Map::new();
+                if let Some(v) = actual {
+                    state.insert("k".into(), v.clone());
+                }
+                let got = eval_pred(&state, pred);
+                let expected = match op {
+                    "equals" | "not_equals" => match actual {
+                        None => Err(PredicateError::MissingStateKey),
+                        Some(a) => {
+                            let eq = a == &pred["expected"];
+                            Ok(if op == "equals" { eq } else { !eq })
+                        }
+                    },
+                    "gt" | "gte" | "lt" | "lte" => match actual {
+                        None => Err(PredicateError::MissingStateKey),
+                        Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+                            None => Err(PredicateError::NonNumericState),
+                            Some(n) => Ok(match op {
+                                "gt" => n > 0.0,
+                                "gte" => n >= 0.0,
+                                "lt" => n < 0.0,
+                                _ => n <= 0.0,
+                            }),
+                        },
+                    },
+                    "exists" => Ok(actual.as_ref().is_some_and(|v| !v.is_null())),
+                    "non_empty" => Ok(matches!(
+                        actual,
+                        Some(Value::String(s)) if !s.trim().is_empty()
+                    ) || matches!(actual, Some(Value::Array(a)) if !a.is_empty())
+                        || matches!(actual, Some(Value::Object(m)) if !m.is_empty())),
+                    _ => unreachable!(),
+                };
+                assert_eq!(got, expected, "pred={pred:?} actual={actual:?}");
+                total += 1;
+                if got.is_err() {
+                    input_errors += 1;
+                }
+            }
+        }
+        assert_eq!(total * 2, 728);
+        assert_eq!(input_errors * 2, 128);
+    }
+
+    #[test]
+    fn predicate_invalid_check_never_writes_output() {
+        let (root, db) = open_test_db("invalid-check");
+        seed_bot_only(&db, "m15-chk-bot");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("m15-chk-bot")
+            .join("workspace")
+            .join("after-check.txt");
+        db.create_bot_workflow_definition(
+            "m15-chk-bot",
+            &json!({
+                "workflowId": "m15-chk-ne",
+                "name": "Check Missing",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "guard",
+                        "kind": "check",
+                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
+                        "outputKey": "chk_out"
+                    },
+                    {
+                        "stepName": "write",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": "after-check.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    }
+                ]
+            }),
+        )
+        .expect("create wf");
+        let res = db
+            .start_bot_workflow_run(
+                "m15-chk-bot",
+                "m15-chk-ne",
+                &json!({
+                    "workflowRunId": "m15-chk-run-missing",
+                    "initialState": { "chk_out": "keep-me", "payload": "NO" }
+                }),
+            )
+            .expect("start run");
+        assert_eq!(res["workflowRun"]["status"], "FAILED");
+        assert_eq!(res["workflowRun"]["completedSteps"], 0);
+        assert_eq!(res["workflowRun"]["currentStepIndex"], 0);
+        assert_eq!(
+            res["outcome"]["failureCode"],
+            "E_WORKFLOW_PREDICATE_STATE_MISSING"
+        );
+        let state: Value =
+            serde_json::from_str(res["workflowRun"]["stateJson"].as_str().expect("stateJson"))
+                .expect("parse state");
+        assert_eq!(state["chk_out"], "keep-me");
+        assert!(!effect_file.exists());
+        let steps = db
+            .list_workflow_steps("m15-chk-run-missing")
+            .expect("steps");
+        assert_eq!(steps["steps"][0]["status"], "failed");
+        assert_eq!(
+            steps["steps"][0]["output"]["errorCode"],
+            "E_WORKFLOW_PREDICATE_STATE_MISSING"
+        );
+        assert_eq!(steps["steps"][0]["output"]["stateKey"], "k");
+        assert_eq!(steps["steps"][0]["output"]["op"], "not_equals");
+        assert!(steps["steps"][0]["output"]["message"].is_string());
+
+        let res_false = db
+            .start_bot_workflow_run(
+                "m15-chk-bot",
+                "m15-chk-ne",
+                &json!({
+                    "workflowRunId": "m15-chk-run-false",
+                    "initialState": { "k": null, "chk_out": "keep-me", "payload": "NO" }
+                }),
+            )
+            .expect("start false run");
+        assert_eq!(res_false["workflowRun"]["status"], "FAILED");
+        assert_eq!(
+            res_false["outcome"]["failureCode"],
+            "E_WORKFLOW_CHECK_FAILED"
+        );
+        let false_state: Value = serde_json::from_str(
+            res_false["workflowRun"]["stateJson"]
+                .as_str()
+                .expect("stateJson"),
+        )
+        .expect("parse state");
+        assert_eq!(false_state["chk_out"], false);
+        assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn predicate_invalid_decide_never_takes_else_and_false_takes_else() {
+        let (root, db) = open_test_db("invalid-decide");
+        seed_bot_only(&db, "m15-dec-bot");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("m15-dec-bot")
+            .join("workspace")
+            .join("else.txt");
+        db.create_bot_workflow_definition(
+            "m15-dec-bot",
+            &json!({
+                "workflowId": "m15-dec-num",
+                "name": "Decide Numeric",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "branch",
+                        "kind": "decide_rule",
+                        "predicate": { "stateKey": "score", "op": "gt", "expected": 0 },
+                        "thenNextIndex": 2,
+                        "elseNextIndex": 1
+                    },
+                    {
+                        "stepName": "write-else",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": "else.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "stepName": "done",
+                        "kind": "ask_owner",
+                        "question": "Done?",
+                        "outputKey": "ans"
+                    }
+                ]
+            }),
+        )
+        .expect("create wf");
+
+        for (rid, init, expected_code) in [
+            (
+                "m15-dec-missing",
+                json!({ "payload": "NO" }),
+                "E_WORKFLOW_PREDICATE_STATE_MISSING",
+            ),
+            (
+                "m15-dec-string",
+                json!({ "score": "secret-123", "payload": "NO" }),
+                "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER",
+            ),
+        ] {
+            let started = db
+                .start_bot_workflow_run(
+                    "m15-dec-bot",
+                    "m15-dec-num",
+                    &json!({ "workflowRunId": rid, "initialState": init }),
+                )
+                .expect("start invalid decide");
+            assert_eq!(started["workflowRun"]["status"], "FAILED");
+            assert_eq!(started["workflowRun"]["completedSteps"], 0);
+            assert_eq!(started["workflowRun"]["currentStepIndex"], 0);
+            assert_eq!(started["outcome"]["failureCode"], expected_code);
+            assert!(started["outcome"].get("pendingHandoff").is_none());
+            assert!(!effect_file.exists());
+            let steps = db.list_workflow_steps(rid).expect("steps");
+            assert_eq!(steps["steps"].as_array().expect("arr").len(), 1);
+            assert_eq!(steps["steps"][0]["status"], "failed");
+            assert_eq!(steps["steps"][0]["output"]["errorCode"], expected_code);
+            let out_str = serde_json::to_string(&steps["steps"][0]["output"]).expect("json");
+            assert!(!out_str.contains("secret-123"));
+            let handoff_cnt: i64 = db
+                .with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM workflow_handoffs WHERE workflow_run_id=?1",
+                        [rid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("count handoffs");
+            assert_eq!(handoff_cnt, 0);
+        }
+
+        let false_run = db
+            .start_bot_workflow_run(
+                "m15-dec-bot",
+                "m15-dec-num",
+                &json!({
+                    "workflowRunId": "m15-dec-false",
+                    "initialState": { "score": -1, "payload": "ELSE_WRITTEN" }
+                }),
+            )
+            .expect("start false decide");
+        assert_eq!(false_run["workflowRun"]["status"], "WAITING_HANDOFF");
+        assert_eq!(
+            fs::read_to_string(&effect_file).expect("else file"),
+            "ELSE_WRITTEN"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_predicate_rejected_before_dry_run_start_patch_and_resume() {
+        let (root, db) = open_test_db("legacy-pred");
+        seed_bot_only(&db, "m15-leg-bot");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("m15-leg-bot")
+            .join("workspace")
+            .join("legacy.txt");
+        db.create_bot_workflow_definition(
+            "m15-leg-bot",
+            &json!({
+                "workflowId": "m15-leg-wf",
+                "name": "Legacy Flow",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "gate",
+                        "kind": "ask_owner",
+                        "question": "Approve?",
+                        "outputKey": "ans"
+                    },
+                    {
+                        "stepName": "branch",
+                        "kind": "decide_rule",
+                        "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
+                        "thenNextIndex": 3,
+                        "elseNextIndex": 2
+                    },
+                    {
+                        "stepName": "write",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": "legacy.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "stepName": "done",
+                        "kind": "ask_owner",
+                        "question": "Done?",
+                        "outputKey": "done_ans"
+                    }
+                ]
+            }),
+        )
+        .expect("create wf");
+        let started = db
+            .start_bot_workflow_run(
+                "m15-leg-bot",
+                "m15-leg-wf",
+                &json!({
+                    "workflowRunId": "m15-leg-run",
+                    "initialState": { "k": null, "payload": "NO" }
+                }),
+            )
+            .expect("start wf");
+        let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid")
+            .to_string();
+        let seq_before = started["workflowRun"]["stateSeq"].as_i64().expect("seq");
+
+        let mut legacy_def = db
+            .get_bot_workflow_definition("m15-leg-bot", "m15-leg-wf")
+            .expect("get def")["definition"]
+            .clone();
+        legacy_def["steps"][1]["predicate"]
+            .as_object_mut()
+            .expect("pred obj")
+            .remove("expected");
+        let legacy_json = serde_json::to_string(&legacy_def).expect("json");
+        let legacy_sha = sha256_lower_hex(legacy_json.as_bytes());
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_definitions SET definition_sha256=?1,definition_json=?2 WHERE workflow_id='m15-leg-wf'",
+                params![legacy_sha, legacy_json],
+            )?;
+            c.execute(
+                "UPDATE workflow_runs SET definition_sha256=?1 WHERE workflow_run_id='m15-leg-run'",
+                [&legacy_sha],
+            )?;
+            Ok(())
+        })
+        .expect("inject legacy missing expected");
+
+        assert!(matches!(
+            db.get_validated_bot_workflow_definition("m15-leg-bot", "m15-leg-wf"),
+            Err(DbError::InvalidInput {
+                code: "invalid_workflow_definition",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.dry_run_bot_workflow_definition("m15-leg-bot", "m15-leg-wf"),
+            Err(DbError::InvalidInput {
+                code: "invalid_workflow_definition",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.start_bot_workflow_run(
+                "m15-leg-bot",
+                "m15-leg-wf",
+                &json!({
+                    "workflowRunId": "m15-leg-new-run",
+                    "initialState": { "k": null, "payload": "NO" }
+                })
+            ),
+            Err(DbError::InvalidInput {
+                code: "invalid_workflow_definition",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.update_bot_workflow_definition(
+                "m15-leg-bot",
+                "m15-leg-wf",
+                &json!({ "name": "Renamed Only" })
+            ),
+            Err(DbError::InvalidInput {
+                code: "invalid_workflow_definition",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.complete_workflow_handoff_and_advance(
+                "m15-leg-run",
+                &hid,
+                &json!({ "approved": true })
+            ),
+            Err(DbError::InvalidInput {
+                code: "invalid_workflow_definition",
+                ..
+            })
+        ));
+        let (h_state, r_status, r_seq): (String, String, i64) = db
+            .with_conn(|c| {
+                let hs: String = c.query_row(
+                    "SELECT state FROM workflow_handoffs WHERE handoff_id=?1",
+                    [&hid],
+                    |r| r.get(0),
+                )?;
+                let (rs, sq): (String, i64) = c.query_row(
+                    "SELECT status,state_seq FROM workflow_runs WHERE workflow_run_id='m15-leg-run'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok((hs, rs, sq))
+            })
+            .expect("verify unchanged");
+        assert_eq!(h_state, "dispatched");
+        assert_eq!(r_status, "WAITING_HANDOFF");
+        assert_eq!(r_seq, seq_before);
+        assert!(!effect_file.exists());
+
+        let repaired = db
+            .update_bot_workflow_definition(
+                "m15-leg-bot",
+                "m15-leg-wf",
+                &json!({
+                    "steps": [
+                        {
+                            "stepName": "gate",
+                            "kind": "ask_owner",
+                            "question": "Approve?",
+                            "outputKey": "ans"
+                        },
+                        {
+                            "stepName": "branch",
+                            "kind": "decide_rule",
+                            "predicate": { "stateKey": "k", "op": "not_equals", "expected": null },
+                            "thenNextIndex": 3,
+                            "elseNextIndex": 2
+                        },
+                        {
+                            "stepName": "write",
+                            "kind": "file",
+                            "mode": "write",
+                            "relPath": "legacy.txt",
+                            "contentFromStateKey": "payload",
+                            "outputKey": "wrote"
+                        },
+                        {
+                            "stepName": "done",
+                            "kind": "ask_owner",
+                            "question": "Done?",
+                            "outputKey": "done_ans"
+                        }
+                    ]
+                }),
+            )
+            .expect("repair legacy workflow");
+        assert_eq!(repaired["version"], 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn predicate_error_after_approval_fails_only_next_step() {
+        let (root, db) = open_test_db("post-approval-pred-err");
+        seed_bot_only(&db, "m15-pa-bot");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("m15-pa-bot")
+            .join("workspace")
+            .join("pa.txt");
+        db.create_bot_workflow_definition(
+            "m15-pa-bot",
+            &json!({
+                "workflowId": "m15-pa-wf",
+                "name": "Post Approval",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "gate",
+                        "kind": "ask_owner",
+                        "question": "Approve?",
+                        "outputKey": "ans"
+                    },
+                    {
+                        "stepName": "branch",
+                        "kind": "decide_rule",
+                        "predicate": { "stateKey": "missing_key", "op": "not_equals", "expected": null },
+                        "thenNextIndex": 3,
+                        "elseNextIndex": 2
+                    },
+                    {
+                        "stepName": "write",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": "pa.txt",
+                        "contentFromStateKey": "payload",
+                        "outputKey": "wrote"
+                    },
+                    {
+                        "stepName": "done",
+                        "kind": "ask_owner",
+                        "question": "Done?",
+                        "outputKey": "done_ans"
+                    }
+                ]
+            }),
+        )
+        .expect("create wf");
+        let started = db
+            .start_bot_workflow_run(
+                "m15-pa-bot",
+                "m15-pa-wf",
+                &json!({
+                    "workflowRunId": "m15-pa-run",
+                    "initialState": { "payload": "NO" }
+                }),
+            )
+            .expect("start wf");
+        let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid")
+            .to_string();
+        let res = db
+            .complete_workflow_handoff_and_advance("m15-pa-run", &hid, &json!({ "approved": true }))
+            .expect("resume");
+        assert_eq!(res["workflowRun"]["status"], "FAILED");
+        assert_eq!(res["workflowRun"]["completedSteps"], 1);
+        assert_eq!(res["workflowRun"]["currentStepIndex"], 1);
+        let h_state: String = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT state FROM workflow_handoffs WHERE handoff_id=?1",
+                    [&hid],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("handoff state");
+        assert_eq!(h_state, "consumed");
+        let steps = res["steps"].as_array().expect("steps");
+        assert_eq!(steps[0]["status"], "waiting_handoff");
+        assert_eq!(steps[1]["status"], "succeeded");
+        assert_eq!(steps[2]["status"], "failed");
+        assert_eq!(
+            steps[2]["output"]["errorCode"],
+            "E_WORKFLOW_PREDICATE_STATE_MISSING"
+        );
+        assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_or_mismatched_definition_rejected_by_strict_loaders() {
+        let (root, db) = open_test_db("corrupt-def");
+        seed_bot_only(&db, "m15-cor-bot");
+        db.create_bot_workflow_definition(
+            "m15-cor-bot",
+            &json!({
+                "workflowId": "m15-cor-wf",
+                "name": "Valid",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "ok",
+                        "kind": "check",
+                        "predicate": { "stateKey": "k", "op": "exists" }
+                    }
+                ]
+            }),
+        )
+        .expect("create wf");
+        let wrong_sha = sha256_lower_hex(b"wrong");
+        let missing_steps = "{}";
+        let missing_steps_sha = sha256_lower_hex(missing_steps.as_bytes());
+        let bad_steps = r#"{"steps":"not-array"}"#;
+        let bad_steps_sha = sha256_lower_hex(bad_steps.as_bytes());
+        let mut cases = vec![(None, wrong_sha)];
+        cases.push((Some(missing_steps), missing_steps_sha));
+        cases.push((Some(bad_steps), bad_steps_sha));
+        for (raw_opt, sha) in cases {
+            db.with_conn(|c| {
+                if let Some(raw) = raw_opt {
+                    c.execute(
+                        "UPDATE workflow_definitions SET definition_json=?1,definition_sha256=?2 WHERE workflow_id='m15-cor-wf'",
+                        params![raw, sha],
+                    )?;
+                } else {
+                    c.execute(
+                        "UPDATE workflow_definitions SET definition_sha256=?1 WHERE workflow_id='m15-cor-wf'",
+                        [&sha],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("update def");
+            for res in [
+                db.get_validated_bot_workflow_definition("m15-cor-bot", "m15-cor-wf"),
+                db.dry_run_bot_workflow_definition("m15-cor-bot", "m15-cor-wf"),
+                db.start_bot_workflow_run("m15-cor-bot", "m15-cor-wf", &json!({})),
+            ] {
+                assert!(matches!(
+                    res,
+                    Err(DbError::InvalidInput {
+                        code: "invalid_workflow_definition",
+                        ..
+                    })
+                ));
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }
