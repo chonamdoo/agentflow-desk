@@ -814,6 +814,26 @@ impl SessionQuestionDraftStore {
         self.inline_errors.insert(flight_key, error_message);
     }
 
+    pub(crate) fn clear_request_draft(&mut self, session_id: &str, request_id: &str) {
+        self.drafts
+            .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
+        self.custom_input_focus.retain(|(k, _), _| {
+            !(k.session_id == session_id && k.request_id == request_id)
+        });
+        self.control_focus.borrow_mut().retain(|ck, _| {
+            let k = ck.draft_key();
+            !(k.session_id == session_id && k.request_id == request_id)
+        });
+        self.body_scroll
+            .borrow_mut()
+            .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
+        self.last_revealed_focus
+            .borrow_mut()
+            .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
+        self.inline_errors
+            .retain(|(sid, req_id), _| !(sid == session_id && req_id == request_id));
+    }
+
     pub fn finish_respond(
         &mut self,
         session_id: &str,
@@ -827,42 +847,13 @@ impl SessionQuestionDraftStore {
             .remove(&flight_key);
         match result {
             Ok(receipt) => {
-                self.inline_errors.remove(&flight_key);
-                self.drafts
-                    .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
-                self.custom_input_focus.retain(|(k, _), _| {
-                    !(k.session_id == session_id && k.request_id == request_id)
-                });
-                self.control_focus.borrow_mut().retain(|ck, _| {
-                    let k = ck.draft_key();
-                    !(k.session_id == session_id && k.request_id == request_id)
-                });
-                self.body_scroll
-                    .borrow_mut()
-                    .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
-                self.last_revealed_focus
-                    .borrow_mut()
-                    .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
+                self.clear_request_draft(session_id, request_id);
                 self.status_notice = Some(format_question_receipt_notice(receipt));
             }
             Err(err) => {
                 self.status_notice = None;
                 if err.is_already_settled || err.is_not_found {
-                    self.drafts
-                        .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
-                    self.custom_input_focus.retain(|(k, _), _| {
-                        !(k.session_id == session_id && k.request_id == request_id)
-                    });
-                    self.control_focus.borrow_mut().retain(|ck, _| {
-                        let k = ck.draft_key();
-                        !(k.session_id == session_id && k.request_id == request_id)
-                    });
-                    self.body_scroll
-                        .borrow_mut()
-                        .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
-                    self.last_revealed_focus
-                        .borrow_mut()
-                        .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
+                    self.clear_request_draft(session_id, request_id);
                 }
                 self.inline_errors.insert(flight_key, err.message.clone());
             }

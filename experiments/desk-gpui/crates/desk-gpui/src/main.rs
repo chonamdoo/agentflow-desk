@@ -24963,6 +24963,9 @@ fn reconcile_swarm_decision_answer(
     keep_locked_until_refresh: bool,
     result: &Result<(), crate::backend::SwarmDecisionAnswerError>,
 ) {
+    if !belongs_to_active_project {
+        return;
+    }
     let pair = (run_id.to_string(), action_key.to_string());
     in_flight_pairs
         .lock()
@@ -24976,17 +24979,17 @@ fn reconcile_swarm_decision_answer(
                     .filter(|meta| !(meta.session_id == run_id && meta.request_id == action_key))
                     .collect();
                 drafts.retain_open(&remaining);
+            } else {
+                drafts.clear_request_draft(run_id, action_key);
             }
-            if belongs_to_active_project {
-                if keep_locked_until_refresh {
-                    in_flight_pairs
-                        .lock()
-                        .expect("swarm_decision_in_flight")
-                        .insert(pair);
-                }
-                drafts.status_notice =
-                    Some("답변이 전송되었습니다. 최신 상태를 확인하는 중입니다.".to_string());
+            if keep_locked_until_refresh {
+                in_flight_pairs
+                    .lock()
+                    .expect("swarm_decision_in_flight")
+                    .insert(pair);
             }
+            drafts.status_notice =
+                Some("답변이 전송되었습니다. 최신 상태를 확인하는 중입니다.".to_string());
         }
         Err(err) if err.is_stale => {
             if let Some(open_metas) = open_metas {
@@ -24995,15 +24998,13 @@ fn reconcile_swarm_decision_answer(
                     .filter(|meta| !(meta.session_id == run_id && meta.request_id == action_key))
                     .collect();
                 drafts.retain_open(&remaining);
+            } else {
+                drafts.clear_request_draft(run_id, action_key);
             }
-            if belongs_to_active_project {
-                drafts.abort_in_flight(run_id, action_key, err.message.clone());
-            }
+            drafts.abort_in_flight(run_id, action_key, err.message.clone());
         }
         Err(err) => {
-            if belongs_to_active_project {
-                drafts.abort_in_flight(run_id, action_key, err.message.clone());
-            }
+            drafts.abort_in_flight(run_id, action_key, err.message.clone());
             if let Some(open_metas) = open_metas {
                 let open_refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
                     open_metas.iter().collect();
@@ -30224,6 +30225,180 @@ mod tests {
         );
         assert_eq!(drafts.status_notice, saved_notice);
         assert!(drafts.inline_error("run-foreign", "act-foreign").is_none());
+    }
+
+    #[test]
+    fn reconcile_swarm_decision_answer_with_no_open_metas_clears_only_settled_target_and_keeps_pending_lock() {
+        let prompt = desk_protocol::UserQuestionPrompt {
+            id: "decision".to_string(),
+            header: Some("설정".to_string()),
+            question: "직접 답변을 입력해 주세요.".to_string(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_free_text: true,
+        };
+        let meta_primary = crate::session_question_card::SessionQuestionMeta {
+            inbox_id: "af:proj-1:card-1:question:0".to_string(),
+            session_id: "run-1".to_string(),
+            request_id: "act-1".to_string(),
+            item_id: "act-1".to_string(),
+            title: "설정 변경".to_string(),
+            body: "직접 답변을 입력해 주세요.".to_string(),
+            questions: vec![prompt.clone()],
+        };
+        let meta_second = crate::session_question_card::SessionQuestionMeta {
+            inbox_id: "af:proj-1:card-1:question:1".to_string(),
+            session_id: "run-2".to_string(),
+            request_id: "act-2".to_string(),
+            item_id: "act-2".to_string(),
+            title: "추가 설정".to_string(),
+            body: "직접 답변을 입력해 주세요.".to_string(),
+            questions: vec![prompt.clone()],
+        };
+        let meta_unrelated = crate::session_question_card::SessionQuestionMeta {
+            inbox_id: "af:proj-1:card-2:question:0".to_string(),
+            session_id: "run-3".to_string(),
+            request_id: "act-3".to_string(),
+            item_id: "act-3".to_string(),
+            title: "다른 설정".to_string(),
+            body: "직접 답변을 입력해 주세요.".to_string(),
+            questions: vec![prompt],
+        };
+
+        let shared = Arc::new(Mutex::new(HashSet::new()));
+        let mut drafts =
+            crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
+                shared.clone(),
+            );
+        let k1 = meta_primary.draft_key();
+        let k2 = meta_second.draft_key();
+        let k3 = meta_unrelated.draft_key();
+        let primary_origin = crate::session_question_card::QuestionCardOrigin::SwarmDecision {
+            expected_run_id: Some(meta_primary.session_id.clone()),
+            transcript_item: None,
+        };
+        let second_origin = crate::session_question_card::QuestionCardOrigin::SwarmDecision {
+            expected_run_id: Some(meta_second.session_id.clone()),
+            transcript_item: None,
+        };
+
+        drafts.set_custom_text(&k1, &meta_primary.questions[0], "첫번째 답변".to_string());
+        drafts.set_custom_text(&k2, &meta_second.questions[0], "두번째 답변".to_string());
+        drafts.set_custom_text(&k3, &meta_unrelated.questions[0], "유지될 답변".to_string());
+
+        let _ = drafts
+            .begin_submit_for_origin(&meta_primary, &primary_origin, false)
+            .expect("submit retryable");
+        reconcile_swarm_decision_answer(
+            &mut drafts,
+            &shared,
+            true,
+            None,
+            (
+                meta_primary.session_id.as_str(),
+                meta_primary.request_id.as_str(),
+            ),
+            true,
+            &Err(crate::backend::SwarmDecisionAnswerError::plain("transient")),
+        );
+        assert!(!drafts.is_in_flight(&meta_primary.session_id, &meta_primary.request_id));
+        assert_eq!(
+            drafts.inline_error(&meta_primary.session_id, &meta_primary.request_id),
+            Some("transient")
+        );
+        assert_eq!(
+            drafts
+                .draft_for(&k1)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("첫번째 답변")
+        );
+        assert_eq!(
+            drafts
+                .draft_for(&k3)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("유지될 답변")
+        );
+
+        let _ = drafts
+            .begin_submit_for_origin(&meta_primary, &primary_origin, false)
+            .expect("retry stale");
+        reconcile_swarm_decision_answer(
+            &mut drafts,
+            &shared,
+            true,
+            None,
+            (
+                meta_primary.session_id.as_str(),
+                meta_primary.request_id.as_str(),
+            ),
+            true,
+            &Err(crate::backend::SwarmDecisionAnswerError {
+                message: "stale".to_string(),
+                should_refresh: true,
+                is_stale: true,
+            }),
+        );
+        assert!(!drafts.is_in_flight(&meta_primary.session_id, &meta_primary.request_id));
+        assert!(drafts.draft_for(&k1).is_none());
+        assert_eq!(
+            drafts.inline_error(&meta_primary.session_id, &meta_primary.request_id),
+            Some("stale")
+        );
+        assert_eq!(
+            drafts
+                .draft_for(&k2)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("두번째 답변")
+        );
+        assert_eq!(
+            drafts
+                .draft_for(&k3)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("유지될 답변")
+        );
+
+        let _ = drafts
+            .begin_submit_for_origin(&meta_second, &second_origin, false)
+            .expect("submit accepted");
+        reconcile_swarm_decision_answer(
+            &mut drafts,
+            &shared,
+            true,
+            None,
+            (
+                meta_second.session_id.as_str(),
+                meta_second.request_id.as_str(),
+            ),
+            true,
+            &Ok(()),
+        );
+        assert!(drafts.draft_for(&k2).is_none());
+        assert!(drafts.is_in_flight(&meta_second.session_id, &meta_second.request_id));
+        assert!(
+            shared
+                .lock()
+                .expect("swarm_decision_in_flight")
+                .contains(&(meta_second.session_id.clone(), meta_second.request_id.clone()))
+        );
+        assert!(drafts.status_notice.is_some());
+        assert_eq!(
+            drafts
+                .begin_submit_for_origin(&meta_second, &second_origin, false)
+                .err()
+                .as_deref(),
+            Some("이미 응답을 저장하는 중입니다.")
+        );
+        assert_eq!(
+            drafts
+                .draft_for(&k3)
+                .and_then(|d| d.per_question.get("decision"))
+                .map(|entry| entry.custom_text.as_str()),
+            Some("유지될 답변")
+        );
     }
 
     #[test]

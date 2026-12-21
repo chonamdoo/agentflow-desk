@@ -4439,7 +4439,7 @@ async fn run_swarm_third_task_question_journey(
         .try_send(BackendMsg::SwarmBatchRealtime(realtime_event))
         .expect("deliver SwarmBatchRealtime on ui_tx");
 
-    wait_for_ui(
+    wait_for_ui_with_diag(
         cx,
         "same-project SwarmBatchRealtime refresh hydrated while preserving multiline custom draft",
         |cx| {
@@ -4464,6 +4464,44 @@ async fn run_swarm_third_task_question_journey(
                         .is_some()
                 })
                 .unwrap_or(false)
+        },
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    let guard = live_swarm_guard(app);
+                    let visible_states: Vec<String> = app
+                        .swarm_batches_state
+                        .visible_batches()
+                        .iter()
+                        .map(|b| format!("{}:{:?}", b.batch_id, b.state))
+                        .collect();
+                    let linked_custom_key = find_linked_swarm_question_meta(
+                        app,
+                        &plan_q_id,
+                        2,
+                        &custom_action_key,
+                    )
+                    .is_some();
+                    let inbox_open_key = app.swarm_inbox_snapshot.iter().any(|it| {
+                        it.kind == InboxItemKind::Question
+                            && it.status == InboxItemStatus::Open
+                            && SwarmDecision::from_inbox(it)
+                                .is_some_and(|d| d.action_key == custom_action_key)
+                    });
+                    format!(
+                        "prev_epoch={prev_epoch}, curr_epoch={}, is_loading={}, can_mutate={:?}, project_match={}, trusted={}, load_error={:?}, selected={:?}, target={}, visible_states=[{}], linked_custom_key={linked_custom_key}, inbox_open_key={inbox_open_key}, guard={guard:?}",
+                        app.swarm_batches_state.sync_epoch(&ctx.proj_a),
+                        app.swarm_batches_state.is_loading(),
+                        app.swarm_batches_state.can_mutate(guard),
+                        app.swarm_batches_state.active_project_id() == Some(ctx.proj_a.as_str()),
+                        app.swarm_batches_state.has_trusted_batch_snapshot(),
+                        app.swarm_batches_state.load_error(),
+                        app.swarm_batches_state.selected_batch_id(),
+                        plan_q_id,
+                        visible_states.join(", "),
+                    )
+                })
+                .unwrap_or_else(|_| "read_ok=false".to_string())
         },
     )
     .await;
@@ -5339,6 +5377,308 @@ async fn run_swarm_third_task_question_journey(
         }),
         "forged startMeta.af_run question req-forged-af-run must remain open and untouched"
     );
+
+    let completed_cards_a = json!([
+        {
+            "key": obsolete_card_key,
+            "origin": obsolete_card_key,
+            "title": "이전 시도 확인",
+            "provider": "claude",
+            "host": "host-1",
+            "request_id": "req-af-obsolete-attempt",
+            "run": ctx.prev_run_s2,
+            "card_state": "NEEDS_YOU"
+        }
+    ]);
+    let completed_runs_a = json!([
+        {
+            "run": ctx.prev_run_s1,
+            "desired": "done",
+            "card_state": "done",
+            "waiting": { "kind": "none" },
+            "provider": "claude",
+            "model_observed": "claude-sonnet-4-5",
+            "worktree": prev_run_s1_wt
+        },
+        {
+            "run": ctx.prev_run_s2,
+            "desired": "paused",
+            "card_state": "NEEDS_YOU",
+            "provider": "claude",
+            "model_observed": "claude-sonnet-4-5",
+            "worktree": prev_run_s2_wt,
+            "waiting": { "kind": "human", "since": 1_797_811_350 },
+            "actions": [make_choice_decision_action(
+                "이전 시도 확인",
+                "폐기된 시도의 설정을 유지할까요?",
+                obsolete_decision_id,
+                &prev_run_s2_wt,
+                &ctx.prev_run_s2,
+                &[("유지", "keep"), ("변경", "change")],
+            )]
+        },
+        {
+            "run": ctx.prev_retried_run_id,
+            "desired": "live",
+            "card_state": "running",
+            "waiting": { "kind": "none" },
+            "provider": "claude",
+            "model_observed": "claude-sonnet-4-5",
+            "worktree": prev_retried_wt
+        },
+        {
+            "run": ctx.prev_run_s3,
+            "desired": "aborted",
+            "card_state": "aborted",
+            "waiting": { "kind": "none" },
+            "provider": "claude",
+            "model_observed": "claude-sonnet-4-5",
+            "worktree": prev_run_s3_wt
+        },
+        {
+            "run": q_run_s1,
+            "desired": "done",
+            "card_state": "done",
+            "waiting": { "kind": "none" },
+            "provider": "claude",
+            "model_observed": "claude-sonnet-4-5",
+            "worktree": q_run_s1_wt
+        },
+        {
+            "run": q_run_s2,
+            "desired": "done",
+            "card_state": "done",
+            "waiting": { "kind": "none" },
+            "provider": "claude",
+            "model_observed": "claude-sonnet-4-5",
+            "worktree": q_run_s2_wt
+        },
+        {
+            "run": q_run_s3,
+            "desired": "done",
+            "card_state": "done",
+            "waiting": { "kind": "none" },
+            "provider": "claude",
+            "model_observed": "claude-sonnet-4-5",
+            "worktree": q_run_s3_wt
+        }
+    ]);
+    let completed_cards_b = json!([
+        {
+            "key": proj_b_card_key,
+            "origin": proj_b_card_key,
+            "title": "프로젝트 B 설정",
+            "provider": "claude",
+            "host": "host-1",
+            "request_id": "req-af-proj-b-other",
+            "run": proj_b_run_id,
+            "card_state": "NEEDS_YOU"
+        }
+    ]);
+    let completed_runs_b = json!([
+        {
+            "run": proj_b_run_id,
+            "desired": "paused",
+            "card_state": "NEEDS_YOU",
+            "provider": "claude",
+            "model_observed": "claude-sonnet-4-5",
+            "worktree": proj_b_run_wt,
+            "waiting": { "kind": "human", "since": 1_797_811_410 },
+            "actions": [make_choice_decision_action(
+                "프로젝트 B 설정",
+                "프로젝트 B 구성을 유지할까요?",
+                proj_b_decision_id,
+                &proj_b_run_wt,
+                proj_b_run_id,
+                &[("유지", "keep"), ("변경", "change")],
+            )]
+        }
+    ]);
+    write_board_state_with_projects(
+        &ctx.board_file,
+        &ctx.board_seq_file,
+        &ctx.server_data_dir,
+        &[
+            BoardProjectFixture {
+                id: &ctx.proj_a,
+                repo_dir: &ctx.repo_a,
+                cards: completed_cards_a,
+                runs: completed_runs_a,
+            },
+            BoardProjectFixture {
+                id: &ctx.proj_b,
+                repo_dir: &ctx.repo_b,
+                cards: completed_cards_b,
+                runs: completed_runs_b,
+            },
+        ],
+    );
+
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            let (pid, project_gen, epoch) = app
+                .swarm_batches_state
+                .begin_refresh_active()
+                .expect("begin refresh for completed plan_q_id");
+            app.backend.load_swarm_batches(pid, project_gen, epoch);
+            cx.notify();
+        })
+        .expect("refresh swarm batches for completed plan_q_id");
+
+    wait_for_ui_with_diag(
+        cx,
+        "plan_q_id transitioned to Completed on DeskApp from real server",
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    app.swarm_batches_state.active_project_id() == Some(ctx.proj_a.as_str())
+                        && !app.swarm_batches_state.is_loading()
+                        && app.swarm_batches_state.load_error().is_none()
+                        && app.swarm_batches_state.selected_batch_id()
+                            == Some(plan_q_id.as_str())
+                        && app.swarm_batches_state.visible_batches().iter().any(|b| {
+                            b.batch_id == plan_q_id && b.state == SwarmBatchState::Completed
+                        })
+                })
+                .unwrap_or(false)
+        },
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    let summary: Vec<String> = app
+                        .swarm_batches_state
+                        .visible_batches()
+                        .iter()
+                        .map(|b| format_batch_diagnostics(b))
+                        .collect();
+                    format!(
+                        "active_project={:?}, selected={:?}, loading={}, load_error={:?}, visible=[{}]",
+                        app.swarm_batches_state.active_project_id(),
+                        app.swarm_batches_state.selected_batch_id(),
+                        app.swarm_batches_state.is_loading(),
+                        app.swarm_batches_state.load_error(),
+                        summary.join(" | "),
+                    )
+                })
+                .unwrap_or_else(|_| "read_ok=false".to_string())
+        },
+    )
+    .await;
+
+    ctx.any_win
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+        })
+        .expect("draw DeskApp with Completed plan_q_id");
+
+    ctx.app_entity
+        .read_with(cx, |app, _| {
+            let visible = app.swarm_batches_state.visible_batches();
+            let completed_batch = visible
+                .iter()
+                .copied()
+                .find(|b| b.batch_id == plan_q_id)
+                .expect("completed plan_q_id visible on DeskApp");
+            assert_eq!(
+                completed_batch.state,
+                SwarmBatchState::Completed,
+                "completed batch state mismatch: {}",
+                format_batch_diagnostics(completed_batch)
+            );
+            assert_eq!(completed_batch.slices.len(), 3);
+            assert_eq!(
+                completed_batch.slices[0].trimmed_af_run_id(),
+                Some(q_run_s1.as_str())
+            );
+            assert_eq!(
+                completed_batch.slices[1].trimmed_af_run_id(),
+                Some(q_run_s2.as_str())
+            );
+            assert_eq!(
+                completed_batch.slices[2].trimmed_af_run_id(),
+                Some(q_run_s3.as_str())
+            );
+            for slice in &completed_batch.slices {
+                assert_eq!(slice.status, SwarmBatchSliceStatus::Done);
+                assert_eq!(slice.included_in_integration, Some(true));
+                assert!(!slice.retryable);
+            }
+            let integration = completed_batch
+                .integration
+                .as_ref()
+                .expect("completed batch integration payload");
+            assert!(integration.ready);
+            assert!(!integration.completion_withheld);
+            let expected_included: BTreeSet<&str> = completed_batch
+                .slices
+                .iter()
+                .map(|s| s.slice_id.as_str())
+                .collect();
+            let actual_included: BTreeSet<&str> = integration
+                .included_slice_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(actual_included, expected_included);
+            assert!(integration.excluded_cancelled_slice_ids.is_empty());
+            assert!(integration.running_slice_ids.is_empty());
+            assert!(integration.failed_slice_ids.is_empty());
+            assert!(integration.unknown_slice_ids.is_empty());
+            if let Some(scope) = completed_batch.scope.as_ref() {
+                assert!(!scope.completion_withheld);
+                assert!(scope.conflicts.is_empty());
+                assert!(scope.scope_drift.is_empty());
+                assert!(scope.degraded.is_none());
+            }
+
+            let guard = live_swarm_guard(app);
+            let presentations = app
+                .swarm_batches_state
+                .present_visible_batches(&app.swarm_inbox_snapshot, guard);
+            let completed_pres = presentations
+                .iter()
+                .find(|p| p.batch_id == plan_q_id)
+                .expect("completed plan_q_id presentation on DeskApp");
+            assert_eq!(completed_pres.state, SwarmBatchState::Completed);
+            assert!(completed_pres.integration_ready);
+            assert_eq!(completed_pres.title, "묶음 통합 준비 완료");
+            assert_eq!(completed_pres.badge.glyph, "✓");
+            assert_eq!(completed_pres.badge.label, "통합 가능");
+            assert_eq!(completed_pres.integration_label, "통합 가능");
+            assert!(completed_pres.completion_withheld_reason.is_none());
+            assert!(!completed_pres.is_proposed);
+            assert!(!completed_pres.can_approve);
+            assert!(!completed_pres.can_reject);
+            assert!(completed_pres.bulk_retry_refs.is_empty());
+            assert!(completed_pres.selected_retry_refs.is_empty());
+            assert_eq!(completed_pres.excluded_cancelled_count, 0);
+            assert_eq!(completed_pres.unknown_count, 0);
+            assert_eq!(completed_pres.slices.len(), 3);
+            for slice in &completed_pres.slices {
+                assert_eq!(slice.badge.glyph, "✓");
+                assert_eq!(slice.badge.label, "완료");
+                assert_ne!(slice.badge.label, completed_pres.badge.label);
+                assert_ne!(slice.badge.label, completed_pres.integration_label);
+                assert!(!slice.waiting_for_answer);
+                assert!(!slice.retryable);
+                assert!(slice.linked_questions.is_empty());
+            }
+            assert!(presentations.iter().any(|p| {
+                p.batch_id != plan_q_id
+                    && p.state == SwarmBatchState::Active
+                    && !p.integration_ready
+            }));
+            assert!(
+                app.swarm_batches_state
+                    .selected_decisions(&app.swarm_inbox_snapshot)
+                    .is_empty()
+            );
+        })
+        .expect(
+            "verify Completed plan_q_id integration readiness and per-run vs batch labels on DeskApp",
+        );
+    assert_eq!(read_log_lines(&ctx.start_log).len(), 7);
+    assert_eq!(read_act_records(&ctx.act_log).len(), 6);
 }
 
 pub fn run() {
@@ -7211,7 +7551,7 @@ pub fn run() {
                     drop(guard.take());
                 }
                 println!(
-                    "pm_batch_real_server_journey: PASSED reject_zero_starts=true approve_once=true producer_question=true selective_retry=true stale_project_discard=true desk_app_pm_panel=true swarm_question_keep=true swarm_question_change=true swarm_question_custom=true swarm_question_multi=true unlinked_controls_preserved=true af_run_forgery_rejected=true"
+                    "pm_batch_real_server_journey: PASSED reject_zero_starts=true approve_once=true producer_question=true selective_retry=true stale_project_discard=true desk_app_pm_panel=true swarm_question_keep=true swarm_question_change=true swarm_question_custom=true swarm_question_multi=true unlinked_controls_preserved=true af_run_forgery_rejected=true batch_completed=true"
                 );
                 cx.update(|cx| cx.quit()).ok();
                 std::process::exit(0);
