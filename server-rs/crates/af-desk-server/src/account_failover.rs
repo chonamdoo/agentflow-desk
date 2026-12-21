@@ -851,31 +851,6 @@ pub fn plan_model_downgrade_on_db(
     }
 }
 
-pub fn plan_session_failover_on_db(
-    db: &DeskDb,
-    data_dir: &Path,
-    provider: &str,
-    failed_account_id: Option<&str>,
-    failed_account_auth_generation: Option<i64>,
-    resets_at: Option<&str>,
-    session_id: &str,
-    attempted: &[String],
-) -> SessionFailoverPlan {
-    plan_session_failover_on_db_with_scope(
-        db,
-        &SessionFailoverPlanInput {
-            data_dir,
-            provider,
-            failed_account_id,
-            failed_account_auth_generation,
-            resets_at,
-            session_id,
-            attempted,
-            scope: &RateLimitScope::AccountWide,
-        },
-    )
-}
-
 pub fn plan_session_failover_on_db_with_scope(
     db: &DeskDb,
     input: &SessionFailoverPlanInput<'_>,

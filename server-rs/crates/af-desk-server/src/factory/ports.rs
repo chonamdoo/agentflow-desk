@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use af_factory_core::{
-    AbortCause, BoardRunCheck, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef,
-    LocalDay, PrObs, PrRef, RunDesired, Timestamp, WaitingKind,
+    AbortCause, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef, LocalDay, PrRef,
+    RunDesired, Timestamp, WaitingKind,
 };
+#[cfg(test)]
+use af_factory_core::{BoardRunCheck, PrObs};
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -202,7 +204,8 @@ pub struct PrSnapshot {
 }
 
 impl PrSnapshot {
-    pub fn to_pr_obs(&self) -> PrObs {
+    #[cfg(test)]
+    pub(crate) fn to_pr_obs(&self) -> PrObs {
         PrObs {
             head_sha: self.head_sha.clone(),
             closed: matches!(self.state, PrState::Closed),
@@ -319,7 +322,8 @@ impl BoardRunObservation {
         }
     }
 
-    pub fn to_board_run_check(&self) -> BoardRunCheck {
+    #[cfg(test)]
+    pub(crate) fn to_board_run_check(&self) -> BoardRunCheck {
         match self {
             Self::NotFound => BoardRunCheck::observed(None),
             Self::Known(obs) => BoardRunCheck::observed(Some(obs.clone())),

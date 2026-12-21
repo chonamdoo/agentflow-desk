@@ -220,6 +220,7 @@ impl GhCli {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_bin(bin_path: PathBuf) -> Self {
         Self {
             bin_override: Some(bin_path),
@@ -231,7 +232,8 @@ impl GhCli {
         }
     }
 
-    pub fn with_env(
+    #[cfg(test)]
+    pub(crate) fn with_env(
         test_gh_bin: Option<String>,
         path_env: Option<String>,
         system_dirs: Vec<PathBuf>,

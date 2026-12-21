@@ -305,6 +305,7 @@ fn resolve_optional_path(cli: Option<PathBuf>, env_var: &str) -> Option<PathBuf>
         .map(PathBuf::from)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_lock_home(
     cli_lock_home: Option<PathBuf>,
     env_lock_home: Option<&str>,
@@ -792,6 +793,7 @@ fn lock_home_ends_with_default_ts_dir(path: &Path) -> bool {
     false
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_lock_home_for_mode(
     cli_lock_home: Option<PathBuf>,
     env_lock_home: Option<&str>,

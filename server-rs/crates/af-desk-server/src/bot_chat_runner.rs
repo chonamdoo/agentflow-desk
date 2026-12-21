@@ -42,13 +42,15 @@ use crate::providers::{
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
+#[cfg(any(test, feature = "test-support"))]
+use crate::session_runner::{CliInvocation, CliTurnInvocationInput};
 use crate::session_runner::{
-    CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
-    FileEvidenceSink, InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile,
-    TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
-    compute_static_prefix_sha256, emit_turn_progress, extract_claude_or_agy_tool_events,
-    format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
-    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, InvocationTrace,
+    ParsedCliOutput, ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsagePersistenceTarget,
+    UsageSnapshotSink, classify_cli_turn_error, compute_static_prefix_sha256, emit_turn_progress,
+    extract_claude_or_agy_tool_events, format_conversation_handoff, format_utc_date_instruction,
+    merge_activity_events, persist_usage_snapshot, push_activity_event,
+    resolve_agy_env_for_session,
 };
 use crate::turn_files::FileEvidence;
 use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd, classify_executed_cwd};
@@ -2720,6 +2722,7 @@ impl Drop for BotCliTurn {
 }
 
 /// Builds a bot pass CLI invocation, failing fast when the provider is unsupported.
+#[cfg(any(test, feature = "test-support"))]
 pub fn try_build_bot_pass_invocation(
     input: &CliTurnInvocationInput<'_>,
 ) -> Result<CliInvocation, ProviderError> {
@@ -2795,11 +2798,13 @@ pub fn try_build_bot_pass_invocation(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn build_bot_pass_invocation_with_input(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
     try_build_bot_pass_invocation(input).unwrap_or_else(|err| panic!("{err}"))
 }
 
 /// Builds a bot pass CLI invocation enforcing the given read-only `ToolProfile` and bot isolation flags.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_bot_pass_invocation(
     provider: &str,
     prompt: &str,
@@ -8072,6 +8077,7 @@ async fn persist_terminal_failure_with_retries(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn run_bot_turn_with_semaphore(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,

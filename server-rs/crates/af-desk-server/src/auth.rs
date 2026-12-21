@@ -353,6 +353,7 @@ pub struct AuthVerifiers<'a> {
     pub attach_cookie: Option<AttachCookieVerifier<'a>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn authorize_request(
     parts: &Parts,
     peer_ip: IpAddr,
@@ -376,43 +377,6 @@ pub fn authorize_request_with_mode(
         has_upstream,
         AuthVerifiers::default(),
         ingress_mode,
-    )
-}
-
-pub fn authorize_request_with_ticket(
-    parts: &Parts,
-    peer_ip: IpAddr,
-    config: &AuthConfig,
-    has_upstream: bool,
-    ticket_verifier: Option<&dyn Fn(&str) -> bool>,
-) -> AuthDecision {
-    authorize_request_with_verifiers(
-        parts,
-        peer_ip,
-        config,
-        has_upstream,
-        AuthVerifiers {
-            ws_ticket: ticket_verifier,
-            cds_bearer: None,
-            attach_cookie: None,
-        },
-    )
-}
-
-pub fn authorize_request_with_verifiers(
-    parts: &Parts,
-    peer_ip: IpAddr,
-    config: &AuthConfig,
-    has_upstream: bool,
-    verifiers: AuthVerifiers<'_>,
-) -> AuthDecision {
-    authorize_request_with_verifiers_and_mode(
-        parts,
-        peer_ip,
-        config,
-        has_upstream,
-        verifiers,
-        &IngressMode::Local,
     )
 }
 
@@ -1626,10 +1590,6 @@ fn is_uri_reserved(byte: u8) -> bool {
 
 pub fn percent_decode(input: &str) -> String {
     decode_percent_bytes(input, true)
-}
-
-pub fn percent_decode_strict(input: &str) -> String {
-    decode_percent_bytes(input, false)
 }
 
 pub(crate) fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {

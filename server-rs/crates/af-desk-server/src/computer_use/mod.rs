@@ -280,6 +280,7 @@ impl ComputerUseManager {
         *guard = helper_bin;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_rpc_timeout(&self, timeout: Duration) {
         let mut guard = self
             .rpc_timeout
@@ -293,7 +294,8 @@ impl ComputerUseManager {
         self.dry_run_os_commands.store(dry_run, Ordering::Release);
     }
 
-    pub fn reset_circuit_breaker(&self) {
+    #[cfg(test)]
+    fn reset_circuit_breaker(&self) {
         let mut guard = self
             .circuit_breaker
             .lock()
@@ -680,7 +682,8 @@ impl ComputerUseManager {
         });
     }
 
-    pub async fn active_helper_count(&self) -> usize {
+    #[cfg(test)]
+    async fn active_helper_count(&self) -> usize {
         self.sessions.lock().await.len()
     }
 

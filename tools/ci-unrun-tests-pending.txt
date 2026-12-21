@@ -46,7 +46,6 @@ server-rs/crates/af-desk-db/tests/self_improvement_redaction.rs
 server-rs/crates/af-desk-db/tests/tool_guardrails_and_computer_scope.rs
 server-rs/crates/af-desk-db/tests/usage_cache_metrics.rs
 server-rs/crates/af-desk-db/tests/usage_initiator_kind.rs
-server-rs/crates/af-desk-server#bin:desk-doctor
 server-rs/crates/af-desk-server#lib
 server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs
 server-rs/crates/af-desk-server/tests/account_failover_session_e2e.rs
@@ -81,7 +80,6 @@ server-rs/crates/af-desk-server/tests/bots_fail_closed.rs
 server-rs/crates/af-desk-server/tests/bots_library_integrity.rs
 server-rs/crates/af-desk-server/tests/browser_core_w14.rs
 server-rs/crates/af-desk-server/tests/browser_live_e2e.rs
-server-rs/crates/af-desk-server/tests/cache_prefix_hygiene.rs
 server-rs/crates/af-desk-server/tests/capability_contract.rs
 server-rs/crates/af-desk-server/tests/channel_pairings_security.rs
 server-rs/crates/af-desk-server/tests/channels_connectors_p3_e2e.rs
@@ -93,7 +91,6 @@ server-rs/crates/af-desk-server/tests/codeden_679_provider_disable.rs
 server-rs/crates/af-desk-server/tests/codeden_684_project_config_http.rs
 server-rs/crates/af-desk-server/tests/combo_e2e_matrix.rs
 server-rs/crates/af-desk-server/tests/dark_factory_integration.rs
-server-rs/crates/af-desk-server/tests/decision_card_hostile_fixtures.rs
 server-rs/crates/af-desk-server/tests/decision_evidence_e2e.rs
 server-rs/crates/af-desk-server/tests/deep_drill_bot_e2e.rs
 server-rs/crates/af-desk-server/tests/derived_sessions_e2e.rs
@@ -104,7 +101,6 @@ server-rs/crates/af-desk-server/tests/external_mcp_installs_e2e.rs
 server-rs/crates/af-desk-server/tests/factory_admit_issue_key.rs
 server-rs/crates/af-desk-server/tests/factory_followups_set_type_e2e.rs
 server-rs/crates/af-desk-server/tests/factory_loop_e2e.rs
-server-rs/crates/af-desk-server/tests/factory_ports_fakes.rs
 server-rs/crates/af-desk-server/tests/fix_rust_agy_codex_audit.rs
 server-rs/crates/af-desk-server/tests/fix_rust_effort_validation.rs
 server-rs/crates/af-desk-server/tests/gap_closure_integration.rs
@@ -161,7 +157,6 @@ server-rs/crates/af-desk-server/tests/ssh_attach_security.rs
 server-rs/crates/af-desk-server/tests/stream_drain_resilience.rs
 server-rs/crates/af-desk-server/tests/tailscale_desired.rs
 server-rs/crates/af-desk-server/tests/tailscale_serve_pairing.rs
-server-rs/crates/af-desk-server/tests/ui_design_skill_e2e.rs
 server-rs/crates/af-desk-server/tests/usage_initiator_kind_journey_e2e.rs
 server-rs/crates/af-desk-server/tests/usage_ledger_e2e.rs
 server-rs/crates/af-desk-server/tests/user_regression_cases.rs

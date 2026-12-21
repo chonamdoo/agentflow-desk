@@ -32,7 +32,6 @@ pub struct AfInvokerPort {
     home_dir: PathBuf,
     state_root_override: Option<PathBuf>,
     publish_credential: Option<Arc<PublishCredentialHandle>>,
-    timeout_override: Option<Duration>,
 }
 
 impl AfInvokerPort {
@@ -41,10 +40,10 @@ impl AfInvokerPort {
             home_dir,
             state_root_override: None,
             publish_credential: None,
-            timeout_override: None,
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_state_root(mut self, state_root: PathBuf) -> Self {
         self.state_root_override = Some(state_root);
         self
@@ -52,11 +51,6 @@ impl AfInvokerPort {
 
     pub fn with_publish_credential(mut self, credential: Arc<PublishCredentialHandle>) -> Self {
         self.publish_credential = Some(credential);
-        self
-    }
-
-    pub fn with_timeout_override(mut self, timeout: Duration) -> Self {
-        self.timeout_override = Some(timeout);
         self
     }
 
@@ -73,7 +67,7 @@ impl AfInvokerPort {
             argv,
             kind,
             human: false,
-            timeout_override: timeout_override.or(self.timeout_override),
+            timeout_override,
             kill_grace_override: None,
             state_root_override: self.state_root_override.as_deref(),
             publish_credential: self.publish_credential.as_deref(),
@@ -111,7 +105,7 @@ impl AfInvokerPort {
         let child = cmd
             .spawn()
             .map_err(|err| PortError::Io(format!("failed to spawn {op_label}: {err}")))?;
-        let timeout = self.timeout_override.unwrap_or(DEFAULT_GIT_DIFF_TIMEOUT);
+        let timeout = DEFAULT_GIT_DIFF_TIMEOUT;
         match tokio::time::timeout(timeout, child.wait_with_output()).await {
             Ok(Ok(out)) => Ok(out),
             Ok(Err(err)) => Err(PortError::Io(format!("{op_label} wait failed: {err}"))),
