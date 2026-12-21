@@ -1485,11 +1485,20 @@ class ProjectSessionViewModel internal constructor(
         val progressId = lastProgressTurnId
         mutableState.value = current.copy(isInterrupting = true, errorMessage = null)
         viewModelScope.launch {
-            val result = repository.interruptSession(sid)
+            val result = try {
+                repository.interruptSession(sid).onFailure { error ->
+                    if (error is CancellationException) throw error
+                }
+            } catch (cancel: CancellationException) {
+                val latest = mutableState.value
+                if (latest.sessionId == sid && generation == interruptGeneration && latest.isInterrupting) {
+                    mutableState.value = latest.copy(isInterrupting = false)
+                }
+                throw cancel
+            }
             val latest = mutableState.value
             if (latest.sessionId != sid || generation != interruptGeneration || !latest.isInterrupting) return@launch
             val error = result.exceptionOrNull()
-            if (error is CancellationException) throw error
             val status = result.getOrNull()
             val inactive = status == "idle" || status == "interrupted" || status == "stopped"
             val sameTurn = progressId == lastProgressTurnId && current.turnStartedAtEpochMs == latest.turnStartedAtEpochMs
