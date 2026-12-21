@@ -40,6 +40,11 @@ export function RunConflictCard({
       <ConflictCard
         conflict={record}
         decideWith={async (decision) => {
+          const current = await client.automations.get(conflict.automationId);
+          await client.automations.validateArgs({
+            projectId,
+            trigger: current.automation.trigger,
+          });
           const res = await client.automations.run(conflict.automationId, {
             projectId,
             conflict: decision,

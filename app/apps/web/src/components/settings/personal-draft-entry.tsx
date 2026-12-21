@@ -23,10 +23,12 @@ export function PersonalDraftEntry({
   owner,
   shown,
   onAccessLost,
+  onDraftCreated,
 }: {
   owner: PersonalAssistContext;
   shown: boolean;
   onAccessLost: () => void;
+  onDraftCreated?: (requestId: string) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -82,6 +84,7 @@ export function PersonalDraftEntry({
       requestId.current = null;
       setInput("");
       setDraft(next);
+      onDraftCreated?.(next.requestId);
     } catch (error) {
       if (run.current !== controller) return;
       if (isPersonalAccessLost(error)) {

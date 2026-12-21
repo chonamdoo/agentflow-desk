@@ -12,6 +12,7 @@ import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { ReviewDialog } from "@/components/thread/review-dialog";
 import { BrandLogo } from "@/components/ui/brand-logo";
 import { Button } from "@/components/ui/button";
+import { DecisionMetricsProvider } from "@/components/ui/decision-metrics-summary";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { useI18n } from "@/lib/i18n";
@@ -92,7 +93,9 @@ export function AppShell() {
       {waiting && !entered ? (
         <InitialConnection />
       ) : (
-        <Workspace remoteDisconnect={remoteDisconnect} />
+        <DecisionMetricsProvider>
+          <Workspace remoteDisconnect={remoteDisconnect} />
+        </DecisionMetricsProvider>
       )}
     </>
   );

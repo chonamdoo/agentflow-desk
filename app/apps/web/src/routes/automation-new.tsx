@@ -16,9 +16,10 @@ import {
 import { ToggleSwitch } from "@/components/automations/form-bits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
 import { automationKeys, runResultText, useAutomationTemplates } from "@/lib/automations";
 import { localTimezone } from "@/lib/cron";
+import { useI18n } from "@/lib/i18n";
 import { useProject, useSnapshotData } from "@/lib/queries";
 import { PageHeader } from "./page-header";
 
@@ -37,6 +38,7 @@ export function NewAutomationPage({
   /** Prefill from this session: its opening message, agent and permissions. */
   sessionId?: string;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -61,6 +63,11 @@ export function NewAutomationPage({
     templateId || sessionId ? null : blankDraft(defaultAutonomy),
   );
   const [enabled, setEnabled] = useState(false);
+  const [precheckError, setPrecheckError] = useState<string | null>(null);
+  const handleDraftChange = (next: AutomationDraft) => {
+    setPrecheckError(null);
+    setDraft(next);
+  };
   useEffect(() => {
     if (draft) return;
     if (sessionId) {
@@ -86,13 +93,25 @@ export function NewAutomationPage({
 
   const create = useMutation({
     mutationFn: async (v: { draft: AutomationDraft; run: boolean }) => {
-      const item = await client.automations.create(toCreateRequest(v.draft, projectId, enabled));
-      const run = v.run
-        ? await client.automations.run(item.automation.id, { projectId }).catch((e: Error) => e)
-        : null;
+      const req = toCreateRequest(v.draft, projectId, enabled);
+      await client.automations.validateArgs(req as Record<string, unknown>);
+      const item = await client.automations.create(req);
+      let run: Awaited<ReturnType<typeof client.automations.run>> | Error | null = null;
+      if (v.run) {
+        try {
+          await client.automations.validateArgs({
+            projectId,
+            trigger: item.automation.trigger,
+          });
+          run = await client.automations.run(item.automation.id, { projectId });
+        } catch (e) {
+          run = e instanceof Error ? e : new Error(String(e));
+        }
+      }
       return { item, run };
     },
     onSuccess: ({ item, run }) => {
+      setPrecheckError(null);
       void queryClient.invalidateQueries({ queryKey: automationKeys.all });
       toast.success(
         `${item.automation.name} saved${item.automation.enabled ? " and on" : ", off"}`,
@@ -109,7 +128,14 @@ export function NewAutomationPage({
         replace: true,
       });
     },
-    onError: (e) => toast.error("Couldn't save", { description: e.message }),
+    onError: (e) => {
+      if (e instanceof ApiRequestError && e.code === "invalid_datetime") {
+        setPrecheckError(t("automations.precheck.invalid"));
+      } else {
+        setPrecheckError(e.message);
+      }
+      toast.error("Couldn't save", { description: e.message });
+    },
   });
 
   if (!project) return null;
@@ -176,12 +202,26 @@ export function NewAutomationPage({
             <>
               <AutomationForm
                 draft={draft}
-                onChange={setDraft}
+                onChange={handleDraftChange}
                 projectTimezone={tz}
                 defaultAutonomy={defaultAutonomy}
                 docKey={`new:${sessionId ? `session:${sessionId}` : (templateId ?? "blank")}`}
                 defaultWorkKey="automation:<name>"
               />
+              {create.isPending && (
+                <p className="text-2xs text-muted-foreground" role="status">
+                  {t("automations.precheck.pending")}
+                </p>
+              )}
+              {precheckError && (
+                <p
+                  className="text-2xs text-[var(--failed)]"
+                  role="alert"
+                  data-testid="automation-precheck-error"
+                >
+                  {precheckError}
+                </p>
+              )}
               {problems.length > 0 && (
                 <p className="text-2xs text-muted-foreground" data-testid="draft-problems">
                   To save: {problems.join(" ")}

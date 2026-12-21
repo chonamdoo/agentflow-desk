@@ -14,16 +14,19 @@ import {
   ExportAutomationsResponse,
   type ImportAutomationsRequest,
   ImportAutomationsResponse,
+  InboxItem,
   type RunAutomationRequest,
   RunAutomationResponse,
   ScheduledRun,
+  Session,
   StarterSetResponse,
   type TriageDecisionRequest,
   TriageDecisionResponse,
+  TriageReport,
   UnskipNextResponse,
   type UpdateAutomationRequest,
 } from "@codeden/contracts";
-import type { z } from "zod";
+import { z } from "zod";
 import type { Fetcher } from "./http";
 import { qs } from "./http-features";
 
@@ -119,6 +122,51 @@ export interface AutomationRunsQuery {
  * project state, runs, the upcoming runs of the Now / Next strip, templates and the starter
  * set, and "Should I take this on?" triage decisions.
  */
+export type AutomationPrecheckInput = Record<string, unknown>;
+
+export const AutomationPrecheckResponseSchema = z.strictObject({
+  ok: z.literal(true),
+});
+export type AutomationPrecheckResponse = z.infer<typeof AutomationPrecheckResponseSchema>;
+
+export const WebTriageReportRequestSchema = TriageReport.extend({
+  projectId: z.string().trim().min(1),
+  title: z.string().optional(),
+  policyAllowStart: z.boolean().optional(),
+}).strict();
+export type WebTriageReport = z.infer<typeof WebTriageReportRequestSchema>;
+
+export const TriageReportWireResultSchema = z.discriminatedUnion("status", [
+  z.strictObject({
+    status: z.literal("recorded"),
+  }),
+  z.strictObject({
+    status: z.literal("inbox"),
+    workKey: z.string(),
+    item: InboxItem,
+    seq: z.number().int(),
+  }),
+  z.strictObject({
+    status: z.literal("already_running"),
+    workKey: z.string(),
+    existing: Session,
+    settledCount: z.number().int().nonnegative(),
+    seq: z.number().int(),
+  }),
+  z.strictObject({
+    status: z.literal("started"),
+    workKey: z.string(),
+    session: Session,
+    start: z.object({
+      status: z.literal("started"),
+      sessionId: z.string(),
+      session: Session,
+    }),
+    seq: z.number().int(),
+  }),
+]);
+export type TriageReportWireResult = z.infer<typeof TriageReportWireResultSchema>;
+
 export interface AutomationsApi {
   list(projectId?: string): Promise<AutomationListResponse>;
   get(automationId: string): Promise<AutomationListItem>;
@@ -153,6 +201,8 @@ export interface AutomationsApi {
   setProjectEnabled(projectId: string, enabled: boolean): Promise<AutomationProjectSettings>;
   acceptTriage(itemId: string, req?: TriageDecisionRequest): Promise<TriageDecisionResponse>;
   declineTriage(itemId: string, req?: TriageDecisionRequest): Promise<TriageDecisionResponse>;
+  validateArgs(input: AutomationPrecheckInput): Promise<AutomationPrecheckResponse>;
+  reportTriage(input: WebTriageReport): Promise<TriageReportWireResult>;
   /** An editable copy (also of file-based automations), off. */
   duplicate(automationId: string, req?: DuplicateAutomationRequest): Promise<AutomationListItem>;
   /** One automation in the Markdown + frontmatter file format. */
@@ -225,6 +275,14 @@ export function httpAutomationsApi(http: Fetcher): AutomationsApi {
     declineTriage: (itemId, req = {}) =>
       post(`/automations/triage/${enc(itemId)}/decline`, req, (v) =>
         TriageDecisionResponse.parse(v),
+      ),
+    validateArgs: (input) =>
+      post("/automations/precheck/validate-args", input, (v) =>
+        AutomationPrecheckResponseSchema.parse(v),
+      ),
+    reportTriage: async (input) =>
+      post("/automations/triage/report", WebTriageReportRequestSchema.parse(input), (v) =>
+        TriageReportWireResultSchema.parse(v),
       ),
     duplicate: (id, req = {}) => post(`${path(id)}/duplicate?format=list`, req, one),
     exportOne: (id) => get(`${path(id)}/export`, (v) => AutomationExport.parse(v)),

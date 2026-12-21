@@ -590,4 +590,19 @@ export const enSettings = {
   "settings.providerKeys.saveError": "Could not save provider API key",
   "settings.providerKeys.keychainUnavailable": "OS keychain is unavailable on this machine.",
   "settings.providerKeys.networkError": "Could not reach the AgentFlow server.",
+  "settings.personalSuggestions.title": "Writing style suggestions",
+  "settings.personalSuggestions.help":
+    "Manage automatic writing style suggestions based on recent drafts.",
+  "settings.personalSuggestions.optIn": "Enable suggestions",
+  "settings.personalSuggestions.dismiss": "Remind me in 7 days",
+  "settings.personalSuggestions.optOut": "Turn off suggestions",
+  "settings.personalSuggestions.expired": "This suggestion has expired",
+  "settings.personalSuggestions.enabled": "Suggestions are active",
+  "settings.personalSuggestions.optedOut": "Suggestions are turned off",
+  "settings.personalSuggestions.cooldown": "Snoozed until {until}",
+  "settings.personalSuggestions.loadFailed": "Couldn't load suggestion settings",
+  "settings.personalSuggestions.retry": "Retry",
+  "settings.personalSuggestions.prompt":
+    "You have {count} completed drafts in the last {days} days. Save your writing style?",
+  "settings.personalSuggestions.feedbackFailed": "Couldn't save your choice",
 } as const;

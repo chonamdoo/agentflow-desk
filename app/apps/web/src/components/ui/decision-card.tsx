@@ -3,6 +3,8 @@ import * as React from "react";
 import { Badge, Chip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DsIcon } from "@/components/ui/ds-icon";
+import { useI18n } from "@/lib/i18n";
+import { useDecisionMetricsContext } from "./decision-metrics-summary";
 
 type Rec = Record<string, unknown>;
 type Dict = Readonly<Record<string, string>>;
@@ -1155,14 +1157,40 @@ export function DecisionCardHeader(p: {
   readonly evidence: CardEvidence;
   readonly optionLabelsById: Labels;
   readonly showProvenance: boolean;
+  readonly onOpenMetrics?: () => void;
 }) {
-  const { evidence, optionLabelsById: labels, showProvenance } = p;
-  if (!showProvenance && !evidence.recommendation && !evidence.triangulation) return null;
+  const { evidence, optionLabelsById: labels, showProvenance, onOpenMetrics } = p;
+  const { t } = useI18n();
+  const metricsCtx = useDecisionMetricsContext();
+  const handleOpenMetrics =
+    onOpenMetrics ??
+    (metricsCtx && !metricsCtx.disabled ? () => metricsCtx.openMetrics() : undefined);
+  if (!showProvenance && !evidence.recommendation && !evidence.triangulation && !handleOpenMetrics)
+    return null;
   const rec = evidence.recommendation;
   const recId = rec ? cleanText(rec.optionId) : "";
   return (
     <>
-      {showProvenance && <p className="m-0 t-3xs text-fg3">{HOST_PROVENANCE_NOTICE}</p>}
+      {(showProvenance || handleOpenMetrics) && (
+        <div className="flex items-center justify-between gap-2">
+          {showProvenance ? (
+            <p className="m-0 t-3xs text-fg3">{HOST_PROVENANCE_NOTICE}</p>
+          ) : (
+            <span />
+          )}
+          {handleOpenMetrics && (
+            <button
+              type="button"
+              data-slot="decision-metrics-trigger"
+              data-testid="decision-metrics-trigger"
+              onClick={handleOpenMetrics}
+              className="shrink-0 rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--s1)] px-2 py-0.5 t-3xs text-fg3 transition-colors hover:text-fg"
+            >
+              {t("decision.metrics.open")}
+            </button>
+          )}
+        </div>
+      )}
       {rec && (
         <div
           data-slot="decision-recommendation"

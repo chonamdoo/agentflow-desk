@@ -23,15 +23,19 @@ import {
   usePersonalView,
 } from "./personal-assist-scope";
 import { PersonalDraftEntry } from "./personal-draft-entry";
+import {
+  PersonalSuggestionsSection,
+  usePersonalSuggestionController,
+} from "./personal-suggestions";
 import { SettingRow } from "./settings-ui";
 
 export function PersonalReplyStyleSettings() {
   usePersonalAssistAccessRecheck();
   const scope = usePersonalAssistScope();
-  return scope ? <PersonalReplySettings key={scope} /> : null;
+  return scope ? <PersonalReplySettings key={scope} scope={scope} /> : null;
 }
 
-function PersonalReplySettings() {
+function PersonalReplySettings({ scope }: { scope: string }) {
   const view = usePersonalView();
   const [confirmed, setConfirmed] = useState<{
     owner: PersonalAssistContext;
@@ -42,20 +46,51 @@ function PersonalReplySettings() {
     (owner: PersonalAssistContext | null) => setConfirmed(owner && { owner, view }),
     [view],
   );
+  const handleAccessLost = useCallback(() => {
+    setConfirmed(null);
+    setAccessCheck((n) => n + 1);
+  }, []);
   return (
     <>
       {view !== null && <PersonalStyleEditor key={`${view}:${accessCheck}`} setOwner={setOwner} />}
       {confirmed && (
-        <PersonalDraftEntry
+        <PersonalConfirmedFeatures
           key={JSON.stringify([confirmed.owner.accountId, confirmed.owner.deviceId])}
           owner={confirmed.owner}
+          scope={scope}
           shown={view !== null && confirmed.view === view}
-          onAccessLost={() => {
-            setConfirmed(null);
-            setAccessCheck((n) => n + 1);
-          }}
+          onAccessLost={handleAccessLost}
         />
       )}
+    </>
+  );
+}
+
+function PersonalConfirmedFeatures({
+  owner,
+  scope,
+  shown,
+  onAccessLost,
+}: {
+  owner: PersonalAssistContext;
+  scope: string;
+  shown: boolean;
+  onAccessLost: () => void;
+}) {
+  const suggestionController = usePersonalSuggestionController({
+    owner,
+    scope,
+    onAccessLost,
+  });
+  return (
+    <>
+      <PersonalSuggestionsSection controller={suggestionController} shown={shown} />
+      <PersonalDraftEntry
+        owner={owner}
+        shown={shown}
+        onAccessLost={onAccessLost}
+        onDraftCreated={suggestionController.evaluateDraft}
+      />
     </>
   );
 }
