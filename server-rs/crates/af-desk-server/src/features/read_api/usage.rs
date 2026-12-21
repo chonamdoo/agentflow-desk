@@ -213,10 +213,11 @@ pub async fn handle(
         let res = run_db(ctx.db, move |db| {
             let (mut limits, accounts) = db.usage_limits_with_accounts()?;
             let (mut window_meta, account_generations) =
-                crate::quota_summary::load_active_window_meta_and_generations(db);
+                crate::quota_summary::load_active_window_meta_and_generations(db)?;
             if let Some(observation) =
                 crate::providers::agy_usage_probe::host_usage_for_limits(&data_dir_db, &setup)
             {
+                let obs_at = observation.observed_at.clone();
                 let appended = crate::providers::agy_usage_probe::append_host_usage(
                     &mut limits,
                     db,
@@ -229,6 +230,7 @@ pub async fn handle(
                             auth_generation: 0,
                             observation_source:
                                 af_protocol::RateLimitObservationSource::OfficialCli,
+                            observed_at: obs_at.clone(),
                         },
                     );
                 }

@@ -2884,6 +2884,7 @@ struct AccountStatusContext {
     windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>>,
     window_meta: HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>,
     usage_snapshots: HashMap<String, crate::account_auth_runtime::UsagePolicySnapshot>,
+    account_generations: HashMap<String, (String, i64)>,
 }
 
 impl AccountStatusContext {
@@ -2895,6 +2896,7 @@ impl AccountStatusContext {
             windows_by_account: HashMap::new(),
             window_meta: HashMap::new(),
             usage_snapshots: HashMap::new(),
+            account_generations: HashMap::new(),
         }
     }
 }
@@ -2926,11 +2928,8 @@ async fn build_account_status_context(
 ) -> AccountStatusContext {
     let probes_map = read_probes_map(ctx.data_dir);
     let (windows, window_meta, account_generations) = run_db(ctx.db, |db| {
-        let windows = db
-            .usage_limits()
-            .map(|resp| resp.windows)
-            .unwrap_or_default();
-        let (meta, gens) = crate::quota_summary::load_active_window_meta_and_generations(db);
+        let windows = db.usage_limits()?.windows;
+        let (meta, gens) = crate::quota_summary::load_active_window_meta_and_generations(db)?;
         Ok((windows, meta, gens))
     })
     .await
@@ -2982,6 +2981,7 @@ async fn build_account_status_context(
         windows_by_account,
         window_meta,
         usage_snapshots,
+        account_generations,
     }
 }
 
@@ -3659,15 +3659,14 @@ fn build_account_quota_snapshot_at(
     fallback_status: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Value {
-    let empty_meta = HashMap::new();
     let (snapshot, _) =
-        build_account_quota_snapshot_detailed(windows, &empty_meta, fallback_status, None, now);
+        build_account_quota_snapshot_detailed(windows, None, fallback_status, None, now);
     snapshot
 }
 
 fn build_account_quota_snapshot_detailed(
     windows: Option<&Vec<RateLimitWindowRecord>>,
-    window_meta: &HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>,
+    window_meta: Option<&HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>>,
     fallback_status: Option<&str>,
     auth_generation: Option<i64>,
     now: chrono::DateTime<chrono::Utc>,
@@ -3705,12 +3704,15 @@ fn build_account_quota_snapshot_detailed(
     };
     let summary = crate::quota_summary::summarize_windows_with_optional_meta(
         list,
-        Some(window_meta),
+        window_meta,
         now,
         auth_generation,
         fallback_status,
     );
-    let enriched = crate::quota_summary::enrich_windows(list.clone(), window_meta);
+    let enriched = match window_meta {
+        Some(meta) => crate::quota_summary::enrich_windows(list.clone(), meta),
+        None => crate::quota_summary::enrich_windows(list.clone(), &HashMap::new()),
+    };
     let snapshot = json!({
         "windows": enriched,
         "worstRemainingPercent": summary.limiting.limiting_remaining_percent,
@@ -3771,18 +3773,30 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
         .get("providerKind")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let db_auth_gen = account
-        .get("authGeneration")
-        .and_then(Value::as_i64)
-        .unwrap_or(1)
-        .max(1);
+    let norm_provider = af_protocol::normalize_provider_key(provider_kind);
+    let db_auth_gen = status_ctx
+        .account_generations
+        .get(&account_id)
+        .filter(|(p, _)| *p == norm_provider)
+        .map(|(_, g)| *g)
+        .unwrap_or_else(|| {
+            if account_id.starts_with("default:") || account_id.starts_with("host:") {
+                0
+            } else {
+                account
+                    .get("authGeneration")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1)
+                    .max(0)
+            }
+        });
     let auth_generation = stored
         .and_then(|s| s.auth_generation)
         .map_or(db_auth_gen, |sg| db_auth_gen.max(sg));
     let account_windows = status_ctx.windows_by_account.get(&account_id);
     let (quota_snapshot, quota_summary) = build_account_quota_snapshot_detailed(
         account_windows,
-        &status_ctx.window_meta,
+        Some(&status_ctx.window_meta),
         quota_status,
         Some(db_auth_gen),
         chrono::Utc::now(),
@@ -4415,6 +4429,7 @@ fn build_default_legacy_probe_account(id: &str, legacy_provider: SupportedProvid
         "id": id,
         "providerKind": legacy_provider.id(),
         "label": format!("{} Default", desc.display_name),
+        "authGeneration": 0_i64,
         "authMode": "subscription_cli",
         "profileIsolation": "host_default",
         "profileDir": Value::Null,
@@ -6137,6 +6152,72 @@ exit 1
         assert!(stale_snap["limitingRemainingPercent"].is_null());
         assert!(stale_snap["limitingResetsAt"].is_null());
         assert!(stale_snap["earliestResetsAt"].is_null());
+    }
+
+    #[test]
+    fn legacy_default_agy_probe_account_preserves_generation_zero_windows() {
+        let now = chrono::Utc::now();
+        let reset = (now + chrono::TimeDelta::hours(4)).to_rfc3339();
+        let observed = (now - chrono::TimeDelta::minutes(1)).to_rfc3339();
+        let legacy = super::build_default_legacy_probe_account(
+            "default:agy",
+            crate::providers::SupportedProvider::Agy,
+        );
+        assert_eq!(legacy["authGeneration"], 0);
+        let mut status_ctx = super::AccountStatusContext {
+            secrets_map: std::collections::BTreeMap::new(),
+            direct_ready: std::collections::HashSet::new(),
+            probes_map: std::collections::BTreeMap::new(),
+            windows_by_account: std::collections::HashMap::new(),
+            window_meta: std::collections::HashMap::new(),
+            usage_snapshots: std::collections::HashMap::new(),
+            account_generations: std::collections::HashMap::new(),
+        };
+        status_ctx.windows_by_account.insert(
+            "default:agy".to_string(),
+            vec![af_desk_db::RateLimitWindowRecord {
+                account_id: "default:agy".to_string(),
+                account_label: None,
+                provider: "agy".to_string(),
+                window_id: "weekly".to_string(),
+                label: "Weekly".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(38.0),
+                used_percent_at: Some(observed.clone()),
+                resets_at: Some(reset.clone()),
+                observed_at: observed.clone(),
+                stale: false,
+                session_id: None,
+            }],
+        );
+        status_ctx.window_meta.insert(
+            (
+                "agy".to_string(),
+                "default:agy".to_string(),
+                "weekly".to_string(),
+            ),
+            crate::quota_summary::WindowScopeMeta {
+                auth_generation: 0,
+                observation_source: af_protocol::RateLimitObservationSource::OfficialCli,
+                observed_at: observed,
+            },
+        );
+        let wrapped = super::wrap_provider_account_with_status(legacy, &status_ctx);
+        assert_eq!(wrapped["status"]["authGeneration"], 0);
+        assert_eq!(wrapped["status"]["quotaSnapshot"]["authGeneration"], 0);
+        assert_eq!(
+            wrapped["status"]["quotaSnapshot"]["limitingWindowId"],
+            "weekly"
+        );
+        assert_eq!(
+            wrapped["status"]["quotaSnapshot"]["limitingRemainingPercent"],
+            62.0
+        );
+        assert_eq!(wrapped["status"]["quotaSnapshot"]["resetsAt"], reset);
+        assert_eq!(wrapped["status"]["usage"]["authGeneration"], 0);
+        assert_eq!(wrapped["status"]["usage"]["dataSource"], "official_cli");
+        assert_eq!(wrapped["status"]["usage"]["validity"], "fresh");
+        assert_eq!(wrapped["status"]["usage"]["limitingRemainingPercent"], 62.0);
     }
 
     #[test]

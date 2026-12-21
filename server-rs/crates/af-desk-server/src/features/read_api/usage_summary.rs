@@ -218,13 +218,13 @@ fn subscription_unavailable_reason(
 fn apply_summary(
     row: &mut Entry,
     windows: &[RateLimitWindowRecord],
-    window_meta: &HashMap<(String, String, String), WindowScopeMeta>,
+    window_meta: Option<&HashMap<(String, String, String), WindowScopeMeta>>,
     now: DateTime<Utc>,
     expected_auth_generation: Option<i64>,
 ) {
     let summary = summarize_windows_with_optional_meta(
         windows,
-        Some(window_meta),
+        window_meta,
         now,
         expected_auth_generation,
         None,
@@ -264,15 +264,14 @@ pub(super) fn response(
     dir: &Path,
     host_providers: &[SupportedProvider],
 ) -> Response {
-    let window_meta = HashMap::new();
     let account_generations = HashMap::new();
-    response_with_cache(
+    response_inner(
         limits,
         accounts,
         dir,
         host_providers,
         None,
-        &window_meta,
+        None,
         &account_generations,
     )
 }
@@ -284,6 +283,26 @@ pub(super) fn response_with_cache(
     host_providers: &[SupportedProvider],
     usage_cache: Option<&UsageQueryCache>,
     window_meta: &HashMap<(String, String, String), WindowScopeMeta>,
+    account_generations: &HashMap<String, (String, i64)>,
+) -> Response {
+    response_inner(
+        limits,
+        accounts,
+        dir,
+        host_providers,
+        usage_cache,
+        Some(window_meta),
+        account_generations,
+    )
+}
+
+fn response_inner(
+    limits: RateLimitsResponse,
+    accounts: Vec<UsageAccount>,
+    dir: &Path,
+    host_providers: &[SupportedProvider],
+    usage_cache: Option<&UsageQueryCache>,
+    window_meta: Option<&HashMap<(String, String, String), WindowScopeMeta>>,
     account_generations: &HashMap<String, (String, i64)>,
 ) -> Response {
     let disabled = read_disabled_providers(dir);
@@ -399,7 +418,10 @@ pub(super) fn response_with_cache(
         }
     }
 
-    let enriched_windows = enrich_windows(limits.windows, window_meta);
+    let enriched_windows = match window_meta {
+        Some(meta) => enrich_windows(limits.windows, meta),
+        None => enrich_windows(limits.windows, &HashMap::new()),
+    };
     Response {
         windows: enriched_windows,
         warn_percent: limits.warn_percent,

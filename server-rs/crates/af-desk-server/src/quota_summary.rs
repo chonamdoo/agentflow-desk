@@ -9,10 +9,11 @@ use serde::Serialize;
 
 use crate::account_auth_runtime::{UsageCacheKey, UsagePolicySnapshot, UsageQueryCache};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowScopeMeta {
     pub auth_generation: i64,
     pub observation_source: RateLimitObservationSource,
+    pub observed_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,13 +75,16 @@ pub(crate) fn earliest_reset_iso<'a>(resets: impl IntoIterator<Item = &'a str>) 
 
 pub(crate) fn load_active_window_meta_and_generations(
     db: &DeskDb,
-) -> (
-    HashMap<(String, String, String), WindowScopeMeta>,
-    HashMap<String, (String, i64)>,
-) {
+) -> Result<
+    (
+        HashMap<(String, String, String), WindowScopeMeta>,
+        HashMap<String, (String, i64)>,
+    ),
+    af_desk_db::DbError,
+> {
     let mut meta = HashMap::new();
     let mut generations = HashMap::new();
-    let _ = db.with_conn(|conn| {
+    db.with_conn(|conn| {
         let mut account_scopes: HashMap<String, (String, i64, bool)> = HashMap::new();
         let mut acc_stmt = conn.prepare(
             "SELECT id, provider_kind, auth_generation, archived_at IS NOT NULL FROM provider_accounts",
@@ -104,7 +108,7 @@ pub(crate) fn load_active_window_meta_and_generations(
         }
 
         let mut stmt = conn.prepare(
-            "SELECT provider, account_id, window_id, auth_generation, observation_source FROM rate_limit_windows",
+            "SELECT provider, account_id, window_id, auth_generation, observation_source, observed_at FROM rate_limit_windows",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -113,10 +117,11 @@ pub(crate) fn load_active_window_meta_and_generations(
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         for row in rows {
-            let (provider, account_id, window_id, auth_generation, raw_source) = row?;
+            let (provider, account_id, window_id, auth_generation, raw_source, observed_at) = row?;
             let Some(observation_source) = parse_observation_source(&raw_source) else {
                 continue;
             };
@@ -135,12 +140,13 @@ pub(crate) fn load_active_window_meta_and_generations(
                 WindowScopeMeta {
                     auth_generation,
                     observation_source,
+                    observed_at,
                 },
             );
         }
         Ok(())
-    });
-    (meta, generations)
+    })?;
+    Ok((meta, generations))
 }
 
 pub(crate) fn peek_usage_snapshot(
@@ -160,16 +166,16 @@ pub(crate) fn peek_usage_snapshot(
     cache.peek(&key)
 }
 
-pub(crate) fn window_meta_lookup(
-    meta: &HashMap<(String, String, String), WindowScopeMeta>,
+pub(crate) fn window_meta_lookup<'a>(
+    meta: &'a HashMap<(String, String, String), WindowScopeMeta>,
     window: &RateLimitWindowRecord,
-) -> Option<WindowScopeMeta> {
+) -> Option<&'a WindowScopeMeta> {
     let key = (
         normalize_provider_key(&window.provider),
         window.account_id.clone(),
         window.window_id.clone(),
     );
-    meta.get(&key).copied()
+    meta.get(&key)
 }
 
 pub(crate) fn enrich_windows(
@@ -280,10 +286,18 @@ pub(crate) fn summarize_windows_with_optional_meta(
 
     for w in windows {
         let win_meta = meta.and_then(|m| window_meta_lookup(m, w));
-        if let (Some(expected), Some(m)) = (expected_auth_generation, win_meta)
-            && m.auth_generation != expected
-        {
-            continue;
+        if meta.is_some() {
+            let Some(m) = win_meta else {
+                continue;
+            };
+            if let Some(expected) = expected_auth_generation
+                && m.auth_generation != expected
+            {
+                continue;
+            }
+            if !m.observed_at.is_empty() && m.observed_at != w.observed_at {
+                continue;
+            }
         }
         let source = win_meta.map(|m| m.observation_source);
         if source == Some(RateLimitObservationSource::LegacyUnverified) {
@@ -291,6 +305,11 @@ pub(crate) fn summarize_windows_with_optional_meta(
         }
         saw_any_matching = true;
         let is_synthetic = source == Some(RateLimitObservationSource::Synthetic);
+        match source {
+            Some(RateLimitObservationSource::RateLimitHeader) => saw_rate_limit_header = true,
+            Some(RateLimitObservationSource::OfficialCli) => saw_official_cli = true,
+            _ => {}
+        }
 
         let observed_dt = parse_rfc3339_utc(&w.observed_at);
         if let Some(dt) = observed_dt {
@@ -331,11 +350,6 @@ pub(crate) fn summarize_windows_with_optional_meta(
             continue;
         };
         has_active_window = true;
-        match source {
-            Some(RateLimitObservationSource::RateLimitHeader) => saw_rate_limit_header = true,
-            Some(RateLimitObservationSource::OfficialCli) => saw_official_cli = true,
-            _ => {}
-        }
 
         let replace_obs = latest_active_observed.is_none_or(|(best_dt, best_raw)| {
             obs_dt
@@ -373,12 +387,28 @@ pub(crate) fn summarize_windows_with_optional_meta(
             has_warning = true;
         }
 
-        let measured_remaining = if is_synthetic {
+        let used_percent_at = w
+            .used_percent_at
+            .as_deref()
+            .and_then(|raw| parse_rfc3339_utc(raw).map(|dt| (dt, raw)));
+        let raw_measured = if is_synthetic {
             None
         } else {
             w.used_percent
                 .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-                .map(|v| normalize_zero(100.0 - v))
+        };
+        let measured_remaining = match raw_measured {
+            Some(used) if is_limited || is_restricted => {
+                let fresh_measurement =
+                    used_percent_at.is_some_and(|(measured_dt, _)| measured_dt >= obs_dt);
+                if used >= 100.0 || fresh_measurement {
+                    Some(normalize_zero(100.0 - used))
+                } else {
+                    None
+                }
+            }
+            Some(used) => Some(normalize_zero(100.0 - used)),
+            None => None,
         };
 
         if (is_limited || is_restricted) && measured_remaining.is_none() {
@@ -389,10 +419,6 @@ pub(crate) fn summarize_windows_with_optional_meta(
         if (is_ok || is_warning || is_limited || is_restricted)
             && let Some(remaining_percent) = measured_remaining
         {
-            let used_percent_at = w
-                .used_percent_at
-                .as_deref()
-                .and_then(|raw| parse_rfc3339_utc(raw).map(|dt| (dt, raw)));
             let candidate = LimitingCandidate {
                 window_id: w.window_id.as_str(),
                 remaining_percent,
@@ -413,7 +439,7 @@ pub(crate) fn summarize_windows_with_optional_meta(
         Some("official_cli")
     } else if saw_rate_limit_header {
         Some("rate_limit_header")
-    } else if saw_any_matching {
+    } else if meta.is_none() && saw_any_matching {
         Some("official_cli")
     } else {
         None
@@ -881,6 +907,7 @@ mod tests {
             WindowScopeMeta {
                 auth_generation: 1,
                 observation_source: RateLimitObservationSource::OfficialCli,
+                observed_at: "2026-12-22T11:55:00Z".to_string(),
             },
         );
         meta.insert(
@@ -888,6 +915,7 @@ mod tests {
             WindowScopeMeta {
                 auth_generation: 2,
                 observation_source: RateLimitObservationSource::OfficialCli,
+                observed_at: "2026-12-22T11:55:00Z".to_string(),
             },
         );
         meta.insert(
@@ -899,6 +927,7 @@ mod tests {
             WindowScopeMeta {
                 auth_generation: 2,
                 observation_source: RateLimitObservationSource::Synthetic,
+                observed_at: "2026-12-22T11:55:00Z".to_string(),
             },
         );
         meta.insert(
@@ -910,6 +939,7 @@ mod tests {
             WindowScopeMeta {
                 auth_generation: 2,
                 observation_source: RateLimitObservationSource::LegacyUnverified,
+                observed_at: "2026-12-22T11:55:00Z".to_string(),
             },
         );
 
@@ -952,5 +982,172 @@ mod tests {
             "not-a-timestamp",
         ]);
         assert_eq!(earliest.as_deref(), Some("2026-12-22T23:00:00+09:00"));
+    }
+
+    #[test]
+    fn stale_used_percent_never_hides_limited_or_restricted_window() {
+        let now = parse_rfc3339_utc("2026-12-22T12:00:00Z").unwrap();
+        let stale_limited = mk(
+            "weekly",
+            "limited",
+            Some(60.0),
+            Some("2026-12-22T10:00:00Z"),
+            Some("2026-12-22T20:00:00Z"),
+            "2026-12-22T11:55:00Z",
+            false,
+        );
+        let healthy_5h = mk(
+            "5h",
+            "ok",
+            Some(20.0),
+            Some("2026-12-22T11:50:00Z"),
+            Some("2026-12-22T18:00:00Z"),
+            "2026-12-22T11:55:00Z",
+            false,
+        );
+        let d_stale_limited = summarize_windows_with_optional_meta(
+            &[healthy_5h.clone(), stale_limited],
+            None,
+            now,
+            Some(1),
+            None,
+        );
+        assert_eq!(d_stale_limited.status, "limited");
+        assert_eq!(d_stale_limited.state, "limited");
+        assert!(d_stale_limited.has_unmeasured_active_limit);
+        assert_eq!(d_stale_limited.limiting.limiting_remaining_percent, None);
+        assert_eq!(d_stale_limited.limiting.limiting_window_id, None);
+        assert_eq!(
+            d_stale_limited.limiting.earliest_resets_at.as_deref(),
+            Some("2026-12-22T18:00:00Z")
+        );
+
+        let restricted_no_ts = mk(
+            "weekly",
+            "restricted",
+            Some(40.0),
+            None,
+            Some("2026-12-22T20:00:00Z"),
+            "2026-12-22T11:55:00Z",
+            false,
+        );
+        let d_restricted = summarize_windows_with_optional_meta(
+            &[healthy_5h, restricted_no_ts],
+            None,
+            now,
+            Some(1),
+            None,
+        );
+        assert_eq!(d_restricted.status, "restricted");
+        assert_eq!(d_restricted.state, "restricted");
+        assert!(d_restricted.has_unmeasured_active_limit);
+        assert_eq!(d_restricted.limiting.limiting_remaining_percent, None);
+
+        let fresh_limited = mk(
+            "weekly",
+            "limited",
+            Some(60.0),
+            Some("2026-12-22T11:55:00Z"),
+            Some("2026-12-22T20:00:00Z"),
+            "2026-12-22T11:55:00Z",
+            false,
+        );
+        let d_fresh =
+            summarize_windows_with_optional_meta(&[fresh_limited], None, now, Some(1), None);
+        assert_eq!(d_fresh.status, "limited");
+        assert_eq!(d_fresh.state, "available");
+        assert_eq!(d_fresh.limiting.limiting_remaining_percent, Some(40.0));
+
+        let exhausted_old_ts = mk(
+            "weekly",
+            "limited",
+            Some(100.0),
+            Some("2026-12-22T09:00:00Z"),
+            Some("2026-12-22T20:00:00Z"),
+            "2026-12-22T11:55:00Z",
+            false,
+        );
+        let d_exhausted =
+            summarize_windows_with_optional_meta(&[exhausted_old_ts], None, now, Some(1), None);
+        assert_eq!(d_exhausted.status, "limited");
+        assert_eq!(d_exhausted.state, "available");
+        assert_eq!(d_exhausted.limiting.limiting_remaining_percent, Some(0.0));
+    }
+
+    #[test]
+    fn missing_or_stale_meta_fails_closed_and_synthetic_only_omits_official_data_source() {
+        let now = parse_rfc3339_utc("2026-12-22T12:00:00Z").unwrap();
+        let w = mk(
+            "weekly",
+            "ok",
+            Some(30.0),
+            Some("2026-12-22T11:50:00Z"),
+            Some("2026-12-22T20:00:00Z"),
+            "2026-12-22T11:55:00Z",
+            false,
+        );
+        let empty_meta = HashMap::new();
+        let missing = summarize_windows_with_optional_meta(
+            std::slice::from_ref(&w),
+            Some(&empty_meta),
+            now,
+            Some(1),
+            None,
+        );
+        assert!(!missing.has_active_window);
+        assert_eq!(missing.state, "unknown");
+        assert_eq!(missing.limiting.limiting_remaining_percent, None);
+        assert_eq!(missing.primary_data_source, None);
+
+        let mut mismatched_obs_meta = HashMap::new();
+        mismatched_obs_meta.insert(
+            (
+                "codex".to_string(),
+                "acc-1".to_string(),
+                "weekly".to_string(),
+            ),
+            WindowScopeMeta {
+                auth_generation: 1,
+                observation_source: RateLimitObservationSource::OfficialCli,
+                observed_at: "2026-12-22T11:59:00Z".to_string(),
+            },
+        );
+        let mismatch = summarize_windows_with_optional_meta(
+            &[w],
+            Some(&mismatched_obs_meta),
+            now,
+            Some(1),
+            None,
+        );
+        assert!(!mismatch.has_active_window);
+        assert_eq!(mismatch.limiting.limiting_remaining_percent, None);
+
+        let w_synth = mk(
+            "account",
+            "limited",
+            None,
+            None,
+            Some("2026-12-22T20:00:00Z"),
+            "2026-12-22T11:55:00Z",
+            false,
+        );
+        let mut synth_meta = HashMap::new();
+        synth_meta.insert(
+            (
+                "codex".to_string(),
+                "acc-1".to_string(),
+                "account".to_string(),
+            ),
+            WindowScopeMeta {
+                auth_generation: 1,
+                observation_source: RateLimitObservationSource::Synthetic,
+                observed_at: "2026-12-22T11:55:00Z".to_string(),
+            },
+        );
+        let synth_only =
+            summarize_windows_with_optional_meta(&[w_synth], Some(&synth_meta), now, Some(1), None);
+        assert_eq!(synth_only.status, "limited");
+        assert_eq!(synth_only.state, "limited");
+        assert_eq!(synth_only.primary_data_source, None);
     }
 }
