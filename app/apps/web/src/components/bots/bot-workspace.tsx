@@ -1242,6 +1242,29 @@ function computeOuterScrollTop(
   return Math.max(0, Math.min(maxTop, parent.scrollTop + anchorBottom - parentRect.bottom));
 }
 
+type BotStopEntry = {
+  readonly token: number;
+  readonly messageId: string | null;
+  readonly inFlight: boolean;
+};
+
+function isBotStopEntryLocked(
+  entry: BotStopEntry | null | undefined,
+  activeMessageId: string | null,
+  hasActiveAnswer: boolean,
+): boolean {
+  if (!entry || !hasActiveAnswer) return false;
+  if (entry.inFlight) {
+    return !(
+      entry.messageId &&
+      activeMessageId &&
+      !isSameBotTurnMessageId(entry.messageId, activeMessageId)
+    );
+  }
+  if (!entry.messageId) return true;
+  return Boolean(activeMessageId && isSameBotTurnMessageId(entry.messageId, activeMessageId));
+}
+
 export function BotWorkspace({
   bots,
   rooms,
@@ -2015,26 +2038,21 @@ export function BotWorkspace({
     chronologicalMessages,
   );
 
-  const [botStopByScope, setBotStopByScope] = useState<
-    ReadonlyMap<string, { readonly messageId: string | null; readonly inFlight: boolean }>
-  >(() => new Map());
-  const botStopByScopeRef = useRef(botStopByScope);
-  const setBotStopEntry = useCallback(
-    (
-      key: string,
-      entry: { readonly messageId: string | null; readonly inFlight: boolean } | null,
-    ) => {
-      const next = new Map(botStopByScopeRef.current);
-      if (entry) {
-        next.set(key, entry);
-      } else if (!next.delete(key)) {
-        return;
-      }
-      botStopByScopeRef.current = next;
-      setBotStopByScope(next);
-    },
-    [],
+  const botStopRequestSeqRef = useRef(0);
+  const [botStopByScope, setBotStopByScope] = useState<ReadonlyMap<string, BotStopEntry>>(
+    () => new Map(),
   );
+  const botStopByScopeRef = useRef(botStopByScope);
+  const setBotStopEntry = useCallback((key: string, entry: BotStopEntry | null) => {
+    const next = new Map(botStopByScopeRef.current);
+    if (entry) {
+      next.set(key, entry);
+    } else if (!next.delete(key)) {
+      return;
+    }
+    botStopByScopeRef.current = next;
+    setBotStopByScope(next);
+  }, []);
 
   const stopConversationId =
     liveBotProgress?.conversationId?.trim() ||
@@ -2051,33 +2069,56 @@ export function BotWorkspace({
   const activeBotStopEntry = activeBotStopScopeKey
     ? (botStopByScope.get(activeBotStopScopeKey) ?? null)
     : null;
-  const botStopPending = Boolean(
-    activeBotStopEntry &&
-      (activeBotStopEntry.inFlight ||
-        (activeBotStopEntry.messageId &&
-          activeBotStopMessageId &&
-          isSameBotTurnMessageId(activeBotStopEntry.messageId, activeBotStopMessageId))),
+  const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || runBusy);
+  const botStopPending = isBotStopEntryLocked(
+    activeBotStopEntry,
+    activeBotStopMessageId,
+    hasActiveBotAnswer,
   );
+  useLayoutEffect(() => {
+    if (activeRoom || !activeBotStopScopeKey || !activeBotStopEntry) return;
+    if (botStopByScopeRef.current.get(activeBotStopScopeKey) !== activeBotStopEntry) return;
+    if (
+      !hasActiveBotAnswer ||
+      (activeBotStopEntry.messageId &&
+        activeBotStopMessageId &&
+        !isSameBotTurnMessageId(activeBotStopEntry.messageId, activeBotStopMessageId))
+    ) {
+      setBotStopEntry(activeBotStopScopeKey, null);
+      return;
+    }
+    if (!activeBotStopEntry.messageId && activeBotStopMessageId) {
+      setBotStopEntry(activeBotStopScopeKey, {
+        ...activeBotStopEntry,
+        messageId: activeBotStopMessageId,
+      });
+    }
+  }, [
+    activeBotStopEntry,
+    activeBotStopMessageId,
+    activeBotStopScopeKey,
+    activeRoom,
+    hasActiveBotAnswer,
+    setBotStopEntry,
+  ]);
   const handleStopActiveBotAnswer = useMemo<(() => void) | undefined>(() => {
     if (!activeBotIdForStop) return undefined;
     if (activeBotStopScopeKey && stopConversationId && onStopBotConversation) {
       return () => {
         if (useConnectionStore.getState().viewOnly) return;
         const current = botStopByScopeRef.current.get(activeBotStopScopeKey);
-        if (
-          current &&
-          (current.inFlight ||
-            (current.messageId &&
-              activeBotStopMessageId &&
-              isSameBotTurnMessageId(current.messageId, activeBotStopMessageId)))
-        ) {
+        if (isBotStopEntryLocked(current, activeBotStopMessageId, hasActiveBotAnswer)) {
           return;
         }
         const targetBotId = activeBotIdForStop;
         const targetConversationId = stopConversationId;
         const targetScopeKey = activeBotStopScopeKey;
-        const targetMessageId = activeBotStopMessageId;
-        setBotStopEntry(targetScopeKey, { messageId: targetMessageId, inFlight: true });
+        const requestToken = ++botStopRequestSeqRef.current;
+        setBotStopEntry(targetScopeKey, {
+          token: requestToken,
+          messageId: activeBotStopMessageId,
+          inFlight: true,
+        });
         void (async () => {
           let acked = false;
           try {
@@ -2085,10 +2126,15 @@ export function BotWorkspace({
           } catch {
             toast.error("답변을 멈추지 못했습니다.");
           } finally {
-            setBotStopEntry(
-              targetScopeKey,
-              acked && targetMessageId ? { messageId: targetMessageId, inFlight: false } : null,
-            );
+            const latest = botStopByScopeRef.current.get(targetScopeKey);
+            if (latest && latest.token === requestToken) {
+              setBotStopEntry(
+                targetScopeKey,
+                acked
+                  ? { token: requestToken, messageId: latest.messageId, inFlight: false }
+                  : null,
+              );
+            }
           }
         })();
       };
@@ -2104,13 +2150,13 @@ export function BotWorkspace({
     activeBotIdForStop,
     activeBotStopMessageId,
     activeBotStopScopeKey,
+    hasActiveBotAnswer,
     onStopBotConversation,
     onToggleBotState,
     runBusy,
     setBotStopEntry,
     stopConversationId,
   ]);
-  const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || runBusy);
   const canShowBotStop =
     hasActiveBotAnswer && !runPrompt.trim() && !hasBotFiles && Boolean(handleStopActiveBotAnswer);
 

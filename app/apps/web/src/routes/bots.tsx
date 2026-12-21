@@ -1388,13 +1388,9 @@ function ScopedBotsPage({
         }
         return false;
       }
-      if (result.botId !== trimmedBotId || result.conversationId !== trimmedConversationId) {
-        return false;
+      if (isSameScope()) {
+        triggerRefresh();
       }
-      if (!isSameScope()) {
-        return false;
-      }
-      triggerRefresh();
       return true;
     },
     [triggerRefresh],
