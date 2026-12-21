@@ -131,6 +131,13 @@ pub struct RecordRateLimitWindowInput {
     pub session_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitWriteScope {
+    pub provider: String,
+    pub account_id: String,
+    pub auth_generation: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionUsageAttribution {
     pub project_id: Option<String>,
@@ -759,6 +766,129 @@ fn upsert_rate_limit_window_on_conn(
     Ok(())
 }
 
+fn normalize_rate_limit_write_scope(
+    scope: &RateLimitWriteScope,
+) -> Result<RateLimitWriteScope, DbError> {
+    let raw_provider =
+        non_empty_trimmed(Some(&scope.provider)).ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_rate_limit_scope",
+            message: "provider is required".to_string(),
+        })?;
+    let provider = normalize_ledger_provider(&raw_provider);
+    if provider == "unknown" {
+        return Err(DbError::InvalidInput {
+            code: "invalid_rate_limit_scope",
+            message: "provider is required".to_string(),
+        });
+    }
+    let account_id =
+        non_empty_trimmed(Some(&scope.account_id)).ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_rate_limit_scope",
+            message: "account_id is required".to_string(),
+        })?;
+    if scope.auth_generation < 0 {
+        return Err(DbError::InvalidInput {
+            code: "invalid_rate_limit_scope",
+            message: "auth_generation must be non-negative".to_string(),
+        });
+    }
+    Ok(RateLimitWriteScope {
+        provider,
+        account_id,
+        auth_generation: scope.auth_generation,
+    })
+}
+
+fn normalize_window_for_scope(
+    input: &RecordRateLimitWindowInput,
+    scope: &RateLimitWriteScope,
+) -> Result<RecordRateLimitWindowInput, DbError> {
+    let input_provider =
+        non_empty_trimmed(Some(&input.provider)).ok_or_else(|| DbError::InvalidInput {
+            code: "rate_limit_scope_mismatch",
+            message: "window provider is required".to_string(),
+        })?;
+    if normalize_ledger_provider(&input_provider) != scope.provider {
+        return Err(DbError::InvalidInput {
+            code: "rate_limit_scope_mismatch",
+            message: "window provider does not match scope provider".to_string(),
+        });
+    }
+    let input_account_id =
+        non_empty_trimmed(Some(&input.account_id)).ok_or_else(|| DbError::InvalidInput {
+            code: "rate_limit_scope_mismatch",
+            message: "window account_id is required".to_string(),
+        })?;
+    if input_account_id != scope.account_id {
+        return Err(DbError::InvalidInput {
+            code: "rate_limit_scope_mismatch",
+            message: "window account_id does not match scope account_id".to_string(),
+        });
+    }
+    let mut normalized = input.clone();
+    normalized.provider = scope.provider.clone();
+    normalized.account_id = scope.account_id.clone();
+    Ok(normalized)
+}
+
+fn validate_rate_limit_write_scope_on_conn(
+    conn: &Connection,
+    scope: &RateLimitWriteScope,
+) -> Result<bool, DbError> {
+    use crate::multi_account::{
+        ProviderAccountAuthState, check_provider_account_auth_generation_on_conn,
+    };
+
+    match check_provider_account_auth_generation_on_conn(
+        conn,
+        &scope.provider,
+        &scope.account_id,
+        scope.auth_generation,
+    )? {
+        ProviderAccountAuthState::Active => Ok(true),
+        ProviderAccountAuthState::Missing => {
+            let expected_host_alias = format!("default:{}", scope.provider);
+            if scope.account_id == expected_host_alias {
+                Ok(true)
+            } else if scope.account_id.starts_with("default:") {
+                Err(DbError::InvalidInput {
+                    code: "rate_limit_scope_mismatch",
+                    message: "host alias account_id does not match scope provider".to_string(),
+                })
+            } else {
+                Ok(false)
+            }
+        }
+        ProviderAccountAuthState::ProviderMismatch => Err(DbError::InvalidInput {
+            code: "rate_limit_scope_mismatch",
+            message: "scope provider does not match registered account provider".to_string(),
+        }),
+        ProviderAccountAuthState::GenerationMismatch | ProviderAccountAuthState::Archived => {
+            Ok(false)
+        }
+    }
+}
+
+fn record_turn_usage_with_delta_on_conn(
+    tx: &Connection,
+    usage: Option<RecordTurnUsageInput>,
+    codex_cumulative: Option<CodexCumulativeContext>,
+) -> Result<(), DbError> {
+    if let Some(mut usage_input) = usage {
+        let should_write = if let Some(ref ctx) = codex_cumulative
+            && normalize_ledger_provider(&usage_input.provider) == "codex"
+        {
+            apply_codex_cumulative_delta(tx, &mut usage_input, ctx)?
+        } else {
+            true
+        };
+        if should_write {
+            record_turn_usage_on_conn(tx, &usage_input)?;
+        }
+    }
+    Ok(())
+}
+
 impl DeskDb {
     pub fn session_usage_attribution(
         &self,
@@ -855,6 +985,24 @@ impl DeskDb {
         })
     }
 
+    pub fn upsert_rate_limit_window_scoped(
+        &self,
+        scope: &RateLimitWriteScope,
+        input: RecordRateLimitWindowInput,
+    ) -> Result<bool, DbError> {
+        let normalized_scope = normalize_rate_limit_write_scope(scope)?;
+        let normalized_input = normalize_window_for_scope(&input, &normalized_scope)?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if !validate_rate_limit_write_scope_on_conn(tx, &normalized_scope)? {
+                    return Ok(false);
+                }
+                upsert_rate_limit_window_on_conn(tx, &normalized_input)?;
+                Ok(true)
+            })
+        })
+    }
+
     /// Reservations live on the shared connection: in-flight probes cannot survive a restart.
     pub fn begin_codex_quota_probe(&self, account: &str) -> Result<i64, DbError> {
         self.with_write_tx(|tx| {
@@ -894,6 +1042,71 @@ impl DeskDb {
         })
     }
 
+    pub fn apply_codex_quota_probe_scoped(
+        &self,
+        scope: &RateLimitWriteScope,
+        probe_generation: i64,
+        started: &str,
+        limits: Vec<RecordRateLimitWindowInput>,
+    ) -> Result<bool, DbError> {
+        let normalized_scope = normalize_rate_limit_write_scope(scope)?;
+        if normalized_scope.provider != "codex" {
+            return Err(DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                message: "codex quota probe scope requires provider 'codex'".to_string(),
+            });
+        }
+        let mut normalized_limits = Vec::with_capacity(limits.len());
+        for input in &limits {
+            let normalized_input = normalize_window_for_scope(input, &normalized_scope)?;
+            if non_empty_trimmed(Some(&normalized_input.window_id)).is_none() {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_rate_limit_window",
+                    message: "window_id is required".to_string(),
+                });
+            }
+            normalized_limits.push(normalized_input);
+        }
+        self.with_write_tx(|tx| {
+            if !validate_rate_limit_write_scope_on_conn(tx, &normalized_scope)? {
+                return Ok(false);
+            }
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS codex_quota_probes (
+                    account_id TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL
+                )",
+            )?;
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM codex_quota_probes
+                 WHERE account_id = ?1 AND generation = ?2)",
+                params![normalized_scope.account_id, probe_generation],
+                |row| row.get(0),
+            )?;
+            if !current {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'stale'
+                 WHERE account_id = ?1 AND provider = 'codex'
+                   AND window_id != 'account' AND julianday(observed_at) <= julianday(?2)",
+                params![normalized_scope.account_id, started],
+            )?;
+            for input in &normalized_limits {
+                let newer: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rate_limit_windows
+                     WHERE account_id = ?1 AND window_id = ?2 AND julianday(observed_at) > julianday(?3))",
+                    params![normalized_scope.account_id, input.window_id, started],
+                    |r| r.get(0),
+                )?;
+                if !newer {
+                    upsert_rate_limit_window_on_conn(tx, input)?;
+                }
+            }
+            Ok(true)
+        })
+    }
+
     pub fn record_turn_usage_and_limits(
         &self,
         usage: Option<RecordTurnUsageInput>,
@@ -913,19 +1126,33 @@ pub fn record_turn_usage_and_limits_on_conn(
     codex_cumulative: Option<CodexCumulativeContext>,
     limits: &[RecordRateLimitWindowInput],
 ) -> Result<(), DbError> {
-    if let Some(mut usage_input) = usage {
-        let should_write = if let Some(ref ctx) = codex_cumulative
-            && normalize_ledger_provider(&usage_input.provider) == "codex"
-        {
-            apply_codex_cumulative_delta(tx, &mut usage_input, ctx)?
-        } else {
-            true
-        };
-        if should_write {
-            record_turn_usage_on_conn(tx, &usage_input)?;
-        }
-    }
+    record_turn_usage_with_delta_on_conn(tx, usage, codex_cumulative)?;
     for window in limits {
+        upsert_rate_limit_window_on_conn(tx, window)?;
+    }
+    Ok(())
+}
+
+pub fn record_turn_usage_and_limits_scoped_on_conn(
+    tx: &Connection,
+    scope: &RateLimitWriteScope,
+    usage: Option<RecordTurnUsageInput>,
+    codex_cumulative: Option<CodexCumulativeContext>,
+    limits: &[RecordRateLimitWindowInput],
+) -> Result<(), DbError> {
+    let normalized_scope = normalize_rate_limit_write_scope(scope)?;
+    let mut normalized_limits = Vec::with_capacity(limits.len());
+    for window in limits {
+        normalized_limits.push(normalize_window_for_scope(window, &normalized_scope)?);
+    }
+    record_turn_usage_with_delta_on_conn(tx, usage, codex_cumulative)?;
+    if normalized_limits.is_empty() {
+        return Ok(());
+    }
+    if !validate_rate_limit_write_scope_on_conn(tx, &normalized_scope)? {
+        return Ok(());
+    }
+    for window in &normalized_limits {
         upsert_rate_limit_window_on_conn(tx, window)?;
     }
     Ok(())
@@ -1864,5 +2091,603 @@ mod tests {
             })
             .expect("turn 3 non-cumulative observed zero");
         assert!(persist_3);
+    }
+
+    fn insert_test_provider_account(
+        db: &DeskDb,
+        id: &str,
+        provider_kind: &str,
+        auth_generation: i64,
+        archived_at: Option<&str>,
+    ) {
+        let ts = "2026-12-22T00:00:00Z";
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO provider_accounts (
+                    id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                    vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                    default_effort, created_at, updated_at, archived_at,
+                    default_display_number, display_alias, auth_generation
+                ) VALUES (?1, ?2, ?1, 'subscription_cli', 'host_default', NULL, NULL, NULL, 1, 0, NULL, NULL, ?3, ?3, ?4, 1, NULL, ?5)",
+                params![id, provider_kind, ts, archived_at, auth_generation],
+            )?;
+            Ok(())
+        })
+        .expect("insert provider account");
+    }
+
+    fn sample_window(
+        provider: &str,
+        account_id: &str,
+        window_id: &str,
+        used_percent: f64,
+        observed_at: &str,
+    ) -> RecordRateLimitWindowInput {
+        RecordRateLimitWindowInput {
+            account_id: account_id.to_string(),
+            provider: provider.to_string(),
+            window_id: window_id.to_string(),
+            status: "ok".to_string(),
+            used_percent: Some(used_percent),
+            resets_at: Some("2026-12-29T00:00:00Z".to_string()),
+            observed_at: Some(observed_at.to_string()),
+            session_id: Some("s-scoped".to_string()),
+        }
+    }
+
+    #[test]
+    fn write_usage_scoped_isolates_distinct_accounts_same_provider() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        insert_test_provider_account(&db, "codex-a", "codex", 1, None);
+        insert_test_provider_account(&db, "codex-b", "codex", 1, None);
+        let scope_a = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-a".to_string(),
+            auth_generation: 1,
+        };
+        let scope_b = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-b".to_string(),
+            auth_generation: 1,
+        };
+
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &scope_a,
+                sample_window("codex", "codex-a", "weekly", 20.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect("write A")
+        );
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &scope_b,
+                sample_window("codex", "codex-b", "weekly", 75.0, "2026-12-22T01:01:00Z"),
+            )
+            .expect("write B")
+        );
+        assert_eq!(
+            db.bump_provider_account_auth_generation("codex-a")
+                .expect("bump A"),
+            2
+        );
+        assert!(
+            !db.upsert_rate_limit_window_scoped(
+                &scope_a,
+                sample_window("codex", "codex-a", "weekly", 99.0, "2026-12-22T01:02:00Z"),
+            )
+            .expect("stale write A")
+        );
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &scope_b,
+                sample_window("codex", "codex-b", "weekly", 80.0, "2026-12-22T01:03:00Z"),
+            )
+            .expect("update B")
+        );
+
+        let limits = db.usage_limits().expect("limits");
+        assert_eq!(limits.windows.len(), 2);
+        let win_a = limits
+            .windows
+            .iter()
+            .find(|w| w.account_id == "codex-a")
+            .expect("window A");
+        let win_b = limits
+            .windows
+            .iter()
+            .find(|w| w.account_id == "codex-b")
+            .expect("window B");
+        assert_eq!(win_a.used_percent, Some(20.0));
+        assert_eq!(win_b.used_percent, Some(80.0));
+    }
+
+    #[test]
+    fn write_usage_scoped_rejects_stale_and_future_auth_generations() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        insert_test_provider_account(&db, "codex-gen", "codex", 1, None);
+        let gen1 = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-gen".to_string(),
+            auth_generation: 1,
+        };
+        let gen2 = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-gen".to_string(),
+            auth_generation: 2,
+        };
+        let gen3 = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-gen".to_string(),
+            auth_generation: 3,
+        };
+
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &gen1,
+                sample_window("codex", "codex-gen", "5h", 15.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect("gen 1 write")
+        );
+        assert_eq!(
+            db.bump_provider_account_auth_generation("codex-gen")
+                .expect("bump"),
+            2
+        );
+        assert!(
+            !db.upsert_rate_limit_window_scoped(
+                &gen1,
+                sample_window("codex", "codex-gen", "5h", 90.0, "2026-12-22T01:05:00Z"),
+            )
+            .expect("stale gen 1")
+        );
+        assert!(
+            !db.upsert_rate_limit_window_scoped(
+                &gen3,
+                sample_window("codex", "codex-gen", "5h", 95.0, "2026-12-22T01:06:00Z"),
+            )
+            .expect("future gen 3")
+        );
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &gen2,
+                sample_window("codex", "codex-gen", "5h", 30.0, "2026-12-22T01:07:00Z"),
+            )
+            .expect("current gen 2")
+        );
+
+        let limits = db.usage_limits().expect("limits");
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].used_percent, Some(30.0));
+    }
+
+    #[test]
+    fn write_usage_scoped_rejects_provider_mismatch_and_invalid_scope() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        insert_test_provider_account(&db, "codex-only", "codex", 1, None);
+        insert_test_provider_account(&db, "agy-acc", "agy", 1, None);
+
+        let wrong_provider = RateLimitWriteScope {
+            provider: "claude".to_string(),
+            account_id: "codex-only".to_string(),
+            auth_generation: 1,
+        };
+        let err = db
+            .upsert_rate_limit_window_scoped(
+                &wrong_provider,
+                sample_window("claude", "codex-only", "5h", 10.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect_err("wrong provider for registered account");
+        assert!(matches!(
+            err,
+            DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                ..
+            }
+        ));
+
+        let codex_scope = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-only".to_string(),
+            auth_generation: 1,
+        };
+        let err = db
+            .upsert_rate_limit_window_scoped(
+                &codex_scope,
+                sample_window("claude", "codex-only", "5h", 10.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect_err("window provider disagrees with scope");
+        assert!(matches!(
+            err,
+            DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                ..
+            }
+        ));
+
+        let err = db
+            .upsert_rate_limit_window_scoped(
+                &codex_scope,
+                sample_window("codex", "other-acc", "5h", 10.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect_err("window account disagrees with scope");
+        assert!(matches!(
+            err,
+            DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                ..
+            }
+        ));
+
+        let bad_host = RateLimitWriteScope {
+            provider: "claude".to_string(),
+            account_id: "default:codex".to_string(),
+            auth_generation: 0,
+        };
+        let err = db
+            .upsert_rate_limit_window_scoped(
+                &bad_host,
+                sample_window(
+                    "claude",
+                    "default:codex",
+                    "5h",
+                    10.0,
+                    "2026-12-22T01:00:00Z",
+                ),
+            )
+            .expect_err("host alias disagrees with provider");
+        assert!(matches!(
+            err,
+            DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                ..
+            }
+        ));
+
+        for invalid in [
+            RateLimitWriteScope {
+                provider: " ".to_string(),
+                account_id: "codex-only".to_string(),
+                auth_generation: 1,
+            },
+            RateLimitWriteScope {
+                provider: "unknown".to_string(),
+                account_id: "codex-only".to_string(),
+                auth_generation: 1,
+            },
+            RateLimitWriteScope {
+                provider: "codex".to_string(),
+                account_id: "".to_string(),
+                auth_generation: 1,
+            },
+            RateLimitWriteScope {
+                provider: "codex".to_string(),
+                account_id: "codex-only".to_string(),
+                auth_generation: -1,
+            },
+        ] {
+            let err = db
+                .upsert_rate_limit_window_scoped(
+                    &invalid,
+                    sample_window("codex", "codex-only", "5h", 1.0, "2026-12-22T01:00:00Z"),
+                )
+                .expect_err("invalid scope rejected");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_rate_limit_scope",
+                    ..
+                }
+            ));
+        }
+
+        let alias_scope = RateLimitWriteScope {
+            provider: "antigravity".to_string(),
+            account_id: "agy-acc".to_string(),
+            auth_generation: 1,
+        };
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &alias_scope,
+                sample_window("agy", "agy-acc", "weekly", 42.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect("normalized antigravity matches agy")
+        );
+    }
+
+    #[test]
+    fn write_usage_scoped_rejects_deleted_and_archived_accounts_without_host_fallback() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        insert_test_provider_account(&db, "deleted-acc", "codex", 1, None);
+        insert_test_provider_account(
+            &db,
+            "archived-acc",
+            "codex",
+            1,
+            Some("2026-12-22T00:10:00Z"),
+        );
+        db.with_write_tx(|tx| {
+            tx.execute("DELETE FROM provider_accounts WHERE id = 'deleted-acc'", [])?;
+            Ok(())
+        })
+        .expect("delete account");
+
+        assert!(
+            !db.upsert_rate_limit_window_scoped(
+                &RateLimitWriteScope {
+                    provider: "codex".to_string(),
+                    account_id: "deleted-acc".to_string(),
+                    auth_generation: 1,
+                },
+                sample_window("codex", "deleted-acc", "5h", 12.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect("deleted account ignored")
+        );
+        assert!(
+            !db.upsert_rate_limit_window_scoped(
+                &RateLimitWriteScope {
+                    provider: "codex".to_string(),
+                    account_id: "archived-acc".to_string(),
+                    auth_generation: 1,
+                },
+                sample_window("codex", "archived-acc", "5h", 12.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect("archived account ignored")
+        );
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+
+        let host_scope = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "default:codex".to_string(),
+            auth_generation: 0,
+        };
+        assert!(
+            db.upsert_rate_limit_window_scoped(
+                &host_scope,
+                sample_window("codex", "default:codex", "5h", 5.0, "2026-12-22T01:00:00Z"),
+            )
+            .expect("unregistered host alias allowed")
+        );
+
+        insert_test_provider_account(&db, "default:codex", "codex", 2, None);
+        assert!(
+            !db.upsert_rate_limit_window_scoped(
+                &host_scope,
+                sample_window("codex", "default:codex", "5h", 99.0, "2026-12-22T01:05:00Z"),
+            )
+            .expect("registered row overrides host alias")
+        );
+        let limits = db.usage_limits().expect("limits");
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].used_percent, Some(5.0));
+    }
+
+    #[test]
+    fn write_usage_scoped_codex_probe_checks_probe_and_auth_generations_independently() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        insert_test_provider_account(&db, "codex-probe", "codex", 1, None);
+        let gen1 = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-probe".to_string(),
+            auth_generation: 1,
+        };
+        let gen2 = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-probe".to_string(),
+            auth_generation: 2,
+        };
+
+        assert!(
+            !db.apply_codex_quota_probe_scoped(
+                &gen1,
+                1,
+                "2026-12-22T01:00:00Z",
+                vec![sample_window(
+                    "codex",
+                    "codex-probe",
+                    "weekly",
+                    10.0,
+                    "2026-12-22T01:00:00Z",
+                )],
+            )
+            .expect("missing probe table returns false")
+        );
+
+        let err = db
+            .apply_codex_quota_probe_scoped(
+                &RateLimitWriteScope {
+                    provider: "claude".to_string(),
+                    account_id: "codex-probe".to_string(),
+                    auth_generation: 1,
+                },
+                1,
+                "2026-12-22T01:00:00Z",
+                vec![],
+            )
+            .expect_err("non-codex probe rejected");
+        assert!(matches!(
+            err,
+            DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                ..
+            }
+        ));
+
+        let probe_1 = db.begin_codex_quota_probe("codex-probe").expect("probe 1");
+        let probe_2 = db.begin_codex_quota_probe("codex-probe").expect("probe 2");
+        assert!(
+            db.apply_codex_quota_probe_scoped(
+                &gen1,
+                probe_2,
+                "2026-12-22T01:01:00Z",
+                vec![sample_window(
+                    "codex",
+                    "codex-probe",
+                    "weekly",
+                    25.0,
+                    "2026-12-22T01:01:00Z",
+                )],
+            )
+            .expect("probe 2 gen 1")
+        );
+        assert!(
+            !db.apply_codex_quota_probe_scoped(
+                &gen1,
+                probe_1,
+                "2026-12-22T01:02:00Z",
+                vec![sample_window(
+                    "codex",
+                    "codex-probe",
+                    "weekly",
+                    99.0,
+                    "2026-12-22T01:02:00Z",
+                )],
+            )
+            .expect("stale probe 1 gen 1")
+        );
+
+        assert_eq!(
+            db.bump_provider_account_auth_generation("codex-probe")
+                .expect("bump"),
+            2
+        );
+        let probe_3 = db.begin_codex_quota_probe("codex-probe").expect("probe 3");
+        assert!(
+            !db.apply_codex_quota_probe_scoped(
+                &gen1,
+                probe_3,
+                "2026-12-22T01:05:00Z",
+                vec![sample_window(
+                    "codex",
+                    "codex-probe",
+                    "weekly",
+                    88.0,
+                    "2026-12-22T01:05:00Z",
+                )],
+            )
+            .expect("fresh probe 3 stale auth gen 1")
+        );
+        let after_stale = db.usage_limits().expect("limits after stale auth gen");
+        assert_eq!(after_stale.windows.len(), 1);
+        assert_eq!(after_stale.windows[0].status, "ok");
+        assert_eq!(after_stale.windows[0].used_percent, Some(25.0));
+
+        assert!(
+            db.apply_codex_quota_probe_scoped(
+                &gen2,
+                probe_3,
+                "2026-12-22T01:06:00Z",
+                vec![sample_window(
+                    "codex",
+                    "codex-probe",
+                    "weekly",
+                    40.0,
+                    "2026-12-22T01:06:00Z",
+                )],
+            )
+            .expect("fresh probe 3 current auth gen 2")
+        );
+        let after_ok = db.usage_limits().expect("limits after gen 2");
+        assert_eq!(after_ok.windows[0].used_percent, Some(40.0));
+    }
+
+    #[test]
+    fn write_usage_scoped_turn_usage_preserved_when_limit_scope_rejected() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        insert_test_provider_account(&db, "codex-turn", "codex", 1, None);
+        assert_eq!(
+            db.bump_provider_account_auth_generation("codex-turn")
+                .expect("bump"),
+            2
+        );
+
+        let stale_scope = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-turn".to_string(),
+            auth_generation: 1,
+        };
+        let current_scope = RateLimitWriteScope {
+            provider: "codex".to_string(),
+            account_id: "codex-turn".to_string(),
+            auth_generation: 2,
+        };
+
+        db.with_write_tx(|tx| {
+            record_turn_usage_and_limits_scoped_on_conn(
+                tx,
+                &stale_scope,
+                Some(RecordTurnUsageInput {
+                    session_id: "s-keep".to_string(),
+                    turn_id: "t-1".to_string(),
+                    thread_id: "th-keep".to_string(),
+                    provider: "codex".to_string(),
+                    account_id: Some("codex-turn".to_string()),
+                    model: "gpt-5.4".to_string(),
+                    role: "agent".to_string(),
+                    source: "user".to_string(),
+                    input_tokens: 500,
+                    output_tokens: 200,
+                    usage_observed: true,
+                    ts: Some("2026-12-22T02:00:00Z".to_string()),
+                    ..Default::default()
+                }),
+                None,
+                &[sample_window(
+                    "codex",
+                    "codex-turn",
+                    "5h",
+                    99.0,
+                    "2026-12-22T02:00:00Z",
+                )],
+            )
+        })
+        .expect("stale limit scope must still persist turn usage");
+
+        let report = db
+            .usage_report("2026-12-22", "2026-12-22", None)
+            .expect("report");
+        assert_eq!(report.totals.turns, 1);
+        assert_eq!(report.totals.input_tokens, 500);
+        assert_eq!(report.totals.output_tokens, 200);
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+
+        db.with_write_tx(|tx| {
+            record_turn_usage_and_limits_scoped_on_conn(
+                tx,
+                &current_scope,
+                Some(RecordTurnUsageInput {
+                    session_id: "s-keep".to_string(),
+                    turn_id: "t-2".to_string(),
+                    thread_id: "th-keep".to_string(),
+                    provider: "codex".to_string(),
+                    account_id: Some("codex-turn".to_string()),
+                    model: "gpt-5.4".to_string(),
+                    role: "agent".to_string(),
+                    source: "user".to_string(),
+                    input_tokens: 300,
+                    output_tokens: 100,
+                    usage_observed: true,
+                    ts: Some("2026-12-22T02:01:00Z".to_string()),
+                    ..Default::default()
+                }),
+                None,
+                &[sample_window(
+                    "codex",
+                    "codex-turn",
+                    "5h",
+                    35.0,
+                    "2026-12-22T02:01:00Z",
+                )],
+            )
+        })
+        .expect("current scope persists both");
+
+        let report_after = db
+            .usage_report("2026-12-22", "2026-12-22", None)
+            .expect("report after");
+        assert_eq!(report_after.totals.turns, 2);
+        assert_eq!(report_after.totals.input_tokens, 800);
+        let limits = db.usage_limits().expect("limits");
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].used_percent, Some(35.0));
     }
 }
