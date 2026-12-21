@@ -649,6 +649,12 @@ impl ServerState {
             provider_update.recover_stale_active_updates(dir);
         }
         let mut batch2_inner = Batch2State::default();
+        if config.host_mode == HostMode::Normal && config.legacy_upstream.is_none() && db.is_some()
+        {
+            batch2_inner.setup_recovery_scope = data_dir
+                .as_deref()
+                .and_then(crate::routes_batch2::setup_recovery::initialize);
+        }
         batch2_inner.provider_update = Arc::clone(&provider_update);
         batch2_inner.auth_checks = Arc::clone(&auth_checks);
         batch2_inner.usage_cache = Arc::clone(&usage_cache);

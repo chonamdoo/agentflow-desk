@@ -782,8 +782,17 @@ pub enum BackendMsg {
     },
     AccountLoginCommandLoaded(u64, u64, Result<AccountLoginCommandResponse, String>),
     DismissAccountLoginCommand(u64, u64),
-    SetupStatusLoaded(u64, u64, Result<SetupStatusResponse, String>),
-    SetupCompleted(u64, Result<SetupCompleteResponse, String>),
+    SetupStatusLoaded(
+        u64,
+        u64,
+        Result<(SetupStatusResponse, Option<String>), String>,
+    ),
+    SetupCompleted(
+        u64,
+        u64,
+        crate::setup_recovery::Dispatch,
+        Result<SetupCompleteResponse, desk_protocol::DeskError>,
+    ),
     SetupLoginCommandLoaded {
         generation: u64,
         tool: String,
@@ -1097,7 +1106,7 @@ impl BackendMsg {
             | Self::AccountLoginCommandLoaded(generation, ..)
             | Self::ConnectionSnapshotUpdated(generation, _)
             | Self::SetupStatusLoaded(generation, ..)
-            | Self::SetupCompleted(generation, _)
+            | Self::SetupCompleted(generation, ..)
             | Self::SetupLoginCommandLoaded { generation, .. }
             | Self::ProvidersUpdated {
                 connection: generation,
@@ -1271,6 +1280,7 @@ struct QuotaRequests {
     action: AtomicU64,
     login: AtomicU64,
     setup: AtomicU64,
+    setup_save: AtomicU64,
 }
 
 impl QuotaRequests {
@@ -1283,6 +1293,7 @@ impl QuotaRequests {
             BackendMsg::AccountLoginCommandLoaded(_, request, _)
             | BackendMsg::DismissAccountLoginCommand(_, request) => (&self.login, request),
             BackendMsg::SetupStatusLoaded(_, request, _) => (&self.setup, request),
+            BackendMsg::SetupCompleted(_, request, ..) => (&self.setup_save, request),
             _ => return false,
         };
         latest.load(Ordering::Acquire) != *request
@@ -2340,6 +2351,22 @@ impl BackendController {
         }
         let client = slot.as_ref()?;
         Some((epoch.fetch_add(1, Ordering::AcqRel) + 1, client.clone()))
+    }
+
+    fn quota_request_with<T, E>(
+        &self,
+        connection: u64,
+        epoch: &AtomicU64,
+        disconnected: E,
+        commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(u64, DeskClient, T), E> {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection {
+            return Err(disconnected);
+        }
+        let client = slot.as_ref().ok_or(disconnected)?.clone();
+        let committed = commit()?;
+        Ok((epoch.fetch_add(1, Ordering::AcqRel) + 1, client, committed))
     }
 
     pub(crate) fn superseded_quota_request(&self, message: &BackendMsg) -> bool {
@@ -4373,7 +4400,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .get_setup_status(refresh)
+                .get_scoped_setup_status(refresh)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx
@@ -4383,15 +4410,69 @@ impl BackendController {
         true
     }
 
-    pub fn complete_setup(&self, generation: u64) {
-        let Some((_, client)) = self.quota_request(generation, &self.quota_requests.action) else {
-            return;
+    pub fn complete_setup(
+        &self,
+        generation: u64,
+        recovery: Option<&crate::setup_recovery::Store>,
+        start: bool,
+    ) -> Result<(), &'static str> {
+        self.complete_setup_with_pause(
+            generation,
+            recovery,
+            start,
+            crate::setup_recovery::lock_pause,
+        )
+    }
+
+    pub(crate) fn complete_setup_with_pause(
+        &self,
+        generation: u64,
+        recovery: Option<&crate::setup_recovery::Store>,
+        start: bool,
+        pause: impl FnMut(),
+    ) -> Result<(), &'static str> {
+        if self.client_for_view(generation).is_none() {
+            return Err("연결을 확인한 뒤 다시 시도하세요.");
+        }
+        let reserved = crate::setup_recovery::reserve_with(
+            recovery,
+            start,
+            crate::setup_recovery::BUSY,
+            crate::setup_recovery::RECORD_ERROR,
+            pause,
+            |pending| {
+                let epoch = &self.quota_requests.setup_save;
+                self.quota_request_with(
+                    generation,
+                    epoch,
+                    "연결을 확인한 뒤 다시 시도하세요.",
+                    || pending.commit(),
+                )
+            },
+        );
+        let (request, client, attempt) = match reserved {
+            Ok(reserved) => reserved,
+            Err(err) => {
+                if (err == crate::setup_recovery::BUSY
+                    || err == crate::setup_recovery::RECORD_ERROR)
+                    && self.client_for_view(generation).is_none()
+                {
+                    return Err("연결을 확인한 뒤 다시 시도하세요.");
+                }
+                return Err(err);
+            }
         };
+        let dispatch = crate::setup_recovery::Dispatch::new(recovery, attempt);
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client.complete_setup().await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::SetupCompleted(generation, res)).await;
+            let res = client.complete_scoped_setup(dispatch.scope()).await;
+            let _ = tx
+                .send(BackendMsg::SetupCompleted(
+                    generation, request, dispatch, res,
+                ))
+                .await;
         });
+        Ok(())
     }
 
     pub fn fetch_setup_login_command(
