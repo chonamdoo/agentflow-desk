@@ -8,19 +8,18 @@ test("ws-ticket probe succeeds once, rejects reuse, and keeps local owner cookie
   try {
     let primaryWsHellos = 0;
     let primaryWsClosed = false;
-    await page.routeWebSocket(
-      (url) => url.pathname === "/ws" && !url.searchParams.has("ticket"),
-      (socket) => {
-        const upstream = socket.connectToServer();
-        upstream.onMessage((message) => {
-          if (JSON.parse(String(message)).type === "hello") primaryWsHellos += 1;
-          socket.send(message);
-        });
-        socket.onClose(() => {
-          primaryWsClosed = true;
-        });
-      },
-    );
+    page.on("websocket", (ws) => {
+      const url = new URL(ws.url());
+      if (url.pathname !== "/ws" || url.searchParams.has("ticket")) return;
+      ws.on("framereceived", (frame) => {
+        if (typeof frame.payload === "string" && frame.payload.includes('"type":"hello"')) {
+          primaryWsHellos += 1;
+        }
+      });
+      ws.on("close", () => {
+        primaryWsClosed = true;
+      });
+    });
 
     const headers = { authorization: `Bearer ${server.token}` };
     const setup = await page.request.post(`${server.url}/api/setup/complete`, {
