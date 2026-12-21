@@ -126,6 +126,29 @@ function useBrowserOnline(): boolean {
   return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, () => true);
 }
 
+function findFirstUsableButton(
+  candidates: readonly (HTMLButtonElement | null | undefined)[],
+  containers: readonly (ParentNode | null | undefined)[],
+): HTMLButtonElement | null {
+  for (const candidate of candidates) {
+    const element = candidate ?? null;
+    if (isSafelyFocusable(element)) {
+      return element;
+    }
+  }
+  for (const container of containers) {
+    if (!container) continue;
+    for (const button of container.querySelectorAll<HTMLButtonElement>(
+      'button:not([tabindex="-1"])',
+    )) {
+      if (isSafelyFocusable(button)) {
+        return button;
+      }
+    }
+  }
+  return null;
+}
+
 function PmGitHubStarterIssues({
   project,
   draftKey,
@@ -184,6 +207,7 @@ function PmGitHubStarterIssues({
 
   const reqSeqRef = useRef(0);
   const focusFrameRef = useRef<number | null>(null);
+  const issuesContainerRef = useRef<HTMLDivElement | null>(null);
   const issueTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const issueDraftTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const pendingDialogCloseRef = useRef<PendingPmDialogClose | null>(null);
@@ -402,6 +426,14 @@ function PmGitHubStarterIssues({
     });
   };
 
+  const resolveUsableButton = (
+    candidates: readonly (HTMLButtonElement | null | undefined)[],
+  ): HTMLButtonElement | null =>
+    findFirstUsableButton(candidates, [
+      issuesContainerRef.current,
+      issuesContainerRef.current?.closest('[data-testid="pm-d-guide"]'),
+    ]);
+
   const handleCloseDetail = (issueNumber: number) => {
     const capturedProjectId = project.id;
     const capturedMaterialKey = selectedMaterialKey;
@@ -409,7 +441,11 @@ function PmGitHubStarterIssues({
     setDetailIssue(null);
     setValidatingState(null);
     restoreTriggerFocus(
-      () => issueTriggerRefs.current[issueNumber] ?? null,
+      () =>
+        resolveUsableButton([
+          issueTriggerRefs.current[issueNumber],
+          issueDraftTriggerRefs.current[issueNumber],
+        ]),
       capturedProjectId,
       capturedMaterialKey,
     );
@@ -565,7 +601,11 @@ function PmGitHubStarterIssues({
         });
         void queryClient.invalidateQueries({ queryKey: ["pm-starter-issues", capturedProjectId] });
         restoreTriggerFocus(
-          () => issueTriggerRefs.current[item.number] ?? null,
+          () =>
+            resolveUsableButton([
+              issueTriggerRefs.current[item.number],
+              issueDraftTriggerRefs.current[item.number],
+            ]),
           capturedProjectId,
           capturedMaterialKey,
           true,
@@ -578,7 +618,11 @@ function PmGitHubStarterIssues({
         item: reval.item ?? item,
       });
       restoreTriggerFocus(
-        () => issueTriggerRefs.current[item.number] ?? null,
+        () =>
+          resolveUsableButton([
+            issueTriggerRefs.current[item.number],
+            issueDraftTriggerRefs.current[item.number],
+          ]),
         capturedProjectId,
         capturedMaterialKey,
         true,
@@ -615,7 +659,11 @@ function PmGitHubStarterIssues({
         reason,
       });
       restoreTriggerFocus(
-        () => issueTriggerRefs.current[item.number] ?? null,
+        () =>
+          resolveUsableButton([
+            issueTriggerRefs.current[item.number],
+            issueDraftTriggerRefs.current[item.number],
+          ]),
         capturedProjectId,
         capturedMaterialKey,
         true,
@@ -629,7 +677,11 @@ function PmGitHubStarterIssues({
   if (items.length === 0 && noticeKind === "none" && !visibleDetailBlocked && !canUndo) return null;
 
   return (
-    <div className="mt-[var(--s4u)] w-full text-left" data-testid="pm-starter-issues">
+    <div
+      ref={issuesContainerRef}
+      className="mt-[var(--s4u)] w-full text-left"
+      data-testid="pm-starter-issues"
+    >
       {canUndo && (
         <div
           role="status"
@@ -853,18 +905,17 @@ function PmGitHubStarterIssues({
           ) {
             return;
           }
-          if (isSafelyFocusable(pending.triggerEl)) {
-            pending.triggerEl.focus();
-            return;
-          }
-          if (pending.triggerEl && !pending.triggerEl.isConnected && pending.issueNumber !== null) {
-            const fallback =
-              issueDraftTriggerRefs.current[pending.issueNumber] ??
-              issueTriggerRefs.current[pending.issueNumber] ??
-              null;
-            if (isSafelyFocusable(fallback)) {
-              fallback.focus();
-            }
+          const fallbackTarget = resolveUsableButton(
+            pending.issueNumber !== null
+              ? [
+                  pending.triggerEl,
+                  issueDraftTriggerRefs.current[pending.issueNumber],
+                  issueTriggerRefs.current[pending.issueNumber],
+                ]
+              : [pending.triggerEl],
+          );
+          if (fallbackTarget) {
+            fallbackTarget.focus();
           }
         }}
         onAppend={() => {

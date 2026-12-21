@@ -226,6 +226,42 @@ test("PM starter issue detail close restores keyboard focus to triggering view b
     await expect(draftBtn).toBeFocused();
     await expect(input).toHaveValue(rawDraft);
 
+    await draftBtn.focus();
+    await draftBtn.press("Enter");
+    await expect(overwriteDialog).toBeVisible();
+    await draftBtn.evaluate((el) => {
+      (el as HTMLElement).hidden = true;
+    });
+    await page.keyboard.press("Escape");
+    await expect(overwriteDialog).toBeHidden();
+    await waitTwoFrames(page);
+    await expect(draftBtn).not.toBeFocused();
+    await expect(viewBtn).toBeFocused();
+    await expect(input).not.toBeFocused();
+    await expect(input).toHaveValue(rawDraft);
+
+    await draftBtn.evaluate((el) => {
+      (el as HTMLElement).hidden = false;
+    });
+    await expect(draftBtn).toBeVisible();
+    await draftBtn.focus();
+    await draftBtn.press("Enter");
+    await expect(overwriteDialog).toBeVisible();
+    await draftBtn.evaluate((el) => {
+      (el as HTMLButtonElement).disabled = true;
+    });
+    await viewBtn.evaluate((el) => {
+      el.setAttribute("inert", "");
+    });
+    await page.keyboard.press("Escape");
+    await expect(overwriteDialog).toBeHidden();
+    await waitTwoFrames(page);
+    await expect(draftBtn).not.toBeFocused();
+    await expect(viewBtn).not.toBeFocused();
+    await expect(input).not.toBeFocused();
+    await expect(page.getByTestId("pm-starter-writing")).toBeFocused();
+    await expect(input).toHaveValue(rawDraft);
+
     expect(mutationPosts).toEqual([]);
   } finally {
     await context.close();
