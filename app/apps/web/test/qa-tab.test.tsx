@@ -1,4 +1,12 @@
-import type { AfPr, AfRun, QaAttempt, QaJobResult, QaRequest, QaVerdict } from "@codeden/contracts";
+import type {
+  AfPr,
+  AfRun,
+  QaAttempt,
+  QaJobResult,
+  QaNodeListResponse,
+  QaRequest,
+  QaVerdict,
+} from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfRunPanel } from "@/components/af/af-run-panel";
@@ -104,6 +112,7 @@ function makeClientWithQa(
   return {
     ...base,
     qa: {
+      listNodes: vi.fn(async () => ({ nodes: [], anyOnline: false })),
       listRequests: vi.fn(async () => ({ requests: structuredClone(current) })),
       getRequest: vi.fn(async (id: string) => {
         const found = current.find((r) => r.requestId === id);
@@ -353,7 +362,7 @@ describe("TaskQaTab UI", () => {
         afRun="run-91c4"
         prs={[makePr()]}
         sessionScope="local_owner"
-        nodeOnline={false}
+        nodes={[]}
       />,
       unknownClient,
     );
@@ -840,5 +849,187 @@ describe("TaskQaTab UI", () => {
       expect(client.qa.createRequest).toHaveBeenCalledTimes(1);
     });
     expect(await screen.findByTestId("qa-request-switcher")).toBeTruthy();
+  });
+});
+
+type QaNodeRow = QaNodeListResponse["nodes"][number];
+
+const PANEL_RUN: AfRun = {
+  run: "run-91c4",
+  project: "proj-1",
+  card_state: "WORKING",
+  worktree: "/tmp/wt/run-91c4",
+};
+
+function makeNode(overrides: Partial<QaNodeRow> = {}): QaNodeRow {
+  return {
+    nodeId: "node-studio",
+    label: "스튜디오 맥",
+    platforms: ["ios"],
+    projectIds: ["proj-1"],
+    online: true,
+    ...overrides,
+  };
+}
+
+const NON_MATCHING_NODES: QaNodeRow[] = [
+  makeNode({ nodeId: "node-other-project", label: "다른 프로젝트 노드", projectIds: ["proj-9"] }),
+  makeNode({ nodeId: "node-android-only", label: "안드로이드 전용 노드", platforms: ["android"] }),
+  makeNode({ nodeId: "node-sleeping", label: "꺼진 iOS 노드", online: false }),
+];
+
+function renderPanel(listNodes: CodeDenClient["qa"]["listNodes"], run: AfRun = PANEL_RUN) {
+  const client = makeClientWithQa([makeRequest({ requiredPlatforms: ["ios"] })], { listNodes });
+  renderWithClient(<AfRunPanel run={run} prs={[makePr()]} onClose={() => {}} />, client);
+}
+
+function statusBarText(): string {
+  return screen.getByTestId("qa-node-status-bar").textContent ?? "";
+}
+
+function statusTone(): string | null {
+  return screen.getByTestId("qa-node-status-bar").getAttribute("data-t");
+}
+
+describe("QA node status wire", () => {
+  it("queries nodes only after the QA tab opens and shows only the scoped online node label", async () => {
+    const listNodes = vi.fn(async () => ({
+      nodes: [...NON_MATCHING_NODES, makeNode()],
+      anyOnline: true,
+    }));
+    renderPanel(listNodes);
+
+    expect(screen.getByTestId("af-run-tab-overview").getAttribute("aria-selected")).toBe("true");
+    expect(listNodes).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    await waitFor(() => {
+      expect(statusBarText()).toContain("QA 노드 연결됨");
+    });
+    expect(listNodes).toHaveBeenCalled();
+    expect(statusBarText()).toContain("스튜디오 맥");
+    for (const node of NON_MATCHING_NODES) {
+      expect(statusBarText()).not.toContain(node.label);
+    }
+  });
+
+  it("treats empty project and platform lists as wildcard", async () => {
+    const listNodes = vi.fn(async () => ({
+      nodes: [
+        makeNode({ nodeId: "node-shared", label: "공용 노드", platforms: [], projectIds: [] }),
+      ],
+      anyOnline: true,
+    }));
+    renderPanel(listNodes);
+
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    await waitFor(() => {
+      expect(statusBarText()).toContain("QA 노드 연결됨");
+    });
+    expect(statusBarText()).toContain("공용 노드");
+  });
+
+  it("shows offline when only unrelated-project, wrong-platform, or offline nodes exist despite anyOnline", async () => {
+    const listNodes = vi.fn(async () => ({ nodes: NON_MATCHING_NODES, anyOnline: true }));
+    renderPanel(listNodes);
+
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    await waitFor(() => {
+      expect(statusBarText()).toContain("QA 노드 오프라인");
+    });
+    const text = statusBarText();
+    expect(text).not.toContain("QA 노드 연결됨");
+    expect(text).not.toContain("QA 노드 확인 불가");
+    expect(statusTone()).not.toBe("ok");
+  });
+
+  it("keeps node status unknown, not online or offline, when the node query is rejected", async () => {
+    const listNodes = vi.fn(async () => {
+      throw new Error("노드 조회 실패");
+    });
+    renderPanel(listNodes);
+
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    await waitFor(() => {
+      expect(statusBarText()).toContain("QA 노드 확인 불가");
+    });
+    expect(listNodes).toHaveBeenCalled();
+    const text = statusBarText();
+    expect(text).not.toContain("QA 노드 연결됨");
+    expect(text).not.toContain("QA 노드 오프라인");
+    expect(statusTone()).not.toBe("ok");
+  });
+
+  it("refetches on QA re-entry and drops the stale online label when the next node query rejects", async () => {
+    const listNodes = vi.fn(async () => ({ nodes: [makeNode()], anyOnline: true }));
+    renderPanel(listNodes);
+
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    await waitFor(() => {
+      expect(statusBarText()).toContain("QA 노드 연결됨");
+    });
+    expect(statusBarText()).toContain("스튜디오 맥");
+    expect(listNodes).toHaveBeenCalledTimes(1);
+
+    listNodes.mockRejectedValue(new Error("노드 재조회 실패"));
+    fireEvent.click(screen.getByTestId("af-run-tab-overview"));
+    expect(screen.queryByTestId("qa-node-status-bar")).toBeNull();
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+
+    await waitFor(() => {
+      expect(listNodes).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(statusBarText()).toContain("QA 노드 확인 불가");
+    });
+    const text = statusBarText();
+    expect(text).not.toContain("QA 노드 연결됨");
+    expect(text).not.toContain("스튜디오 맥");
+    expect(text).not.toContain("QA 노드 오프라인");
+    expect(statusTone()).not.toBe("ok");
+  });
+
+  it("does not query nodes when the run has no real project", async () => {
+    const listNodes = vi.fn(async () => ({ nodes: [makeNode()], anyOnline: true }));
+    renderPanel(listNodes, { ...PANEL_RUN, project: "" });
+
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(listNodes).not.toHaveBeenCalled();
+    expect(screen.queryByText(/QA 노드 연결됨/)).toBeNull();
+  });
+
+  it("httpQaApi.listNodes GETs /qa/nodes and rejects malformed node lists", async () => {
+    const node = makeNode({ projectIds: [] });
+    let payload: unknown = {
+      nodes: [{ ...node, heartbeatAt: "2026-12-22T00:00:00.000Z", token: "secret" }],
+      anyOnline: true,
+      serverOnly: "x",
+    };
+    const get = vi.fn(async (_path: string, parse?: (raw: unknown) => unknown) =>
+      parse ? parse(payload) : payload,
+    );
+    const fetcher = {
+      get,
+      post: vi.fn(),
+      put: vi.fn(),
+      delete: vi.fn(),
+      raw: vi.fn(),
+    } as unknown as Fetcher;
+    const api = httpQaApi(fetcher, "http://127.0.0.1:4327");
+
+    await expect(api.listNodes()).resolves.toEqual({ nodes: [node], anyOnline: true });
+    expect(get.mock.calls[0]?.[0]).toBe("/qa/nodes");
+
+    for (const bad of [
+      { nodes: [{ ...node, online: "yes" }], anyOnline: true },
+      { nodes: [{ ...node, platforms: ["windows"] }], anyOnline: true },
+      { nodes: [node] },
+    ]) {
+      payload = bad;
+      await expect(api.listNodes()).rejects.toThrow();
+    }
   });
 });

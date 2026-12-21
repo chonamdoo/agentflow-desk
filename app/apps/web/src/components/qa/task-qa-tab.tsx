@@ -23,10 +23,13 @@ import {
   QA_BINDING_LINKS,
   QA_SUITE_OPTIONS,
   QA_VERDICT_LABELS,
+  type QaNodeRow,
+  type QaNodeStatus,
   type QaOverallVerdict,
   type QaSessionScope,
   REAL_DEVICE_MANUAL_CHECKS,
   resolveCancelNotice,
+  resolveQaNodeStatus,
   resolveRunPrCommit,
   shortSha,
 } from "./qa-helpers";
@@ -37,9 +40,59 @@ export interface TaskQaTabProps {
   readonly afRun: string;
   readonly prs?: readonly AfPr[];
   readonly sessionScope?: QaSessionScope | null;
+  readonly nodes?: readonly QaNodeRow[];
   readonly nodeOnline?: boolean;
-  readonly nodeName?: string | null;
   readonly draftBotNote?: string | null;
+}
+
+const QA_PLATFORM_SHORT_LABELS: Readonly<Record<QaPlatform, string>> = {
+  android: "Android",
+  ios: "iOS",
+};
+
+const NODE_BAR_TONES: Readonly<Record<QaNodeStatus["state"], string>> = {
+  online: "ok",
+  offline: "off",
+  unknown: "wait",
+};
+
+function formatPlatforms(platforms: readonly QaPlatform[]): string {
+  return platforms.map((platform) => QA_PLATFORM_SHORT_LABELS[platform]).join(" · ");
+}
+
+function nodeStatusCopy(status: QaNodeStatus): { readonly title: string; readonly detail: string } {
+  if (status.state === "online") {
+    const covered = formatPlatforms(status.coveredPlatforms);
+    return {
+      title: `QA 노드 연결됨 — ${status.labels.join(", ")}`,
+      detail:
+        status.missingPlatforms.length === 0
+          ? `${covered} 노드가 연결되어 있습니다`
+          : `${covered} 노드만 연결되어 있습니다`,
+    };
+  }
+  if (status.state === "offline") {
+    return {
+      title: "QA 노드 오프라인",
+      detail: `${formatPlatforms(status.missingPlatforms)} 노드가 연결되어 있지 않습니다`,
+    };
+  }
+  return { title: "QA 노드 확인 불가", detail: "노드 연결 상태를 확인하지 못했습니다" };
+}
+
+function nodeQueueNotice(status: QaNodeStatus): string | null {
+  if (status.state === "offline") return "노드가 연결되기 전에는 실행되지 않습니다";
+  if (status.state === "unknown") return "노드 상태를 몰라 언제 실행될지 알 수 없습니다";
+  if (status.missingPlatforms.length > 0) {
+    return `연결된 노드가 없어 ${formatPlatforms(status.missingPlatforms)} 테스트는 실행되지 않습니다`;
+  }
+  return null;
+}
+
+function NodeStatusIcon({ status }: { readonly status: QaNodeStatus }) {
+  if (status.state === "online") return <Wifi className="size-4 text-[var(--done)]" />;
+  if (status.state === "offline") return <WifiOff className="size-4 text-[var(--fg3)]" />;
+  return <HelpCircle className="size-4 text-[var(--needs)]" />;
 }
 
 function overallTone(verdict: QaOverallVerdict): {
@@ -111,6 +164,7 @@ function QaRequestCreateCard({
   pendingCreate,
   onCreate,
   onCancel,
+  nodeNotice,
 }: {
   readonly title: string;
   readonly testId: string;
@@ -123,6 +177,7 @@ function QaRequestCreateCard({
   readonly pendingCreate: boolean;
   readonly onCreate: () => void;
   readonly onCancel?: () => void;
+  readonly nodeNotice: string | null;
 }) {
   return (
     <div className="space-y-3" data-testid={testId}>
@@ -131,8 +186,8 @@ function QaRequestCreateCard({
         <div className="space-y-1">
           <p className="t-title text-[var(--fg)]">{title}</p>
           <p className="t-2xs ink3 max-w-md">
-            후보 빌드를 전용 Android AVD와 iOS Simulator에 올려 고정 테스트를 돌립니다. 결과는 이
-            탭으로 돌아옵니다.
+            전용 Android AVD·iOS Simulator에서 고정 테스트를 돌리는 요청입니다. 결과가 오면 이 탭에
+            보입니다.
           </p>
         </div>
 
@@ -205,6 +260,12 @@ function QaRequestCreateCard({
           </div>
         )}
 
+        {canMutate && nodeNotice && (
+          <p className="t-2xs text-[var(--needs)]" data-testid="qa-create-node-notice">
+            {nodeNotice}
+          </p>
+        )}
+
         <p className="t-3xs ink4">커밋은 이 작업의 PR에서 고릅니다 — 직접 입력하지 않습니다</p>
       </div>
 
@@ -228,8 +289,8 @@ export function TaskQaTab({
   afRun,
   prs,
   sessionScope = "local_owner",
-  nodeOnline = true,
-  nodeName = "로컬 QA 실행기",
+  nodes,
+  nodeOnline,
   draftBotNote = null,
 }: TaskQaTabProps) {
   const client = useClient();
@@ -408,9 +469,20 @@ export function TaskQaTab({
     ? evaluateQaOverallVerdict(activeRequest.requiredPlatforms, activeRequest.attempts)
     : null;
   const overallStyle = overallVerdict ? overallTone(overallVerdict) : null;
-  const cancelNotice = activeRequest
-    ? resolveCancelNotice(activeRequest.attempts, nodeOnline)
+  const liveNodes = nodes ?? (nodeOnline === false ? [] : undefined);
+  const draftNodeStatus = resolveQaNodeStatus(liveNodes, projectId, selectedPlatforms);
+  const requestNodeStatus = activeRequest
+    ? resolveQaNodeStatus(liveNodes, projectId, activeRequest.requiredPlatforms)
     : null;
+  const barNodeStatus =
+    requestNodeStatus && !showCreateRequest ? requestNodeStatus : draftNodeStatus;
+  const barNodeCopy = nodeStatusCopy(barNodeStatus);
+  const draftQueueNotice = nodeQueueNotice(draftNodeStatus);
+  const requestQueueNotice = requestNodeStatus ? nodeQueueNotice(requestNodeStatus) : null;
+  const cancelNotice =
+    activeRequest && requestNodeStatus
+      ? resolveCancelNotice(activeRequest.attempts, requestNodeStatus.state)
+      : null;
   const hasBindingMismatch = Boolean(
     activeRequest?.attempts.some((item) => item.result?.code === "binding_mismatch"),
   );
@@ -424,23 +496,19 @@ export function TaskQaTab({
 
   return (
     <div data-testid="task-qa-tab" className="space-y-4">
-      <div data-testid="qa-node-status-bar" data-t={nodeOnline ? "ok" : "off"} className="qbar">
+      <div
+        data-testid="qa-node-status-bar"
+        data-t={NODE_BAR_TONES[barNodeStatus.state]}
+        data-node-state={barNodeStatus.state}
+        role="status"
+        className="qbar"
+      >
         <span className="g">
-          {nodeOnline ? (
-            <Wifi className="size-4 text-[var(--done)]" />
-          ) : (
-            <WifiOff className="size-4 text-[var(--fg3)]" />
-          )}
+          <NodeStatusIcon status={barNodeStatus} />
         </span>
-        <div className="min-w-0 flex-1">
-          <p className="t-ui text-[var(--fg)]">
-            {nodeOnline ? `QA 노드 연결됨 — ${nodeName ?? "로컬 실행기"}` : "QA 노드 오프라인"}
-          </p>
-          <p className="t-2xs ink3">
-            {nodeOnline
-              ? "Android · iOS · 후보 빌드를 당겨 실행합니다"
-              : "노드가 돌아올 때까지 새 실행을 시작하지 않습니다"}
-          </p>
+        <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+          <p className="t-ui text-[var(--fg)]">{barNodeCopy.title}</p>
+          <p className="t-2xs ink3">{barNodeCopy.detail}</p>
         </div>
         {!canMutate && (
           <span className="chip t-3xs py-0.5" data-testid="qa-readonly-badge">
@@ -479,6 +547,7 @@ export function TaskQaTab({
           canMutate={canMutate}
           pendingCreate={pendingAction === "create"}
           onCreate={() => createMutation.mutate()}
+          nodeNotice={draftQueueNotice}
         />
       ) : (
         <div className="space-y-4">
@@ -535,6 +604,7 @@ export function TaskQaTab({
               pendingCreate={pendingAction === "create"}
               onCreate={() => createMutation.mutate()}
               onCancel={() => setShowCreateRequest(false)}
+              nodeNotice={draftQueueNotice}
             />
           )}
 
@@ -598,6 +668,11 @@ export function TaskQaTab({
                     <Check className="size-4" />
                     <span>승인하고 실행</span>
                   </button>
+                  {requestQueueNotice && (
+                    <p className="t-2xs text-[var(--needs)]" data-testid="qa-approve-node-notice">
+                      {requestQueueNotice}
+                    </p>
+                  )}
                   <p className="t-3xs ink4">통과해도 병합·완료는 승인되지 않습니다</p>
                 </div>
               ) : (

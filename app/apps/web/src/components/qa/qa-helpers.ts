@@ -4,6 +4,7 @@ import type {
   QaArtifact,
   QaAttempt,
   QaJobState,
+  QaNodeListResponse,
   QaPlatform,
   QaRequest,
   QaVerdict,
@@ -155,22 +156,70 @@ export function resolveRunPrCommit(afRun: string, prs: readonly AfPr[] | undefin
   return match ?? null;
 }
 
+export type QaNodeRow = QaNodeListResponse["nodes"][number];
+type QaNodeLiveState = "online" | "offline" | "unknown";
+
+export interface QaNodeStatus {
+  readonly state: QaNodeLiveState;
+  readonly labels: readonly string[];
+  readonly coveredPlatforms: readonly QaPlatform[];
+  readonly missingPlatforms: readonly QaPlatform[];
+}
+
+function nodeServesProject(node: QaNodeRow, projectId: string): boolean {
+  return node.projectIds.length === 0 || node.projectIds.includes(projectId);
+}
+
+function nodeServesPlatform(node: QaNodeRow, platform: QaPlatform): boolean {
+  return node.platforms.length === 0 || node.platforms.includes(platform);
+}
+
+export function resolveQaNodeStatus(
+  nodes: readonly QaNodeRow[] | undefined,
+  projectId: string,
+  platforms: readonly QaPlatform[],
+): QaNodeStatus {
+  if (!nodes || projectId.length === 0 || platforms.length === 0) {
+    return { state: "unknown", labels: [], coveredPlatforms: [], missingPlatforms: [] };
+  }
+  const matched = nodes.filter(
+    (node) =>
+      node.online &&
+      nodeServesProject(node, projectId) &&
+      platforms.some((platform) => nodeServesPlatform(node, platform)),
+  );
+  if (matched.length === 0) {
+    return { state: "offline", labels: [], coveredPlatforms: [], missingPlatforms: [...platforms] };
+  }
+  const coveredPlatforms = platforms.filter((platform) =>
+    matched.some((node) => nodeServesPlatform(node, platform)),
+  );
+  return {
+    state: "online",
+    labels: Array.from(new Set(matched.map((node) => node.label))),
+    coveredPlatforms,
+    missingPlatforms: platforms.filter((platform) => !coveredPlatforms.includes(platform)),
+  };
+}
+
+const CANCEL_NOTICE_LABELS: Readonly<Record<QaNodeLiveState, string>> = {
+  online: "취소 요청됨",
+  offline: "취소 요청됨 · 노드 오프라인",
+  unknown: "취소 요청됨 · 노드 확인 불가",
+};
+
 export function resolveCancelNotice(
   attempts: readonly QaAttempt[],
-  nodeOnline: boolean,
-): { readonly label: string; readonly detail: string; readonly platforms: QaPlatform[] } | null {
-  const pending = attempts.filter(
+  nodeState: QaNodeLiveState,
+): { readonly label: string; readonly detail: string } | null {
+  const pending = attempts.some(
     (item) =>
       item.cancelRequestedAt !== null && item.state !== "cancelled" && item.state !== "reported",
   );
-  if (pending.length === 0) return null;
-  const offline = !nodeOnline || pending.some((item) => item.state === "unknown");
-  const platforms = Array.from(new Set(pending.map((item) => item.platform)));
+  if (!pending) return null;
   return {
-    label: offline ? "취소 요청됨 · 노드 오프라인" : "취소 요청됨",
-    detail:
-      "노드가 프로세스를 끝내고 기기를 반납해 확인하면 그때 취소 완료로 바뀝니다. 그 전까지는 완료라고 적지 않습니다.",
-    platforms,
+    label: CANCEL_NOTICE_LABELS[nodeState],
+    detail: "노드가 실행을 멈추고 기기를 돌려준 뒤에 취소 완료로 바뀝니다",
   };
 }
 

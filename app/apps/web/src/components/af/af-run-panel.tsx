@@ -1,15 +1,60 @@
 import type { AfPr, AfRun } from "@codeden/contracts";
+import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, RotateCcw, ShieldCheck, WifiOff, X } from "lucide-react";
 import { type RefObject, useState } from "react";
 import type { QaSessionScope } from "@/components/qa/qa-helpers";
 import { TaskQaTab } from "@/components/qa/task-qa-tab";
 import { Button } from "@/components/ui/button";
+import { useClient } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { CardStateGlyph, cardStateBadgeClass } from "./af-card-list";
 import { AfRunReviewersView } from "./af-review-panel";
 import { resolveAuthoritativeRunState } from "./af-run-truth";
 
 type AfRunPanelTab = "overview" | "qa";
+
+const QA_NODES_REFRESH_MS = 15_000;
+const QA_NODES_TIMEOUT_MS = 8_000;
+
+function AfRunQaTab({
+  projectId,
+  afRun,
+  prs,
+  sessionScope,
+}: {
+  projectId: string;
+  afRun: string;
+  prs?: readonly AfPr[];
+  sessionScope?: QaSessionScope | null;
+}) {
+  const client = useClient();
+  const nodesQuery = useQuery({
+    queryKey: ["qa", "nodes", projectId],
+    queryFn: ({ signal }) =>
+      client.qa.listNodes({
+        signal: AbortSignal.any([signal, AbortSignal.timeout(QA_NODES_TIMEOUT_MS)]),
+      }),
+    enabled: projectId.trim() !== "",
+    refetchInterval: QA_NODES_REFRESH_MS,
+    refetchIntervalInBackground: false,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: "always",
+    staleTime: QA_NODES_REFRESH_MS * 2,
+    gcTime: 0,
+    retry: false,
+  });
+  const fresh = nodesQuery.isSuccess && nodesQuery.isFetchedAfterMount && !nodesQuery.isStale;
+  const nodes = fresh ? nodesQuery.data?.nodes : undefined;
+  return (
+    <TaskQaTab
+      projectId={projectId}
+      afRun={afRun}
+      prs={prs}
+      sessionScope={sessionScope}
+      nodes={nodes}
+    />
+  );
+}
 
 export function AfRunPanel({
   run,
@@ -204,7 +249,8 @@ export function AfRunPanel({
       </div>
 
       {activeTab === "qa" ? (
-        <TaskQaTab
+        <AfRunQaTab
+          key={effectiveProjectId}
           projectId={effectiveProjectId}
           afRun={run.run}
           prs={prs}
