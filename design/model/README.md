@@ -415,7 +415,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin project_materi
 
 ## 일반 세션 워크트리 생성 출처·자동 정리·수동 삭제 모델 (`worktree_retirement_model`, #2324)
 
-`CONTRACTS.md` §49의 생성 출처(`desk_created` | `external` | `unknown`), 초기 생성 지문(`CREATED_FP`), 확보 후 경로 교체 재검사, TTL 필터·keyset 페이지·실행 거절 백오프 기아 방지, 소유자 수동 삭제(보관·결속·확인·안전 검사·브랜치 보존), 보존·거절 시 `worktree_removed_at` 미기록을 세 개 하위 탐색(`provenance`, `retirement`, `ttl_order`)으로 검증한다.
+`CONTRACTS.md` §49의 생성 출처(`desk_created` | `external` | `unknown`), 초기 생성 지문(`CREATED_FP`), 확보 후 경로 교체 재검사, TTL 필터·페이지 진행·실행 거절 행의 순회 내 재선택 방지, 소유자 수동 삭제(보관·결속·확인·안전 검사·브랜치 보존), 보존·거절 시 `worktree_removed_at` 미기록을 세 개 하위 탐색(`provenance`, `retirement`, `ttl_order`)으로 검증한다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin worktree_retirement_model
@@ -423,7 +423,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin worktree_retir
 ```
 
 - **검증 결과 (`worktree_retirement_output.txt`)**: `provenance` 27상태·43전이, `retirement` 23,425상태·60,916전이, `ttl_order` 101상태·126전이, 반례 0, 도달 가능성 4/4(`clean_auto`, `clean_ttl`, `ext_preserve`, `manual_ok`), 변이 검출 36/36, 성질 19/19(`P1`–`P2`, `A1`–`A2`, `F1`, `T1`–`T2`, `M1`, `S1`–`S6`, `R1`–`R2`, `L1`–`L3`).
-- **원자성 가정 및 모델 범위 밖**: `delete_verified` 단일 전이는 이동 격리 후 재검증(`MovedWorktree::finish`) 절차를 전제한다. `server_create_start`의 `CREATED_FP = FS` 동시 설정은 생성 직후 `.git` gitdir 대조와 서버 내부 생성 핸들로 초기 지문을 원자적으로 캡처한다는 가정을 전제한다. `ttl_order`의 `defer_refused_prefix_via_backoff` 단일 전이는 지연 표지를 정렬 키 앞에 두어(`ORDER BY worktree_retire_checked_at NULLS FIRST, updated_at, id`) 영구 거절 행의 기아 재발을 막는 규칙을 추상화한다. 개별 파일 단위 unlink 경합, `af` 결속 세션 `409 af_worktree_forbidden`, 요청 JSON 위조 필드 파싱, 외부 열린 파일 핸들·하위 저장소/서브모듈 시스템 콜 검사는 #2325 DB · #2326 서버 통합 시험과 #2327 실서버 E2E가 검증한다.
+- **원자성 가정 및 모델 범위 밖**: `delete_verified` 단일 전이는 이동 격리 후 재검증(`MovedWorktree::finish`) 절차를 전제한다. `server_create_start`의 `CREATED_FP = FS` 동시 설정은 생성 직후 `.git` gitdir 대조와 서버 내부 생성 핸들로 초기 지문을 원자적으로 캡처한다는 가정을 전제한다. `ttl_order`의 `advance_keyset_page_past_open_pr`와 `defer_refused_prefix_via_backoff` 전이는 열린 PR과 실행 거절 행을 현재 순회의 미처리 집합에서 제외해 뒤의 적격 후보에 도달하는 규칙을 추상화한다. `CONTRACTS.md` §49.3은 `worktree_retire_state = 'pending'`인 유한한 점검 집합과 `ORDER BY updated_at, id` 페이지 조회로 이 규칙을 구현한다. SQLite 인덱스 선택, 점검 결과의 영속화, 혼합 선행 행, 데몬 재시작과 순회 중 새로 적격이 된 행의 처리는 #2325 DB 시험과 #2326 서버 통합 시험에서 검증한다. 개별 파일 단위 unlink 경합, `af` 결속 세션 `409 af_worktree_forbidden`, 요청 JSON 위조 필드 파싱, 외부 열린 파일 핸들·하위 저장소/서브모듈 시스템 콜 검사는 #2325 DB · #2326 서버 통합 시험과 #2327 실서버 E2E가 검증한다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 

@@ -3118,7 +3118,19 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 자동 삭제는 보관된 세션 중 `worktree_origin = 'desk_created'`이고 제거 시각이 없으며 등록 지문과 현재 지문이 일치할 때만 허용한다. 삭제 권한을 확보할 때와 실제 제거 직전에 조건을 다시 확인한다.
 
-기간 정리는 설정이 켜져 있고 비활성 기한이 지났으며 열린 PR이 없는 세션만 선택한다. 출처와 보관 조건을 후보 수 제한(`LIMIT 200`)보다 먼저 SQL에서 적용한다. 열린 PR 제외는 SQL 안에서 처리하거나, 한 tick 안에서 keyset 커서(`(updated_at, id) > (last_updated_at, last_id)`)로 전체 후보를 끝까지 페이지 탐색한다. 실행 중 안전 검사나 지문 검증으로 거절된 행(dirty, 열린 터미널, 지문 불일치, 폴더 부재, 잠금 등)은 `worktree_removed_at`과 분리된 지연/점검 표지(예: `worktree_retire_checked_at`)로 기록하고 정렬 키 앞쪽에 두어(`ORDER BY worktree_retire_checked_at NULLS FIRST, updated_at, id`), 선행 부적격 행 200건 이상으로 뒤의 적격 후보가 영구히 누락되지 않게 한다.
+기간 정리는 설정이 켜져 있을 때만 실행한다. 보관된 일반 세션 중 `worktree_origin = 'desk_created'`이고 `worktree_removed_at IS NULL`이며 비활성 기한이 지난 행을 SQL에서 먼저 선별한다. 프로젝트와 워크트리 경로가 없거나 `af`에 결속된 행, 활성 세션과 실행 중인 턴이 있는 행은 제외한다. 열린 PR이 있는 행은 자동 삭제 대상으로 선택하지 않는다.
+
+`sessions.worktree_retire_state`는 `idle`, `pending`, `missing`, `replaced` 중 하나이며 기본값은 `idle`이다. 이 값은 기간 정리의 진행과 제외 사유만 나타낸다. 삭제 권한을 부여하지 않으며 `worktree_removed_at`을 대체하지 않는다.
+
+기간 정리는 한 번에 하나의 순회만 실행한다. 순회를 시작할 때 쓰기 트랜잭션에서 기존 `pending` 행을 먼저 확인한다. 기존 `pending` 행이 있으면 해당 순회를 이어간다. 없으면 위 SQL 조건을 만족하는 모든 `idle` 행을 같은 트랜잭션에서 `pending`으로 바꾼다. 진행 중인 순회에는 새 행을 추가하지 않는다.
+
+점검 페이지는 `worktree_origin = 'desk_created' AND archived_at IS NOT NULL AND worktree_removed_at IS NULL AND worktree_retire_state = 'pending'` 조건에 `ORDER BY updated_at ASC, id ASC LIMIT 200`을 적용한다. 부분 인덱스는 `sessions(worktree_retire_state, updated_at, id) WHERE worktree_origin = 'desk_created' AND archived_at IS NOT NULL AND worktree_removed_at IS NULL`을 사용한다. `LIMIT 200`은 페이지 크기이며 전체 순회의 점검 상한이 아니다.
+
+열린 PR, 수정 파일, 열린 터미널, 잠금, 일시적 검사 실패 등으로 삭제를 보류한 행은 `idle`로 바꿔 현재 순회에서 제외한다. 등록 폴더의 부재가 확인되면 `missing`, 등록 지문과 다른 폴더로 교체된 사실이 확인되면 `replaced`로 기록한다. 부재와 교체를 확인할 수 없는 검사 실패는 종결 상태로 기록하지 않는다. 점검 상태 변경만으로 `updated_at`과 `worktree_removed_at`을 변경하지 않는다.
+
+각 점검 결과를 DB에 기록한 뒤 남은 `pending` 행을 계속 조회한다. 순회 도중 대상 범위를 벗어난 행은 현재 순회에서 제외한다. 미처리 `pending` 행이 남아 있으면 순회를 완료로 판정하지 않는다. 실행 중단이나 데몬 재시작 후에도 기존 순회를 먼저 이어간다. 현재 순회가 끝난 뒤 새로 적격이 된 행과 재점검할 `idle` 행을 다음 순회에 포함한다.
+
+삭제 권한을 확보할 때와 실제 제거 직전에 생성 출처, 보관 상태, 제거 시각, 비활성 기한, 열린 PR 여부, 등록 지문과 §49.4의 안전 조건을 다시 확인한다. 실제 제거가 성공한 행에만 §49.6에 따라 제거 시각을 기록한다.
 
 외부 또는 출처 불명 워크트리를 보관하면 세션 보관은 성공한다. 워크트리 결과는 `skipped_external`이며 보존 사유를 반환한다. 기간 정리는 해당 행을 건너뛴다.
 
@@ -3140,7 +3152,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 인증된 소유자(`desktop_owner` 또는 `ssh_attach`)는 보관된 일반 세션의 워크트리를 별도 동작으로 삭제할 수 있다. 모바일·봇·세션 주체는 거절한다.
 
-- `GET /api/sessions/:id/worktree-removal`: 삭제 대상과 확인값(`sessionId`, `projectId`, `worktreePath`, `origin`: `"desk_created" | "external" | "unknown"`, `expectedFingerprint`)을 반환한다. 조회는 상태를 바꾸지 않는다. `expectedFingerprint`는 `[sessionId, projectId, normalizedWorktreePath, registeredFingerprint]`(`normalizedWorktreePath`는 `normalize_worktree_path_key` 정규화 결과)의 UTF-8 JSON 직렬화 SHA-256 소문자 64자리 값이며, 전체 등록 지문 대신 대상 결속에만 사용한다. `GET`이 반환할 수 있는 오류는 `401`, `403 owner_required`, `404 session_not_found`, `409 af_worktree_forbidden`, `409 session_not_archived`, `409 worktree_removed`, `409 worktree_identity_unavailable`이다.
+- `GET /api/sessions/:id/worktree-removal`: 인증된 소유자에게 삭제 대상과 확인값(`sessionId`, `projectId`, `worktreePath`, `origin`: `"desk_created" | "external" | "unknown"`, `expectedFingerprint`)을 `200`으로 반환한다. 조회는 세션, 등록 지문, 기간 정리 상태와 제거 시각을 변경하지 않는다. `expectedFingerprint`는 `[sessionId, projectId, normalizedWorktreePath, registeredFingerprint]`(`normalizedWorktreePath`는 `normalize_worktree_path_key` 정규화 결과)의 UTF-8 JSON 직렬화 SHA-256 소문자 64자리 값이며, 전체 등록 지문 대신 대상 결속에만 사용한다. `GET`이 반환할 수 있는 오류는 `401`, `403 owner_required`, `404 session_not_found`, `404 worktree_missing`, `409 af_worktree_forbidden`, `409 session_not_archived`, `409 worktree_removed`, `409 worktree_identity_unavailable`, `503 worktree_inspection_failed`이다. 삭제 대상이 없으면 확인값을 반환하지 않는다.
 - `POST /api/sessions/:id/worktree-removal`: `{ sessionId, projectId, worktreePath, expectedFingerprint, confirm: true }`를 엄격히 검증하며(`force`, `owned`, `managed`, `origin` 등 추가 필드 거절), 저장된 대상과 확인값을 다시 비교하고 §49.4의 모든 검사를 적용한다. 성공 응답은 `200` `{ session, worktree: { status: "removed", reason: null, message } }`이며, `session.worktreeRemovedAt`은 실제 제거 시각을 담는다.
 
 삭제 요청은 활성 세션을 중지하거나 열린 터미널을 종료하지 않는다. 기존 보관 요청의 `force`는 수동 삭제 권한을 부여하지 않는다. 성공하면 해당 연결 워크트리 폴더와 그 연결 등록만 제거하며, 브랜치·세션·턴·메시지·체크포인트·실행 기록을 삭제하지 않는다.
@@ -3174,7 +3186,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 `worktree_removed_at`은 확인한 워크트리를 실제로 제거한 작업이 성공한 경우에만 새로 기록한다.
 
-외부 보존, 출처 불명, 지문 불일치, 경로 부재, 경로 교체, 잠금과 검사 실패에는 제거 시각을 기록하지 않는다. 보관 해제(`POST /api/sessions/:id/unarchive`)는 `worktree_removed_at IS NULL`인 행에서 등록 지문이 교체된 경우에만 `409 worktree_identity_mismatch`로 거절하며 남의 폴더에 세션을 다시 붙이지 않는다. 워크트리 폴더가 없는 행(자동 제거된 `worktree_removed_at IS NOT NULL` 행과 외부에서 사라진 `worktree_removed_at IS NULL` 행 모두)은 보관 해제를 허용하고, 미제거 부재 행의 별도 표지는 유지하며 `worktree_removed_at`을 새로 기록하지 않는다. 수동 삭제(`GET`/`POST /api/sessions/:id/worktree-removal`)에서 폴더가 없을 때의 `worktree_missing` 상태 코드는 §49.5의 `404`로 통일한다. 부재·교체 상태는 `worktree_removed_at`과 분리된 별도 표지(지연/종결 상태)로 추적해 TTL 후보에서 제외하되, 이 표지는 삭제 권한을 부여하거나 `worktree_removed_at`을 대체하지 않는다. 검증된 `desk_created` 워크트리의 자동 제거가 성공해도 같은 경로를 공유하는 `external`/`unknown` peer 세션에는 `worktree_removed_at`을 연쇄 기록하지 않는다.
+외부 보존, 출처 불명, 지문 불일치, 경로 부재, 경로 교체, 잠금과 검사 실패에는 제거 시각을 기록하지 않는다. 보관 해제(`POST /api/sessions/:id/unarchive`)는 `worktree_removed_at IS NULL`인 행에서 등록 지문이 교체된 경우에만 `409 worktree_identity_mismatch`로 거절하며 남의 폴더에 세션을 다시 붙이지 않는다. 워크트리 폴더가 없는 행(자동 제거된 `worktree_removed_at IS NOT NULL` 행과 외부에서 사라진 `worktree_removed_at IS NULL` 행 모두)은 보관 해제를 허용하고, 미제거 부재 행의 별도 표지는 유지하며 `worktree_removed_at`을 새로 기록하지 않는다. 수동 삭제(`GET`/`POST /api/sessions/:id/worktree-removal`)에서 `worktree_removed_at IS NOT NULL`이면 실제 폴더의 존재 여부와 관계없이 `409 worktree_removed`를 반환한다. `worktree_removed_at IS NULL`이고 등록된 실제 폴더의 부재가 확인되면 `404 worktree_missing`을 반환한다. 접근 실패 등으로 폴더의 존재 여부를 확인할 수 없으면 `503 worktree_inspection_failed`를 반환한다. 부재와 검사 실패에는 `worktree_removed_at`을 기록하지 않는다. 등록 폴더의 부재와 교체가 확인되면 각각 `worktree_retire_state = 'missing'`, `worktree_retire_state = 'replaced'`로 기록해 기간 정리 대상에서 제외한다. 보관 해제만으로 이 표지를 초기화하지 않는다. 등록 대상의 정체성을 다시 검증한 별도 처리에서만 제외 상태를 해제할 수 있다. 이 표지는 삭제 권한을 부여하거나 `worktree_removed_at`을 대체하지 않는다. 검증된 `desk_created` 워크트리의 자동 제거가 성공해도 같은 경로를 공유하는 `external`/`unknown` peer 세션에는 `worktree_removed_at`을 연쇄 기록하지 않는다.
 
 보관 응답의 `worktree.status`는 `removed`, `kept_changes`, `skipped_external`, `none`, `failed` 중 하나다. `worktree.reason`은 구조화된 사유(`external_origin`, `unknown_origin`, `unapproved_repository`, `identity_unavailable`, `identity_mismatch`, `active_session`, `open_terminal`, `dirty_files`, `ignored_files`, `git_locked`, `cleanup_busy`, `open_handles`, `unsafe_worktree`, `missing`, `inspection_failed`, `session_unarchived`, `path_changed`, `already_removed`)다. 화면은 오류 문구를 분석해 동작을 결정하지 않는다.
 
