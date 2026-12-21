@@ -2390,7 +2390,143 @@ impl DeskDb {
             is_room_tainted_on_conn(conn, room_id)
         })
     }
+}
 
+pub(crate) fn evaluate_af_delegation_policy_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    repo_target: &str,
+    tainted: bool,
+    chain_authority_ceiling: Option<AutonomyLevel>,
+) -> Result<PolicyDecision, DbError> {
+    let bot = crate::read_bots::get_bot_on_conn(conn, bot_id)?;
+    let bid = bot
+        .get("botId")
+        .and_then(Value::as_str)
+        .unwrap_or(bot_id)
+        .to_string();
+    let estop = crate::write_bots::is_estop_on_conn(conn)?;
+    let target_value: String = {
+        let trimmed = repo_target.trim();
+        let raw = if trimmed.is_empty() {
+            "unscoped"
+        } else {
+            trimmed
+        };
+        let mut end = raw.len().min(2048);
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw[..end].to_string()
+    };
+    let row: Option<(String, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT state, autonomy_level, policy_epoch, binding_generation
+             FROM bots WHERE bot_id = ?1 LIMIT 1",
+            [&bid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((state_str, autonomy_raw, policy_epoch, binding_generation)) = row else {
+        return Err(DbError::NotFound {
+            code: "bot_not_found",
+            message: format!("Bot {bid} not found"),
+        });
+    };
+    let bot_state = match state_str.as_str() {
+        "active" => BotState::Active,
+        "paused" => BotState::Paused,
+        "estopped" => BotState::Estopped,
+        _ => BotState::Archived,
+    };
+    let autonomy_level =
+        AutonomyLevel::from_u8(autonomy_raw.clamp(0, 3) as u8).unwrap_or(AutonomyLevel::L0);
+    let mut guards = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT guard, mode, daily_cap, per_action_cap_minor, tz
+         FROM bot_guards WHERE bot_id = ?1",
+    )?;
+    let rows = stmt.query_map([&bid], |r| {
+        let mode_str: String = r.get(1)?;
+        let mode = match mode_str.as_str() {
+            "daily_allowance" => GuardMode::DailyAllowance,
+            "deny" => GuardMode::Deny,
+            _ => GuardMode::AskEveryTime,
+        };
+        Ok(BotGuard {
+            bot_id: bid.clone(),
+            guard: r.get(0)?,
+            mode,
+            daily_cap: r
+                .get::<_, Option<i64>>(2)?
+                .and_then(|v| u64::try_from(v).ok()),
+            per_action_cap_minor: r
+                .get::<_, Option<i64>>(3)?
+                .and_then(|v| u64::try_from(v).ok()),
+            tz: r.get(4)?,
+        })
+    })?;
+    for item in rows {
+        guards.push(item?);
+    }
+    let policy_epoch_u64 = u64::try_from(policy_epoch.max(1)).unwrap_or(1);
+    let binding_gen_u64 = u64::try_from(binding_generation.max(1)).unwrap_or(1);
+    let snapshot = PolicySnapshot {
+        bot_id: bid.clone(),
+        bot_state,
+        autonomy_level,
+        policy_epoch: policy_epoch_u64,
+        binding_generation: Some(binding_gen_u64),
+        estop,
+        chain_authority_ceiling: chain_authority_ceiling.unwrap_or(autonomy_level),
+        capabilities: Vec::new(),
+        connections: Vec::new(),
+        guards,
+        guard_remaining_by_key: BTreeMap::new(),
+        known_recipients: Vec::new(),
+        scoped_write_external_targets: Vec::new(),
+        allowed_repos: Vec::new(),
+        credential_grants: Vec::new(),
+        registered_tools: vec![RegisteredTool {
+            tool: "af_delegate".to_string(),
+            class: ActionClass::AfDelegate,
+            reversible: false,
+            route: Some(ToolRoute::AfDelegate),
+            schema_sha256: None,
+            connector_id: None,
+            guard_key: None,
+        }],
+    };
+    let payload_sha256 = sha256_lower_hex(format!("{bid}:{target_value}:{tainted}").as_bytes());
+    let envelope = ToolEnvelopeV1 {
+        action_id: new_uuid(),
+        bot_id: bid,
+        run_id: new_uuid(),
+        chain_id: new_uuid(),
+        tool: "af_delegate".to_string(),
+        class: ActionClass::AfDelegate,
+        route: ToolRoute::AfDelegate,
+        reversible: Some(false),
+        target: ActionTarget {
+            kind: TargetKind::Repo,
+            value: target_value,
+            url_sha256: None,
+            element_sha256: None,
+        },
+        amount: None,
+        payload_sha256,
+        taint: tainted,
+        policy_epoch: policy_epoch_u64,
+        binding_generation: Some(binding_gen_u64),
+        schema_sha256: None,
+        tool_manifest_sha256: None,
+        credential_id: None,
+        in_room_handoff: None,
+    };
+    Ok(decide(&envelope, &snapshot))
+}
+
+impl DeskDb {
     pub fn evaluate_af_delegation_policy(
         &self,
         bot_id: &str,
@@ -2398,133 +2534,14 @@ impl DeskDb {
         tainted: bool,
         chain_authority_ceiling: Option<AutonomyLevel>,
     ) -> Result<PolicyDecision, DbError> {
-        let bot = self.get_bot(bot_id)?;
-        let bid = bot
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or(bot_id)
-            .to_string();
-        let estop = self.is_estop_active()?;
-        let target_value: String = {
-            let trimmed = repo_target.trim();
-            let raw = if trimmed.is_empty() {
-                "unscoped"
-            } else {
-                trimmed
-            };
-            let mut end = raw.len().min(2048);
-            while !raw.is_char_boundary(end) {
-                end -= 1;
-            }
-            raw[..end].to_string()
-        };
         self.with_conn(|conn| {
-            let row: Option<(String, i64, i64, i64)> = conn
-                .query_row(
-                    "SELECT state, autonomy_level, policy_epoch, binding_generation
-                     FROM bots WHERE bot_id = ?1 LIMIT 1",
-                    [&bid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let Some((state_str, autonomy_raw, policy_epoch, binding_generation)) = row else {
-                return Err(DbError::NotFound {
-                    code: "bot_not_found",
-                    message: format!("Bot {bid} not found"),
-                });
-            };
-            let bot_state = match state_str.as_str() {
-                "active" => BotState::Active,
-                "paused" => BotState::Paused,
-                "estopped" => BotState::Estopped,
-                _ => BotState::Archived,
-            };
-            let autonomy_level =
-                AutonomyLevel::from_u8(autonomy_raw.clamp(0, 3) as u8).unwrap_or(AutonomyLevel::L0);
-            let mut guards = Vec::new();
-            let mut stmt = conn.prepare(
-                "SELECT guard, mode, daily_cap, per_action_cap_minor, tz
-                 FROM bot_guards WHERE bot_id = ?1",
-            )?;
-            let rows = stmt.query_map([&bid], |r| {
-                let mode_str: String = r.get(1)?;
-                let mode = match mode_str.as_str() {
-                    "daily_allowance" => GuardMode::DailyAllowance,
-                    "deny" => GuardMode::Deny,
-                    _ => GuardMode::AskEveryTime,
-                };
-                Ok(BotGuard {
-                    bot_id: bid.clone(),
-                    guard: r.get(0)?,
-                    mode,
-                    daily_cap: r
-                        .get::<_, Option<i64>>(2)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    per_action_cap_minor: r
-                        .get::<_, Option<i64>>(3)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    tz: r.get(4)?,
-                })
-            })?;
-            for item in rows {
-                guards.push(item?);
-            }
-            let policy_epoch_u64 = u64::try_from(policy_epoch.max(1)).unwrap_or(1);
-            let binding_gen_u64 = u64::try_from(binding_generation.max(1)).unwrap_or(1);
-            let snapshot = PolicySnapshot {
-                bot_id: bid.clone(),
-                bot_state,
-                autonomy_level,
-                policy_epoch: policy_epoch_u64,
-                binding_generation: Some(binding_gen_u64),
-                estop,
-                chain_authority_ceiling: chain_authority_ceiling.unwrap_or(autonomy_level),
-                capabilities: Vec::new(),
-                connections: Vec::new(),
-                guards,
-                guard_remaining_by_key: BTreeMap::new(),
-                known_recipients: Vec::new(),
-                scoped_write_external_targets: Vec::new(),
-                allowed_repos: Vec::new(),
-                credential_grants: Vec::new(),
-                registered_tools: vec![RegisteredTool {
-                    tool: "af_delegate".to_string(),
-                    class: ActionClass::AfDelegate,
-                    reversible: false,
-                    route: Some(ToolRoute::AfDelegate),
-                    schema_sha256: None,
-                    connector_id: None,
-                    guard_key: None,
-                }],
-            };
-            let payload_sha256 =
-                sha256_lower_hex(format!("{bid}:{target_value}:{tainted}").as_bytes());
-            let envelope = ToolEnvelopeV1 {
-                action_id: new_uuid(),
-                bot_id: bid,
-                run_id: new_uuid(),
-                chain_id: new_uuid(),
-                tool: "af_delegate".to_string(),
-                class: ActionClass::AfDelegate,
-                route: ToolRoute::AfDelegate,
-                reversible: Some(false),
-                target: ActionTarget {
-                    kind: TargetKind::Repo,
-                    value: target_value,
-                    url_sha256: None,
-                    element_sha256: None,
-                },
-                amount: None,
-                payload_sha256,
-                taint: tainted,
-                policy_epoch: policy_epoch_u64,
-                binding_generation: Some(binding_gen_u64),
-                schema_sha256: None,
-                tool_manifest_sha256: None,
-                credential_id: None,
-                in_room_handoff: None,
-            };
-            Ok(decide(&envelope, &snapshot))
+            evaluate_af_delegation_policy_on_conn(
+                conn,
+                bot_id,
+                repo_target,
+                tainted,
+                chain_authority_ceiling,
+            )
         })
     }
 

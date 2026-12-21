@@ -1503,7 +1503,192 @@ impl DeskDb {
             Ok(bot_id)
         })
     }
+}
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDelegationProgress {
+    pub step_index: i64,
+    pub generation: i64,
+    pub delegation_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub af_run_id: Option<String>,
+    pub verification_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn sanitize_delegation_reason(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty()
+        || text.len() > 64
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+pub(crate) fn attach_workflow_delegation_progress_on_conn(
+    conn: &Connection,
+    runs: &mut [Value],
+) -> Result<(), DbError> {
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let run_ids: Vec<String> = runs
+        .iter()
+        .filter_map(|r| r.get("workflowRunId").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect();
+    if run_ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = std::iter::repeat_n("?", run_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql_params = rusqlite::params_from_iter(run_ids.iter().map(String::as_str));
+
+    let mut linked_runs = std::collections::HashSet::<String>::new();
+    let mut linked_stmt = conn.prepare(&format!(
+        "SELECT DISTINCT workflow_run_id FROM workflow_af_delegations \
+         WHERE workflow_run_id IN ({placeholders})"
+    ))?;
+    for row in linked_stmt.query_map(sql_params.clone(), |r| r.get::<_, String>(0))? {
+        linked_runs.insert(row?);
+    }
+    if linked_runs.is_empty() {
+        return Ok(());
+    }
+
+    let mut active_by_run =
+        std::collections::HashMap::<String, (i64, WorkflowDelegationProgress)>::new();
+    let mut active_stmt = conn.prepare(&format!(
+        "SELECT l.workflow_run_id, l.step_index, l.generation, d.status, d.af_run_id, d.receipt_json, l.updated_at \
+         FROM workflow_af_delegations AS l \
+         JOIN workflow_runs AS r ON r.workflow_run_id = l.workflow_run_id \
+         JOIN af_delegations AS d ON d.delegation_id = l.delegation_id \
+         WHERE l.workflow_run_id IN ({placeholders}) \
+           AND l.step_index = r.current_step_index \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM workflow_handoffs AS newer \
+               WHERE newer.workflow_run_id = l.workflow_run_id \
+                 AND newer.step_index = l.step_index \
+                 AND newer.generation > l.generation \
+           ) \
+         ORDER BY l.updated_at ASC, l.delegation_id ASC"
+    ))?;
+    for row in active_stmt.query_map(sql_params.clone(), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, i64>(6)?,
+        ))
+    })? {
+        let (wf_run_id, step_index, generation, status, af_run_id, receipt_raw, updated_at) = row?;
+        let receipt_val = receipt_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let verification_pending = matches!(status.as_str(), "RUNNING" | "NEEDS_YOU")
+            && receipt_val
+                .as_ref()
+                .and_then(|v| v.get("verificationPending"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let reason = receipt_val.as_ref().and_then(|v| {
+            sanitize_delegation_reason(
+                v.get("reason")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.get("errorCode").and_then(Value::as_str)),
+            )
+        });
+        let replace = active_by_run
+            .get(&wf_run_id)
+            .is_none_or(|(existing_updated_at, _)| updated_at >= *existing_updated_at);
+        if replace {
+            active_by_run.insert(
+                wf_run_id,
+                (
+                    updated_at,
+                    WorkflowDelegationProgress {
+                        step_index,
+                        generation,
+                        delegation_status: status,
+                        af_run_id: af_run_id.filter(|s| !s.trim().is_empty()),
+                        verification_pending,
+                        reason,
+                    },
+                ),
+            );
+        }
+    }
+
+    let mut verified_by_run = std::collections::HashMap::<String, Vec<i64>>::new();
+    let mut verified_stmt = conn.prepare(&format!(
+        "SELECT DISTINCT l.workflow_run_id, l.step_index \
+         FROM workflow_af_delegations AS l \
+         JOIN af_delegations AS d ON d.delegation_id = l.delegation_id \
+         JOIN af_run_seals AS s ON s.delegation_id = l.delegation_id \
+         WHERE l.workflow_run_id IN ({placeholders}) \
+           AND d.status = 'DONE_VERIFIED' \
+           AND s.step_id = d.step_id \
+           AND s.repo_id = d.repo_id \
+           AND s.af_run_id = d.af_run_id \
+           AND s.run_done_event_sha256 = d.run_done_event_sha256 \
+           AND s.tamper_verdict_sha256 = d.tamper_verdict_sha256 \
+           AND EXISTS ( \
+               SELECT 1 FROM workflow_step_executions AS e \
+               WHERE e.workflow_run_id = l.workflow_run_id \
+                 AND e.step_index = l.step_index \
+                 AND e.kind = 'delegate_af' \
+                 AND e.status = 'succeeded' \
+           ) \
+         ORDER BY l.workflow_run_id ASC, l.step_index ASC"
+    ))?;
+    for row in verified_stmt.query_map(sql_params, |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (wf_run_id, step_index) = row?;
+        verified_by_run
+            .entry(wf_run_id)
+            .or_default()
+            .push(step_index);
+    }
+
+    for run in runs.iter_mut() {
+        let Some(run_obj) = run.as_object_mut() else {
+            continue;
+        };
+        let Some(wf_run_id) = run_obj
+            .get("workflowRunId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        if !linked_runs.contains(&wf_run_id) {
+            continue;
+        }
+        if let Some((_, progress)) = active_by_run.remove(&wf_run_id)
+            && let Ok(val) = serde_json::to_value(progress)
+        {
+            run_obj.insert("delegation".to_string(), val);
+        }
+        let mut verified = verified_by_run.remove(&wf_run_id).unwrap_or_default();
+        verified.sort_unstable();
+        verified.dedup();
+        run_obj.insert("verifiedStepIndexes".to_string(), json!(verified));
+    }
+    Ok(())
+}
+
+impl DeskDb {
     pub fn list_workflow_runs(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
         let bid = bot_id.map(ToString::to_string);
         self.with_conn(|conn| {
@@ -1515,16 +1700,17 @@ impl DeskDb {
                  WHERE (?1 IS NULL OR bot_id = ?1) \
                  ORDER BY updated_at DESC, workflow_run_id ASC LIMIT 100",
             )?;
-            let rows = stmt
+            let mut rows = stmt
                 .query_map([bid.as_deref()], row_to_workflow_run_json)?
                 .collect::<Result<Vec<_>, _>>()?;
+            attach_workflow_delegation_progress_on_conn(conn, &mut rows)?;
             Ok(rows)
         })
     }
 
     pub fn list_workflow_steps(&self, run_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
-            let run = conn
+            let mut run = conn
                 .query_row(
                     "SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, \
                      status, step_count, completed_steps, current_step_index, state_seq, state_json, \
@@ -1538,6 +1724,7 @@ impl DeskDb {
                     code: "workflow_run_not_found",
                     message: format!("Workflow run {run_id} not found"),
                 })?;
+            attach_workflow_delegation_progress_on_conn(conn, std::slice::from_mut(&mut run))?;
 
             let def_steps = run["workflowId"]
                 .as_str()

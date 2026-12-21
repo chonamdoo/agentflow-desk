@@ -81,8 +81,8 @@ pub use af_delegations::{
     AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_NEEDS_YOU, AF_DELEGATION_STATUS_PENDING,
     AF_DELEGATION_STATUS_RUNNING, AF_DELEGATION_STATUS_SUBMITTED, AfDelegationApprovalConsume,
     AfDelegationCompletion, AfDelegationRecord, AfDelegationSubmitState, AfRunSeal,
-    CreateAfDelegationInput, UpdateAfDelegationStatusInput, af_delegate_payload_sha256,
-    is_terminal_af_delegation_status, is_valid_af_delegation_status,
+    CreateAfDelegationInput, UpdateAfDelegationStatusInput, WorkflowAfCompletionEvidence,
+    af_delegate_payload_sha256, is_terminal_af_delegation_status, is_valid_af_delegation_status,
 };
 pub use bot_approvals::{
     AttachPendingApprovalMetaInput, BotApprovalCardsResult, ConsumeLiveSessionQuestionInput,
@@ -102,6 +102,10 @@ pub use bot_skill_health::{
     compute_cache_hit_ratio, load_bundled_skill_ids,
 };
 pub use bot_skills_tone::{BotToneFile, ImportBotSkillFile, ImportBotSkillInput};
+pub use bot_workflows::{
+    WorkflowAfDelegationInput, WorkflowAfDelegationLink, WorkflowAfDelegationStarted,
+    WorkflowDelegationAdvance,
+};
 pub use channel_pairings::{
     CHANNEL_ALLOWED_SCOPES, CHANNEL_PROVIDERS, ChannelPairingsList, ConfirmChannelPairingInput,
     CreateChannelPairingRequestInput, DEFAULT_PAIRING_TOKEN_TTL_MS, DEFAULT_PENDING_PAIRING_TTL_MS,
@@ -153,6 +157,7 @@ pub use projection::{
 };
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
+pub use read_bots::WorkflowDelegationProgress;
 pub use rusqlite;
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
