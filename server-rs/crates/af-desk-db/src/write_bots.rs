@@ -5659,6 +5659,18 @@ impl DeskDb {
             .unwrap_or("default-workflow")
             .to_string();
         let state_json = body.get("state").cloned().unwrap_or_else(|| json!({}));
+        let Some(state_map) = state_json.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_workflow_run",
+                message: "Field `state` must be an object".into(),
+            });
+        };
+        crate::bot_workflows::reject_reserved_bot_run_id_in_state(state_map, |msg| {
+            DbError::InvalidInput {
+                code: "invalid_workflow_run",
+                message: msg.into(),
+            }
+        })?;
         let state_str = serde_json::to_string(&state_json)?;
         let sha = sha256_lower_hex(state_str.as_bytes());
         let step_count = body
@@ -7359,12 +7371,20 @@ impl DeskDb {
                             "DELETE FROM desk_flags WHERE key = ?1",
                             params![format!("routine_run_input:{run_id}")],
                         )?;
-                        tx.execute(
-                            "UPDATE workflow_runs SET status = 'FAILED', updated_at = ?3 \
-                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 \
-                               AND status IN ('RUNNING', 'PENDING')",
-                            params![bot_id, run_id, now],
-                        )?;
+                        if let Some((wf_run_id, _, wf_status, wf_seq)) =
+                            resolve_trusted_linked_workflow_run_on_conn(
+                                tx,
+                                &bot_id,
+                                &run_id,
+                                &["RUNNING", "PENDING"],
+                            )?
+                        {
+                            tx.execute(
+                                "UPDATE workflow_runs SET status = 'FAILED', state_seq = state_seq + 1, updated_at = ?5 \
+                                 WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
+                                params![wf_run_id, bot_id, wf_status, wf_seq, now],
+                            )?;
+                        }
                         append_bot_run_event_on_conn(
                             tx,
                             &run_id,
@@ -7498,14 +7518,13 @@ impl DeskDb {
                     if !promote_queued_run_on_conn(tx, &bot_id, &canonical_rid, &run_id, now)? {
                         continue;
                     }
-                    let workflow_run_id: Option<String> = tx
-                        .query_row(
-                            "SELECT workflow_run_id FROM workflow_runs \
-                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
-                            params![bot_id, run_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
+                    let workflow_run_id = resolve_trusted_linked_workflow_run_on_conn(
+                        tx,
+                        &bot_id,
+                        &run_id,
+                        &["PENDING", "RUNNING"],
+                    )?
+                    .map(|(id, _, _, _)| id);
                     let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
                     promoted.push(json!({
                         "runId": run_id,
@@ -7567,14 +7586,13 @@ impl DeskDb {
                 {
                     continue;
                 }
-                let workflow_run_id: Option<String> = conn
-                    .query_row(
-                        "SELECT workflow_run_id FROM workflow_runs \
-                         WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
-                        params![bot_id, run_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
+                let workflow_run_id = resolve_trusted_linked_workflow_run_on_conn(
+                    conn,
+                    &bot_id,
+                    &run_id,
+                    &["PENDING", "RUNNING"],
+                )?
+                .map(|(id, _, _, _)| id);
                 let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
                 let raw_exec_mode =
                     crate::read_bots::bot_flag_on_conn(conn, "bot_exec_mode", &bot_id)?;
@@ -10130,6 +10148,118 @@ fn mark_first_chat_triggered_on_conn(
     Ok(changed > 0)
 }
 
+fn resolve_trusted_linked_workflow_run_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    bot_run_id: &str,
+    allowed_statuses: &[&str],
+) -> Result<Option<(String, String, String, i64)>, DbError> {
+    let ev: Option<(String, String, String, i64)> = conn
+        .query_row(
+            "SELECT payload_json, prev_sha256, sha256, at \
+             FROM bot_run_events \
+             WHERE run_id = ?1 AND seq = 1 AND type = 'bot.run.started' \
+             LIMIT 1",
+            [bot_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((payload_json, prev_sha256, sha256, at)) = ev else {
+        return Ok(None);
+    };
+    if prev_sha256 != GENESIS_EVENT_SHA256 {
+        return Ok(None);
+    }
+    let expected_ev_sha =
+        compute_bot_run_event_sha256(&prev_sha256, 1, "bot.run.started", &payload_json, at);
+    if expected_ev_sha != sha256 {
+        return Ok(None);
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+        return Ok(None);
+    };
+    if payload.get("runId").and_then(Value::as_str) != Some(bot_run_id)
+        || payload.get("botId").and_then(Value::as_str) != Some(bot_id)
+    {
+        return Ok(None);
+    }
+    let Some(wf_run_id) = payload
+        .get("workflowRunId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(wf_id) = payload
+        .get("workflowId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let row: Option<(String, String, i64, i64, String, String)> = conn
+        .query_row(
+            "SELECT workflow_id, status, step_count, state_seq, state_json, state_sha256 \
+             FROM workflow_runs \
+             WHERE workflow_run_id = ?1 AND bot_id = ?2 \
+             LIMIT 1",
+            params![wf_run_id, bot_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((actual_wf_id, status, step_count, state_seq, state_json, state_sha256)) = row else {
+        return Ok(None);
+    };
+    if actual_wf_id != wf_id || step_count != 1 {
+        return Ok(None);
+    }
+    if !allowed_statuses.iter().any(|s| *s == status) {
+        return Ok(None);
+    }
+    if sha256_lower_hex(state_json.as_bytes()) != state_sha256 {
+        return Ok(None);
+    }
+    let Ok(state_map) = serde_json::from_str::<serde_json::Map<String, Value>>(&state_json) else {
+        return Ok(None);
+    };
+    if state_map.get("botRunId").and_then(Value::as_str) != Some(bot_run_id)
+        || state_map.get("workflowId").and_then(Value::as_str) != Some(wf_id)
+    {
+        return Ok(None);
+    }
+    let has_steps: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_step_executions WHERE workflow_run_id = ?1)",
+        [wf_run_id],
+        |r| r.get(0),
+    )?;
+    if has_steps {
+        return Ok(None);
+    }
+    let has_handoffs: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_handoffs WHERE workflow_run_id = ?1)",
+        [wf_run_id],
+        |r| r.get(0),
+    )?;
+    if has_handoffs {
+        return Ok(None);
+    }
+    Ok(Some((
+        wf_run_id.to_string(),
+        actual_wf_id,
+        status,
+        state_seq,
+    )))
+}
+
 fn finalize_linked_workflow_runs_on_conn(
     conn: &Connection,
     bot_id: &str,
@@ -10137,36 +10267,45 @@ fn finalize_linked_workflow_runs_on_conn(
     target_state: &str,
     now_ms: i64,
 ) -> Result<(), DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT workflow_run_id, workflow_id FROM workflow_runs \
-         WHERE bot_id = ?1 \
-           AND json_extract(state_json, '$.botRunId') = ?2 \
-           AND status IN ('PENDING', 'RUNNING', 'WAITING_HANDOFF')",
-    )?;
-    let linked: Vec<(String, String)> = stmt
-        .query_map(params![bot_id, bot_run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
+    let Some((wf_run_id, wf_id, current_status, state_seq)) =
+        resolve_trusted_linked_workflow_run_on_conn(
+            conn,
+            bot_id,
+            bot_run_id,
+            &["PENDING", "RUNNING"],
+        )?
+    else {
+        return Ok(());
+    };
     let (wf_status, wf_event) = match target_state {
         "DONE" => ("SUCCEEDED", "workflow.run.completed"),
         "CANCELLED" | "ESTOPPED" => ("CANCELLED", "workflow.run.cancelled"),
         _ => ("FAILED", "workflow.run.failed"),
     };
-    for (wf_run_id, wf_id) in linked {
-        if wf_status == "SUCCEEDED" {
-            conn.execute(
-                "UPDATE workflow_runs \
-                 SET status = 'SUCCEEDED', completed_steps = step_count, current_step_index = step_count, \
-                     state_seq = MAX(state_seq, 1), updated_at = ?2 \
-                 WHERE workflow_run_id = ?1",
-                params![wf_run_id, now_ms],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE workflow_runs SET status = ?2, updated_at = ?3 WHERE workflow_run_id = ?1",
-                params![wf_run_id, wf_status, now_ms],
-            )?;
-        }
+    let updated = if wf_status == "SUCCEEDED" {
+        conn.execute(
+            "UPDATE workflow_runs \
+             SET status = 'SUCCEEDED', completed_steps = step_count, current_step_index = step_count, \
+                 state_seq = state_seq + 1, updated_at = ?5 \
+             WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
+            params![wf_run_id, bot_id, current_status, state_seq, now_ms],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE workflow_runs \
+             SET status = ?5, state_seq = state_seq + 1, updated_at = ?6 \
+             WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
+            params![
+                wf_run_id,
+                bot_id,
+                current_status,
+                state_seq,
+                wf_status,
+                now_ms
+            ],
+        )?
+    };
+    if updated == 1 {
         append_event_on_conn(
             conn,
             None,
@@ -10225,12 +10364,15 @@ fn promote_queued_run_on_conn(
          WHERE run_id = ?1 AND state = 'planned'",
         params![run_id, now_ms],
     )?;
-    conn.execute(
-        "UPDATE workflow_runs SET status = 'RUNNING', updated_at = ?3 \
-         WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 \
-           AND status = 'PENDING'",
-        params![bot_id, run_id, now_ms],
-    )?;
+    if let Some((wf_run_id, _, wf_status, wf_seq)) =
+        resolve_trusted_linked_workflow_run_on_conn(conn, bot_id, run_id, &["PENDING"])?
+    {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'RUNNING', state_seq = state_seq + 1, updated_at = ?5 \
+             WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
+            params![wf_run_id, bot_id, wf_status, wf_seq, now_ms],
+        )?;
+    }
     append_schedule_updated_on_conn(
         conn,
         &ScheduleUpdatedEvent {
