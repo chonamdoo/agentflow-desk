@@ -218,10 +218,7 @@ function WorktreeRemovalDialogBody({
         )}
 
         {target && !staleTarget && !targetQuery.isError && (
-          <label
-            htmlFor="worktree-removal-confirm"
-            className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-border px-3 py-2.5 text-xs"
-          >
+          <div className="flex items-center gap-2.5 rounded-lg border border-border px-3 py-2.5 text-xs">
             <input
               id="worktree-removal-confirm"
               type="checkbox"
@@ -236,7 +233,7 @@ function WorktreeRemovalDialogBody({
             <Label htmlFor="worktree-removal-confirm" className="cursor-pointer text-xs">
               {t("worktree.removal.confirm")}
             </Label>
-          </label>
+          </div>
         )}
       </div>
 
