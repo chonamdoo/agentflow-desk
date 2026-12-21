@@ -1,53 +1,89 @@
-use crate::{DeskApp, SessionModelMeta, backend, thread_pane};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::Parser;
+use desk_protocol::{
+    AccountAuthState, CreateProviderAccountRequest, DeskClient, DeskConfig, HostMode, Item,
+    ProviderAccountAuthMode, RealtimeClient, RealtimeNotice, SetupCheckState, StartSessionOutcome,
+    StartSessionRequest, WhenBusy,
+};
+use gpui::{
+    App, AppContext, Application, AsyncApp, Bounds, Entity, WindowBounds, WindowOptions, point, px,
+    size,
+};
+use serde_json::json;
 
 use crate::backend::{BackendController, BackendMsg, ConnectionMode, ThreadLoadedPayload};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
-use clap::Parser;
-use desk_protocol::{
-    AccountAuthState, AccountQuotaSnapshot, ConnectionState, DeskClient, DeskConfig, DeskState,
-    HostCompatibility, HostDeploymentKind, ProfileIsolation, ProviderAccount,
-    ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus,
-    ProviderAccountsListResponse, ProviderDescriptorDto, ProviderRegistry, RealtimeClient,
-    RealtimeNotice, SetupCheck, SetupCheckState, SetupStatusResponse, Snapshot,
-    StartSessionOutcome, StartSessionRequest,
+use crate::icons::DeskAssets;
+use crate::{
+    DeskApp, SessionModelMeta, backend, build_app_keybindings, platform_titlebar_options,
+    thread_pane,
 };
-use gpui::{
-    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window,
-    WindowBounds, WindowOptions, canvas, point, px, size,
-};
-use serde_json::json;
+
+#[derive(Clone)]
+struct FakeProviderControls {
+    claude_setup_state: PathBuf,
+    claude_turn_mode: PathBuf,
+    claude_setup_hits: PathBuf,
+    claude_profile_hits: PathBuf,
+    codex_setup_state: PathBuf,
+    codex_profile_hits: PathBuf,
+}
+
+struct TestAccounts {
+    claude_a_id: String,
+    claude_b_id: String,
+    codex_a_id: String,
+}
 
 struct TempRealServer {
-    child: Child,
+    child: Option<Child>,
     root: PathBuf,
+    data_dir: PathBuf,
+    project_dir: PathBuf,
     url: String,
     token: String,
+    controls: FakeProviderControls,
+}
+
+impl TempRealServer {
+    fn shutdown_and_cleanup(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 impl Drop for TempRealServer {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
+        self.shutdown_and_cleanup();
     }
 }
 
 fn write_executable(path: &Path, body: &str) {
-    std::fs::write(path, body).expect("write executable");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::write(path, body).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
-fn spawn_real_server_with_unauthorized_claude() -> TempRealServer {
+fn hit_count(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .map(|raw| raw.lines().count())
+        .unwrap_or(0)
+}
+
+fn spawn_isolated_real_server() -> TempRealServer {
     let bin = crate::test_server_bin::af_desk_server_bin();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -57,25 +93,124 @@ fn spawn_real_server_with_unauthorized_claude() -> TempRealServer {
     let home = root.join("home");
     let lock_dir = root.join("lock");
     let data_dir = root.join("data");
+    let project_dir = root.join("project");
     let bin_dir = root.join("fake-bin");
-    for dir in [&home, &lock_dir, &data_dir, &bin_dir] {
-        std::fs::create_dir_all(dir).expect("mkdir");
+    for dir in [&home, &lock_dir, &data_dir, &project_dir, &bin_dir] {
+        fs::create_dir_all(dir).expect("mkdir");
     }
+    fs::write(
+        data_dir.join("settings.json"),
+        json!({ "sessions": { "autoRetry": false } }).to_string(),
+    )
+    .expect("settings");
+
+    let claude_setup_state = root.join("claude.setup_state");
+    let claude_turn_mode = root.join("claude.turn_mode");
+    let claude_setup_hits = root.join("claude.setup_hits");
+    let claude_profile_hits = root.join("claude.profile_hits");
+    let codex_setup_state = root.join("codex.setup_state");
+    let codex_profile_hits = root.join("codex.profile_hits");
+    fs::write(&claude_setup_state, "in\n").expect("claude setup state");
+    fs::write(&claude_turn_mode, "ambiguous\n").expect("claude turn mode");
+    fs::write(&codex_setup_state, "in\n").expect("codex setup state");
 
     let fake_claude = bin_dir.join("claude");
     write_executable(
         &fake_claude,
-        "#!/bin/sh\n\
-         if [ \"$1\" = \"--version\" ]; then\n\
-           echo '2.1.300 (Claude Code)'\n\
-           exit 0\n\
-         fi\n\
-         if [ \"$1\" = \"auth\" ]; then\n\
-           echo '{\"loggedIn\":false}'\n\
-           exit 0\n\
-         fi\n\
-         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"unauthorized\",\"session_id\":\"cl-gpui-a4-1\",\"api_error_status\":401}'\n\
-         exit 1\n",
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo '2.1.300 (Claude Code)'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"auth\" ]; then\n\
+               if [ -n \"${{CLAUDE_CONFIG_DIR:-}}\" ]; then\n\
+                 echo hit >> '{profile_hits}'\n\
+                 if [ -f \"$CLAUDE_CONFIG_DIR/authenticated\" ]; then\n\
+                   read -r email < \"$CLAUDE_CONFIG_DIR/authenticated\"\n\
+                   printf '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"%s\"}}\\n' \"$email\"\n\
+                   exit 0\n\
+                 fi\n\
+                 echo '{{\"loggedIn\":false}}'\n\
+                 exit 1\n\
+               fi\n\
+               echo hit >> '{setup_hits}'\n\
+               read -r state < '{setup_state}'\n\
+               if [ \"$state\" = \"in\" ]; then\n\
+                 echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"claude@example.com\"}}'\n\
+               else\n\
+                 echo '{{\"loggedIn\":false}}'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             read -r mode < '{turn_mode}'\n\
+             if [ \"$mode\" = \"ambiguous\" ]; then\n\
+               echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"unauthorized\",\"session_id\":\"cl-gpui-a4-ambig\",\"api_error_status\":401}}'\n\
+             else\n\
+               echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"OAuth token has expired, please log in\",\"session_id\":\"cl-gpui-a4-1\",\"api_error_status\":401}}'\n\
+             fi\n\
+             exit 1\n",
+            profile_hits = claude_profile_hits.display(),
+            setup_hits = claude_setup_hits.display(),
+            setup_state = claude_setup_state.display(),
+            turn_mode = claude_turn_mode.display(),
+        ),
+    );
+
+    let fake_codex = bin_dir.join("codex");
+    write_executable(
+        &fake_codex,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo 'codex-cli 0.160.0'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"login\" ] && [ \"$2\" = \"status\" ]; then\n\
+               if [ -n \"${{CODEX_HOME:-}}\" ]; then\n\
+                 echo hit >> '{codex_profile_hits}'\n\
+                 if [ -f \"$CODEX_HOME/authenticated\" ]; then\n\
+                   echo 'Logged in using ChatGPT'\n\
+                   exit 0\n\
+                 fi\n\
+                 echo 'Not logged in'\n\
+                 exit 1\n\
+               fi\n\
+               read -r state < '{codex_setup_state}'\n\
+               if [ \"$state\" = \"in\" ]; then\n\
+                 echo 'Logged in using ChatGPT'\n\
+                 exit 0\n\
+               fi\n\
+               echo 'Not logged in'\n\
+               exit 1\n\
+             fi\n\
+             if [ \"$1\" = \"app-server\" ]; then\n\
+               while IFS= read -r line; do\n\
+                 case \"$line\" in\n\
+                   *'\"method\":\"initialize\"'*)\n\
+                     printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"codexHome\":\"%s\"}}}}\\n' \"${{CODEX_HOME:-}}\"\n\
+                     ;;\n\
+                   *'\"method\":\"config/read\"'*)\n\
+                     echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"config\":{{\"cli_auth_credentials_store\":\"file\"}}}}}}'\n\
+                     ;;\n\
+                   *'\"method\":\"account/read\"'*)\n\
+                     if [ -n \"${{CODEX_HOME:-}}\" ] && [ -f \"$CODEX_HOME/authenticated\" ]; then\n\
+                       echo '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"requiresOpenaiAuth\":true,\"userId\":\"u-codex\",\"account\":{{\"type\":\"chatgpt\",\"email\":\"codex@example.com\",\"planType\":\"pro\"}}}}}}'\n\
+                     else\n\
+                       echo '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"requiresOpenaiAuth\":true,\"account\":null}}}}'\n\
+                     fi\n\
+                     break\n\
+                     ;;\n\
+                 esac\n\
+               done\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"cx-gpui-a4-1\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"OAuth token expired, please login\"}}}}'\n\
+             exit 1\n",
+            codex_profile_hits = codex_profile_hits.display(),
+            codex_setup_state = codex_setup_state.display(),
+        ),
     );
 
     let migrations_dir = crate::test_server_bin::migrations_dir();
@@ -90,9 +225,14 @@ fn spawn_real_server_with_unauthorized_claude() -> TempRealServer {
         .env("AFDESK_HOME", &home)
         .env("AFDESK_TEST", "1")
         .env("AFDESK_ISOLATED_BIN_DIR", &bin_dir)
-        .env("AFDESK_TEST_PROVIDER_BIN", &fake_claude)
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("AFDESK_TOKEN", &token)
+        .env("PATH", &bin_dir)
+        .env_remove("AGY_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
@@ -128,698 +268,283 @@ fn spawn_real_server_with_unauthorized_claude() -> TempRealServer {
     }
     let url = bound_url.expect("af-desk-server did not emit ready JSON");
     TempRealServer {
-        child,
+        child: Some(child),
         root,
+        data_dir,
+        project_dir,
         url,
         token,
-    }
-}
-
-fn ready_account(id: &str, provider: &str, label: &str) -> ProviderAccountWithStatus {
-    ProviderAccountWithStatus {
-        account: ProviderAccount {
-            id: id.to_string(),
-            provider_kind: provider.to_string(),
-            label: label.to_string(),
-            default_display_number: None,
-            display_alias: None,
-            auth_generation: None,
-            auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-            profile_isolation: ProfileIsolation::IsolatedDir,
-            profile_dir: None,
-            vault_secret_ref: None,
-            endpoint_url: None,
-            enabled: true,
-            priority: 0,
-            default_model: None,
-            default_effort: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-            archived_at: None,
-        },
-        status: ProviderAccountStatus {
-            account_id: id.to_string(),
-            auth_state: AccountAuthState::Ready,
-            verification_state: None,
-            isolation_status: None,
-            identity_source: None,
-            identity_subject: None,
-            identity_org: None,
-            auth_generation: None,
-            failure_class: None,
-            usage: None,
-            account_email: Some(format!("{provider}@example.com")),
-            login_expires_at: None,
-            quota_snapshot: AccountQuotaSnapshot {
-                windows: Vec::new(),
-                worst_remaining_percent: Some(80.0),
-                status: "ok".to_string(),
-                resets_at: None,
-            },
-            cooldown_until: None,
-            last_checked_at: None,
-            host_compatibility: HostCompatibility::LocalOnly,
-            error_message: None,
+        controls: FakeProviderControls {
+            claude_setup_state,
+            claude_turn_mode,
+            claude_setup_hits,
+            claude_profile_hits,
+            codex_setup_state,
+            codex_profile_hits,
         },
     }
 }
 
-struct CapturedServerFailure {
-    session_id: String,
-    provider: String,
-    notice: RealtimeNotice,
-    thread_items: Vec<thread_pane::ThreadItemView>,
-    seq: u64,
+#[derive(Clone)]
+struct StageTracker {
+    started: Instant,
+    current: Arc<Mutex<&'static str>>,
 }
 
-fn capture_real_server_auth_required_failure() -> Result<CapturedServerFailure, String> {
-    let srv = spawn_real_server_with_unauthorized_claude();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("tokio runtime: {e}"))?;
-
-    rt.block_on(async {
-        let cfg = DeskConfig::new(srv.url.clone(), srv.token.clone())
-            .map_err(|e| format!("desk config: {e}"))?;
-        let client = DeskClient::new(cfg).map_err(|e| format!("desk client: {e}"))?;
-
-        let realtime = RealtimeClient::new(client.clone())
-            .start()
-            .await
-            .map_err(|e| format!("start realtime: {e}"))?;
-        let mut notices = realtime.subscribe_notices();
-
-        let snap = client
-            .get_snapshot()
-            .await
-            .map_err(|e| format!("initial snapshot: {e}"))?;
-
-        let start = client
-            .start_session(&StartSessionRequest {
-                project_id: None,
-                provider: Some("claude".to_string()),
-                purpose: Some("A4 GPUI auth_required journey".to_string()),
-                text: Some("trigger unauthorized 401".to_string()),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| format!("start session: {e}"))?;
-        let session_id = match start {
-            StartSessionOutcome::Started { session_id, .. }
-            | StartSessionOutcome::Queued { session_id, .. }
-            | StartSessionOutcome::Joined { session_id } => session_id,
-            other => {
-                return Err(format!("unexpected start outcome: {other:?}"));
-            }
-        };
-
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let mut received_notice: Option<RealtimeNotice> = None;
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(remaining, notices.recv()).await {
-                Ok(Ok(notice)) => {
-                    if matches!(
-                        &notice,
-                        RealtimeNotice::SessionTurnFailed {
-                            session_id: sid,
-                            error_code: Some(code),
-                            ..
-                        } if sid == &session_id && code == "auth_required"
-                    ) {
-                        received_notice = Some(notice);
-                        break;
-                    }
-                }
-                Ok(Err(_)) | Err(_) => break,
-            }
+impl StageTracker {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            current: Arc::new(Mutex::new("init")),
         }
-        let notice = received_notice.ok_or_else(|| {
-            format!("did not receive SessionTurnFailed(auth_required) over /ws for {session_id}")
-        })?;
+    }
 
-        let session_snap = client
-            .get_session_snapshot(&session_id, None)
-            .await
-            .map_err(|e| format!("get session snapshot: {e}"))?;
-        let thread_items = backend::build_thread_items(&session_snap);
+    fn mark(&self, stage: &'static str) {
+        if let Ok(mut guard) = self.current.lock() {
+            *guard = stage;
+        }
+        eprintln!(
+            "auth_required_real_server_journey: stage={stage} elapsed_ms={}",
+            self.started.elapsed().as_millis()
+        );
+    }
 
-        let setup_after = client
-            .get_setup_status(false)
-            .await
-            .map_err(|e| format!("get setup status: {e}"))?;
-        let claude_check = setup_after
-            .checks
-            .iter()
-            .find(|c| c.id == "claude")
-            .ok_or_else(|| "claude setup check missing".to_string())?;
-        if claude_check.logged_in != Some(false) {
+    fn current(&self) -> &'static str {
+        self.current.lock().map(|g| *g).unwrap_or("unknown")
+    }
+
+    fn elapsed_ms(&self) -> u128 {
+        self.started.elapsed().as_millis()
+    }
+}
+
+struct JourneyDropGuard {
+    completed: Arc<AtomicBool>,
+    server_guard: Arc<Mutex<Option<TempRealServer>>>,
+    stages: StageTracker,
+}
+
+impl Drop for JourneyDropGuard {
+    fn drop(&mut self) {
+        if !self.completed.load(Ordering::SeqCst) {
+            eprintln!(
+                "FAIL [dropped stage={} elapsed_ms={}]: journey task dropped before completion",
+                self.stages.current(),
+                self.stages.elapsed_ms()
+            );
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            cleanup_server(&self.server_guard);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn bound_error_message(msg: &str) -> String {
+    const MAX_CHARS: usize = 600;
+    let mut bounded = String::new();
+    for (idx, ch) in msg.chars().enumerate() {
+        if idx >= MAX_CHARS {
+            bounded.push_str("...");
+            break;
+        }
+        if ch == '\r' || ch == '\n' {
+            bounded.push(' ');
+        } else {
+            bounded.push(ch);
+        }
+    }
+    bounded
+}
+
+fn cleanup_server(server_guard: &Arc<Mutex<Option<TempRealServer>>>) {
+    if let Ok(mut guard) = server_guard.lock()
+        && let Some(mut srv) = guard.take()
+    {
+        srv.shutdown_and_cleanup();
+    }
+}
+
+async fn wait_for(
+    cx: &mut AsyncApp,
+    label: &str,
+    timeout: Duration,
+    mut pred: impl FnMut(&mut AsyncApp) -> bool,
+    mut diag: impl FnMut(&mut AsyncApp) -> String,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while !pred(cx) {
+        if started.elapsed() >= timeout {
             return Err(format!(
-                "expected claude logged_in=false after 401 auth_required, got {:?} (initial seq={})",
-                claude_check.logged_in, snap.seq
+                "timed out after {}ms waiting for {label} ({})",
+                started.elapsed().as_millis(),
+                diag(cx)
             ));
         }
-
-        realtime.shutdown().await;
-        Ok(CapturedServerFailure {
-            session_id,
-            provider: session_snap.session.provider,
-            notice,
-            thread_items,
-            seq: session_snap.seq,
-        })
-    })
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    Ok(())
 }
 
-fn verify_desk_app_auth_required_wiring(
-    window: &mut Window,
-    cx: &mut App,
-    captured: CapturedServerFailure,
-) -> Result<(), String> {
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("tokio runtime: {e}"))?,
-    );
-    let (ui_tx, ui_rx) = async_channel::unbounded();
-    let backend_ctrl = Arc::new(BackendController::new(rt, ui_tx));
-    let bench = Arc::new(Mutex::new(BenchTracker::new(None, None)));
-    let args = Args::parse_from(["desk-gpui"]);
-    let app = cx.new(|cx| {
-        DeskApp::new(
-            window,
-            cx,
-            &args,
-            backend_ctrl.clone(),
-            bench,
-            ui_rx,
-            None,
-            ConnectionMode::Local {
-                is_standalone: false,
-                identity: None,
-            },
-            None,
-            None,
-        )
-    });
-    let session_slot = Arc::new(Mutex::new(None::<String>));
-    let gen0 = backend_ctrl.connection_generation();
-
-    let snap: Snapshot = serde_json::from_value(json!({
-        "seq": 1,
-        "serverVersion": "0.9.1",
-        "generatedAt": "2026-12-11T00:00:00Z",
-        "settings": {},
-        "projects": [],
-        "sessions": [
-            {
-                "id": captured.session_id,
-                "role": "orchestrator",
-                "provider": captured.provider,
-                "purpose": "A4 GPUI auth_required journey",
-                "cwd": "/tmp",
-                "status": "idle",
-                "createdAt": "2026-12-11T00:00:00Z",
-                "updatedAt": "2026-12-11T00:00:00Z"
-            },
-            {
-                "id": "sess-codex-healthy",
-                "role": "orchestrator",
-                "provider": "codex",
-                "purpose": "Healthy codex session",
-                "cwd": "/tmp",
-                "status": "idle",
-                "createdAt": "2026-12-11T00:00:00Z",
-                "updatedAt": "2026-12-11T00:00:00Z"
-            }
-        ],
-        "inbox": [],
-        "runner": { "state": "connected", "providers": [] }
+fn create_local_project(base_url: &str, token: &str, project_dir: &Path) -> String {
+    let addr = base_url.strip_prefix("http://").expect("http:// base_url");
+    let mut stream = TcpStream::connect(addr).expect("connect server for project");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set project socket timeout");
+    let payload = serde_json::to_vec(&json!({
+        "name": "auth-required-journey",
+        "path": project_dir.display().to_string(),
     }))
-    .map_err(|e| format!("snapshot json: {e}"))?;
-    let desk_state = DeskState {
-        snapshot: Some(snap),
-        inbox: Vec::new(),
-        last_seq: 1,
-        connection: ConnectionState::Open,
-        resync_count: 0,
-        last_error: None,
-    };
-
-    let two_accounts = vec![
-        ready_account("acct-claude", "claude", "Claude Primary"),
-        ready_account("acct-codex", "codex", "Codex Primary"),
-    ];
-    let accounts_response = ProviderAccountsListResponse {
-        accounts: two_accounts.clone(),
-        host_kind: HostDeploymentKind::LocalMac,
-        is_b_off: false,
-    };
-
-    app.update(cx, |a, cx| {
-        a.handle_backend_msg(
-            BackendMsg::ConnectionSnapshotUpdated(gen0, Box::new(desk_state)),
-            &session_slot,
-            cx,
-        );
-        a.provider_accounts_state.registry = ProviderRegistry::new(vec![
-            ProviderDescriptorDto {
-                id: "claude".to_string(),
-                display_name: "Claude Code".to_string(),
-                ..Default::default()
-            },
-            ProviderDescriptorDto {
-                id: "codex".to_string(),
-                display_name: "Codex".to_string(),
-                ..Default::default()
-            },
-        ]);
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountsLoaded(gen0, 0, Ok(accounts_response.clone())),
-            &session_slot,
-            cx,
-        );
-    });
-
-    let needs_login_of = |cx: &App, provider_id: &str| -> Result<bool, String> {
-        let a = app.read(cx);
-        let row = a
-            .provider_accounts_state
-            .provider_toggle_rows()
-            .into_iter()
-            .find(|r| r.id == provider_id)
-            .ok_or_else(|| format!("provider row missing: {provider_id}"))?;
-        Ok(row.needs_login)
-    };
-
-    if needs_login_of(cx, "claude")? || needs_login_of(cx, "codex")? {
-        return Err("expected both claude and codex healthy initially".to_string());
-    }
-
-    let stale_msg = BackendMsg::SessionTurnFailed {
-        connection: gen0 + 99,
-        session_id: "sess-codex-healthy".to_string(),
-        error_code: Some("auth_required".to_string()),
-    };
-    app.update(cx, |a, cx| {
-        a.handle_backend_msg(stale_msg, &session_slot, cx);
-    });
-    if needs_login_of(cx, "codex")? {
-        return Err("stale-connection SessionTurnFailed must be ignored".to_string());
-    }
-
-    let mapped = backend::map_realtime_notice_to_backend_msg(captured.notice, gen0)
-        .ok_or_else(|| "map_realtime_notice_to_backend_msg returned None".to_string())?;
-    app.update(cx, |a, cx| {
-        a.handle_backend_msg(mapped, &session_slot, cx);
-    });
-    if !needs_login_of(cx, "claude")? {
-        return Err(
-            "DeskApp::handle_backend_msg(SessionTurnFailed) did not mark claude needs_login"
-                .to_string(),
-        );
-    }
-    if needs_login_of(cx, "codex")? {
-        return Err("codex must remain unaffected when only claude failed".to_string());
-    }
-
-    let now = Instant::now();
-    let card = thread_pane::build_thread_working_card_data(
-        &captured.session_id,
-        "idle",
-        false,
-        &captured.thread_items,
-        None,
-        Some(now),
-        Some(now),
-        Some(1200),
-        false,
-        false,
-        now + Duration::from_secs(2),
-    )
-    .ok_or_else(|| "failed real-server turn did not build working card".to_string())?;
-    let note = card
-        .note
-        .ok_or_else(|| "working card note missing".to_string())?;
-    if note.lead.as_deref() != Some("프로바이더 로그인이 만료되었습니다.") {
-        return Err(format!(
-            "unexpected working card lead: {:?} (body={})",
-            note.lead, note.body
-        ));
-    }
-
-    app.update(cx, |a, cx| {
-        a.provider_accounts_state
-            .mark_provider_auth_expired("codex");
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountProbeStarted(gen0, 0, "acct-claude".to_string()),
-            &session_slot,
-            cx,
-        );
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountActionResult(gen0, 0, Ok(())),
-            &session_slot,
-            cx,
-        );
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountsLoaded(gen0, 0, Ok(accounts_response.clone())),
-            &session_slot,
-            cx,
-        );
-    });
-    if needs_login_of(cx, "claude")? {
-        return Err(
-            "successful ProbeAccount + ProviderAccountsLoaded(Ready) must clear claude needs_login"
-                .to_string(),
-        );
-    }
-    if !needs_login_of(cx, "codex")? {
-        return Err(
-            "probing acct-claude must not clear the unprobed codex expiry even though codex is Ready"
-                .to_string(),
-        );
-    }
-    app.update(cx, |a, _| {
-        a.provider_accounts_state
-            .clear_provider_auth_expired("codex");
-    });
-
-    let thread_gen = app.read(cx).thread_gen.load(Ordering::Relaxed);
-    app.update(cx, |a, cx| {
-        a.active_session_id = Some(captured.session_id.clone());
-        a.handle_backend_msg(
-            BackendMsg::ThreadLoaded {
-                session_id: captured.session_id.clone(),
-                generation: thread_gen,
-                result: Ok(ThreadLoadedPayload {
-                    title: "Historical Auth Failure".to_string(),
-                    status: "idle".to_string(),
-                    provider: captured.provider.clone(),
-                    items: captured.thread_items.clone(),
-                    item_thread_ids: HashMap::new(),
-                    raw_item_count: captured.thread_items.len(),
-                    work_items: Vec::new(),
-                    seq: captured.seq,
-                    archived: false,
-                    project_archived: false,
-                    project_id: None,
-                    last_user_prompt: None,
-                    subagents: None,
-                }),
-            },
-            &session_slot,
-            cx,
-        );
-    });
-    if needs_login_of(cx, "claude")? {
-        return Err(
-            "re-opening historical ThreadLoaded with past auth_required must not re-mark claude"
-                .to_string(),
-        );
-    }
-
-    let auto_sid = "sess-auto-provider-race".to_string();
-    app.update(cx, |a, cx| {
-        a.sessions_meta.insert(
-            auto_sid.clone(),
-            SessionModelMeta {
-                role: "orchestrator".to_string(),
-                provider: String::new(),
-                model: None,
-                effort: None,
-                account_id: None,
-                project_id: None,
-                cwd: "/tmp".to_string(),
-                branch: None,
-                worktree_path: None,
-                status: "starting".to_string(),
-            },
-        );
-        a.handle_backend_msg(
-            BackendMsg::SessionTurnFailed {
-                connection: gen0,
-                session_id: auto_sid.clone(),
-                error_code: Some("auth_required".to_string()),
-            },
-            &session_slot,
-            cx,
-        );
-    });
-    if needs_login_of(cx, "claude")? {
-        return Err("unknown-provider auto session must wait for provider resolution".to_string());
-    }
-
-    app.update(cx, |a, cx| {
-        a.active_session_id = Some(auto_sid.clone());
-        a.handle_backend_msg(
-            BackendMsg::ThreadLoaded {
-                session_id: auto_sid.clone(),
-                generation: thread_gen,
-                result: Ok(ThreadLoadedPayload {
-                    title: "Auto Session".to_string(),
-                    status: "idle".to_string(),
-                    provider: "claude".to_string(),
-                    items: Vec::new(),
-                    item_thread_ids: HashMap::new(),
-                    raw_item_count: 0,
-                    work_items: Vec::new(),
-                    seq: 2,
-                    archived: false,
-                    project_archived: false,
-                    project_id: None,
-                    last_user_prompt: None,
-                    subagents: None,
-                }),
-            },
-            &session_slot,
-            cx,
-        );
-    });
-    if !needs_login_of(cx, "claude")? {
-        return Err(
-            "pending live SessionTurnFailed for auto session must mark claude once ThreadLoaded resolves provider"
-                .to_string(),
-        );
-    }
-
-    let setup_ok = SetupStatusResponse {
-        setup_completed: true,
-        ready: true,
-        checks: vec![SetupCheck {
-            id: "claude".to_string(),
-            label: "Claude Code".to_string(),
-            state: SetupCheckState::Ok,
-            installed: true,
-            version: Some("2.1.300".to_string()),
-            executable_path: None,
-            logged_in: Some(true),
-            auth_method: Some("oauth".to_string()),
-            account: Some("claude@example.com".to_string()),
-            login_expires_at: None,
-            login_deferred_to_session: false,
-            message: "로그인됨".to_string(),
-            detail: None,
-            fix: None,
-            broken: Vec::new(),
-            duration_ms: 1,
-        }],
-        ..Default::default()
-    };
-    app.update(cx, |a, cx| {
-        a.handle_backend_msg(
-            BackendMsg::SetupStatusLoaded(gen0, 0, Ok((setup_ok.clone(), None))),
-            &session_slot,
-            cx,
-        );
-    });
-    if needs_login_of(cx, "claude")? {
-        return Err(
-            "SetupStatusLoaded(Ok, logged_in=true) must clear claude needs_login".to_string(),
-        );
-    }
-
-    let recovered_sid = "sess-auto-before-recovery".to_string();
-    app.update(cx, |a, cx| {
-        a.sessions_meta.insert(
-            recovered_sid.clone(),
-            SessionModelMeta {
-                role: "orchestrator".to_string(),
-                provider: String::new(),
-                model: None,
-                effort: None,
-                account_id: None,
-                project_id: None,
-                cwd: "/tmp".to_string(),
-                branch: None,
-                worktree_path: None,
-                status: "starting".to_string(),
-            },
-        );
-        a.handle_backend_msg(
-            BackendMsg::SessionTurnFailed {
-                connection: gen0,
-                session_id: recovered_sid.clone(),
-                error_code: Some("auth_required".to_string()),
-            },
-            &session_slot,
-            cx,
-        );
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountProbeStarted(gen0, 0, "acct-claude".to_string()),
-            &session_slot,
-            cx,
-        );
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountActionResult(gen0, 0, Ok(())),
-            &session_slot,
-            cx,
-        );
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountsLoaded(gen0, 0, Ok(accounts_response.clone())),
-            &session_slot,
-            cx,
-        );
-        a.active_session_id = Some(recovered_sid.clone());
-        a.handle_backend_msg(
-            BackendMsg::ThreadLoaded {
-                session_id: recovered_sid.clone(),
-                generation: thread_gen,
-                result: Ok(ThreadLoadedPayload {
-                    title: "Recovered Auto Session".to_string(),
-                    status: "idle".to_string(),
-                    provider: "claude".to_string(),
-                    items: Vec::new(),
-                    item_thread_ids: HashMap::new(),
-                    raw_item_count: 0,
-                    work_items: Vec::new(),
-                    seq: 3,
-                    archived: false,
-                    project_archived: false,
-                    project_id: None,
-                    last_user_prompt: None,
-                    subagents: None,
-                }),
-            },
-            &session_slot,
-            cx,
-        );
-    });
-    if needs_login_of(cx, "claude")? {
-        return Err(
-            "pending unresolved auth_required from before a successful probe recovery must not re-mark claude"
-                .to_string(),
-        );
-    }
-
-    let codex_sid = "sess-auto-codex-across-claude-recovery".to_string();
-    app.update(cx, |a, cx| {
-        a.sessions_meta
-            .insert(codex_sid.clone(), unresolved_session_meta());
-        a.handle_backend_msg(
-            BackendMsg::SessionTurnFailed {
-                connection: gen0,
-                session_id: codex_sid.clone(),
-                error_code: Some("auth_required".to_string()),
-            },
-            &session_slot,
-            cx,
-        );
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountProbeStarted(gen0, 0, "acct-claude".to_string()),
-            &session_slot,
-            cx,
-        );
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountActionResult(gen0, 0, Ok(())),
-            &session_slot,
-            cx,
-        );
-        a.handle_backend_msg(
-            BackendMsg::ProviderAccountsLoaded(gen0, 0, Ok(accounts_response.clone())),
-            &session_slot,
-            cx,
-        );
-        a.active_session_id = Some(codex_sid.clone());
-        a.handle_backend_msg(
-            resolved_thread_loaded(&codex_sid, thread_gen, "codex", 4),
-            &session_slot,
-            cx,
-        );
-    });
-    if !needs_login_of(cx, "codex")? {
-        return Err(
-            "claude probe recovery must not erase an unresolved pending auth_required that later resolves to codex"
-                .to_string(),
-        );
-    }
-    if needs_login_of(cx, "claude")? {
-        return Err("codex pending resolution must not mark claude".to_string());
-    }
-    app.update(cx, |a, _| {
-        a.provider_accounts_state
-            .clear_provider_auth_expired("codex");
-    });
-
-    let setup_claude_sid = "sess-auto-claude-before-setup-recovery".to_string();
-    let setup_codex_sid = "sess-auto-codex-before-setup-recovery".to_string();
-    app.update(cx, |a, cx| {
-        for sid in [&setup_claude_sid, &setup_codex_sid] {
-            a.sessions_meta
-                .insert(sid.clone(), unresolved_session_meta());
-            a.handle_backend_msg(
-                BackendMsg::SessionTurnFailed {
-                    connection: gen0,
-                    session_id: sid.clone(),
-                    error_code: Some("auth_required".to_string()),
-                },
-                &session_slot,
-                cx,
-            );
-        }
-        a.handle_backend_msg(
-            BackendMsg::SetupStatusLoaded(gen0, 0, Ok((setup_ok.clone(), None))),
-            &session_slot,
-            cx,
-        );
-        a.active_session_id = Some(setup_claude_sid.clone());
-        a.handle_backend_msg(
-            resolved_thread_loaded(&setup_claude_sid, thread_gen, "claude", 5),
-            &session_slot,
-            cx,
-        );
-    });
-    if needs_login_of(cx, "claude")? {
-        return Err(
-            "pending auth_required resolved to claude after SetupStatusLoaded claude recovery must not re-mark claude"
-                .to_string(),
-        );
-    }
-    app.update(cx, |a, cx| {
-        a.active_session_id = Some(setup_codex_sid.clone());
-        a.handle_backend_msg(
-            resolved_thread_loaded(&setup_codex_sid, thread_gen, "codex", 6),
-            &session_slot,
-            cx,
-        );
-    });
-    if !needs_login_of(cx, "codex")? {
-        return Err(
-            "SetupStatusLoaded claude recovery must not erase pending auth_required that resolves to codex"
-                .to_string(),
-        );
-    }
-    if needs_login_of(cx, "claude")? {
-        return Err(
-            "codex pending resolution after setup recovery must not mark claude".to_string(),
-        );
-    }
-
-    println!(
-        "auth_required_real_server_journey: PASSED (real /ws auth_required -> DeskApp claude needs_login=true codex=false, stale epoch ignored, ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, SetupStatusLoaded recovery, probe recovery scoped to probed provider, pending recovery scoped per provider for probe and SetupStatusLoaded)"
+    .expect("encode create project body");
+    let req = format!(
+        "POST /api/projects HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
     );
-    Ok(())
+    stream.write_all(req.as_bytes()).expect("write headers");
+    stream.write_all(&payload).expect("write body");
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .expect("read create project response");
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_raw) = text.split_once("\r\n\r\n").expect("split HTTP response");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("parse HTTP status");
+    let trimmed = body_raw.trim();
+    let parsed: serde_json::Value = if trimmed.is_empty() {
+        serde_json::Value::Null
+    } else if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut decoded = String::new();
+        let mut rest = body_raw;
+        while let Some((size_hex, after)) = rest.split_once("\r\n") {
+            let chunk_len = usize::from_str_radix(size_hex.trim(), 16).unwrap_or(0);
+            if chunk_len == 0 {
+                break;
+            }
+            if after.len() >= chunk_len {
+                decoded.push_str(&after[..chunk_len]);
+                rest = &after[chunk_len..];
+                if let Some(stripped) = rest.strip_prefix("\r\n") {
+                    rest = stripped;
+                }
+            } else {
+                break;
+            }
+        }
+        serde_json::from_str(&decoded).unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::from_str(trimmed).unwrap_or(serde_json::Value::Null)
+    };
+    assert!(
+        status == 200 || status == 201,
+        "POST /api/projects failed: status={status} body={parsed}"
+    );
+    parsed
+        .get("project")
+        .and_then(|p| p.get("id"))
+        .or_else(|| parsed.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .expect("created project id")
+}
+
+async fn create_idle_session(
+    client: &DeskClient,
+    project_id: &str,
+    provider: &str,
+    account_id: &str,
+    purpose: &str,
+) -> Result<String, String> {
+    let start = client
+        .start_session(&StartSessionRequest {
+            project_id: Some(project_id.to_string()),
+            provider: Some(provider.to_string()),
+            account_id: Some(account_id.to_string()),
+            purpose: Some(purpose.to_string()),
+            text: None,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("start session ({purpose}): {e}"))?;
+    match start {
+        StartSessionOutcome::Started { session_id, .. }
+        | StartSessionOutcome::Queued { session_id, .. }
+        | StartSessionOutcome::Joined { session_id } => Ok(session_id),
+        other => Err(format!("unexpected start outcome ({purpose}): {other:?}")),
+    }
+}
+
+async fn wait_for_turn_failed_notice(
+    notices: &mut tokio::sync::broadcast::Receiver<RealtimeNotice>,
+    session_id: &str,
+    expected_code: &str,
+) -> Result<RealtimeNotice, String> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(12);
+    let mut seen_codes: Vec<String> = Vec::new();
+    let mut lagged_count: usize = 0;
+    let mut channel_closed = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, notices.recv()).await {
+            Ok(Ok(notice)) => {
+                if let RealtimeNotice::SessionTurnFailed {
+                    session_id: sid,
+                    error_code,
+                    ..
+                } = &notice
+                {
+                    if sid == session_id && error_code.as_deref() == Some(expected_code) {
+                        return Ok(notice);
+                    }
+                    if seen_codes.len() < 8 {
+                        let code_tag = error_code.as_deref().unwrap_or("<none>");
+                        let sid_tag = if sid == session_id {
+                            "same_sid"
+                        } else {
+                            "other_sid"
+                        };
+                        seen_codes.push(format!("{sid_tag}:{code_tag}"));
+                    }
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                lagged_count = lagged_count.saturating_add(n as usize);
+                continue;
+            }
+            Ok(Err(_)) => {
+                channel_closed = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    Err(format!(
+        "did not receive SessionTurnFailed({expected_code}) over /ws for {session_id} after {}ms (seen_codes={seen_codes:?}, lagged={lagged_count}, closed={channel_closed})",
+        started.elapsed().as_millis()
+    ))
+}
+
+fn find_error_item(
+    snap: &desk_protocol::SessionSnapshot,
+) -> Result<&desk_protocol::ServerErrorInfo, String> {
+    snap.items
+        .iter()
+        .find_map(|row| match &row.item {
+            Item::Error(err) => Some(&err.error),
+            _ => None,
+        })
+        .ok_or_else(|| format!("error item missing in session {}", snap.session.id))
 }
 
 fn unresolved_session_meta() -> SessionModelMeta {
@@ -864,74 +589,1363 @@ fn resolved_thread_loaded(
     }
 }
 
-struct JourneyProbeRoot {
-    captured: Mutex<Option<CapturedServerFailure>>,
+fn needs_login_of(
+    app: &Entity<DeskApp>,
+    cx: &mut AsyncApp,
+    provider_id: &str,
+) -> Result<bool, String> {
+    app.read_with(cx, |a, _| {
+        let row = a
+            .provider_accounts_state
+            .provider_toggle_rows()
+            .into_iter()
+            .find(|r| r.id == provider_id)
+            .ok_or_else(|| format!("provider row missing: {provider_id}"))?;
+        Ok(row.needs_login)
+    })
+    .map_err(|e| format!("read DeskApp: {e}"))?
 }
 
-impl Render for JourneyProbeRoot {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let captured = self
-            .captured
-            .lock()
-            .expect("captured")
-            .take()
-            .expect("captured failure");
-        let cell = Mutex::new(Some(captured));
-        canvas(
-            move |_, window, cx| {
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    let data = cell
-                        .lock()
-                        .expect("cell")
-                        .take()
-                        .expect("captured failure once");
-                    verify_desk_app_auth_required_wiring(window, cx, data)
-                }));
-                match outcome {
-                    Ok(Ok(())) => std::process::exit(0),
-                    Ok(Err(err)) => {
-                        eprintln!("FAIL: {err}");
-                        std::process::exit(1);
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "FAIL: unexpected panic during auth_required_real_server_journey"
-                        );
-                        std::process::exit(1);
-                    }
-                }
-            },
-            |_, _, _, _| {},
+fn account_expired_of(
+    app: &Entity<DeskApp>,
+    cx: &mut AsyncApp,
+    account_id: &str,
+) -> Result<bool, String> {
+    app.read_with(cx, |a, _| {
+        a.provider_accounts_state
+            .is_account_auth_expired(account_id)
+    })
+    .map_err(|e| format!("read DeskApp: {e}"))
+}
+
+fn describe_accounts_and_setup(
+    app: &Entity<DeskApp>,
+    cx: &mut AsyncApp,
+    claude_a_id: &str,
+    claude_b_id: &str,
+    codex_a_id: &str,
+) -> String {
+    app.read_with(cx, |a, _| {
+        let acct_state = |target_id: &str| -> String {
+            match a
+                .provider_accounts_state
+                .accounts
+                .iter()
+                .find(|entry| entry.account.id == target_id)
+            {
+                Some(entry) => format!("{:?}", entry.status.auth_state),
+                None => "missing".to_string(),
+            }
+        };
+        let setup_summary = match &a.setup_state.status {
+            Some(status) => {
+                let checks: Vec<String> = status
+                    .checks
+                    .iter()
+                    .map(|c| format!("{}:{:?}:{:?}", c.id, c.state, c.logged_in))
+                    .collect();
+                format!("[{}]", checks.join(","))
+            }
+            None => "none".to_string(),
+        };
+        format!(
+            "list_loaded={:?} total_accounts={} claude_a={} claude_b={} codex_a={} setup_loading={} setup={}",
+            a.provider_accounts_state.account_list_loaded,
+            a.provider_accounts_state.accounts.len(),
+            acct_state(claude_a_id),
+            acct_state(claude_b_id),
+            acct_state(codex_a_id),
+            a.setup_state.loading,
+            setup_summary
         )
-        .size_full()
+    })
+    .unwrap_or_else(|e| format!("read_err={e}"))
+}
+
+fn describe_auth_expiry(
+    app: &Entity<DeskApp>,
+    cx: &mut AsyncApp,
+    claude_a_id: &str,
+    claude_b_id: &str,
+    codex_a_id: &str,
+) -> String {
+    app.read_with(cx, |a, _| {
+        let needs = |id: &str| {
+            a.provider_accounts_state
+                .provider_toggle_rows()
+                .into_iter()
+                .find(|r| r.id == id)
+                .map(|r| r.needs_login)
+        };
+        format!(
+            "claude_a_exp={} claude_b_exp={} codex_a_exp={} claude_needs_login={:?} codex_needs_login={:?} probing={} pending_recheck={} setup_loading={}",
+            a.provider_accounts_state.is_account_auth_expired(claude_a_id),
+            a.provider_accounts_state.is_account_auth_expired(claude_b_id),
+            a.provider_accounts_state.is_account_auth_expired(codex_a_id),
+            needs("claude"),
+            needs("codex"),
+            a.provider_accounts_state.probing_account_id.is_some(),
+            a.pending_account_reauth_recheck.is_some(),
+            a.setup_state.loading
+        )
+    })
+    .unwrap_or_else(|e| format!("read_err={e}"))
+}
+
+fn describe_session_meta(
+    app: &Entity<DeskApp>,
+    cx: &mut AsyncApp,
+    session_id: &str,
+    expected_account_id: &str,
+) -> String {
+    app.read_with(cx, |a, _| match a.sessions_meta.get(session_id) {
+        Some(m) => format!(
+            "present provider={} status={} acct_match={} actual_acct={:?} expected_acct={} total_meta={}",
+            m.provider,
+            m.status,
+            m.account_id.as_deref() == Some(expected_account_id),
+            m.account_id,
+            expected_account_id,
+            a.sessions_meta.len()
+        ),
+        None => format!(
+            "missing expected_acct={} total_meta={}",
+            expected_account_id,
+            a.sessions_meta.len()
+        ),
+    })
+    .unwrap_or_else(|e| format!("read_err={e}"))
+}
+
+struct JourneyEnv {
+    backend_ctrl: Arc<BackendController>,
+    ui_tx: async_channel::Sender<BackendMsg>,
+    rt: Arc<tokio::runtime::Runtime>,
+    client: DeskClient,
+    project_id: String,
+    accounts: TestAccounts,
+    controls: FakeProviderControls,
+    stages: StageTracker,
+}
+
+async fn run_connected_journey(
+    cx: &mut AsyncApp,
+    app: Entity<DeskApp>,
+    env: JourneyEnv,
+) -> Result<(), String> {
+    let JourneyEnv {
+        backend_ctrl,
+        ui_tx,
+        rt,
+        client,
+        project_id,
+        accounts,
+        controls,
+        stages,
+    } = env;
+    let TestAccounts {
+        claude_a_id,
+        claude_b_id,
+        codex_a_id,
+    } = accounts;
+    let FakeProviderControls {
+        claude_setup_state,
+        claude_turn_mode,
+        claude_setup_hits,
+        claude_profile_hits,
+        codex_setup_state,
+        codex_profile_hits,
+    } = controls;
+    let session_slot = Arc::new(Mutex::new(None::<String>));
+    let gen_id = backend_ctrl.connection_generation();
+    if gen_id == 0 {
+        return Err("connected BackendController must have non-zero generation".to_string());
     }
+
+    stages.mark("connect_and_registry");
+    wait_for(
+        cx,
+        "connected DeskApp connection generation and registry hydration",
+        Duration::from_secs(12),
+        |cx| {
+            app.read_with(cx, |a, _| {
+                a.quota_connection_generation.load(Ordering::Acquire) == gen_id
+                    && a.provider_accounts_state
+                        .registry
+                        .descriptors()
+                        .iter()
+                        .any(|d| d.id == "claude")
+                    && a.provider_accounts_state
+                        .registry
+                        .descriptors()
+                        .iter()
+                        .any(|d| d.id == "codex")
+            })
+            .unwrap_or(false)
+        },
+        |cx| {
+            app.read_with(cx, |a, _| {
+                let ids: Vec<String> = a
+                    .provider_accounts_state
+                    .registry
+                    .descriptors()
+                    .iter()
+                    .map(|d| d.id.clone())
+                    .collect();
+                format!(
+                    "expected_gen={} actual_gen={} registry_ids={:?}",
+                    gen_id,
+                    a.quota_connection_generation.load(Ordering::Acquire),
+                    ids
+                )
+            })
+            .unwrap_or_else(|e| format!("read_err={e}"))
+        },
+    )
+    .await?;
+
+    stages.mark("initial_accounts_and_setup");
+    backend_ctrl.refresh_provider_accounts();
+    if !backend_ctrl.fetch_setup_status(gen_id, false) {
+        return Err("connected BackendController::fetch_setup_status returned false".to_string());
+    }
+
+    wait_for(
+        cx,
+        "initial ProviderAccountsLoaded(Ready) and SetupStatusLoaded(Ok)",
+        Duration::from_secs(12),
+        |cx| {
+            app.read_with(cx, |a, _| {
+                let accounts_ready = a.provider_accounts_state.account_list_loaded == Some(true)
+                    && [&claude_a_id, &claude_b_id, &codex_a_id].iter().all(|id| {
+                        a.provider_accounts_state.accounts.iter().any(|entry| {
+                            &entry.account.id == *id
+                                && entry.status.auth_state == AccountAuthState::Ready
+                        })
+                    });
+                let setup_ready = !a.setup_state.loading
+                    && a.setup_state.status.as_ref().is_some_and(|s| {
+                        s.checks
+                            .iter()
+                            .any(|c| c.id == "claude" && c.logged_in == Some(true))
+                            && s.checks
+                                .iter()
+                                .any(|c| c.id == "codex" && c.logged_in == Some(true))
+                    });
+                accounts_ready && setup_ready
+            })
+            .unwrap_or(false)
+        },
+        |cx| describe_accounts_and_setup(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id),
+    )
+    .await?;
+
+    if needs_login_of(&app, cx, "claude")? || needs_login_of(&app, cx, "codex")? {
+        return Err("expected both claude and codex healthy initially".to_string());
+    }
+
+    stages.mark("stale_epoch_ignored");
+    let rt_handle = rt.clone();
+    let ws_client = client.clone();
+    let realtime = rt_handle
+        .block_on(async { RealtimeClient::new(ws_client).start().await })
+        .map_err(|e| format!("start observer realtime: {e}"))?;
+    let mut notices = realtime.subscribe_notices();
+
+    let codex_sid = rt.block_on(create_idle_session(
+        &client,
+        &project_id,
+        "codex",
+        &codex_a_id,
+        "Healthy codex session",
+    ))?;
+    wait_for(
+        cx,
+        "codex session metadata synced",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, _| {
+                a.sessions_meta
+                    .get(&codex_sid)
+                    .is_some_and(|m| m.account_id.as_deref() == Some(codex_a_id.as_str()))
+            })
+            .unwrap_or(false)
+        },
+        |cx| describe_session_meta(&app, cx, &codex_sid, &codex_a_id),
+    )
+    .await?;
+
+    let stale_msg = BackendMsg::SessionTurnFailed {
+        connection: gen_id + 99,
+        session_id: codex_sid.clone(),
+        error_code: Some("auth_required".to_string()),
+    };
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(stale_msg, &session_slot, cx);
+    })
+    .map_err(|e| format!("stale msg update: {e}"))?;
+    if needs_login_of(&app, cx, "codex")? || account_expired_of(&app, cx, &codex_a_id)? {
+        return Err("stale-connection SessionTurnFailed must be ignored".to_string());
+    }
+
+    stages.mark("ambiguous_401_non_expiry");
+    fs::write(&claude_setup_state, "out\n")
+        .map_err(|e| format!("write claude setup state: {e}"))?;
+    fs::write(&claude_turn_mode, "ambiguous\n")
+        .map_err(|e| format!("write claude turn mode: {e}"))?;
+
+    let ambiguous_sid = rt.block_on(create_idle_session(
+        &client,
+        &project_id,
+        "claude",
+        &claude_a_id,
+        "A4 ambiguous 401 session",
+    ))?;
+    wait_for(
+        cx,
+        "ambiguous claude session metadata synced",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, _| {
+                a.sessions_meta
+                    .get(&ambiguous_sid)
+                    .is_some_and(|m| m.account_id.as_deref() == Some(claude_a_id.as_str()))
+            })
+            .unwrap_or(false)
+        },
+        |cx| describe_session_meta(&app, cx, &ambiguous_sid, &claude_a_id),
+    )
+    .await?;
+
+    let (ambiguous_snap, setup_after_ambiguous) = rt.block_on(async {
+        client
+            .send_session_message(&ambiguous_sid, "trigger ambiguous 401", WhenBusy::Queue)
+            .await
+            .map_err(|e| format!("send ambiguous message: {e}"))?;
+        let _ =
+            wait_for_turn_failed_notice(&mut notices, &ambiguous_sid, "auth_check_delayed").await?;
+        let snap = client
+            .get_session_snapshot(&ambiguous_sid, None)
+            .await
+            .map_err(|e| format!("get ambiguous snapshot: {e}"))?;
+        let setup = client
+            .get_setup_status(false)
+            .await
+            .map_err(|e| format!("get setup after ambiguous: {e}"))?;
+        Ok::<_, String>((snap, setup))
+    })?;
+    let ambiguous_err = find_error_item(&ambiguous_snap)?;
+    if ambiguous_err.code.as_deref() != Some("auth_check_delayed") {
+        return Err(format!(
+            "expected auth_check_delayed for ambiguous 401, got {:?}",
+            ambiguous_err.code
+        ));
+    }
+    if ambiguous_err.retryable != Some(true) {
+        return Err(format!(
+            "expected retryable=true for auth_check_delayed, got {:?}",
+            ambiguous_err.retryable
+        ));
+    }
+    let claude_after_ambiguous = setup_after_ambiguous
+        .checks
+        .iter()
+        .find(|c| c.id == "claude")
+        .ok_or_else(|| "claude setup check missing after ambiguous 401".to_string())?;
+    if claude_after_ambiguous.logged_in != Some(true) {
+        return Err(format!(
+            "ambiguous 401 must not invalidate cached claude logged_in=true, got {:?}",
+            claude_after_ambiguous.logged_in
+        ));
+    }
+    if needs_login_of(&app, cx, "claude")?
+        || account_expired_of(&app, cx, &claude_a_id)?
+        || needs_login_of(&app, cx, "codex")?
+    {
+        return Err(
+            "ambiguous 401 auth_check_delayed must not mark claude or codex expired".to_string(),
+        );
+    }
+
+    stages.mark("claude_a_auth_required");
+    fs::write(&claude_turn_mode, "expired\n").map_err(|e| format!("write expired mode: {e}"))?;
+    let claude_a_sid = rt.block_on(create_idle_session(
+        &client,
+        &project_id,
+        "claude",
+        &claude_a_id,
+        "A4 GPUI auth_required claude A",
+    ))?;
+    wait_for(
+        cx,
+        "claude A session metadata synced",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, _| {
+                a.sessions_meta
+                    .get(&claude_a_sid)
+                    .is_some_and(|m| m.account_id.as_deref() == Some(claude_a_id.as_str()))
+            })
+            .unwrap_or(false)
+        },
+        |cx| describe_session_meta(&app, cx, &claude_a_sid, &claude_a_id),
+    )
+    .await?;
+
+    let (claude_a_snap, setup_after_expired) = rt.block_on(async {
+        client
+            .send_session_message(
+                &claude_a_sid,
+                "trigger explicit auth expiry",
+                WhenBusy::Queue,
+            )
+            .await
+            .map_err(|e| format!("send expired message A: {e}"))?;
+        let _ = wait_for_turn_failed_notice(&mut notices, &claude_a_sid, "auth_required").await?;
+        let snap = client
+            .get_session_snapshot(&claude_a_sid, None)
+            .await
+            .map_err(|e| format!("get claude A snapshot: {e}"))?;
+        let setup = client
+            .get_setup_status(false)
+            .await
+            .map_err(|e| format!("get setup after expired: {e}"))?;
+        Ok::<_, String>((snap, setup))
+    })?;
+    let expired_err = find_error_item(&claude_a_snap)?;
+    if expired_err.code.as_deref() != Some("auth_required") {
+        return Err(format!(
+            "expected auth_required for explicit expiry, got {:?}",
+            expired_err.code
+        ));
+    }
+    if expired_err.retryable != Some(false) {
+        return Err(format!(
+            "expected retryable=false for auth_required, got {:?}",
+            expired_err.retryable
+        ));
+    }
+    let claude_after_expired = setup_after_expired
+        .checks
+        .iter()
+        .find(|c| c.id == "claude")
+        .ok_or_else(|| "claude setup check missing after auth_required".to_string())?;
+    if claude_after_expired.logged_in != Some(false) {
+        return Err(format!(
+            "expected claude logged_in=false after explicit auth_required, got {:?}",
+            claude_after_expired.logged_in
+        ));
+    }
+
+    wait_for(
+        cx,
+        "DeskApp marks claude A expired from real /ws SessionTurnFailed",
+        Duration::from_secs(10),
+        |cx| account_expired_of(&app, cx, &claude_a_id).unwrap_or(false),
+        |cx| describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id),
+    )
+    .await?;
+    if account_expired_of(&app, cx, &claude_b_id)? {
+        return Err("claude B must remain unaffected when only claude A expired".to_string());
+    }
+    if needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "claude provider needs_login must stay false while sibling claude B is still Ready"
+                .to_string(),
+        );
+    }
+    if needs_login_of(&app, cx, "codex")? {
+        return Err("codex must remain unaffected when only claude failed".to_string());
+    }
+
+    let thread_items = backend::build_thread_items(&claude_a_snap);
+    let now = Instant::now();
+    let card = thread_pane::build_thread_working_card_data(
+        &claude_a_sid,
+        "idle",
+        false,
+        &thread_items,
+        None,
+        Some(now),
+        Some(now),
+        Some(1200),
+        false,
+        false,
+        now + Duration::from_secs(2),
+    )
+    .ok_or_else(|| "failed real-server turn did not build working card".to_string())?;
+    let note = card
+        .note
+        .ok_or_else(|| "working card note missing".to_string())?;
+    if note.lead.as_deref() != Some("프로바이더 로그인이 만료되었습니다.") {
+        return Err(format!(
+            "unexpected working card lead: {:?} (body={})",
+            note.lead, note.body
+        ));
+    }
+
+    stages.mark("claude_b_auth_required");
+    let claude_b_sid = rt.block_on(create_idle_session(
+        &client,
+        &project_id,
+        "claude",
+        &claude_b_id,
+        "A4 GPUI auth_required claude B",
+    ))?;
+    wait_for(
+        cx,
+        "claude B session metadata synced",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, _| {
+                a.sessions_meta
+                    .get(&claude_b_sid)
+                    .is_some_and(|m| m.account_id.as_deref() == Some(claude_b_id.as_str()))
+            })
+            .unwrap_or(false)
+        },
+        |cx| describe_session_meta(&app, cx, &claude_b_sid, &claude_b_id),
+    )
+    .await?;
+    rt.block_on(async {
+        client
+            .send_session_message(
+                &claude_b_sid,
+                "trigger explicit auth expiry B",
+                WhenBusy::Queue,
+            )
+            .await
+            .map_err(|e| format!("send expired message B: {e}"))?;
+        let _ = wait_for_turn_failed_notice(&mut notices, &claude_b_sid, "auth_required").await?;
+        Ok::<_, String>(())
+    })?;
+    wait_for(
+        cx,
+        "DeskApp marks claude B expired and claude provider needs_login",
+        Duration::from_secs(10),
+        |cx| {
+            account_expired_of(&app, cx, &claude_b_id).unwrap_or(false)
+                && needs_login_of(&app, cx, "claude").unwrap_or(false)
+        },
+        |cx| describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id),
+    )
+    .await?;
+    if needs_login_of(&app, cx, "codex")? {
+        return Err("codex must remain unaffected when only claude accounts expired".to_string());
+    }
+
+    stages.mark("codex_auth_required");
+    fs::write(&codex_setup_state, "out\n").map_err(|e| format!("write codex setup state: {e}"))?;
+    rt.block_on(async {
+        client
+            .send_session_message(&codex_sid, "trigger codex auth expiry", WhenBusy::Queue)
+            .await
+            .map_err(|e| format!("send codex expired message: {e}"))?;
+        let _ = wait_for_turn_failed_notice(&mut notices, &codex_sid, "auth_required").await?;
+        Ok::<_, String>(())
+    })?;
+    wait_for(
+        cx,
+        "DeskApp marks codex expired from real /ws SessionTurnFailed",
+        Duration::from_secs(10),
+        |cx| {
+            account_expired_of(&app, cx, &codex_a_id).unwrap_or(false)
+                && needs_login_of(&app, cx, "codex").unwrap_or(false)
+        },
+        |cx| describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id),
+    )
+    .await?;
+
+    stages.mark("probe_claude_a_recovery");
+    let claude_profile_before = hit_count(&claude_profile_hits);
+    let claude_setup_before = hit_count(&claude_setup_hits);
+    if !backend_ctrl.probe_provider_account(gen_id, claude_a_id.clone()) {
+        return Err(
+            "connected BackendController::probe_provider_account returned false".to_string(),
+        );
+    }
+    wait_for(
+        cx,
+        "real probe_provider_account(claude A) + ProviderAccountsLoaded(Ready) + SetupStatusLoaded",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&claude_profile_hits) > claude_profile_before
+                && hit_count(&claude_setup_hits) > claude_setup_before
+                && app
+                    .read_with(cx, |a, _| {
+                        a.provider_accounts_state.probing_account_id.is_none()
+                            && a.pending_account_reauth_recheck.is_none()
+                            && !a.setup_state.loading
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| {
+            format!(
+                "claude_profile_hits={}>{} claude_setup_hits={}>{} {}",
+                hit_count(&claude_profile_hits),
+                claude_profile_before,
+                hit_count(&claude_setup_hits),
+                claude_setup_before,
+                describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id)
+            )
+        },
+    )
+    .await?;
+    if account_expired_of(&app, cx, &claude_a_id)? || needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "successful ProbeAccount + ProviderAccountsLoaded(Ready) must clear claude A and claude needs_login"
+                .to_string(),
+        );
+    }
+    if !account_expired_of(&app, cx, &claude_b_id)? {
+        return Err("probing claude A must not clear unprobed sibling claude B expiry".to_string());
+    }
+    if !needs_login_of(&app, cx, "codex")? || !account_expired_of(&app, cx, &codex_a_id)? {
+        return Err(
+            "probing claude A must not clear the unprobed codex expiry even though codex is Ready"
+                .to_string(),
+        );
+    }
+
+    stages.mark("probe_codex_a_recovery");
+    let codex_profile_before = hit_count(&codex_profile_hits);
+    let claude_setup_before = hit_count(&claude_setup_hits);
+    if !backend_ctrl.probe_provider_account(gen_id, codex_a_id.clone()) {
+        return Err("connected probe_provider_account(codex A) returned false".to_string());
+    }
+    wait_for(
+        cx,
+        "real probe_provider_account(codex A) recovery",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&codex_profile_hits) > codex_profile_before
+                && hit_count(&claude_setup_hits) > claude_setup_before
+                && app
+                    .read_with(cx, |a, _| {
+                        a.provider_accounts_state.probing_account_id.is_none()
+                            && a.pending_account_reauth_recheck.is_none()
+                            && !a.setup_state.loading
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| {
+            format!(
+                "codex_profile_hits={}>{} claude_setup_hits={}>{} {}",
+                hit_count(&codex_profile_hits),
+                codex_profile_before,
+                hit_count(&claude_setup_hits),
+                claude_setup_before,
+                describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id)
+            )
+        },
+    )
+    .await?;
+    if needs_login_of(&app, cx, "codex")? || account_expired_of(&app, cx, &codex_a_id)? {
+        return Err("probing codex A must clear codex needs_login".to_string());
+    }
+
+    stages.mark("historical_thread_non_replay");
+    wait_for(
+        cx,
+        "project and claude A session synced in task_pane before SelectSession",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                a.projects.iter().any(|p| p.id == project_id)
+                    && a.task_pane.read(cx).sessions.iter().any(|s| {
+                        s.id == claude_a_sid && s.project_id.as_deref() == Some(project_id.as_str())
+                    })
+            })
+            .unwrap_or(false)
+        },
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let has_project = a.projects.iter().any(|p| p.id == project_id);
+                let pane_session = a
+                    .task_pane
+                    .read(cx)
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == claude_a_sid)
+                    .map(|s| s.project_id.clone());
+                format!(
+                    "has_project={has_project} total_projects={} pane_session_project={pane_session:?}",
+                    a.projects.len()
+                )
+            })
+            .unwrap_or_else(|e| format!("read_err={e}"))
+        },
+    )
+    .await?;
+    let _ = ui_tx.try_send(BackendMsg::SelectSession(claude_a_sid.clone()));
+    wait_for(
+        cx,
+        "historical claude A ThreadLoaded from real server",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let pane = a.thread_pane.read(cx);
+                pane.session_id.as_deref() == Some(claude_a_sid.as_str())
+                    && !pane.loading
+                    && !pane.items.is_empty()
+            })
+            .unwrap_or(false)
+        },
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let pane = a.thread_pane.read(cx);
+                format!(
+                    "center_mode={:?} active_sid_match={} pane_sid_match={} loading={} items={} pane_error={:?}",
+                    a.center_mode,
+                    a.active_session_id.as_deref() == Some(claude_a_sid.as_str()),
+                    pane.session_id.as_deref() == Some(claude_a_sid.as_str()),
+                    pane.loading,
+                    pane.items.len(),
+                    pane.error_message
+                )
+            })
+            .unwrap_or_else(|e| format!("read_err={e}"))
+        },
+    )
+    .await?;
+    if needs_login_of(&app, cx, "claude")? || account_expired_of(&app, cx, &claude_a_id)? {
+        return Err(
+            "re-opening historical ThreadLoaded with past auth_required must not re-mark claude"
+                .to_string(),
+        );
+    }
+
+    stages.mark("auto_session_provider_race");
+
+    let auto_sid = "sess-auto-provider-race".to_string();
+    app.update(cx, |a, cx| {
+        a.sessions_meta
+            .insert(auto_sid.clone(), unresolved_session_meta());
+        a.handle_backend_msg(
+            BackendMsg::SessionTurnFailed {
+                connection: gen_id,
+                session_id: auto_sid.clone(),
+                error_code: Some("auth_required".to_string()),
+            },
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("auto session failed msg: {e}"))?;
+    if needs_login_of(&app, cx, "claude")? {
+        return Err("unknown-provider auto session must wait for provider resolution".to_string());
+    }
+
+    app.update(cx, |a, cx| {
+        let current_thread_gen = a.thread_gen.load(Ordering::Relaxed);
+        a.active_session_id = Some(auto_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&auto_sid, current_thread_gen, "claude", 2),
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("resolve auto session: {e}"))?;
+    if !needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "pending live SessionTurnFailed for auto session must mark claude once ThreadLoaded resolves provider"
+                .to_string(),
+        );
+    }
+
+    stages.mark("probe_provider_level_recovery");
+    let claude_profile_before = hit_count(&claude_profile_hits);
+    let claude_setup_before = hit_count(&claude_setup_hits);
+    if !backend_ctrl.probe_provider_account(gen_id, claude_a_id.clone()) {
+        return Err("probe_provider_account for provider-level expiry returned false".to_string());
+    }
+    wait_for(
+        cx,
+        "provider-level claude expiry cleared by real probe_provider_account + ProviderAccountsLoaded",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&claude_profile_hits) > claude_profile_before
+                && hit_count(&claude_setup_hits) > claude_setup_before
+                && app
+                    .read_with(cx, |a, _| {
+                        a.provider_accounts_state.probing_account_id.is_none()
+                            && a.pending_account_reauth_recheck.is_none()
+                            && !a.setup_state.loading
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| {
+            format!(
+                "claude_profile_hits={}>{} claude_setup_hits={}>{} {}",
+                hit_count(&claude_profile_hits),
+                claude_profile_before,
+                hit_count(&claude_setup_hits),
+                claude_setup_before,
+                describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id)
+            )
+        },
+    )
+    .await?;
+    if needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "successful ProbeAccount + ProviderAccountsLoaded(Ready) must clear provider-level claude needs_login"
+                .to_string(),
+        );
+    }
+    if !account_expired_of(&app, cx, &claude_b_id)? {
+        return Err(
+            "provider-level claude probe recovery must still preserve unprobed claude B expiry"
+                .to_string(),
+        );
+    }
+
+    let auto_setup_sid = "sess-auto-setup-recovery".to_string();
+    app.update(cx, |a, cx| {
+        a.sessions_meta
+            .insert(auto_setup_sid.clone(), unresolved_session_meta());
+        a.handle_backend_msg(
+            BackendMsg::SessionTurnFailed {
+                connection: gen_id,
+                session_id: auto_setup_sid.clone(),
+                error_code: Some("auth_required".to_string()),
+            },
+            &session_slot,
+            cx,
+        );
+        let current_thread_gen = a.thread_gen.load(Ordering::Relaxed);
+        a.active_session_id = Some(auto_setup_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&auto_setup_sid, current_thread_gen, "claude", 3),
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("auto setup session: {e}"))?;
+    if !needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "expected claude needs_login=true before SetupStatusLoaded recovery".to_string(),
+        );
+    }
+
+    stages.mark("setup_status_recovery");
+    fs::write(&claude_setup_state, "in\n").map_err(|e| format!("write claude setup in: {e}"))?;
+    let claude_setup_before = hit_count(&claude_setup_hits);
+    if !backend_ctrl.fetch_setup_status(gen_id, true) {
+        return Err("fetch_setup_status(refresh=true) returned false".to_string());
+    }
+    wait_for(
+        cx,
+        "real SetupStatusLoaded(Ok, logged_in=true) clears claude needs_login",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&claude_setup_hits) > claude_setup_before
+                && app
+                    .read_with(cx, |a, _| {
+                        !a.setup_state.loading
+                            && a.setup_state.status.as_ref().is_some_and(|s| {
+                                s.checks.iter().any(|c| {
+                                    c.id == "claude"
+                                        && c.state == SetupCheckState::Ok
+                                        && c.logged_in == Some(true)
+                                })
+                            })
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| {
+            format!(
+                "claude_setup_hits={}>{} {}",
+                hit_count(&claude_setup_hits),
+                claude_setup_before,
+                describe_accounts_and_setup(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id)
+            )
+        },
+    )
+    .await?;
+    if needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "SetupStatusLoaded(Ok, logged_in=true) must clear claude needs_login".to_string(),
+        );
+    }
+
+    stages.mark("probe_pending_scoping");
+
+    fs::write(&claude_setup_state, "out\n").map_err(|e| format!("write claude setup out: {e}"))?;
+    fs::write(&codex_setup_state, "out\n").map_err(|e| format!("write codex setup out: {e}"))?;
+    let recovered_sid = "sess-auto-before-recovery".to_string();
+    let codex_pending_sid = "sess-auto-codex-across-claude-recovery".to_string();
+    app.update(cx, |a, cx| {
+        for sid in [&recovered_sid, &codex_pending_sid] {
+            a.sessions_meta
+                .insert(sid.clone(), unresolved_session_meta());
+            a.handle_backend_msg(
+                BackendMsg::SessionTurnFailed {
+                    connection: gen_id,
+                    session_id: sid.clone(),
+                    error_code: Some("auth_required".to_string()),
+                },
+                &session_slot,
+                cx,
+            );
+        }
+    })
+    .map_err(|e| format!("queue pending before probe recovery: {e}"))?;
+
+    let claude_profile_before = hit_count(&claude_profile_hits);
+    let claude_setup_before = hit_count(&claude_setup_hits);
+    if !backend_ctrl.probe_provider_account(gen_id, claude_a_id.clone()) {
+        return Err("probe_provider_account before pending resolution returned false".to_string());
+    }
+    wait_for(
+        cx,
+        "real probe_provider_account(claude A) for pending recovery scoping",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&claude_profile_hits) > claude_profile_before
+                && hit_count(&claude_setup_hits) > claude_setup_before
+                && app
+                    .read_with(cx, |a, _| {
+                        a.provider_accounts_state.probing_account_id.is_none()
+                            && a.pending_account_reauth_recheck.is_none()
+                            && !a.setup_state.loading
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| {
+            format!(
+                "claude_profile_hits={}>{} claude_setup_hits={}>{} {}",
+                hit_count(&claude_profile_hits),
+                claude_profile_before,
+                hit_count(&claude_setup_hits),
+                claude_setup_before,
+                describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id)
+            )
+        },
+    )
+    .await?;
+
+    app.update(cx, |a, cx| {
+        let current_thread_gen = a.thread_gen.load(Ordering::Relaxed);
+        a.active_session_id = Some(recovered_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&recovered_sid, current_thread_gen, "claude", 4),
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("resolve recovered claude sid: {e}"))?;
+    if needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "pending unresolved auth_required from before a successful probe recovery must not re-mark claude"
+                .to_string(),
+        );
+    }
+
+    app.update(cx, |a, cx| {
+        let current_thread_gen = a.thread_gen.load(Ordering::Relaxed);
+        a.active_session_id = Some(codex_pending_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&codex_pending_sid, current_thread_gen, "codex", 5),
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("resolve pending codex sid: {e}"))?;
+    if !needs_login_of(&app, cx, "codex")? {
+        return Err(
+            "claude probe recovery must not erase an unresolved pending auth_required that later resolves to codex"
+                .to_string(),
+        );
+    }
+    if needs_login_of(&app, cx, "claude")? {
+        return Err("codex pending resolution must not mark claude".to_string());
+    }
+
+    let codex_profile_before = hit_count(&codex_profile_hits);
+    let claude_setup_before = hit_count(&claude_setup_hits);
+    if !backend_ctrl.probe_provider_account(gen_id, codex_a_id.clone()) {
+        return Err(
+            "probe_provider_account(codex A) after pending resolution returned false".to_string(),
+        );
+    }
+    wait_for(
+        cx,
+        "codex A probe recovery after pending resolution",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&codex_profile_hits) > codex_profile_before
+                && hit_count(&claude_setup_hits) > claude_setup_before
+                && app
+                    .read_with(cx, |a, _| {
+                        a.provider_accounts_state.probing_account_id.is_none()
+                            && a.pending_account_reauth_recheck.is_none()
+                            && !a.setup_state.loading
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| {
+            format!(
+                "codex_profile_hits={}>{} claude_setup_hits={}>{} {}",
+                hit_count(&codex_profile_hits),
+                codex_profile_before,
+                hit_count(&claude_setup_hits),
+                claude_setup_before,
+                describe_auth_expiry(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id)
+            )
+        },
+    )
+    .await?;
+    if needs_login_of(&app, cx, "codex")? {
+        return Err("codex probe recovery must clear codex needs_login".to_string());
+    }
+
+    stages.mark("setup_pending_scoping");
+
+    fs::write(&claude_setup_state, "in\n").map_err(|e| format!("write claude setup in 2: {e}"))?;
+    fs::write(&codex_setup_state, "out\n").map_err(|e| format!("write codex setup out 2: {e}"))?;
+    let setup_claude_sid = "sess-auto-claude-before-setup-recovery".to_string();
+    let setup_codex_sid = "sess-auto-codex-before-setup-recovery".to_string();
+    app.update(cx, |a, cx| {
+        for sid in [&setup_claude_sid, &setup_codex_sid] {
+            a.sessions_meta
+                .insert(sid.clone(), unresolved_session_meta());
+            a.handle_backend_msg(
+                BackendMsg::SessionTurnFailed {
+                    connection: gen_id,
+                    session_id: sid.clone(),
+                    error_code: Some("auth_required".to_string()),
+                },
+                &session_slot,
+                cx,
+            );
+        }
+    })
+    .map_err(|e| format!("queue pending before setup recovery: {e}"))?;
+
+    let claude_setup_before = hit_count(&claude_setup_hits);
+    if !backend_ctrl.fetch_setup_status(gen_id, true) {
+        return Err("fetch_setup_status for pending scoping returned false".to_string());
+    }
+    wait_for(
+        cx,
+        "real SetupStatusLoaded(claude Ok, codex logged_in=false)",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&claude_setup_hits) > claude_setup_before
+                && app
+                    .read_with(cx, |a, _| {
+                        !a.setup_state.loading
+                            && a.setup_state.status.as_ref().is_some_and(|s| {
+                                s.checks.iter().any(|c| {
+                                    c.id == "claude"
+                                        && c.state == SetupCheckState::Ok
+                                        && c.logged_in == Some(true)
+                                }) && s
+                                    .checks
+                                    .iter()
+                                    .any(|c| c.id == "codex" && c.logged_in == Some(false))
+                            })
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| {
+            format!(
+                "claude_setup_hits={}>{} {}",
+                hit_count(&claude_setup_hits),
+                claude_setup_before,
+                describe_accounts_and_setup(&app, cx, &claude_a_id, &claude_b_id, &codex_a_id)
+            )
+        },
+    )
+    .await?;
+
+    app.update(cx, |a, cx| {
+        let current_thread_gen = a.thread_gen.load(Ordering::Relaxed);
+        a.active_session_id = Some(setup_claude_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&setup_claude_sid, current_thread_gen, "claude", 6),
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("resolve setup claude sid: {e}"))?;
+    if needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "pending auth_required resolved to claude after SetupStatusLoaded claude recovery must not re-mark claude"
+                .to_string(),
+        );
+    }
+
+    app.update(cx, |a, cx| {
+        let current_thread_gen = a.thread_gen.load(Ordering::Relaxed);
+        a.active_session_id = Some(setup_codex_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&setup_codex_sid, current_thread_gen, "codex", 7),
+            &session_slot,
+            cx,
+        );
+    })
+    .map_err(|e| format!("resolve setup codex sid: {e}"))?;
+    if !needs_login_of(&app, cx, "codex")? {
+        return Err(
+            "SetupStatusLoaded claude recovery must not erase pending auth_required that resolves to codex"
+                .to_string(),
+        );
+    }
+    if needs_login_of(&app, cx, "claude")? {
+        return Err(
+            "codex pending resolution after setup recovery must not mark claude".to_string(),
+        );
+    }
+
+    rt.block_on(realtime.shutdown());
+    println!(
+        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account)"
+    );
+    Ok(())
 }
 
 pub fn run() {
-    let captured = match capture_real_server_auth_required_failure() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("FAIL: {err}");
-            std::process::exit(1);
+    let stages = StageTracker::new();
+    let srv = spawn_isolated_real_server();
+    stages.mark("server_ready");
+    let controls = srv.controls.clone();
+    let url = srv.url.clone();
+    let token = srv.token.clone();
+    let data_dir = srv.data_dir.clone();
+    let project_dir = srv.project_dir.clone();
+    let server_guard = Arc::new(Mutex::new(Some(srv)));
+
+    let panic_server_guard = Arc::clone(&server_guard);
+    let panic_stages = stages.clone();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!(
+            "FAIL [panic stage={} elapsed_ms={}]: {}",
+            panic_stages.current(),
+            panic_stages.elapsed_ms(),
+            bound_error_message(&info.to_string())
+        );
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        cleanup_server(&panic_server_guard);
+        default_hook(info);
+        std::process::exit(1);
+    }));
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let client =
+        DeskClient::new(DeskConfig::new(&url, &token).expect("desk config")).expect("desk client");
+    let project_id = create_local_project(&url, &token, &project_dir);
+
+    let accounts = rt.block_on(async {
+        let claude_a = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: "claude".to_string(),
+                label: Some("Claude Primary".to_string()),
+                display_alias: None,
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: Some("isolated_dir".to_string()),
+                api_key: None,
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .expect("create claude A");
+        let claude_b = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: "claude".to_string(),
+                label: Some("Claude Secondary".to_string()),
+                display_alias: None,
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: Some("isolated_dir".to_string()),
+                api_key: None,
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .expect("create claude B");
+        let codex_a = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: "codex".to_string(),
+                label: Some("Codex Primary".to_string()),
+                display_alias: None,
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: Some("isolated_dir".to_string()),
+                api_key: None,
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .expect("create codex A");
+
+        for (id, marker) in [
+            (&claude_a.account.id, "claude-a@example.com\n"),
+            (&claude_b.account.id, "claude-b@example.com\n"),
+            (&codex_a.account.id, "1\n"),
+        ] {
+            let profile_dir = data_dir.join("profiles").join(id);
+            fs::create_dir_all(&profile_dir).expect("mkdir profile");
+            fs::write(profile_dir.join("authenticated"), marker).expect("write authenticated");
+            let probed = client
+                .probe_provider_account_manual(id)
+                .await
+                .expect("initial probe");
+            assert_eq!(
+                probed.status.auth_state,
+                AccountAuthState::Ready,
+                "initial probe for {id} must be Ready: {:?}",
+                probed.status
+            );
         }
-    };
-    Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
-        if let Err(err) = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                show: false,
-                focus: false,
-                ..Default::default()
-            },
-            move |_, cx| {
-                cx.new(|_| JourneyProbeRoot {
-                    captured: Mutex::new(Some(captured)),
-                })
-            },
-        ) {
-            eprintln!("FAIL: failed to open hidden DeskApp window: {err}");
-            std::process::exit(1);
+
+        TestAccounts {
+            claude_a_id: claude_a.account.id,
+            claude_b_id: claude_b.account.id,
+            codex_a_id: codex_a.account.id,
         }
     });
+    stages.mark("accounts_seeded");
+
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend_ctrl = Arc::new(BackendController::new(Arc::clone(&rt), ui_tx.clone()));
+    backend_ctrl.connect_client(client.clone());
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        Instant::now(),
+        None,
+        None,
+    )));
+    let args = Args::parse_from(["desk-gpui"]);
+    let journey_completed = Arc::new(AtomicBool::new(false));
+    let journey_completed_app = Arc::clone(&journey_completed);
+    let journey_completed_quit = Arc::clone(&journey_completed);
+    let server_guard_app = Arc::clone(&server_guard);
+    let server_guard_quit = Arc::clone(&server_guard);
+    let stages_quit = stages.clone();
+    let stages_app = stages.clone();
+
+    Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut App| {
+            cx.bind_keys(build_app_keybindings());
+            cx.on_app_quit(move |_| {
+                if !journey_completed_quit.load(Ordering::SeqCst) {
+                    eprintln!(
+                        "FAIL [unexpected_quit stage={} elapsed_ms={}]: GPUI app quit before auth_required_real_server_journey completed",
+                        stages_quit.current(),
+                        stages_quit.elapsed_ms()
+                    );
+                    let _ = std::io::stdout().flush();
+                    let _ = std::io::stderr().flush();
+                    cleanup_server(&server_guard_quit);
+                    std::process::exit(1);
+                }
+                async {}
+            })
+            .detach();
+
+            let bounds = Bounds::new(point(px(-20000.0), px(-20000.0)), size(px(1280.0), px(800.0)));
+            let entity_slot: Arc<Mutex<Option<Entity<DeskApp>>>> = Arc::new(Mutex::new(None));
+            let entity_slot_init = Arc::clone(&entity_slot);
+            let backend_win = Arc::clone(&backend_ctrl);
+            let args_win = args.clone();
+            let ui_rx_win = ui_rx.clone();
+
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(platform_titlebar_options()),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let entity = cx.new(|cx| {
+                        DeskApp::new(
+                            window,
+                            cx,
+                            &args_win,
+                            backend_win,
+                            bench,
+                            ui_rx_win,
+                            None,
+                            ConnectionMode::Local {
+                                is_standalone: true,
+                                identity: None,
+                            },
+                            Some(HostMode::Normal),
+                            None,
+                        )
+                    });
+                    *entity_slot_init.lock().expect("entity_slot") = Some(entity.clone());
+                    entity
+                },
+            )
+            .expect("open hidden DeskApp window");
+            stages_app.mark("gpui_window_opened");
+
+            let app_entity = entity_slot
+                .lock()
+                .expect("entity_slot")
+                .take()
+                .expect("DeskApp entity");
+            let backend_flow = Arc::clone(&backend_ctrl);
+            let rt_flow = Arc::clone(&rt);
+            let client_flow = client.clone();
+            let stages_flow = stages_app.clone();
+
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let _drop_guard = JourneyDropGuard {
+                    completed: Arc::clone(&journey_completed_app),
+                    server_guard: Arc::clone(&server_guard_app),
+                    stages: stages_flow.clone(),
+                };
+                let outcome = run_connected_journey(
+                    cx,
+                    app_entity,
+                    JourneyEnv {
+                        backend_ctrl: backend_flow,
+                        ui_tx,
+                        rt: rt_flow,
+                        client: client_flow,
+                        project_id,
+                        accounts,
+                        controls,
+                        stages: stages_flow.clone(),
+                    },
+                )
+                .await;
+                match outcome {
+                    Ok(()) => {
+                        stages_flow.mark("completed");
+                        journey_completed_app.store(true, Ordering::SeqCst);
+                        cleanup_server(&server_guard_app);
+                        let _ = std::io::stdout().flush();
+                        let _ = std::io::stderr().flush();
+                        let _ = cx.update(|cx| cx.quit());
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "FAIL [stage={} elapsed_ms={}]: {}",
+                            stages_flow.current(),
+                            stages_flow.elapsed_ms(),
+                            bound_error_message(&err)
+                        );
+                        let _ = std::io::stdout().flush();
+                        let _ = std::io::stderr().flush();
+                        cleanup_server(&server_guard_app);
+                        std::process::exit(1);
+                    }
+                }
+            })
+            .detach();
+        });
 }

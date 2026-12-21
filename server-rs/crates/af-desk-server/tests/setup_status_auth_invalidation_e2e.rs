@@ -139,9 +139,11 @@ async fn auth_required_turn_refreshes_only_that_providers_cached_login_status() 
     )
     .expect("settings");
     let claude_state = root.join("claude.state");
+    let claude_turn_mode = root.join("claude.turn_mode");
     let claude_hits = root.join("claude.hits");
     let codex_hits = root.join("codex.hits");
     fs::write(&claude_state, "in\n").expect("claude state");
+    fs::write(&claude_turn_mode, "ambiguous\n").expect("claude turn mode");
     let fake_claude = bin_dir.join("claude");
     write_executable(
         &fake_claude,
@@ -151,10 +153,16 @@ async fn auth_required_turn_refreshes_only_that_providers_cached_login_status() 
              if [ \"$1\" = \"auth\" ]; then\n  echo hit >> '{hits}'\n  read -r state < '{state}'\n\
                if [ \"$state\" = \"in\" ]; then\n    echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"dev@example.com\"}}'\n\
                else\n    echo '{{\"loggedIn\":false}}'\n  fi\n  exit 0\nfi\n\
-             echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Invalid API key · Please run /login\",\"session_id\":\"cl-auth-1\",\"api_error_status\":401}}'\n\
+             read -r mode < '{mode}'\n\
+             if [ \"$mode\" = \"ambiguous\" ]; then\n\
+               echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Invalid API key · Please run /login\",\"session_id\":\"cl-auth-ambiguous-1\",\"api_error_status\":401}}'\n\
+             else\n\
+               echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"OAuth token has expired, please log in\",\"session_id\":\"cl-auth-1\",\"api_error_status\":401}}'\n\
+             fi\n\
              exit 1\n",
             hits = claude_hits.display(),
             state = claude_state.display(),
+            mode = claude_turn_mode.display(),
         ),
     );
     write_executable(
@@ -224,6 +232,64 @@ async fn auth_required_turn_refreshes_only_that_providers_cached_login_status() 
     );
     let claude_probes_before_turn = hit_count(&claude_hits);
 
+    let (st, ambiguous_created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "text": "모호한 401 확인",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ambiguous_created}");
+    let ambiguous_sid = ambiguous_created["sessionId"]
+        .as_str()
+        .expect("ambiguous sid")
+        .to_string();
+    let ambiguous_snap = wait_for_session_idle(port, &ambiguous_sid, 1).await;
+    let ambiguous_error = ambiguous_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|row| row["item"]["kind"] == "error")
+        .map(|row| row["item"]["error"].clone())
+        .unwrap_or_else(|| panic!("ambiguous error item missing: {ambiguous_snap}"));
+    assert_eq!(
+        ambiguous_error["code"], "auth_check_delayed",
+        "{ambiguous_error}"
+    );
+    assert_eq!(
+        ambiguous_error["retryable"],
+        json!(true),
+        "{ambiguous_error}"
+    );
+
+    let (st, after_ambiguous) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_ambiguous}");
+    assert_eq!(
+        provider_check(&after_ambiguous, "claude")["loggedIn"],
+        true,
+        "an ambiguous 401 auth_check_delayed turn must not invalidate cached claude status: {after_ambiguous}"
+    );
+    assert_eq!(
+        hit_count(&claude_hits),
+        claude_probes_before_turn,
+        "ambiguous 401 must not trigger an extra claude status probe"
+    );
+    assert_eq!(
+        hit_count(&codex_hits),
+        codex_probes_before,
+        "ambiguous 401 must not trigger a codex status probe"
+    );
+    assert_eq!(
+        provider_check(&after_ambiguous, "codex")["loggedIn"],
+        true,
+        "{after_ambiguous}"
+    );
+
+    fs::write(&claude_turn_mode, "expired\n").expect("claude expired turn mode");
     let (st, created) = http_req(
         port,
         Method::POST,
@@ -246,6 +312,7 @@ async fn auth_required_turn_refreshes_only_that_providers_cached_login_status() 
         .map(|row| row["item"]["error"].clone())
         .unwrap_or_else(|| panic!("error item missing: {snap}"));
     assert_eq!(error["code"], "auth_required", "{error}");
+    assert_eq!(error["retryable"], json!(false), "{error}");
 
     let (st, after) = http_req(port, Method::GET, "/api/setup/status", None).await;
     srv.shutdown().await;
