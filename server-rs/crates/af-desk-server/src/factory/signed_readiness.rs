@@ -553,6 +553,11 @@ fn validate_history(
             {
                 return Err("invalid_history");
             }
+            if let Some(manifest) = last_entry.get("manifest").and_then(Value::as_str)
+                && manifest != r.manifest
+            {
+                return Err("invalid_history");
+            }
         } else if let Some(prev) = prev_round_num {
             if r.round != prev.saturating_add(1) {
                 return Err("invalid_history");
@@ -771,7 +776,11 @@ fn matches_receipt_fields(
         if receipt_base != Some(base) {
             return Ok(false);
         }
-        return Ok(map.get(&task_key).map(String::as_str) == Some(expected_id.as_str()));
+        if let Some(id) = map.get(&task_key) {
+            return Ok(id == &expected_id);
+        }
+        let payload_digest = sha256_hex(envelope.payload.as_bytes());
+        return Ok(map.get("legacy").map(String::as_str) == Some(payload_digest.as_str()));
     }
     let payload_digest = sha256_hex(envelope.payload.as_bytes());
     Ok(receipt_digest == Some(payload_digest.as_str()))
@@ -2426,6 +2435,217 @@ mod tests {
         assert_eq!(
             obs.check(&env.evidence, &env.repo, &target),
             Err("missing_history")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_preserves_legacy_receipt_map_entry_and_blocks_reissue_replay() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("legacy-map-fallback");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let t1 = Target::new("p", "r1", &head).unwrap();
+        let t2 = Target::new("p", "r2", &head).unwrap();
+        let (_, _, payload_sha_r1) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let (_, rid2, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r2",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let survived = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ "legacy": payload_sha_r1, sha256_hex(b"r2"): rid2 })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![survived],
+            true,
+        );
+        let obs = base_obs(&env, 32, &base, 1200);
+        obs.check(&env.evidence, &env.repo, &t1).unwrap();
+        obs.check(&env.evidence, &env.repo, &t2).unwrap();
+
+        let reissued = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({
+                "legacy": payload_sha_r1,
+                sha256_hex(b"r1"): "8".repeat(64),
+                sha256_hex(b"r2"): rid2,
+            })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            3,
+            vec![reissued],
+            true,
+        );
+        assert_eq!(
+            obs.check(&env.evidence, &env.repo, &t1),
+            Err("revoked_or_mismatched_receipt")
+        );
+        obs.check(&env.evidence, &env.repo, &t2).unwrap();
+    }
+
+    #[test]
+    fn signed_readiness_rejects_legacy_approved_manifest_mismatch() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("legacy-manifest-mismatch");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let old_manifest = "1".repeat(64);
+        let new_manifest = "2".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &new_manifest,
+            },
+        );
+        let approvals = json!([
+            {
+                "reviewer": {"provider": "agy", "model": "model-a", "session": "s1"},
+                "raw_sha256": "1".repeat(64),
+                "findings": []
+            },
+            {
+                "reviewer": {"provider": "claude", "model": "model-b", "session": "s2"},
+                "raw_sha256": "2".repeat(64),
+                "findings": []
+            }
+        ]);
+        let legacy_payload = json!({
+            "number": 32,
+            "attempts": [{
+                "round": 1,
+                "head": head,
+                "mergeBase": base,
+                "manifest": old_manifest,
+                "reviewed": true,
+                "outcome": "passed",
+                "approvals": approvals,
+            }]
+        });
+        let (legacy_env_json, _, _) = signer.seal_json(&legacy_payload);
+        let legacy_env: Value = serde_json::from_str(&legacy_env_json).unwrap();
+        let round = json!({
+            "round": 1,
+            "head": head,
+            "mergeBase": base,
+            "manifest": new_manifest,
+            "generation": 1,
+            "paths": ["src/lib.rs"],
+            "started": 1000,
+            "finished": 1010,
+            "outcome": "passed",
+            "legacyApproved": true,
+            "approvals": approvals,
+            "receiptBase": base,
+            "receipts": { sha256_hex(b"r1"): rid },
+            "reviewers": [
+                {"slot": 0, "provider": "agy", "model": "model-a", "attempts": []},
+                {"slot": 1, "provider": "claude", "model": "model-b", "attempts": []},
+            ]
+        });
+        let history = json!({
+            "schema": HISTORY_SCHEMA,
+            "number": 32,
+            "project": "p",
+            "repo": "org/repo",
+            "branch": "main",
+            "revision": 2,
+            "legacy": {
+                "envelope": legacy_env,
+                "consumedRounds": 1,
+                "incompleteRecords": 0,
+                "completedExecutions": 2,
+            },
+            "rounds": [round],
+        });
+        let (hist_env, _, hist_sha) = signer.seal_json(&history);
+        std::fs::write(env.history.join("pr-32.json"), hist_env).unwrap();
+        let cp_dir = env.evidence.join("checkpoints");
+        make_private_dir(&cp_dir);
+        let cp = json!({
+            "schema": CHECKPOINT_SCHEMA,
+            "project": "p",
+            "repo": "org/repo",
+            "branch": "main",
+            "number": 32,
+            "revision": 2,
+            "history_sha256": hist_sha,
+        });
+        let (cp_env, _, _) = signer.seal_json(&cp);
+        std::fs::write(cp_dir.join("pr-32.json"), cp_env).unwrap();
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("invalid_history")
         );
     }
 }
