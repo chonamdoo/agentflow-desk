@@ -1,4 +1,5 @@
 import { preview } from "./preview.mjs";
+import { cancelRecordingFixture } from "./check-recording-fixture.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
@@ -6,32 +7,39 @@ const require = createRequire(new URL("../../../app/apps/web/package.json", impo
 const { chromium } = require("@playwright/test");
 const browser = await chromium.launch({ headless: true });
 const errors = [];
+const desktopScenes = ["base-home", "base-model", "supp-composer", "supp-composer-dialog", "d-start"];
+const mobileScenes = ["base-home", "base-model", "supp-composer", "supp-composer-dialog", "flow-session", "d-start", "d-writing"];
 let samples = 0;
 
 try {
   for (const [device, width] of [["Mac", 1700], ["Web", 1700], ["iOS", 390], ["Android", 390], ["iOS", 239], ["Android", 239]]) {
     const mobile = device === "iOS" || device === "Android";
-    const base = mobile ? ".mQuick .mod" : ".preview.model";
-    const scenes = {
-      "base-home": base,
-      "base-model": base,
-      "supp-composer": '[data-measure="model-picker-btn"]',
-      "supp-composer-dialog": '[data-measure="model-picker-btn"]',
-      ...(mobile ? { "flow-session": ".mobile-model", "d-start": ".mh-model", "d-writing": ".mh-model" } : { "d-start": ".modelToggle" })
-    };
+    const scenes = mobile ? mobileScenes : desktopScenes;
     const page = await browser.newPage({ viewport: { width, height: mobile ? 844 : 1070 }, offline: true });
     page.setDefaultTimeout(5000);
     page.on("pageerror", error => errors.push(error.message));
     for (const theme of ["dark", "light"]) {
-      for (const [id, selector] of Object.entries(scenes)) {
+      for (const id of scenes) {
         const label = [device, width, theme, id].join(" ");
         const frame = await preview(page, device, theme, id);
         assert.equal(await page.locator("#dev").inputValue(), device, label);
         assert.equal(new URL(page.url()).hash, "#" + id, label);
-        const picker = frame.locator(selector + ":visible");
+        if (id === "supp-composer" || id === "supp-composer-dialog") {
+          if (id === "supp-composer-dialog") {
+            const dialog = frame.getByRole("alertdialog");
+            await dialog.waitFor();
+            await dialog.getByRole("button", { name: "취소 · 초안 유지", exact: true }).click();
+            await dialog.waitFor({ state: "hidden" });
+          }
+          await cancelRecordingFixture(frame, label);
+        }
+        const picker = frame.locator(".af-bar .af-comp-model:visible");
         await picker.waitFor();
+        assert.equal(await picker.count(), 1, label);
+        assert(await picker.isVisible(), label);
         const metrics = await picker.evaluate((button, mobile) => {
-          const arrow = button.querySelector(":scope > svg:last-child");
+          const svgs = button.querySelectorAll("svg");
+          const arrow = button.querySelector(".af-model-chevron svg") || svgs[svgs.length - 1];
           if (!arrow) return null;
           const style = getComputedStyle(button);
           const box = button.getBoundingClientRect();

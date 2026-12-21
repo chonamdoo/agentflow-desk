@@ -61,6 +61,7 @@ pub struct SetupViewState {
     pub expanded_details: HashSet<String>,
     pub auto_entry_evaluated: bool,
     pub settings_setup_completed: bool,
+    pub recovery: Option<crate::setup_recovery::Store>,
 }
 
 impl SetupViewState {
@@ -75,6 +76,7 @@ impl SetupViewState {
         self.expanded_details.clear();
         self.auto_entry_evaluated = false;
         self.settings_setup_completed = false;
+        self.recovery = None;
     }
 
     pub fn toggle_details(&mut self, tool_id: &str) {

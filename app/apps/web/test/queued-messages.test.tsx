@@ -130,6 +130,16 @@ describe("QueuedMessages", () => {
     expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull();
   });
 
+  it("hides edit while keeping delete for immutable queued messages", async () => {
+    renderWithClient(
+      <QueuedMessages session={session({ role: "pm" })} running />,
+      withQueue({ list: async () => [{ ...queued("turn-b1", "bound prompt"), editable: false }] }),
+    );
+    const row = await screen.findByTestId("queued-message");
+    await waitFor(() => expect(within(row).getByRole("button", { name: "Delete" })).toBeTruthy());
+    expect(within(row).queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
   it("opens a queued message's image thumbnail in the image viewer", async () => {
     const message: QueuedMessage = {
       ...queued("a", "see this"),

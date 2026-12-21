@@ -624,3 +624,91 @@ async fn http_triage_accept_and_decline_decode_percent_encoded_item_id_and_popul
     srv.wait().await.expect("server clean exit");
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[tokio::test]
+async fn http_session_create_rejects_inline_conflict_without_conflict_id() {
+    let temp = unique_temp_dir("conflict-id-required");
+    let lock_home = temp.join("home");
+    let data_dir = temp.join("data");
+    let proj_dir = temp.join("proj");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&proj_dir).expect("proj dir");
+
+    let token = "codeden-conflict-id-test-token-0123456789";
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-conflict-id".to_string(),
+        instance_id: "inst-conflict-id".to_string(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_resp) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "ConflictIdProj", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let project_id = proj_resp["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "workKey": "issue:78",
+            "status": "running",
+            "title": "#78 Active work"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, err_resp) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "workKey": "issue:78",
+            "conflict": {
+                "action": "force",
+                "reason": "inline decision"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "err_resp={err_resp}");
+    assert_eq!(err_resp["error"]["code"], "conflict_id_required");
+
+    let (st, _) = http_req(port, token, Method::POST, "/api/shutdown", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    srv.wait().await.expect("server clean exit");
+    let _ = fs::remove_dir_all(&temp);
+}

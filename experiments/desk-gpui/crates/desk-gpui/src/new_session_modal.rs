@@ -103,6 +103,13 @@ pub enum StarterKeyTarget {
     GuideClose,
     Guide,
     Example(&'static str),
+    UnlinkIssue,
+}
+
+impl StarterKeyTarget {
+    fn in_starter_scroll(self) -> bool {
+        !matches!(self, Self::UnlinkIssue)
+    }
 }
 
 #[derive(Default)]
@@ -790,30 +797,39 @@ impl NewSessionState {
             return Vec::new();
         }
         let mut targets = vec![StarterKeyTarget::ToggleVisibility];
-        if !self.should_show_starter_section() {
-            return targets;
-        }
-        if let Some(preview) = &self.starter_preview_issue {
-            targets.push(StarterKeyTarget::PreviewClose);
-            if preview.latest_session_id.is_some() {
-                targets.push(StarterKeyTarget::PreviewOpenSession);
+        if self.should_show_starter_section() {
+            if let Some(preview) = &self.starter_preview_issue {
+                targets.push(StarterKeyTarget::PreviewClose);
+                if preview.latest_session_id.is_some() {
+                    targets.push(StarterKeyTarget::PreviewOpenSession);
+                }
+                targets.push(StarterKeyTarget::PreviewDraft);
             }
-            targets.push(StarterKeyTarget::PreviewDraft);
+            for item in self.starter_issue_items() {
+                targets.push(StarterKeyTarget::IssueView(item.number));
+                targets.push(StarterKeyTarget::IssueDraft(item.number));
+            }
+            if self.starter_guide_open {
+                targets.push(StarterKeyTarget::GuideClose);
+            }
+            targets.push(StarterKeyTarget::Guide);
+            targets.extend(
+                STARTER_USAGE_EXAMPLES
+                    .iter()
+                    .map(|example| StarterKeyTarget::Example(example.id)),
+            );
         }
-        for item in self.starter_issue_items() {
-            targets.push(StarterKeyTarget::IssueView(item.number));
-            targets.push(StarterKeyTarget::IssueDraft(item.number));
+        if self.selected_starter_issue.is_some() {
+            targets.push(StarterKeyTarget::UnlinkIssue);
         }
-        if self.starter_guide_open {
-            targets.push(StarterKeyTarget::GuideClose);
-        }
-        targets.push(StarterKeyTarget::Guide);
-        targets.extend(
-            STARTER_USAGE_EXAMPLES
-                .iter()
-                .map(|example| StarterKeyTarget::Example(example.id)),
-        );
         targets
+    }
+
+    fn is_starter_issue_blocked(&self) -> bool {
+        let Some(issue) = self.selected_starter_issue.as_ref() else {
+            return false;
+        };
+        issue.blocked_reason.is_some() || self.starter_send_block_notice.is_some()
     }
 
     pub fn next_starter_key_target(
@@ -2165,6 +2181,7 @@ impl NewSessionModal {
                     && !shift
                     && self.state.is_starter_auto_collapsed()
                     && !self.state.should_show_starter_section()
+                    && !self.state.is_starter_issue_blocked()
                 {
                     return false;
                 }
@@ -2191,8 +2208,9 @@ impl NewSessionModal {
                     return true;
                 }
                 self.sync_starter_focus(window, cx);
-                let reachable =
-                    !self.state.should_show_starter_section() || self.starter_reveal.visible.get();
+                let reachable = !self.state.should_show_starter_section()
+                    || !target.in_starter_scroll()
+                    || self.starter_reveal.visible.get();
                 if reachable && self.focused_starter_target(window) == Some(target) {
                     self.starter_panel_origin = matches!(
                         target,
@@ -2255,6 +2273,10 @@ impl NewSessionModal {
             StarterKeyTarget::GuideClose => self.state.close_starter_guide(),
             StarterKeyTarget::Guide => self.state.toggle_starter_guide(),
             StarterKeyTarget::Example(id) => self.fill_usage_example(id, cx),
+            StarterKeyTarget::UnlinkIssue => {
+                self.state.unlink_starter_issue();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            }
         }
     }
 
@@ -2288,7 +2310,7 @@ impl NewSessionModal {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.handle_starter_click(target, event, cx);
             }));
-        if !focused || !self.state.should_show_starter_section() {
+        if !focused || !self.state.should_show_starter_section() || !target.in_starter_scroll() {
             return element;
         }
         let scroll = self.starter_scroll.clone();
@@ -3722,11 +3744,16 @@ impl Render for NewSessionModal {
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.unlink_starter_issue();
-                                    cx.notify();
-                                }))
-                                .child(STARTER_ISSUE_UNLINK_KO),
+                                .child(STARTER_ISSUE_UNLINK_KO)
+                                .map(|el| {
+                                    self.mark_starter_key_target(
+                                        el,
+                                        StarterKeyTarget::UnlinkIssue,
+                                        palette,
+                                        window,
+                                        cx,
+                                    )
+                                }),
                         ),
                 )
             })
@@ -4481,6 +4508,93 @@ mod tests {
         );
         state.close_modal();
         assert!(state.starter_key_targets().is_empty());
+    }
+
+    #[test]
+    fn starter_key_targets_include_blocked_unlink_target_collapsed_and_expanded() {
+        let mut state = NewSessionState {
+            host_connection: 2,
+            ..Default::default()
+        };
+        state.set_capabilities(Some(starter_enabled_caps()));
+        state.sync_options(
+            vec![ProjectOption {
+                id: "proj-a".to_string(),
+                name: "Alpha".to_string(),
+            }],
+            vec!["claude".to_string()],
+        );
+        let issue = sample_starter_issue(42, "acme/desk", "Login crash");
+        assert!(matches!(
+            state.fill_starter_issue_draft("proj-a", &issue),
+            StarterDraftFillOutcome::Filled { .. }
+        ));
+        state
+            .composer
+            .replace_text_in_range(None, "재현 경로 정리해줘");
+        let StarterSubmitAction::NeedsPreSendRevalidation { request_seq, .. } =
+            state.prepare_submit()
+        else {
+            panic!("expected NeedsPreSendRevalidation");
+        };
+        let closed_resp = StarterIssueRevalidationResponse {
+            valid: false,
+            status: StarterIssueRevalidationStatus::Closed,
+            repo: Some("acme/desk".to_string()),
+            number: 42,
+            synced_at: Some("2026-12-16T12:05:00Z".to_string()),
+            stale_after_sec: 900,
+            item: None,
+        };
+        assert!(matches!(
+            state.apply_presend_revalidation(2, "proj-a", 42, request_seq, Ok(closed_resp)),
+            StarterPreSendOutcome::BlockedPreservingDraft(_)
+        ));
+        assert!(!state.should_show_starter_section());
+
+        let collapsed = state.starter_key_targets();
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0], StarterKeyTarget::ToggleVisibility);
+        let unlink = collapsed[1];
+        assert_ne!(unlink, StarterKeyTarget::ToggleVisibility);
+        assert_eq!(state.next_starter_key_target(None, true), Some(unlink));
+        assert_eq!(
+            state.next_starter_key_target(Some(unlink), true),
+            Some(StarterKeyTarget::ToggleVisibility)
+        );
+        assert_eq!(
+            state.next_starter_key_target(Some(StarterKeyTarget::ToggleVisibility), true),
+            None
+        );
+        assert_eq!(
+            state.next_starter_key_target(Some(StarterKeyTarget::ToggleVisibility), false),
+            Some(unlink)
+        );
+        assert_eq!(state.next_starter_key_target(Some(unlink), false), None);
+
+        state.toggle_starter_hidden();
+        assert!(state.should_show_starter_section());
+        let expanded = state.starter_key_targets();
+        assert_eq!(expanded.last().copied(), Some(unlink));
+        assert_eq!(
+            state.next_starter_key_target(Some(StarterKeyTarget::Example("plan_change")), false),
+            Some(unlink)
+        );
+        assert_eq!(state.next_starter_key_target(Some(unlink), false), None);
+        assert_eq!(state.next_starter_key_target(None, true), Some(unlink));
+        assert_eq!(
+            state.next_starter_key_target(Some(unlink), true),
+            Some(StarterKeyTarget::Example("plan_change"))
+        );
+
+        state.unlink_starter_issue();
+        assert!(!state.starter_key_targets().contains(&unlink));
+        assert_eq!(state.composer.text(), "#42 재현 경로 정리해줘");
+        state.toggle_starter_hidden();
+        assert_eq!(
+            state.starter_key_targets(),
+            [StarterKeyTarget::ToggleVisibility]
+        );
     }
 
     #[test]

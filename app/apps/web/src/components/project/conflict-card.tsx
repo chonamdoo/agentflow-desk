@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { type CodeDenClient, useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { LOCAL_CONFLICT_PREFIX } from "@/lib/new-session";
 
 export class StaleConflictAttemptError extends Error {}
@@ -72,6 +73,13 @@ export function ConflictCard({
   startBlocked?: string | null;
 }) {
   const client = useClient();
+  const { lang } = useI18n();
+  const supports = (action: ConflictDecision["resolution"]) =>
+    conflict.supportedResolutions?.includes(action) ?? true;
+  const unavailable = (["wait", "join", "skip", "force"] as const)
+    .filter((action) => !supports(action))
+    .map((action) => action.charAt(0).toUpperCase() + action.slice(1))
+    .join(", ");
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [forcing, setForcing] = useState(false);
@@ -112,7 +120,7 @@ export function ConflictCard({
     },
   });
   const choose = (decision: ConflictDecision) => {
-    if (queryClient.isMutating({ mutationKey })) return;
+    if (!supports(decision.resolution) || queryClient.isMutating({ mutationKey })) return;
     resolve.mutate(decision);
   };
 
@@ -176,7 +184,7 @@ export function ConflictCard({
             <Button
               size="sm"
               variant="destructive"
-              disabled={!reason.trim() || blocked}
+              disabled={!reason.trim() || blocked || !supports("force")}
               onClick={() => choose({ resolution: "force", reason: reason.trim() })}
             >
               Start anyway
@@ -192,14 +200,14 @@ export function ConflictCard({
                 size="sm"
                 className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
                 onClick={() => choose({ resolution: "wait", behindId: existing?.id })}
-                disabled={blocked}
+                disabled={blocked || !supports("wait")}
               >
                 <Clock /> Wait
               </Button>
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!existing?.sessionId || blocked}
+                disabled={!existing?.sessionId || blocked || !supports("join")}
                 onClick={() =>
                   existing?.sessionId &&
                   choose({ resolution: "join", sessionId: existing.sessionId })
@@ -211,7 +219,7 @@ export function ConflictCard({
                 size="sm"
                 variant="outline"
                 onClick={() => choose({ resolution: "skip" })}
-                disabled={busy}
+                disabled={busy || !supports("skip")}
               >
                 <SkipForward /> Skip
               </Button>
@@ -219,19 +227,26 @@ export function ConflictCard({
                 size="sm"
                 variant="outline"
                 className="border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_14%,transparent)] text-[var(--failed)] hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)]"
-                disabled={blocked}
+                disabled={blocked || !supports("force")}
                 onClick={() => setForcing(true)}
               >
                 <Zap /> Force…
               </Button>
             </div>
-            {startBlocked ? (
-              <p className="text-3xs text-[var(--needs)]">{startBlocked}</p>
-            ) : (
-              <p className="flex items-center gap-1.5 text-3xs text-[var(--fg4)]">
-                <ListPlus className="size-3 shrink-0" /> Wait queues it to start when the current
-                run finishes
+            {startBlocked && <p className="text-3xs text-[var(--needs)]">{startBlocked}</p>}
+            {unavailable ? (
+              <p className="text-3xs text-[var(--needs)]">
+                {lang === "ko"
+                  ? `이 서버는 이 요청에서 ${unavailable} 작업을 지원하지 않습니다.`
+                  : `This server does not support ${unavailable} for this request.`}
               </p>
+            ) : (
+              !startBlocked && (
+                <p className="flex items-center gap-1.5 text-3xs text-[var(--fg4)]">
+                  <ListPlus className="size-3 shrink-0" /> Wait queues it to start when the current
+                  run finishes
+                </p>
+              )
             )}
           </div>
         )}

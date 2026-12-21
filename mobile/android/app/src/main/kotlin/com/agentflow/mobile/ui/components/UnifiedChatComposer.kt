@@ -261,6 +261,10 @@ internal fun UnifiedChatComposer(
             if (!isRunning && !isStopping) activeVoice.finishDictation(send = true)
         } else {
             activeVoice.stopListening()
+            if (textFieldValue.composition != null) {
+                textFieldValue = textFieldValue.copy(composition = null)
+                currentImeComposingChanged?.invoke(false)
+            }
             onSend()
         }
     }
@@ -467,7 +471,13 @@ internal fun UnifiedChatComposer(
                                 cursorBrush = SolidColor(tokens.ring),
                                 maxLines = 4,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(onSend = { if (canSend && enabled) handleSend() }),
+                                keyboardActions = KeyboardActions(
+                                    onSend = {
+                                        if (canSend && enabled && textFieldValue.composition == null) {
+                                            handleSend()
+                                        }
+                                    },
+                                ),
                             )
                         }
                     }

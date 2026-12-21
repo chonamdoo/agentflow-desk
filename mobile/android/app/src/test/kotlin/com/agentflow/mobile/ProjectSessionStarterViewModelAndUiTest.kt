@@ -1,5 +1,7 @@
 package com.agentflow.mobile
 
+import android.view.View
+import android.view.inputmethod.EditorInfo
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -14,6 +16,7 @@ import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
@@ -31,6 +34,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -1246,5 +1250,191 @@ class ProjectSessionStarterViewModelAndUiTest {
         showScreen = false
         composeRule.waitForIdle()
         assertFalse(isComposing)
+    }
+
+    @Test
+    fun imeSendWhileComposingKoreanPreservesStarterDraftAndSendsAfterCommit() {
+        val issue = sampleIssue(number = 42L)
+        val sessionRepo = FakeSessionRepo()
+        val starterRepo = FakeStarterIssuesRepo(
+            onList = { _, _ ->
+                StarterIssuesListResult(
+                    status = StarterIssuesStatus.OK,
+                    repo = "org/repo",
+                    items = listOf(issue),
+                )
+            },
+        )
+        val vm = ProjectSessionViewModel(
+            repository = sessionRepo,
+            hostRepository = FakeHostRepo(testHost()),
+            sessionExpiry = SessionExpiry(),
+            starterIssuesRepository = starterRepo,
+            idlePollIntervalMs = 60_000L,
+        )
+        vm.openSession("sess-1", projectName = "AgentFlow")
+        testDispatcher.scheduler.runCurrent()
+
+        lateinit var rootView: View
+        composeRule.setContent {
+            val uiState by vm.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                rootView = LocalView.current
+                Box(Modifier.width(360.dp).height(800.dp)) {
+                    ProjectSessionScreen(
+                        state = uiState,
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = { vm.editInput(it) },
+                        onSendMessage = { vm.sendMessage() },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        starterActions = vm.starterActions,
+                    )
+                }
+            }
+        }
+
+        scrollToStarterSection()
+        composeRule.onNodeWithTag("starter_issue_draft_42").performScrollTo().performClick()
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+        assertEquals("#42 ", vm.state.value.inputText)
+        assertEquals(StarterIssueRef("proj-1", "org/repo", 42L), vm.state.value.starter.selectedIssueRef)
+        composeRule.onNodeWithTag("composer-input").assertIsFocused()
+
+        val inputConnection = requireNotNull(composeRule.runOnIdle { rootView.onCreateInputConnection(EditorInfo()) })
+        composeRule.runOnIdle { inputConnection.setComposingText("ㅎ", 1) }
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+        assertEquals("#42 ㅎ", vm.state.value.inputText)
+        assertTrue(vm.state.value.starter.isImeComposing)
+
+        composeRule.runOnIdle { inputConnection.performEditorAction(EditorInfo.IME_ACTION_SEND) }
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer-input").performImeAction()
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+
+        assertTrue(sessionRepo.sentMessages.isEmpty())
+        assertTrue(starterRepo.revalidationCalls.isEmpty())
+        assertEquals("#42 ㅎ", vm.state.value.inputText)
+        assertTrue(vm.state.value.starter.isImeComposing)
+        assertEquals(StarterIssueRef("proj-1", "org/repo", 42L), vm.state.value.starter.selectedIssueRef)
+
+        composeRule.runOnIdle {
+            inputConnection.setComposingText("확인", 1)
+            inputConnection.finishComposingText()
+        }
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+        assertEquals("#42 확인", vm.state.value.inputText)
+        assertFalse(vm.state.value.starter.isImeComposing)
+
+        composeRule.runOnIdle { inputConnection.performEditorAction(EditorInfo.IME_ACTION_SEND) }
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+
+        assertEquals(listOf("proj-1" to 42L), starterRepo.revalidationCalls)
+        assertEquals(listOf("sess-1" to "#42 확인"), sessionRepo.sentMessages)
+        assertEquals("", vm.state.value.inputText)
+        assertFalse(vm.state.value.starter.isImeComposing)
+
+        vm.closeSession("sess-1")
+    }
+
+    @Test
+    fun explicitSendButtonSendsActiveKoreanFinalSyllableAndClearsComposingState() {
+        val closedIssue = sampleIssue(number = 42L)
+        val sessionRepo = FakeSessionRepo()
+        val starterRepo = FakeStarterIssuesRepo(
+            onList = { _, _ ->
+                StarterIssuesListResult(
+                    status = StarterIssuesStatus.OK,
+                    repo = "org/repo",
+                    items = listOf(closedIssue),
+                )
+            },
+            onRevalidate = { _, number, repo, _ ->
+                StarterIssueRevalidationResult(
+                    valid = false,
+                    status = StarterIssueRevalidationStatus.CLOSED,
+                    repo = repo,
+                    number = number,
+                )
+            },
+        )
+        val vm = ProjectSessionViewModel(
+            repository = sessionRepo,
+            hostRepository = FakeHostRepo(testHost()),
+            sessionExpiry = SessionExpiry(),
+            starterIssuesRepository = starterRepo,
+            idlePollIntervalMs = 60_000L,
+        )
+        vm.openSession("sess-1", projectName = "AgentFlow")
+        testDispatcher.scheduler.runCurrent()
+
+        lateinit var rootView: View
+        composeRule.setContent {
+            val uiState by vm.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                rootView = LocalView.current
+                Box(Modifier.width(360.dp).height(800.dp)) {
+                    ProjectSessionScreen(
+                        state = uiState,
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = { vm.editInput(it) },
+                        onSendMessage = { vm.sendMessage() },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        starterActions = vm.starterActions,
+                    )
+                }
+            }
+        }
+
+        scrollToStarterSection()
+        composeRule.onNodeWithTag("starter_issue_draft_42").performScrollTo().performClick()
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer-input").assertIsFocused()
+
+        val inputConnection = requireNotNull(composeRule.runOnIdle { rootView.onCreateInputConnection(EditorInfo()) })
+        composeRule.runOnIdle {
+            inputConnection.commitText("확", 1)
+            inputConnection.setComposingText("인", 1)
+        }
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+        assertEquals("#42 확인", vm.state.value.inputText)
+        assertTrue(vm.state.value.starter.isImeComposing)
+
+        composeRule.onNodeWithTag("composer-primary-action").performClick()
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+
+        assertTrue(sessionRepo.sentMessages.isEmpty())
+        assertEquals("#42 확인", vm.state.value.inputText)
+        assertNull(vm.state.value.starter.selectedIssueRef)
+        assertEquals(StarterIssueRevalidationStatus.CLOSED, vm.state.value.starter.sendBlockStatus)
+        assertFalse(vm.state.value.starter.isImeComposing)
+
+        composeRule.onNodeWithTag("composer-primary-action").performClick()
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+
+        assertEquals(listOf("sess-1" to "#42 확인"), sessionRepo.sentMessages)
+        assertEquals("", vm.state.value.inputText)
+        assertFalse(vm.state.value.starter.isImeComposing)
+
+        vm.closeSession("sess-1")
     }
 }

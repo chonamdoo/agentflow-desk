@@ -2,7 +2,15 @@ import { z } from "zod";
 import { GitHubIssueRef, GitHubPrRef, Id, JsonValue, ProviderId, Timestamp } from "./common";
 import { InboxItemKind, InboxItemStatus } from "./entities/inbox";
 import { AutonomyMode, FactoryLoopState } from "./factory";
-import { ConflictDecision, ScheduledRun, StartedBy, WorkKey, WorkSummary } from "./work";
+import {
+  ConflictDecision,
+  ConflictResolution,
+  ScheduledRun,
+  SessionWorkKey,
+  StartedBy,
+  WorkKey,
+  WorkSummary,
+} from "./work";
 
 /**
  * Orchestration (§8): typed notices that wake the PM and the orchestrator, the status digest
@@ -354,12 +362,13 @@ export type RoleSessionsRef = z.infer<typeof RoleSessionsRef>;
 export const ConflictRecord = z.object({
   id: Id,
   projectId: Id.nullable(),
-  request: z.object({ purpose: z.string(), workKey: WorkKey, startedBy: StartedBy }),
+  request: z.object({ purpose: z.string(), workKey: SessionWorkKey, startedBy: StartedBy }),
   existing: z.array(WorkSummary).min(1),
   /** The original `StartSessionRequest`, retried with the decision. */
   start: JsonValue,
   status: InboxItemStatus,
   resolution: ConflictDecision.nullable(),
+  supportedResolutions: z.array(ConflictResolution).optional(),
   /** The `StartSessionResponse` of the retried start. */
   outcome: JsonValue.nullable(),
   createdAt: Timestamp,

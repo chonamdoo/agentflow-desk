@@ -23,6 +23,7 @@ import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { hasOpenModalDialog, isFocusLostToDocument, isSafelyFocusable } from "@/lib/focus-safety";
 import { ago } from "@/lib/format";
 import {
   applyStarterDraftText,
@@ -68,6 +69,19 @@ interface PendingDraftChoice {
   readonly triggerEl: HTMLButtonElement | null;
   readonly generation: number;
 }
+
+type PendingDialogClose =
+  | {
+      readonly kind: "confirm";
+      readonly projectId: string;
+      readonly generation: number;
+    }
+  | {
+      readonly kind: "cancel";
+      readonly projectId: string;
+      readonly generation: number;
+      readonly triggerEl: HTMLButtonElement | null;
+    };
 
 interface ValidatedIssueDetail {
   readonly projectId: string;
@@ -173,7 +187,7 @@ export function NewSessionStarters({
 
   const mountedRef = useRef(false);
   const focusFrameRef = useRef<number | null>(null);
-  const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
+  const pendingDialogCloseRef = useRef<PendingDialogClose | null>(null);
   const detailRequestSeqRef = useRef(0);
   const activeProjectIdRef = useRef(project.id);
   const isComposingRef = useRef(isComposing);
@@ -184,6 +198,8 @@ export function NewSessionStarters({
   const materialAllowsIssuesRef = useRef(materialAllowsIssues);
   const selectedMaterialKeyRef = useRef(selectedMaterialKey);
   const guideTriggerRef = useRef<HTMLButtonElement>(null);
+  const hideToggleRef = useRef<HTMLButtonElement>(null);
+  const reopenToggleRef = useRef<HTMLButtonElement>(null);
   const issueTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
   const revealSection = useCallback((node: HTMLElement | null) => {
@@ -346,6 +362,7 @@ export function NewSessionStarters({
     mountedRef.current = node !== null;
     return () => {
       mountedRef.current = false;
+      pendingDialogCloseRef.current = null;
       if (focusFrameRef.current !== null) {
         cancelAnimationFrame(focusFrameRef.current);
         focusFrameRef.current = null;
@@ -408,21 +425,39 @@ export function NewSessionStarters({
       currentGeneration: permissionGeneration,
     });
 
-  const restoreTriggerFocus = (
-    triggerEl: HTMLButtonElement | null,
-    expectedProjectId: string,
-    expectedGeneration: number,
-  ) => {
-    if (!triggerEl) return;
+  const cancelPendingFocus = () => {
     if (focusFrameRef.current !== null) {
       cancelAnimationFrame(focusFrameRef.current);
+      focusFrameRef.current = null;
     }
+  };
+
+  const restoreTriggerFocus = (
+    resolveTarget: () => HTMLButtonElement | null,
+    expectedProjectId: string,
+    expectedGeneration: number,
+    options?: {
+      readonly fallback?: () => HTMLButtonElement | null;
+      readonly onlyIfLost?: boolean;
+    },
+  ) => {
+    cancelPendingFocus();
     focusFrameRef.current = requestAnimationFrame(() => {
       focusFrameRef.current = null;
       if (!mountedRef.current) return;
       if (activeProjectIdRef.current !== expectedProjectId) return;
       if (permissionGenerationRef.current !== expectedGeneration) return;
-      if (triggerEl.isConnected) triggerEl.focus();
+      if (isComposingRef.current || hasOpenModalDialog()) return;
+      if (options?.onlyIfLost && !isFocusLostToDocument()) return;
+      const primary = resolveTarget();
+      if (isSafelyFocusable(primary)) {
+        primary.focus();
+        return;
+      }
+      const fallback = options?.fallback?.() ?? null;
+      if (isSafelyFocusable(fallback)) {
+        fallback.focus();
+      }
     });
   };
 
@@ -434,6 +469,7 @@ export function NewSessionStarters({
     nextStarterIssue: StarterIssueDraftRef | null,
   ) => {
     if (!isActionAllowedNow(expectedProjectId, expectedGeneration)) return;
+    cancelPendingFocus();
     const store = useComposerStore.getState();
     const newSessionStore = useNewSessionStore.getState();
     const liveDraft = getDraft(store, draftKey);
@@ -477,6 +513,7 @@ export function NewSessionStarters({
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     if (liveDraft.attachments.length === 0 && isSameStarterPrompt(liveDraft.text, prompt)) {
+      cancelPendingFocus();
       if (starterIssue !== null) {
         useNewSessionStore.getState().setStarterIssue(capturedProjectId, starterIssue);
         onDraftIssueChanged?.();
@@ -485,7 +522,8 @@ export function NewSessionStarters({
       return;
     }
     if (hasExistingDraftContent(liveDraft)) {
-      closeReasonRef.current = null;
+      cancelPendingFocus();
+      pendingDialogCloseRef.current = null;
       setPendingChoice({
         projectId: capturedProjectId,
         prompt,
@@ -517,25 +555,25 @@ export function NewSessionStarters({
   };
 
   const handleConfirmPending = (mode: "append" | "replace") => {
-    closeReasonRef.current = "confirm";
     const choice = visiblePendingChoice;
+    pendingDialogCloseRef.current = choice
+      ? { kind: "confirm", projectId: choice.projectId, generation: choice.generation }
+      : { kind: "confirm", projectId: project.id, generation: permissionGeneration };
     setPendingChoice(null);
     if (!choice) return;
     applyDraftNow(choice.prompt, mode, choice.projectId, choice.generation, choice.starterIssue);
   };
 
   const handleCancelPending = () => {
-    if (closeReasonRef.current !== null) return;
-    closeReasonRef.current = "cancel";
-    const capturedProjectId = project.id;
-    const capturedGeneration = permissionGeneration;
-    const triggerEl = visiblePendingChoice?.triggerEl ?? null;
+    if (pendingDialogCloseRef.current !== null) return;
+    const choice = visiblePendingChoice;
+    pendingDialogCloseRef.current = {
+      kind: "cancel",
+      projectId: choice?.projectId ?? project.id,
+      generation: choice?.generation ?? permissionGeneration,
+      triggerEl: choice?.triggerEl ?? null,
+    };
     setPendingChoice(null);
-    if (triggerEl) {
-      restoreTriggerFocus(triggerEl, capturedProjectId, capturedGeneration);
-    } else if (isActionAllowedNow(capturedProjectId, capturedGeneration)) {
-      useComposerStore.getState().focus();
-    }
   };
 
   const handleUndoReplace = () => {
@@ -547,6 +585,7 @@ export function NewSessionStarters({
       setUndoDraft(null);
       return;
     }
+    cancelPendingFocus();
     const store = useComposerStore.getState();
     const newSessionStore = useNewSessionStore.getState();
     const liveDraft = getDraft(store, draftKey);
@@ -571,11 +610,34 @@ export function NewSessionStarters({
     setUndoDraft(null);
   };
 
+  const handleHideStarters = () => {
+    const capturedProjectId = project.id;
+    const capturedGeneration = permissionGeneration;
+    detailRequestSeqRef.current += 1;
+    setHidden(true);
+    setExpandedSignature(null);
+    setGuideOpen(false);
+    setSelectedIssueNumber(null);
+    setValidatedDetail(null);
+    setValidatingDetail(null);
+    restoreTriggerFocus(() => reopenToggleRef.current, capturedProjectId, capturedGeneration);
+  };
+
+  const handleReopenStarters = () => {
+    const capturedProjectId = project.id;
+    const capturedGeneration = permissionGeneration;
+    setHidden(false);
+    setExpandedSignature(collapseSignature);
+    restoreTriggerFocus(() => hideToggleRef.current, capturedProjectId, capturedGeneration);
+  };
+
   const handleCloseGuide = () => {
     const capturedProjectId = project.id;
     const capturedGeneration = permissionGeneration;
     setGuideOpen(false);
-    restoreTriggerFocus(guideTriggerRef.current, capturedProjectId, capturedGeneration);
+    restoreTriggerFocus(() => guideTriggerRef.current, capturedProjectId, capturedGeneration, {
+      fallback: () => hideToggleRef.current ?? reopenToggleRef.current,
+    });
   };
 
   const handleCloseIssueDetail = (issueNumber: number) => {
@@ -586,9 +648,10 @@ export function NewSessionStarters({
     setValidatedDetail(null);
     setValidatingDetail(null);
     restoreTriggerFocus(
-      issueTriggerRefs.current[issueNumber] ?? null,
+      () => issueTriggerRefs.current[issueNumber] ?? null,
       capturedProjectId,
       capturedGeneration,
+      { fallback: () => hideToggleRef.current ?? reopenToggleRef.current },
     );
   };
 
@@ -662,6 +725,12 @@ export function NewSessionStarters({
           reason,
         });
         void queryClient.invalidateQueries({ queryKey: starterIssuesKey });
+        restoreTriggerFocus(
+          () => issueTriggerRefs.current[item.number] ?? null,
+          capturedProjectId,
+          capturedGeneration,
+          { onlyIfLost: true },
+        );
         return;
       }
       setDetailBlocked(null);
@@ -672,6 +741,12 @@ export function NewSessionStarters({
         item: reval.item ?? item,
       });
       setSelectedIssueNumber(item.number);
+      restoreTriggerFocus(
+        () => issueTriggerRefs.current[item.number] ?? null,
+        capturedProjectId,
+        capturedGeneration,
+        { onlyIfLost: true },
+      );
     } catch (error) {
       if (
         error instanceof ApiRequestError &&
@@ -704,6 +779,12 @@ export function NewSessionStarters({
         reason,
       });
       void queryClient.invalidateQueries({ queryKey: starterIssuesKey });
+      restoreTriggerFocus(
+        () => issueTriggerRefs.current[item.number] ?? null,
+        capturedProjectId,
+        capturedGeneration,
+        { onlyIfLost: true },
+      );
     }
   };
 
@@ -791,15 +872,13 @@ export function NewSessionStarters({
               {guideOpen ? copy.guideClose : copy.guideCardTitle}
             </Button>
             <Button
+              ref={reopenToggleRef}
               type="button"
               variant="ghost"
               size="sm"
               data-testid="starter-reopen"
               className="h-11 min-h-11 text-[var(--fg2)]"
-              onClick={() => {
-                setHidden(false);
-                setExpandedSignature(collapseSignature);
-              }}
+              onClick={handleReopenStarters}
             >
               <Sparkles className="size-3.5" />
               {copy.showStarters}
@@ -817,17 +896,13 @@ export function NewSessionStarters({
               <p className="text-xs text-[var(--fg3)]">{copy.subheading}</p>
             </div>
             <Button
+              ref={hideToggleRef}
               type="button"
               variant="ghost"
               size="sm"
               data-testid="starter-hide"
               className="h-11 min-h-11 shrink-0 text-xs text-[var(--fg3)] hover:text-[var(--fg)]"
-              onClick={() => {
-                setHidden(true);
-                setExpandedSignature(null);
-                setGuideOpen(false);
-                setSelectedIssueNumber(null);
-              }}
+              onClick={handleHideStarters}
             >
               <EyeOff className="size-3.5" />
               {copy.hideStarters}
@@ -1187,16 +1262,37 @@ export function NewSessionStarters({
         existingText={visiblePendingChoice?.existingText ?? ""}
         attachmentCount={visiblePendingChoice?.attachmentCount ?? 0}
         onOpenChange={(open) => {
-          if (!open && closeReasonRef.current === null) {
+          if (!open && pendingDialogCloseRef.current === null) {
             handleCancelPending();
           }
         }}
         onCloseAutoFocus={(event) => {
-          if (closeReasonRef.current === "confirm") {
-            event.preventDefault();
-            if (hasDraftAccessNow()) useComposerStore.getState().focus();
+          event.preventDefault();
+          const pending = pendingDialogCloseRef.current;
+          pendingDialogCloseRef.current = null;
+          if (!pending || !mountedRef.current) return;
+          if (isComposingRef.current || hasOpenModalDialog()) return;
+          if (pending.kind === "confirm") {
+            if (isActionAllowedNow(pending.projectId, pending.generation)) {
+              useComposerStore.getState().focus();
+            }
+            return;
           }
-          closeReasonRef.current = null;
+          if (
+            activeProjectIdRef.current !== pending.projectId ||
+            permissionGenerationRef.current !== pending.generation ||
+            !hasDraftAccessNow()
+          ) {
+            return;
+          }
+          if (isSafelyFocusable(pending.triggerEl)) {
+            pending.triggerEl.focus();
+            return;
+          }
+          const fallback = hideToggleRef.current ?? reopenToggleRef.current;
+          if (isSafelyFocusable(fallback)) {
+            fallback.focus();
+          }
         }}
         onAppend={() => handleConfirmPending("append")}
         onReplace={() => handleConfirmPending("replace")}

@@ -29,6 +29,7 @@ import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { hasOpenModalDialog, isFocusLostToDocument, isSafelyFocusable } from "@/lib/focus-safety";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -79,6 +80,20 @@ interface PmPendingIssueChoice {
   readonly triggerEl: HTMLButtonElement | null;
 }
 
+type PendingPmDialogClose =
+  | {
+      readonly kind: "confirm";
+      readonly projectId: string;
+      readonly draftKey: string;
+    }
+  | {
+      readonly kind: "cancel";
+      readonly projectId: string;
+      readonly materialKey: string;
+      readonly issueNumber: number | null;
+      readonly triggerEl: HTMLButtonElement | null;
+    };
+
 interface PmIssueUndoSnapshot {
   readonly projectId: string;
   readonly draftKey: string;
@@ -109,6 +124,29 @@ function getOnlineSnapshot(): boolean {
 
 function useBrowserOnline(): boolean {
   return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, () => true);
+}
+
+function findFirstUsableButton(
+  candidates: readonly (HTMLButtonElement | null | undefined)[],
+  containers: readonly (ParentNode | null | undefined)[],
+): HTMLButtonElement | null {
+  for (const candidate of candidates) {
+    const element = candidate ?? null;
+    if (isSafelyFocusable(element)) {
+      return element;
+    }
+  }
+  for (const container of containers) {
+    if (!container) continue;
+    for (const button of container.querySelectorAll<HTMLButtonElement>(
+      'button:not([tabindex="-1"])',
+    )) {
+      if (isSafelyFocusable(button)) {
+        return button;
+      }
+    }
+  }
+  return null;
 }
 
 function PmGitHubStarterIssues({
@@ -168,9 +206,17 @@ function PmGitHubStarterIssues({
   const [undoSnapshot, setUndoSnapshot] = useState<PmIssueUndoSnapshot | null>(null);
 
   const reqSeqRef = useRef(0);
-  const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
+  const focusFrameRef = useRef<number | null>(null);
+  const issuesContainerRef = useRef<HTMLDivElement | null>(null);
+  const issueTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const issueDraftTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const pendingDialogCloseRef = useRef<PendingPmDialogClose | null>(null);
   const activeProjectIdRef = useRef(project.id);
   activeProjectIdRef.current = project.id;
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
+  const isComposingRef = useRef(isComposing);
+  isComposingRef.current = isComposing;
   const materialAllowsIssuesRef = useRef(materialAllowsIssues);
   materialAllowsIssuesRef.current = materialAllowsIssues;
   const selectedMaterialKeyRef = useRef(selectedMaterialKey);
@@ -180,6 +226,11 @@ function PmGitHubStarterIssues({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      pendingDialogCloseRef.current = null;
+      if (focusFrameRef.current !== null) {
+        cancelAnimationFrame(focusFrameRef.current);
+        focusFrameRef.current = null;
+      }
     };
   }, []);
   const validatingNumber =
@@ -346,6 +397,73 @@ function PmGitHubStarterIssues({
     draft.text === undoSnapshot.appliedText &&
     sameAttachmentIds(draft.attachments, undoSnapshot.appliedAttachmentIds);
 
+  const cancelPendingFocus = () => {
+    if (focusFrameRef.current !== null) {
+      cancelAnimationFrame(focusFrameRef.current);
+      focusFrameRef.current = null;
+    }
+  };
+
+  const restoreTriggerFocus = (
+    resolveTarget: () => HTMLButtonElement | null,
+    expectedProjectId: string,
+    expectedMaterialKey: string,
+    onlyIfLost = false,
+  ) => {
+    cancelPendingFocus();
+    focusFrameRef.current = requestAnimationFrame(() => {
+      focusFrameRef.current = null;
+      if (!mountedRef.current) return;
+      if (activeProjectIdRef.current !== expectedProjectId) return;
+      if (selectedMaterialKeyRef.current !== expectedMaterialKey) return;
+      if (!materialAllowsIssuesRef.current) return;
+      if (isComposingRef.current || hasOpenModalDialog()) return;
+      if (onlyIfLost && !isFocusLostToDocument()) return;
+      const target = resolveTarget();
+      if (isSafelyFocusable(target)) {
+        target.focus();
+      }
+    });
+  };
+
+  const resolveUsableButton = (
+    candidates: readonly (HTMLButtonElement | null | undefined)[],
+  ): HTMLButtonElement | null =>
+    findFirstUsableButton(candidates, [
+      issuesContainerRef.current,
+      issuesContainerRef.current?.closest('[data-testid="pm-d-guide"]'),
+    ]);
+
+  const handleCloseDetail = (issueNumber: number) => {
+    const capturedProjectId = project.id;
+    const capturedMaterialKey = selectedMaterialKey;
+    reqSeqRef.current += 1;
+    setDetailIssue(null);
+    setValidatingState(null);
+    restoreTriggerFocus(
+      () =>
+        resolveUsableButton([
+          issueTriggerRefs.current[issueNumber],
+          issueDraftTriggerRefs.current[issueNumber],
+        ]),
+      capturedProjectId,
+      capturedMaterialKey,
+    );
+  };
+
+  const handleCancelPending = () => {
+    if (pendingDialogCloseRef.current !== null) return;
+    const choice = visiblePendingChoice;
+    pendingDialogCloseRef.current = {
+      kind: "cancel",
+      projectId: choice?.projectId ?? project.id,
+      materialKey: selectedMaterialKey,
+      issueNumber: choice?.issue.number ?? null,
+      triggerEl: choice?.triggerEl ?? null,
+    };
+    setPendingChoice(null);
+  };
+
   const applyIssueDraft = (
     prompt: string,
     issue: StarterIssueDraftRef,
@@ -362,6 +480,7 @@ function PmGitHubStarterIssues({
       !matchesIssue(issue)
     )
       return;
+    cancelPendingFocus();
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
@@ -395,7 +514,8 @@ function PmGitHubStarterIssues({
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     if (hasExistingDraftContent(liveDraft)) {
-      closeReasonRef.current = null;
+      cancelPendingFocus();
+      pendingDialogCloseRef.current = null;
       setPendingChoice({
         projectId: project.id,
         draftKey,
@@ -414,7 +534,7 @@ function PmGitHubStarterIssues({
   const handleToggleDetail = async (item: StarterIssueItem) => {
     if (!materialAllowsIssuesRef.current) return;
     if (activeDetail?.number === item.number) {
-      setDetailIssue(null);
+      handleCloseDetail(item.number);
       return;
     }
     const capturedProjectId = project.id;
@@ -480,6 +600,16 @@ function PmGitHubStarterIssues({
           reason,
         });
         void queryClient.invalidateQueries({ queryKey: ["pm-starter-issues", capturedProjectId] });
+        restoreTriggerFocus(
+          () =>
+            resolveUsableButton([
+              issueTriggerRefs.current[item.number],
+              issueDraftTriggerRefs.current[item.number],
+            ]),
+          capturedProjectId,
+          capturedMaterialKey,
+          true,
+        );
         return;
       }
       setDetailIssue({
@@ -487,6 +617,16 @@ function PmGitHubStarterIssues({
         materialKey: capturedMaterialKey,
         item: reval.item ?? item,
       });
+      restoreTriggerFocus(
+        () =>
+          resolveUsableButton([
+            issueTriggerRefs.current[item.number],
+            issueDraftTriggerRefs.current[item.number],
+          ]),
+        capturedProjectId,
+        capturedMaterialKey,
+        true,
+      );
     } catch (error) {
       if (
         error instanceof ApiRequestError &&
@@ -518,6 +658,16 @@ function PmGitHubStarterIssues({
         number: item.number,
         reason,
       });
+      restoreTriggerFocus(
+        () =>
+          resolveUsableButton([
+            issueTriggerRefs.current[item.number],
+            issueDraftTriggerRefs.current[item.number],
+          ]),
+        capturedProjectId,
+        capturedMaterialKey,
+        true,
+      );
     } finally {
       setValidatingState((prev) => (prev?.seq === seq ? null : prev));
     }
@@ -527,7 +677,11 @@ function PmGitHubStarterIssues({
   if (items.length === 0 && noticeKind === "none" && !visibleDetailBlocked && !canUndo) return null;
 
   return (
-    <div className="mt-[var(--s4u)] w-full text-left" data-testid="pm-starter-issues">
+    <div
+      ref={issuesContainerRef}
+      className="mt-[var(--s4u)] w-full text-left"
+      data-testid="pm-starter-issues"
+    >
       {canUndo && (
         <div
           role="status"
@@ -543,6 +697,7 @@ function PmGitHubStarterIssues({
             className="h-11 min-h-11"
             onClick={() => {
               if (!undoSnapshot || isComposing || !draftActionAllowed(epoch)) return;
+              cancelPendingFocus();
               const store = useComposerStore.getState();
               const liveDraft = getDraft(store, draftKey);
               if (
@@ -601,6 +756,9 @@ function PmGitHubStarterIssues({
                   </div>
                   <div className="flex flex-wrap items-center gap-[var(--s2u)]">
                     <Button
+                      ref={(node) => {
+                        issueTriggerRefs.current[item.number] = node;
+                      }}
                       type="button"
                       variant="outline"
                       size="sm"
@@ -614,6 +772,9 @@ function PmGitHubStarterIssues({
                       {copy.issueActionView}
                     </Button>
                     <Button
+                      ref={(node) => {
+                        issueDraftTriggerRefs.current[item.number] = node;
+                      }}
                       type="button"
                       variant="secondary"
                       size="sm"
@@ -657,7 +818,7 @@ function PmGitHubStarterIssues({
                   variant="ghost"
                   size="sm"
                   className="h-11 min-h-11 shrink-0"
-                  onClick={() => setDetailIssue(null)}
+                  onClick={() => handleCloseDetail(activeDetail.number)}
                 >
                   {copy.issueDetailClose}
                 </Button>
@@ -715,25 +876,55 @@ function PmGitHubStarterIssues({
         existingText={visiblePendingChoice?.existingText ?? ""}
         attachmentCount={visiblePendingChoice?.attachmentCount ?? 0}
         onOpenChange={(open) => {
-          if (!open && closeReasonRef.current === null) {
-            closeReasonRef.current = "cancel";
-            const triggerEl = visiblePendingChoice?.triggerEl ?? null;
-            setPendingChoice(null);
-            if (triggerEl?.isConnected) {
-              requestAnimationFrame(() => triggerEl.focus());
-            }
+          if (!open && pendingDialogCloseRef.current === null) {
+            handleCancelPending();
           }
         }}
         onCloseAutoFocus={(event) => {
-          if (closeReasonRef.current === "confirm") {
-            event.preventDefault();
-            useComposerStore.getState().focus();
+          event.preventDefault();
+          const pending = pendingDialogCloseRef.current;
+          pendingDialogCloseRef.current = null;
+          if (!pending || !mountedRef.current) return;
+          if (isComposingRef.current || hasOpenModalDialog()) return;
+          if (pending.kind === "confirm") {
+            if (
+              activeProjectIdRef.current === pending.projectId &&
+              draftKeyRef.current === pending.draftKey &&
+              materialAllowsIssuesRef.current &&
+              draftActionAllowed(epoch)
+            ) {
+              useComposerStore.getState().focus();
+            }
+            return;
           }
-          closeReasonRef.current = null;
+          if (
+            activeProjectIdRef.current !== pending.projectId ||
+            selectedMaterialKeyRef.current !== pending.materialKey ||
+            !materialAllowsIssuesRef.current ||
+            !draftActionAllowed(epoch)
+          ) {
+            return;
+          }
+          const fallbackTarget = resolveUsableButton(
+            pending.issueNumber !== null
+              ? [
+                  pending.triggerEl,
+                  issueDraftTriggerRefs.current[pending.issueNumber],
+                  issueTriggerRefs.current[pending.issueNumber],
+                ]
+              : [pending.triggerEl],
+          );
+          if (fallbackTarget) {
+            fallbackTarget.focus();
+          }
         }}
         onAppend={() => {
-          closeReasonRef.current = "confirm";
           const choice = visiblePendingChoice;
+          pendingDialogCloseRef.current = {
+            kind: "confirm",
+            projectId: choice?.projectId ?? project.id,
+            draftKey: choice?.draftKey ?? draftKey,
+          };
           setPendingChoice(null);
           if (
             choice &&
@@ -751,8 +942,12 @@ function PmGitHubStarterIssues({
           }
         }}
         onReplace={() => {
-          closeReasonRef.current = "confirm";
           const choice = visiblePendingChoice;
+          pendingDialogCloseRef.current = {
+            kind: "confirm",
+            projectId: choice?.projectId ?? project.id,
+            draftKey: choice?.draftKey ?? draftKey,
+          };
           setPendingChoice(null);
           if (
             choice &&
@@ -769,14 +964,7 @@ function PmGitHubStarterIssues({
             );
           }
         }}
-        onKeep={() => {
-          closeReasonRef.current = "cancel";
-          const triggerEl = visiblePendingChoice?.triggerEl ?? null;
-          setPendingChoice(null);
-          if (triggerEl?.isConnected) {
-            requestAnimationFrame(() => triggerEl.focus());
-          }
-        }}
+        onKeep={handleCancelPending}
       />
     </div>
   );

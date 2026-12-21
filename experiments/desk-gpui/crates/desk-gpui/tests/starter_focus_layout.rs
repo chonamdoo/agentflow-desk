@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use desk_protocol::{
-    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, StarterIssueItem,
-    StarterIssueLinkSource, StarterIssueReasonKind, StarterIssueRevalidationResponse,
-    StarterIssueRevalidationStatus, StarterIssuesListResponse, StarterIssuesStatus,
+    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, HostMode, MessageAttachment,
+    StarterIssueItem, StarterIssueLinkSource, StarterIssueReasonKind,
+    StarterIssueRevalidationResponse, StarterIssueRevalidationStatus, StarterIssuesListResponse,
+    StarterIssuesStatus,
 };
 use gpui::{
     App, AppContext, Application, Bounds, ClickEvent, Context, Entity, EntityInputHandler,
@@ -15,7 +16,8 @@ use gpui::{
 };
 
 use crate::new_session_modal::{
-    NewSessionModal, ProjectOption, StarterIssueRevalidationRequest, StarterKeyTarget,
+    NewSessionModal, ProjectOption, StarterBlockKind, StarterDraftFillOutcome,
+    StarterIssueRevalidationRequest, StarterKeyTarget, StarterSubmitAction,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::render_modal_scrim;
@@ -378,6 +380,192 @@ fn verify_issue_panel_focus(probe: &Probe, cx: &mut App, project_id: &str) {
     probe.with(cx, |m, _, _| m.on_revalidate_starter_issue = None);
 }
 
+fn verify_blocked_issue_unlink_focus(
+    probe: &Probe,
+    submits: &AtomicUsize,
+    cx: &mut App,
+    project_id: &str,
+) {
+    let toggle = StarterKeyTarget::ToggleVisibility;
+    let draft = "#42 재현 경로 정리해줘";
+    let setup_blocked_issue = |cx: &mut App| {
+        probe.with(cx, |m, window, cx| {
+            m.state.starter_hidden = false;
+            m.state.starter_force_expanded = false;
+            m.state.composer.clear();
+            m.state.attachments.clear();
+            m.state.unlink_starter_issue();
+            m.state
+                .sync_runtime_status(false, HostMode::Normal, false, false, false);
+            assert!(matches!(
+                m.state.fill_starter_issue_draft(project_id, &issue(42)),
+                StarterDraftFillOutcome::Filled { .. }
+            ));
+            m.state
+                .composer
+                .replace_text_in_range(None, "재현 경로 정리해줘");
+            m.state.composer.set_cursor_utf8(4);
+            m.state.attachments.push(MessageAttachment::File {
+                path: "/tmp/trace.log".to_string(),
+                name: Some("trace.log".to_string()),
+                media_type: Some("text/plain".to_string()),
+                source: None,
+            });
+            let StarterSubmitAction::NeedsPreSendRevalidation { request_seq, .. } =
+                m.state.prepare_submit()
+            else {
+                panic!("expected NeedsPreSendRevalidation");
+            };
+            let request = StarterIssueRevalidationRequest {
+                connection: m.state.host_connection,
+                project_id: project_id.to_string(),
+                number: 42,
+                expected_repo: Some("acme/desk".to_string()),
+                for_send: true,
+                request_seq,
+            };
+            let response = StarterIssueRevalidationResponse {
+                valid: false,
+                status: StarterIssueRevalidationStatus::Closed,
+                repo: Some("acme/desk".to_string()),
+                number: 42,
+                synced_at: None,
+                stale_after_sec: 900,
+                item: None,
+            };
+            assert!(m.apply_starter_issue_revalidation(&request, Ok(response), cx));
+            assert!(!m.state.submitting);
+            assert!(!m.state.should_show_starter_section());
+            assert!(
+                m.state
+                    .selected_starter_issue
+                    .as_ref()
+                    .and_then(|item| item.blocked_reason.as_ref())
+                    .is_some()
+            );
+            m.focus_handle.focus(window);
+        });
+        probe.draw(cx);
+    };
+
+    let submits_before = submits.load(Ordering::SeqCst);
+    setup_blocked_issue(cx);
+    probe.assert_focus(cx, None, "blocked issue starts in composer");
+
+    probe.press(cx, "shift-tab");
+    let unlink = probe
+        .focused(cx)
+        .0
+        .expect("shift-tab must focus blocked unlink");
+    assert_ne!(unlink, toggle, "shift-tab must reach unlink");
+    probe.assert_focus(cx, Some(unlink), "shift-tab focuses blocked unlink");
+
+    probe.press(cx, "shift-tab");
+    probe.assert_focus(cx, Some(toggle), "shift-tab from unlink to toggle");
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, Some(unlink), "tab from toggle to unlink");
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, None, "tab from unlink returns to composer");
+
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, Some(toggle), "forward tab reaches toggle");
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, Some(unlink), "forward tab reaches unlink");
+
+    probe.press(cx, "enter");
+    probe.assert_focus(cx, None, "enter unlink returns focus to composer");
+    probe.with(cx, |m, window, cx| {
+        assert!(m.state.selected_starter_issue.is_none());
+        assert!(m.state.starter_send_block_notice.is_none());
+        assert_eq!(m.state.composer.text(), draft);
+        assert_eq!(m.state.composer.cursor_utf8(), 4);
+        assert_eq!(m.state.attachments.len(), 1);
+        assert!(!m.state.submitting);
+        assert!(m.handle_starter_key("enter", false, true, window, cx));
+        assert!(matches!(
+            m.state.prepare_submit(),
+            StarterSubmitAction::DirectSubmit(_)
+        ));
+    });
+    assert_eq!(
+        submits.load(Ordering::SeqCst),
+        submits_before,
+        "enter unlink must not send"
+    );
+
+    setup_blocked_issue(cx);
+    probe.with(cx, |m, _, _| {
+        m.state.toggle_starter_hidden();
+        assert!(m.state.should_show_starter_section());
+        m.state
+            .sync_runtime_status(false, HostMode::Normal, false, false, true);
+        assert_eq!(
+            m.state.starter_block_kind(),
+            Some(StarterBlockKind::ReadOnlyScope)
+        );
+    });
+    probe.draw(cx);
+    probe.press(cx, "shift-tab");
+    probe.assert_focus(cx, Some(unlink), "shift-tab reaches expanded unlink");
+    probe.press(cx, "shift-tab");
+    probe.assert_focus(
+        cx,
+        Some(StarterKeyTarget::Example("plan_change")),
+        "expanded example",
+    );
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, Some(unlink), "tab reaches expanded unlink");
+    probe.with(cx, |m, window, cx| {
+        assert!(m.handle_starter_key("space", false, false, window, cx));
+        m.replace_text_in_range(None, " ", window, cx);
+        assert!(m.handle_starter_key("space", false, true, window, cx));
+        m.replace_text_in_range(None, " ", window, cx);
+        m.release_starter_key("space");
+    });
+    probe.draw(cx);
+    probe.assert_focus(cx, None, "space unlink returns focus to composer");
+    probe.with(cx, |m, _, cx| {
+        assert!(m.state.selected_starter_issue.is_none());
+        assert!(m.state.starter_send_block_notice.is_none());
+        assert_eq!(m.state.composer.text(), draft);
+        assert_eq!(m.state.composer.cursor_utf8(), 4);
+        assert_eq!(m.state.attachments.len(), 1);
+        assert_eq!(
+            m.state.starter_block_kind(),
+            Some(StarterBlockKind::ReadOnlyScope)
+        );
+        m.submit(cx);
+        assert!(!m.state.submitting);
+        assert!(matches!(
+            m.state.prepare_submit(),
+            StarterSubmitAction::Blocked(_)
+        ));
+        m.state
+            .sync_runtime_status(false, HostMode::Normal, false, false, false);
+        m.state.starter_hidden = false;
+        m.state.starter_force_expanded = false;
+    });
+    probe.draw(cx);
+    assert_eq!(
+        submits.load(Ordering::SeqCst),
+        submits_before,
+        "space unlink must not send"
+    );
+
+    setup_blocked_issue(cx);
+    probe.with(cx, |m, window, cx| {
+        m.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+        assert!(m.state.composer.is_composing());
+        assert!(!m.handle_starter_key("tab", true, false, window, cx));
+        assert!(!m.handle_starter_key("tab", false, false, window, cx));
+        assert!(m.focus_handle.is_focused(window));
+        m.state.composer.clear();
+        m.state.attachments.clear();
+        m.state.unlink_starter_issue();
+    });
+    probe.draw(cx);
+}
+
 fn verify(probe: &Probe, submits: &AtomicUsize, cx: &mut App) {
     let guide = Some(StarterKeyTarget::Guide);
     let (project_id, seq) = probe.with(cx, |m, window, _| {
@@ -550,6 +738,7 @@ fn verify(probe: &Probe, submits: &AtomicUsize, cx: &mut App) {
     apply_list(probe, cx, &project_id, seq, Vec::new());
     probe.draw(cx);
     probe.assert_focus(cx, None, "focused issue removed");
+    verify_blocked_issue_unlink_focus(probe, submits, cx, &project_id);
     assert_eq!(submits.load(Ordering::SeqCst), 0);
 }
 

@@ -205,6 +205,36 @@ describe("orchestration contracts (§8)", () => {
       resolvedAt: null,
     };
     expect(ConflictRecord.parse(record)).toEqual(record);
+    const limited = { ...record, supportedResolutions: ["skip", "force"] };
+    expect(ConflictRecord.parse(limited)).toEqual(limited);
+    expect(ConflictRecord.safeParse({ ...record, supportedResolutions: ["other"] }).success).toBe(
+      false,
+    );
+    const blocked = { status: "conflict", existing: [work], supportedResolutions: ["skip"] };
+    expect(StartWorkResult.parse(blocked)).toEqual(blocked);
+    const longFreeformKey = `TASK-${"A".repeat(220)}`;
+    for (const freeformKey of ["TASK-1", longFreeformKey]) {
+      const freeformWork = { ...work, workKey: freeformKey };
+      const freeformRecord = {
+        ...record,
+        request: { ...record.request, workKey: freeformKey },
+        existing: [freeformWork],
+      };
+      expect(ConflictRecord.parse(freeformRecord)).toEqual(freeformRecord);
+      expect(
+        StartWorkResult.parse({
+          status: "conflict",
+          existing: [freeformWork],
+          conflictId: "conflict:freeform",
+        }),
+      ).toMatchObject({ conflictId: "conflict:freeform" });
+    }
+    expect(
+      ConflictRecord.safeParse({
+        ...record,
+        request: { ...record.request, workKey: "   " },
+      }).success,
+    ).toBe(false);
     expect(InboxItemKind.parse("conflict")).toBe("conflict");
     expect(
       StartWorkResult.parse({ status: "conflict", existing: [work], conflictId: "conflict:1" }),
