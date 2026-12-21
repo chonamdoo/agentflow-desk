@@ -173,6 +173,17 @@ fun ApprovalPanel(
                 icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
             )
         }
+        if (canAct && !busy) {
+            Text(
+                text = if (rejecting) {
+                    "이어갈 작업이 있으면 거절 이유를 재작업 지시로 보냅니다."
+                } else {
+                    "거절을 누르면 이유를 입력할 수 있습니다. 이어갈 작업이 있으면 보낸 이유가 재작업 지시가 됩니다."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg2,
+            )
+        }
         AnimatedVisibility(
             visible = rejecting && canAct,
             enter = fadeIn(AgentFlowMotion.springSpec()) + expandVertically(AgentFlowMotion.springSpec()),
@@ -185,11 +196,6 @@ fun ApprovalPanel(
                     label = { Text("거절 이유") },
                     keyboardOptions = KeyboardOptions.Default,
                     modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    "거절 이유는 재작업 지시로 전달됩니다.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg3,
                 )
                 DangerActionButton(
                     label = "거절 보내기",
@@ -211,7 +217,7 @@ fun ApprovalPanel(
         }
         if (phase == ButtonPhase.WAITING_SNAPSHOT) {
             Text(
-                "승인은 접수됐을 뿐입니다. 서버 상태가 반영되면 이 카드가 사라집니다.",
+                "응답이 접수됐습니다. 서버 상태가 반영되면 이 카드가 사라집니다.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg3,
             )

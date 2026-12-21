@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
@@ -838,6 +839,137 @@ class ProjectSessionViewModelTest {
             assertEquals(1, interruptCalls)
             assertEquals("interrupted", vm.state.value.session?.status)
             assertFalse(vm.state.value.isInterrupting)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun sessionInterruptChecksTargetBlocksDuplicatesAndReloadsOnFailureAndIdle() = runTest(testDispatcher) {
+        var response = CompletableDeferred<Result<String>>()
+        var status = "running"
+        var loads = 0
+        val interrupted = mutableListOf<String>()
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loads++
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId, "project", "대화", status),
+                        messages = listOf(ProjectSessionMessage("m", BotChatRole.USER, "요청")).toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                error("unexpected message")
+
+            override suspend fun interruptSession(sessionId: String): Result<String> {
+                interrupted += sessionId
+                return response.await()
+            }
+        }
+        val vm = ProjectSessionViewModel(repo)
+        try {
+            vm.openSession("current")
+            runCurrent()
+            vm.interruptTurn("previous")
+            runCurrent()
+            assertTrue(interrupted.isEmpty())
+            vm.interruptTurn("current")
+            vm.interruptTurn("current")
+            runCurrent()
+            assertEquals(listOf("current"), interrupted)
+            assertTrue(vm.state.value.isInterrupting)
+            response.complete(Result.failure(IOException("응답 지연")))
+            runCurrent()
+            assertEquals("응답 지연", vm.messages.first())
+            assertEquals(2, loads)
+            assertFalse(vm.state.value.isInterrupting)
+            assertTrue(vm.state.value.session?.isActiveTurn == true)
+            response = CompletableDeferred()
+            vm.interruptTurn("current")
+            runCurrent()
+            status = "idle"
+            response.complete(Result.success(status))
+            runCurrent()
+            assertTrue(vm.messages.first().contains("대기 상태"))
+            assertEquals(3, loads)
+            assertEquals("idle", vm.state.value.session?.status)
+            assertFalse(vm.state.value.isInterrupting)
+            vm.interruptTurn("current")
+            runCurrent()
+            assertEquals(listOf("current", "current"), interrupted)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun cancelledInterruptReleasesOnlyItsOwnTurnAndAllowsNextInterrupt() = runTest(testDispatcher) {
+        var status = "running"
+        val requests = mutableListOf<CompletableDeferred<Result<String>>>()
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String) = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId, "project", "대화", status),
+                    messages = listOf(ProjectSessionMessage("m", BotChatRole.USER, "요청")).toImmutableList(),
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                error("unexpected message")
+
+            override suspend fun interruptSession(sessionId: String): Result<String> =
+                CompletableDeferred<Result<String>>().also { requests += it }.await()
+        }
+        val vm = ProjectSessionViewModel(repo)
+        try {
+            vm.openSession("current")
+            runCurrent()
+            for (attempt in 0..1) {
+                vm.interruptTurn("current")
+                runCurrent()
+                assertEquals(attempt + 1, requests.size)
+                assertTrue(vm.state.value.isInterrupting)
+                if (attempt == 0) {
+                    requests.last().complete(Result.failure(CancellationException("returned")))
+                } else {
+                    requests.last().completeExceptionally(CancellationException("thrown"))
+                }
+                runCurrent()
+                assertFalse(vm.state.value.isInterrupting)
+                assertNull(vm.state.value.errorMessage)
+                status = "idle"
+                vm.refresh()
+                runCurrent()
+                assertEquals("idle", vm.state.value.session?.status)
+                status = "running"
+                vm.refresh()
+                runCurrent()
+                assertTrue(vm.state.value.session?.isActiveTurn == true)
+            }
+            vm.interruptTurn("current")
+            runCurrent()
+            assertEquals(3, requests.size)
+            vm.openSession("other")
+            runCurrent()
+            vm.openSession("current")
+            runCurrent()
+            vm.interruptTurn("current")
+            runCurrent()
+            assertEquals(4, requests.size)
+            requests[2].complete(Result.failure(CancellationException("stale")))
+            runCurrent()
+            assertTrue(vm.state.value.isInterrupting)
+            status = "idle"
+            requests[3].complete(Result.success(status))
+            runCurrent()
+            assertFalse(vm.state.value.isInterrupting)
+            assertEquals("idle", vm.state.value.session?.status)
+            assertTrue(vm.messages.first().contains("대기 상태"))
         } finally {
             vm.closeSession()
             runCurrent()
