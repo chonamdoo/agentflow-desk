@@ -283,7 +283,7 @@ export function decision(raw, plan, changed) {
   catch { fail('malformed_json') }
   if (!isPlainObject(data)) fail('incomplete_json')
   if (data.head_sha !== plan.head_sha) fail('head_mismatch')
-  if (plan.base_sha !== undefined && data.base_sha !== plan.base_sha) fail('merge_base_mismatch')
+  if (data.base_sha !== plan.base_sha) fail('merge_base_mismatch')
   if (data.manifest_sha256 !== plan.manifest_sha256) fail('manifest_mismatch')
   if (data.round !== plan.round) fail('round_mismatch')
   if (!Array.isArray(data.reviewed) || data.reviewed.length !== changed.length ||
@@ -322,6 +322,7 @@ function buildPrompt(plan, changed, diff, prior) {
 function spawnProvider(bin, args, { cwd, timeout, maxBuffer, env }) {
   return new Promise((resolve, reject) => {
     let settled = false
+    let spawned = false
     let timedOut = false
     let overflowed = false
     let outBytes = 0
@@ -341,13 +342,14 @@ function spawnProvider(bin, args, { cwd, timeout, maxBuffer, env }) {
       finish(new ReviewError('spawn_failed'))
       return
     }
+    child.once('spawn', () => { spawned = true })
     const timer = setTimeout(() => {
       timedOut = true
       try { child.kill('SIGKILL') } catch {}
       finish(new ReviewError('timeout'))
     }, timeout)
     child.on('error', () => {
-      if (!settled) finish(new ReviewError('spawn_failed'))
+      if (!settled) finish(new ReviewError(spawned ? 'nonzero_exit' : 'spawn_failed'))
     })
     child.stdout.on('data', chunk => {
       outBytes += chunk.length
@@ -382,9 +384,15 @@ export async function reviewAttempt({ modelSpec, plan, changed, prompt, session,
   const cwd = join(folder, session)
   privateDir(cwd)
   const options = { cwd, timeout: 540000, maxBuffer: 512 * 1024, env: { ...process.env, ...env } }
-  const stdout = invoke
-    ? await invoke({ provider, model, args, prompt, session, ...options })
-    : await spawnProvider(provider, ['--model', model, ...args, '-p', prompt], options)
+  let stdout
+  try {
+    stdout = invoke
+      ? await invoke({ provider, model, args, prompt, session, ...options })
+      : await spawnProvider(provider, ['--model', model, ...args, '-p', prompt], options)
+  } catch (error) {
+    if (error instanceof ReviewError && FAILURE_REASONS.has(error.code)) throw error
+    throw new ReviewError('nonzero_exit')
+  }
   const result = decision(stdout, plan, changed)
   return { ...result, reviewer: { provider, model, session }, digest: digest(stdout) }
 }
@@ -549,30 +557,47 @@ export function validateHistory(record, expected = {}, key = null) {
   check(Array.isArray(record.rounds) && record.rounds.length <= MAX_REVIEW_ROUNDS, 'invalid_history')
   if (!record.legacy) check(record.rounds.length >= 1, 'invalid_history')
 
+  let legacyInfo = null
+  let legacyPayload = null
   if (record.legacy !== undefined) {
     check(isPlainObject(record.legacy) && isPlainObject(record.legacy.envelope), 'invalid_history')
     check(typeof record.legacy.envelope.payload === 'string' && typeof record.legacy.envelope.signature === 'string', 'invalid_history')
     if (key) check(authentic(record.legacy.envelope, key), 'invalid_history_signature')
-    const legacyPayload = JSON.parse(record.legacy.envelope.payload)
+    legacyPayload = JSON.parse(record.legacy.envelope.payload)
     check(legacyPayload.number === record.number && Array.isArray(legacyPayload.attempts), 'invalid_history')
-    const info = inspectLegacyAttempts(legacyPayload.attempts)
-    check(record.legacy.consumedRounds === info.consumedRounds, 'invalid_history')
-    check(record.legacy.incompleteRecords === info.incompleteRecords, 'invalid_history')
+    legacyInfo = inspectLegacyAttempts(legacyPayload.attempts)
+    check(record.legacy.consumedRounds === legacyInfo.consumedRounds, 'invalid_history')
+    check(record.legacy.incompleteRecords === legacyInfo.incompleteRecords, 'invalid_history')
     if (record.legacy.completedExecutions !== undefined) {
-      check(Number.isSafeInteger(record.legacy.completedExecutions) && record.legacy.completedExecutions >= 0, 'invalid_history')
+      check(record.legacy.completedExecutions === legacyInfo.consumedRounds * 2, 'invalid_history')
     }
   }
 
+  const totalCharged = totalChargedExecutions(record)
   const seenSessions = new Set()
   let prevRoundNum = null
   let prevTerminal = false
   let prevApproved = false
-  for (const r of record.rounds) {
+  for (let roundIdx = 0; roundIdx < record.rounds.length; roundIdx++) {
+    const r = record.rounds[roundIdx]
     check(isPlainObject(r), 'invalid_history')
     check(!prevTerminal && !prevApproved, 'invalid_history')
     check(Number.isInteger(r.round) && r.round >= 1 && r.round <= MAX_REVIEW_ROUNDS, 'invalid_history')
-    if (prevRoundNum === null) {
-      check(record.legacy ? r.round >= 1 : r.round === 1, 'invalid_history')
+    if (r.legacyApproved === true) {
+      check(Boolean(legacyPayload && legacyInfo && roundIdx === 0), 'invalid_history')
+      const legacyEntry = legacyPayload.attempts.at(-1)
+      check(Boolean(legacyEntry && (legacyEntry.outcome === 'passed' || legacyEntry.outcome === 'verification_failed')), 'invalid_history')
+      check(Array.isArray(legacyEntry.approvals) && legacyEntry.approvals.length === 2, 'invalid_history')
+      check(legacyEntry.round === r.round && legacyEntry.head === r.head, 'invalid_history')
+      check(legacyEntry.mergeBase === undefined || legacyEntry.mergeBase === r.mergeBase, 'invalid_history')
+      check(Array.isArray(r.approvals) && JSON.stringify(r.approvals) === JSON.stringify(legacyEntry.approvals), 'invalid_history')
+      check(r.outcome === 'passed' || r.outcome === 'verification_failed', 'invalid_history')
+    } else if (prevRoundNum === null) {
+      if (legacyInfo) {
+        check(r.round === legacyInfo.consumedRounds + 1, 'invalid_history')
+      } else {
+        check(r.round === 1, 'invalid_history')
+      }
     } else {
       check(r.round === prevRoundNum + 1, 'invalid_history')
     }
@@ -614,6 +639,7 @@ export function validateHistory(record, expected = {}, key = null) {
         check(sha.test(a.head) && sha.test(a.mergeBase) && sha256.test(a.manifest), 'invalid_history')
         check(Number.isSafeInteger(a.started) && a.started >= 0, 'invalid_history')
         if (a.state === 'reserved') {
+          check(r.outcome === 'incomplete', 'invalid_history')
           check(a.finished === undefined && a.verdict === undefined && a.raw_sha256 === undefined &&
             a.findings === undefined && a.reason === undefined, 'invalid_history')
         } else if (a.state === 'responded') {
@@ -645,7 +671,7 @@ export function validateHistory(record, expected = {}, key = null) {
     const changesSeen = r.changesSeen === true || changesInAttempts
 
     if (r.outcome === 'passed' || r.outcome === 'verification_failed') {
-      if (!r.legacyApproved) {
+      if (r.legacyApproved !== true) {
         check(hasBothCurrent, 'invalid_history')
         check(!changesSeen, 'invalid_history')
         check(cur0.verdict === 'approve' && cur1.verdict === 'approve', 'invalid_history')
@@ -658,8 +684,9 @@ export function validateHistory(record, expected = {}, key = null) {
       check(hasBothCurrent && r.round === MAX_REVIEW_ROUNDS && changesSeen, 'invalid_history')
       prevTerminal = true
     } else if (r.outcome === 'infra_human_review_required') {
-      const exhausted = [0, 1].some(slot => !currentResponseForSlot(r, slot) && slotChargedCount(r, slot) >= MAX_EXECUTION_ATTEMPTS)
-      check(exhausted, 'invalid_history')
+      const slotExhausted = [0, 1].some(slot => !currentResponseForSlot(r, slot) && slotChargedCount(r, slot) >= MAX_EXECUTION_ATTEMPTS)
+      const totalExhausted = r.infraHold?.reason === 'total_budget_exhausted' && totalCharged >= MAX_TOTAL_EXECUTIONS
+      check(slotExhausted || totalExhausted, 'invalid_history')
       prevTerminal = true
     } else if (r.outcome === 'incomplete') {
       if (hasBothCurrent) fail('invalid_history')
@@ -670,7 +697,7 @@ export function validateHistory(record, expected = {}, key = null) {
     }
   }
 
-  check(totalChargedExecutions(record) <= MAX_TOTAL_EXECUTIONS, 'invalid_history')
+  check(totalCharged <= MAX_TOTAL_EXECUTIONS, 'invalid_history')
   return record
 }
 
@@ -724,8 +751,13 @@ function readLegacyAsView(record) {
   let convergenceEscalated = 0
   let infraEscalated = 0
   let passed = 0
-  if (last?.outcome === 'needs_human') convergenceEscalated = 1
-  if (last?.outcome === 'passed') passed = 1
+  if (last?.outcome === 'passed') {
+    passed = 1
+  } else if (info.hasTerminalHuman || last?.outcome === 'needs_human' || info.totalEntries >= MAX_REVIEW_ROUNDS) {
+    convergenceEscalated = 1
+  } else if (info.trailingIncomplete >= MAX_EXECUTION_ATTEMPTS) {
+    infraEscalated = 1
+  }
   return {
     number: record.number,
     format: 'legacy',
@@ -752,12 +784,20 @@ export function normalizeHistory(record, key = null) {
     let executionRetries = 0
     const executionFailuresByReason = {}
     let legacyIncompleteRecords = record.legacy?.incompleteRecords ?? 0
+    let legacyApprovedDeduped = false
     if (record.legacy) {
       const legacyPayload = JSON.parse(record.legacy.envelope.payload)
-      completedRounds += legacyPayload.attempts.filter(isLegacyCompleted).length
+      const legacyEntries = legacyPayload.attempts
+      const lastLegacy = legacyEntries.at(-1)
+      completedRounds += legacyEntries.filter(isLegacyCompleted).length
+      if (record.rounds[0]?.legacyApproved === true && lastLegacy && isLegacyCompleted(lastLegacy)) {
+        legacyApprovedDeduped = true
+      }
     }
     for (const r of record.rounds) {
-      if (COMPLETED_OUTCOMES.has(r.outcome)) completedRounds++
+      if (COMPLETED_OUTCOMES.has(r.outcome) && !(r.legacyApproved === true && legacyApprovedDeduped)) {
+        completedRounds++
+      }
       for (const rv of r.reviewers) {
         for (const a of rv.attempts) {
           executionAttempts++
@@ -943,7 +983,14 @@ export function nextReview(input, head, manifestBase, manifest) {
       if (targetChanged) {
         const exhaustedSlot = [0, 1].find(slot => slotChargedCount(last, slot) >= MAX_EXECUTION_ATTEMPTS)
         if (exhaustedSlot !== undefined) {
-          fail('infra_human_review_required', lastFailureForSlot(last, exhaustedSlot))
+          return {
+            action: 'infra_hold',
+            round: last.round,
+            resumeRound: last,
+            scopeChanged: true,
+            generation: last.generation + 1,
+            detail: lastFailureForSlot(last, exhaustedSlot)
+          }
         }
         return {
           round: last.round,
@@ -957,7 +1004,13 @@ export function nextReview(input, head, manifestBase, manifest) {
       const pendingSlots = [0, 1].filter(slot => !currentResponseForSlot(last, slot))
       const exhaustedSlot = pendingSlots.find(slot => slotChargedCount(last, slot) >= MAX_EXECUTION_ATTEMPTS)
       if (exhaustedSlot !== undefined) {
-        fail('infra_human_review_required', lastFailureForSlot(last, exhaustedSlot))
+        return {
+          action: 'infra_hold',
+          round: last.round,
+          resumeRound: last,
+          scopeChanged: false,
+          detail: lastFailureForSlot(last, exhaustedSlot)
+        }
       }
       return {
         round: last.round,
@@ -993,15 +1046,24 @@ function nextReviewLegacy(attempts, head, manifestBase, legacyMeta) {
   const previous = legacyCompletedSource(attempts)
   const last = attempts.at(-1)
   if (info.hasTerminalHuman || last?.outcome === 'needs_human') fail('human_review_required')
-  if (previous?.head === head && previous.mergeBase === manifestBase && previous.approvals) {
-    return { round: previous.round, approvals: previous.approvals }
+  if (previous?.head === head && previous.mergeBase === manifestBase && previous.approvals && previous.outcome !== 'changes_requested') {
+    return { round: previous.round, approvals: previous.approvals, legacyApprovalEntry: previous }
   }
-  if (info.consumedRounds >= MAX_REVIEW_ROUNDS) fail('human_review_required')
+  if (info.consumedRounds >= MAX_REVIEW_ROUNDS || info.totalEntries >= MAX_REVIEW_ROUNDS) fail('human_review_required')
   if (previous?.outcome === 'changes_requested' && previous.head === head && previous.mergeBase === manifestBase) {
     fail('changes_requested')
   }
   if (info.trailingIncomplete >= MAX_EXECUTION_ATTEMPTS) {
-    fail('infra_human_review_required', { slot: 0, attempt: MAX_EXECUTION_ATTEMPTS, reason: 'interrupted' })
+    const detail = { slot: 0, attempt: MAX_EXECUTION_ATTEMPTS, reason: 'interrupted' }
+    if (legacyMeta) {
+      return {
+        action: 'legacy_infra_hold',
+        round: info.consumedRounds + 1,
+        legacyReserved: MAX_EXECUTION_ATTEMPTS,
+        detail
+      }
+    }
+    fail('infra_human_review_required', detail)
   }
   if (info.hasGap) {
     fail('human_review_required')
@@ -1137,7 +1199,7 @@ export async function collectRound({
       const slot = pendingSlots[0]
       await write(() => {
         round.outcome = 'infra_human_review_required'
-        round.infraHold = lastFailureForSlot(round, slot)
+        round.infraHold = { slot, attempt: slotChargedCount(round, slot), reason: 'total_budget_exhausted' }
         round.finished = Math.max(round.started, now())
         persist()
       })
@@ -1146,9 +1208,7 @@ export async function collectRound({
 
     const prompts = pendingSlots.map(slot => buildPrompt(plan, changed, diff, priorBySlot[slot]))
 
-    const reservations = []
-    for (let idx = 0; idx < pendingSlots.length; idx++) {
-      const slot = pendingSlots[idx]
+    const reservations = pendingSlots.map((slot, idx) => {
       const rv = round.reviewers[slot]
       const session = sessionFactory()
       const attempt = {
@@ -1161,20 +1221,23 @@ export async function collectRound({
         started: now(),
         state: 'reserved'
       }
-      await write(() => {
-        rv.attempts.push(attempt)
-        try {
-          persist()
-          verifyCommittedReservation(stateFile, publicKey, session, round.round, slot)
-        } catch (error) {
-          rv.attempts.pop()
-          throw error
-        }
-      })
-      reservations.push({ slot, attempt, prompt: prompts[idx], modelSpec: models[slot] })
-    }
+      return { slot, rv, attempt, prompt: prompts[idx], modelSpec: models[slot] }
+    })
 
-    const workers = reservations.map(({ slot, attempt, prompt, modelSpec }) =>
+    await write(() => {
+      for (const { rv, attempt } of reservations) rv.attempts.push(attempt)
+      try {
+        persist()
+        for (const { slot, attempt } of reservations) {
+          verifyCommittedReservation(stateFile, publicKey, attempt.session, round.round, slot)
+        }
+      } catch (error) {
+        for (const { rv } of [...reservations].reverse()) rv.attempts.pop()
+        throw error
+      }
+    })
+
+    const workers = reservations.map(({ attempt, prompt, modelSpec }) =>
       reviewAttempt({
         modelSpec,
         plan,
@@ -1186,7 +1249,14 @@ export async function collectRound({
         invoke
       }).then(
         result => write(() => {
-          if (attempt.state !== 'reserved' || attempt.generation !== round.generation) return
+          if (attempt.state !== 'reserved') return
+          if (attempt.generation !== round.generation) {
+            attempt.state = 'failed'
+            attempt.finished = Math.max(attempt.started, now())
+            attempt.reason = 'target_changed'
+            persist()
+            return
+          }
           attempt.state = 'responded'
           attempt.finished = Math.max(attempt.started, now())
           attempt.verdict = result.verdict
@@ -1197,11 +1267,18 @@ export async function collectRound({
           persist()
         }),
         error => write(() => {
-          if (attempt.state !== 'reserved' || attempt.generation !== round.generation) return
-          const reason = isFailureError(error) ? error.code : 'nonzero_exit'
+          if (attempt.state !== 'reserved') return
+          if (attempt.generation !== round.generation) {
+            attempt.state = 'failed'
+            attempt.finished = Math.max(attempt.started, now())
+            attempt.reason = 'target_changed'
+            persist()
+            return
+          }
+          if (!isFailureError(error)) throw error
           attempt.state = 'failed'
           attempt.finished = Math.max(attempt.started, now())
-          attempt.reason = reason
+          attempt.reason = error.code
           phase(modelSpec[0] + ' review unavailable or malformed')
           persist()
         })
@@ -1313,9 +1390,12 @@ export function readHistoryChecked({ stateFile, checkpointFile = null, floorFile
 
   if (isV2History(raw)) {
     validateHistory(raw, { number, project: cfg.project, repo: cfg.repo, branch: cfg.branch }, key)
+    if (checkpoint && floor) {
+      check(checkpoint.revision >= floor.revision, 'history_rollback')
+      check(!(checkpoint.revision === floor.revision && checkpoint.history_sha256 !== floor.history_sha256), 'history_rollback')
+    }
     if (checkpoint) {
-      check(raw.revision >= checkpoint.revision, 'history_rollback')
-      check(!(raw.revision === checkpoint.revision && actualSha !== checkpoint.history_sha256), 'history_rollback')
+      check(raw.revision === checkpoint.revision && actualSha === checkpoint.history_sha256, 'history_rollback')
     }
     if (floor) {
       check(raw.revision >= floor.revision, 'history_rollback')
@@ -1595,12 +1675,26 @@ async function execute(cfg, { action, provider, number, task }, shadowing) {
     }
 
     const base = status(cfg, number, head)
+    const lastBefore = loaded.format === 'legacy' ? legacyPayload.attempts.at(-1) : record.rounds.at(-1)
+    const passed = lastBefore?.outcome === 'passed' ? { ...lastBefore } : null
+
+    if (loaded.format === 'legacy' && legacyInfo?.hasTerminalHuman) {
+      fail('human_review_required')
+    }
+
+    const legacyReusable = loaded.format === 'legacy' &&
+      lastBefore &&
+      (lastBefore.outcome === 'passed' || lastBefore.outcome === 'verification_failed') &&
+      lastBefore.head === head &&
+      Array.isArray(lastBefore.approvals) &&
+      lastBefore.approvals.length === 2
+    if (legacyReusable && !sha256.test(lastBefore.manifest)) {
+      check(false, 'review_scope_changed')
+    }
+
     const report = (state, reason) => post(cfg.repo, head, state, 'PR #' + number + ' ' + reason)
     report('pending', 'Independent reviews and regression checks')
     pending = true
-
-    const lastBefore = loaded.format === 'legacy' ? legacyPayload.attempts.at(-1) : record.rounds.at(-1)
-    const passed = lastBefore?.outcome === 'passed' ? { ...lastBefore } : null
 
     if (passed && passed.head === head && loaded.format !== 'legacy') {
       revokeReceipts(lastBefore)
@@ -1622,31 +1716,36 @@ async function execute(cfg, { action, provider, number, task }, shadowing) {
       persist()
     }
 
-    if (loaded.format === 'legacy' && legacyInfo?.hasTerminalHuman) {
-      fail('human_review_required')
-    }
-    if (loaded.format === 'legacy' && passed && passed.head === head &&
-      (passed.mergeBase === undefined || passed.mergeBase === mergeBase) && passed.approvals) {
-      const roundNum = passed.round
-      const restored = {
-        round: roundNum,
-        head,
-        mergeBase,
-        manifest: passed.manifest ?? sha256_placeholder(passed),
-        generation: 1,
-        paths: passed.paths ?? ['source'],
-        started: passed.started ?? epoch(),
-        outcome: 'verification_failed',
-        changesSeen: false,
-        legacyApproved: true,
-        approvals: passed.approvals,
-        reviewers: REVIEWER_MODELS.map(([providerName, model], slot) => ({
-          slot,
-          provider: providerName,
-          model,
-          attempts: []
-        }))
-      }
+    const restoreLegacyApproved = (entry) => ({
+      round: entry.round,
+      head,
+      mergeBase,
+      manifest: entry.manifest,
+      generation: 1,
+      paths: Array.isArray(entry.paths) && entry.paths.length > 0 ? [...entry.paths] : ['source'],
+      started: entry.started ?? epoch(),
+      outcome: 'verification_failed',
+      changesSeen: false,
+      legacyApproved: true,
+      approvals: entry.approvals,
+      reviewers: REVIEWER_MODELS.map(([providerName, model], slot) => ({
+        slot,
+        provider: providerName,
+        model,
+        attempts: []
+      }))
+    })
+
+    if (loaded.format === 'legacy' &&
+      lastBefore &&
+      (lastBefore.outcome === 'passed' || lastBefore.outcome === 'verification_failed') &&
+      lastBefore.head === head &&
+      (lastBefore.mergeBase === undefined || lastBefore.mergeBase === mergeBase) &&
+      Array.isArray(lastBefore.approvals) &&
+      lastBefore.approvals.length === 2) {
+      check(sha256.test(lastBefore.manifest), 'review_scope_changed')
+      const roundNum = lastBefore.round
+      const restored = restoreLegacyApproved(lastBefore)
       record.rounds.push(restored)
       item = restored
       folder = mkdtempSync(join(tmpdir(), 'af-local-review-'))
@@ -1665,6 +1764,45 @@ async function execute(cfg, { action, provider, number, task }, shadowing) {
         persist()
         next = nextReview(record, head, mergeBase)
       }
+      if (next.action === 'infra_hold') {
+        item = next.resumeRound
+        if (next.scopeChanged) {
+          item.generation = next.generation
+          item.head = head
+          item.mergeBase = mergeBase
+        }
+        item.outcome = 'infra_human_review_required'
+        item.infraHold = next.detail
+        item.finished = Math.max(item.started, epoch())
+        persist()
+        fail('infra_human_review_required', item.infraHold)
+      }
+      if (next.action === 'legacy_infra_hold') {
+        const heldRound = {
+          round: next.round,
+          head,
+          mergeBase,
+          manifest: digest(JSON.stringify([head, mergeBase, 'legacy-infra-hold', next.round])),
+          generation: 1,
+          paths: ['legacy'],
+          started: epoch(),
+          finished: epoch(),
+          outcome: 'infra_human_review_required',
+          changesSeen: false,
+          legacyReserved: next.legacyReserved,
+          infraHold: next.detail,
+          reviewers: REVIEWER_MODELS.map(([providerName, model], slot) => ({
+            slot,
+            provider: providerName,
+            model,
+            attempts: []
+          }))
+        }
+        record.rounds.push(heldRound)
+        item = heldRound
+        persist()
+        fail('infra_human_review_required', heldRound.infraHold)
+      }
       const round = String(next.round)
       folder = mkdtempSync(join(tmpdir(), 'af-local-review-'))
       chmodSync(folder, 0o700)
@@ -1675,7 +1813,8 @@ async function execute(cfg, { action, provider, number, task }, shadowing) {
       planned = plan
 
       if (next.approvals) {
-        item = next.resumeRound
+        item = next.resumeRound ?? restoreLegacyApproved(next.legacyApprovalEntry)
+        if (!next.resumeRound) record.rounds.push(item)
         check(item.manifest === plan.manifest_sha256, 'review_scope_changed')
         item.outcome = 'verification_failed'
         persist()
@@ -1796,7 +1935,8 @@ async function execute(cfg, { action, provider, number, task }, shadowing) {
         revokeReceipts(item)
         persist()
       }
-      const convergence = error instanceof ReviewError && error.code === 'human_review_required'
+      const convergence = (error instanceof ReviewError && error.code === 'human_review_required') ||
+        (error instanceof Error && error.message === 'human_review_required')
       const infrastructure = error instanceof ReviewError && error.code === 'infra_human_review_required'
       const message = convergence
         ? 'Manual review required after hold'
@@ -1820,10 +1960,6 @@ async function execute(cfg, { action, provider, number, task }, shadowing) {
       }
     }
   }
-}
-
-function sha256_placeholder(entry) {
-  return entry.manifest ?? digest(JSON.stringify(entry.approvals ?? []))
 }
 
 export function request(args, env, project) {

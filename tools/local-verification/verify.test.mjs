@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { generateKeyPairSync, createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
-  HISTORY_SCHEMA,
   MAX_EXECUTION_ATTEMPTS,
   MAX_REVIEW_ROUNDS,
   MAX_TOTAL_EXECUTIONS,
@@ -19,6 +20,7 @@ import {
   pin,
   readHistoryChecked,
   recoverInterrupted,
+  reviewAttempt,
   save,
   scope,
   seal,
@@ -377,6 +379,20 @@ test('twelve executions are reachable and thirteen are impossible', async t => {
   assert.equal(totalLaunches, MAX_TOTAL_EXECUTIONS)
   assert.equal(totalLaunches, 12)
   assert.throws(() => nextReview(reload().record, '9'.repeat(40), base), err => err.code === 'human_review_required')
+  const extraRound = makeRoundState(makePlan({ round: 3, head_sha: '3'.repeat(40), manifest_sha256: '3'.repeat(64) }))
+  await assert.rejects(
+    () => collectRound({
+      record: reload().record, round: extraRound, plan: makePlan({ round: 3, head_sha: '3'.repeat(40), manifest_sha256: '3'.repeat(64) }),
+      changed: ['source.rs'], diff: 'diff', folder: dir, priorBySlot: [[], []], env: {}, persist,
+      stateFile, publicKey: keys.publicKey, models: testModels,
+      invoke: async () => {
+        totalLaunches++
+        return makeResponse(makePlan({ round: 3 }), ['source.rs'], 'approve', [])
+      }
+    }),
+    err => err instanceof ReviewError && err.code === 'infra_human_review_required'
+  )
+  assert.equal(totalLaunches, 12)
   const stats = summarize([reload().record])
   assert.equal(stats.completedRounds, 3)
   assert.equal(stats.executionAttempts, 12)
@@ -613,7 +629,18 @@ test('target changes never replenish execution capacity', t => {
   round.manifest = manifest2
   record.rounds.push(round)
   persist()
-  assert.throws(() => nextReview(reload().record, '9'.repeat(40), base, manifest3), err => err.code === 'infra_human_review_required')
+  const holdAction = nextReview(reload().record, '9'.repeat(40), base, manifest3)
+  assert.equal(holdAction.action, 'infra_hold')
+  assert.equal(holdAction.scopeChanged, true)
+  assert.equal(holdAction.generation, 3)
+  round.generation = holdAction.generation
+  round.head = '9'.repeat(40)
+  round.manifest = manifest3
+  round.outcome = 'infra_human_review_required'
+  round.infraHold = holdAction.detail
+  persist()
+  assert.throws(() => nextReview(reload().record, head2, base, manifest2), err => err instanceof ReviewError && err.code === 'infra_human_review_required')
+  assert.equal(summarize([reload().record]).infraEscalated, 1)
 })
 
 test('round three infrastructure failure retains its retry', async t => {
@@ -684,13 +711,20 @@ test('legacy terminal history remains terminal', () => {
     { round: 2, head: head2, mergeBase: base, reviewed: true, outcome: 'changes_requested' },
     { round: 3, head: 'e'.repeat(40), mergeBase: base, reviewed: true, outcome: 'needs_human' }
   ]
-  assert.throws(() => nextReview(legacyNeedsHuman, '9'.repeat(40), base), /human_review_required/)
+  assert.throws(() => nextReview(legacyNeedsHuman, '9'.repeat(40), base), err => err.code === 'human_review_required')
   const legacyThreeConsumed = [
     { round: 1, head, mergeBase: base, reviewed: true, outcome: 'changes_requested' },
     { round: 2, head: head2, mergeBase: base, reviewed: true, outcome: 'changes_requested' },
     { round: 3, head: 'e'.repeat(40), mergeBase: base, reviewed: true, outcome: 'changes_requested' }
   ]
-  assert.throws(() => nextReview(legacyThreeConsumed, '9'.repeat(40), base), /human_review_required/)
+  assert.throws(() => nextReview(legacyThreeConsumed, '9'.repeat(40), base), err => err.code === 'human_review_required')
+  const legacyCrCrIncomplete = [
+    { round: 1, head, mergeBase: base, reviewed: true, outcome: 'changes_requested' },
+    { round: 2, head: head2, mergeBase: base, reviewed: true, outcome: 'changes_requested' },
+    { head: 'e'.repeat(40), outcome: 'incomplete' }
+  ]
+  assert.throws(() => nextReview(legacyCrCrIncomplete, 'e'.repeat(40), base), err => err.code === 'human_review_required')
+  assert.equal(normalizeHistory({ number: 9, attempts: legacyCrCrIncomplete }).convergenceEscalated, 1)
 })
 
 test('legacy incomplete records retain their execution charges', () => {
@@ -699,15 +733,26 @@ test('legacy incomplete records retain their execution charges', () => {
     { head: head2, outcome: 'incomplete' }
   ]
   assert.deepEqual(nextReview(oneIncomplete, head2, base), { round: 2, from: head, legacyReserved: 1 })
-  const twoIncomplete = [
+  const twoIncompleteInfra = [
+    { head: head2, outcome: 'incomplete' },
+    { head: head2, outcome: 'incomplete' }
+  ]
+  assert.throws(() => nextReview(twoIncompleteInfra, head2, base), err => err.code === 'infra_human_review_required')
+  const viewInfra = normalizeHistory({ number: 9, attempts: twoIncompleteInfra })
+  assert.equal(viewInfra.legacyIncompleteRecords, 2)
+  assert.equal(viewInfra.executionFailures, 0)
+  assert.equal(viewInfra.infraEscalated, 1)
+
+  const threeEntries = [
     { round: 1, head, mergeBase: base, reviewed: true, outcome: 'changes_requested' },
     { head: head2, outcome: 'incomplete' },
     { head: head2, outcome: 'incomplete' }
   ]
-  assert.throws(() => nextReview(twoIncomplete, head2, base), err => err.code === 'infra_human_review_required')
-  const view = normalizeHistory({ number: 9, attempts: twoIncomplete })
-  assert.equal(view.legacyIncompleteRecords, 2)
-  assert.equal(view.executionFailures, 0)
+  assert.throws(() => nextReview(threeEntries, head2, base), err => err.code === 'human_review_required')
+  const viewHold = normalizeHistory({ number: 9, attempts: threeEntries })
+  assert.equal(viewHold.legacyIncompleteRecords, 2)
+  assert.equal(viewHold.executionFailures, 0)
+  assert.equal(viewHold.convergenceEscalated, 1)
 })
 
 test('legacy signed approvals retain their original round binding', () => {
@@ -742,11 +787,20 @@ test('replayed history fails the current checkpoint', t => {
   record.rounds.push(round)
   persist()
   const oldEnvelope = readFileSync(stateFile, 'utf8')
+  const oldCheckpoint = readFileSync(checkpointFile, 'utf8')
+  const oldFloor = readFileSync(floorFile, 'utf8')
   round.reviewers[1].attempts.push({
     attempt: 1, session: 's2', generation: 1, head, mergeBase: base, manifest: manifest1, started: 1, finished: 2, state: 'failed', reason: 'timeout'
   })
   persist()
+  const newEnvelope = readFileSync(stateFile, 'utf8')
   writeFileSync(stateFile, oldEnvelope)
+  assert.throws(() => reload(), /history_rollback/)
+  writeFileSync(stateFile, newEnvelope)
+  writeFileSync(checkpointFile, oldCheckpoint)
+  assert.throws(() => reload(), /history_rollback/)
+  writeFileSync(checkpointFile, oldCheckpoint)
+  writeFileSync(floorFile, oldFloor)
   assert.throws(() => reload(), /history_rollback/)
   rmSync(stateFile)
   assert.throws(() => reload(), /history_rollback/)
@@ -825,12 +879,31 @@ test('validator rejects every inverse mutation shape', t => {
     ['infra_marked_as_convergence', h => {
       h.rounds[0].outcome = 'needs_human'
       h.rounds[0].reviewers[0].attempts.push({ attempt: 2, session: 's2', generation: 1, head, mergeBase: base, manifest: manifest1, started: 3, finished: 4, state: 'failed', reason: 'timeout' })
+    }],
+    ['unbacked_legacy_approved', h => {
+      h.rounds[0].legacyApproved = true
+      h.rounds[0].outcome = 'passed'
+      h.rounds[0].approvals = [{ reviewer: { provider: 'a', model: 'm', session: 'x' }, raw_sha256: rawHash, findings: [] }, { reviewer: { provider: 'b', model: 'n', session: 'y' }, raw_sha256: rawHash, findings: [] }]
+    }],
+    ['reserved_in_terminal_round', h => {
+      h.rounds[0].outcome = 'infra_human_review_required'
+      h.rounds[0].reviewers[0].attempts.push({ attempt: 2, session: 's2', generation: 1, head, mergeBase: base, manifest: manifest1, started: 3, state: 'reserved' })
+    }],
+    ['bad_legacy_completed_executions', h => {
+      const legacyPayload = { number: 9, attempts: [{ round: 1, head, mergeBase: base, reviewed: true, outcome: 'changes_requested' }] }
+      h.legacy = { envelope: seal(legacyPayload, keys.privateKey), consumedRounds: 1, incompleteRecords: 0, completedExecutions: 0 }
+      h.rounds[0].round = 2
+    }],
+    ['wrong_first_round_after_legacy', h => {
+      const legacyPayload = { number: 9, attempts: [{ round: 1, head, mergeBase: base, reviewed: true, outcome: 'changes_requested' }] }
+      h.legacy = { envelope: seal(legacyPayload, keys.privateKey), consumedRounds: 1, incompleteRecords: 0, completedExecutions: 2 }
+      h.rounds[0].round = 1
     }]
   ]
   for (const [name, mutate] of mutations) {
     const h = makeBase()
     mutate(h)
-    assert.throws(() => validateHistory(h, { number: 9, ...cfg }, keys.publicKey), name)
+    assert.throws(() => validateHistory(h, { number: 9, ...cfg }, keys.publicKey), /invalid_history/, name)
   }
 })
 
@@ -886,7 +959,298 @@ test('metrics separates completed rounds, execution failures and human holds', (
   assert.equal(stats.verified.count, 1)
   assert.equal(stats.unverified, 2)
   assert.equal(summarizeHistory([bothApprove]).completedRounds, 1)
-  assert.equal(digest('a').length, 64)
-  assert.equal(MAX_EXECUTION_ATTEMPTS, 2)
-  assert.equal(HISTORY_SCHEMA, 'af-local-review-history/2')
+})
+
+test('migrated legacy approved round is counted once in metrics', t => {
+  const { keys } = makeV2Store(t)
+  const approvals = [
+    { reviewer: { provider: 'agy', model: 'gemini-4-neon-high', session: 'la' }, raw_sha256: rawHash, findings: [] },
+    { reviewer: { provider: 'claude', model: 'opus', session: 'lb' }, raw_sha256: rawHash, findings: [] }
+  ]
+  const legacyEnvelope = seal({
+    number: 9,
+    attempts: [{ round: 1, head, mergeBase: base, manifest: manifest1, paths: ['source.rs'], reviewed: true, outcome: 'passed', approvals }]
+  }, keys.privateKey)
+  const migrated = {
+    ...createEmptyV2History(cfg, 9, 1),
+    legacy: { envelope: legacyEnvelope, consumedRounds: 1, incompleteRecords: 0, completedExecutions: 2 },
+    rounds: [makeRoundState(makePlan({ round: 1 }), { outcome: 'passed', legacyApproved: true, approvals })]
+  }
+  validateHistory(migrated, { number: 9, ...cfg }, keys.publicKey)
+  const stats = summarize([migrated])
+  assert.equal(stats.completedRounds, 1)
+  assert.equal(stats.reviewedAgain.count, 0)
+  assert.equal(stats.verified.count, 1)
+})
+
+test('dual-slot reservation failure rolls back both slots atomically', async t => {
+  const { dir, keys, stateFile, record } = makeV2Store(t)
+  const plan = makePlan({ round: 1 })
+  const round = makeRoundState(plan)
+  record.rounds.push(round)
+  await assert.rejects(
+    () => collectRound({
+      record, round, plan, changed: ['source.rs'], diff: 'diff',
+      folder: dir, priorBySlot: [[], []], env: {},
+      persist: () => { throw new Error('disk_error') },
+      stateFile, publicKey: keys.publicKey, models: testModels,
+      invoke: async () => makeResponse(plan, ['source.rs'], 'approve', [])
+    }),
+    /disk_error/
+  )
+  assert.equal(round.reviewers[0].attempts.length, 0)
+  assert.equal(round.reviewers[1].attempts.length, 0)
+})
+
+test('pre-spawn directory error propagates instead of fabricating nonzero_exit', async t => {
+  const dir = tempDir(t)
+  const badFolder = join(dir, 'blocker')
+  writeFileSync(badFolder, 'not-a-dir')
+  await assert.rejects(
+    () => reviewAttempt({
+      modelSpec: testModels[0],
+      plan: makePlan({ round: 1 }),
+      changed: ['source.rs'],
+      prompt: 'p',
+      session: 's-bad',
+      folder: badFolder,
+      env: {},
+      invoke: async () => makeResponse(makePlan({ round: 1 }), ['source.rs'], 'approve', [])
+    }),
+    err => !(err instanceof ReviewError)
+  )
+})
+
+test('in-flight target change records target_changed instead of leaving reserved attempt', async t => {
+  const { dir, keys, stateFile, record, persist } = makeV2Store(t)
+  const plan = makePlan({ round: 1 })
+  const round = makeRoundState(plan)
+  record.rounds.push(round)
+  await collectRound({
+    record, round, plan, changed: ['source.rs'], diff: 'diff',
+    folder: dir, priorBySlot: [[], []], env: {}, persist, stateFile, publicKey: keys.publicKey,
+    models: testModels,
+    invoke: async ({ provider }) => {
+      if (provider === 'provider-a' && round.generation === 1) {
+        round.generation = 2
+        persist()
+      }
+      return makeResponse(plan, ['source.rs'], 'approve', [])
+    }
+  }).catch(() => {})
+  const allAttempts = [...round.reviewers[0].attempts, ...round.reviewers[1].attempts]
+  assert.ok(allAttempts.some(a => a.state === 'failed' && a.reason === 'target_changed'))
+})
+
+function makeCliFixture(t) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'af-verify-cli-')))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const cwd = join(home, 'repo')
+  mkdirSync(cwd)
+  const env = { HOME: home, PATH: home + ':/usr/bin:/bin', GH_TOKEN: 'secret' }
+  const git = (...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim()
+  git('init', '-q')
+  git('remote', 'add', 'origin', 'https://github.com/example/project.git')
+  const commit = content => {
+    writeFileSync(join(cwd, 'source'), content)
+    git('add', 'source')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', content)
+    return git('rev-parse', 'HEAD')
+  }
+  const baseSha = commit('initial')
+  const head1 = commit('first')
+  const head2Sha = commit('second')
+  const repo = { full_name: 'example/project' }
+  const statusLog = join(home, 'statuses')
+  writeFileSync(statusLog, '')
+  const setPr = shaVal => {
+    const pull = JSON.stringify({ number: 7, state: 'open', head: { repo, sha: shaVal }, base: { repo, ref: 'main', sha: baseSha } })
+    writeFileSync(join(home, 'gh'), `#!/bin/sh
+case "$*" in
+  "repo view"*) printf example/project ;;
+  */pulls/7) printf '%s' '${pull}' ;;
+  */branches/main) printf '%s' '${JSON.stringify({ commit: { sha: baseSha } })}' ;;
+  */statuses/*) printf '%s\\n' "$*" >> "${statusLog}"; exit 0 ;;
+  *) printf '{"default_branch":"main"}' ;;
+esac
+`, { mode: 0o700 })
+  }
+  setPr(head1)
+  const standIn = String.raw`
+const {writeFileSync}=require('node:fs')
+const {createHash}=require('node:crypto')
+const {AFDESK_FACTORY_EVIDENCE_DIR:folder,BASE:base_sha,HEAD:head_sha,FAIL_ROLE,PLAN_FAIL,PLAN_HUMAN}=process.env
+const [role,...args]=process.argv.slice(2)
+const print=value=>console.log(JSON.stringify(value))
+if (role!=='tools') {
+  if (FAIL_ROLE===role) process.exit(1)
+  print({...JSON.parse(args.at(-1).split('\n').find(line=>line.startsWith('{"head_sha"'))),verdict:'approve'})
+} else if (args.includes('--plan')) {
+  if (PLAN_HUMAN) { process.stderr.write('verify-change: human_review_required\n'); process.exit(1) }
+  if (PLAN_FAIL) process.exit(1)
+  print({head_sha,base_sha,manifest_sha256:'a'.repeat(64),round:Number(args[args.indexOf('--round')+1]),paths:['source']})
+} else {
+  const [project,run]=args.slice(4,6)
+  const report='d'.repeat(64)
+  const name=createHash('sha256').update([project,run,head_sha].join('\0')).digest('hex')
+  writeFileSync(folder+'/'+name+'.json',JSON.stringify({target:{project,run,head:head_sha},regressions:2,report}))
+  print({head_sha,base_sha,regressions:2,report_sha256:report})
+}
+`
+  writeFileSync(join(home, 'stand-in.cjs'), standIn)
+  const script = (name, body) => writeFileSync(join(home, name), '#!/bin/sh\n' + body + '\n', { mode: 0o700 })
+  for (const [name, role] of [['tools', 'tools'], ['claude', 'claude'], ['agy', 'agy']]) {
+    script(name, `exec "${process.execPath}" "${home}/stand-in.cjs" ${role} "$@"`)
+  }
+  const store = join(home, '.local', 'state', 'agent-flow', 'afdesk', digest('fixture'))
+  const trust = join(home, '.agentflow-desk', 'verified-projects', digest('fixture'))
+  const installRes = spawnSync(process.execPath, [fileURLToPath(new URL('verify.mjs', import.meta.url)), 'install', 'fixture', join(home, 'tools')], { cwd, env, encoding: 'utf8' })
+  assert.equal(installRes.status, 0, installRes.stderr)
+  script('git', '[ "$1" = fetch ] && exit 0\nexec /usr/bin/git "$@"')
+  const runVerify = (args, extra = {}) => spawnSync(process.execPath, [join(store, 'verify.mjs'), ...args], {
+    cwd, env: { ...env, BASE: baseSha, HEAD: head1, ...extra }, encoding: 'utf8'
+  })
+  const historyPath = join(store, 'pr-7.json')
+  const sign = value => seal(value, readFileSync(join(store, 'signing.pem')))
+  return { home, cwd, store, trust, baseSha, head1, head2Sha, git, setPr, runVerify, historyPath, statusLog, sign }
+}
+
+test('execute persists infra hold across H1 -> H2 -> H1 and never revives approval', t => {
+  const { baseSha, head1, head2Sha, git, setPr, runVerify, historyPath, store } = makeCliFixture(t)
+  git('checkout', '-q', head1)
+  const r1 = runVerify(['7', 't1'], { FAIL_ROLE: 'claude' })
+  assert.equal(r1.status, 1)
+  assert.match(r1.stderr, /infra_human_review_required/)
+  const firstStored = JSON.parse(JSON.parse(readFileSync(historyPath, 'utf8')).payload)
+  assert.equal(firstStored.rounds[0].outcome, 'infra_human_review_required')
+  assert.equal(firstStored.rounds[0].reviewers[1].attempts.length, 2)
+
+  git('checkout', '-q', head2Sha)
+  setPr(head2Sha)
+  const r2 = runVerify(['7', 't2'], { HEAD: head2Sha })
+  assert.equal(r2.status, 1)
+  assert.match(r2.stderr, /infra_human_review_required/)
+
+  git('checkout', '-q', head1)
+  setPr(head1)
+  const r3 = runVerify(['7', 't3'], { HEAD: head1 })
+  assert.equal(r3.status, 1)
+  assert.match(r3.stderr, /infra_human_review_required/)
+
+  const metricsRes = spawnSync(process.execPath, [join(store, 'verify.mjs'), 'metrics'], {
+    cwd: join(store, '../../../../..', 'repo'),
+    env: { HOME: join(store, '../../../../..'), PATH: process.env.PATH },
+    encoding: 'utf8'
+  })
+  assert.equal(metricsRes.status, 0, metricsRes.stderr)
+  assert.equal(JSON.parse(metricsRes.stdout).infraEscalated, 1)
+  assert.equal(baseSha.length, 40)
+})
+
+test('execute persists infra hold on scope change when one reviewer is already exhausted', t => {
+  const { baseSha, head1, head2Sha, git, setPr, runVerify, historyPath, store, trust, sign } = makeCliFixture(t)
+  git('checkout', '-q', head1)
+  const cpPath = join(trust, 'checkpoints', 'pr-7.json')
+  const flPath = join(store, 'floors', 'pr-7.json')
+  const m1 = 'a'.repeat(64)
+  const seeded = {
+    schema: 'af-local-review-history/2',
+    number: 7,
+    project: 'fixture',
+    repo: 'example/project',
+    branch: 'main',
+    revision: 1,
+    rounds: [{
+      round: 1,
+      head: head1,
+      mergeBase: baseSha,
+      manifest: m1,
+      generation: 1,
+      paths: ['source'],
+      started: 1800000000,
+      outcome: 'incomplete',
+      changesSeen: false,
+      reviewers: [
+        { slot: 0, provider: 'agy', model: 'gemini-4-neon-high', attempts: [
+          { attempt: 1, session: 's-a1', generation: 1, head: head1, mergeBase: baseSha, manifest: m1, started: 1800000000, finished: 1800000001, state: 'failed', reason: 'timeout' },
+          { attempt: 2, session: 's-a2', generation: 1, head: head1, mergeBase: baseSha, manifest: m1, started: 1800000002, finished: 1800000003, state: 'responded', verdict: 'approve', raw_sha256: rawHash, findings: [] }
+        ] },
+        { slot: 1, provider: 'claude', model: 'opus', attempts: [
+          { attempt: 1, session: 's-b1', generation: 1, head: head1, mergeBase: baseSha, manifest: m1, started: 1800000000, finished: 1800000001, state: 'failed', reason: 'timeout' }
+        ] }
+      ]
+    }]
+  }
+  const env = sign(seeded)
+  const hSha = digest(JSON.stringify(env))
+  mkdirSync(join(trust, 'checkpoints'), { recursive: true, mode: 0o700 })
+  mkdirSync(join(store, 'floors'), { recursive: true, mode: 0o700 })
+  save(historyPath, env)
+  save(cpPath, sign({ schema: 'af-local-review-checkpoint/1', project: 'fixture', repo: 'example/project', branch: 'main', number: 7, revision: 1, history_sha256: hSha }))
+  save(flPath, sign({ schema: 'af-local-review-floor/1', number: 7, revision: 1, history_sha256: hSha }))
+
+  git('checkout', '-q', head2Sha)
+  setPr(head2Sha)
+  const moveRes = runVerify(['7', 't-move'], { HEAD: head2Sha })
+  assert.equal(moveRes.status, 1)
+  assert.match(moveRes.stderr, /infra_human_review_required/)
+  const afterMove = JSON.parse(JSON.parse(readFileSync(historyPath, 'utf8')).payload)
+  assert.equal(afterMove.rounds[0].outcome, 'infra_human_review_required')
+  assert.equal(afterMove.rounds[0].generation, 2)
+  assert.equal(afterMove.rounds[0].head, head2Sha)
+
+  git('checkout', '-q', head1)
+  setPr(head1)
+  const backRes = runVerify(['7', 't-back'], { HEAD: head1 })
+  assert.equal(backRes.status, 1)
+  assert.match(backRes.stderr, /infra_human_review_required/)
+})
+
+test('execute retries regression on legacy verification_failed approvals and handles missing manifest safely', t => {
+  const { baseSha, head1, git, runVerify, historyPath, store, trust, sign } = makeCliFixture(t)
+  git('checkout', '-q', head1)
+  const approvals = [
+    { reviewer: { provider: 'agy', model: 'gemini-4-neon-high', session: 'la' }, raw_sha256: rawHash, findings: [] },
+    { reviewer: { provider: 'claude', model: 'opus', session: 'lb' }, raw_sha256: rawHash, findings: [] }
+  ]
+  save(historyPath, sign({
+    number: 7,
+    attempts: [{ round: 1, head: head1, mergeBase: baseSha, manifest: 'a'.repeat(64), paths: ['source'], reviewed: true, outcome: 'verification_failed', approvals }]
+  }))
+  const retryRes = runVerify(['7', 'legacy-retry'])
+  assert.equal(retryRes.status, 0, retryRes.stderr)
+  assert.equal(JSON.parse(retryRes.stdout).ready, true)
+
+  rmSync(historyPath)
+  rmSync(join(store, 'floors', 'pr-7.json'), { force: true })
+  rmSync(join(trust, 'checkpoints', 'pr-7.json'), { force: true })
+  const noManifest = sign({
+    number: 7,
+    attempts: [{ round: 1, head: head1, mergeBase: baseSha, paths: ['source'], reviewed: true, outcome: 'passed', approvals }]
+  })
+  save(historyPath, noManifest)
+  const before = readFileSync(historyPath, 'utf8')
+  const noManRes = runVerify(['7', 'legacy-no-manifest'])
+  assert.equal(noManRes.status, 1)
+  assert.match(noManRes.stderr, /review_scope_changed/)
+  assert.equal(readFileSync(historyPath, 'utf8'), before)
+
+  save(historyPath, sign({
+    number: 7,
+    attempts: [{ round: 1, head: head1, mergeBase: baseSha, manifest: 'a'.repeat(64), paths: ['source'], reviewed: true, outcome: 'passed', approvals }]
+  }))
+  const planFailRes = runVerify(['7', 'legacy-plan-fail'], { PLAN_FAIL: '1' })
+  assert.equal(planFailRes.status, 1)
+  const retryAfterFail = runVerify(['7', 'legacy-after-plan-fail'])
+  assert.equal(retryAfterFail.status, 0, retryAfterFail.stderr)
+  assert.equal(JSON.parse(retryAfterFail.stdout).ready, true)
+})
+
+test('execute posts manual review status when tool reports human_review_required', t => {
+  const { head1, git, runVerify, statusLog } = makeCliFixture(t)
+  git('checkout', '-q', head1)
+  const res = runVerify(['7', 'policy-hold'], { PLAN_HUMAN: '1' })
+  assert.equal(res.status, 1)
+  assert.match(res.stderr, /human_review_required/)
+  assert.match(readFileSync(statusLog, 'utf8'), /Manual review required after hold/)
 })
