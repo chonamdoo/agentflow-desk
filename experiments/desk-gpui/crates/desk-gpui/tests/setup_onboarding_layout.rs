@@ -18,7 +18,7 @@ use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
 use crate::setup_view::{SetupViewState, render_setup_body_observed};
-use crate::theme::{ThemeMode, ThemePalette};
+use crate::theme::{ThemeMode, ThemePalette, type_scale};
 
 fn intersects(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
     a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
@@ -878,6 +878,196 @@ fn measure_provider_login_box(window: &mut Window, cx: &mut App) -> Result<usize
     Ok(checked)
 }
 
+fn check_short_version_chip_single_line(
+    context: &str,
+    label: &str,
+    chip: Bounds<Pixels>,
+) -> Result<(), String> {
+    let cw: f32 = chip.size.width.into();
+    let ch: f32 = chip.size.height.into();
+    let max_single_line_h = type_scale::LH_XS3 * 1.8;
+    if ch > max_single_line_h {
+        return Err(format!(
+            "{context}: {label} wrapped past single-line height ({cw:.1}x{ch:.1}, max_h={max_single_line_h:.1})"
+        ));
+    }
+    if cw < 32.0 || cw <= ch {
+        return Err(format!(
+            "{context}: {label} lacked horizontal width for short version ({cw:.1}x{ch:.1})"
+        ));
+    }
+    Ok(())
+}
+
+fn unauthenticated_version_only_state() -> SetupViewState {
+    let status = SetupStatusResponse {
+        checked_at: Some("2026-12-21T10:00:00Z".to_string()),
+        setup_completed: false,
+        setup: None,
+        ready: false,
+        checks: vec![
+            SetupCheck {
+                id: "claude".to_string(),
+                label: "Claude Code".to_string(),
+                state: SetupCheckState::Missing,
+                installed: true,
+                version: Some("2.1.100".to_string()),
+                executable_path: Some("/usr/local/bin/claude".to_string()),
+                logged_in: Some(false),
+                auth_method: None,
+                account: None,
+                login_expires_at: None,
+                login_deferred_to_session: false,
+                message: "설치됨 · 로그인이 필요합니다.".to_string(),
+                detail: None,
+                broken: Vec::new(),
+                fix: Some(SetupCommand {
+                    kind: "login".to_string(),
+                    command: "claude login".to_string(),
+                    args: vec!["login".to_string()],
+                    hint: None,
+                    url: None,
+                }),
+                duration_ms: 24,
+            },
+            SetupCheck {
+                id: "codex".to_string(),
+                label: "Codex".to_string(),
+                state: SetupCheckState::Missing,
+                installed: true,
+                version: Some("0.42.0".to_string()),
+                executable_path: Some("/opt/homebrew/bin/codex".to_string()),
+                logged_in: Some(false),
+                auth_method: None,
+                account: None,
+                login_expires_at: None,
+                login_deferred_to_session: false,
+                message: "설치됨 · 로그인이 필요합니다.".to_string(),
+                detail: None,
+                broken: Vec::new(),
+                fix: Some(SetupCommand {
+                    kind: "login".to_string(),
+                    command: "codex login".to_string(),
+                    args: vec!["login".to_string()],
+                    hint: None,
+                    url: None,
+                }),
+                duration_ms: 18,
+            },
+            SetupCheck {
+                id: "agy".to_string(),
+                label: "Antigravity (agy)".to_string(),
+                state: SetupCheckState::Unknown,
+                installed: true,
+                version: None,
+                executable_path: Some("/usr/local/bin/agy".to_string()),
+                logged_in: None,
+                auth_method: None,
+                account: None,
+                login_expires_at: None,
+                login_deferred_to_session: true,
+                message: "세션 시작 시 확인".to_string(),
+                detail: None,
+                broken: Vec::new(),
+                fix: Some(SetupCommand {
+                    kind: "login".to_string(),
+                    command: "agy acp --login".to_string(),
+                    args: vec!["acp".to_string(), "--login".to_string()],
+                    hint: None,
+                    url: None,
+                }),
+                duration_ms: 5,
+            },
+        ],
+        warnings: Vec::new(),
+    };
+
+    SetupViewState {
+        registry: sample_registry(false),
+        status: Some(status),
+        ..Default::default()
+    }
+}
+
+fn measure_unauthenticated_version_only(window: &mut Window, cx: &mut App) -> Result<usize, String> {
+    let state = unauthenticated_version_only_state();
+    let mut checked = 0usize;
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(mode);
+        for width in [420.0_f32, 720.0, 1280.0] {
+            let context = format!("unauthenticated_version_only/{mode:?}@{width:.0}");
+            let probe: LayoutProbe = Arc::default();
+            let scroll = ScrollHandle::new();
+            let body =
+                render_setup_body_observed(&state, &scroll, palette, |_| {}, Some(probe.clone()));
+            let mut root = div()
+                .w(px(width))
+                .h(px(860.0))
+                .flex()
+                .flex_col()
+                .child(body)
+                .into_any_element();
+            root.prepaint_as_root(
+                point(px(0.0), px(0.0)),
+                size(
+                    AvailableSpace::Definite(px(width)),
+                    AvailableSpace::Definite(px(860.0)),
+                ),
+                window,
+                cx,
+            );
+            let map = probe.lock().expect("probe lock");
+            let card = *map
+                .get("setup-card-outer")
+                .ok_or_else(|| format!("{context}: missing setup-card-outer"))?;
+
+            for (chip_key, badge_key) in [
+                ("setup-row-0-meta-chip", "setup-row-0-badge"),
+                ("setup-row-1-meta-chip", "setup-row-1-badge"),
+            ] {
+                let chip = *map
+                    .get(chip_key)
+                    .ok_or_else(|| format!("{context}: missing {chip_key}"))?;
+                let badge = *map
+                    .get(badge_key)
+                    .ok_or_else(|| format!("{context}: missing {badge_key}"))?;
+                check_no_vertical_crush(chip_key, chip)?;
+                check_within(chip_key, chip, card)?;
+                if intersects(chip, badge) {
+                    return Err(format!("{context}: {chip_key} overlaps {badge_key}"));
+                }
+                check_short_version_chip_single_line(&context, chip_key, chip)?;
+            }
+
+            let footer_summary = *map
+                .get("setup-footer-summary")
+                .ok_or_else(|| format!("{context}: missing setup-footer-summary"))?;
+            let footer_actions = *map
+                .get("setup-footer-actions")
+                .ok_or_else(|| format!("{context}: missing setup-footer-actions"))?;
+            check_no_vertical_crush("setup-footer-summary", footer_summary)?;
+            check_no_vertical_crush("setup-footer-actions", footer_actions)?;
+            check_within("setup-footer-summary", footer_summary, card)?;
+            check_within("setup-footer-actions", footer_actions, card)?;
+            if intersects(footer_summary, footer_actions) {
+                return Err(format!("{context}: footer summary overlaps actions"));
+            }
+
+            let chip0 = map["setup-row-0-meta-chip"];
+            let chip1 = map["setup-row-1-meta-chip"];
+            let chip0_w: f32 = chip0.size.width.into();
+            let chip0_h: f32 = chip0.size.height.into();
+            let chip1_w: f32 = chip1.size.width.into();
+            let chip1_h: f32 = chip1.size.height.into();
+            println!(
+                "setup_unauth_version_layout {context}: chip0={chip0_w:.1}x{chip0_h:.1} chip1={chip1_w:.1}x{chip1_h:.1}"
+            );
+            checked += 1;
+        }
+    }
+    Ok(checked)
+}
+
 struct ProbeRoot;
 
 impl Render for ProbeRoot {
@@ -887,16 +1077,39 @@ impl Render for ProbeRoot {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let login_res = measure_provider_login_box(window, cx);
                     let setup_res = measure_setup_scene(window, cx);
-                    match (setup_res, login_res) {
-                        (Ok(s), Ok(l)) => Ok((s, l)),
-                        (Err(e1), Err(e2)) => Err(format!("setup={e1} | login={e2}")),
-                        (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
+                    let version_res = measure_unauthenticated_version_only(window, cx);
+                    let mut errors = Vec::new();
+                    let setup_checks = match setup_res {
+                        Ok(n) => n,
+                        Err(err) => {
+                            errors.push(format!("setup={err}"));
+                            0
+                        }
+                    };
+                    let login_checks = match login_res {
+                        Ok(n) => n,
+                        Err(err) => {
+                            errors.push(format!("login={err}"));
+                            0
+                        }
+                    };
+                    let version_checks = match version_res {
+                        Ok(n) => n,
+                        Err(err) => {
+                            errors.push(format!("unauth_version={err}"));
+                            0
+                        }
+                    };
+                    if errors.is_empty() {
+                        Ok((setup_checks, login_checks, version_checks))
+                    } else {
+                        Err(errors.join(" | "))
                     }
                 }));
                 match outcome {
-                    Ok(Ok((setup_checks, login_checks))) => {
+                    Ok(Ok((setup_checks, login_checks, version_checks))) => {
                         println!(
-                            "setup_onboarding_layout: passed ({setup_checks} setup + {login_checks} login-box CoreText/Taffy checks)"
+                            "setup_onboarding_layout: passed ({setup_checks} setup + {login_checks} login-box + {version_checks} unauth-version CoreText/Taffy checks)"
                         );
                         std::process::exit(0);
                     }
