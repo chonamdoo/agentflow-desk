@@ -90,6 +90,8 @@ import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
@@ -357,19 +359,23 @@ fun BriefingScreen(
         } else {
             null
         }
+        val hasConversation = state.messages.isNotEmpty() || state.pendingPrompt != null || state.isAwaitingReply
+        val showConnectionGuide = contentState == HomeContentState.Unpaired && !hasConversation &&
+            !estopActive && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
         HomeTopChrome(
             projectSlot = if (selectedProject == null) targetPicker else null,
             projectSelected = selectedProject != null,
             title = "AgentFlow",
-            statusPill = topStatusPill,
+            statusPill = topStatusPill.takeUnless { showConnectionGuide },
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
         )
 
-        val hasConversation = state.messages.isNotEmpty() || state.pendingPrompt != null || state.isAwaitingReply
         val showStarters = !hasConversation && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (hasConversation) {
+            if (showConnectionGuide) {
+                HomeConnectionGuide(onOpenPairing, onOpenBots)
+            } else if (hasConversation) {
                 HomeConversationStream(
                     sessionId = sessionId,
                     messages = state.messages,
@@ -461,6 +467,18 @@ fun BriefingScreen(
             HomeBriefingHelpers.mentionSuggestions(state.input, mentionable)
         } else {
             emptyList()
+        }
+        if (showConnectionGuide) {
+            Text(
+                text = if (state.input.isNotEmpty() || state.attachments.isNotEmpty()) {
+                    "연결 전에는 보낼 수 없어요. 기기를 연결하면 작성 중인 내용이 지워져요."
+                } else {
+                    "연결한 뒤에 보낼 수 있어요."
+                },
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u),
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg2,
+            )
         }
         UnifiedChatComposer(
             modifier = if (showStarters) {
@@ -668,11 +686,38 @@ fun BriefingScreen(
 }
 
 @Composable
+private fun HomeConnectionGuide(onOpenPairing: () -> Unit, onOpenBots: () -> Unit) {
+    val tokens = AgentFlowTokens.colors
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(AgentFlowSpacing.s4u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+    ) {
+        Text(
+            text = "작업할 Mac을 연결하세요",
+            modifier = Modifier.semantics { heading() },
+            style = MaterialTheme.typography.titleLarge,
+            color = tokens.fg,
+        )
+        Text(
+            text = "요청은 연결한 Mac에서 실행됩니다.",
+            modifier = Modifier.padding(bottom = AgentFlowSpacing.s3u),
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg2,
+        )
+        PrimaryActionButton("기기 연결", onOpenPairing, Modifier.fillMaxWidth())
+        SecondaryActionButton("내 봇과 그룹", onOpenBots, Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
 private fun HomeTopChrome(
     projectSlot: (@Composable () -> Unit)?,
     projectSelected: Boolean,
     title: String,
-    statusPill: HomeStatusPill,
+    statusPill: HomeStatusPill?,
     onOpenDrawer: () -> Unit,
     onClickStatusPill: () -> Unit,
     modifier: Modifier = Modifier,
@@ -706,10 +751,18 @@ private fun HomeTopChrome(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        FloatingConnectionStatusPill(
-            pill = statusPill,
-            onClick = onClickStatusPill,
-        )
+        if (statusPill == null) {
+            Text(
+                text = "연결 안 됨",
+                style = MaterialTheme.typography.labelLarge,
+                color = tokens.fg2,
+            )
+        } else {
+            FloatingConnectionStatusPill(
+                pill = statusPill,
+                onClick = onClickStatusPill,
+            )
+        }
     }
 }
 
