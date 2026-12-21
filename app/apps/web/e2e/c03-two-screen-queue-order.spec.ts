@@ -342,6 +342,38 @@ const MOBILE: BrowserContextOptions = {
 const composer = (page: Page) => page.getByLabel(/^(Message|메시지)$/);
 const stopButton = (page: Page) => page.getByRole("button", { name: /^(답변 멈추기|Stop)$/ });
 const replies = (page: Page) => page.getByText(/^reply q822-/).allTextContents();
+const queuedTray = (page: Page) => page.getByTestId("queued-messages");
+const queuedRows = (page: Page) => queuedTray(page).getByTestId("queued-message");
+
+async function expectQueuedRows(page: Page, expected: string[], timeout = 15_000) {
+  await expect(queuedTray(page)).toHaveCount(expected.length > 0 ? 1 : 0, { timeout });
+  await expect(queuedRows(page)).toHaveCount(expected.length, { timeout });
+  if (expected.length > 0) {
+    await expect(queuedRows(page).locator("p")).toHaveText(expected, { timeout });
+  }
+}
+
+async function expectOutsideTrayTexts(
+  page: Page,
+  markers: string[],
+  expected: string[],
+  timeout = 15_000,
+) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          (targets) =>
+            Array.from(document.querySelectorAll("body *"))
+              .filter((el) => !el.children.length && !el.closest('[data-testid="queued-messages"]'))
+              .map((el) => el.textContent?.trim() ?? "")
+              .filter((text) => text !== "" && targets.some((target) => text.includes(target))),
+          markers,
+        ),
+      { timeout },
+    )
+    .toEqual(expected);
+}
 
 async function pressSend(page: Page) {
   await expect(composer(page)).toBeEditable();
@@ -395,10 +427,18 @@ test("C03 #822 two screens on one session: a dropped stream sends nothing, each 
     await test.step("explicit sends from both screens queue once each, in send order", async () => {
       await pressSend(a.page);
       await expect.poll(() => a.sends.length).toBe(1);
-      await expect(b.page.getByText("q822-t1 from screen A")).toHaveCount(1, { timeout: 15_000 });
+      await expectQueuedRows(b.page, ["q822-t1 from screen A"]);
+      await expectOutsideTrayTexts(b.page, ["q822-t1 from screen A"], []);
       await submit(b.page, "q822-t2 from screen B");
       await expect.poll(() => b.sends.length).toBe(1);
-      await expect(a.page.getByText("q822-t2 from screen B")).toHaveCount(1, { timeout: 15_000 });
+      for (const screen of [a, b]) {
+        await expectQueuedRows(screen.page, ["q822-t1 from screen A", "q822-t2 from screen B"]);
+        await expectOutsideTrayTexts(
+          screen.page,
+          ["q822-t1 from screen A", "q822-t2 from screen B"],
+          [],
+        );
+      }
       await expect
         .poll(() => serverTurns(request, server, sessionId))
         .toEqual([
@@ -415,6 +455,12 @@ test("C03 #822 two screens on one session: a dropped stream sends nothing, each 
           .poll(() => replies(screen.page), { timeout: 30_000 })
           .toEqual(["reply q822-t0-hold", "reply q822-t1", "reply q822-t2"]);
         await expect(stopButton(screen.page)).toHaveCount(0, { timeout: 30_000 });
+        await expectQueuedRows(screen.page, []);
+        await expectOutsideTrayTexts(
+          screen.page,
+          ["q822-t1 from screen A", "q822-t2 from screen B"],
+          ["q822-t1 from screen A", "q822-t2 from screen B"],
+        );
       }
       expect(providerRuns(stub)).toEqual(["q822-t0-hold", "q822-t1", "q822-t2"]);
       await expect
