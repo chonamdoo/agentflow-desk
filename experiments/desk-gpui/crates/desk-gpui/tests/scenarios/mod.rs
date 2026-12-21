@@ -60,6 +60,9 @@ pub mod mention_bubble_layout;
 #[cfg(unix)]
 #[path = "../mobile_pairing_layout.rs"]
 pub mod mobile_pairing_layout;
+#[cfg(unix)]
+#[path = "../model_defaults_source_real_server_journey.rs"]
+pub mod model_defaults_source_real_server_journey;
 #[path = "../ops_workbench_layout.rs"]
 pub mod ops_workbench_layout;
 #[path = "../pane_layout_audit.rs"]

@@ -22,7 +22,10 @@ use gpui::{
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
-use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
+use crate::model_picker::{
+    EffortClampReason, ModelApplyScope, ModelAvailabilityStatus, ModelSelectionSource,
+    PickerModelOption, PickerProvider, clamp_effort_for_model_with_reason, effort_label_ko,
+};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius,
     space, status_pill, type_scale,
@@ -127,6 +130,37 @@ pub enum AfStartModelSource {
     None,
     WorkflowDefault,
     ManualOverride,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfStartResolvedModelPreview {
+    pub apply_scope: ModelApplyScope,
+    pub wire_provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub provider_source: ModelSelectionSource,
+    pub model_source: Option<ModelSelectionSource>,
+    pub effort_source: Option<ModelSelectionSource>,
+    pub effort_clamp: Option<EffortClampReason>,
+    pub availability: ModelAvailabilityStatus,
+    pub step_overrides: Vec<(String, String)>,
+    pub can_reset_to_default: bool,
+}
+
+impl AfStartResolvedModelPreview {
+    pub fn source_summary_ko(&self) -> String {
+        if self.availability.is_unverified_or_blocked() {
+            return self.availability.label_ko();
+        }
+        match (self.model_source, self.effort_source) {
+            (Some(ms), Some(es)) if ms != es => {
+                format!("모델: {} · 강도: {}", ms.label_ko(), es.label_ko())
+            }
+            (Some(ms), _) => ms.label_ko().to_string(),
+            (None, Some(es)) => format!("모델: 기본값 사용 · 강도: {}", es.label_ko()),
+            (None, None) => format!("{} · 기본값 사용", self.provider_source.label_ko()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -415,6 +449,160 @@ impl AfStartModalState {
         lookup_workflow_default(&self.workflow_defaults, &self.selected_selector)
             .map(|d| d.steps.len())
             .unwrap_or(0)
+    }
+
+    pub fn reset_to_workflow_default(&mut self) {
+        self.needs_reselection = false;
+        self.choice_revision += 1;
+        self.apply_workflow_default_for_selected();
+    }
+
+    pub fn resolve_execution_preview(&self) -> AfStartResolvedModelPreview {
+        let wire_provider = self.wire_provider();
+        let saved = lookup_workflow_default(&self.workflow_defaults, &self.selected_selector);
+        let provider_info = self
+            .picker_providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&wire_provider));
+        let explicit_accepted = !self.models_hidden_for(&wire_provider);
+        let listed_model = self
+            .selected_model
+            .as_deref()
+            .and_then(|id| self.listed_model_id(id));
+        let effective_model = if explicit_accepted {
+            listed_model.clone()
+        } else {
+            None
+        };
+        let effective_effort = if effective_model.is_some() {
+            self.selected_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && (self.effort_max_available() || *s != "max"))
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        let requested_workflow_effort = saved
+            .and_then(|d| d.effort.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effort_clamp = if self.model_source == AfStartModelSource::WorkflowDefault
+            && effective_model.is_some()
+            && let Some(req) = requested_workflow_effort
+        {
+            if !self.effort_max_available() && req == "max" {
+                match effective_effort.as_deref() {
+                    Some(res) => Some(EffortClampReason::UnsupportedTierClamped {
+                        requested: req.to_string(),
+                        resolved: res.to_string(),
+                    }),
+                    None => Some(EffortClampReason::ModelUnsupported {
+                        requested: req.to_string(),
+                    }),
+                }
+            } else {
+                provider_info.map(|p| {
+                    clamp_effort_for_model_with_reason(p, effective_model.as_deref(), Some(req))
+                        .reason
+                })
+            }
+        } else {
+            None
+        };
+        let availability = if !explicit_accepted {
+            ModelAvailabilityStatus::ExplicitModelNotApplied
+        } else if !self.manual_provider_available()
+            || self.disabled_providers.contains(&wire_provider)
+        {
+            ModelAvailabilityStatus::ProviderDisabled
+        } else if self.needs_reselection
+            || (self.selected_model.is_some() && listed_model.is_none())
+        {
+            let requested = self
+                .selected_model
+                .clone()
+                .or_else(|| saved.and_then(|d| d.model.clone()))
+                .unwrap_or_else(|| wire_provider.clone());
+            ModelAvailabilityStatus::UnsupportedModel { requested }
+        } else if provider_info
+            .is_some_and(|p| p.models.is_empty() && p.discovery_status.as_deref() == Some("failed"))
+        {
+            ModelAvailabilityStatus::DiscoveryFailed {
+                error: provider_info.and_then(|p| p.discovery_error.clone()),
+            }
+        } else if provider_info.is_some_and(|p| {
+            p.models.is_empty() && p.discovery_status.as_deref() == Some("pending")
+        }) {
+            ModelAvailabilityStatus::DiscoveryPending
+        } else if effective_model.is_none() {
+            ModelAvailabilityStatus::UseProviderDefault
+        } else {
+            ModelAvailabilityStatus::Ready
+        };
+        let provider_source = match self.model_source {
+            AfStartModelSource::ManualOverride => ModelSelectionSource::RunManualOverride,
+            AfStartModelSource::WorkflowDefault => ModelSelectionSource::WorkflowDefault,
+            AfStartModelSource::None => ModelSelectionSource::ProviderDefault,
+        };
+        let model_source = if effective_model.is_some() {
+            Some(provider_source)
+        } else {
+            None
+        };
+        let effort_source = if effective_effort.is_some() {
+            Some(provider_source)
+        } else {
+            None
+        };
+        let mut step_overrides: Vec<(String, String)> = saved
+            .map(|def| {
+                let mut rows: Vec<(String, String)> = def
+                    .steps
+                    .iter()
+                    .map(|(step_id, ov)| {
+                        let mut parts = Vec::new();
+                        if let Some(p) = ov.provider.as_deref().filter(|s| !s.trim().is_empty()) {
+                            parts.push(af_provider_display_name(
+                                &self.registry,
+                                p,
+                                &self.picker_providers,
+                            ));
+                        }
+                        if let Some(m) = ov.model.as_deref().filter(|s| !s.trim().is_empty()) {
+                            parts.push(m.to_string());
+                        }
+                        if let Some(e) = ov.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+                            parts.push(effort_label_ko(e));
+                        }
+                        let desc = if parts.is_empty() {
+                            "기본값 사용".to_string()
+                        } else {
+                            parts.join(" · ")
+                        };
+                        (step_id.clone(), desc)
+                    })
+                    .collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                rows
+            })
+            .unwrap_or_default();
+        if !self.stage_models_available() {
+            step_overrides.clear();
+        }
+        AfStartResolvedModelPreview {
+            apply_scope: ModelApplyScope::ThisRun,
+            wire_provider,
+            model: effective_model,
+            effort: effective_effort,
+            provider_source,
+            model_source,
+            effort_source,
+            effort_clamp,
+            availability,
+            step_overrides,
+            can_reset_to_default: self.model_source == AfStartModelSource::ManualOverride,
+        }
     }
 
     pub fn available_models(&self) -> Vec<PickerModelOption> {
@@ -1710,6 +1898,7 @@ impl Render for AfStartTaskModal {
             );
         }
 
+        let preview = self.state.resolve_execution_preview();
         let step_override_count = if stage_models_available {
             self.state.selected_workflow_step_override_count()
         } else {
@@ -1729,18 +1918,39 @@ impl Render for AfStartTaskModal {
                     StatusTone::Running,
                 ));
             }
-            match self.state.model_source {
-                AfStartModelSource::WorkflowDefault => {
-                    badges_row = badges_row.child(div().id("af-start-model-source-badge").child(
-                        status_pill(palette, "•", "흐름 기본값 적용됨", StatusTone::Done),
-                    ));
+            if preview.availability.is_unverified_or_blocked() {
+                badges_row = badges_row.child(div().id("af-start-model-source-badge").child(
+                    status_pill(
+                        palette,
+                        "!",
+                        preview.availability.label_ko(),
+                        StatusTone::Needs,
+                    ),
+                ));
+            } else {
+                match self.state.model_source {
+                    AfStartModelSource::WorkflowDefault => {
+                        badges_row = badges_row.child(
+                            div().id("af-start-model-source-badge").child(status_pill(
+                                palette,
+                                "•",
+                                "흐름 기본값 적용됨",
+                                StatusTone::Done,
+                            )),
+                        );
+                    }
+                    AfStartModelSource::ManualOverride => {
+                        badges_row = badges_row.child(
+                            div().id("af-start-model-source-badge").child(status_pill(
+                                palette,
+                                "•",
+                                "이 실행에서 직접 변경됨",
+                                StatusTone::Needs,
+                            )),
+                        );
+                    }
+                    AfStartModelSource::None => {}
                 }
-                AfStartModelSource::ManualOverride => {
-                    badges_row = badges_row.child(div().id("af-start-model-source-badge").child(
-                        status_pill(palette, "•", "이 실행에서 직접 변경됨", StatusTone::Needs),
-                    ));
-                }
-                AfStartModelSource::None => {}
             }
         }
 
@@ -1754,6 +1964,90 @@ impl Render for AfStartTaskModal {
             )
             .child(badges_row);
 
+        let clamp_note = preview.effort_clamp.as_ref().and_then(|c| c.summary_ko());
+        let mut preview_strip = div()
+            .id("af-start-model-preview-strip")
+            .tab_index(0)
+            .w_full()
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .min_w(px(dim::legacy::D180))
+                            .flex_1()
+                            .text_size(px(type_scale::legacy::T10_5))
+                            .text_color(rgb(palette.fg2))
+                            .child(format!(
+                                "적용 범위: {} · 출처: {}",
+                                preview.apply_scope.label_ko(),
+                                preview.source_summary_ko()
+                            )),
+                    )
+                    .when(preview.can_reset_to_default, |row| {
+                        row.child(
+                            div()
+                                .id("af-start-reset-default-btn")
+                                .tab_index(0)
+                                .flex_shrink_0()
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.reset_to_workflow_default();
+                                    cx.notify();
+                                }))
+                                .child("기본값으로 복귀"),
+                        )
+                    }),
+            );
+        if let Some(note) = clamp_note {
+            preview_strip = preview_strip.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_color(rgb(palette.needs))
+                    .child(note),
+            );
+        }
+        if !preview.step_overrides.is_empty() {
+            let step_line = preview
+                .step_overrides
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            preview_strip = preview_strip.child(
+                div()
+                    .id("af-start-step-overrides-summary")
+                    .w_full()
+                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("단계 예외: {step_line}")),
+            );
+        }
+
         body_col = body_col.child(
             div()
                 .w_full()
@@ -1762,7 +2056,8 @@ impl Render for AfStartTaskModal {
                 .flex_col()
                 .gap(px(space::legacy::PX5))
                 .child(provider_header)
-                .child(provider_row),
+                .child(provider_row)
+                .child(preview_strip),
         );
 
         let available_models = self.state.available_models();

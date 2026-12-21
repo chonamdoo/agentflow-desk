@@ -191,8 +191,9 @@ use crate::media_preview::{
 };
 use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView, RevokeDeviceUpdate};
 use crate::model_picker::{
-    ModelSelection, PickerProvider, clamp_effort_for_model, parse_picker_providers_with_registry,
-    resolve_selected_model,
+    ModelApplyScope, ModelAvailabilityStatus, ModelSelection, ModelSelectionSource, PickerProvider,
+    ResolvedModelSelection, clamp_effort_for_model, clamp_effort_for_model_with_reason,
+    effort_label_ko, parse_picker_providers_with_registry, resolve_selected_model,
 };
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, NewSessionSubmit, ProjectOption,
@@ -215,8 +216,8 @@ use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste, SettingsTab};
 use crate::setup_view::{
-    SetupAction, SetupViewState, open_command_in_external_terminal, render_setup_body,
-    should_auto_enter_setup,
+    SetupAction, SetupRoleModelPreview, SetupViewState, open_command_in_external_terminal,
+    render_setup_body, should_auto_enter_setup,
 };
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
@@ -2270,52 +2271,197 @@ fn studios_think_entry_visible() -> bool {
     false
 }
 
+pub(crate) fn classify_provider_availability(
+    provider_info: Option<&PickerProvider>,
+    is_disabled: bool,
+    model: Option<&str>,
+    catalog_loaded: bool,
+) -> ModelAvailabilityStatus {
+    if is_disabled {
+        return ModelAvailabilityStatus::ProviderDisabled;
+    }
+    let Some(p) = provider_info else {
+        return if catalog_loaded {
+            ModelAvailabilityStatus::ProviderDisabled
+        } else {
+            ModelAvailabilityStatus::DiscoveryPending
+        };
+    };
+    let explicit = model.map(str::trim).filter(|s| !s.is_empty());
+    if p.models.is_empty() {
+        return match p.discovery_status.as_deref() {
+            Some("failed") => ModelAvailabilityStatus::DiscoveryFailed {
+                error: p.discovery_error.clone(),
+            },
+            Some("pending") => ModelAvailabilityStatus::DiscoveryPending,
+            _ if explicit.is_some() => ModelAvailabilityStatus::Ready,
+            _ => ModelAvailabilityStatus::UseProviderDefault,
+        };
+    }
+    if let Some(m) = explicit {
+        if resolve_selected_model(p, Some(m)).is_none() {
+            return ModelAvailabilityStatus::UnsupportedModel {
+                requested: m.to_string(),
+            };
+        }
+        return ModelAvailabilityStatus::Ready;
+    }
+    ModelAvailabilityStatus::UseProviderDefault
+}
+
 pub(crate) fn resolve_active_session_selection(
     registry: &desk_protocol::ProviderRegistry,
     meta: &SessionModelMeta,
     picker_providers: &[PickerProvider],
     role_def: Option<&ModelSelection>,
 ) -> Option<ModelSelection> {
-    let raw_provider = if !meta.provider.trim().is_empty() {
-        meta.provider.as_str()
-    } else if let Some(def) = role_def {
-        def.provider.as_str()
+    let role_resolved = role_def.map(|sel| ResolvedModelSelection {
+        selection: Some(sel.clone()),
+        apply_scope: ModelApplyScope::RoleDefault("orchestrator"),
+        provider_source: Some(ModelSelectionSource::RoleDefault),
+        model_source: sel.model.as_ref().map(|_| ModelSelectionSource::RoleDefault),
+        effort_source: sel
+            .effort
+            .as_ref()
+            .map(|_| ModelSelectionSource::RoleDefault),
+        effort_clamp: None,
+        availability: ModelAvailabilityStatus::Ready,
+        observed_model: None,
+    });
+    resolve_active_session_selection_with_source(
+        registry,
+        meta,
+        picker_providers,
+        role_resolved.as_ref(),
+        false,
+        true,
+        None,
+    )
+    .selection
+}
+
+pub(crate) fn resolve_active_session_selection_with_source(
+    registry: &desk_protocol::ProviderRegistry,
+    meta: &SessionModelMeta,
+    picker_providers: &[PickerProvider],
+    role_def: Option<&ResolvedModelSelection>,
+    provider_disabled: bool,
+    catalog_loaded: bool,
+    observed_model: Option<String>,
+) -> ResolvedModelSelection {
+    let role_sel = role_def.and_then(|r| r.selection.as_ref());
+    let (raw_provider, provider_source) = if !meta.provider.trim().is_empty() {
+        (meta.provider.as_str(), Some(ModelSelectionSource::Session))
+    } else if let Some(def) = role_sel {
+        (
+            def.provider.as_str(),
+            role_def
+                .and_then(|r| r.provider_source)
+                .or(Some(ModelSelectionSource::RoleDefault)),
+        )
     } else {
-        return None;
+        return ResolvedModelSelection {
+            selection: None,
+            apply_scope: ModelApplyScope::CurrentSession,
+            provider_source: None,
+            model_source: None,
+            effort_source: None,
+            effort_clamp: None,
+            availability: ModelAvailabilityStatus::UseProviderDefault,
+            observed_model,
+        };
     };
     let provider = normalize_session_provider_id(registry, raw_provider);
     if provider.is_empty() {
-        return None;
+        return ResolvedModelSelection {
+            selection: None,
+            apply_scope: ModelApplyScope::CurrentSession,
+            provider_source: None,
+            model_source: None,
+            effort_source: None,
+            effort_clamp: None,
+            availability: ModelAvailabilityStatus::UseProviderDefault,
+            observed_model,
+        };
     }
     let provider_info = picker_providers
         .iter()
         .find(|p| normalize_session_provider_id(registry, &p.id).eq_ignore_ascii_case(&provider));
-    let role_matches = role_def.filter(|d| {
-        normalize_session_provider_id(registry, &d.provider).eq_ignore_ascii_case(&provider)
+    let role_matches = role_def.filter(|r| {
+        r.selection.as_ref().is_some_and(|d| {
+            normalize_session_provider_id(registry, &d.provider).eq_ignore_ascii_case(&provider)
+        })
     });
-    let model = meta
-        .model
-        .clone()
+    let (model, model_source) = if let Some(m) = meta.model.clone().filter(|s| !s.trim().is_empty())
+    {
+        (Some(m), Some(ModelSelectionSource::Session))
+    } else if let Some(m) = role_matches
+        .and_then(|r| r.selection.as_ref()?.model.clone())
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| role_matches.and_then(|d| d.model.clone()))
-        .or_else(|| {
-            provider_info
-                .and_then(|p| resolve_selected_model(p, None))
-                .map(|m| m.id.clone())
-        });
-    let req_effort = meta
-        .effort
-        .as_deref()
-        .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
-    let effort = match provider_info {
-        Some(p) => clamp_effort_for_model(p, model.as_deref(), req_effort),
-        None => meta.effort.clone(),
+    {
+        (
+            Some(m),
+            role_matches
+                .and_then(|r| r.model_source)
+                .or(Some(ModelSelectionSource::RoleDefault)),
+        )
+    } else if let Some(m) = provider_info
+        .and_then(|p| resolve_selected_model(p, None))
+        .map(|m| m.id.clone())
+    {
+        (Some(m), Some(ModelSelectionSource::ProviderDefault))
+    } else {
+        (None, None)
     };
-    Some(ModelSelection {
-        provider: provider_info.map(|p| p.id.clone()).unwrap_or(provider),
-        model,
-        effort,
-    })
+    let meta_effort = meta.effort.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let role_effort = role_matches
+        .and_then(|r| r.selection.as_ref()?.effort.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (req_effort, req_effort_source) = if meta_effort.is_some() {
+        (meta_effort, Some(ModelSelectionSource::Session))
+    } else if role_effort.is_some() {
+        (
+            role_effort,
+            role_matches
+                .and_then(|r| r.effort_source)
+                .or(Some(ModelSelectionSource::RoleDefault)),
+        )
+    } else {
+        (None, None)
+    };
+    let (effort, effort_clamp) = match provider_info {
+        Some(p) => {
+            let clamped = clamp_effort_for_model_with_reason(p, model.as_deref(), req_effort);
+            (clamped.value, Some(clamped.reason))
+        }
+        None => (meta.effort.clone(), None),
+    };
+    let effort_source = req_effort_source.or_else(|| {
+        effort
+            .as_ref()
+            .map(|_| ModelSelectionSource::ProviderDefault)
+    });
+    let availability = classify_provider_availability(
+        provider_info,
+        provider_disabled,
+        model.as_deref(),
+        catalog_loaded,
+    );
+    ResolvedModelSelection {
+        selection: Some(ModelSelection {
+            provider: provider_info.map(|p| p.id.clone()).unwrap_or(provider),
+            model,
+            effort,
+        }),
+        apply_scope: ModelApplyScope::CurrentSession,
+        provider_source,
+        model_source,
+        effort_source,
+        effort_clamp,
+        availability,
+        observed_model,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2426,6 +2572,7 @@ pub struct DeskApp {
     session_slot: Arc<Mutex<Option<String>>>,
     draft_project_slot: Arc<Mutex<Option<String>>>,
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
+    draft_home_model: Arc<Mutex<Option<ModelSelection>>>,
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
     pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
@@ -3322,6 +3469,7 @@ impl DeskApp {
         let schedule_default_bot_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_model_slot: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
+        let draft_home_model: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
         let draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>> = Arc::new(Mutex::new(None));
@@ -3511,6 +3659,7 @@ impl DeskApp {
         let provider_accounts_for_model = provider_accounts_slot.clone();
         let provider_registry_for_model = provider_registry_slot.clone();
         let draft_model_for_change = draft_model_slot.clone();
+        let draft_home_model_for_change = draft_home_model.clone();
         let draft_models_by_project_for_change = draft_models_by_project.clone();
         let draft_project_for_change = draft_project_slot.clone();
         let session_providers_for_change = session_providers_slot.clone();
@@ -3820,6 +3969,9 @@ impl DeskApp {
                             .expect("draft_models_by_project")
                             .insert(pid, selection);
                     } else {
+                        *draft_home_model_for_change
+                            .lock()
+                            .expect("draft_home_model") = Some(selection.clone());
                         backend_for_model.update_role_provider_defaults(
                             "orchestrator",
                             selection.provider,
@@ -3877,6 +4029,32 @@ impl DeskApp {
             |this, _, request: &thread_pane::InspectWorkflow, cx| {
                 if request.0 == this.active_session_id && this.is_workflow_chat() {
                     this.inspect_workflow(cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &thread_pane,
+            |this, _, _: &thread_pane::ModelPickerSelectionUpdated, cx| {
+                this.sync_thread_model_picker(cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &thread_pane,
+            |this, _, _: &thread_pane::ModelPickerResetToDefault, cx| {
+                if this.active_session_id.is_none() {
+                    if this.center_mode == CenterMode::Project
+                        && let Some(pid) = this.active_project_id.as_deref()
+                    {
+                        this.draft_models_by_project
+                            .lock()
+                            .expect("draft_models_by_project")
+                            .remove(pid);
+                    } else {
+                        *this.draft_home_model.lock().expect("draft_home_model") = None;
+                    }
+                    this.sync_thread_model_picker(cx);
                 }
             },
         )
@@ -5254,6 +5432,7 @@ impl DeskApp {
             session_slot: session_slot.clone(),
             draft_project_slot,
             draft_model_slot,
+            draft_home_model,
             draft_models_by_project,
             pending_start_submit,
             pending_session_model_patches,
@@ -6211,6 +6390,19 @@ impl DeskApp {
     }
 
     fn resolve_role_default(&self, role: &str) -> Option<ModelSelection> {
+        self.resolve_role_default_with_source(role).selection
+    }
+
+    fn resolve_role_default_with_source(&self, role: &str) -> ResolvedModelSelection {
+        let enabled_providers = self.enabled_picker_providers();
+        self.resolve_role_default_with_source_for_providers(role, &enabled_providers)
+    }
+
+    fn resolve_role_default_with_source_for_providers(
+        &self,
+        role: &str,
+        enabled_providers: &[PickerProvider],
+    ) -> ResolvedModelSelection {
         let key = if role == "pm" {
             "pm"
         } else if role == "agent" {
@@ -6218,47 +6410,219 @@ impl DeskApp {
         } else {
             "orchestrator"
         };
-        let enabled_providers = self.enabled_picker_providers();
+        let apply_scope = ModelApplyScope::RoleDefault(key);
         let entry = self.settings_providers.get(key);
-        let provider = entry
+        let configured_provider = entry
             .and_then(|v| v.get("provider"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .map(ToOwned::to_owned);
+        let (provider, provider_source) = if let Some(cp) = configured_provider
+            .as_deref()
             .filter(|s| !self.is_provider_disabled(s))
-            .map(ToOwned::to_owned)
-            .or_else(|| enabled_providers.first().map(|p| p.id.clone()))?;
-        let model = entry
+            .filter(|s| {
+                enabled_providers.is_empty() || enabled_providers.iter().any(|p| p.id == *s)
+            }) {
+            (cp.to_string(), Some(ModelSelectionSource::RoleDefault))
+        } else if let Some(first) = enabled_providers.first() {
+            (
+                first.id.clone(),
+                Some(ModelSelectionSource::ProviderDefault),
+            )
+        } else {
+            let availability = if configured_provider
+                .as_deref()
+                .is_some_and(|s| self.is_provider_disabled(s))
+            {
+                ModelAvailabilityStatus::ProviderDisabled
+            } else {
+                ModelAvailabilityStatus::UseProviderDefault
+            };
+            return ResolvedModelSelection {
+                selection: None,
+                apply_scope,
+                provider_source: None,
+                model_source: None,
+                effort_source: None,
+                effort_clamp: None,
+                availability,
+                observed_model: None,
+            };
+        };
+        let configured_model = entry
             .and_then(|v| v.get("model"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let effort = entry
+        let configured_effort = entry
             .and_then(|v| v.get("effort"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let provider_info = enabled_providers.iter().find(|p| p.id == provider);
-        let resolved_model = model.or_else(|| {
-            provider_info
-                .and_then(|p| resolve_selected_model(p, None))
-                .map(|m| m.id.clone())
-        });
-        let resolved_effort = provider_info
-            .and_then(|p| clamp_effort_for_model(p, resolved_model.as_deref(), effort.as_deref()));
-        Some(ModelSelection {
-            provider,
-            model: resolved_model,
-            effort: resolved_effort,
-        })
+        let (resolved_model, model_source) = if let Some(m) = configured_model {
+            (Some(m), Some(ModelSelectionSource::RoleDefault))
+        } else if let Some(m) = provider_info
+            .and_then(|p| resolve_selected_model(p, None))
+            .map(|m| m.id.clone())
+        {
+            (Some(m), Some(ModelSelectionSource::ProviderDefault))
+        } else {
+            (None, None)
+        };
+        let (resolved_effort, effort_clamp, effort_source) = match provider_info {
+            Some(p) => {
+                let clamped = clamp_effort_for_model_with_reason(
+                    p,
+                    resolved_model.as_deref(),
+                    configured_effort.as_deref(),
+                );
+                let src = if configured_effort.is_some() {
+                    Some(ModelSelectionSource::RoleDefault)
+                } else if clamped.value.is_some() {
+                    Some(ModelSelectionSource::ProviderDefault)
+                } else {
+                    None
+                };
+                (clamped.value, Some(clamped.reason), src)
+            }
+            None => (None, None, None),
+        };
+        let availability = classify_provider_availability(
+            provider_info,
+            self.is_provider_disabled(&provider),
+            resolved_model.as_deref(),
+            self.picker_catalog_loaded,
+        );
+        ResolvedModelSelection {
+            selection: Some(ModelSelection {
+                provider,
+                model: resolved_model,
+                effort: resolved_effort,
+            }),
+            apply_scope,
+            provider_source,
+            model_source,
+            effort_source,
+            effort_clamp,
+            availability,
+            observed_model: None,
+        }
+    }
+
+    fn sync_setup_model_preview(&mut self) {
+        let Some(status) = self.setup_state.status.as_ref() else {
+            self.setup_state.ready_provider_names.clear();
+            self.setup_state.role_model_previews.clear();
+            return;
+        };
+        let enabled_providers = self.enabled_picker_providers();
+        let mut ready_ids = Vec::new();
+        let mut ready_names = Vec::new();
+        for check in &status.checks {
+            if check.is_provider_ready() && !self.is_provider_disabled(&check.id) {
+                let norm = self.provider_registry.normalize_or_raw(&check.id);
+                if !ready_ids.iter().any(|id: &String| id.eq_ignore_ascii_case(&norm)) {
+                    ready_ids.push(norm.clone());
+                    let display = if !check.label.trim().is_empty() {
+                        check.label.trim().to_string()
+                    } else {
+                        self.provider_registry.display_name(&norm)
+                    };
+                    ready_names.push(display);
+                }
+            }
+        }
+        self.setup_state.ready_provider_names = ready_names;
+        if ready_ids.is_empty() {
+            self.setup_state.role_model_previews.clear();
+            return;
+        }
+        let mut ready_picker_providers: Vec<PickerProvider> = enabled_providers
+            .into_iter()
+            .filter(|p| ready_ids.iter().any(|id| id.eq_ignore_ascii_case(&p.id)))
+            .collect();
+        for id in &ready_ids {
+            if !ready_picker_providers
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case(id))
+            {
+                ready_picker_providers.push(PickerProvider {
+                    id: id.clone(),
+                    display_name: self.provider_registry.display_name(id),
+                    supports_effort: self
+                        .provider_registry
+                        .resolve(id)
+                        .is_some_and(|d| d.capabilities.reasoning_effort),
+                    discovery_status: None,
+                    discovery_error: None,
+                    models: Vec::new(),
+                });
+            }
+        }
+        let roles = [
+            ("orchestrator", "홈 대화"),
+            ("pm", "프로젝트 PM"),
+            ("agent", "코딩 에이전트"),
+        ];
+        let mut previews = Vec::with_capacity(roles.len());
+        for (role_key, role_label) in roles {
+            let resolved = self
+                .resolve_role_default_with_source_for_providers(role_key, &ready_picker_providers);
+            let value_summary = if resolved.availability.is_unverified_or_blocked() {
+                resolved.availability.label_ko()
+            } else if let Some(sel) = resolved.selection.as_ref() {
+                let p_info = ready_picker_providers.iter().find(|p| p.id == sel.provider);
+                let prov_name = p_info
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(|| self.provider_registry.display_name(&sel.provider));
+                let model_name = sel
+                    .model
+                    .as_deref()
+                    .and_then(|m| {
+                        p_info
+                            .and_then(|p| resolve_selected_model(p, Some(m)))
+                            .map(|opt| opt.label.clone())
+                            .or_else(|| Some(m.to_string()))
+                    })
+                    .unwrap_or_else(|| "기본값 사용".to_string());
+                match sel.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(eff) => format!("{prov_name} · {model_name} · {}", effort_label_ko(eff)),
+                    None => format!("{prov_name} · {model_name}"),
+                }
+            } else {
+                "기본값 사용".to_string()
+            };
+            let source_summary = resolved.source_summary_ko();
+            let clamp_note = resolved.effort_clamp.as_ref().and_then(|c| c.summary_ko());
+            previews.push(SetupRoleModelPreview {
+                role_key,
+                role_label,
+                resolved,
+                value_summary,
+                source_summary,
+                clamp_note,
+            });
+        }
+        self.setup_state.role_model_previews = previews;
     }
 
     fn sync_thread_model_picker(&mut self, cx: &mut Context<Self>) {
         let enabled_providers = self.enabled_picker_providers();
         let is_active_session = self.active_session_id.is_some();
-        let selection = if let Some(sid) = self.active_session_id.as_deref() {
+        let resolved = if let Some(sid) = self.active_session_id.as_deref() {
+            let observed_model = self
+                .status_bar_session_usage_cache
+                .get(sid)
+                .and_then(|u| u.context_usage.as_ref())
+                .filter(|c| c.usage_status == "observed")
+                .and_then(|c| c.model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             if let Some(pending) = self
                 .pending_session_model_patches
                 .lock()
@@ -6266,17 +6630,70 @@ impl DeskApp {
                 .get(sid)
                 .map(|(_, sel)| sel.clone())
             {
-                Some(pending)
+                let disabled = self.is_provider_disabled(&pending.provider);
+                let p_info = enabled_providers.iter().find(|p| p.id == pending.provider);
+                let effort_clamp = p_info.map(|p| {
+                    clamp_effort_for_model_with_reason(
+                        p,
+                        pending.model.as_deref(),
+                        pending.effort.as_deref(),
+                    )
+                    .reason
+                });
+                let availability = classify_provider_availability(
+                    p_info,
+                    disabled,
+                    pending.model.as_deref(),
+                    self.picker_catalog_loaded,
+                );
+                ResolvedModelSelection {
+                    provider_source: Some(ModelSelectionSource::Session),
+                    model_source: pending
+                        .model
+                        .as_ref()
+                        .map(|_| ModelSelectionSource::Session),
+                    effort_source: pending
+                        .effort
+                        .as_ref()
+                        .map(|_| ModelSelectionSource::Session),
+                    effort_clamp,
+                    availability,
+                    apply_scope: ModelApplyScope::CurrentSession,
+                    observed_model,
+                    selection: Some(pending),
+                }
             } else if let Some(meta) = self.sessions_meta.get(sid) {
-                let role_def = self.resolve_role_default(&meta.role);
-                resolve_active_session_selection(
+                let role_def = self.resolve_role_default_with_source(&meta.role);
+                let prov_id = if !meta.provider.trim().is_empty() {
+                    normalize_session_provider_id(&self.provider_registry, &meta.provider)
+                } else {
+                    role_def
+                        .selection
+                        .as_ref()
+                        .map(|s| s.provider.clone())
+                        .unwrap_or_default()
+                };
+                let disabled = !prov_id.is_empty() && self.is_provider_disabled(&prov_id);
+                resolve_active_session_selection_with_source(
                     &self.provider_registry,
                     meta,
                     &self.picker_providers,
-                    role_def.as_ref(),
+                    Some(&role_def),
+                    disabled,
+                    self.picker_catalog_loaded,
+                    observed_model,
                 )
             } else {
-                None
+                ResolvedModelSelection {
+                    selection: None,
+                    apply_scope: ModelApplyScope::CurrentSession,
+                    provider_source: None,
+                    model_source: None,
+                    effort_source: None,
+                    effort_clamp: None,
+                    availability: ModelAvailabilityStatus::UseProviderDefault,
+                    observed_model,
+                }
             }
         } else if self.center_mode == CenterMode::Project
             && let Some(pid) = self.active_project_id.as_deref()
@@ -6289,44 +6706,218 @@ impl DeskApp {
                 .get(pid)
                 .cloned();
             if let Some(saved) = saved_project_draft {
-                Some(saved)
+                let disabled = self.is_provider_disabled(&saved.provider);
+                let p_info = enabled_providers.iter().find(|p| p.id == saved.provider);
+                let effort_clamp = p_info.map(|p| {
+                    clamp_effort_for_model_with_reason(
+                        p,
+                        saved.model.as_deref(),
+                        saved.effort.as_deref(),
+                    )
+                    .reason
+                });
+                let availability = classify_provider_availability(
+                    p_info,
+                    disabled,
+                    saved.model.as_deref(),
+                    self.picker_catalog_loaded,
+                );
+                ResolvedModelSelection {
+                    provider_source: Some(ModelSelectionSource::SavedDraft),
+                    model_source: saved
+                        .model
+                        .as_ref()
+                        .map(|_| ModelSelectionSource::SavedDraft),
+                    effort_source: saved
+                        .effort
+                        .as_ref()
+                        .map(|_| ModelSelectionSource::SavedDraft),
+                    effort_clamp,
+                    availability,
+                    apply_scope: ModelApplyScope::ProjectDraft,
+                    observed_model: None,
+                    selection: Some(saved),
+                }
             } else {
-                let role_def = self.resolve_role_default("pm");
+                let role_def = self.resolve_role_default_with_source("pm");
                 let proj_def = self.project_defaults.get(pid);
-                let provider = proj_def
-                    .and_then(|d| d.provider.clone())
-                    .filter(|p| !self.is_provider_disabled(p))
-                    .or_else(|| role_def.as_ref().map(|d| d.provider.clone()))
-                    .or_else(|| enabled_providers.first().map(|p| p.id.clone()));
-                provider.map(|prov| {
+                let proj_provider_raw = proj_def.and_then(|d| d.provider.clone());
+                let proj_provider_enabled = proj_provider_raw
+                    .clone()
+                    .filter(|p| !self.is_provider_disabled(p));
+                let (provider, provider_source) = if let Some(p) = proj_provider_enabled {
+                    (Some(p), Some(ModelSelectionSource::ProjectDefault))
+                } else if let Some(rs) = role_def.selection.as_ref() {
+                    (
+                        Some(rs.provider.clone()),
+                        role_def
+                            .provider_source
+                            .or(Some(ModelSelectionSource::RoleDefault)),
+                    )
+                } else if let Some(first) = enabled_providers.first() {
+                    (
+                        Some(first.id.clone()),
+                        Some(ModelSelectionSource::ProviderDefault),
+                    )
+                } else {
+                    (None, None)
+                };
+                if let Some(prov) = provider {
                     let provider_info = enabled_providers.iter().find(|p| p.id == prov);
-                    let role_matches = role_def.as_ref().filter(|d| d.provider == prov);
-                    let model = proj_def
+                    let role_matches = role_def
+                        .selection
+                        .as_ref()
+                        .is_some_and(|d| d.provider == prov)
+                        .then_some(&role_def);
+                    let (model, model_source) = if let Some(m) = proj_def
                         .and_then(|d| d.model.clone())
-                        .or_else(|| role_matches.and_then(|d| d.model.clone()))
-                        .or_else(|| {
-                            provider_info
-                                .and_then(|p| resolve_selected_model(p, None))
-                                .map(|m| m.id.clone())
-                        });
-                    let req_effort = proj_def
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        (Some(m), Some(ModelSelectionSource::ProjectDefault))
+                    } else if let Some(m) = role_matches
+                        .and_then(|r| r.selection.as_ref()?.model.clone())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        (
+                            Some(m),
+                            role_matches
+                                .and_then(|r| r.model_source)
+                                .or(Some(ModelSelectionSource::RoleDefault)),
+                        )
+                    } else if let Some(m) = provider_info
+                        .and_then(|p| resolve_selected_model(p, None))
+                        .map(|m| m.id.clone())
+                    {
+                        (Some(m), Some(ModelSelectionSource::ProviderDefault))
+                    } else {
+                        (None, None)
+                    };
+                    let proj_eff = proj_def
                         .and_then(|d| d.effort.as_deref())
-                        .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
-                    let effort = provider_info
-                        .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort));
-                    ModelSelection {
-                        provider: prov,
-                        model,
-                        effort,
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let role_eff = role_matches
+                        .and_then(|r| r.selection.as_ref()?.effort.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let (req_effort, req_effort_source) = if proj_eff.is_some() {
+                        (proj_eff, Some(ModelSelectionSource::ProjectDefault))
+                    } else if role_eff.is_some() {
+                        (
+                            role_eff,
+                            role_matches
+                                .and_then(|r| r.effort_source)
+                                .or(Some(ModelSelectionSource::RoleDefault)),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    let (effort, effort_clamp, effort_source) = match provider_info {
+                        Some(p) => {
+                            let clamped = clamp_effort_for_model_with_reason(
+                                p,
+                                model.as_deref(),
+                                req_effort,
+                            );
+                            let src = req_effort_source.or_else(|| {
+                                clamped
+                                    .value
+                                    .as_ref()
+                                    .map(|_| ModelSelectionSource::ProviderDefault)
+                            });
+                            (clamped.value, Some(clamped.reason), src)
+                        }
+                        None => (None, None, req_effort_source),
+                    };
+                    let availability = classify_provider_availability(
+                        provider_info,
+                        self.is_provider_disabled(&prov),
+                        model.as_deref(),
+                        self.picker_catalog_loaded,
+                    );
+                    ResolvedModelSelection {
+                        selection: Some(ModelSelection {
+                            provider: prov,
+                            model,
+                            effort,
+                        }),
+                        apply_scope: ModelApplyScope::ProjectDraft,
+                        provider_source,
+                        model_source,
+                        effort_source,
+                        effort_clamp,
+                        availability,
+                        observed_model: None,
                     }
-                })
+                } else {
+                    let availability = if proj_provider_raw
+                        .as_deref()
+                        .is_some_and(|p| self.is_provider_disabled(p))
+                    {
+                        ModelAvailabilityStatus::ProviderDisabled
+                    } else {
+                        ModelAvailabilityStatus::UseProviderDefault
+                    };
+                    ResolvedModelSelection {
+                        selection: None,
+                        apply_scope: ModelApplyScope::ProjectDraft,
+                        provider_source: None,
+                        model_source: None,
+                        effort_source: None,
+                        effort_clamp: None,
+                        availability,
+                        observed_model: None,
+                    }
+                }
             }
         } else {
             *self.draft_project_slot.lock().expect("draft_project") = None;
-            let saved_home_draft = self.draft_model_slot.lock().expect("draft_model").clone();
-            saved_home_draft.or_else(|| self.resolve_role_default("orchestrator"))
+            let saved_home_draft = self
+                .draft_home_model
+                .lock()
+                .expect("draft_home_model")
+                .clone();
+            if let Some(saved) = saved_home_draft {
+                let disabled = self.is_provider_disabled(&saved.provider);
+                let p_info = enabled_providers.iter().find(|p| p.id == saved.provider);
+                let effort_clamp = p_info.map(|p| {
+                    clamp_effort_for_model_with_reason(
+                        p,
+                        saved.model.as_deref(),
+                        saved.effort.as_deref(),
+                    )
+                    .reason
+                });
+                let availability = classify_provider_availability(
+                    p_info,
+                    disabled,
+                    saved.model.as_deref(),
+                    self.picker_catalog_loaded,
+                );
+                ResolvedModelSelection {
+                    provider_source: Some(ModelSelectionSource::SavedDraft),
+                    model_source: saved
+                        .model
+                        .as_ref()
+                        .map(|_| ModelSelectionSource::SavedDraft),
+                    effort_source: saved
+                        .effort
+                        .as_ref()
+                        .map(|_| ModelSelectionSource::SavedDraft),
+                    effort_clamp,
+                    availability,
+                    apply_scope: ModelApplyScope::HomeRoleDefault,
+                    observed_model: None,
+                    selection: Some(saved),
+                }
+            } else {
+                let mut role_resolved = self.resolve_role_default_with_source("orchestrator");
+                role_resolved.apply_scope = ModelApplyScope::HomeRoleDefault;
+                role_resolved
+            }
         };
 
+        let selection = resolved.selection.clone();
         if !is_active_session {
             *self.draft_model_slot.lock().expect("draft_model") = selection.clone();
         }
@@ -6347,6 +6938,7 @@ impl DeskApp {
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_provider_registry(thread_registry, cx);
             pane.set_model_picker_state(scope, catalog, selection, false, cx);
+            pane.set_model_picker_resolved(Some(resolved), cx);
             pane.set_auth_needed_providers(auth_needed, cx);
             pane.set_active_account_indicator(
                 active_account_label,
@@ -6354,6 +6946,7 @@ impl DeskApp {
                 cx,
             );
         });
+        self.sync_setup_model_preview();
     }
 
     fn resolve_thread_active_account_indicator(
@@ -12787,6 +13380,7 @@ impl DeskApp {
             }
             BackendMsg::OpenSetupView => {
                 open_setup_view(&mut self.setup_state, &mut self.center_mode);
+                self.sync_setup_model_preview();
                 self.backend.fetch_setup_status(generation, true);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -12838,6 +13432,7 @@ impl DeskApp {
                             &status,
                         );
                         self.setup_state.status = Some(status);
+                        self.sync_setup_model_preview();
                         self.backend.refresh_usage_limits();
                         if self.center_mode == CenterMode::Reports {
                             self.backend.load_usage_server_limits();
@@ -12954,6 +13549,13 @@ impl DeskApp {
                     }
                     SetupAction::ToggleDetails(tool_id) => {
                         self.setup_state.toggle_details(&tool_id);
+                    }
+                    SetupAction::ToggleModelPreview => {
+                        self.setup_state.toggle_model_preview();
+                        self.sync_setup_model_preview();
+                    }
+                    SetupAction::OpenModelSettings => {
+                        self.navigate_to_settings(Some(SettingsTab::Models), cx);
                     }
                     SetupAction::Complete | SetupAction::Skip => {
                         if !self.setup_state.completing {
@@ -13846,11 +14448,15 @@ impl DeskApp {
             self.agent_config_pane.update(cx, |p, cx| {
                 p.set_response_style(response_style, cx);
             });
-            self.settings_providers = snap
+            let next_settings_providers = snap
                 .settings
                 .get("providers")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
+            if self.settings_providers != next_settings_providers {
+                self.settings_providers = next_settings_providers;
+                *self.draft_home_model.lock().expect("draft_home_model") = None;
+            }
             self.af_workflow_defaults =
                 af_workflow_codec::parse_workflow_defaults_from_settings(&registry, &snap.settings);
             self.project_default_accounts = snap
