@@ -548,7 +548,20 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     scorecard: (id, days) =>
       get(`${p(id)}/factory/scorecard?days=${days}`, (v) => FactoryScorecard.parse(v)),
     setMode: async (id, req) => {
-      const saved = parseSavedMode(await call<unknown>("PUT", `${p(id)}/autonomy`, req));
+      const { limits } = req;
+      const payload = limits
+        ? {
+            ...req,
+            limits: {
+              ...limits,
+              dailyBudgetUsd: limits.dailyBudget?.usd,
+              itemBudgetUsd: limits.itemBudget?.usd,
+              maxConcurrentBuilds: limits.maxConcurrentSessions,
+              consecutiveFailureLimit: limits.pauseAfterConsecutiveFailures,
+            },
+          }
+        : req;
+      const saved = parseSavedMode(await call<unknown>("PUT", `${p(id)}/autonomy`, payload));
       if (saved.projectId !== id || saved.mode !== req.mode) {
         throw new Error("The server confirmed a different project or mode");
       }
