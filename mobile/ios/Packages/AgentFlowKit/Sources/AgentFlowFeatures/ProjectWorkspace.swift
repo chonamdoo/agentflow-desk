@@ -263,8 +263,15 @@ enum SessionArchiveOutcomeHandler {
         onNotice: (String) -> Void,
         reload: () -> Void
     ) {
-        if outcome.worktree.status.isPreserved {
-            onNotice(outcome.worktree.message ?? outcome.worktree.status.localizedLabelKo)
+        if outcome.worktree.status.requiresNotice {
+            let trimmedMessage = outcome.worktree.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let trimmedMessage, !trimmedMessage.isEmpty {
+                onNotice(trimmedMessage)
+            } else if let reason = outcome.worktree.reason, !reason.isEmpty {
+                onNotice("\(outcome.worktree.status.localizedLabelKo) (\(reason))")
+            } else {
+                onNotice(outcome.worktree.status.localizedLabelKo)
+            }
         }
         reload()
     }

@@ -326,24 +326,28 @@ struct UsageSettingsSectionView: View {
             errorMessage = "한도 경고 비율은 1~100 사이 정수여야 합니다."
             return
         }
-        let payload = UsagePreferencesPayload(
-            timezone: trimmedTz.isEmpty ? nil : trimmedTz,
-            rateLimitWarnPercent: parsedPct,
-            budgets: current.settings.budgets,
-            prices: current.settings.prices,
-            extraFields: current.settings.extraFields
-        )
+        let editedTimezone = trimmedTz.isEmpty ? nil : trimmedTz
         isSaving = true
         errorMessage = nil
         statusMessage = nil
         defer { isSaving = false }
         do {
-            let saved = try await client.saveUsageSettings(payload)
+            let latest = try await client.fetchUsageSettings()
+            guard DirectoryScope(connection.state) == expectedScope else { return }
+            let merged = UsageSettingsMerger.mergeEditedHeaderFields(
+                latest: latest.settings,
+                baseline: current.settings,
+                editedTimezone: editedTimezone,
+                editedRateLimitWarnPercent: parsedPct
+            )
+            let saved = try await client.saveUsageSettings(merged.payload)
             guard DirectoryScope(connection.state) == expectedScope else { return }
             preferences = saved
             timezoneDraft = saved.settings.timezone ?? ""
             warnPercentDraft = saved.settings.rateLimitWarnPercent.map(String.init) ?? ""
-            statusMessage = "사용량 설정을 저장했습니다."
+            statusMessage = merged.preservedConcurrentChanges
+                ? "사용량 설정을 저장했습니다. 다른 기기에서 변경된 예산·가격표는 유지했습니다."
+                : "사용량 설정을 저장했습니다."
         } catch {
             guard DirectoryScope(connection.state) == expectedScope else { return }
             errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "사용량 설정을 저장하지 못했습니다."
@@ -456,7 +460,7 @@ struct SettingsSignOutGate: View {
                 .buttonStyle(SurfaceSecondaryButtonStyle())
                 .disabled(isSigningOut)
                 .accessibilityIdentifier("settings-sign-out-button")
-                Text("서버 세션과 푸시 등록을 정리한 뒤 이 기기의 로컬 연결 정보를 지웁니다. 읽기 전용 연결에서도 실행할 수 있습니다.")
+                Text("서버에 로그아웃을 요청하고 확인 응답을 받으면 이 기기의 로컬 연결 정보를 지웁니다. 읽기 전용 연결에서도 실행할 수 있습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }

@@ -303,6 +303,7 @@ public struct SignOutReceiptDTO: Decodable, Sendable {
 public struct ArchiveReceiptDTO: Decodable, Sendable {
     public struct Worktree: Decodable, Sendable {
         public let status: String
+        public let reason: String?
         public let message: String?
     }
 
@@ -477,6 +478,7 @@ public enum Wave3ParityMapper {
             worktree: SessionWorktreeOutcome(
                 status: SessionWorktreeStatus(wire: dto.worktree.status),
                 rawStatus: dto.worktree.status,
+                reason: dto.worktree.reason,
                 message: dto.worktree.message
             ),
             seq: dto.seq

@@ -2082,7 +2082,7 @@ public final class AppStores {
                         try await connectionRepo.deleteProfile(id: profileId)
                         dispatch(.disconnected(profileId))
                     } catch {
-                        dispatch(.devicesFailed("로그아웃하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.signOutFailed("로그아웃하지 못했습니다: \(error.localizedDescription)"))
                     }
                 }
             }

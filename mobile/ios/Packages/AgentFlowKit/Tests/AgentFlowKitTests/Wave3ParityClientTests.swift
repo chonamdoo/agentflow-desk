@@ -182,6 +182,21 @@ final class ChannelPairingsClientTests: XCTestCase {
         XCTAssertEqual(overview.pendingPairings(at: reference).map(\.id), ["req-1"])
         XCTAssertEqual(Wave3StubURLProtocol.requests.first?.path, "/api/channels/pairings")
         XCTAssertEqual(Wave3StubURLProtocol.requests.first?.method, "GET")
+
+        let malformed = PairedChannelSummary(
+            id: "p-bad-date",
+            provider: "telegram",
+            senderId: "u9",
+            displayName: "Bad Date",
+            provenance: "local_owner",
+            scopes: ["board:read"],
+            allowedProjects: nil,
+            isOwner: false,
+            createdAt: "2026-01-01T00:00:00Z",
+            expiresAt: "not-a-timestamp",
+            revokedAt: nil
+        )
+        XCTAssertEqual(malformed.status(at: reference), .unknown)
     }
 }
 
@@ -310,6 +325,39 @@ final class UsageSettingsClientTests: XCTestCase {
         }
         XCTAssertTrue(Wave3StubURLProtocol.requests.isEmpty)
     }
+
+    func testMergePreservesConcurrentBudgetsPricesAndExtraFields() {
+        let budgetA = UsageBudgetPreference(id: "b1", period: "monthly", limitUsd: 100)
+        let budgetB = UsageBudgetPreference(id: "b2", period: "daily", limitUsd: 15)
+        let priceA = UsagePricePreference(provider: "openai", model: "m1", inputPerMTok: 1.0)
+        let priceB = UsagePricePreference(provider: "openai", model: "m2", inputPerMTok: 2.0)
+        let baseline = UsagePreferencesPayload(
+            timezone: "UTC",
+            rateLimitWarnPercent: 80,
+            budgets: [budgetA],
+            prices: [priceA],
+            extraFields: ["v": .integer(1)]
+        )
+        let latestFromServer = UsagePreferencesPayload(
+            timezone: "America/New_York",
+            rateLimitWarnPercent: 80,
+            budgets: [budgetA, budgetB],
+            prices: [priceA, priceB],
+            extraFields: ["v": .integer(2), "desktopFlag": .bool(true)]
+        )
+        let merged = UsageSettingsMerger.mergeEditedHeaderFields(
+            latest: latestFromServer,
+            baseline: baseline,
+            editedTimezone: "UTC",
+            editedRateLimitWarnPercent: 90
+        )
+        XCTAssertTrue(merged.preservedConcurrentChanges)
+        XCTAssertEqual(merged.payload.timezone, "America/New_York")
+        XCTAssertEqual(merged.payload.rateLimitWarnPercent, 90)
+        XCTAssertEqual(merged.payload.budgets, [budgetA, budgetB])
+        XCTAssertEqual(merged.payload.prices, [priceA, priceB])
+        XCTAssertEqual(merged.payload.extraFields, ["v": .integer(2), "desktopFlag": .bool(true)])
+    }
 }
 
 final class SetupStatusClientTests: XCTestCase {
@@ -412,8 +460,16 @@ final class SignOutClientTests: XCTestCase {
         XCTAssertTrue(duplicate.state.isSigningOut)
         XCTAssertTrue(duplicate.effects.isEmpty)
 
-        let failed = reducer.reduce(state: first.state, intent: .devicesFailed("boom"))
-        XCTAssertFalse(failed.state.isSigningOut)
+        let blockedDisconnect = reducer.reduce(state: first.state, intent: .disconnectThisDevice)
+        XCTAssertTrue(blockedDisconnect.state.isSigningOut)
+        XCTAssertTrue(blockedDisconnect.effects.isEmpty)
+
+        let unrelatedFailure = reducer.reduce(state: first.state, intent: .devicesFailed("list failed"))
+        XCTAssertTrue(unrelatedFailure.state.isSigningOut)
+
+        let signOutFailed = reducer.reduce(state: first.state, intent: .signOutFailed("boom"))
+        XCTAssertFalse(signOutFailed.state.isSigningOut)
+        XCTAssertEqual(signOutFailed.state.devicesError, "boom")
 
         let unauthorized = reducer.reduce(state: first.state, intent: .sessionUnauthorized)
         XCTAssertFalse(unauthorized.state.isSigningOut)
@@ -515,6 +571,60 @@ final class SessionArchiveClientTests: XCTestCase {
             reload: { reloadCount += 1 }
         )
         XCTAssertTrue(notices.isEmpty)
+        XCTAssertEqual(reloadCount, 1)
+    }
+
+    func testSkippedExternalWithReasonAndUnknownStatusSurfaceNotice() async throws {
+        let fixture = try await Wave3TestHarness.makeFixture(scope: .standard)
+        let skippedPayload = """
+        {
+          "session": {
+            "id": "s2",
+            "projectId": "p1",
+            "title": "Session 2",
+            "status": "idle",
+            "archivedAt": "2026-12-21T12:00:00Z"
+          },
+          "worktree": {
+            "status": "skipped_external",
+            "reason": "external_origin",
+            "message": null
+          },
+          "seq": 50
+        }
+        """
+        Wave3StubURLProtocol.install { _, _ in (200, Data(skippedPayload.utf8)) }
+        let outcome = try await fixture.client.archiveSession(id: "s2")
+        XCTAssertEqual(outcome.worktree.status, .skippedExternal)
+        XCTAssertEqual(outcome.worktree.reason, "external_origin")
+        var notices: [String] = []
+        var reloadCount = 0
+        SessionArchiveOutcomeHandler.handle(
+            outcome,
+            onNotice: { notices.append($0) },
+            reload: { reloadCount += 1 }
+        )
+        XCTAssertEqual(notices, ["외부 작업 폴더 보존됨 (external_origin)"])
+        XCTAssertEqual(reloadCount, 1)
+
+        let unknownOutcome = SessionArchiveOutcome(
+            session: outcome.session,
+            worktree: SessionWorktreeOutcome(
+                status: .unknown,
+                rawStatus: "future_status",
+                reason: "new_reason",
+                message: nil
+            ),
+            seq: 51
+        )
+        notices = []
+        reloadCount = 0
+        SessionArchiveOutcomeHandler.handle(
+            unknownOutcome,
+            onNotice: { notices.append($0) },
+            reload: { reloadCount += 1 }
+        )
+        XCTAssertEqual(notices, ["작업 폴더 상태 확인 필요 (new_reason)"])
         XCTAssertEqual(reloadCount, 1)
     }
 }

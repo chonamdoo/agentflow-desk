@@ -165,6 +165,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case sessionUnauthorized
     case disconnectThisDevice
     case signOutThisDevice
+    case signOutFailed(String)
     case disconnected(String)
 }
 
@@ -517,12 +518,11 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .devicesFailed(let message):
-            next.isSigningOut = false
             next.devicesError = message
             return ReduceResult(state: next)
 
         case .disconnectThisDevice:
-            guard let active = next.activeProfile else { return ReduceResult(state: next) }
+            guard let active = next.activeProfile, !next.isSigningOut else { return ReduceResult(state: next) }
             next.devicesError = nil
             return ReduceResult(state: next, effects: [.disconnectCurrent(profileId: active.id)])
 
@@ -531,6 +531,11 @@ public struct ConnectionReducer: MviReducer {
             next.isSigningOut = true
             next.devicesError = nil
             return ReduceResult(state: next, effects: [.signOutCurrent(profileId: active.id)])
+
+        case .signOutFailed(let message):
+            next.isSigningOut = false
+            next.devicesError = message
+            return ReduceResult(state: next)
 
         case .disconnected(let id):
             next.profiles.removeAll { $0.id == id }

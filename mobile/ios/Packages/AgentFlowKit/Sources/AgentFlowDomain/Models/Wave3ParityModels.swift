@@ -115,10 +115,10 @@ public struct PairedChannelSummary: Identifiable, Sendable, Equatable, Hashable 
         if let revokedAt, !revokedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return .revoked
         }
-        if let expiry = Wave3ParityPolicy.parseISO8601(expiresAt), expiry <= now {
-            return .expired
+        guard let expiry = Wave3ParityPolicy.parseISO8601(expiresAt) else {
+            return .unknown
         }
-        return .connected
+        return expiry <= now ? .expired : .connected
     }
 }
 
@@ -394,6 +394,31 @@ public struct UsagePreferences: Sendable, Equatable {
     }
 }
 
+public enum UsageSettingsMerger {
+    public static func mergeEditedHeaderFields(
+        latest: UsagePreferencesPayload,
+        baseline: UsagePreferencesPayload,
+        editedTimezone: String?,
+        editedRateLimitWarnPercent: Int?
+    ) -> (payload: UsagePreferencesPayload, preservedConcurrentChanges: Bool) {
+        let resolvedTimezone = editedTimezone != baseline.timezone ? editedTimezone : latest.timezone
+        let resolvedPercent = editedRateLimitWarnPercent != baseline.rateLimitWarnPercent
+            ? editedRateLimitWarnPercent
+            : latest.rateLimitWarnPercent
+        let concurrentChanged = latest.budgets != baseline.budgets
+            || latest.prices != baseline.prices
+            || latest.extraFields != baseline.extraFields
+        let merged = UsagePreferencesPayload(
+            timezone: resolvedTimezone,
+            rateLimitWarnPercent: resolvedPercent,
+            budgets: latest.budgets,
+            prices: latest.prices,
+            extraFields: latest.extraFields
+        )
+        return (merged, concurrentChanged)
+    }
+}
+
 public enum UsageSettingsValidator {
     public static func validate(_ payload: UsagePreferencesPayload) throws {
         if let timezone = payload.timezone {
@@ -613,6 +638,10 @@ public enum SessionWorktreeStatus: String, Sendable, Equatable, Hashable {
         self == .keptChanges || self == .skippedExternal || self == .failed
     }
 
+    public var requiresNotice: Bool {
+        isPreserved || self == .unknown
+    }
+
     public var localizedLabelKo: String {
         switch self {
         case .none: return "전용 작업 폴더 없음"
@@ -628,11 +657,18 @@ public enum SessionWorktreeStatus: String, Sendable, Equatable, Hashable {
 public struct SessionWorktreeOutcome: Sendable, Equatable {
     public let status: SessionWorktreeStatus
     public let rawStatus: String
+    public let reason: String?
     public let message: String?
 
-    public init(status: SessionWorktreeStatus, rawStatus: String, message: String?) {
+    public init(
+        status: SessionWorktreeStatus,
+        rawStatus: String,
+        reason: String? = nil,
+        message: String?
+    ) {
         self.status = status
         self.rawStatus = rawStatus
+        self.reason = reason
         self.message = message
     }
 }
