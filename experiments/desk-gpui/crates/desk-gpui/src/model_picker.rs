@@ -146,6 +146,7 @@ pub enum ModelAvailabilityStatus {
     UseProviderDefault,
     ExplicitModelNotApplied,
     ProviderDisabled,
+    ProviderNotReady,
     UnsupportedModel { requested: String },
     DiscoveryFailed { error: Option<String> },
     DiscoveryPending,
@@ -162,6 +163,7 @@ impl ModelAvailabilityStatus {
             Self::UseProviderDefault => "기본값 사용".to_string(),
             Self::ExplicitModelNotApplied => "명시 모델 미적용 · 기본값 사용".to_string(),
             Self::ProviderDisabled => "프로바이더 비활성화 · 확인 필요".to_string(),
+            Self::ProviderNotReady => "프로바이더 미준비 · 확인 필요".to_string(),
             Self::UnsupportedModel { requested } => {
                 format!("지원하지 않는 모델({requested}) · 확인 필요")
             }

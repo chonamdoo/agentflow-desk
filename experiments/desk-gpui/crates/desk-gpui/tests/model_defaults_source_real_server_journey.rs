@@ -1429,6 +1429,67 @@ pub fn run() {
                     .expect("snapshot before disable");
                 rt_flow
                     .block_on(client_flow.patch_settings(&json!({
+                        "providers": { "disabled": ["claude"] }
+                    })))
+                    .expect("disable only claude while codex remains enabled");
+
+                wait_for_ui(cx, "claude-only disabled settings received", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.is_none()
+                                && app.active_project_id.as_deref() == Some("proj-alpha")
+                                && app.is_provider_disabled("claude")
+                                && !app.is_provider_disabled("codex")
+                        })
+                        .unwrap_or(false)
+                })
+                .await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.setup_state.status = Some(SetupStatusResponse {
+                            checked_at: None,
+                            setup_completed: false,
+                            setup: None,
+                            ready: true,
+                            checks: vec![
+                                make_setup_check("claude", "Claude", true),
+                                make_setup_check("codex", "Codex", true),
+                            ],
+                            warnings: Vec::new(),
+                        });
+                        app.sync_setup_model_preview();
+                        assert_eq!(app.setup_state.ready_provider_names, vec!["Codex".to_string()]);
+                        assert_eq!(app.setup_state.role_model_previews.len(), 3);
+                        for preview in &app.setup_state.role_model_previews {
+                            assert_eq!(
+                                preview
+                                    .resolved
+                                    .selection
+                                    .as_ref()
+                                    .map(|s| s.provider.as_str()),
+                                Some("claude"),
+                                "disabled explicit primary must not swap to codex in setup: {preview:?}"
+                            );
+                            assert_eq!(
+                                preview.resolved.provider_source,
+                                Some(ModelSelectionSource::RoleDefault),
+                                "disabled explicit primary must preserve RoleDefault source in setup: {preview:?}"
+                            );
+                            assert_eq!(
+                                preview.resolved.availability,
+                                ModelAvailabilityStatus::ProviderDisabled,
+                                "disabled explicit primary must report ProviderDisabled in setup: {preview:?}"
+                            );
+                            assert!(!preview.value_summary.to_ascii_lowercase().contains("codex"));
+                        }
+                        cx.notify();
+                    })
+                    .expect("assert Setup keeps disabled explicit primary when alternative is ready");
+
+                rt_flow
+                    .block_on(client_flow.patch_settings(&json!({
                         "providers": { "disabled": ["claude", "codex"] }
                     })))
                     .expect("disable claude and codex");
@@ -1602,7 +1663,77 @@ pub fn run() {
 
                 app_entity
                     .update(cx, |app, cx| {
+                        app.setup_state.status = Some(SetupStatusResponse {
+                            checked_at: None,
+                            setup_completed: false,
+                            setup: None,
+                            ready: true,
+                            checks: vec![
+                                make_setup_check("claude", "Claude", false),
+                                make_setup_check("codex", "Codex", true),
+                            ],
+                            warnings: Vec::new(),
+                        });
+                        app.sync_setup_model_preview();
+                        assert_eq!(app.setup_state.ready_provider_names, vec!["Codex".to_string()]);
+                        assert_eq!(app.setup_state.role_model_previews.len(), 3);
+                        for preview in &app.setup_state.role_model_previews {
+                            assert_eq!(
+                                preview
+                                    .resolved
+                                    .selection
+                                    .as_ref()
+                                    .map(|s| s.provider.as_str()),
+                                Some("claude"),
+                                "unready explicit primary must not swap to codex in setup: {preview:?}"
+                            );
+                            assert_eq!(
+                                preview.resolved.provider_source,
+                                Some(ModelSelectionSource::RoleDefault),
+                                "unready explicit primary must preserve RoleDefault source in setup: {preview:?}"
+                            );
+                            assert_eq!(
+                                preview.resolved.availability,
+                                ModelAvailabilityStatus::ProviderNotReady,
+                                "unready explicit primary must report ProviderNotReady in setup: {preview:?}"
+                            );
+                            assert!(preview.resolved.availability.is_unverified_or_blocked());
+                            assert!(!preview.value_summary.to_ascii_lowercase().contains("codex"));
+                            let runtime_role = app.resolve_role_default_with_source(preview.role_key);
+                            assert_eq!(
+                                runtime_role.selection.as_ref().map(|s| s.provider.as_str()),
+                                Some("claude"),
+                                "runtime and setup preview provider must align for {}",
+                                preview.role_key
+                            );
+                        }
+
                         let orig_providers = app.picker_providers.clone();
+                        app.picker_providers.retain(|p| p.id != "claude");
+                        app.sync_thread_model_picker(cx);
+                        let missing_runtime = app
+                            .thread_pane
+                            .read(cx)
+                            .effective_resolved_model()
+                            .expect("thread pane missing primary");
+                        assert_eq!(
+                            missing_runtime.selection.as_ref().map(|s| s.provider.as_str()),
+                            Some("claude"),
+                            "missing explicit primary must not swap to codex at runtime: {missing_runtime:?}"
+                        );
+                        assert_eq!(
+                            missing_runtime.provider_source,
+                            Some(ModelSelectionSource::RoleDefault),
+                            "missing explicit primary must keep RoleDefault at runtime: {missing_runtime:?}"
+                        );
+                        assert_eq!(
+                            missing_runtime.availability,
+                            ModelAvailabilityStatus::ProviderNotReady,
+                            "missing non-disabled primary must report ProviderNotReady at runtime: {missing_runtime:?}"
+                        );
+                        app.picker_providers = orig_providers.clone();
+                        app.sync_thread_model_picker(cx);
+
                         if let Some(p) = app.picker_providers.iter_mut().find(|p| p.id == "claude")
                         {
                             p.models.retain(|m| m.id != CLAUDE_FAST);
@@ -2190,20 +2321,46 @@ pub fn run() {
                 }
 
                 let _ = std::fs::remove_file(&marker_path);
-                let mut unsupported_req = reset_req.clone();
-                unsupported_req.model = Some("claude-unsupported-journey-model".to_string());
-                let unsupported_result = rt_flow.block_on(client_flow.start_af_run(&unsupported_req));
-                assert!(
-                    matches!(
-                        unsupported_result,
-                        Ok(AfStartRunOutcome::Refused { .. })
-                            | Err(DeskError::HttpStatus {
-                                status: 400 | 409 | 422,
-                                ..
-                            })
-                    ),
-                    "server must reject unsupported explicit model, got {unsupported_result:?}"
+                let bad_model = "claude-unsupported-journey-model";
+                let mut unsupported_req = high_req.clone();
+                assert_eq!(
+                    unsupported_req.managed,
+                    Some(true),
+                    "unsupported_req must preserve managed=Some(true) from positive control high_req"
                 );
+                assert_eq!(
+                    unsupported_req.effort.as_deref(),
+                    Some("worker=high"),
+                    "unsupported_req must preserve valid effort from positive control high_req"
+                );
+                unsupported_req.model = Some(bad_model.to_string());
+                let unsupported_result = rt_flow.block_on(client_flow.start_af_run(&unsupported_req));
+                match unsupported_result {
+                    Ok(AfStartRunOutcome::Refused {
+                        diagnostic,
+                        stdout,
+                        stderr,
+                        ..
+                    }) => {
+                        let refusal_text = format!("{diagnostic:?}\n{stdout}\n{stderr}");
+                        assert!(
+                            refusal_text.contains(bad_model),
+                            "refusal must name unsupported explicit model '{bad_model}', got: {refusal_text}"
+                        );
+                    }
+                    Err(DeskError::HttpStatus {
+                        status: 400 | 409 | 422,
+                        message,
+                    }) => {
+                        assert!(
+                            message.contains(bad_model),
+                            "error body must name unsupported explicit model '{bad_model}', got: {message}"
+                        );
+                    }
+                    other => panic!(
+                        "server must reject unsupported explicit model '{bad_model}' on managed request, got {other:?}"
+                    ),
+                }
                 assert!(
                     !marker_path.exists(),
                     "unsupported explicit model must not execute fake af"

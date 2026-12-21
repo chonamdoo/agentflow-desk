@@ -2282,7 +2282,7 @@ pub(crate) fn classify_provider_availability(
     }
     let Some(p) = provider_info else {
         return if catalog_loaded {
-            ModelAvailabilityStatus::ProviderDisabled
+            ModelAvailabilityStatus::ProviderNotReady
         } else {
             ModelAvailabilityStatus::DiscoveryPending
         };
@@ -6428,18 +6428,9 @@ impl DeskApp {
             .map(ToOwned::to_owned);
         let configured_provider_norm = configured_provider
             .as_deref()
-            .map(|s| normalize_session_provider_id(&self.provider_registry, s));
-        let (provider, provider_source) = if let Some(cp) = configured_provider_norm
-            .as_deref()
-            .filter(|s| {
-                self.is_provider_disabled(s)
-                    || !require_listed_provider
-                    || enabled_providers.is_empty()
-                    || enabled_providers.iter().any(|p| {
-                        normalize_session_provider_id(&self.provider_registry, &p.id)
-                            .eq_ignore_ascii_case(s)
-                    })
-            }) {
+            .map(|s| normalize_session_provider_id(&self.provider_registry, s))
+            .filter(|s| !s.is_empty());
+        let (provider, provider_source) = if let Some(cp) = configured_provider_norm.as_deref() {
             (cp.to_string(), Some(ModelSelectionSource::RoleDefault))
         } else if let Some(first) = enabled_providers.first() {
             (
@@ -6495,12 +6486,18 @@ impl DeskApp {
         } else {
             (None, None)
         };
-        let availability = classify_provider_availability(
-            provider_info,
-            self.is_provider_disabled(&provider),
-            resolved_model.as_deref(),
-            self.picker_catalog_loaded,
-        );
+        let availability = if self.is_provider_disabled(&provider) {
+            ModelAvailabilityStatus::ProviderDisabled
+        } else if require_listed_provider && provider_info.is_none() {
+            ModelAvailabilityStatus::ProviderNotReady
+        } else {
+            classify_provider_availability(
+                provider_info,
+                false,
+                resolved_model.as_deref(),
+                self.picker_catalog_loaded,
+            )
+        };
         let (resolved_effort, effort_clamp, effort_source) = match provider_info {
             Some(p) if !availability.is_unverified_or_blocked() => {
                 let clamped = clamp_effort_for_model_with_reason(
@@ -6603,7 +6600,17 @@ impl DeskApp {
                 true,
             );
             let value_summary = if resolved.availability.is_unverified_or_blocked() {
-                resolved.availability.label_ko()
+                match resolved.selection.as_ref() {
+                    Some(sel) => {
+                        let prov_name = ready_picker_providers
+                            .iter()
+                            .find(|p| p.id.eq_ignore_ascii_case(&sel.provider))
+                            .map(|p| p.display_name.clone())
+                            .unwrap_or_else(|| self.provider_registry.display_name(&sel.provider));
+                        format!("{prov_name} · {}", resolved.availability.label_ko())
+                    }
+                    None => resolved.availability.label_ko(),
+                }
             } else if let Some(sel) = resolved.selection.as_ref() {
                 let p_info = ready_picker_providers.iter().find(|p| p.id == sel.provider);
                 let prov_name = p_info
