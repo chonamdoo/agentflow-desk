@@ -476,9 +476,7 @@ fn validate_history(
         {
             return Err("invalid_history");
         }
-        if let Some(completed_execs) = legacy.completed_executions
-            && completed_execs != summary.consumed_rounds * 2
-        {
+        if legacy.completed_executions != Some(summary.consumed_rounds * 2) {
             return Err("invalid_history");
         }
         Some(summary)
@@ -509,11 +507,21 @@ fn validate_history(
 
     let mut seen_sessions = BTreeSet::new();
     let mut prev_round_num: Option<u8> = None;
+    let mut prev_round: Option<&HistoryRound> = None;
     let mut prev_terminal = false;
-    let mut prev_approved = false;
 
     for (round_idx, r) in history.rounds.iter().enumerate() {
-        if prev_terminal || prev_approved {
+        if prev_terminal {
+            return Err("invalid_history");
+        }
+        if let Some(prev) = prev_round
+            && matches!(
+                prev.outcome,
+                HistoryOutcome::Passed | HistoryOutcome::VerificationFailed
+            )
+            && r.head == prev.head
+            && r.merge_base == prev.merge_base
+        {
             return Err("invalid_history");
         }
         if !(1..=af_review_gate::rounds::MAX_REVIEW_ROUNDS).contains(&r.round) {
@@ -709,7 +717,6 @@ fn validate_history(
                         return Err("invalid_history");
                     }
                 }
-                prev_approved = true;
             }
             HistoryOutcome::ChangesRequested => {
                 if !has_both_current
@@ -750,9 +757,17 @@ fn validate_history(
             }
         }
 
-        if round_idx + 1 < history.rounds.len() && r.outcome != HistoryOutcome::ChangesRequested {
+        if round_idx + 1 < history.rounds.len()
+            && !matches!(
+                r.outcome,
+                HistoryOutcome::ChangesRequested
+                    | HistoryOutcome::Passed
+                    | HistoryOutcome::VerificationFailed
+            )
+        {
             return Err("invalid_history");
         }
+        prev_round = Some(r);
     }
 
     Ok(legacy_summary)
@@ -2643,6 +2658,175 @@ mod tests {
         });
         let (cp_env, _, _) = signer.seal_json(&cp);
         std::fs::write(cp_dir.join("pr-32.json"), cp_env).unwrap();
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("invalid_history")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_allows_new_round_after_approved_head_and_blocks_same_target_reopen() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("approved-advance");
+        let h1 = "1".repeat(40);
+        let h2 = "2".repeat(40);
+        let base = "f".repeat(40);
+        let m1 = "a".repeat(64);
+        let m2 = "b".repeat(64);
+        let target = Target::new("p", "r2", &h2).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r2",
+                head: &h2,
+                issued: 1000,
+                round: 2,
+                manifest: &m2,
+            },
+        );
+        let r1 = make_v2_round(
+            1,
+            &h1,
+            &base,
+            &m1,
+            "passed",
+            Some(&base),
+            None,
+            vec![ok_attempt(1, "s1", &h1, &base, &m1, "approve")],
+            vec![ok_attempt(1, "s2", &h1, &base, &m1, "approve")],
+        );
+        let r2 = make_v2_round(
+            2,
+            &h2,
+            &base,
+            &m2,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r2"): rid })),
+            vec![ok_attempt(1, "s3", &h2, &base, &m2, "approve")],
+            vec![ok_attempt(1, "s4", &h2, &base, &m2, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            4,
+            vec![r1.clone(), r2],
+            true,
+        );
+        base_obs(&env, 32, &base, 1200)
+            .check(&env.evidence, &env.repo, &target)
+            .unwrap();
+
+        let same_target_r2 = make_v2_round(
+            2,
+            &h1,
+            &base,
+            &m2,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r2"): rid })),
+            vec![ok_attempt(1, "s3", &h1, &base, &m2, "approve")],
+            vec![ok_attempt(1, "s4", &h1, &base, &m2, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            5,
+            vec![r1, same_target_r2],
+            true,
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("invalid_history")
+        );
+
+        let approvals = json!([
+            {
+                "reviewer": {"provider": "agy", "model": "model-a", "session": "s1"},
+                "raw_sha256": "1".repeat(64),
+                "findings": []
+            },
+            {
+                "reviewer": {"provider": "claude", "model": "model-b", "session": "s2"},
+                "raw_sha256": "2".repeat(64),
+                "findings": []
+            }
+        ]);
+        let legacy_payload = json!({
+            "number": 32,
+            "attempts": [{
+                "round": 1,
+                "head": h1,
+                "mergeBase": base,
+                "manifest": m1,
+                "reviewed": true,
+                "outcome": "passed",
+                "approvals": approvals,
+            }]
+        });
+        let (legacy_env_json, _, _) = signer.seal_json(&legacy_payload);
+        let legacy_env: Value = serde_json::from_str(&legacy_env_json).unwrap();
+        let legacy_round = json!({
+            "round": 1,
+            "head": h1,
+            "mergeBase": base,
+            "manifest": m1,
+            "generation": 1,
+            "paths": ["src/lib.rs"],
+            "started": 1000,
+            "finished": 1010,
+            "outcome": "passed",
+            "legacyApproved": true,
+            "approvals": approvals,
+            "reviewers": [
+                {"slot": 0, "provider": "agy", "model": "model-a", "attempts": []},
+                {"slot": 1, "provider": "claude", "model": "model-b", "attempts": []},
+            ]
+        });
+        let missing_execs = json!({
+            "schema": HISTORY_SCHEMA,
+            "number": 32,
+            "project": "p",
+            "repo": "org/repo",
+            "branch": "main",
+            "revision": 6,
+            "legacy": {
+                "envelope": legacy_env,
+                "consumedRounds": 1,
+                "incompleteRecords": 0,
+            },
+            "rounds": [legacy_round],
+        });
+        let (hist_env, _, hist_sha) = signer.seal_json(&missing_execs);
+        std::fs::write(env.history.join("pr-32.json"), hist_env).unwrap();
+        let cp = json!({
+            "schema": CHECKPOINT_SCHEMA,
+            "project": "p",
+            "repo": "org/repo",
+            "branch": "main",
+            "number": 32,
+            "revision": 6,
+            "history_sha256": hist_sha,
+        });
+        let (cp_env, _, _) = signer.seal_json(&cp);
+        std::fs::write(env.evidence.join("checkpoints/pr-32.json"), cp_env).unwrap();
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
             Err("invalid_history")
