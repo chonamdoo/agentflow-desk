@@ -5,51 +5,84 @@ import com.agentflow.mobile.core.network.api.PairedChannelDto
 import com.agentflow.mobile.core.network.api.PendingChannelPairingDto
 import com.agentflow.mobile.domain.repository.ChannelPairingItem
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
+import java.text.Normalizer
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.util.Locale
 
 object ChannelPairingsMapper {
     private const val MAX_DISPLAY_LABEL_CODE_POINTS = 48
-    private val whitespaceRegex = Regex("\\s+")
-    private val uuidRegex = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-    private val hexHashRegex = Regex("^[0-9a-fA-F]{16,}$")
-    private val confirmCodeRegex = Regex("^[A-HJ-NP-Z2-9]{8}$")
-    private val splitCodeRegex = Regex("^[A-Z0-9]{4}-[A-Z0-9]{4}$")
-    private val slackIdRegex = Regex("^[UWCDG][A-Z0-9]{7,}$")
-    private val matrixIdRegex = Regex("^@[^:\\s]+:[^:\\s]+$")
-    private val phoneOrNumericRegex = Regex("^\\+?\\d[\\d\\s\\-()]{4,}$")
-    private val botTokenRegex = Regex("^\\d{6,}:[A-Za-z0-9_-]{16,}$")
-    private val upperIdCodeRegex = Regex("^[A-Z0-9_-]{6,32}$")
-    private val opaqueTokenAllowed = setOf('.', '_', '~', '+', '/', '=', '-')
-    private val secretFragments = listOf(
-        "cdc_",
-        "cds_",
-        "afp_",
-        "pair_",
-        "sk-",
-        "sk_",
-        "pk_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xapp-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "glpat-",
-        "eyj",
-        "bearer ",
-        "basic ",
-        "token=",
-        "secret=",
-        "api_key=",
-        "apikey=",
-        "password=",
-        "http://",
-        "https://",
+    private val whitespaceRegex = Regex("[\\s\\p{Z}]+")
+    private val asciiAlnumRunRegex = Regex("[A-Za-z0-9]+")
+    private val embeddedUuidRegex = Regex(
+        "(?<![A-Za-z0-9])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![A-Za-z0-9])",
+    )
+    private val embeddedHexHashRegex = Regex("(?<![A-Za-z0-9])[0-9a-fA-F]{16,}(?![A-Za-z0-9])")
+    private val embeddedConfirmCodeRegex = Regex("(?<![A-Za-z0-9])[A-HJ-NP-Z2-9]{8}(?![A-Za-z0-9])")
+    private val embeddedSlackIdRegex = Regex("(?<![A-Za-z0-9])[UWCDG][A-Z0-9]{7,}(?![A-Za-z0-9])")
+    private val embeddedMatrixIdRegex = Regex(
+        "(?<![A-Za-z0-9._-])@[A-Za-z0-9._=+/-]+:[A-Za-z0-9][A-Za-z0-9.-]{2,}(?::\\d+)?(?![A-Za-z0-9.-])",
+    )
+    private val embeddedBotTokenRegex = Regex("(?<![A-Za-z0-9])\\d{6,}:[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")
+    private val embeddedNumericRegex = Regex(
+        "(?<![A-Za-z0-9])(?:\\+?\\d|\\(\\d{2,4}\\))(?:[\\d \\t\\-\\u2010-\\u2015\\u2212\\uFF0D\\u00B7\\u318D\\u30FB()]{3,}\\d)(?![A-Za-z0-9])",
+    )
+    private val embeddedUpperIdCodeRegex = Regex("(?<![A-Za-z0-9])[A-Z0-9][A-Z0-9_-]{4,30}[A-Z0-9](?![A-Za-z0-9])")
+    private val embeddedOpaqueTokenRegex = Regex(
+        "(?<![A-Za-z0-9._~+/=-])[A-Za-z0-9._~+/=-]{24,}(?![A-Za-z0-9._~+/=-])",
+    )
+    private val secretPrefixRegex = Regex(
+        "(?<![A-Za-z0-9_])(?:(?:cdc|cds|afp|pair|gh[pousr])_[A-Za-z0-9_-]+|(?:xox[bpoa]|xapp|glpat)-[A-Za-z0-9_-]+|(?:sk-|sk_|pk_)[A-Za-z0-9_-]{3,})",
+        RegexOption.IGNORE_CASE,
+    )
+    private val jwtRegex = Regex("(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{6,}(?:\\.[A-Za-z0-9_-]+)*")
+    private val lowerJwtRegex = Regex(
+        "(?<![A-Za-z0-9_])eyj[a-z0-9_-]{8,}\\.[a-z0-9_-]{8,}",
+        RegexOption.IGNORE_CASE,
+    )
+    private val bearerAuthRegex = Regex(
+        "(?<![A-Za-z0-9_])bearer(?:[ \\t]*[:=][ \\t]*|[ \\t]+)[A-Za-z0-9._~+/=-]{4,}",
+        RegexOption.IGNORE_CASE,
+    )
+    private val basicAuthRegex = Regex(
+        "(?<![A-Za-z0-9_])(authorization[ \\t]*[:=]?[ \\t]+)?basic(?:[ \\t]*[:=][ \\t]*|[ \\t]+)([A-Za-z0-9._~+/=:-]{4,})",
+        RegexOption.IGNORE_CASE,
+    )
+    private val secretKeyValueRegex = Regex(
+        "(?<![A-Za-z0-9])(?:[a-z]+_)?(?:token|secret|api_key|apikey|password)(?:[ \\t]*=|[ \\t]*:[ \\t]*[A-Za-z0-9._~+/=-]{4,})",
+        RegexOption.IGNORE_CASE,
+    )
+    private val urlSchemeRegex = Regex("(?<![A-Za-z0-9])https?://", RegexOption.IGNORE_CASE)
+    private val bracketPairSepRegex = Regex(
+        "^[\\])}>」』】〉》〕）］｝][ \\t]*[-\\u2010-\\u2015\\u2212\\uFF0D]?[ \\t]*[\\[({<「『【〈《〔（［｛]$",
+    )
+    private val dashChars = setOf(
+        '-',
+        '\u2010',
+        '\u2011',
+        '\u2012',
+        '\u2013',
+        '\u2014',
+        '\u2015',
+        '\u2212',
+        '\uFF0D',
+    )
+    private val splitPunctChars = dashChars + setOf(
+        '_',
+        '/',
+        '\u00B7',
+        '\u318D',
+        '\u30FB',
+        '\u2022',
+        '\u2027',
+        '.',
+        ',',
+        '\u3001',
+        ';',
+        ':',
+        '|',
+        '~',
+        '\u301C',
     )
 
     fun map(dto: ChannelPairingsResponseDto): ChannelPairingsOverview {
@@ -58,8 +91,12 @@ object ChannelPairingsMapper {
 
         dto.pending.forEach { entry ->
             if (!isPendingStatus(entry.status)) return@forEach
-            val dedupKey = firstNonBlank(entry.pairingId, entry.id)
-            if (dedupKey != null && !pendingKeys.add(dedupKey)) return@forEach
+            val keys = listOf(entry.pairingId, entry.id)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (keys.any { it in pendingKeys }) return@forEach
+            pendingKeys.addAll(keys)
             pendingItems += mapPending(entry)
         }
 
@@ -156,51 +193,180 @@ object ChannelPairingsMapper {
         if (rawDisplayName.isNullOrBlank()) return fallbackLabel
         val stripped = buildString(rawDisplayName.length) {
             rawDisplayName.forEach { ch ->
-                if (!ch.isISOControl()) append(ch) else append(' ')
+                when {
+                    ch.isISOControl() || ch.isWhitespace() || ch.category == CharCategory.SPACE_SEPARATOR -> append(' ')
+                    isUnsafeInvisibleChar(ch) -> Unit
+                    else -> append(ch)
+                }
             }
         }
         val normalized = whitespaceRegex.replace(stripped, " ").trim()
         if (normalized.isEmpty()) return fallbackLabel
 
-        val blocked = blockedRawIds.map { it.trim() }.filter { it.isNotEmpty() }
+        val detectionText = normalizeForDetection(normalized)
+        if (detectionText.isEmpty()) return fallbackLabel
+
+        val blocked = blockedRawIds
+            .map { normalizeForDetection(it) }
+            .filter { it.isNotEmpty() }
         if (blocked.any { raw ->
-                normalized.equals(raw, ignoreCase = true) ||
-                    (raw.length >= 6 && normalized.contains(raw, ignoreCase = true))
+                detectionText.equals(raw, ignoreCase = true) ||
+                    (raw.length >= 6 && detectionText.contains(raw, ignoreCase = true))
             }
         ) {
             return fallbackLabel
         }
 
-        if (looksUnsafeText(normalized)) return fallbackLabel
+        if (looksUnsafeText(normalized) || (detectionText != normalized && looksUnsafeText(detectionText))) {
+            return fallbackLabel
+        }
         return truncateCodePoints(normalized, MAX_DISPLAY_LABEL_CODE_POINTS)
     }
 
     private fun looksUnsafeText(text: String): Boolean {
-        val lower = text.lowercase(Locale.ROOT)
-        if (secretFragments.any { lower.contains(it) }) return true
-        if (phoneOrNumericRegex.matches(text)) return true
-        if (uuidRegex.matches(text) || hexHashRegex.matches(text)) return true
-        if (confirmCodeRegex.matches(text) || splitCodeRegex.matches(text)) return true
-        if (slackIdRegex.matches(text) || matrixIdRegex.matches(text) || botTokenRegex.matches(text)) return true
+        if (secretPrefixRegex.containsMatchIn(text)) return true
+        if (jwtRegex.containsMatchIn(text) || lowerJwtRegex.containsMatchIn(text)) return true
+        if (bearerAuthRegex.containsMatchIn(text) || hasBasicAuthCredential(text)) return true
+        if (secretKeyValueRegex.containsMatchIn(text) || urlSchemeRegex.containsMatchIn(text)) return true
+        if (embeddedUuidRegex.containsMatchIn(text) || embeddedHexHashRegex.containsMatchIn(text)) return true
+        if (embeddedConfirmCodeRegex.containsMatchIn(text)) return true
+        if (embeddedSlackIdRegex.containsMatchIn(text) || embeddedMatrixIdRegex.containsMatchIn(text)) return true
+        if (embeddedBotTokenRegex.containsMatchIn(text)) return true
+        if (embeddedNumericRegex.findAll(text).any { it.value.count { ch -> ch in '0'..'9' } >= 5 }) return true
+        if (embeddedUpperIdCodeRegex.findAll(text).any { hasDigit(it.value) && hasLetter(it.value) }) return true
+        if (embeddedOpaqueTokenRegex.findAll(text).any { hasDigit(it.value) && hasLetter(it.value) }) return true
+        if (hasEmbeddedSplitCode(text)) return true
+        return false
+    }
 
-        val tokens = text.split(' ')
-        for (rawToken in tokens) {
-            val token = rawToken.trim('(', ')', '[', ']', '{', '}', ',', ';', ':', '"', '\'')
-            if (token.isEmpty()) continue
-            if (uuidRegex.matches(token) || hexHashRegex.matches(token)) return true
-            if (confirmCodeRegex.matches(token) || splitCodeRegex.matches(token)) return true
-            if (slackIdRegex.matches(token) || matrixIdRegex.matches(token) || botTokenRegex.matches(token)) return true
-            if (phoneOrNumericRegex.matches(token)) return true
-            if (upperIdCodeRegex.matches(token) && token.any(Char::isDigit) && token.any(Char::isLetter)) return true
-            if (token.length >= 24 &&
-                token.all { it.isLetterOrDigit() || it in opaqueTokenAllowed } &&
-                token.any(Char::isDigit) &&
-                token.any(Char::isLetter)
-            ) {
-                return true
+    private fun hasBasicAuthCredential(text: String): Boolean =
+        basicAuthRegex.findAll(text).any { match ->
+            val hasAuthPrefix = match.groupValues[1].isNotEmpty()
+            val value = match.groupValues[2]
+            isLikelyBasicAuthCredential(value, hasAuthPrefix)
+        }
+
+    private fun isLikelyBasicAuthCredential(value: String, hasAuthPrefix: Boolean): Boolean {
+        if (hasAuthPrefix) return true
+        if (value.contains(':')) {
+            val parts = value.split(':')
+            if (parts.size >= 2 && parts[0].isNotEmpty() && parts[1].isNotEmpty()) return true
+        }
+        if (value.length < 8) return false
+        if (!value.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '=' || it == '_' || it == '-' }) {
+            return false
+        }
+        if (value.any { it in '0'..'9' || it == '+' || it == '/' || it == '=' }) return true
+        val upperCount = value.count { it in 'A'..'Z' }
+        val hasLower = value.any { it in 'a'..'z' }
+        return (upperCount >= 3 && hasLower) || upperCount == value.length
+    }
+
+    private fun hasEmbeddedSplitCode(text: String): Boolean {
+        val runs = asciiAlnumRunRegex.findAll(text).toList()
+        if (runs.size < 2) return false
+
+        for (i in 0 until runs.size - 1) {
+            val left = runs[i]
+            val right = runs[i + 1]
+            val sep = text.substring(left.range.last + 1, right.range.first)
+            val a = left.value
+            val b = right.value
+
+            if (a.length == 4 && b.length == 4 && isUpperAlnum(a) && isUpperAlnum(b)) {
+                if (isDashSeparator(sep)) return true
+                if (isSplitSeparator(sep) && (hasDigit(a) || hasDigit(b))) return true
+                if (isBracketPairSeparator(sep) && (hasDigit(a) || hasDigit(b))) return true
+            }
+
+            if (a.length == 3 && b.length == 3 && isUpperAlnum(a) && isUpperAlnum(b) && isSplitSeparator(sep)) {
+                if ((hasLetter(a) && hasDigit(a)) || (hasLetter(b) && hasDigit(b))) return true
+                if (isDashSeparator(sep) && (hasDigit(a) || hasDigit(b))) return true
+            }
+
+            if (a.length == b.length && a.length in 3..4 && isLowerAlnum(a) && isLowerAlnum(b) && isSplitSeparator(sep)) {
+                if (hasLetter(a) && hasDigit(a) && hasLetter(b) && hasDigit(b)) return true
             }
         }
+
+        for (i in 0 until runs.size - 2) {
+            val groupLen = runs[i].value.length
+            if (groupLen !in 1..4) continue
+            if (!isUpperAlnum(runs[i].value)) continue
+
+            var end = i
+            var hasNonSpaceSep = false
+            while (end + 1 < runs.size) {
+                val next = runs[end + 1]
+                if (next.value.length != groupLen || !isUpperAlnum(next.value)) break
+                val sep = text.substring(runs[end].range.last + 1, next.range.first)
+                if (!isMultiGroupSplitSeparator(sep)) break
+                if (sep.any { it in splitPunctChars }) hasNonSpaceSep = true
+                end++
+            }
+
+            val count = end - i + 1
+            val digitGroups = (i..end).count { hasDigit(runs[it].value) }
+            if (digitGroups == 0) continue
+
+            if (groupLen == 1 && count >= 6) return true
+            if (groupLen >= 2 && count >= 3) {
+                if (groupLen >= 3 || count >= 4 || hasNonSpaceSep || digitGroups >= 2) {
+                    return true
+                }
+            }
+        }
+
         return false
+    }
+
+    private fun isDashSeparator(sep: String): Boolean {
+        val trimmed = sep.trim(' ', '\t')
+        return trimmed.length == 1 && trimmed[0] in dashChars
+    }
+
+    private fun isSplitSeparator(sep: String): Boolean {
+        if (sep.isNotEmpty() && sep.all { it == ' ' || it == '\t' }) return true
+        val trimmed = sep.trim(' ', '\t')
+        return trimmed.length == 1 && trimmed[0] in splitPunctChars
+    }
+
+    private fun isMultiGroupSplitSeparator(sep: String): Boolean {
+        if (sep.isNotEmpty() && sep.all { it == ' ' || it == '\t' }) return true
+        val trimmed = sep.trim(' ', '\t')
+        return trimmed.length == 1 && trimmed[0] in splitPunctChars && trimmed[0] != ':'
+    }
+
+    private fun isBracketPairSeparator(sep: String): Boolean = bracketPairSepRegex.matches(sep)
+
+    private fun isUpperAlnum(value: String): Boolean = value.all { it in 'A'..'Z' || it in '0'..'9' }
+
+    private fun isLowerAlnum(value: String): Boolean = value.all { it in 'a'..'z' || it in '0'..'9' }
+
+    private fun hasDigit(value: String): Boolean = value.any { it in '0'..'9' }
+
+    private fun hasLetter(value: String): Boolean = value.any { it in 'A'..'Z' || it in 'a'..'z' }
+
+    private fun isUnsafeInvisibleChar(ch: Char): Boolean =
+        ch in '\u200B'..'\u200C' ||
+            ch in '\u200E'..'\u200F' ||
+            ch in '\u202A'..'\u202E' ||
+            ch in '\u2060'..'\u2069' ||
+            ch == '\uFEFF' ||
+            ch == '\u00AD'
+
+    private fun normalizeForDetection(text: String): String {
+        val nfkc = Normalizer.normalize(text, Normalizer.Form.NFKC)
+        val cleaned = buildString(nfkc.length) {
+            nfkc.forEach { ch ->
+                when {
+                    ch.isISOControl() || ch.isWhitespace() || ch.category == CharCategory.SPACE_SEPARATOR -> append(' ')
+                    ch.category == CharCategory.FORMAT -> Unit
+                    else -> append(ch)
+                }
+            }
+        }
+        return whitespaceRegex.replace(cleaned, " ").trim()
     }
 
     private fun truncateCodePoints(text: String, maxCodePoints: Int): String {
@@ -221,7 +387,4 @@ object ChannelPairingsMapper {
         val normalized = raw.trim().lowercase(Locale.ROOT)
         return normalized.isEmpty() || normalized == "pending"
     }
-
-    private fun firstNonBlank(vararg values: String?): String? =
-        values.firstNotNullOfOrNull { it?.trim()?.takeIf(String::isNotEmpty) }
 }

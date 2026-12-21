@@ -219,4 +219,216 @@ class ChannelPairingsMapperTest {
         assertEquals(listOf("보드 조회", "추가 권한"), connected.scopeLabels)
         assertEquals("모든 프로젝트", connected.projectScopeLabel)
     }
+
+    @Test
+    fun blocksEmbeddedSensitiveCodesAtPunctuationBracketsKoreanPunctuationAndSplitFormats() {
+        val adversarialInputs = listOf(
+            "확인 코드:ABCD2345",
+            "확인 코드：ABCD2345",
+            "확인코드(ABCD2345)",
+            "확인코드[ABCD2345]",
+            "확인코드{ABCD2345}",
+            "확인코드<ABCD2345>",
+            "운영팀(ABCD2345)알림",
+            "확인 코드「ABCD2345」",
+            "확인 코드『ABCD2345』",
+            "확인 코드【ABCD2345】",
+            "확인 코드〈ABCD2345〉",
+            "확인 코드《ABCD2345》",
+            "확인 코드（ABCD2345）",
+            "확인 코드［ABCD2345］",
+            "확인 코드·ABCD2345",
+            "확인 코드ㆍABCD2345",
+            "확인 코드•ABCD2345",
+            "확인 코드、ABCD2345",
+            "확인 코드“ABCD2345”",
+            "확인코드ABCD2345",
+            "확인 코드:K7M9-P2Q4",
+            "확인코드(K7M9-P2Q4)",
+            "확인코드「K7M9-P2Q4」",
+            "확인 코드:K7M9 - P2Q4",
+            "확인 코드:K7M9\u2013P2Q4",
+            "확인 코드:K7M9\u2014P2Q4",
+            "확인 코드:ABCD 2345",
+            "확인 코드:K7M9 P2Q4",
+            "확인 코드(ABCD 2345)",
+            "확인 코드「K7M9·P2Q4」",
+            "확인 코드:K7M9/P2Q4",
+            "확인 코드:K7M9_P2Q4",
+            "확인 코드:K7M9,P2Q4",
+            "확인 코드:「ABCD」「2345」",
+            "확인 코드:[K7M9][P2Q4]",
+            "확인 코드:(ABCD)-(2345)",
+            "확인 코드:K7M-9P2",
+            "확인 코드:AB12-CD34-EF56",
+            "확인 코드:AB CD 23 45",
+            "확인 코드:A B C D 2 3 4 5",
+            "확인 코드:k7m9-p2q4",
+            "채널:U04AB12CD",
+            "채널(U04AB12CD)",
+            "채널「U04AB12CD」",
+            "채널(@alice:matrix.example.org)",
+            "매트릭스:@alice:matrix.example.org",
+            "봇:123456789:ABCDefGhIjKlMnOpQrStUvWxYz",
+            "식별자(550e8400-e29b-41d4-a716-446655440000)",
+            "해시「0123456789abcdef0123456789abcdef」",
+            "연락처:+82-10-1234-5678",
+            "연락처(010-1234-5678)",
+            "연락처:(010) 1234-5678",
+            "코드「123-456」",
+            "키:sk-ant-api03-secretvalue",
+            "키(cds_live_secret_token_value)",
+            "키「pair_abc123456」",
+            "토큰:eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ",
+            "인증:Bearer topsecretvalue",
+            "인증(Basic dXNlcjpwYXNz)",
+            "인증「Basic YWRtaW46c2VjcmV0==」",
+            "인증:Basic admin:secret",
+            "Authorization: Basic secretvalue",
+            "설정(token=abc12345)",
+            "설정「api_key=xyz98765」",
+            "설정:password:mysecret99",
+            "웹훅:https://user:secret@host.ts.net/hook",
+            "토큰「aB1cD2eF3gH4iJ5kL6mN7oP8」",
+            "운영:sender-raw-998877",
+            "운영「sender-raw-998877」",
+            "확인 코드：\uFF21\uFF22\uFF23\uFF24\uFF12\uFF13\uFF14\uFF15",
+            "확인 코드:AB\u200BCD2345",
+            "확인 코드:AB\u200DCD2345",
+            "확인 코드:AB\u00ADCD2345",
+            "확인 코드\u3000ABCD2345",
+            "sk\u200B-ant-api03-secretvalue",
+            "운영:sender\u200B-raw-998877",
+        )
+
+        val dto = ChannelPairingsResponseDto(
+            pending = adversarialInputs.mapIndexed { idx, rawName ->
+                PendingChannelPairingDto(
+                    id = "adv-p-$idx",
+                    pairingId = "adv-pair-$idx",
+                    status = "pending",
+                    provider = "telegram",
+                    senderId = "sender-raw-998877",
+                    displayName = rawName,
+                    requestedScopes = listOf("board:read"),
+                )
+            },
+            pairings = adversarialInputs.mapIndexed { idx, rawName ->
+                PairedChannelDto(
+                    id = "adv-c-$idx",
+                    provider = "slack",
+                    senderId = "sender-raw-998877",
+                    displayName = rawName,
+                    scopes = listOf("board:read"),
+                )
+            },
+        )
+
+        val mapped = ChannelPairingsMapper.map(dto)
+
+        assertEquals(adversarialInputs.size, mapped.pending.size)
+        mapped.pending.forEachIndexed { idx, item ->
+            assertEquals("pending leaked input[$idx]: ${adversarialInputs[idx]}", "Telegram 페어링 요청", item.displayLabel)
+        }
+
+        assertEquals(adversarialInputs.size, mapped.connected.size)
+        mapped.connected.forEachIndexed { idx, item ->
+            assertEquals("connected leaked input[$idx]: ${adversarialInputs[idx]}", "Slack 연결", item.displayLabel)
+        }
+
+        val serialized = mapped.toString()
+        listOf("ABCD2345", "K7M9", "P2Q4", "dXNlcjpwYXNz", "sender-raw-998877").forEach { forbidden ->
+            assertFalse("forbidden leak: $forbidden", serialized.contains(forbidden))
+        }
+    }
+
+    @Test
+    fun preservesOrdinaryLabelsNotBlockedBySubstringChecks() {
+        val safeLabels = listOf(
+            "task-force",
+            "desk-ops",
+            "risk-팀",
+            "Basic 플랜 채널",
+            "Basic Plan",
+            "Basic Support",
+            "Basic AgentFlow",
+            "task_force",
+            "desk_ops",
+            "apk_release",
+            "repair_team",
+            "sk-팀",
+            "heyjude",
+            "백엔드: 알림 채널",
+            "운영팀·배포",
+            "「공지」 배포 채널",
+            "팀 2026",
+            "QA 2026",
+            "OPS 101",
+            "운영팀 (2026)",
+            "24/7 운영팀",
+            "#ops-alerts",
+            "@민수",
+        )
+
+        val dto = ChannelPairingsResponseDto(
+            pending = safeLabels.mapIndexed { idx, label ->
+                PendingChannelPairingDto(
+                    id = "safe-p-$idx",
+                    pairingId = "safe-pair-$idx",
+                    status = "pending",
+                    provider = "telegram",
+                    senderId = "safe-sender-$idx",
+                    displayName = label,
+                    requestedScopes = listOf("board:read"),
+                )
+            },
+            pairings = safeLabels.mapIndexed { idx, label ->
+                PairedChannelDto(
+                    id = "safe-c-$idx",
+                    provider = "slack",
+                    senderId = "safe-sender-$idx",
+                    displayName = label,
+                    scopes = listOf("board:read"),
+                )
+            },
+        )
+
+        val mapped = ChannelPairingsMapper.map(dto)
+
+        assertEquals(safeLabels, mapped.pending.map { it.displayLabel })
+        assertEquals(safeLabels, mapped.connected.map { it.displayLabel })
+    }
+
+    @Test
+    fun deduplicatesPendingEntryWhenPairingsSharesRowIdWithDifferentPairingId() {
+        val dto = ChannelPairingsResponseDto(
+            pending = listOf(
+                PendingChannelPairingDto(
+                    id = "pend-row-2",
+                    pairingId = "pair_unique_2",
+                    status = "pending",
+                    provider = "telegram",
+                    senderId = "tg-raw-2",
+                    displayName = "task-force",
+                    requestedScopes = listOf("board:read"),
+                ),
+            ),
+            pairings = listOf(
+                PairedChannelDto(
+                    id = "pend-row-2",
+                    provider = "telegram",
+                    senderId = "tg-raw-2",
+                    displayName = "중복 대기 항목",
+                    scopes = listOf("board:read"),
+                    status = "pending",
+                ),
+            ),
+        )
+
+        val mapped = ChannelPairingsMapper.map(dto)
+
+        assertEquals(1, mapped.pending.size)
+        assertEquals("task-force", mapped.pending.single().displayLabel)
+        assertEquals(0, mapped.connected.size)
+    }
 }
