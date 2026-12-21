@@ -2121,6 +2121,10 @@ impl DeskDb {
         self.with_conn(prune_orphaned_queued_turn_provenance_on_conn)
     }
 
+    pub fn prune_orphaned_home_bound_turns(&self) -> Result<usize, DbError> {
+        self.with_conn(prune_orphaned_home_bound_turns_on_conn)
+    }
+
     pub fn set_automation_schedule_flag(
         &self,
         automation_id: &str,
@@ -5140,30 +5144,36 @@ fn prefix_exclusive_upper_bound(prefix: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn prune_orphaned_queued_turn_provenance_on_conn(
+fn prune_orphaned_queued_turn_flags_on_conn(
     conn: &Connection,
+    prefix: &str,
+    fallback_upper: &str,
+    require_unarchived: bool,
 ) -> Result<usize, DbError> {
-    const PREFIX: &str = "queued_turn_prov:";
-    let upper = prefix_exclusive_upper_bound(PREFIX).unwrap_or_else(|| "queued_turn_prov;".into());
+    let upper = prefix_exclusive_upper_bound(prefix).unwrap_or_else(|| fallback_upper.to_string());
+    let live_sql = if require_unarchived {
+        "SELECT COUNT(1) FROM turns t
+         INNER JOIN sessions s ON s.id = t.session_id
+         WHERE t.session_id = ?1 AND t.id = ?2
+           AND t.status = 'queued' AND s.archived_at IS NULL"
+    } else {
+        "SELECT COUNT(1) FROM turns t
+         INNER JOIN sessions s ON s.id = t.session_id
+         WHERE t.session_id = ?1 AND t.id = ?2
+           AND t.status = 'queued'"
+    };
     with_write_tx(conn, |tx| {
         let keys: Vec<String> = {
             let mut stmt = tx.prepare("SELECT key FROM desk_flags WHERE key >= ?1 AND key < ?2")?;
-            let rows = stmt.query_map(params![PREFIX, upper], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![prefix, upper], |r| r.get::<_, String>(0))?;
             rows.flatten().collect()
         };
         let mut removed = 0usize;
         for key in keys {
-            let rest = key.strip_prefix(PREFIX).unwrap_or("");
+            let rest = key.strip_prefix(prefix).unwrap_or("");
             let is_live = if let Some((sid, tid)) = rest.split_once(':') {
                 let live_count: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(1) FROM turns t
-                         INNER JOIN sessions s ON s.id = t.session_id
-                         WHERE t.session_id = ?1 AND t.id = ?2
-                           AND t.status = 'queued' AND s.archived_at IS NULL",
-                        params![sid, tid],
-                        |r| r.get(0),
-                    )
+                    .query_row(live_sql, params![sid, tid], |r| r.get(0))
                     .unwrap_or(0);
                 live_count > 0
             } else {
@@ -5175,6 +5185,16 @@ pub(crate) fn prune_orphaned_queued_turn_provenance_on_conn(
         }
         Ok(removed)
     })
+}
+
+pub(crate) fn prune_orphaned_queued_turn_provenance_on_conn(
+    conn: &Connection,
+) -> Result<usize, DbError> {
+    prune_orphaned_queued_turn_flags_on_conn(conn, "queued_turn_prov:", "queued_turn_prov;", true)
+}
+
+pub(crate) fn prune_orphaned_home_bound_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
+    prune_orphaned_queued_turn_flags_on_conn(conn, "home_bound_turn:", "home_bound_turn;", false)
 }
 
 impl DeskDb {

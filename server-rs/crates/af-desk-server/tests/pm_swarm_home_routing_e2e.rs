@@ -1295,6 +1295,7 @@ async fn home_bound_queued_pm_turn_rejects_edit_and_preserves_bound_prompt_on_de
     assert_eq!(queued_msgs.len(), 1, "{queue_list}");
     assert_eq!(queued_msgs[0]["id"], format!("turn-{bound_turn_id}"));
     assert_eq!(queued_msgs[0]["input"]["text"], "ORIGINAL_BOUND_PROMPT");
+    assert_eq!(queued_msgs[0]["editable"], false);
 
     let (st, edit_err) = h
         .req(
