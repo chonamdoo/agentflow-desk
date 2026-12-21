@@ -465,7 +465,10 @@ extension WorkspaceClient {
             let data: WorkflowRunsResponseDTO = try await api.get(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/workflows",
-                queryItems: [URLQueryItem(name: "botId", value: botId)],
+                queryItems: [
+                    URLQueryItem(name: "botId", value: botId),
+                    URLQueryItem(name: "includeDelegation", value: "1")
+                ],
                 bearerToken: context.token
             )
             let rows = data.workflows.map(DtoMapper.mapWorkflowRun)

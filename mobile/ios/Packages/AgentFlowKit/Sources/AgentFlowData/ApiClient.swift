@@ -208,6 +208,7 @@ public final class AgentFlowAPIClient: Sendable {
     public func post<Body: Encodable & Sendable, Response: Decodable & Sendable>(
         baseURL: URL,
         path: String,
+        queryItems: [URLQueryItem] = [],
         body: Body,
         bearerToken: String? = nil,
         classifyRecall: Bool = false,
@@ -218,6 +219,7 @@ public final class AgentFlowAPIClient: Sendable {
         try await postEncoded(
             baseURL: baseURL,
             path: path,
+            queryItems: queryItems,
             data: encoder.encode(body),
             bearerToken: bearerToken,
             classifyRecall: classifyRecall,
@@ -252,6 +254,7 @@ public final class AgentFlowAPIClient: Sendable {
     func postEncoded<Response: Decodable & Sendable>(
         baseURL: URL,
         path: String,
+        queryItems: [URLQueryItem] = [],
         data: Data,
         bearerToken: String?,
         classifyRoomRefusal: Bool = false,
@@ -264,7 +267,7 @@ public final class AgentFlowAPIClient: Sendable {
             baseURL: baseURL,
             path: path,
             method: "POST",
-            queryItems: [],
+            queryItems: queryItems,
             bearerToken: bearerToken,
             bodyData: data
         )

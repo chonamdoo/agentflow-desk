@@ -1119,7 +1119,18 @@ extension DtoMapper {
             authorityCeiling: dto.authorityCeiling ?? 3,
             policyEpoch: dto.policyEpoch ?? 1,
             createdAt: dto.createdAt ?? 0,
-            updatedAt: dto.updatedAt ?? 0
+            updatedAt: dto.updatedAt ?? 0,
+            delegation: dto.delegation.map {
+                WorkflowDelegationProgress(
+                    stepIndex: $0.stepIndex,
+                    generation: $0.generation,
+                    delegationStatus: $0.delegationStatus,
+                    afRunId: $0.afRunId,
+                    verificationPending: $0.verificationPending ?? false,
+                    reason: $0.reason
+                )
+            },
+            verifiedStepIndexes: dto.verifiedStepIndexes
         )
     }
 
@@ -1342,6 +1353,15 @@ public struct BrowserWallResolveResponseDTO: Decodable, Sendable {
     public let runState: String?
 }
 
+public struct WorkflowDelegationProgressDTO: Decodable, Sendable {
+    public let stepIndex: Int
+    public let generation: Int
+    public let delegationStatus: String
+    public let afRunId: String?
+    public let verificationPending: Bool?
+    public let reason: String?
+}
+
 public struct WorkflowRunDTO: Decodable, Sendable {
     public let workflowRunId: String
     public let workflowId: String
@@ -1355,6 +1375,8 @@ public struct WorkflowRunDTO: Decodable, Sendable {
     public let policyEpoch: Int?
     public let createdAt: Int64?
     public let updatedAt: Int64?
+    public let delegation: WorkflowDelegationProgressDTO?
+    public let verifiedStepIndexes: [Int]?
 }
 
 public struct WorkflowRunsResponseDTO: Decodable, Sendable {

@@ -218,6 +218,9 @@ final class BotParityTests: XCTestCase {
             let url = try XCTUnwrap(request.url)
             let path = url.path
             if path == "/api/bots/workflows" {
+                let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+                let queryMap = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+                XCTAssertEqual(queryMap["includeDelegation"], "1")
                 let json = """
                 {
                   "workflows": [
@@ -240,6 +243,9 @@ final class BotParityTests: XCTestCase {
                 """
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             } else if path == "/api/bots/workflows/wfr_1/steps" {
+                let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+                let queryMap = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+                XCTAssertEqual(queryMap["includeDelegation"], "1")
                 let json = """
                 {
                   "handoffs": [
@@ -258,6 +264,9 @@ final class BotParityTests: XCTestCase {
                 """
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             } else if path == "/api/bots/workflows/wfr_1/handoffs/ho_1/complete" {
+                let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+                let queryMap = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+                XCTAssertEqual(queryMap["includeDelegation"], "1")
                 let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
                 let output = try XCTUnwrap(body["output"] as? [String: Any])
                 XCTAssertEqual(output["decision"] as? String, "approve")
@@ -268,10 +277,17 @@ final class BotParityTests: XCTestCase {
                     "workflowRunId": "wfr_1",
                     "workflowId": "wf_daily",
                     "botId": "bot-1",
-                    "status": "SUCCEEDED",
+                    "status": "RUNNING",
                     "stepCount": 4,
-                    "completedSteps": 4,
-                    "currentStepIndex": 3
+                    "completedSteps": 1,
+                    "currentStepIndex": 1,
+                    "delegation": {
+                      "stepIndex": 1,
+                      "generation": 1,
+                      "delegationStatus": "PENDING",
+                      "verificationPending": false
+                    },
+                    "verifiedStepIndexes": [0]
                   }
                 }
                 """
@@ -296,8 +312,12 @@ final class BotParityTests: XCTestCase {
         XCTAssertTrue(handoffs[0].isActionable)
 
         let completed = try await repo.completeWorkflowHandoff(runId: "wfr_1", handoffId: "ho_1", decision: .approve, reason: nil)
-        XCTAssertEqual(completed.status, .succeeded)
-        XCTAssertEqual(completed.stepProgressLabel, "4 / 4단계")
+        XCTAssertEqual(completed.status, .running)
+        XCTAssertEqual(completed.stepProgressLabel, "2 / 4단계")
+        XCTAssertEqual(completed.completedSteps, 1)
+        XCTAssertEqual(completed.delegation?.delegationStatus, "PENDING")
+        XCTAssertEqual(completed.delegation?.verificationPending, false)
+        XCTAssertEqual(completed.verifiedStepIndexes, [0])
 
         let routine = try await repo.toggleBotRoutine(botId: "bot-1", routineId: "rt-1", paused: false)
         XCTAssertFalse(routine.isPaused)
