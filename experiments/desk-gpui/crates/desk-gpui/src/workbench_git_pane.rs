@@ -29,6 +29,21 @@ use crate::theme::{
 };
 use crate::ui_components::{ChildLayoutProbe, probe_div_children, render_block_scroll_viewport};
 
+fn evaluate_github_response_guard(
+    current_gen: u64,
+    req_gen: u64,
+    current_pid: Option<&str>,
+    expected_pid: Option<&str>,
+) -> (bool, bool) {
+    if current_gen != req_gen {
+        return (false, false);
+    }
+    if current_pid != expected_pid {
+        return (true, false);
+    }
+    (true, true)
+}
+
 const MAX_TERMINAL_LINES: usize = 500;
 const MAX_TERMINAL_LINE_BYTES: usize = 4096;
 const MAX_TERMINAL_SCROLLBACK_BYTES: usize = 256 * 1024;
@@ -601,6 +616,7 @@ impl WorkbenchGitPane {
         }
         if project_changed {
             self.github_request_gen = self.github_request_gen.wrapping_add(1);
+            self.github_loading = false;
             self.issues.clear();
             self.prs.clear();
             self.issues_sync = None;
@@ -610,6 +626,7 @@ impl WorkbenchGitPane {
             self.github_dirty = self.project_id.is_some();
         } else if connection_changed && self.client.is_some() && self.project_id.is_some() {
             self.github_request_gen = self.github_request_gen.wrapping_add(1);
+            self.github_loading = false;
             self.issues_sync = None;
             self.prs_sync = None;
             self.issues_error = None;
@@ -666,10 +683,20 @@ impl WorkbenchGitPane {
         cx.spawn(async move |this, cx| {
             if let Ok((conn, project_data)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.github_request_gen != req_gen || pane.project_id != expected_pid {
+                    let (clear_loading, apply) = evaluate_github_response_guard(
+                        pane.github_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                    );
+                    if !clear_loading {
                         return;
                     }
                     pane.github_loading = false;
+                    if !apply {
+                        cx.notify();
+                        return;
+                    }
                     if let Ok(c) = conn {
                         pane.github_conn = Some(c);
                     }
@@ -2730,6 +2757,34 @@ mod tests {
         assert_eq!(
             github_pr_badge("open", "CHANGES_REQUESTED").1,
             StatusTone::Failed
+        );
+    }
+
+    #[test]
+    fn github_project_switch_mid_load_clears_loading_and_ignores_stale_gen() {
+        let github_request_gen = 2u64;
+        let active_project = Some("proj-b");
+        assert_eq!(
+            evaluate_github_response_guard(github_request_gen, 1, active_project, Some("proj-a")),
+            (false, false)
+        );
+        assert_eq!(
+            evaluate_github_response_guard(
+                github_request_gen,
+                github_request_gen,
+                active_project,
+                Some("proj-a")
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_github_response_guard(
+                github_request_gen,
+                github_request_gen,
+                active_project,
+                Some("proj-b")
+            ),
+            (true, true)
         );
     }
 

@@ -794,8 +794,22 @@ async fn verify_wave2_2368_live_server(client: &DeskClient, session_id: &str) {
         .expect("get_automation");
     assert_eq!(fetched.id, created.id);
     assert_eq!(fetched.name, "Wave2 2368 Check");
-    let _ = client.run_automation(&created.id).await;
-    let _ = client.delete_automation(&created.id).await;
+    let run_out = client
+        .run_automation(&created.id)
+        .await
+        .expect("run_automation");
+    assert!(
+        run_out.is_object(),
+        "run_automation must return JSON object: {run_out}"
+    );
+    let del_out = client
+        .delete_automation(&created.id)
+        .await
+        .expect("delete_automation");
+    assert!(
+        del_out.is_object(),
+        "delete_automation must return JSON object: {del_out}"
+    );
 
     let wi = client
         .get_session_work_items(session_id)

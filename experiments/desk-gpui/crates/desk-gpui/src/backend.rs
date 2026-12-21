@@ -6179,7 +6179,14 @@ impl BackendController {
                     port: status.port,
                     has_password: status.password_set,
                     bind_host: None,
-                    mode: None,
+                    mode: Some(
+                        if status.enabled {
+                            "network"
+                        } else {
+                            "loopback"
+                        }
+                        .to_string(),
+                    ),
                     devices: status
                         .devices
                         .into_iter()

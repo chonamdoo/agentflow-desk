@@ -1675,6 +1675,7 @@ pub struct FactoryIncidentsPane {
     draft_detail_gen: u64,
     confirm_delete_lesson_id: Option<String>,
     lesson_deleting: bool,
+    lesson_delete_gen: u64,
     factory_stop: Entity<FactoryStopControl>,
     autonomy_mode: Option<String>,
     factory_limits: Option<Value>,
@@ -1710,6 +1711,20 @@ pub struct FactoryIncidentsPane {
     vision_text_origin: Option<Point<Pixels>>,
     main_scroll: ScrollHandle,
     pub(crate) layout_probe: Option<ChildLayoutProbe>,
+}
+
+fn resolve_draft_detail_outcome(
+    res: Result<Value, (Option<u16>, String)>,
+) -> (Option<Value>, Option<String>) {
+    match res {
+        Ok(detail) => (Some(detail), None),
+        Err((Some(404), _)) => (None, Some("저장된 초안 상세 정보가 없습니다.".to_string())),
+        Err((Some(400), _)) => (
+            None,
+            Some("올바르지 않은 장애 초안 식별자입니다.".to_string()),
+        ),
+        Err((_, err)) => (None, Some(err)),
+    }
 }
 
 fn validate_spot_check_problem_note(raw: &str) -> Result<String, String> {
@@ -1751,6 +1766,7 @@ impl FactoryIncidentsPane {
             draft_detail_gen: 0,
             confirm_delete_lesson_id: None,
             lesson_deleting: false,
+            lesson_delete_gen: 0,
             factory_stop,
             autonomy_mode: None,
             factory_limits: None,
@@ -1909,6 +1925,7 @@ impl FactoryIncidentsPane {
             self.daily_budget_input.clear();
             self.confirm_delete_lesson_id = None;
             self.lesson_deleting = false;
+            self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
             self.clear_draft_detail();
             self.daily_budget_dirty = false;
             self.clear_spot_check_note();
@@ -1951,6 +1968,7 @@ impl FactoryIncidentsPane {
             self.daily_budget_input.clear();
             self.confirm_delete_lesson_id = None;
             self.lesson_deleting = false;
+            self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
             self.clear_draft_detail();
             self.daily_budget_dirty = false;
             self.clear_spot_check_note();
@@ -2144,6 +2162,8 @@ impl FactoryIncidentsPane {
             return;
         };
         self.lesson_deleting = true;
+        self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
+        let delete_gen = self.lesson_delete_gen;
         self.error_message = None;
         let expected_project = project_id.clone();
         let (tx, rx) = async_channel::bounded(1);
@@ -2158,7 +2178,9 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.active_project_id.as_deref() != Some(expected_project.as_str()) {
+                    if pane.lesson_delete_gen != delete_gen
+                        || pane.active_project_id.as_deref() != Some(expected_project.as_str())
+                    {
                         return;
                     }
                     pane.lesson_deleting = false;
@@ -2192,6 +2214,26 @@ impl FactoryIncidentsPane {
         cx.notify();
     }
 
+    fn apply_draft_detail_result(
+        &mut self,
+        req_gen: u64,
+        expected_id: &str,
+        res: Result<Value, (Option<u16>, String)>,
+    ) -> bool {
+        if self.draft_detail_gen != req_gen {
+            return false;
+        }
+        self.draft_detail_loading = false;
+        if self.selected_incident_id.as_deref() != Some(expected_id) {
+            return true;
+        }
+        let (detail, err) = resolve_draft_detail_outcome(res);
+        self.selected_draft_detail = detail;
+        self.draft_detail_id = Some(expected_id.to_string());
+        self.draft_detail_error = err;
+        true
+    }
+
     fn load_incident_draft_detail(&mut self, draft_id: String, cx: &mut Context<Self>) {
         self.selected_incident_id = Some(draft_id.clone());
         self.clear_draft_detail();
@@ -2217,35 +2259,9 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.draft_detail_gen != req_gen
-                        || pane.selected_incident_id.as_deref() != Some(expected_id.as_str())
-                    {
-                        return;
+                    if pane.apply_draft_detail_result(req_gen, &expected_id, res) {
+                        cx.notify();
                     }
-                    pane.draft_detail_loading = false;
-                    match res {
-                        Ok(detail) => {
-                            pane.selected_draft_detail = Some(detail);
-                            pane.draft_detail_error = None;
-                        }
-                        Err((Some(404), _)) => {
-                            pane.selected_draft_detail = None;
-                            pane.draft_detail_id = None;
-                            pane.selected_incident_id = None;
-                            pane.draft_detail_error =
-                                Some("선택한 장애 초안을 찾을 수 없습니다.".to_string());
-                        }
-                        Err((Some(400), _)) => {
-                            pane.selected_draft_detail = None;
-                            pane.draft_detail_error =
-                                Some("올바르지 않은 장애 초안 식별자입니다.".to_string());
-                        }
-                        Err((_, err)) => {
-                            pane.selected_draft_detail = None;
-                            pane.draft_detail_error = Some(err);
-                        }
-                    }
-                    cx.notify();
                 });
             }
         })
@@ -5553,22 +5569,31 @@ impl FactoryIncidentsPane {
                                 .child(summary_text.to_string()),
                         )
                     })
-                    .when(self.draft_detail_loading, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg3))
-                                .child("초안 상세 정보를 불러오는 중…"),
-                        )
-                    })
-                    .when_some(self.draft_detail_error.as_deref(), |d, msg| {
-                        d.child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(msg.to_string()),
-                        )
-                    })
+                    .when(
+                        self.draft_detail_loading
+                            && self.draft_detail_id.as_deref() == Some(sel.id.as_str()),
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("초안 상세 정보를 불러오는 중…"),
+                            )
+                        },
+                    )
+                    .when_some(
+                        self.draft_detail_error
+                            .as_deref()
+                            .filter(|_| self.draft_detail_id.as_deref() == Some(sel.id.as_str())),
+                        |d, msg| {
+                            d.child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.needs))
+                                    .child(msg.to_string()),
+                            )
+                        },
+                    )
                     .when_some(
                         self.selected_draft_detail
                             .as_ref()
@@ -7824,6 +7849,33 @@ mod tests {
         assert_eq!(parsed.stage_durations.len(), 1);
         assert_eq!(parsed.stage_durations[0].stage, "building");
         assert_eq!(parsed.stage_durations[0].median_duration_ms, 60_000);
+    }
+
+    #[test]
+    fn draft_detail_404_preserves_selection_and_maps_errors() {
+        let (detail, err) =
+            super::resolve_draft_detail_outcome(Err((Some(404), "not found".to_string())));
+        assert!(detail.is_none());
+        assert_eq!(err.as_deref(), Some("저장된 초안 상세 정보가 없습니다."));
+
+        let (detail_400, err_400) =
+            super::resolve_draft_detail_outcome(Err((Some(400), "bad".to_string())));
+        assert!(detail_400.is_none());
+        assert_eq!(
+            err_400.as_deref(),
+            Some("올바르지 않은 장애 초안 식별자입니다.")
+        );
+
+        let (detail_ok, err_ok) =
+            super::resolve_draft_detail_outcome(Ok(serde_json::json!({ "draft_id": "d1" })));
+        assert_eq!(
+            detail_ok
+                .as_ref()
+                .and_then(|v| v.get("draft_id"))
+                .and_then(serde_json::Value::as_str),
+            Some("d1")
+        );
+        assert!(err_ok.is_none());
     }
 
     #[test]

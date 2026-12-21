@@ -8781,6 +8781,7 @@ impl DeskApp {
             self.add_bot_modal.update(cx, |modal, cx| {
                 modal.state.submitting = false;
                 modal.state.import_state.committing = false;
+                modal.state.import_state.clear_pending_approval();
                 cx.notify();
             });
             self.routine_modal.update(cx, |modal, cx| {
@@ -11019,7 +11020,6 @@ impl DeskApp {
                             .lock()
                             .expect("bench")
                             .mark_thread_loaded(payload.raw_item_count);
-                        self.backend.load_session_work_items(session_id.clone());
                     }
                     Err(err) => {
                         self.active_session_usage_sync.clear();
@@ -13074,6 +13074,12 @@ impl DeskApp {
                 result,
             } => {
                 if connection != self.backend.connection_generation() {
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.detail_request_gen == request {
+                            modal.state.clear_composition_detail();
+                            cx.notify();
+                        }
+                    });
                     return;
                 }
                 self.af_start_modal.update(cx, |modal, cx| {
