@@ -724,10 +724,39 @@ final class LiveRepositoryContractTests: XCTestCase {
 
         let outcome = try await repo.submitApprovalDecision(
             approval: inboxApproval,
-            decision: .narrowScope,
+            decision: .approve,
             biometricAttested: false
         )
         XCTAssertTrue(outcome.acceptedByServer)
+        XCTAssertEqual(
+            MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path },
+            ["/api/inbox/inb-1/resolve"]
+        )
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let bodyData = self.readBody(request)
+            let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            XCTAssertEqual(decoded["status"] as? String, "resolved")
+            let responseObj = try XCTUnwrap(decoded["response"] as? [String: Any])
+            XCTAssertEqual(responseObj["kind"] as? String, "approval")
+            XCTAssertEqual(responseObj["decision"] as? String, "deny")
+            XCTAssertEqual(responseObj["decidedBy"] as? String, "user")
+            XCTAssertEqual(responseObj["message"] as? String, "Not needed")
+
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+            )
+            return (response, Data(#"{"id":"inb-1","status":"resolved"}"#.utf8))
+        }
+
+        let denyOutcome = try await repo.submitApprovalDecision(
+            approval: inboxApproval,
+            decision: .deny,
+            biometricAttested: false,
+            denialReason: "Not needed"
+        )
+        XCTAssertTrue(denyOutcome.acceptedByServer)
         XCTAssertEqual(
             MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path },
             ["/api/inbox/inb-1/resolve"]

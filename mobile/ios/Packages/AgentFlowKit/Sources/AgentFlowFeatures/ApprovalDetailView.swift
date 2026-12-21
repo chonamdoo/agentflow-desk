@@ -217,7 +217,7 @@ public struct ApprovalDetailView: View {
                         detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
                     )
                 }
-                ForEach([ApprovalResolution.approve, .narrowScope, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
+                ForEach([ApprovalResolution.approve, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
                     button(resolution, approval: approval, phase: phase, palette: palette)
                 }
             }
@@ -259,12 +259,6 @@ public struct ApprovalDetailView: View {
             .buttonStyle(DangerButtonStyle())
             .disabled(isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive))
             .accessibilityIdentifier("deny-open")
-        case .narrowScope:
-            Button(action: send) {
-                Text(approval.narrowerOptionLabel ?? "범위를 좁혀 승인").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(SurfaceSecondaryButtonStyle())
-            .disabled(isWorking(phase) || sendGateBlocked || approveBlocked)
         }
     }
 
