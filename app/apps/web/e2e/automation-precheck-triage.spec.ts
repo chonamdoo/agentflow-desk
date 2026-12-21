@@ -50,11 +50,20 @@ test("automation precheck validates args and triage report deduplicates issue wo
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${project.id}/automations/new`);
-    await page.getByPlaceholder(/name/i).first().fill("E2E Precheck Automation");
-    await page.locator("textarea").first().fill("Run deterministic check.");
+    await page.getByRole("textbox", { name: "Name" }).fill("E2E Precheck Automation");
+    const promptEditor = page.locator('[contenteditable="true"]').first();
+    await promptEditor.click();
+    await page.keyboard.type("Run deterministic check.");
+    const precheckResponsePromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/automations/precheck/validate-args" &&
+        res.request().method() === "POST",
+    );
     await page.getByRole("button", { name: /^Save$/i }).click();
+    const precheckResponse = await precheckResponsePromise;
+    expect(precheckResponse.status()).toBe(200);
 
-    await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/automations/[^/]+$`));
+    await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/automations/(?!new$)[^/]+$`));
     expect(precheckCalls).toContain(200);
 
     const triageTrigger = page.getByTestId("automation-triage-report-trigger");
