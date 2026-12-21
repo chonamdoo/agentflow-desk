@@ -65,6 +65,8 @@ export interface StudioHubProps {
   evidenceBySession?: Readonly<Record<string, readonly StudioVisualEvidenceItem[]>>;
   deliverables?: readonly StudioVaultEntry[];
   initialTab?: StudioHubTab;
+  activeTab?: StudioHubTab;
+  onTabChange?: (tab: StudioHubTab) => void;
   defaultReviewer?: string;
   readOnly?: boolean;
   allowRecheck?: boolean;
@@ -159,6 +161,8 @@ export function StudioHub({
   evidenceBySession = {},
   deliverables = [],
   initialTab = "studios",
+  activeTab: controlledTab,
+  onTabChange,
   defaultReviewer = "",
   readOnly = false,
   allowRecheck = true,
@@ -177,7 +181,12 @@ export function StudioHub({
   onSignOff,
 }: StudioHubProps) {
   const { t } = useI18n();
-  const [activeTab, setActiveTab] = useState<StudioHubTab>(initialTab);
+  const [uncontrolledTab, setUncontrolledTab] = useState<StudioHubTab>(initialTab);
+  const activeTab = controlledTab ?? uncontrolledTab;
+  const setActiveTab = (nextTab: StudioHubTab) => {
+    setUncontrolledTab(nextTab);
+    onTabChange?.(nextTab);
+  };
   const [activeFilter, setActiveFilter] = useState<StudioFilterKey>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [recipeCategory, setRecipeCategory] = useState<StudioCategory | "all">("all");
@@ -771,13 +780,25 @@ export function StudioHub({
               defaultReviewer={defaultReviewer}
               readOnly={readOnly}
               allowRecheck={allowRecheck}
-              onSendMessage={(payload) =>
-                onSendMessage?.(selectedStudio.id, activeSession.id, payload)
+              onSendMessage={
+                onSendMessage
+                  ? (payload) => onSendMessage(selectedStudio.id, activeSession.id, payload)
+                  : undefined
               }
-              onStopSession={(sessionId) => onStopSession?.(selectedStudio.id, sessionId)}
-              onAttachImage={(file) => onAttachImage?.(selectedStudio.id, activeSession.id, file)}
-              onSignOff={(artifactId, payload) =>
-                onSignOff?.(selectedStudio.id, artifactId, payload)
+              onStopSession={
+                onStopSession
+                  ? (sessionId) => onStopSession(selectedStudio.id, sessionId)
+                  : undefined
+              }
+              onAttachImage={
+                onAttachImage
+                  ? (file) => onAttachImage(selectedStudio.id, activeSession.id, file)
+                  : undefined
+              }
+              onSignOff={
+                onSignOff
+                  ? (artifactId, payload) => onSignOff(selectedStudio.id, artifactId, payload)
+                  : undefined
               }
             />
           ) : (

@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { AlertCircle, Layers, RefreshCw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { adaptStudioRecipes, adaptStudiosData } from "@/components/studios/studio-adapters";
@@ -23,10 +24,12 @@ export interface StudiosPageProps {
 interface StudiosWorkspaceData {
   readonly studios: StudioWire[];
   readonly recipes: StudioRecipeWire[];
+  readonly storedRecipeIds: string[];
 }
 
 export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
   const client = useClient();
+  const navigate = useNavigate();
   const { data: snapshot } = useSnapshot();
   const { t } = useI18n();
 
@@ -61,9 +64,13 @@ export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
           mergedRecipes = storedRecipesRes.recipes;
         }
       }
+      const storedRecipeIds = storedRecipesRes.recipes
+        .map((r) => (r.recipeId ?? r.id ?? "").trim())
+        .filter((id) => id.length > 0);
       return {
         studios: studiosRes.studios,
         recipes: mergedRecipes,
+        storedRecipeIds,
       };
     },
     retry: false,
@@ -72,8 +79,12 @@ export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
 
   const studiosRaw = studiosQuery.data?.studios ?? [];
   const recipesRaw = studiosQuery.data?.recipes ?? [];
+  const storedRecipeIds = studiosQuery.data?.storedRecipeIds;
   const adapted = useMemo(() => adaptStudiosData(studiosRaw), [studiosRaw]);
-  const recipes = useMemo(() => adaptStudioRecipes(recipesRaw), [recipesRaw]);
+  const recipes = useMemo(
+    () => adaptStudioRecipes(recipesRaw, storedRecipeIds ? new Set(storedRecipeIds) : undefined),
+    [recipesRaw, storedRecipeIds],
+  );
 
   const reloadWorkspace = async () => {
     await studiosQuery.refetch();
@@ -179,7 +190,13 @@ export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
               recipes={recipes}
               sessionsByStudio={adapted.sessionsByStudio}
               deliverables={adapted.deliverables}
-              initialTab={initialTab}
+              activeTab={initialTab}
+              onTabChange={(nextTab) => {
+                void navigate({
+                  to: "/studios",
+                  search: nextTab === "studios" ? {} : { tab: nextTab },
+                });
+              }}
               allowRecheck={false}
               canRunBotCommand={canRunBotCommand}
               onOpenBackup={() => setBackupOpen(true)}

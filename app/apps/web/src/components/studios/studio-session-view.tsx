@@ -220,11 +220,16 @@ export function StudioSessionView({
         ? "border-[color-mix(in_oklch,var(--status-waiting)_40%,transparent)] bg-status-waiting/12 text-status-waiting"
         : "border-border bg-[var(--s2,var(--muted))] text-muted-foreground";
 
+  const canSignOff = !readOnly && Boolean(onSignOff);
+  const canSend = !readOnly && Boolean(onSendMessage);
+  const canStop = !readOnly && Boolean(onStopSession);
+  const canAttach = !readOnly && Boolean(onAttachImage);
+
   const handleSend = () => {
-    if (readOnly) return;
+    if (!canSend || !onSendMessage) return;
     const trimmed = draft.trim();
     if (!trimmed) return;
-    onSendMessage?.({
+    onSendMessage({
       text: trimmed,
       model: selectedModel,
       effort: selectedEffort,
@@ -235,31 +240,31 @@ export function StudioSessionView({
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file || readOnly) return;
+    if (!file || !canAttach || !onAttachImage) return;
     if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
       setAttachmentError("PNG, JPEG, WebP 이미지만 첨부할 수 있습니다.");
       return;
     }
     setAttachmentError(null);
-    onAttachImage?.(file);
+    onAttachImage(file);
   };
 
   const beginSignOff = (artifact: StudioDeliverableItem, decision: StudioSignOffDecision) => {
-    if (readOnly || submittingSignOff) return;
+    if (!canSignOff || submittingSignOff) return;
     setSignOffError(null);
     setPendingSignOff({ artifact, decision });
     setSignOffNote("");
   };
 
   const confirmSignOff = async () => {
-    if (readOnly || !pendingSignOff || submittingSignOff) return;
+    if (!canSignOff || !onSignOff || !pendingSignOff || submittingSignOff) return;
     const reviewer = reviewerName.trim();
     if (!reviewer) return;
     const note = signOffNote.trim();
     setSubmittingSignOff(true);
     setSignOffError(null);
     try {
-      await onSignOff?.(pendingSignOff.artifact.id, {
+      await onSignOff(pendingSignOff.artifact.id, {
         decision: pendingSignOff.decision,
         reviewer,
         ...(note ? { note } : {}),
@@ -352,7 +357,7 @@ export function StudioSessionView({
                     type="button"
                     size="xs"
                     variant="default"
-                    disabled={readOnly || submittingSignOff}
+                    disabled={!canSignOff || submittingSignOff}
                     onClick={() => beginSignOff(item, "approved")}
                   >
                     <CheckCircle2 className="size-3" />
@@ -363,7 +368,7 @@ export function StudioSessionView({
                       type="button"
                       size="xs"
                       variant="outline"
-                      disabled={readOnly || submittingSignOff}
+                      disabled={!canSignOff || submittingSignOff}
                       onClick={() => beginSignOff(item, "recheck_requested")}
                     >
                       <RotateCcw className="size-3" />
@@ -375,7 +380,7 @@ export function StudioSessionView({
             ))}
           </ul>
 
-          {pendingSignOff && !readOnly && (
+          {pendingSignOff && canSignOff && (
             <div
               data-testid="human-signoff-confirm-panel"
               className="flex flex-col gap-2 rounded-md border border-border bg-background p-3 text-xs text-foreground"
@@ -642,7 +647,7 @@ export function StudioSessionView({
               <button
                 key={hint.label}
                 type="button"
-                disabled={readOnly}
+                disabled={!canSend}
                 onClick={() => setDraft(hint.template)}
                 className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-[length:var(--t-2xs)] text-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -655,12 +660,14 @@ export function StudioSessionView({
             aria-label="스튜디오 지시 입력"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            disabled={readOnly}
+            disabled={!canSend}
             rows={3}
             placeholder={
               readOnly
                 ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
-                : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
+                : !canSend
+                  ? t("studios.command.unavailable")
+                  : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
             }
             className="message-body disabled:cursor-not-allowed disabled:opacity-60"
           />
@@ -678,19 +685,19 @@ export function StudioSessionView({
               accept="image/png,image/jpeg,image/webp"
               aria-label="이미지 파일 첨부"
               className="hidden"
-              disabled={readOnly}
+              disabled={!canAttach}
               onChange={handleFileChange}
             />
             <ComposerAttachButton
               aria-label={t("composer.attachImageAria")}
-              disabled={readOnly}
+              disabled={!canAttach}
               onClick={() => fileInputRef.current?.click()}
             />
             <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
               <select
                 aria-label="모델 선택"
                 value={selectedModel}
-                disabled={readOnly}
+                disabled={!canSend}
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
               >
@@ -704,7 +711,7 @@ export function StudioSessionView({
               <select
                 aria-label="추론 강도"
                 value={selectedEffort}
-                disabled={readOnly}
+                disabled={!canSend}
                 onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
                 className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
               >
@@ -732,7 +739,7 @@ export function StudioSessionView({
                   type="button"
                   size="sm"
                   variant="destructive"
-                  disabled={readOnly}
+                  disabled={!canStop}
                   onClick={() => onStopSession?.(session.id)}
                 >
                   <Square className="size-3" />
@@ -742,7 +749,7 @@ export function StudioSessionView({
               <Button
                 type="button"
                 size="sm"
-                disabled={readOnly || draft.trim().length === 0}
+                disabled={!canSend || draft.trim().length === 0}
                 onClick={handleSend}
               >
                 <Send className="size-3.5" />

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError, createFetcher } from "@/lib/api/http";
 import { httpStudiosApi } from "@/lib/api/studios-api";
 import {
+  isSafeBackupRelativePath,
   MAX_BACKUP_HTTP_BODY_BYTES,
   pickImportableRecipeFields,
   type StudioBackupManifest,
@@ -238,5 +239,13 @@ describe("httpStudiosApi contract", () => {
     const res = await api.importStudioRecipe(normalized);
     expect(fetchMock.mock.calls[0]?.[0]).toBe("http://localhost:4318/api/studios/recipes/import");
     expect(res.recipe.recipeId).toBe("imported-shorts");
+  });
+
+  it("matches server backup relative path safety checks for control chars and dot-dot segments", () => {
+    expect(isSafeBackupRelativePath("catalog.json")).toBe(true);
+    expect(isSafeBackupRelativePath("studio-1/artifacts/report.md")).toBe(true);
+    expect(isSafeBackupRelativePath("studio-1/a..b/report.md")).toBe(false);
+    expect(isSafeBackupRelativePath("studio-1/bad\nname.md")).toBe(false);
+    expect(isSafeBackupRelativePath("studio-1/bad\x7fname.md")).toBe(false);
   });
 });

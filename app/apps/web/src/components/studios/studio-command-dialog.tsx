@@ -232,6 +232,7 @@ function StudioCommandDialogBody({
               disabled={running}
               onChange={(event) => {
                 setExpectedSha256(event.target.value);
+                setPendingConfirm(null);
                 setDigestBlocked(false);
               }}
               placeholder="64-character lowercase SHA-256"
@@ -251,7 +252,10 @@ function StudioCommandDialogBody({
               data-testid="studio-command-note-input"
               value={note}
               disabled={running}
-              onChange={(event) => setNote(event.target.value)}
+              onChange={(event) => {
+                setNote(event.target.value);
+                setPendingConfirm(null);
+              }}
               className="h-8 rounded-[var(--r-md)] border border-border bg-[var(--sunk)] px-2.5 text-xs outline-none focus-visible:border-ring"
             />
           </div>
@@ -288,6 +292,19 @@ function StudioCommandDialogBody({
               <p className="mt-1 break-all font-mono text-[length:var(--t-2xs)] text-foreground">
                 {pendingConfirm.request.command}
               </p>
+              {pendingConfirm.request.expectedSha256 && (
+                <p
+                  data-testid="studio-command-confirm-sha"
+                  className="mt-1 break-all font-mono text-[length:var(--t-2xs)] text-muted-foreground"
+                >
+                  SHA-256: {pendingConfirm.request.expectedSha256}
+                </p>
+              )}
+              {pendingConfirm.request.note && (
+                <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
+                  {pendingConfirm.request.note}
+                </p>
+              )}
             </div>
           </div>
           <div className="flex justify-end gap-2">

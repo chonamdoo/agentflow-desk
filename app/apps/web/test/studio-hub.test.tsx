@@ -565,4 +565,40 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     fireEvent.click(screen.getByTestId("studio-import-recipe-btn"));
     expect(onImportRecipe).toHaveBeenCalledTimes(1);
   });
+
+  it("disables session sign-off and composer controls fail-closed when handlers are undefined and syncs controlled activeTab", () => {
+    const { rerender } = render(
+      <StudioHub
+        studios={SAMPLE_STUDIOS}
+        recipes={SAMPLE_RECIPES}
+        sessionsByStudio={{ "tpl-shorts-sketch": [SAMPLE_SESSION] }}
+        deliverables={SAMPLE_VAULT_ENTRIES}
+        activeTab="sessions"
+        canRunBotCommand={false}
+      />,
+    );
+
+    const banner = screen.getByTestId("unverified-warning-banner");
+    expect(
+      (within(banner).getByRole("button", { name: "확인 완료" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect((screen.getByLabelText("스튜디오 지시 입력") as HTMLTextAreaElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByRole("button", { name: "전송" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "중지" }) as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(
+      <StudioHub
+        studios={SAMPLE_STUDIOS}
+        recipes={SAMPLE_RECIPES}
+        sessionsByStudio={{ "tpl-shorts-sketch": [SAMPLE_SESSION] }}
+        deliverables={SAMPLE_VAULT_ENTRIES}
+        activeTab="vault"
+        canRunBotCommand={false}
+      />,
+    );
+
+    expect(screen.getByTestId("studio-vault-tab")).toBeTruthy();
+  });
 });

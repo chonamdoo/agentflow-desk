@@ -167,7 +167,10 @@ export function adaptStudiosData(studios: readonly StudioWire[]): {
   return { cards, sessionsByStudio, deliverables };
 }
 
-export function adaptStudioRecipes(recipes: readonly StudioRecipeWire[]): StudioBotRecipeCard[] {
+export function adaptStudioRecipes(
+  recipes: readonly StudioRecipeWire[],
+  storedRecipeIds?: ReadonlySet<string>,
+): StudioBotRecipeCard[] {
   const byId = new Map<string, StudioBotRecipeCard>();
   for (const recipe of recipes) {
     const id = (recipe.recipeId ?? recipe.id ?? "").trim();
@@ -184,6 +187,13 @@ export function adaptStudioRecipes(recipes: readonly StudioRecipeWire[]): Studio
           })
           .filter((name) => name.length > 0)
       : [];
+    const explicitBuiltIn = recipe.builtIn ?? recipe.isBuiltIn;
+    const isBuiltIn =
+      typeof explicitBuiltIn === "boolean"
+        ? explicitBuiltIn
+        : storedRecipeIds !== undefined
+          ? !storedRecipeIds.has(id)
+          : false;
     byId.set(id, {
       id,
       name: recipe.name || id,
@@ -194,7 +204,7 @@ export function adaptStudioRecipes(recipes: readonly StudioRecipeWire[]): Studio
       pipelineStages: recipe.pipelineStages,
       artifactFilenames,
       qaChecks: recipe.qaChecks ?? [],
-      isBuiltIn: Boolean(recipe.builtIn ?? recipe.isBuiltIn),
+      isBuiltIn,
     });
   }
   return Array.from(byId.values());

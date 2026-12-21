@@ -27,8 +27,17 @@ export function isSafeBackupRelativePath(raw: string): boolean {
   if (raw.startsWith("/") || raw.endsWith("/") || raw.includes("\\") || raw.includes("//")) {
     return false;
   }
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return false;
+    }
+  }
   const segments = raw.split("/");
-  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+  return segments.every(
+    (segment) =>
+      segment.length > 0 && segment !== "." && segment !== ".." && !segment.includes(".."),
+  );
 }
 
 export const LowerSha256Schema = z.string().regex(LOWER_SHA256_RE);

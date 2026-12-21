@@ -193,4 +193,45 @@ describe("StudioCommandDialog", () => {
     expect(screen.queryByTestId("studio-command-input")).toBeNull();
     expect(executeStudioBotCommand).not.toHaveBeenCalled();
   });
+
+  it("clears pendingConfirm when expectedSha256 or note is edited and displays pinned digest", () => {
+    const executeStudioBotCommand = vi.fn();
+    render(
+      <StudioCommandDialog
+        open
+        onOpenChange={() => {}}
+        studiosApi={{ executeStudioBotCommand }}
+        canRunBotCommand
+      />,
+    );
+
+    fireEvent.change(screen.getByTestId("studio-command-input"), {
+      target: { value: "/bot approve studio-1 art-1" },
+    });
+    const sha1 = "a".repeat(64);
+    fireEvent.change(screen.getByTestId("studio-command-sha-input"), {
+      target: { value: sha1 },
+    });
+    fireEvent.change(screen.getByTestId("studio-command-note-input"), {
+      target: { value: "initial note" },
+    });
+    fireEvent.click(screen.getByTestId("studio-command-submit"));
+
+    expect(screen.getByTestId("studio-command-confirm-panel")).toBeTruthy();
+    expect(screen.getByTestId("studio-command-confirm-sha").textContent).toContain(sha1);
+
+    fireEvent.change(screen.getByTestId("studio-command-sha-input"), {
+      target: { value: "b".repeat(64) },
+    });
+    expect(screen.queryByTestId("studio-command-confirm-panel")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("studio-command-submit"));
+    expect(screen.getByTestId("studio-command-confirm-panel")).toBeTruthy();
+
+    fireEvent.change(screen.getByTestId("studio-command-note-input"), {
+      target: { value: "edited note" },
+    });
+    expect(screen.queryByTestId("studio-command-confirm-panel")).toBeNull();
+    expect(executeStudioBotCommand).not.toHaveBeenCalled();
+  });
 });
