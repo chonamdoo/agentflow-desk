@@ -473,6 +473,26 @@ fun AgentFlowAppShell(
     val projectTabSelection = key(activeHost?.id, realtimeConnected, backStack.firstOrNull() == AppDestination.Projects()) {
         rememberSaveable { mutableStateOf<String?>(null) }
     }
+    val directoryHost = activeHost?.takeIf {
+        allowEdit &&
+            !homeState.authExpired &&
+            !homeState.connectionLost &&
+            !homeState.isHostOffline &&
+            snapshot?.estop?.active != true &&
+            effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.QUARANTINE &&
+            effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.ADOPTING
+    }
+    val composerDirectorySource = remember(directoryHost, usageViewModel) {
+        directoryHost?.let { host ->
+            com.agentflow.mobile.ui.components.ComposerDirectorySource(
+                hostId = host.id,
+                baseUrl = host.baseUrl,
+                pairedAt = host.pairedAtEpochMs,
+            ) { target, skills ->
+                usageViewModel.composerDirectory(host, target, skills)
+            }
+        }
+    }
     ShellScreen(
         state = shellUiState(
             currentKey,
@@ -508,6 +528,7 @@ fun AgentFlowAppShell(
                         usageViewModel.sessionUsage(host, id)
                     }
                 },
+                com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
             ) {
             NavDisplay(
                 backStack = backStack,

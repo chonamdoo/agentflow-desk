@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -132,6 +133,212 @@ class HostFeatureRepositoriesTest {
                 assertEquals(0, second.requestCount)
                 assertEquals(17L, repo.sessionUsage(next, "bot:42").getOrThrow().used)
                 assertEquals(1, second.requestCount)
+            }
+        }
+    }
+
+    @Test
+    fun composerDirectoryMapsExactEndpointsFiltersKindsAndNormalizesSafeNames() = runTest {
+        assertFalse(ComposerDirectoryTarget.Home.hasFiles)
+        assertFalse(ComposerDirectoryTarget.Bot("bot-1").hasFiles)
+        assertTrue(ComposerDirectoryTarget.Project("proj-1").hasFiles)
+        assertTrue(ComposerDirectoryTarget.Session("sess-1").hasFiles)
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = UsageRepositoryImpl(hosts, api, registry)
+
+            server.enqueue(
+                MockResponse().setBody(
+                    """[
+                        {"name":"qa-summary","description":"QA","kind":"skill"},
+                        {"name":"skill:code-review","description":"CR","kind":"skill"},
+                        {"name":"qa-summary","description":"Dup","kind":"skill"},
+                        {"name":"deploy","description":"Cmd","kind":"command"},
+                        {"name":"/pm proj","description":"Bad1","kind":"skill"},
+                        {"name":"bad space","description":"Bad2","kind":"skill"},
+                        {"name":"bad/slash","description":"Bad3","kind":"skill"},
+                        {"name":"bad@at","description":"Bad4","kind":"skill"},
+                        {"name":"bad\"quote","description":"Bad5","kind":"skill"},
+                        {"name":"bad\nline","description":"Bad6","kind":"skill"},
+                        {"name":"bad\u202Ebidi","description":"Bad7","kind":"skill"},
+                        {"name":"..","description":"Bad8","kind":"skill"}
+                    ]""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """[
+                        {"name":"tdd","description":"TDD","kind":"skill"},
+                        {"name":"lint","description":"Cmd","kind":"command"}
+                    ]""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "root":"/repo",
+                        "truncated":false,
+                        "entries":[
+                            {"path":"src","kind":"dir","sizeBytes":0},
+                            {"path":"README.md","kind":"file","sizeBytes":12},
+                            {"path":"docs/release notes.md","kind":"file","sizeBytes":20},
+                            {"path":"README.md","kind":"file","sizeBytes":12},
+                            {"path":"/etc/passwd","kind":"file","sizeBytes":1},
+                            {"path":"../secret.env","kind":"file","sizeBytes":1},
+                            {"path":"src/../secret.env","kind":"file","sizeBytes":1},
+                            {"path":"./src/a.kt","kind":"file","sizeBytes":1},
+                            {"path":"src//a.kt","kind":"file","sizeBytes":1},
+                            {"path":"src\\a.kt","kind":"file","sizeBytes":1},
+                            {"path":"C:/Windows/win.ini","kind":"file","sizeBytes":1},
+                            {"path":"bad@file.kt","kind":"file","sizeBytes":1},
+                            {"path":"bad\"file.kt","kind":"file","sizeBytes":1},
+                            {"path":"bad\nfile.kt","kind":"file","sizeBytes":1}
+                        ]
+                    }""",
+                ),
+            )
+            server.enqueue(MockResponse().setBody("""[{"name":"diagnose","description":"Diag","kind":"skill"}]"""))
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"root":"/repo","truncated":false,"entries":[{"path":"app/Main.kt","kind":"file","sizeBytes":99},{"path":"app","kind":"dir","sizeBytes":0}]}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "botId":"bot-1",
+                        "skills":[
+                            {"skillId":"qa-id","name":"qa-summary"},
+                            {"skillId":"fallback-id","name":" "},
+                            {"skillId":"null-name-id"},
+                            {"skillId":"bad/id","name":"bad space"}
+                        ],
+                        "items":[]
+                    }""",
+                ),
+            )
+
+            assertEquals(
+                listOf("qa-summary", "code-review"),
+                repo.composerDirectory(host, ComposerDirectoryTarget.Home, skills = true).getOrThrow(),
+            )
+            assertEquals(
+                listOf("tdd"),
+                repo.composerDirectory(host, ComposerDirectoryTarget.Project("proj-1"), skills = true).getOrThrow(),
+            )
+            assertEquals(
+                listOf("README.md", "docs/release notes.md"),
+                repo.composerDirectory(host, ComposerDirectoryTarget.Project("proj-1"), skills = false).getOrThrow(),
+            )
+            assertEquals(
+                listOf("diagnose"),
+                repo.composerDirectory(host, ComposerDirectoryTarget.Session("sess-1"), skills = true).getOrThrow(),
+            )
+            assertEquals(
+                listOf("app/Main.kt"),
+                repo.composerDirectory(host, ComposerDirectoryTarget.Session("sess-1"), skills = false).getOrThrow(),
+            )
+            assertEquals(
+                listOf("qa-summary", "fallback-id", "null-name-id"),
+                repo.composerDirectory(host, ComposerDirectoryTarget.Bot("bot-1"), skills = true).getOrThrow(),
+            )
+            assertEquals(
+                emptyList<String>(),
+                repo.composerDirectory(host, ComposerDirectoryTarget.Home, skills = false).getOrThrow(),
+            )
+            assertEquals(
+                emptyList<String>(),
+                repo.composerDirectory(host, ComposerDirectoryTarget.Bot("bot-1"), skills = false).getOrThrow(),
+            )
+
+            assertEquals(6, server.requestCount)
+            val expectedPaths = listOf(
+                "/api/commands",
+                "/api/projects/proj-1/commands",
+                "/api/projects/proj-1/files",
+                "/api/sessions/sess-1/commands",
+                "/api/sessions/sess-1/files",
+                "/api/bots/bot-1/skills",
+            )
+            for (expectedPath in expectedPaths) {
+                val req = server.takeRequest()
+                assertEquals("GET", req.method)
+                assertEquals(expectedPath, req.path)
+                assertEquals("Bearer test-token", req.getHeader("Authorization"))
+            }
+        }
+    }
+
+    @Test
+    fun composerDirectoryRejectsInvalidTargetsReadOnlyMalformedAndChangedHosts() = runTest {
+        MockWebServer().use { first ->
+            MockWebServer().use { second ->
+                val hosts = FakeHostRepository()
+                val host = requireNotNull(hosts.activeProfile.value).copy(
+                    baseUrl = first.url("/").toString().trimEnd('/'),
+                    pairedAtEpochMs = 1_000L,
+                )
+                val readOnlyHost = host.copy(scope = "mobile:readonly")
+                val next = host.copy(baseUrl = second.url("/").toString().trimEnd('/'), pairedAtEpochMs = 2_000L)
+                hosts.activeProfile.value = host
+                val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+                val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+                val repo = UsageRepositoryImpl(hosts, api, registry)
+
+                for (invalidTarget in listOf(
+                    ComposerDirectoryTarget.Project(""),
+                    ComposerDirectoryTarget.Project(".."),
+                    ComposerDirectoryTarget.Session("a/b"),
+                    ComposerDirectoryTarget.Session("a?x=1"),
+                    ComposerDirectoryTarget.Bot(" "),
+                    ComposerDirectoryTarget.Bot("a\\b"),
+                )) {
+                    assertTrue(repo.composerDirectory(host, invalidTarget, skills = true).isFailure)
+                    assertTrue(repo.composerDirectory(host, invalidTarget, skills = false).isFailure)
+                }
+                assertEquals(0, first.requestCount)
+
+                hosts.activeProfile.value = readOnlyHost
+                assertTrue(repo.composerDirectory(readOnlyHost, ComposerDirectoryTarget.Home, skills = true).isFailure)
+                assertTrue(repo.composerDirectory(readOnlyHost, ComposerDirectoryTarget.Project("p1"), skills = false).isFailure)
+                assertEquals(0, first.requestCount)
+
+                hosts.activeProfile.value = host
+                first.enqueue(MockResponse().setBody("""{"botId":"bot-other","skills":[{"skillId":"qa"}]}"""))
+                assertTrue(repo.composerDirectory(host, ComposerDirectoryTarget.Bot("bot-1"), skills = true).isFailure)
+                first.enqueue(MockResponse().setBody("""{"botId":"bot-1"}"""))
+                assertTrue(repo.composerDirectory(host, ComposerDirectoryTarget.Bot("bot-1"), skills = true).isFailure)
+                first.enqueue(MockResponse().setBody("""{}"""))
+                assertTrue(repo.composerDirectory(host, ComposerDirectoryTarget.Project("p1"), skills = false).isFailure)
+                first.enqueue(MockResponse().setResponseCode(500))
+                assertTrue(repo.composerDirectory(host, ComposerDirectoryTarget.Home, skills = true).isFailure)
+
+                registry.update(next.baseUrl, "test-token", next.id, next.pairedAtEpochMs)
+                assertTrue(repo.composerDirectory(host, ComposerDirectoryTarget.Home, skills = true).isFailure)
+                assertTrue(repo.composerDirectory(next, ComposerDirectoryTarget.Home, skills = true).isFailure)
+                hosts.activeProfile.value = next
+                assertTrue(repo.composerDirectory(host, ComposerDirectoryTarget.Home, skills = true).isFailure)
+                assertEquals(0, second.requestCount)
+
+                second.enqueue(MockResponse().setBody("""[{"name":"ok-skill","description":"OK","kind":"skill"}]"""))
+                assertEquals(
+                    listOf("ok-skill"),
+                    repo.composerDirectory(next, ComposerDirectoryTarget.Home, skills = true).getOrThrow(),
+                )
+                assertEquals(1, second.requestCount)
+
+                second.enqueue(MockResponse().setResponseCode(401))
+                assertTrue(
+                    repo.composerDirectory(next, ComposerDirectoryTarget.Home, skills = true).exceptionOrNull()
+                        is UnauthorizedSessionException,
+                )
+                assertTrue(registry.snapshot()?.isRevoked == true)
             }
         }
     }

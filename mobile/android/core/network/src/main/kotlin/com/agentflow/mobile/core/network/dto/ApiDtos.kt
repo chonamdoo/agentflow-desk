@@ -959,6 +959,35 @@ data class UsageTotalsDto(
 data class SessionUsageDto(val sessionId: String, val contextUsage: SessionContextDto? = null)
 
 @Serializable
+data class ComposerSlashCommandDto(
+    val name: String,
+    val kind: String,
+)
+
+@Serializable
+data class ComposerFolderEntryDto(
+    val path: String,
+    val kind: String,
+)
+
+@Serializable
+data class ComposerFolderFilesDto(
+    val entries: List<ComposerFolderEntryDto>,
+)
+
+@Serializable
+data class BotPinnedSkillDto(
+    val skillId: String,
+    val name: String? = null,
+)
+
+@Serializable
+data class BotPinnedSkillsDto(
+    val botId: String,
+    val skills: List<BotPinnedSkillDto>,
+)
+
+@Serializable
 data class SessionContextDto(
     val usageStatus: String,
     val usedTokens: Long? = null,

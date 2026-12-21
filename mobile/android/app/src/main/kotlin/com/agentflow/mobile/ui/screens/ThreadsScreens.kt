@@ -109,6 +109,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserActivityState
@@ -1986,6 +1987,11 @@ private fun BotChatComposerSlot(
     val composer by composerStateFlow.collectAsStateWithLifecycle()
     val enabled = lockReason == null
     val canSend = (composer.input.isNotBlank() || composer.attachments.isNotEmpty()) && !composer.isSending
+    val directoryTarget = if (enabled && canSelectModel && canAttach) {
+        botId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Bot(it) }
+    } else {
+        null
+    }
     var showAttachmentSheet by remember(botId, enabled) { mutableStateOf(false) }
     val picker = com.agentflow.mobile.ui.components.rememberChatAttachmentPicker(
         onAttachmentReady = { if (enabled) onAddAttachment(it) },
@@ -2041,6 +2047,7 @@ private fun BotChatComposerSlot(
             footerSlot = lockReason?.let { reason ->
                 { ComposerLockNotice(reason) }
             },
+            directoryTarget = directoryTarget,
         )
     }
     if (showAttachmentSheet) {

@@ -22,6 +22,16 @@ data class ComposerUsage(
     val compactionOwner: String? = null,
 )
 
+sealed interface ComposerDirectoryTarget {
+    val hasFiles: Boolean
+        get() = this is Project || this is Session
+
+    data object Home : ComposerDirectoryTarget
+    data class Project(val projectId: String) : ComposerDirectoryTarget
+    data class Session(val sessionId: String) : ComposerDirectoryTarget
+    data class Bot(val botId: String) : ComposerDirectoryTarget
+}
+
 enum class LimitLevel { OK, WARNING, LIMITED }
 
 data class LimitWindowRow(

@@ -43,6 +43,7 @@ import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
+import com.agentflow.mobile.core.network.dto.BotPinnedSkillsDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
@@ -50,6 +51,8 @@ import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
+import com.agentflow.mobile.core.network.dto.ComposerFolderFilesDto
+import com.agentflow.mobile.core.network.dto.ComposerSlashCommandDto
 import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
 import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
 import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
@@ -173,6 +176,12 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun sendHomeProjectRequest(request: HomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()
     override suspend fun confirmHomeProjectRequest(bindingId: String, request: ConfirmHomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()
     override suspend fun getSessionUsage(id: String, binding: HostBinding): Response<SessionUsageDto> = unused()
+    override suspend fun getCommands(binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
+    override suspend fun getProjectCommands(id: String, binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
+    override suspend fun getProjectFiles(id: String, binding: HostBinding): Response<ComposerFolderFilesDto> = unused()
+    override suspend fun getSessionCommands(id: String, binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
+    override suspend fun getSessionFiles(id: String, binding: HostBinding): Response<ComposerFolderFilesDto> = unused()
+    override suspend fun getBotSkills(botId: String, binding: HostBinding): Response<BotPinnedSkillsDto> = unused()
     override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
     override suspend fun getUsageLimits(binding: HostBinding?): Response<RateLimitsDto> = unused()
     override suspend fun getUsageBudgets(): Response<BudgetsDto> = unused()

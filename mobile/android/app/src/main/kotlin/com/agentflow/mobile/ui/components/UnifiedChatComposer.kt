@@ -62,6 +62,11 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -89,6 +94,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 
 internal enum class ComposerPrimaryActionMode {
     SENDING,
@@ -152,6 +158,7 @@ internal fun UnifiedChatComposer(
     showVoiceButton: Boolean = true,
     suggestionsSlot: (@Composable () -> Unit)? = null,
     onImeComposingChanged: ((Boolean) -> Unit)? = null,
+    directoryTarget: ComposerDirectoryTarget? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val host = LocalComposerUsage.current
@@ -218,6 +225,45 @@ internal fun UnifiedChatComposer(
         currentImeComposingChanged?.invoke(isComposingNow)
     }
     val source = host?.takeIf { usageSessionId.isNotBlank() }
+    val directorySource = LocalComposerDirectory.current?.takeIf { it.isValidSource() }
+    val validDirectoryTarget = directoryTarget?.takeIf { it.isValidTarget() }
+    val canQueryDirectory = enabled && !isSending && !voiceMode && validDirectoryTarget != null && directorySource != null
+    val rawDirectoryQuery = if (canQueryDirectory) {
+        ComposerDirectoryQuery.active(value, allowFiles = validDirectoryTarget.hasFiles)
+    } else {
+        null
+    }
+    val baseDirectoryScope = if (canQueryDirectory && rawDirectoryQuery != null) {
+        ComposerDirectoryScope(
+            hostId = directorySource.hostId,
+            baseUrl = directorySource.baseUrl,
+            pairedAt = directorySource.pairedAt,
+            target = validDirectoryTarget,
+            skills = rawDirectoryQuery.isSkill,
+        )
+    } else {
+        null
+    }
+    var directoryDismissed by remember(baseDirectoryScope) { mutableStateOf(false) }
+    val activeDirectoryScope = if (directoryDismissed) null else baseDirectoryScope
+    val activeDirectoryQuery = if (activeDirectoryScope != null) rawDirectoryQuery else null
+    val directoryState = remember(activeDirectoryScope) { activeDirectoryScope?.let(::ComposerDirectoryState) }
+    var directoryRetryToken by remember(activeDirectoryScope) { mutableIntStateOf(0) }
+    val currentValue by rememberUpdatedState(value)
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentIsSending by rememberUpdatedState(isSending)
+    val currentDirectoryScope by rememberUpdatedState(activeDirectoryScope)
+    val currentDirectoryTarget by rememberUpdatedState(validDirectoryTarget)
+    DisposableEffect(directoryState) {
+        onDispose {
+            directoryState?.clear()
+        }
+    }
+    LaunchedEffect(directoryState, directoryRetryToken) {
+        if (directoryState != null && directorySource != null) {
+            directoryState.load(directorySource)
+        }
+    }
     val primaryAction = resolveComposerPrimaryAction(
         value = value,
         attachmentsCount = attachments.size,
@@ -299,7 +345,40 @@ internal fun UnifiedChatComposer(
             onOpenSettings = activeVoice::openAppSettings,
             onDismiss = activeVoice::dismissBanner,
         )
-        suggestionsSlot?.invoke()
+        if (activeDirectoryQuery != null && directoryState != null) {
+            ComposerDirectorySuggestionsPanel(
+                query = activeDirectoryQuery,
+                state = directoryState,
+                enabled = enabled && !isSending,
+                onSelect = { selected ->
+                    val liveTarget = currentDirectoryTarget ?: return@ComposerDirectorySuggestionsPanel
+                    if (!currentEnabled || currentIsSending || currentDirectoryScope != directoryState.scope) {
+                        return@ComposerDirectorySuggestionsPanel
+                    }
+                    val liveValue = currentValue
+                    val liveQuery = ComposerDirectoryQuery.active(liveValue, allowFiles = liveTarget.hasFiles)
+                    if (liveQuery != activeDirectoryQuery) {
+                        return@ComposerDirectorySuggestionsPanel
+                    }
+                    val updated = liveQuery.inserting(selected, liveValue) ?: return@ComposerDirectorySuggestionsPanel
+                    activeVoice.cancelForManualEdit()
+                    if (textFieldValue.composition != null) {
+                        textFieldValue = textFieldValue.copy(composition = null)
+                        currentImeComposingChanged?.invoke(false)
+                    }
+                    onEdit(updated)
+                    focusRequester?.let { runCatching { it.requestFocus() } }
+                },
+                onRetry = {
+                    if (currentEnabled && !currentIsSending && currentDirectoryScope == directoryState.scope) {
+                        directoryRetryToken += 1
+                    }
+                },
+                onDismiss = { directoryDismissed = true },
+            )
+        } else {
+            suggestionsSlot?.invoke()
+        }
         Column(
             modifier = Modifier
                 .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
@@ -453,6 +532,17 @@ internal fun UnifiedChatComposer(
                                     .fillMaxWidth()
                                     .heightIn(min = minInputHeight, max = maxInputHeight)
                                     .testTag("composer-input")
+                                    .onPreviewKeyEvent { event ->
+                                        if (event.type == KeyEventType.KeyDown &&
+                                            event.key == Key.Escape &&
+                                            activeDirectoryQuery != null
+                                        ) {
+                                            directoryDismissed = true
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
                                     .onFocusChanged { isInputFocused = it.isFocused }
                                     .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                                 enabled = enabled,

@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.McpPreviewServer
+import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.SubscriptionLimit
@@ -209,6 +210,11 @@ interface AfActionRepository {
 interface UsageRepository {
     fun subscriptionLimits(host: HostProfile): Flow<Loadable<List<SubscriptionLimit>?>>
     suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage>
+    suspend fun composerDirectory(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+    ): Result<List<String>>
     suspend fun load(): Result<UsageSnapshot>
 }
 
