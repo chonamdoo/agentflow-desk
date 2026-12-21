@@ -611,10 +611,9 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
         }
     }
 
-    assert_eq!(items["oncall.repro_mobile_lease"], items["oncall.repro"]);
-
     let (_, body) = request(h.port(), Some(TOKEN), "GET", "/api/snapshot").await;
     assert!(body["features"]["automations"].is_boolean(), "{body}");
+    assert_eq!(items["oncall.repro_mobile_lease"], items["oncall.repro"]);
     h.shutdown().await;
 }
 
@@ -834,6 +833,29 @@ async fn t5_other_error_envelopes_keep_their_shape() {
 }
 
 #[tokio::test]
+async fn browser_host_ws_rejects_unauthenticated_and_authorized_requests() {
+    let h = Harness::start("browser-host").await;
+    for token in [None, Some("wrong-token-0123456789abcdef0123456789")] {
+        let (status, body) = websocket_upgrade(h.port(), "/ws/browser-host", token).await;
+        assert_eq!(status, 401, "unauthenticated WS /ws/browser-host: {body}");
+        assert!(body["error"].get("capability").is_none(), "{body}");
+        assert!(body["error"].get("reason").is_none(), "{body}");
+        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
+    }
+    let (host_status, host_body) =
+        websocket_upgrade(h.port(), "/ws/browser-host", Some(TOKEN)).await;
+    assert_eq!(host_status, 501, "/ws/browser-host: {host_body}");
+    assert_rejected(
+        StatusCode::NOT_IMPLEMENTED,
+        &host_body,
+        "workbench.browser",
+        "not_built",
+        "WS /ws/browser-host",
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     let h = Harness::start_with_upstream("t6", Some("http://127.0.0.1:9".to_string())).await;
     let rows_before = db_row_total(&h.data_dir);
@@ -977,29 +999,6 @@ async fn t8_direct_api_runtime_capabilities_are_always_disabled() {
                     || row.capability.id().starts_with("providers.google_")
             )
             .all(|row| row.routes.is_empty())
-    );
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn browser_host_ws_rejects_unauthenticated_and_authorized_requests() {
-    let h = Harness::start("browser-host").await;
-    for token in [None, Some("wrong-token-0123456789abcdef0123456789")] {
-        let (status, body) = websocket_upgrade(h.port(), "/ws/browser-host", token).await;
-        assert_eq!(status, 401, "unauthenticated WS /ws/browser-host: {body}");
-        assert!(body["error"].get("capability").is_none(), "{body}");
-        assert!(body["error"].get("reason").is_none(), "{body}");
-        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
-    }
-    let (host_status, host_body) =
-        websocket_upgrade(h.port(), "/ws/browser-host", Some(TOKEN)).await;
-    assert_eq!(host_status, 501, "/ws/browser-host: {host_body}");
-    assert_rejected(
-        StatusCode::NOT_IMPLEMENTED,
-        &host_body,
-        "workbench.browser",
-        "not_built",
-        "WS /ws/browser-host",
     );
     h.shutdown().await;
 }
