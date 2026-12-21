@@ -70,6 +70,7 @@ define_capability_ids!(
     QaMobileTooling => "qa.mobile_tooling",
     QaIosSimulatorInput => "qa.ios_simulator_input",
     OncallRepro => "oncall.repro",
+    OncallReproMobileLease => "oncall.repro_mobile_lease",
     AfGcRun => "af.gc_run",
     ProvidersAgyReadOnly => "providers.agy_read_only",
     BotsWorkflowHandoffSteps => "bots.workflow_handoff_steps",

@@ -243,6 +243,11 @@ pub(super) const ROWS: &[Row] = &[
         state: oncall_repro,
     },
     Row {
+        capability: Capability::OncallReproMobileLease,
+        routes: &[],
+        state: oncall_repro,
+    },
+    Row {
         capability: Capability::AfGcRun,
         routes: &[route(Verb::Post, "/api/af/gc")],
         state: missing_dependency,

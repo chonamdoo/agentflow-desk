@@ -48,6 +48,7 @@ export const CapabilityId = z.enum([
   "qa.mobile_tooling",
   "qa.ios_simulator_input",
   "oncall.repro",
+  "oncall.repro_mobile_lease",
   "af.gc_run",
   "providers.agy_read_only",
   "bots.workflow_handoff_steps",

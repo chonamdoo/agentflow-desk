@@ -74,10 +74,16 @@ describe("capability contract", () => {
       "providers.anthropic_messages",
       "providers.openai_responses",
       "providers.google_generate_content",
+      "oncall.repro_mobile_lease",
     ] as const) {
       expect(capabilityState(known, id)).toEqual(closed);
       expect(capabilityState(undefined, id)).toEqual(closed);
     }
+    const generalOnly = Capabilities.parse({
+      schema: 1,
+      items: { "oncall.repro": { state: "available" } },
+    });
+    expect(capabilityState(generalOnly, "oncall.repro_mobile_lease")).toEqual(closed);
     const future = Capabilities.parse({
       schema: 2,
       items: { "voice.speech": { state: "available" } },

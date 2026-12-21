@@ -2230,26 +2230,40 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
         "owner-side result route is removed; results come only from the leased QA node"
     );
 
-    let web_plan = create_and_approve_plan(
-        port,
-        json!({
-            "title": "C44 web surface",
-            "incidentSummary": "HTTP 503 on /bots page",
-            "surface": "web",
-            "dedupeKey": "inc-c44-web"
-        }),
-    )
-    .await;
-    let (st_web, web_res) = dispatch(
-        port,
-        &web_plan,
-        json!({ "nodeId": "node-c44-a", "projectId": pid }),
-    )
-    .await;
-    assert_eq!(st_web, StatusCode::NOT_IMPLEMENTED, "{web_res}");
-    assert_eq!(web_res["error"]["code"], "capability_unavailable");
-    assert_eq!(web_res["error"]["capability"], "oncall.repro");
-    assert_eq!(web_res["error"]["reason"], "unsupported_platform");
+    let (st_snap, _, snapshot) =
+        send_request_raw(port, "GET", "/api/snapshot", Some(TEST_TOKEN), None).await;
+    assert_eq!(st_snap, StatusCode::OK);
+    assert_eq!(
+        snapshot["capabilities"]["items"]["oncall.repro_mobile_lease"],
+        json!({ "state": "available" })
+    );
+
+    for surface in ["web", "gpui", "api"] {
+        let surface_plan = create_and_approve_plan(
+            port,
+            json!({
+                "title": format!("C44 {surface} surface"),
+                "incidentSummary": "HTTP 503 on /bots page",
+                "surface": surface,
+                "dedupeKey": format!("inc-c44-{surface}")
+            }),
+        )
+        .await;
+        let (st_rej, rej) = dispatch(
+            port,
+            &surface_plan,
+            json!({ "nodeId": "node-c44-a", "projectId": pid }),
+        )
+        .await;
+        assert_eq!(st_rej, StatusCode::NOT_IMPLEMENTED, "{surface}: {rej}");
+        assert_eq!(rej["error"]["code"], "capability_unavailable");
+        assert_eq!(rej["error"]["capability"], "oncall.repro");
+        assert_eq!(rej["error"]["reason"], "unsupported_platform");
+        assert!(
+            oncall_qa_requests(port).await.is_empty(),
+            "unsupported {surface} dispatch must not create QA rows"
+        );
+    }
 
     let bad_ref_plan = create_and_approve_plan(
         port,
