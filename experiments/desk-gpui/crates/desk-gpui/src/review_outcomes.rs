@@ -769,6 +769,25 @@ impl DeskApp {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl DeskApp {
+    pub(super) fn review_outcomes_missing_project(&self) -> Option<&str> {
+        match self.review_outcomes.report {
+            Report::Missing => self.review_outcomes.project.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn review_outcomes_daily_open(&self) -> bool {
+        self.review_outcomes.page == Page::Daily
+    }
+
+    #[cfg(not(feature = "gallery-observe"))]
+    pub(super) fn open_review_outcomes_daily(&mut self, cx: &mut Context<Self>) {
+        self.show_evaluation_page(Page::Daily, cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
