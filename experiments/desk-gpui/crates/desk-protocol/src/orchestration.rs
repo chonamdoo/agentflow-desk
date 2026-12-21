@@ -4,6 +4,16 @@ use serde_json::Value;
 use crate::sessions::SendMessageModelSelection;
 use crate::transcript::WhenBusy;
 
+#[path = "swarm_batches.rs"]
+pub mod swarm_batches;
+pub use swarm_batches::{
+    MAX_SWARM_BATCH_LIMIT, MAX_SWARM_SLICE_REF_LEN, SwarmBatchDecisionAction,
+    SwarmBatchDecisionResponse, SwarmBatchDetail, SwarmBatchDispatchError, SwarmBatchIntegration,
+    SwarmBatchListResponse, SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchScope,
+    SwarmBatchSliceDetail, SwarmBatchSliceOutcome, SwarmBatchSliceStatus, SwarmBatchState,
+    SwarmBatchStateFilter, SwarmDecision, normalize_retry_slice_refs,
+};
+
 /// Request payload for `POST /api/orchestration/home/project-request`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

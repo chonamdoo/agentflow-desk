@@ -279,7 +279,11 @@ pub use ops_studios::{
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
-    HomeProjectRequestResponse,
+    HomeProjectRequestResponse, SwarmBatchDecisionAction, SwarmBatchDecisionResponse,
+    SwarmBatchDetail, SwarmBatchDispatchError, SwarmBatchIntegration, SwarmBatchListResponse,
+    SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchScope, SwarmBatchSliceDetail,
+    SwarmBatchSliceOutcome, SwarmBatchSliceStatus, SwarmBatchState, SwarmBatchStateFilter,
+    SwarmDecision, normalize_retry_slice_refs,
 };
 pub use personal_connections::{
     PersonalAffectedLink, PersonalBotSummary, PersonalChatAnswer, PersonalChatItem,

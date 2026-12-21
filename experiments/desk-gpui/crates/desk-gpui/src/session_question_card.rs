@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use desk_protocol::orchestration::swarm_batches::validate_swarm_action_key;
 use desk_protocol::{
     DeskError, InboxItem, InboxItemKind, InboxItemStatus, ItemStatus, RuntimeResponse,
     SessionQuestionValidationError, SessionRequestRespondReceipt, UserQuestionItemFields,
@@ -20,10 +21,30 @@ use gpui::{
 };
 
 use crate::composer::{ComposerBuffer, build_composer_text_runs};
+use crate::swarm_batches::LinkedSliceQuestion;
 use crate::theme::{
     ThemePalette, amber_rimmed_card, border, danger_pill_colors, is_primary_shortcut_modifier,
     primary_action_style, radius, space, type_scale,
 };
+
+#[derive(Debug, Clone)]
+pub(crate) enum QuestionCardOrigin {
+    Session {
+        expected_session_id: Option<String>,
+        transcript_item: Option<UserQuestionItemFields>,
+    },
+    SwarmDecision {
+        expected_run_id: Option<String>,
+        transcript_item: Option<UserQuestionItemFields>,
+    },
+}
+
+impl QuestionCardOrigin {
+    #[cfg(test)]
+    fn allows_cancel(&self) -> bool {
+        matches!(self, Self::Session { .. })
+    }
+}
 
 pub type SessionQuestionRespondHandler =
     Arc<dyn Fn(String, String, String, RuntimeResponse) -> Result<(), String> + Send + Sync>;
@@ -108,6 +129,68 @@ impl SessionQuestionMeta {
                     ));
                 }
             }
+        }
+        validate_question_schema(&self.questions)
+    }
+
+    fn verify_for_origin(
+        &self,
+        origin: &QuestionCardOrigin,
+    ) -> Result<(), SessionQuestionValidationError> {
+        match origin {
+            QuestionCardOrigin::Session {
+                expected_session_id,
+                transcript_item,
+            } => self.verify_for_surface(expected_session_id.as_deref(), transcript_item.as_ref()),
+            QuestionCardOrigin::SwarmDecision {
+                expected_run_id,
+                transcript_item,
+            } => {
+                self.verify_for_swarm_decision(expected_run_id.as_deref(), transcript_item.as_ref())
+            }
+        }
+    }
+
+    fn verify_for_swarm_decision(
+        &self,
+        expected_run_id: Option<&str>,
+        transcript_item: Option<&UserQuestionItemFields>,
+    ) -> Result<(), SessionQuestionValidationError> {
+        if !self
+            .inbox_id
+            .strip_prefix("af:")
+            .is_some_and(|rest| !rest.is_empty())
+        {
+            return Err(SessionQuestionValidationError::InvalidIdentifier("inboxId"));
+        }
+        validate_session_question_identifier(&self.inbox_id, "inboxId")?;
+        validate_session_question_identifier(&self.session_id, "sessionId")?;
+        if let Some(expected_run_id) = expected_run_id
+            && expected_run_id != self.session_id
+        {
+            return Err(SessionQuestionValidationError::SessionMismatch);
+        }
+        validate_swarm_action_key(&self.request_id)
+            .ok_or(SessionQuestionValidationError::InvalidIdentifier("requestId"))?;
+        validate_swarm_action_key(&self.item_id)
+            .ok_or(SessionQuestionValidationError::InvalidIdentifier("itemId"))?;
+        if self.request_id != self.item_id {
+            return Err(SessionQuestionValidationError::ItemIdMismatch);
+        }
+        if transcript_item.is_some() {
+            return Err(SessionQuestionValidationError::InvalidSchema(
+                "묶음 작업 결정 질문에는 대화 항목을 연결할 수 없습니다.".to_string(),
+            ));
+        }
+        if self.questions.len() != 1 || self.questions[0].id != "decision" {
+            return Err(SessionQuestionValidationError::InvalidSchema(
+                "묶음 작업 결정 질문은 단일 decision 프롬프트만 허용합니다.".to_string(),
+            ));
+        }
+        if self.questions[0].multi_select {
+            return Err(SessionQuestionValidationError::MultiSelectNotAllowed(
+                self.questions[0].id.clone(),
+            ));
         }
         validate_question_schema(&self.questions)
     }
@@ -493,7 +576,11 @@ impl SessionQuestionDraftStore {
         }
         let draft = self.drafts.entry(key.clone()).or_default();
         let entry = draft.per_question.entry(question.id.clone()).or_default();
-        entry.custom_open = !entry.custom_open;
+        entry.custom_open = if question.options.is_empty() {
+            true
+        } else {
+            !entry.custom_open
+        };
         if entry.custom_open && !question.multi_select {
             entry.selected_option_ids.clear();
         }
@@ -539,13 +626,12 @@ impl SessionQuestionDraftStore {
         Some(target_ix)
     }
 
-    pub fn build_validated_answer(
+    pub(crate) fn build_validated_answer_for_origin(
         &self,
         meta: &SessionQuestionMeta,
-        expected_session_id: Option<&str>,
-        transcript_item: Option<&UserQuestionItemFields>,
+        origin: &QuestionCardOrigin,
     ) -> Result<RuntimeResponse, SessionQuestionValidationError> {
-        meta.verify_for_surface(expected_session_id, transcript_item)?;
+        meta.verify_for_origin(origin)?;
         let key = meta.draft_key();
         let draft = self.drafts.get(&key);
         let mut raw_answers = BTreeMap::new();
@@ -557,7 +643,7 @@ impl SessionQuestionDraftStore {
                         vals.push(opt_id.clone());
                     }
                 }
-                if q.allow_free_text && q_draft.custom_open {
+                if q.allow_free_text && (q_draft.custom_open || q.options.is_empty()) {
                     if q_draft.custom_text.trim().is_empty() {
                         if vals.is_empty() {
                             return Err(SessionQuestionValidationError::EmptyAnswer(q.id.clone()));
@@ -576,11 +662,10 @@ impl SessionQuestionDraftStore {
         Ok(RuntimeResponse::Answer { answers: validated })
     }
 
-    pub fn begin_submit(
+    pub(crate) fn begin_submit_for_origin(
         &mut self,
         meta: &SessionQuestionMeta,
-        expected_session_id: Option<&str>,
-        transcript_item: Option<&UserQuestionItemFields>,
+        origin: &QuestionCardOrigin,
         gate_blocked: bool,
     ) -> Result<RuntimeResponse, String> {
         if gate_blocked {
@@ -595,7 +680,7 @@ impl SessionQuestionDraftStore {
         if self.is_in_flight(&meta.session_id, &meta.request_id) {
             return Err("이미 응답을 저장하는 중입니다.".to_string());
         }
-        match self.build_validated_answer(meta, expected_session_id, transcript_item) {
+        match self.build_validated_answer_for_origin(meta, origin) {
             Ok(response) => {
                 let mut in_flight = self.in_flight.lock().expect("question_in_flight");
                 if !in_flight.insert(flight_key.clone()) {
@@ -611,6 +696,20 @@ impl SessionQuestionDraftStore {
                 Err(msg)
             }
         }
+    }
+
+    pub fn begin_submit(
+        &mut self,
+        meta: &SessionQuestionMeta,
+        expected_session_id: Option<&str>,
+        transcript_item: Option<&UserQuestionItemFields>,
+        gate_blocked: bool,
+    ) -> Result<RuntimeResponse, String> {
+        let origin = QuestionCardOrigin::Session {
+            expected_session_id: expected_session_id.map(ToString::to_string),
+            transcript_item: transcript_item.cloned(),
+        };
+        self.begin_submit_for_origin(meta, &origin, gate_blocked)
     }
 
     pub fn begin_cancel(
@@ -1534,22 +1633,18 @@ fn dispatch_question_submit<V: 'static>(
     this: &mut V,
     draft_store_mut: fn(&mut V) -> &mut SessionQuestionDraftStore,
     meta: &SessionQuestionMeta,
-    expected_session_id: Option<&str>,
-    transcript_item: Option<&UserQuestionItemFields>,
+    origin: &QuestionCardOrigin,
     gate_blocked: bool,
     on_respond: &SessionQuestionRespondHandler,
 ) {
-    if let Ok(payload) = draft_store_mut(this).begin_submit(
-        meta,
-        expected_session_id,
-        transcript_item,
-        gate_blocked,
-    ) && let Err(err_msg) = on_respond(
-        meta.inbox_id.clone(),
-        meta.session_id.clone(),
-        meta.request_id.clone(),
-        payload,
-    ) {
+    if let Ok(payload) = draft_store_mut(this).begin_submit_for_origin(meta, origin, gate_blocked)
+        && let Err(err_msg) = on_respond(
+            meta.inbox_id.clone(),
+            meta.session_id.clone(),
+            meta.request_id.clone(),
+            payload,
+        )
+    {
         draft_store_mut(this).abort_in_flight(&meta.session_id, &meta.request_id, err_msg);
     }
 }
@@ -1584,6 +1679,33 @@ pub fn render_session_question_card<V: 'static>(
     config: SessionQuestionCardConfig<V>,
     cx: &mut Context<V>,
 ) -> Div {
+    let origin = QuestionCardOrigin::Session {
+        expected_session_id: config.expected_session_id.clone(),
+        transcript_item: config.transcript_item.clone(),
+    };
+    render_question_card_with_origin(meta, origin, view, config, cx)
+}
+
+pub(crate) fn render_swarm_decision_card<V: 'static>(
+    question: &LinkedSliceQuestion,
+    view: &V,
+    config: SessionQuestionCardConfig<V>,
+    cx: &mut Context<V>,
+) -> Div {
+    let origin = QuestionCardOrigin::SwarmDecision {
+        expected_run_id: config.expected_session_id.clone(),
+        transcript_item: config.transcript_item.clone(),
+    };
+    render_question_card_with_origin(&question.meta, origin, view, config, cx)
+}
+
+fn render_question_card_with_origin<V: 'static>(
+    meta: &SessionQuestionMeta,
+    origin: QuestionCardOrigin,
+    view: &V,
+    config: SessionQuestionCardConfig<V>,
+    cx: &mut Context<V>,
+) -> Div {
     let palette = config.palette;
     let store = (config.draft_store)(view);
     let draft_key = meta.draft_key();
@@ -1592,13 +1714,9 @@ pub fn render_session_question_card<V: 'static>(
     let inline_error = store
         .inline_error(&meta.session_id, &meta.request_id)
         .map(ToString::to_string);
-    let verification = meta.verify_for_surface(
-        config.expected_session_id.as_deref(),
-        config.transcript_item.as_ref(),
-    );
+    let verification = meta.verify_for_origin(&origin);
     let can_interact = verification.is_ok() && !config.gate_blocked && !is_in_flight;
     let (submit_bg, submit_fg) = primary_action_style(palette, can_interact);
-    let (cancel_fg, cancel_bg, cancel_border) = danger_pill_colors(palette);
     let draft_store = config.draft_store;
     let draft_store_mut = config.draft_store_mut;
     let view_entity = cx.entity();
@@ -1883,14 +2001,16 @@ pub fn render_session_question_card<V: 'static>(
                 active_last_revealed,
             ));
         }
-        q_section = q_section.child(options_col);
+        if !question.options.is_empty() {
+            q_section = q_section.child(options_col);
+        }
 
         if question.allow_free_text {
             let key_toggle = draft_key.clone();
             let q_toggle = question.clone();
             let key_toggle_key = draft_key.clone();
             let q_toggle_key = question.clone();
-            let custom_open = q_draft.custom_open;
+            let custom_open = q_draft.custom_open || question.options.is_empty();
             let toggle_focus = store.ensure_control_focus(
                 QuestionControlFocusKey::CustomToggle(draft_key.clone(), q_ix),
                 cx,
@@ -1982,8 +2102,7 @@ pub fn render_session_question_card<V: 'static>(
 
                 let entity_submit = view_entity.clone();
                 let meta_submit = meta.clone();
-                let expected_sid_submit = config.expected_session_id.clone();
-                let transcript_submit = config.transcript_item.clone();
+                let origin_submit = origin.clone();
                 let gate_submit = config.gate_blocked;
                 let respond_submit = config.on_respond.clone();
                 let on_submit: TextSubmitCallback = Arc::new(move |app| {
@@ -1992,8 +2111,7 @@ pub fn render_session_question_card<V: 'static>(
                             this,
                             draft_store_mut,
                             &meta_submit,
-                            expected_sid_submit.as_deref(),
-                            transcript_submit.as_ref(),
+                            &origin_submit,
                             gate_submit,
                             &respond_submit,
                         );
@@ -2117,188 +2235,193 @@ pub fn render_session_question_card<V: 'static>(
         );
     }
 
-    let cancel_focus = store.ensure_control_focus(
-        QuestionControlFocusKey::Cancel(draft_key.clone()),
-        cx,
-    );
-    let cancel_focus_click = cancel_focus.clone();
     let submit_focus = store.ensure_control_focus(
-        QuestionControlFocusKey::Submit(draft_key),
+        QuestionControlFocusKey::Submit(draft_key.clone()),
         cx,
     );
     let submit_focus_click = submit_focus.clone();
 
     let meta_submit_btn = meta.clone();
-    let expected_sid_btn = config.expected_session_id.clone();
-    let transcript_btn = config.transcript_item.clone();
+    let origin_submit_btn = origin.clone();
     let gate_btn = config.gate_blocked;
     let respond_btn = config.on_respond.clone();
 
     let meta_submit_key = meta.clone();
-    let expected_sid_submit_key = config.expected_session_id.clone();
-    let transcript_submit_key = config.transcript_item.clone();
+    let origin_submit_key = origin.clone();
     let respond_submit_key = config.on_respond.clone();
 
-    let meta_cancel_btn = meta.clone();
-    let expected_sid_cancel = config.expected_session_id.clone();
-    let transcript_cancel = config.transcript_item.clone();
-    let gate_cancel = config.gate_blocked;
-    let respond_cancel = config.on_respond.clone();
+    let mut actions_row = div()
+        .flex_shrink_0()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(space::S2U));
 
-    let meta_cancel_key = meta.clone();
-    let expected_sid_cancel_key = config.expected_session_id;
-    let transcript_cancel_key = config.transcript_item;
-    let respond_cancel_key = config.on_respond;
+    if let QuestionCardOrigin::Session {
+        expected_session_id,
+        transcript_item,
+    } = origin
+    {
+        let (cancel_fg, cancel_bg, cancel_border) = danger_pill_colors(palette);
+        let cancel_focus = store.ensure_control_focus(
+            QuestionControlFocusKey::Cancel(draft_key),
+            cx,
+        );
+        let cancel_focus_click = cancel_focus.clone();
 
-    div().w_full().flex_shrink_0().child(
-        card.child(
+        let meta_cancel_btn = meta.clone();
+        let expected_sid_cancel = expected_session_id.clone();
+        let transcript_cancel = transcript_item.clone();
+        let gate_cancel = config.gate_blocked;
+        let respond_cancel = config.on_respond.clone();
+
+        let meta_cancel_key = meta.clone();
+        let expected_sid_cancel_key = expected_session_id;
+        let transcript_cancel_key = transcript_item;
+        let respond_cancel_key = config.on_respond;
+
+        actions_row = actions_row.child(
             div()
-                .flex_shrink_0()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .id(session_question_cancel_id(config.surface, &meta.request_id))
-                        .px(px(space::S3U))
-                        .py(px(space::S2U))
-                        .rounded(px(radius::MD))
-                        .bg(cancel_bg)
-                        .border_1()
-                        .border_color(cancel_border)
-                        .text_size(px(type_scale::legacy::T12))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cancel_fg)
-                        .when(can_interact, |d| {
-                            d.track_focus(&cancel_focus)
-                                .tab_stop(true)
-                                .tab_index(0)
-                                .focus(|s| {
-                                    s.border_color(palette.active_border())
-                                        .shadow(palette.lift_2())
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                .id(session_question_cancel_id(config.surface, &meta.request_id))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(cancel_bg)
+                .border_1()
+                .border_color(cancel_border)
+                .text_size(px(type_scale::legacy::T12))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cancel_fg)
+                .when(can_interact, |d| {
+                    d.track_focus(&cancel_focus)
+                        .tab_stop(true)
+                        .tab_index(0)
+                        .focus(|s| {
+                            s.border_color(palette.active_border())
+                                .shadow(palette.lift_2())
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.shadow(palette.lift_2()))
+                        .active(|s| s.shadow(palette.lift_1()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cancel_focus_click.focus(window);
+                            cx.stop_propagation();
+                            dispatch_question_cancel(
+                                this,
+                                draft_store_mut,
+                                &meta_cancel_btn,
+                                expected_sid_cancel.as_deref(),
+                                transcript_cancel.as_ref(),
+                                gate_cancel,
+                                &respond_cancel,
+                            );
+                            cx.notify();
+                        }))
+                        .on_key_down(cx.listener(
+                            move |this, event: &KeyDownEvent, window, cx| {
+                                if handle_tab_key(event, window) {
                                     cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cancel_focus_click.focus(window);
+                                    return;
+                                }
+                                if is_plain_activation_key(event) {
                                     cx.stop_propagation();
                                     dispatch_question_cancel(
                                         this,
                                         draft_store_mut,
-                                        &meta_cancel_btn,
-                                        expected_sid_cancel.as_deref(),
-                                        transcript_cancel.as_ref(),
+                                        &meta_cancel_key,
+                                        expected_sid_cancel_key.as_deref(),
+                                        transcript_cancel_key.as_ref(),
                                         gate_cancel,
-                                        &respond_cancel,
+                                        &respond_cancel_key,
                                     );
                                     cx.notify();
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &KeyDownEvent, window, cx| {
-                                        if handle_tab_key(event, window) {
-                                            cx.stop_propagation();
-                                            return;
-                                        }
-                                        if is_plain_activation_key(event) {
-                                            cx.stop_propagation();
-                                            dispatch_question_cancel(
-                                                this,
-                                                draft_store_mut,
-                                                &meta_cancel_key,
-                                                expected_sid_cancel_key.as_deref(),
-                                                transcript_cancel_key.as_ref(),
-                                                gate_cancel,
-                                                &respond_cancel_key,
-                                            );
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                        })
-                        .child("취소"),
-                )
-                .child(
-                    div()
-                        .id(session_question_submit_id(config.surface, &meta.request_id))
-                        .px(px(space::S3_5U))
-                        .py(px(space::S2U))
-                        .rounded(px(radius::MD))
-                        .bg(submit_bg)
-                        .shadow(palette.lift_1())
-                        .text_size(px(type_scale::UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(submit_fg)
-                        .when(can_interact, |d| {
-                            d.track_focus(&submit_focus)
-                                .tab_stop(true)
-                                .tab_index(0)
-                                .focus(|s| {
-                                    s.border_1()
-                                        .border_color(palette.active_border())
-                                        .shadow(palette.lift_2())
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    submit_focus_click.focus(window);
-                                    cx.stop_propagation();
-                                    dispatch_question_submit(
-                                        this,
-                                        draft_store_mut,
-                                        &meta_submit_btn,
-                                        expected_sid_btn.as_deref(),
-                                        transcript_btn.as_ref(),
-                                        gate_btn,
-                                        &respond_btn,
-                                    );
-                                    cx.notify();
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &KeyDownEvent, window, cx| {
-                                        if handle_tab_key(event, window) {
-                                            cx.stop_propagation();
-                                            return;
-                                        }
-                                        if is_plain_activation_key(event) {
-                                            cx.stop_propagation();
-                                            dispatch_question_submit(
-                                                this,
-                                                draft_store_mut,
-                                                &meta_submit_key,
-                                                expected_sid_submit_key.as_deref(),
-                                                transcript_submit_key.as_ref(),
-                                                gate_btn,
-                                                &respond_submit_key,
-                                            );
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                        })
-                        .child(if is_in_flight {
-                            "응답 저장 중…"
-                        } else {
-                            "답변 전송"
-                        }),
-                ),
-        ),
-    )
+                                }
+                            },
+                        ))
+                })
+                .child("취소"),
+        );
+    }
+
+    actions_row = actions_row.child(
+        div()
+            .id(session_question_submit_id(config.surface, &meta.request_id))
+            .px(px(space::S3_5U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(submit_bg)
+            .shadow(palette.lift_1())
+            .text_size(px(type_scale::UI))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(submit_fg)
+            .when(can_interact, |d| {
+                d.track_focus(&submit_focus)
+                    .tab_stop(true)
+                    .tab_index(0)
+                    .focus(|s| {
+                        s.border_1()
+                            .border_color(palette.active_border())
+                            .shadow(palette.lift_2())
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.shadow(palette.lift_2()))
+                    .active(|s| s.shadow(palette.lift_1()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        submit_focus_click.focus(window);
+                        cx.stop_propagation();
+                        dispatch_question_submit(
+                            this,
+                            draft_store_mut,
+                            &meta_submit_btn,
+                            &origin_submit_btn,
+                            gate_btn,
+                            &respond_btn,
+                        );
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(
+                        move |this, event: &KeyDownEvent, window, cx| {
+                            if handle_tab_key(event, window) {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if is_plain_activation_key(event) {
+                                cx.stop_propagation();
+                                dispatch_question_submit(
+                                    this,
+                                    draft_store_mut,
+                                    &meta_submit_key,
+                                    &origin_submit_key,
+                                    gate_btn,
+                                    &respond_submit_key,
+                                );
+                                cx.notify();
+                            }
+                        },
+                    ))
+            })
+            .child(if is_in_flight {
+                "응답 저장 중…"
+            } else {
+                "답변 전송"
+            }),
+    );
+
+    div().w_full().flex_shrink_0().child(card.child(actions_row))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use desk_protocol::UserQuestionOption;
+    use desk_protocol::orchestration::swarm_batches::MAX_SWARM_ACTION_KEY_LEN;
 
     fn sample_meta() -> SessionQuestionMeta {
         SessionQuestionMeta {
@@ -2356,12 +2479,16 @@ mod tests {
         let meta = sample_meta();
         let key = meta.draft_key();
         let mut store = SessionQuestionDraftStore::default();
+        let session_origin = QuestionCardOrigin::Session {
+            expected_session_id: Some("sess-1".to_string()),
+            transcript_item: None,
+        };
 
         store.toggle_custom(&key, &meta.questions[0]);
         assert!(!store.is_in_flight(&meta.session_id, &meta.request_id));
         assert!(
             store
-                .build_validated_answer(&meta, Some("sess-1"), None)
+                .build_validated_answer_for_origin(&meta, &session_origin)
                 .is_err()
         );
 
@@ -2466,8 +2593,12 @@ mod tests {
             .expect("up wraps to last option");
         assert_eq!(q1_wrap, 1);
 
+        let session_origin = QuestionCardOrigin::Session {
+            expected_session_id: Some("sess-1".to_string()),
+            transcript_item: None,
+        };
         let payload = store
-            .build_validated_answer(&meta, Some("sess-1"), None)
+            .build_validated_answer_for_origin(&meta, &session_origin)
             .expect("keyboard selection");
         assert_eq!(
             payload,
@@ -2865,5 +2996,255 @@ mod tests {
         assert_eq!(reveal_delta_y(vp, above), px(40.0));
         assert_eq!(reveal_delta_y(vp, below), px(-40.0));
         assert_eq!(reveal_delta_y(empty_vp, below), px(0.0));
+    }
+
+    fn sample_swarm_decision_question(
+        action_key: String,
+        allow_free_text: bool,
+        with_options: bool,
+    ) -> LinkedSliceQuestion {
+        LinkedSliceQuestion {
+            meta: SessionQuestionMeta {
+                inbox_id: "af:decision:proj-1:run-1:dec-1".to_string(),
+                session_id: "run-1".to_string(),
+                request_id: action_key.clone(),
+                item_id: action_key,
+                title: "설정 변경".to_string(),
+                body: "기존 설정을 유지할까요?".to_string(),
+                questions: vec![UserQuestionPrompt {
+                    id: "decision".to_string(),
+                    header: None,
+                    question: "기존 설정을 유지할까요?".to_string(),
+                    options: if with_options {
+                        vec![
+                            UserQuestionOption {
+                                id: "choice-0".to_string(),
+                                label: "유지".to_string(),
+                                description: None,
+                            },
+                            UserQuestionOption {
+                                id: "choice-1".to_string(),
+                                label: "변경".to_string(),
+                                description: None,
+                            },
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    multi_select: false,
+                    allow_free_text,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn swarm_decision_adapter_supports_choice_and_text_over_256_bytes_while_session_rejects_af() {
+        let long_choice_key = format!(
+            r#"["decide",null,null,null,"dec-1",["decision","answer","--worktree","/tmp/{}","--run","run-1"]]"#,
+            "a".repeat(260)
+        );
+        assert!(long_choice_key.len() > 256);
+
+        let choice_q = sample_swarm_decision_question(long_choice_key.clone(), false, true);
+        let choice_key = choice_q.meta.draft_key();
+        let mut store = SessionQuestionDraftStore::default();
+        let run_origin = QuestionCardOrigin::SwarmDecision {
+            expected_run_id: Some("run-1".to_string()),
+            transcript_item: None,
+        };
+
+        assert_eq!(
+            choice_q.meta.verify_for_surface(Some("run-1"), None),
+            Err(SessionQuestionValidationError::AfManagedReadOnly)
+        );
+        store.toggle_option(&choice_key, &choice_q.meta.questions[0], "choice-0");
+        store.toggle_option(&choice_key, &choice_q.meta.questions[0], "choice-1");
+        assert!(
+            store
+                .begin_submit(&choice_q.meta, Some("run-1"), None, false)
+                .is_err()
+        );
+        assert!(
+            store
+                .begin_cancel(&choice_q.meta, Some("run-1"), None, false)
+                .is_err()
+        );
+        assert!(!store.is_in_flight("run-1", &long_choice_key));
+
+        assert!(
+            store
+                .begin_submit_for_origin(&choice_q.meta, &run_origin, true)
+                .is_err()
+        );
+        assert!(!store.is_in_flight("run-1", &long_choice_key));
+
+        let choice_payload = store
+            .begin_submit_for_origin(&choice_q.meta, &run_origin, false)
+            .expect("swarm decision choice submit");
+        assert_eq!(
+            choice_payload,
+            RuntimeResponse::Answer {
+                answers: BTreeMap::from([("decision".to_string(), vec!["choice-1".to_string()])]),
+            }
+        );
+        assert!(store.is_in_flight("run-1", &long_choice_key));
+        assert!(
+            store
+                .begin_submit_for_origin(&choice_q.meta, &run_origin, false)
+                .is_err()
+        );
+
+        let long_text_key = format!(
+            r#"["decide",null,null,null,"dec-2",["decision","answer","--worktree","/tmp/{}","--text-stdin"],"text"]"#,
+            "b".repeat(260)
+        );
+        let text_q = sample_swarm_decision_question(long_text_key.clone(), true, false);
+        let text_key = text_q.meta.draft_key();
+
+        assert_eq!(
+            store.build_validated_answer_for_origin(&text_q.meta, &run_origin),
+            Err(SessionQuestionValidationError::MissingAnswer(
+                "decision".to_string()
+            ))
+        );
+        store.toggle_custom(&text_key, &text_q.meta.questions[0]);
+        store.toggle_custom(&text_key, &text_q.meta.questions[0]);
+        assert!(
+            store
+                .draft_for(&text_key)
+                .and_then(|d| d.per_question.get("decision"))
+                .is_some_and(|q| q.custom_open)
+        );
+        store.set_custom_text(&text_key, &text_q.meta.questions[0], "   ".to_string());
+        assert_eq!(
+            store.build_validated_answer_for_origin(&text_q.meta, &run_origin),
+            Err(SessionQuestionValidationError::EmptyAnswer(
+                "decision".to_string()
+            ))
+        );
+
+        store.set_custom_text(
+            &text_key,
+            &text_q.meta.questions[0],
+            "직접 답변 첫 줄\n둘째 줄".to_string(),
+        );
+        let text_payload = store
+            .begin_submit_for_origin(&text_q.meta, &run_origin, false)
+            .expect("swarm decision text submit");
+        assert_eq!(
+            text_payload,
+            RuntimeResponse::Answer {
+                answers: BTreeMap::from([(
+                    "decision".to_string(),
+                    vec!["직접 답변 첫 줄\n둘째 줄".to_string()],
+                )]),
+            }
+        );
+        assert!(store.is_in_flight("run-1", &long_text_key));
+    }
+
+    #[test]
+    fn swarm_decision_origin_rejects_forged_identities_transcript_and_cancel() {
+        let valid_origin = QuestionCardOrigin::SwarmDecision {
+            expected_run_id: Some("run-1".to_string()),
+            transcript_item: None,
+        };
+        assert!(!valid_origin.allows_cancel());
+        assert!(
+            QuestionCardOrigin::Session {
+                expected_session_id: Some("sess-1".to_string()),
+                transcript_item: None,
+            }
+            .allows_cancel()
+        );
+
+        let base = sample_swarm_decision_question("action-key-1".to_string(), false, true);
+        assert!(base.meta.verify_for_origin(&valid_origin).is_ok());
+
+        let mut non_af = base.meta.clone();
+        non_af.inbox_id = "inb-1".to_string();
+        assert_eq!(
+            non_af.verify_for_origin(&valid_origin),
+            Err(SessionQuestionValidationError::InvalidIdentifier("inboxId"))
+        );
+
+        let mut bare_af = base.meta.clone();
+        bare_af.inbox_id = "af:".to_string();
+        assert_eq!(
+            bare_af.verify_for_origin(&valid_origin),
+            Err(SessionQuestionValidationError::InvalidIdentifier("inboxId"))
+        );
+
+        let wrong_run_origin = QuestionCardOrigin::SwarmDecision {
+            expected_run_id: Some("run-other".to_string()),
+            transcript_item: None,
+        };
+        assert_eq!(
+            base.meta.verify_for_origin(&wrong_run_origin),
+            Err(SessionQuestionValidationError::SessionMismatch)
+        );
+
+        let mut empty_key = base.meta.clone();
+        empty_key.request_id = String::new();
+        empty_key.item_id = String::new();
+        assert_eq!(
+            empty_key.verify_for_origin(&valid_origin),
+            Err(SessionQuestionValidationError::InvalidIdentifier(
+                "requestId"
+            ))
+        );
+
+        let mut oversized_key = base.meta.clone();
+        let too_long = "x".repeat(MAX_SWARM_ACTION_KEY_LEN + 1);
+        oversized_key.request_id = too_long.clone();
+        oversized_key.item_id = too_long;
+        assert_eq!(
+            oversized_key.verify_for_origin(&valid_origin),
+            Err(SessionQuestionValidationError::InvalidIdentifier(
+                "requestId"
+            ))
+        );
+
+        let mut mismatched_key = base.meta.clone();
+        mismatched_key.item_id = "action-key-other".to_string();
+        assert_eq!(
+            mismatched_key.verify_for_origin(&valid_origin),
+            Err(SessionQuestionValidationError::ItemIdMismatch)
+        );
+
+        let transcript_origin = QuestionCardOrigin::SwarmDecision {
+            expected_run_id: Some("run-1".to_string()),
+            transcript_item: Some(UserQuestionItemFields {
+                id: "action-key-1".to_string(),
+                status: ItemStatus::InProgress,
+                request_id: "action-key-1".to_string(),
+                questions: vec![],
+                answers: None,
+                decided_by: None,
+                deferred: None,
+                mcp_server: None,
+            }),
+        };
+        assert!(matches!(
+            base.meta.verify_for_origin(&transcript_origin),
+            Err(SessionQuestionValidationError::InvalidSchema(_))
+        ));
+
+        let mut wrong_prompt_id = base.meta.clone();
+        wrong_prompt_id.questions[0].id = "config_mode".to_string();
+        assert!(matches!(
+            wrong_prompt_id.verify_for_origin(&valid_origin),
+            Err(SessionQuestionValidationError::InvalidSchema(_))
+        ));
+
+        let mut multi_prompt = base.meta.clone();
+        multi_prompt.questions[0].multi_select = true;
+        assert_eq!(
+            multi_prompt.verify_for_origin(&valid_origin),
+            Err(SessionQuestionValidationError::MultiSelectNotAllowed(
+                "decision".to_string()
+            ))
+        );
     }
 }

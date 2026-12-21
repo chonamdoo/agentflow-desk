@@ -135,6 +135,126 @@ pub struct ThreadLoadedPayload {
     pub user_questions: Vec<desk_protocol::UserQuestionItemFields>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmDecisionAnswerError {
+    pub message: String,
+    pub should_refresh: bool,
+    pub is_stale: bool,
+}
+
+impl SwarmDecisionAnswerError {
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            should_refresh: false,
+            is_stale: false,
+        }
+    }
+
+    pub fn from_desk_error(err: &DeskError) -> Self {
+        if err.is_request_already_settled() || err.is_request_not_found() {
+            return Self {
+                message: "이미 처리되었거나 사라진 질문이에요. 최신 상태를 다시 불러옵니다."
+                    .to_string(),
+                should_refresh: true,
+                is_stale: true,
+            };
+        }
+        if let DeskError::HttpStatus {
+            status: 409,
+            message,
+        } = err
+        {
+            if err.is_host_boot_hold() {
+                return Self::plain(
+                    "호스트가 시작 대기 상태여서 답변을 보내지 못했어요. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+                );
+            }
+            return match err.api_error_code().as_deref() {
+                Some("action_unavailable") => {
+                    let transient_board_check = message.contains("Live board revalidation failed")
+                        || message.contains("Live board refresh failed")
+                        || message.contains("Live board snapshot was not valid JSON");
+                    if transient_board_check {
+                        Self {
+                            message: "최신 작업 보드를 확인하지 못해 답변을 보내지 못했어요. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다."
+                                .to_string(),
+                            should_refresh: true,
+                            is_stale: false,
+                        }
+                    } else {
+                        Self {
+                            message: "이미 처리되었거나 변경된 질문이에요. 최신 상태를 다시 불러옵니다."
+                                .to_string(),
+                            should_refresh: true,
+                            is_stale: true,
+                        }
+                    }
+                }
+                Some("estop_active" | "global_hold_active" | "boot_hold_active") => Self::plain(
+                    "안전 보류가 활성화되어 답변을 보낼 수 없어요. 초안은 유지됩니다.",
+                ),
+                _ => Self {
+                    message: "질문 상태가 변경되어 답변을 보내지 못했어요. 최신 상태를 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다."
+                        .to_string(),
+                    should_refresh: true,
+                    is_stale: false,
+                },
+            };
+        }
+        if err.is_forbidden()
+            || err.is_read_only_device()
+            || err.api_error_code().as_deref() == Some("owner_approval_required")
+        {
+            return Self::plain(
+                "소유자 권한이 없는 상태에서는 답변을 보낼 수 없어요. 초안은 유지됩니다.",
+            );
+        }
+        match err {
+            DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => Self::plain(
+                "인증이 만료되어 답변을 보내지 못했어요. 다시 연결한 뒤 시도해 주세요. 초안은 유지됩니다.",
+            ),
+            DeskError::HttpStatus {
+                status: 400 | 422, ..
+            } => Self::plain(
+                "선택한 답변 형식이 올바르지 않아요. 입력을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+            ),
+            DeskError::HttpStatus {
+                status: 404 | 405 | 501,
+                ..
+            } => Self::plain(
+                "이 서버는 작업 질문 응답 경로를 지원하지 않아요. 초안은 유지됩니다.",
+            ),
+            DeskError::HttpStatus { status: 429, .. } => Self::plain(
+                "요청이 많아 답변을 보내지 못했어요. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+            ),
+            DeskError::HttpStatus {
+                status: 500..=599, ..
+            } => Self::plain(
+                "서버 오류로 답변을 보내지 못했어요. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+            ),
+            DeskError::HttpStatus { .. } => Self::plain(
+                "답변 전송 요청이 완료되지 않았어요. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+            ),
+            DeskError::Transport(_) | DeskError::Io(_) => Self::plain(
+                "서버와 연결하지 못해 답변을 보내지 못했어요. 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+            ),
+            DeskError::InvalidConfig(msg) => Self::plain(format!("답변을 보낼 수 없어요: {msg}")),
+            DeskError::Protocol(_) => Self {
+                message: "서버 응답을 확인하지 못했어요. 최신 상태를 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다."
+                    .to_string(),
+                should_refresh: true,
+                is_stale: false,
+            },
+            DeskError::Decode(_)
+            | DeskError::InstanceMismatch { .. }
+            | DeskError::PtyAttachFailed { .. } => Self::plain(
+                "서버 응답을 확인하지 못했어요. 최신 상태를 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+            ),
+        }
+    }
+}
+
 pub enum BackendMsg {
     ServerReady {
         generation: u64,
@@ -259,6 +379,43 @@ pub enum BackendMsg {
     SelectHomeProjectTarget(Option<crate::ui_components::home_project_request::HomeProjectTarget>),
     ConfirmHomeProjectCandidate(String),
     DismissHomeProjectRequest,
+    SwarmBatchesLoaded {
+        project_id: String,
+        generation: u64,
+        read_epoch: u64,
+        result: Result<desk_protocol::SwarmBatchListResponse, desk_protocol::DeskError>,
+    },
+    SwarmBatchDetailLoaded {
+        project_id: String,
+        batch_id: String,
+        generation: u64,
+        read_epoch: u64,
+        result: Result<desk_protocol::SwarmBatchDetail, desk_protocol::DeskError>,
+    },
+    SwarmBatchDecided {
+        project_id: String,
+        batch_id: String,
+        action: desk_protocol::SwarmBatchDecisionAction,
+        generation: u64,
+        result: Result<desk_protocol::SwarmBatchDecisionResponse, desk_protocol::DeskError>,
+    },
+    SwarmBatchRetried {
+        project_id: String,
+        batch_id: String,
+        generation: u64,
+        result: Result<desk_protocol::SwarmBatchRetryResponse, desk_protocol::DeskError>,
+    },
+    SwarmDecisionAnswered {
+        connection: u64,
+        project_id: String,
+        project_generation: u64,
+        batch_id: String,
+        inbox_id: String,
+        run_id: String,
+        action_key: String,
+        result: Result<(), SwarmDecisionAnswerError>,
+    },
+    SwarmBatchRealtime(desk_protocol::SwarmBatchRealtimeEvent),
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -1159,6 +1316,10 @@ impl BackendMsg {
                 ..
             }
             | Self::StarterIssueRevalidated {
+                connection: generation,
+                ..
+            }
+            | Self::SwarmDecisionAnswered {
                 connection: generation,
                 ..
             }
@@ -3617,6 +3778,287 @@ impl BackendController {
                     content,
                     model_selection,
                     result,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_swarm_batches(
+        self: &Arc<Self>,
+        project_id: String,
+        generation: u64,
+        read_epoch: u64,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => {
+                    client
+                        .list_swarm_batches(
+                            &project_id,
+                            desk_protocol::SwarmBatchStateFilter::All,
+                            Some(50),
+                        )
+                        .await
+                }
+                None => Err(desk_protocol::DeskError::SessionRevoked),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::SwarmBatchesLoaded {
+                    project_id,
+                    generation,
+                    read_epoch,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn inspect_swarm_batch(
+        self: &Arc<Self>,
+        project_id: String,
+        batch_id: String,
+        generation: u64,
+        read_epoch: u64,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => client.inspect_swarm_batch(&project_id, &batch_id).await,
+                None => Err(desk_protocol::DeskError::SessionRevoked),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::SwarmBatchDetailLoaded {
+                    project_id,
+                    batch_id,
+                    generation,
+                    read_epoch,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn decide_swarm_batch(
+        self: &Arc<Self>,
+        project_id: String,
+        batch_id: String,
+        plan_sha: String,
+        action: desk_protocol::SwarmBatchDecisionAction,
+        generation: u64,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => {
+                    client
+                        .decide_swarm_batch(&project_id, &batch_id, &plan_sha, action)
+                        .await
+                }
+                None => Err(desk_protocol::DeskError::SessionRevoked),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::SwarmBatchDecided {
+                    project_id,
+                    batch_id,
+                    action,
+                    generation,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn retry_swarm_batch(
+        self: &Arc<Self>,
+        project_id: String,
+        batch_id: String,
+        plan_sha: String,
+        slice_refs: Vec<String>,
+        generation: u64,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => {
+                    client
+                        .retry_swarm_batch(&project_id, &batch_id, &plan_sha, &slice_refs)
+                        .await
+                }
+                None => Err(desk_protocol::DeskError::SessionRevoked),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::SwarmBatchRetried {
+                    project_id,
+                    batch_id,
+                    generation,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn answer_swarm_decision(
+        &self,
+        connection: u64,
+        project_generation: u64,
+        batch_id: String,
+        decision: desk_protocol::orchestration::swarm_batches::SwarmDecision,
+        response: RuntimeResponse,
+    ) {
+        let project_id = decision.project_id.clone();
+        let inbox_id = decision.inbox_id.clone();
+        let run_id = decision.run_id.clone();
+        let action_key = decision.action_key.clone();
+
+        if !inbox_id.starts_with("af:")
+            || project_id.trim().is_empty()
+            || run_id.trim().is_empty()
+            || action_key.trim().is_empty()
+            || batch_id.trim().is_empty()
+        {
+            let _ = self.ui_tx.try_send(BackendMsg::SwarmDecisionAnswered {
+                connection,
+                project_id,
+                project_generation,
+                batch_id,
+                inbox_id,
+                run_id,
+                action_key,
+                result: Err(SwarmDecisionAnswerError::plain(
+                    "작업 질문 식별자가 올바르지 않아 답변을 보낼 수 없어요.",
+                )),
+            });
+            return;
+        }
+
+        if !matches!(response, RuntimeResponse::Answer { .. }) {
+            let _ = self.ui_tx.try_send(BackendMsg::SwarmDecisionAnswered {
+                connection,
+                project_id,
+                project_generation,
+                batch_id,
+                inbox_id,
+                run_id,
+                action_key,
+                result: Err(SwarmDecisionAnswerError::plain(
+                    "작업 질문은 선택지 또는 허용된 직접 답변만 보낼 수 있어요.",
+                )),
+            });
+            return;
+        }
+
+        let client = {
+            let slot = self.client_slot.lock().expect("client");
+            if self.connection_generation() != connection {
+                None
+            } else {
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            }
+        };
+        let Some(client) = client else {
+            let _ = self.ui_tx.try_send(BackendMsg::SwarmDecisionAnswered {
+                connection,
+                project_id,
+                project_generation,
+                batch_id,
+                inbox_id,
+                run_id,
+                action_key,
+                result: Err(SwarmDecisionAnswerError::plain(
+                    "서버 연결이 변경되었거나 끊어져 답변을 보내지 못했어요. 초안은 유지됩니다.",
+                )),
+            });
+            return;
+        };
+
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = Arc::clone(&self.realtime_gen);
+        self.runtime.spawn(async move {
+            if active_connection.load(Ordering::Acquire) != connection
+                || client.gate().is_revoked()
+            {
+                let _ = tx
+                    .send(BackendMsg::SwarmDecisionAnswered {
+                        connection,
+                        project_id,
+                        project_generation,
+                        batch_id,
+                        inbox_id,
+                        run_id,
+                        action_key,
+                        result: Err(SwarmDecisionAnswerError::plain(
+                            "서버 연결이 변경되어 답변을 보내지 않았어요. 초안은 유지됩니다.",
+                        )),
+                    })
+                    .await;
+                return;
+            }
+
+            let res = client
+                .answer_swarm_decision(&decision, &response)
+                .await
+                .map_err(|err| SwarmDecisionAnswerError::from_desk_error(&err));
+
+            if active_connection.load(Ordering::Acquire) == connection
+                && !client.gate().is_revoked()
+                && (res.is_ok() || res.as_ref().is_err_and(|err| err.should_refresh))
+            {
+                refresh_connection_snapshot(
+                    &client,
+                    &rt_slot,
+                    &tx,
+                    Some((&active_connection, connection)),
+                )
+                .await;
+                if let Ok(af) = client.get_af_state().await
+                    && active_connection.load(Ordering::Acquire) == connection
+                {
+                    let _ = tx.send(BackendMsg::AfStateLoaded(Ok(af))).await;
+                }
+            }
+
+            let _ = tx
+                .send(BackendMsg::SwarmDecisionAnswered {
+                    connection,
+                    project_id,
+                    project_generation,
+                    batch_id,
+                    inbox_id,
+                    run_id,
+                    action_key,
+                    result: res,
                 })
                 .await;
         });
@@ -11244,6 +11686,7 @@ pub fn map_realtime_notice_to_backend_msg(
             platform,
             device_id,
         }),
+        RealtimeNotice::SwarmBatchUpdated(ev) => Some(BackendMsg::SwarmBatchRealtime(ev)),
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }
@@ -18109,5 +18552,168 @@ Idle: 2
             }
         });
         assert_eq!(err_count, 2);
+    }
+
+    #[test]
+    fn answer_swarm_decision_emits_typed_result_and_rejects_invalid_or_disconnected() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&rt), tx);
+        let conn_gen = backend.connection_generation();
+
+        let item: desk_protocol::InboxItem = serde_json::from_value(serde_json::json!({
+            "id": "af:proj-1:card-3:question:0",
+            "kind": "question",
+            "status": "open",
+            "priority": "high",
+            "notify": "needs_you",
+            "title": "설정 변경",
+            "body": "기존 설정을 유지할까요?",
+            "projectId": "proj-1",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "resolution": {
+                "af": {
+                    "op": "act",
+                    "endpoint": "/api/af/act",
+                    "body": {
+                        "project": "proj-1",
+                        "run": "run-3",
+                        "op": "decide",
+                        "index": 0,
+                        "action_key": "[\"decide\",null,null,null,\"dec-1\",null]"
+                    },
+                    "project": "proj-1",
+                    "cardKey": "card-3",
+                    "run": "run-3",
+                    "action": {
+                        "op": "decide",
+                        "label": "설정 변경",
+                        "decision": "dec-1",
+                        "question": "기존 설정을 유지할까요?",
+                        "choices": [
+                            {
+                                "label": "유지",
+                                "argv": ["decision", "answer", "--worktree", "/tmp/wt", "--run", "run-3", "--option", "1", "--if-unanswered", "--", "dec-1"]
+                            },
+                            {
+                                "label": "변경",
+                                "argv": ["decision", "answer", "--worktree", "/tmp/wt", "--run", "run-3", "--option", "2", "--if-unanswered", "--", "dec-1"]
+                            }
+                        ]
+                    }
+                }
+            }
+        }))
+        .expect("canonical af inbox item");
+        let decision = desk_protocol::orchestration::swarm_batches::SwarmDecision::from_inbox(&item)
+            .expect("swarm decision");
+
+        backend.answer_swarm_decision(
+            conn_gen,
+            1,
+            "batch-1".to_string(),
+            decision.clone(),
+            RuntimeResponse::Cancel,
+        );
+        backend.answer_swarm_decision(
+            conn_gen,
+            1,
+            "batch-1".to_string(),
+            decision.clone(),
+            RuntimeResponse::Approval {
+                decision: ApprovalDecision::AllowOnce,
+                message: None,
+                decided_by: None,
+            },
+        );
+        backend.answer_swarm_decision(
+            conn_gen,
+            1,
+            "batch-1".to_string(),
+            decision,
+            RuntimeResponse::Answer {
+                answers: std::collections::BTreeMap::from([(
+                    "decision".to_string(),
+                    vec!["choice-0".to_string()],
+                )]),
+            },
+        );
+
+        let mut typed_errors = 0usize;
+        rt.block_on(async {
+            while let Ok(Ok(msg)) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            {
+                match msg.for_connection(conn_gen) {
+                    Some(BackendMsg::SwarmDecisionAnswered {
+                        connection,
+                        project_id,
+                        batch_id,
+                        inbox_id,
+                        run_id,
+                        result,
+                        ..
+                    }) => {
+                        assert_eq!(connection, conn_gen);
+                        assert_eq!(project_id, "proj-1");
+                        assert_eq!(batch_id, "batch-1");
+                        assert_eq!(inbox_id, "af:proj-1:card-3:question:0");
+                        assert_eq!(run_id, "run-3");
+                        let err = result.expect_err("expected local rejection");
+                        assert!(!err.is_stale);
+                        typed_errors += 1;
+                    }
+                    Some(BackendMsg::SessionQuestionRespondResult { .. }) => {
+                        panic!("AF decision must never impersonate SessionQuestionRespondResult");
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(typed_errors, 3);
+    }
+
+    #[test]
+    fn swarm_decision_answer_error_classifies_stale_vs_retryable_and_connection_scope() {
+        let stale_conflict = SwarmDecisionAnswerError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"action_unavailable","message":"Run is no longer waiting for human action on the live board."}}"#.to_string(),
+        });
+        assert!(stale_conflict.is_stale);
+        assert!(stale_conflict.should_refresh);
+
+        let transient_board = SwarmDecisionAnswerError::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"action_unavailable","message":"Live board refresh failed before executing action."}}"#.to_string(),
+        });
+        assert!(!transient_board.is_stale);
+        assert!(transient_board.should_refresh);
+
+        let forbidden = SwarmDecisionAnswerError::from_desk_error(&DeskError::HttpStatus {
+            status: 403,
+            message: r#"{"error":{"code":"owner_approval_required","message":"owner required"}}"#
+                .to_string(),
+        });
+        assert!(!forbidden.is_stale);
+        assert!(!forbidden.should_refresh);
+
+        let msg = BackendMsg::SwarmDecisionAnswered {
+            connection: 2,
+            project_id: "proj-1".to_string(),
+            project_generation: 1,
+            batch_id: "batch-1".to_string(),
+            inbox_id: "af:proj-1:card-1:question:0".to_string(),
+            run_id: "run-1".to_string(),
+            action_key: "ak-1".to_string(),
+            result: Ok(()),
+        };
+        assert!(msg.is_from_previous_quota_connection(3));
+        assert!(!msg.is_from_previous_quota_connection(2));
     }
 }

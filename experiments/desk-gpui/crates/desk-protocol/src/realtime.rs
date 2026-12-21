@@ -257,6 +257,7 @@ pub enum RealtimeNotice {
         bot_id: Option<String>,
         event_type: String,
     },
+    SwarmBatchUpdated(crate::orchestration::SwarmBatchRealtimeEvent),
     AutomationsUpdated {
         automation_id: Option<String>,
         event_type: String,
@@ -820,6 +821,25 @@ impl RealtimeLoop {
                     let _ = self.notice_tx.send(notice);
                 } else if let Some(notice) = parse_room_ws_event(&event) {
                     let _ = self.notice_tx.send(notice);
+                }
+            }
+            WsServerMessage::SwarmBatch {
+                action,
+                project_id,
+                batch_id,
+                plan_sha,
+                state,
+                at,
+            } => {
+                if let Some(ev) = crate::orchestration::SwarmBatchRealtimeEvent::parse_trusted(
+                    &action,
+                    &project_id,
+                    &batch_id,
+                    &plan_sha,
+                    &state,
+                    &at,
+                ) {
+                    let _ = self.notice_tx.send(RealtimeNotice::SwarmBatchUpdated(ev));
                 }
             }
             WsServerMessage::Update { .. }
