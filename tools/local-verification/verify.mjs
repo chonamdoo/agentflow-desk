@@ -568,20 +568,22 @@ export function validateHistory(record, expected = {}, key = null) {
     legacyInfo = inspectLegacyAttempts(legacyPayload.attempts)
     check(record.legacy.consumedRounds === legacyInfo.consumedRounds, 'invalid_history')
     check(record.legacy.incompleteRecords === legacyInfo.incompleteRecords, 'invalid_history')
-    if (record.legacy.completedExecutions !== undefined) {
-      check(record.legacy.completedExecutions === legacyInfo.consumedRounds * 2, 'invalid_history')
-    }
+    check(record.legacy.completedExecutions === legacyInfo.consumedRounds * 2, 'invalid_history')
   }
 
   const totalCharged = totalChargedExecutions(record)
   const seenSessions = new Set()
   let prevRoundNum = null
+  let prevRound = null
   let prevTerminal = false
   let prevApproved = false
   for (let roundIdx = 0; roundIdx < record.rounds.length; roundIdx++) {
     const r = record.rounds[roundIdx]
     check(isPlainObject(r), 'invalid_history')
-    check(!prevTerminal && !prevApproved, 'invalid_history')
+    check(!prevTerminal, 'invalid_history')
+    if (prevApproved && prevRound) {
+      check(r.head !== prevRound.head || r.mergeBase !== prevRound.mergeBase, 'invalid_history')
+    }
     check(Number.isInteger(r.round) && r.round >= 1 && r.round <= MAX_REVIEW_ROUNDS, 'invalid_history')
     if (r.legacyApproved === true) {
       check(Boolean(legacyPayload && legacyInfo && roundIdx === 0), 'invalid_history')
@@ -693,8 +695,9 @@ export function validateHistory(record, expected = {}, key = null) {
     }
 
     if (record.rounds.at(-1) !== r) {
-      check(r.outcome === 'changes_requested', 'invalid_history')
+      check(r.outcome === 'changes_requested' || r.outcome === 'passed' || r.outcome === 'verification_failed', 'invalid_history')
     }
+    prevRound = r
   }
 
   check(totalCharged <= MAX_TOTAL_EXECUTIONS, 'invalid_history')
@@ -1020,7 +1023,7 @@ export function nextReview(input, head, manifestBase, manifest) {
       }
     }
     if (last.outcome === 'passed' || last.outcome === 'verification_failed') {
-      const approvals = last.legacyApproved ? last.approvals : roundApprovals(last)
+      const approvals = last.legacyApproved === true ? last.approvals : roundApprovals(last)
       const scopeMatch = last.head === head && last.mergeBase === manifestBase &&
         (manifest === undefined || last.manifest === manifest)
       if (scopeMatch && approvals) {
@@ -1046,8 +1049,10 @@ function nextReviewLegacy(attempts, head, manifestBase, legacyMeta) {
   const previous = legacyCompletedSource(attempts)
   const last = attempts.at(-1)
   if (info.hasTerminalHuman || last?.outcome === 'needs_human') fail('human_review_required')
-  if (previous?.head === head && previous.mergeBase === manifestBase && previous.approvals && previous.outcome !== 'changes_requested') {
-    return { round: previous.round, approvals: previous.approvals, legacyApprovalEntry: previous }
+  if (last && (last.outcome === 'passed' || last.outcome === 'verification_failed') &&
+    last.head === head && last.mergeBase === manifestBase &&
+    Array.isArray(last.approvals) && last.approvals.length === 2) {
+    return { round: last.round, approvals: last.approvals, legacyApprovalEntry: last }
   }
   if (info.consumedRounds >= MAX_REVIEW_ROUNDS || info.totalEntries >= MAX_REVIEW_ROUNDS) fail('human_review_required')
   if (previous?.outcome === 'changes_requested' && previous.head === head && previous.mergeBase === manifestBase) {
@@ -1263,6 +1268,13 @@ export async function collectRound({
           attempt.raw_sha256 = result.digest
           attempt.findings = result.findings
           if (!result.approved) round.changesSeen = true
+          if (currentResponseForSlot(round, 0) && currentResponseForSlot(round, 1)) {
+            const changes = roundHasChangesSeen(round)
+            round.outcome = changes
+              ? (round.round === MAX_REVIEW_ROUNDS ? 'needs_human' : 'changes_requested')
+              : 'verification_failed'
+            round.finished = Math.max(round.started, now())
+          }
           phase(JSON.stringify({ model: modelSpec[1], approved: result.approved, findings: result.findings }))
           persist()
         }),
@@ -1285,7 +1297,23 @@ export async function collectRound({
       )
     )
 
-    await Promise.allSettled(workers)
+    const settled = await Promise.allSettled(workers)
+    const unexpected = settled.find(item => item.status === 'rejected')
+    if (unexpected) {
+      await write(() => {
+        let dirty = false
+        for (const { attempt } of reservations) {
+          if (attempt.state === 'reserved') {
+            attempt.state = 'failed'
+            attempt.finished = Math.max(attempt.started, now())
+            attempt.reason = 'spawn_failed'
+            dirty = true
+          }
+        }
+        if (dirty) persist()
+      })
+      throw unexpected.reason
+    }
   }
 
   const cur0 = currentResponseForSlot(round, 0)
@@ -1884,7 +1912,7 @@ async function execute(cfg, { action, provider, number, task }, shadowing) {
       }
     }
 
-    const approvedList = item.legacyApproved ? item.approvals : roundApprovals(item)
+    const approvedList = item.legacyApproved === true ? item.approvals : roundApprovals(item)
     check(Array.isArray(approvedList) && approvedList.length === 2, 'incomplete_pair')
     const files = approvedList.map((approval, i) => {
       const path = join(folder, 'review-' + i + '.json')

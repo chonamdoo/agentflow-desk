@@ -1254,3 +1254,101 @@ test('execute posts manual review status when tool reports human_review_required
   assert.match(res.stderr, /human_review_required/)
   assert.match(readFileSync(statusLog, 'utf8'), /Manual review required after hold/)
 })
+
+test('execute opens round two after approved round when head advances and validator blocks same-target reopen', t => {
+  const { baseSha, head1, head2Sha, git, setPr, runVerify, historyPath, store } = makeCliFixture(t)
+  const { keys } = makeV2Store(t)
+  git('checkout', '-q', head1)
+  const r1 = runVerify(['7', 't-r1'])
+  assert.equal(r1.status, 0, r1.stderr)
+  assert.equal(JSON.parse(r1.stdout).round, 1)
+
+  git('checkout', '-q', head2Sha)
+  setPr(head2Sha)
+  const r2 = runVerify(['7', 't-r2'], { HEAD: head2Sha })
+  assert.equal(r2.status, 0, r2.stderr)
+  assert.equal(JSON.parse(r2.stdout).round, 2)
+
+  const stored = JSON.parse(JSON.parse(readFileSync(historyPath, 'utf8')).payload)
+  assert.equal(stored.rounds.length, 2)
+  assert.equal(stored.rounds[0].outcome, 'passed')
+  assert.equal(stored.rounds[1].outcome, 'passed')
+  validateHistory(stored, { number: 7, project: 'fixture', repo: 'example/project', branch: 'main' }, undefined)
+
+  const metricsRes = spawnSync(process.execPath, [join(store, 'verify.mjs'), 'metrics'], {
+    cwd: join(store, '../../../../..', 'repo'),
+    env: { HOME: join(store, '../../../../..'), PATH: process.env.PATH },
+    encoding: 'utf8'
+  })
+  assert.equal(metricsRes.status, 0, metricsRes.stderr)
+  const stats = JSON.parse(metricsRes.stdout)
+  assert.equal(stats.completedRounds, 2)
+  assert.equal(stats.reviewedAgain.count, 1)
+
+  const sameTarget = structuredClone(stored)
+  sameTarget.rounds[1].head = head1
+  sameTarget.rounds[1].mergeBase = baseSha
+  assert.throws(() => validateHistory(sameTarget, { number: 7, project: 'fixture', repo: 'example/project', branch: 'main' }, undefined), /invalid_history/)
+
+  const badLegacy = {
+    ...createEmptyV2History(cfg, 9, 1),
+    legacy: { envelope: seal({ number: 9, attempts: [{ round: 1, head, mergeBase: base, reviewed: true, outcome: 'changes_requested' }] }, keys.privateKey), consumedRounds: 1, incompleteRecords: 0 },
+    rounds: [makeRoundState(makePlan({ round: 2 }))]
+  }
+  assert.throws(() => validateHistory(badLegacy, { number: 9, ...cfg }, keys.publicKey), /invalid_history/)
+  const truthyLegacy = structuredClone(stored)
+  truthyLegacy.rounds = [{ ...truthyLegacy.rounds[0], legacyApproved: 1, approvals: [{}, {}] }]
+  const nextTruthy = nextReview(truthyLegacy, head1, baseSha)
+  assert.equal(nextTruthy.approvals?.length, 2)
+  truthyLegacy.rounds[0].reviewers[0].attempts = []
+  assert.equal(nextReview(truthyLegacy, head1, baseSha).approvals, undefined)
+  const nonFinalLegacyApprove = [
+    { round: 1, head, mergeBase: base, reviewed: true, outcome: 'passed', approvals: [{}, {}] },
+    { head: head2, outcome: 'incomplete' }
+  ]
+  assert.equal(nextReview(nonFinalLegacyApprove, head, base).approvals, undefined)
+})
+
+test('collectRound marks reserved attempt failed and rethrows pre-spawn local error on attempt one', async t => {
+  const { dir, keys, stateFile, record, persist, reload } = makeV2Store(t)
+  const badFolder = join(dir, 'not-a-dir')
+  writeFileSync(badFolder, 'x')
+  const plan = makePlan({ round: 1 })
+  const round = makeRoundState(plan)
+  record.rounds.push(round)
+  await assert.rejects(
+    () => collectRound({
+      record, round, plan, changed: ['source.rs'], diff: 'diff',
+      folder: badFolder, priorBySlot: [[], []], env: {}, persist, stateFile, publicKey: keys.publicKey,
+      models: testModels, invoke: async () => makeResponse(plan, ['source.rs'], 'approve', [])
+    }),
+    err => !(err instanceof ReviewError) && err.code === 'EEXIST' || err.code === 'ENOTDIR' || /unsafe_directory/.test(err.message)
+  )
+  const stored = reload().record
+  assert.equal(stored.rounds[0].reviewers[0].attempts.length, 1)
+  assert.equal(stored.rounds[0].reviewers[1].attempts.length, 1)
+  assert.equal(stored.rounds[0].reviewers[0].attempts[0].state, 'failed')
+  assert.equal(stored.rounds[0].reviewers[0].attempts[0].reason, 'spawn_failed')
+  assert.equal(stored.rounds[0].reviewers[1].attempts[0].state, 'failed')
+})
+
+test('execute persists legacy_infra_hold for two trailing legacy incomplete records', t => {
+  const { head1, git, runVerify, historyPath, store, sign } = makeCliFixture(t)
+  git('checkout', '-q', head1)
+  save(historyPath, sign({
+    number: 7,
+    attempts: [{ head: head1, outcome: 'incomplete' }, { head: head1, outcome: 'incomplete' }]
+  }))
+  const res = runVerify(['7', 'legacy-infra'])
+  assert.equal(res.status, 1)
+  assert.match(res.stderr, /infra_human_review_required/)
+  const stored = JSON.parse(JSON.parse(readFileSync(historyPath, 'utf8')).payload)
+  assert.equal(stored.rounds[0].outcome, 'infra_human_review_required')
+  const metricsRes = spawnSync(process.execPath, [join(store, 'verify.mjs'), 'metrics'], {
+    cwd: join(store, '../../../../..', 'repo'),
+    env: { HOME: join(store, '../../../../..'), PATH: process.env.PATH },
+    encoding: 'utf8'
+  })
+  assert.equal(metricsRes.status, 0, metricsRes.stderr)
+  assert.equal(JSON.parse(metricsRes.stdout).infraEscalated, 1)
+})
