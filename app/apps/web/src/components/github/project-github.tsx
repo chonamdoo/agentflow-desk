@@ -598,6 +598,19 @@ function IssueStartDialog({
     if (!probe.conflictId) {
       throw new Error("Server did not return a conflict id to resolve");
     }
+    const seenIds = new Set(activeConflict.record.existing.map((entry) => entry.id));
+    if (probe.existing.some((entry) => !seenIds.has(entry.id))) {
+      const persisted = (await client.listConflicts({ projectId: project.id })).find(
+        (c) => c.id === probe.conflictId,
+      );
+      const updated = persisted ?? localConflict(issueRequest, probe);
+      if (!persisted) updated.id = probe.conflictId;
+      setServerConflict({ record: updated, request: issueRequest });
+      void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
+      throw new Error(
+        "New running work matched this key; review the updated conflict and confirm again",
+      );
+    }
     return (await client.resolveConflict(probe.conflictId, { ...decision, start: issueRequest }))
       .result;
   };

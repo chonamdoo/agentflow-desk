@@ -1843,10 +1843,10 @@ fn create_session_on_conn_with_git_refs(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) if raw.chars().count() > 200 => {
+        Some(raw) if raw.encode_utf16().count() > 200 => {
             return Err(DbError::InvalidInput {
                 code: "invalid_session_id",
-                message: "Session id must be 200 characters or fewer".to_string(),
+                message: "Session id must be 200 UTF-16 code units or fewer".to_string(),
             });
         }
         Some(raw) => raw.to_string(),
@@ -3438,7 +3438,14 @@ impl DeskDb {
                 if let Some(initial) = &initial_conflict {
                     conflicts::check_initial_turn(tx, &sid, initial.owner, initial.force)?;
                 } else if session.status == "idle" {
-                    conflicts::check_initial_turn(tx, &sid, None, None)?;
+                    let has_prior_turn: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1)",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    if !has_prior_turn {
+                        conflicts::check_initial_turn(tx, &sid, None, None)?;
+                    }
                 }
 
                 let (should_queue, interrupt_queued) = match act.as_str() {

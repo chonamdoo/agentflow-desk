@@ -324,7 +324,7 @@ fn legacy_force_unsupported() -> DbError {
 }
 
 fn is_valid_id(value: &str) -> bool {
-    !value.is_empty() && value.chars().count() <= 200
+    !value.is_empty() && value.encode_utf16().count() <= 200
 }
 
 fn parse_nullable_id(value: &Value) -> Option<Option<&str>> {
@@ -479,7 +479,6 @@ fn sanitize_legacy_outcome(resolution: &Value, value: Option<&Value>) -> Option<
             Some(_) => None,
         },
         "force" => match value {
-            None | Some(Value::Null) => Some(Value::Null),
             Some(Value::Object(obj)) => match obj.get("status").and_then(Value::as_str) {
                 Some("started") => {
                     let sid = obj.get("sessionId")?.as_str()?;
@@ -507,7 +506,7 @@ fn sanitize_legacy_outcome(resolution: &Value, value: Option<&Value>) -> Option<
                 }
                 _ => None,
             },
-            Some(_) => None,
+            _ => None,
         },
         "wait" => match value {
             None | Some(Value::Null) => Some(Value::Null),
@@ -933,11 +932,11 @@ fn validate_force(
         .start
         .get("id")
         .and_then(Value::as_str)
-        .is_some_and(|id| !is_valid_id(id))
+        .is_some_and(|id| !id.is_empty() && id.encode_utf16().count() > 200)
     {
         return Err(DbError::InvalidInput {
             code: "invalid_session_id",
-            message: "Session id must be 200 characters or fewer".to_string(),
+            message: "Session id must be 200 UTF-16 code units or fewer".to_string(),
         });
     }
     let existing = active(tx, project, key, sid)?;
@@ -2000,22 +1999,23 @@ mod tests {
             .expect("create project");
         let project_id = project.id;
 
-        let oversized_id = "s".repeat(201);
-        let oversized_input = json!({
-            "id": oversized_id,
-            "projectId": project_id,
-            "role": "agent",
-            "provider": "claude",
-            "cwd": "/tmp/delayed-project",
-            "workKey": "TASK-9"
-        });
-        assert!(matches!(
-            db.create_session(&oversized_input, UsageInitiatorKind::Unknown),
-            Err(DbError::InvalidInput {
-                code: "invalid_session_id",
-                ..
-            })
-        ));
+        for oversized_id in ["s".repeat(201), "😀".repeat(101)] {
+            let oversized_input = json!({
+                "id": oversized_id,
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/delayed-project",
+                "workKey": "TASK-9"
+            });
+            assert!(matches!(
+                db.create_session(&oversized_input, UsageInitiatorKind::Unknown),
+                Err(DbError::InvalidInput {
+                    code: "invalid_session_id",
+                    ..
+                })
+            ));
+        }
 
         let base = json!({
             "projectId": project_id,
@@ -2027,6 +2027,26 @@ mod tests {
         let (idle_a, _) = db
             .create_session(&base, UsageInitiatorKind::Unknown)
             .expect("create idle A");
+        let (prior_c, _) = db
+            .create_session(&base, UsageInitiatorKind::Unknown)
+            .expect("create prior C");
+        let c_turn = db
+            .append_session_turn_message(
+                &prior_c.id,
+                "messages",
+                &json!({ "text": "first turn C" }),
+                crate::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("start C");
+        db.complete_session_turn(
+            &prior_c.id,
+            c_turn["threadId"].as_str().expect("thread"),
+            c_turn["turnId"].as_str().expect("turn"),
+            "done",
+            None,
+            None,
+        )
+        .expect("complete C");
         let (active_b, _) = db
             .create_session(&base, UsageInitiatorKind::Unknown)
             .expect("create idle B");
@@ -2049,6 +2069,13 @@ mod tests {
                 ..
             })
         ));
+        db.append_session_turn_message(
+            &prior_c.id,
+            "messages",
+            &json!({ "text": "follow-up turn C" }),
+            crate::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("completed idle session C allows follow-up turn");
 
         let existing =
             legacy_record_json("x", &project_id, &active_b.id, "TASK-DELAY")["existing"].clone();

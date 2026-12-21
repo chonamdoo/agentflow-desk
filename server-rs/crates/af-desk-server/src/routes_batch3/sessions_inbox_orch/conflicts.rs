@@ -3,6 +3,17 @@ use af_desk_db::{DbError, DeskDb, write_sessions::conflicts::Force};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+fn deserialize_non_null_start<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(serde::de::Error::custom("start must not be null"));
+    }
+    Ok(Some(value))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "resolution", rename_all = "lowercase", deny_unknown_fields)]
 enum ResolveConflictBody {
@@ -10,16 +21,20 @@ enum ResolveConflictBody {
     Force {
         #[serde(default)]
         reason: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_non_null_start")]
         start: Option<Value>,
     },
     Wait {
         #[serde(rename = "behindId", default)]
         _behind_id: Option<String>,
+        #[serde(rename = "start", default)]
+        _start: Option<Value>,
     },
     Join {
         #[serde(rename = "sessionId", default)]
         _session_id: Option<String>,
+        #[serde(rename = "start", default)]
+        _start: Option<Value>,
     },
 }
 
@@ -81,25 +96,17 @@ fn execution_options(start: &Value) -> Value {
 
 pub(super) fn decide(db: &DeskDb, id: &str, actor: &str, body: Value) -> Result<Decision, DbError> {
     owner(actor)?;
+    let record = db.session_conflict(id, actor)?;
     let parsed: ResolveConflictBody =
         serde_json::from_value(body).map_err(|_| DbError::InvalidInput {
             code: "invalid_conflict_resolution",
             message: "Skip or supply a reason to start anyway.".into(),
         })?;
-    let record = db.session_conflict(id, actor)?;
     let (reason, start_override) = match parsed {
         ResolveConflictBody::Skip {} => {
             return reply(db, db.skip_session_conflict(id, actor)?).map(Decision::Respond);
         }
-        ResolveConflictBody::Wait { _behind_id } => {
-            let _ = _behind_id;
-            return Err(DbError::Conflict {
-                code: "unsupported_conflict_resolution",
-                message: "Waiting and joining are not supported.".into(),
-            });
-        }
-        ResolveConflictBody::Join { _session_id } => {
-            let _ = _session_id;
+        ResolveConflictBody::Wait { .. } | ResolveConflictBody::Join { .. } => {
             return Err(DbError::Conflict {
                 code: "unsupported_conflict_resolution",
                 message: "Waiting and joining are not supported.".into(),
@@ -712,6 +719,36 @@ mod tests {
         assert_eq!(
             bad_field_json["error"]["code"],
             "invalid_conflict_resolution"
+        );
+
+        let (null_start_status, null_start_json) = harness
+            .call(
+                Method::POST,
+                &format!("/conflicts/{legacy_id}/resolve"),
+                None,
+                local_owner,
+                br#"{"resolution":"force","reason":"ok","start":null}"#,
+            )
+            .await;
+        assert_eq!(null_start_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            null_start_json["error"]["code"],
+            "invalid_conflict_resolution"
+        );
+
+        let (wait_start_status, wait_start_json) = harness
+            .call(
+                Method::POST,
+                &format!("/conflicts/{legacy_id}/resolve"),
+                None,
+                local_owner,
+                br#"{"resolution":"wait","start":{}}"#,
+            )
+            .await;
+        assert_eq!(wait_start_status, StatusCode::CONFLICT);
+        assert_eq!(
+            wait_start_json["error"]["code"],
+            "unsupported_conflict_resolution"
         );
 
         let (skip_status, skip_json) = harness
