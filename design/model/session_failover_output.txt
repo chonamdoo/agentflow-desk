@@ -1,30 +1,46 @@
-== 모델: 세션 복수 계정 페일오버 상태 기계 (F1~F8, s26-7 PR 2b) ==
-설계(모든 불변식 활성)                                상태    19279  전이     45510  반례 0
+== 모델: 세션 복수 계정 페일오버 및 새 작업 추천 격리 상태 기계 (F1~F9, s26-7 PR 2b + #2408) ==
+설계(모든 불변식 활성)                                상태    21891  전이     50406  반례 0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-mut_f2_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 세션 자동 전환 허용 (#1982 위반) 상태    17384  전이     40318  반례: F2, F4
+mut_f2_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 세션 자동 전환 허용 (#1982 위반) 상태    19945  전이     45173  반례: F2, F4
     기대 성질 F2: 나옴
-mut_f2_allow_untargeted_switch accountId 없는 자동 후보 선택 switch-account 허용 상태    19279  전이     48180  반례: F2
+mut_f2_allow_untargeted_switch accountId 없는 자동 후보 선택 switch-account 허용 상태    21891  전이     53210  반례: F2
     기대 성질 F2: 나옴
-mut_f2_allow_switch_enable_opt_in switch-account autoSwitchOnLimit=true 승격 허용 상태    19279  전이     47406  반례: F2
+mut_f2_allow_switch_enable_opt_in switch-account autoSwitchOnLimit=true 승격 허용 상태    21891  전이     52384  반례: F2
     기대 성질 F2: 나옴
-mut_f4_allow_switch_retry_transfer switch-account retryPrompt 원문 자동 이전 허용 상태    19279  전이     47406  반례: F4
+mut_f4_allow_switch_retry_transfer switch-account retryPrompt 원문 자동 이전 허용 상태    21891  전이     52384  반례: F4
     기대 성질 F4: 나옴
-mut_f2_failover_on_auth_error 인증 오류에서 페일오버 허용 상태    24812  전이     59660  반례: F2, F4
+mut_f2_failover_on_auth_error 인증 오류에서 페일오버 허용 상태    28089  전이     65961  반례: F2, F4
     기대 성질 F2: 나옴
-mut_f3_auto_ignore_allowlist 자동 페일오버 backupAccountIds 허용 목록 생략 상태    16562  전이     37848  반례: F2, F3, F4
+mut_f3_auto_ignore_allowlist 자동 페일오버 backupAccountIds 허용 목록 생략 상태    19123  전이     42703  반례: F2, F3, F4
     기대 성질 F2,F3: 나옴
-mut_f4_db_error_emits_false_all_limited DB 오류 시 거짓 allBackupsLimited=true 발행 상태    19279  전이     46222  반례: F4
+mut_f4_db_error_emits_false_all_limited DB 오류 시 거짓 allBackupsLimited=true 발행 상태    21891  전이     51296  반례: F4
     기대 성질 F4: 나옴
-mut_f7_omit_clear_resume_on_switch 계정 전환 시 --resume 미초기화 상태    20647  전이     48054  반례: F7
+mut_f7_omit_clear_resume_on_switch 계정 전환 시 --resume 미초기화 상태    23401  전이     53094  반례: F7
     기대 성질 F7: 나옴
-mut_f7_omit_clear_reseed_on_commit 커밋 후 session_account_reseed 미소비 상태    14473  전이     34358  반례: F7
+mut_f7_omit_clear_reseed_on_commit 커밋 후 session_account_reseed 미소비 상태    16283  전이     37630  반례: F7
     기대 성질 F7: 나옴
-mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제 상태    18679  전이     44226  반례: F7
+mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제 상태    21165  전이     48882  반례: F7
     기대 성질 F7: 나옴
-mut_f7_persist_failure_consumes_reseed 커밋 실패 턴이 session_account_reseed 표지를 소비 상태    23009  전이     52214  반례: F7
+mut_f7_persist_failure_consumes_reseed 커밋 실패 턴이 session_account_reseed 표지를 소비 상태    26321  전이     58182  반례: F7
     기대 성질 F7: 나옴
-mut_f8_retry_ignores_estop 자동 재시도가 estop·estop_epoch 변화를 무시 상태    19279  전이     45510  반례: F8
+mut_f8_retry_ignores_estop 자동 재시도가 estop·estop_epoch 변화를 무시 상태    21891  전이     50406  반례: F8
     기대 성질 F8: 나옴
-mut_f8_retry_ignores_policy_stop 자동 재시도가 scope·project 정지를 무시 상태    19279  전이     45510  반례: F8
+mut_f8_retry_ignores_policy_stop 자동 재시도가 scope·project 정지를 무시 상태    21891  전이     50406  반례: F8
     기대 성질 F8: 나옴
+mut_f9_headroom_query_has_side_effect 읽기 전용 추천 조회가 세션 생성·CLI 실행 수행 상태    21890  전이     50406  반례: F9
+    기대 성질 F9: 나옴
+mut_f2_headroom_same_provider_dup 같은 제공자 복수 계정 중복 후보 등록·선택 오류 우회 상태    21890  전이     50406  반례: F2
+    기대 성질 F2: 나옴
+mut_f9_headroom_includes_ineligible_provider 신원 미검증·NotTracked·만료 제공자 추천 포함 상태    21890  전이     50406  반례: F9
+    기대 성질 F9: 나옴
+mut_f9_unapplied_headroom_overrides_request 미적용 추천이 실행 요청 변경 상태    21890  전이     50406  반례: F9
+    기대 성질 F9: 나옴
+mut_f9_headroom_mutates_committed_session 확정된 세션이 제공자 추천의 영향 받음 상태    21890  전이     50406  반례: F9
+    기대 성질 F9: 나옴
+mut_f9_accepts_stale_headroom_selection 변경된 추천 근거를 409 없이 수락 상태    21890  전이     50406  반례: F9
+    기대 성질 F9: 나옴
+mut_f9_headroom_session_auto_retry 추천 적용 세션 한도 오류 뒤 자동 재시도 예약 상태    21891  전이     50552  반례: F9
+    기대 성질 F9: 나옴
+mut_f9_headroom_session_auth_retransmit 추천 적용 세션 인증 오류 뒤 대체 재전송 상태    21891  전이     50406  반례: F9
+    기대 성질 F9: 나옴
 결과: 기대대로

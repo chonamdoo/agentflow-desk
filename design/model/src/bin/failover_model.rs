@@ -145,6 +145,8 @@ struct FailoverCfg {
     defer_reactive_notice: bool,
     forbid_account_reuse: bool,
     forbid_cross_provider_hop: bool,
+    forbid_headroom_runtime_switch: bool,
+    forbid_headroom_same_provider_fallback: bool,
     stop_on_exhausted: bool,
     subagent_inherits_policy: bool,
 }
@@ -162,6 +164,8 @@ impl Default for FailoverCfg {
             defer_reactive_notice: true,
             forbid_account_reuse: true,
             forbid_cross_provider_hop: true,
+            forbid_headroom_runtime_switch: true,
+            forbid_headroom_same_provider_fallback: true,
             stop_on_exhausted: true,
             subagent_inherits_policy: true,
         }
@@ -836,6 +840,24 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
                 }
             }
             SUB_FAILOVER => {
+                if !cfg.forbid_headroom_runtime_switch {
+                    out.push(Step {
+                        label: "mut:HeadroomSwitchesRunningSessionProvider(to=codex)".to_string(),
+                        kind: StepKind::Prog,
+                        target: Outcome::Viol(
+                            "F8 제공자 추천이 실행 중 세션의 교차 프로바이더 자동 전환으로 이어졌다",
+                        ),
+                    });
+                }
+                if !cfg.forbid_headroom_same_provider_fallback {
+                    out.push(Step {
+                        label: "mut:HeadroomSelectsSameProviderBackup(to=c2)".to_string(),
+                        kind: StepKind::Prog,
+                        target: Outcome::Viol(
+                            "F2 제공자 추천이 같은 제공자의 구독 계정 자동 선택으로 이어졌다",
+                        ),
+                    });
+                }
                 step_failover_loop(&mut out, s, false, cfg);
             }
             SUB_BACKUP_RUN => {
@@ -1070,6 +1092,22 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
             "mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반)",
             &["F8"],
         ),
+        (
+            FailoverCfg {
+                forbid_headroom_runtime_switch: false,
+                ..FailoverCfg::default()
+            },
+            "mut_headroom_triggers_runtime_switch 제공자 추천이 실행 중 교차 프로바이더 자동 전환 유발 (#2408)",
+            &["F8"],
+        ),
+        (
+            FailoverCfg {
+                forbid_headroom_same_provider_fallback: false,
+                ..FailoverCfg::default()
+            },
+            "mut_headroom_triggers_same_provider_switch 제공자 추천이 같은 제공자 계정 자동 선택 유발 (#2408)",
+            &["F2"],
+        ),
     ]
 }
 
@@ -1098,7 +1136,9 @@ fn check_case(name: &str, cfg: &FailoverCfg, must: &[&str], show: bool) -> bool 
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
-    println!("== 모델: 복수 계정 페일오버 안 B 상태 기계 (F1~F8, #322 + ADR-0035 P3/P5) ==");
+    println!(
+        "== 모델: 복수 계정 페일오버 안 B 및 추천 비전환 상태 기계 (F1~F8, #322 + ADR-0035 + #2408) =="
+    );
     ok &= check_case("설계(모든 불변식 활성)", &FailoverCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
     for (cfg, name, must) in failover_mutations() {

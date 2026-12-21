@@ -1,4 +1,4 @@
-== 모델: 복수 계정 페일오버 안 B 상태 기계 (F1~F8, #322 + ADR-0035 P3/P5) ==
+== 모델: 복수 계정 페일오버 안 B 및 추천 비전환 상태 기계 (F1~F8, #322 + ADR-0035 + #2408) ==
 설계(모든 불변식 활성)                                상태      317  전이       594  반례 0
 -- 변이: 지정한 성질의 반례가 나와야 한다
 mut_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 구독 자동 전환 허용 (#1982 위반) 상태      282  전이       535  반례: F2
@@ -25,4 +25,8 @@ mut_subagent_ignores_policy 하위 에이전트가 부모 페일오버 정책 �
     기대 성질 F2,F7: 나옴
 mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반) 상태      177  전이       358  반례: F8
     기대 성질 F8: 나옴
+mut_headroom_triggers_runtime_switch 제공자 추천이 실행 중 교차 프로바이더 자동 전환 유발 (#2408) 상태      317  전이       650  반례: F8
+    기대 성질 F8: 나옴
+mut_headroom_triggers_same_provider_switch 제공자 추천이 같은 제공자 계정 자동 선택 유발 (#2408) 상태      317  전이       650  반례: F2
+    기대 성질 F2: 나옴
 결과: 기대대로
