@@ -5,10 +5,12 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
+import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -164,6 +166,27 @@ class WorkspaceRepository @Inject constructor(
     override suspend fun tickets(host: HostProfile) = request(host) { binding ->
         api.tickets(binding).value().tickets.map { ChannelTicket(it.provider, it.expiresAt, it.consumedAt != null) }
     }
+
+    override suspend fun channelPairings(host: HostProfile): Result<ChannelPairingsOverview> =
+        request(host, write = false) { binding ->
+            fun checkActiveHost() {
+                val endpoint = registry.snapshot()
+                if (endpoint == null ||
+                    endpoint.binding !== binding ||
+                    endpoint.isRevoked ||
+                    (endpoint.hostId != null && endpoint.hostId != host.id) ||
+                    (endpoint.pairedAtEpochMs > 0L && host.pairedAtEpochMs > 0L && endpoint.pairedAtEpochMs != host.pairedAtEpochMs) ||
+                    profiles.activeProfile.value != host ||
+                    sessionExpiry.isExpired(host)
+                ) {
+                    throw Rejected("연결된 기기가 바뀌었습니다.")
+                }
+            }
+            checkActiveHost()
+            val response = api.channelPairings(binding).value()
+            checkActiveHost()
+            ChannelPairingsMapper.map(response)
+        }
 
     override suspend fun flowRuns(host: HostProfile) = request(host) { binding ->
         api.flowRuns(binding).value().workflows.map { DeskMappers.mapWorkflowRun(it) }
