@@ -17,7 +17,7 @@ export interface QaArtifactContent {
 }
 
 export interface QaApi {
-  listNodes(): Promise<QaNodeListResponse>;
+  listNodes(opts?: { readonly signal?: AbortSignal }): Promise<QaNodeListResponse>;
   listRequests(query?: { projectId?: string; afRun?: string }): Promise<QaRequestListResponse>;
   getRequest(requestId: string): Promise<QaRequest>;
   createRequest(body: CreateQaRequestBody): Promise<QaRequest>;
@@ -55,7 +55,10 @@ function isTextualContentType(contentType: string): boolean {
 
 export function httpQaApi(http: Fetcher, origin: string): QaApi {
   return {
-    listNodes: () => http.get("/qa/nodes", QaNodeListResponse.parse),
+    listNodes: (opts) =>
+      opts?.signal
+        ? http.get("/qa/nodes", QaNodeListResponse.parse, { signal: opts.signal })
+        : http.get("/qa/nodes", QaNodeListResponse.parse),
     listRequests(query = {}) {
       const params = new URLSearchParams();
       if (query.projectId) params.set("projectId", query.projectId);

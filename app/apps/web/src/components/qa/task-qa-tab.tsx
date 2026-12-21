@@ -15,7 +15,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { type CSSProperties, useMemo, useState } from "react";
+import { type CSSProperties, useId, useMemo, useState } from "react";
 import { useClient } from "@/lib/api";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { QaEvidenceViewer, type SelectedEvidenceTarget } from "./qa-evidence-viewer";
@@ -96,6 +96,41 @@ function OverallVerdictIcon({ verdict }: { readonly verdict: QaOverallVerdict })
 
 const QA_ACTIVE_POLL_INTERVAL_MS = 2_000;
 const QA_NODE_POLL_INTERVAL_MS = 15_000;
+const QA_NODE_REQUEST_TIMEOUT_MS = 8_000;
+const QA_NODE_FRESH_GRACE_MS = 1_000;
+const QA_NODE_FRESH_MS =
+  QA_NODE_POLL_INTERVAL_MS + QA_NODE_REQUEST_TIMEOUT_MS + QA_NODE_FRESH_GRACE_MS;
+
+async function requestWithQaNodeTimeout<T>(
+  querySignal: AbortSignal,
+  request: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const abortReason = () => querySignal.reason ?? new DOMException("Aborted", "AbortError");
+  if (querySignal.aborted) throw abortReason();
+  const controller = new AbortController();
+  let abortRequest = () => {};
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const interruption = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const timeoutError = new Error("QA 노드 응답이 8초 안에 오지 않았습니다");
+      timeoutError.name = "TimeoutError";
+      reject(timeoutError);
+      controller.abort();
+    }, QA_NODE_REQUEST_TIMEOUT_MS);
+    abortRequest = () => {
+      const reason = abortReason();
+      reject(reason);
+      controller.abort(reason);
+    };
+  });
+  querySignal.addEventListener("abort", abortRequest, { once: true });
+  try {
+    return await Promise.race([request(controller.signal), interruption]);
+  } finally {
+    clearTimeout(timer);
+    querySignal.removeEventListener("abort", abortRequest);
+  }
+}
 
 function isAttemptActive(attempt: QaAttempt): boolean {
   return attempt.state === "queued" || attempt.state === "leased" || attempt.state === "running";
@@ -260,20 +295,54 @@ export function TaskQaTab({
   const [evidenceTarget, setEvidenceTarget] = useState<SelectedEvidenceTarget | null>(null);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const nodeQueryOwnerId = useId();
+  const [nodeQueryScope, setNodeQueryScope] = useState({
+    projectId: normalizedProjectId,
+    authEpoch,
+    generation: 0,
+  });
+  const nodeQueryScopeChanged =
+    nodeQueryScope.projectId !== normalizedProjectId || nodeQueryScope.authEpoch !== authEpoch;
+  const nodeQueryGeneration = nodeQueryScopeChanged
+    ? nodeQueryScope.generation + 1
+    : nodeQueryScope.generation;
+  if (nodeQueryScopeChanged) {
+    setNodeQueryScope({
+      projectId: normalizedProjectId,
+      authEpoch,
+      generation: nodeQueryGeneration,
+    });
+    setEvidenceTarget(null);
+    setActionError(null);
+  }
 
   const qaQueryKey = ["qa", "requests", projectId, afRun] as const;
 
   const nodesQuery = useQuery({
-    queryKey: ["qa", "nodes", normalizedProjectId, authEpoch] as const,
-    queryFn: () => client.qa.listNodes(),
+    queryKey: [
+      "qa",
+      "nodes",
+      normalizedProjectId,
+      authEpoch,
+      nodeQueryOwnerId,
+      nodeQueryGeneration,
+    ] as const,
+    queryFn: ({ signal }) =>
+      requestWithQaNodeTimeout(signal, (requestSignal) =>
+        client.qa.listNodes({ signal: requestSignal }),
+      ),
     enabled: Boolean(normalizedProjectId),
-    staleTime: 0,
+    staleTime: QA_NODE_FRESH_MS,
+    gcTime: 0,
     retry: false,
     refetchInterval: QA_NODE_POLL_INTERVAL_MS,
     refetchIntervalInBackground: false,
+    refetchOnMount: "always",
     refetchOnWindowFocus: "always",
     refetchOnReconnect: "always",
   });
+
+  const nodesDataFresh = nodesQuery.dataUpdatedAt > 0 && !nodesQuery.isStale;
 
   const nodeAvailability: QaNodeAvailability = useMemo(() => {
     if (!normalizedProjectId) {
@@ -286,13 +355,18 @@ export function TaskQaTab({
       const errorMessage =
         nodesQuery.error instanceof Error && nodesQuery.error.name === "ZodError"
           ? "QA 노드 응답 형식을 확인하지 못했습니다"
-          : nodesQuery.error instanceof Error
-            ? nodesQuery.error.message
-            : "QA 노드 상태를 확인하지 못했습니다";
+          : nodesQuery.error instanceof Error && nodesQuery.error.name === "TimeoutError"
+            ? "QA 노드 응답이 8초 안에 오지 않았습니다"
+            : nodesQuery.error instanceof Error
+              ? nodesQuery.error.message
+              : "QA 노드 상태를 확인하지 못했습니다";
       return {
         kind: "error",
         message: errorMessage,
       };
+    }
+    if (!nodesQuery.isFetchedAfterMount || nodesQuery.isPaused || !nodesDataFresh) {
+      return { kind: "loading" };
     }
     const matched = matchingQaNodes(nodesQuery.data?.nodes ?? [], normalizedProjectId);
     if (matched.length === 0) {
@@ -309,6 +383,9 @@ export function TaskQaTab({
     nodesQuery.isFetching,
     nodesQuery.isError,
     nodesQuery.error,
+    nodesQuery.isFetchedAfterMount,
+    nodesQuery.isPaused,
+    nodesDataFresh,
     nodesQuery.data,
   ]);
 
