@@ -196,3 +196,28 @@ test('signed history and labels cannot replace each other',t=>{
   save(label,signedLabel)
   assert.equal(query().requiredApproval.count,1)
 })
+
+test('v2 observation expires when generation or manifest changes on the same round',t=>{
+  const {dir,privateKey,query}=store(t)
+  writeFileSync(join(dir,'signing.pem'),privateKey.export({format:'pem',type:'pkcs8'}))
+  const head='a'.repeat(40), base='b'.repeat(40), m1='1'.repeat(64), m2='2'.repeat(64), raw='f'.repeat(64)
+  const makeV2=(generation,manifest,suffix)=>({
+    schema:'af-local-review-history/2',number:1,project:'fixture',repo:'example/project',branch:'main',revision:generation,
+    rounds:[{
+      round:1,head,mergeBase:base,manifest,generation,paths:['source.rs'],started:1,finished:2,outcome:'passed',changesSeen:false,
+      reviewers:[
+        {slot:0,provider:'provider-a',model:'model-a',attempts:[{attempt:1,session:'a-'+suffix,generation,head,mergeBase:base,manifest,started:1,finished:2,state:'responded',verdict:'approve',raw_sha256:raw,findings:[]}]},
+        {slot:1,provider:'provider-b',model:'model-b',attempts:[{attempt:1,session:'b-'+suffix,generation,head,mergeBase:base,manifest,started:1,finished:2,state:'responded',verdict:'approve',raw_sha256:raw,findings:[]}]}
+      ]
+    }]
+  })
+  save(join(dir,'pr-1.json'),seal(makeV2(1,m1,'1'),privateKey))
+  const recorded=query('record','1','redirect','123/r10')
+  assert.equal(recorded.tasks[0].observation,'current')
+  assert.equal(recorded.executionAttempts,2)
+  assert.equal(recorded.executionFailures,0)
+  save(join(dir,'pr-1.json'),seal(makeV2(2,m1,'2'),privateKey))
+  assert.equal(query().tasks[0].observation,'stale')
+  save(join(dir,'pr-1.json'),seal(makeV2(1,m2,'3'),privateKey))
+  assert.equal(query().tasks[0].observation,'stale')
+})
