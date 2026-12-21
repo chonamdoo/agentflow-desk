@@ -121,4 +121,29 @@ describe("diagnostics panels", () => {
     });
     expect(probeTicketedWs).toHaveBeenCalledTimes(1);
   });
+
+  it("disables ws-ticket probe when realtime auth context is ssh-attach", async () => {
+    const client = createMockClient();
+    const customClient = {
+      ...client,
+      diagnostics: {
+        ...client.diagnostics,
+        getRealtimeAuthContext: vi.fn(async () => ({
+          authenticated: true,
+          signedIn: true,
+          remote: true,
+          mode: "ssh-attach",
+          scope: "desktop:attach",
+        })),
+      },
+    };
+
+    renderWithClient(<RealtimeDiagnosticsSection />, customClient);
+
+    await waitFor(() => {
+      expect((screen.getByTestId("diagnostics-ws-probe-btn") as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+    });
+  });
 });

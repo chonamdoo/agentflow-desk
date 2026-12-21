@@ -1217,4 +1217,5 @@ export const enPages = {
     "Selector matched multiple elements. Narrow the selector (ambiguous_selector).",
   "qa.inspector.error.elementDisabled": "Target element is disabled (element_disabled).",
   "qa.inspector.error.timeout": "Device inspection timed out (qa_timeout).",
+  "qa.inspector.clearSelector": "Clear selector",
 } as const;

@@ -13,7 +13,7 @@ function seedBoard(server: E2eServer, snapshot: Record<string, unknown>) {
   );
 }
 
-test("MobileDeviceInspector renders in project QA tab and enforces baseline_not_found and iOS not_built against real server", async ({
+test("MobileDeviceInspector renders enabled UI in project QA tab, surfaces baseline_not_found via UI click, and enforces iOS not_built", async ({
   page,
 }) => {
   const server = await startE2eServer({
@@ -105,15 +105,16 @@ exit 0
 
     const inspector = runPanel.getByTestId("mobile-device-inspector");
     await expect(inspector).toBeVisible();
+    await expect(inspector.getByTestId("mobile-inspector-capability-blocked")).toHaveCount(0);
 
-    const androidCompareBeforeBaseline = await page.request.post(
-      `${server.url}/api/qa/mobile/devices/android/emulator-5554/compare`,
-      { headers, data: {} },
+    const deviceSelect = inspector.getByTestId("mobile-inspector-device-select");
+    await expect(deviceSelect).toBeVisible();
+    await deviceSelect.selectOption("android:emulator-5554");
+
+    await inspector.getByTestId("mobile-inspector-compare-btn").click();
+    await expect(inspector.getByTestId("mobile-inspector-error")).toContainText(
+      "baseline_not_found",
     );
-    expect(androidCompareBeforeBaseline.status()).toBe(404);
-    expect((await androidCompareBeforeBaseline.json()).error).toMatchObject({
-      code: "baseline_not_found",
-    });
 
     const iosHierarchy = await page.request.get(
       `${server.url}/api/qa/mobile/devices/ios/sim-e2e-1/hierarchy`,

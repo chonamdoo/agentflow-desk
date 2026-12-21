@@ -97,7 +97,7 @@ describe("MobileDeviceInspector", () => {
     });
 
     expect(screen.getByTestId("mobile-inspector-ios-blocked").textContent).toContain(
-      "qa.ios_simulator_input / not_built",
+      "iOS simulator inspection is not built yet",
     );
     expect(
       (screen.getByTestId("mobile-inspector-hierarchy-btn") as HTMLButtonElement).disabled,

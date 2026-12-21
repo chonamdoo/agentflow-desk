@@ -11,6 +11,15 @@ const WsTicketResponseSchema = z.object({
 });
 export type WsTicketResponse = z.infer<typeof WsTicketResponseSchema>;
 
+const RawAuthStatusSchema = z.object({
+  mode: z.string().optional(),
+  scope: z.string().optional(),
+  remote: z.boolean().optional(),
+  authenticated: z.boolean().optional(),
+  signedIn: z.boolean().optional(),
+  networkEnabled: z.boolean().optional(),
+});
+
 export type RealtimeAuthStrategy = "cookie" | "ticket";
 
 export interface RealtimeSessionContext {
@@ -55,6 +64,39 @@ export function buildTicketedWsUrl(origin: string, ticket: string): string {
   const url = new URL(base);
   url.searchParams.set("ticket", ticket);
   return url.toString();
+}
+
+export async function fetchRawAuthStatus(
+  origin: string,
+  signal?: AbortSignal,
+): Promise<RealtimeSessionContext> {
+  let res: Response;
+  try {
+    res = await fetch(`${origin}/api/auth/status`, {
+      method: "GET",
+      credentials: "include",
+      headers: { accept: "application/json" },
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
+  }
+  if (!res.ok) {
+    const payload = (await res.json().catch(() => null)) as {
+      error?: string | { code?: string; message?: string };
+    } | null;
+    const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
+    const errMessage = typeof payload?.error === "string" ? payload.error : payload?.error?.message;
+    throw new ApiRequestError(
+      res.status,
+      errCode ?? (res.status === 404 ? "not_found" : "http_error"),
+      errMessage ?? `GET /api/auth/status failed (${res.status})`,
+      capabilityDetails(payload),
+    );
+  }
+  const json: unknown = await res.json();
+  return RawAuthStatusSchema.parse(json);
 }
 
 export async function issueWsTicket(

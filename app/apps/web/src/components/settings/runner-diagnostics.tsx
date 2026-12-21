@@ -95,7 +95,7 @@ export function RunnerDiagnosticsSection() {
                     style={
                       {
                         "--tone":
-                          runner.state === "connected"
+                          runner.state === "connected" || runner.state === "ready"
                             ? "var(--done)"
                             : runner.state === "failed" || runner.state === "disconnected"
                               ? "var(--needs)"

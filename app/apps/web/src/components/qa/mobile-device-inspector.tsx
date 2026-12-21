@@ -1,6 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Activity, Camera, GitCompare, Layers, Play, RefreshCw, ShieldAlert } from "lucide-react";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
@@ -21,10 +21,33 @@ import {
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, type MessageParams, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { canMutateQaSession, formatBytes, type QaSessionScope } from "./qa-helpers";
 
 type ElementActionKind = ElementActionRequest["action"];
 type TranslateFn = (key: MessageKey, params?: MessageParams) => string;
+
+interface ScopedInspectorState {
+  readonly scopeKey: string;
+  readonly hierarchy: MobileHierarchyResponse | null;
+  readonly actionResult: ElementActionResponse | null;
+  readonly baseline: MobileBaselineResponse | null;
+  readonly compareResult: MobileCompareResponse | null;
+  readonly frameStats: MobileFrameStatsResponse | null;
+  readonly error: string | null;
+}
+
+function emptyScopedState(scopeKey: string): ScopedInspectorState {
+  return {
+    scopeKey,
+    hierarchy: null,
+    actionResult: null,
+    baseline: null,
+    compareResult: null,
+    frameStats: null,
+    error: null,
+  };
+}
 
 function isDeviceRunning(device: MobileDevice): boolean {
   const lower = device.state.trim().toLowerCase();
@@ -57,12 +80,12 @@ export function MobileDeviceInspector({
 }) {
   const client = useClient();
   const { t } = useI18n();
+  const authEpoch = useComposerDraftAuthEpoch();
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const mobileToolingAvailable = isCapabilityAvailable(capabilities, "qa.mobile_tooling");
   const canMutate = canMutateQaSession(sessionScope);
 
   const [selectedDeviceKey, setSelectedDeviceKey] = useState<string>("");
-  const [hierarchy, setHierarchy] = useState<MobileHierarchyResponse | null>(null);
   const [selector, setSelector] = useState<UiSelector>({});
   const [actionKind, setActionKind] = useState<ElementActionKind>("tap");
   const [inputText, setInputText] = useState("");
@@ -72,15 +95,10 @@ export function MobileDeviceInspector({
   const [maxSwipes, setMaxSwipes] = useState("5");
   const [launchPackage, setLaunchPackage] = useState("");
   const [launchActivity, setLaunchActivity] = useState("");
-  const [actionResult, setActionResult] = useState<ElementActionResponse | null>(null);
-  const [baseline, setBaseline] = useState<MobileBaselineResponse | null>(null);
-  const [compareResult, setCompareResult] = useState<MobileCompareResponse | null>(null);
   const [framePackage, setFramePackage] = useState("");
-  const [frameStats, setFrameStats] = useState<MobileFrameStatsResponse | null>(null);
-  const [inspectorError, setInspectorError] = useState<string | null>(null);
 
   const devicesQuery = useQuery({
-    queryKey: ["qa", "mobile", "devices", projectId, afRun] as const,
+    queryKey: ["qa", "mobile", "devices", projectId, afRun, authEpoch] as const,
     queryFn: ({ signal }) => client.qa.mobile.listMobileDevices({ signal }),
     enabled: mobileToolingAvailable,
     staleTime: 10_000,
@@ -91,37 +109,23 @@ export function MobileDeviceInspector({
   const activeDevice =
     devices.find((d) => `${d.platform}:${d.deviceId}` === selectedDeviceKey) ?? devices[0] ?? null;
   const activeDeviceKey = activeDevice ? `${activeDevice.platform}:${activeDevice.deviceId}` : "";
+  const currentScopeKey = `${projectId}|${afRun}|${activeDeviceKey}|${sessionScope ?? ""}|${authEpoch}`;
 
-  const [scopeTracker, setScopeTracker] = useState({
-    projectId,
-    afRun,
-    activeDeviceKey,
-    generation: 0,
-  });
-  const scopeGenRef = useRef(0);
+  const [scopedState, setScopedState] = useState<ScopedInspectorState>(() =>
+    emptyScopedState(currentScopeKey),
+  );
 
-  if (
-    scopeTracker.projectId !== projectId ||
-    scopeTracker.afRun !== afRun ||
-    scopeTracker.activeDeviceKey !== activeDeviceKey
-  ) {
-    const nextGen = scopeTracker.generation + 1;
-    scopeGenRef.current = nextGen;
-    setScopeTracker({ projectId, afRun, activeDeviceKey, generation: nextGen });
-    setHierarchy(null);
+  if (scopedState.scopeKey !== currentScopeKey) {
+    setScopedState(emptyScopedState(currentScopeKey));
     setSelector({});
     setInputText("");
     setLaunchPackage("");
     setLaunchActivity("");
     setFramePackage("");
-    setActionResult(null);
-    setBaseline(null);
-    setCompareResult(null);
-    setFrameStats(null);
-    setInspectorError(null);
-  } else {
-    scopeGenRef.current = scopeTracker.generation;
   }
+
+  const activeState =
+    scopedState.scopeKey === currentScopeKey ? scopedState : emptyScopedState(currentScopeKey);
 
   const isIosBlocked = activeDevice?.platform === "ios";
   const isAndroidStopped =
@@ -130,7 +134,7 @@ export function MobileDeviceInspector({
     mobileToolingAvailable && activeDevice !== null && !isIosBlocked && !isAndroidStopped;
 
   const hierarchyMutation = useMutation({
-    mutationFn: async (gen: number) => {
+    mutationFn: async (scopeKey: string) => {
       if (!activeDevice || !inspectionAllowed) {
         throw new Error("Device inspection is blocked");
       }
@@ -138,21 +142,28 @@ export function MobileDeviceInspector({
         activeDevice.platform,
         activeDevice.deviceId,
       );
-      return { gen, data };
+      return { scopeKey, data };
     },
-    onSuccess: ({ gen, data }) => {
-      if (gen !== scopeGenRef.current) return;
-      setInspectorError(null);
-      setHierarchy(data);
+    onSuccess: ({ scopeKey, data }) => {
+      setScopedState((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, hierarchy: data, error: null } : prev,
+      );
     },
-    onError: (err, gen) => {
-      if (gen !== scopeGenRef.current) return;
-      setInspectorError(formatInspectorError(err, t));
+    onError: (err, scopeKey) => {
+      setScopedState((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, error: formatInspectorError(err, t) } : prev,
+      );
     },
   });
 
   const elementActionMutation = useMutation({
-    mutationFn: async ({ gen, request }: { gen: number; request: ElementActionRequest }) => {
+    mutationFn: async ({
+      scopeKey,
+      request,
+    }: {
+      scopeKey: string;
+      request: ElementActionRequest;
+    }) => {
       if (!activeDevice || !inspectionAllowed || !canMutate) {
         throw new Error("Device mutation is blocked");
       }
@@ -161,21 +172,22 @@ export function MobileDeviceInspector({
         activeDevice.deviceId,
         request,
       );
-      return { gen, data };
+      return { scopeKey, data };
     },
-    onSuccess: ({ gen, data }) => {
-      if (gen !== scopeGenRef.current) return;
-      setInspectorError(null);
-      setActionResult(data);
+    onSuccess: ({ scopeKey, data }) => {
+      setScopedState((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, actionResult: data, error: null } : prev,
+      );
     },
     onError: (err, vars) => {
-      if (vars.gen !== scopeGenRef.current) return;
-      setInspectorError(formatInspectorError(err, t));
+      setScopedState((prev) =>
+        prev.scopeKey === vars.scopeKey ? { ...prev, error: formatInspectorError(err, t) } : prev,
+      );
     },
   });
 
   const baselineMutation = useMutation({
-    mutationFn: async (gen: number) => {
+    mutationFn: async (scopeKey: string) => {
       if (!activeDevice || !inspectionAllowed || !canMutate) {
         throw new Error("Device baseline capture is blocked");
       }
@@ -183,21 +195,22 @@ export function MobileDeviceInspector({
         activeDevice.platform,
         activeDevice.deviceId,
       );
-      return { gen, data };
+      return { scopeKey, data };
     },
-    onSuccess: ({ gen, data }) => {
-      if (gen !== scopeGenRef.current) return;
-      setInspectorError(null);
-      setBaseline(data);
+    onSuccess: ({ scopeKey, data }) => {
+      setScopedState((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, baseline: data, error: null } : prev,
+      );
     },
-    onError: (err, gen) => {
-      if (gen !== scopeGenRef.current) return;
-      setInspectorError(formatInspectorError(err, t));
+    onError: (err, scopeKey) => {
+      setScopedState((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, error: formatInspectorError(err, t) } : prev,
+      );
     },
   });
 
   const compareMutation = useMutation({
-    mutationFn: async (gen: number) => {
+    mutationFn: async (scopeKey: string) => {
       if (!activeDevice || !inspectionAllowed || !canMutate) {
         throw new Error("Device comparison is blocked");
       }
@@ -205,21 +218,22 @@ export function MobileDeviceInspector({
         activeDevice.platform,
         activeDevice.deviceId,
       );
-      return { gen, data };
+      return { scopeKey, data };
     },
-    onSuccess: ({ gen, data }) => {
-      if (gen !== scopeGenRef.current) return;
-      setInspectorError(null);
-      setCompareResult(data);
+    onSuccess: ({ scopeKey, data }) => {
+      setScopedState((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, compareResult: data, error: null } : prev,
+      );
     },
-    onError: (err, gen) => {
-      if (gen !== scopeGenRef.current) return;
-      setInspectorError(formatInspectorError(err, t));
+    onError: (err, scopeKey) => {
+      setScopedState((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, error: formatInspectorError(err, t) } : prev,
+      );
     },
   });
 
   const framestatsMutation = useMutation({
-    mutationFn: async ({ gen, pkg }: { gen: number; pkg: string }) => {
+    mutationFn: async ({ scopeKey, pkg }: { scopeKey: string; pkg: string }) => {
       if (!activeDevice || !inspectionAllowed) {
         throw new Error("Device framestats inspection is blocked");
       }
@@ -228,16 +242,17 @@ export function MobileDeviceInspector({
         activeDevice.deviceId,
         pkg,
       );
-      return { gen, data };
+      return { scopeKey, data };
     },
-    onSuccess: ({ gen, data }) => {
-      if (gen !== scopeGenRef.current) return;
-      setInspectorError(null);
-      setFrameStats(data);
+    onSuccess: ({ scopeKey, data }) => {
+      setScopedState((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, frameStats: data, error: null } : prev,
+      );
     },
     onError: (err, vars) => {
-      if (vars.gen !== scopeGenRef.current) return;
-      setInspectorError(formatInspectorError(err, t));
+      setScopedState((prev) =>
+        prev.scopeKey === vars.scopeKey ? { ...prev, error: formatInspectorError(err, t) } : prev,
+      );
     },
   });
 
@@ -247,6 +262,12 @@ export function MobileDeviceInspector({
     baselineMutation.isPending ||
     compareMutation.isPending ||
     framestatsMutation.isPending;
+
+  const setLocalError = (message: string | null) => {
+    setScopedState((prev) =>
+      prev.scopeKey === currentScopeKey ? { ...prev, error: message } : prev,
+    );
+  };
 
   const selectNode = (node: UiNode) => {
     const next: UiSelector = {};
@@ -310,22 +331,22 @@ export function MobileDeviceInspector({
     }
     const parsed = ElementActionRequestSchema.safeParse(draft);
     if (!parsed.success) {
-      setInspectorError(parsed.error.issues[0]?.message ?? "Invalid element action input");
+      setLocalError(parsed.error.issues[0]?.message ?? "Invalid element action input");
       return;
     }
-    setInspectorError(null);
-    elementActionMutation.mutate({ gen: scopeGenRef.current, request: parsed.data });
+    setLocalError(null);
+    elementActionMutation.mutate({ scopeKey: currentScopeKey, request: parsed.data });
   };
 
   const handleFetchFramestats = () => {
     if (!inspectionAllowed || busy) return;
     const trimmed = framePackage.trim();
     if (!isValidAndroidPackage(trimmed)) {
-      setInspectorError(t("qa.inspector.invalidPackage"));
+      setLocalError(t("qa.inspector.invalidPackage"));
       return;
     }
-    setInspectorError(null);
-    framestatsMutation.mutate({ gen: scopeGenRef.current, pkg: trimmed });
+    setLocalError(null);
+    framestatsMutation.mutate({ scopeKey: currentScopeKey, pkg: trimmed });
   };
 
   if (!mobileToolingAvailable) {
@@ -384,7 +405,7 @@ export function MobileDeviceInspector({
             <select
               aria-label={t("qa.inspector.title")}
               data-testid="mobile-inspector-device-select"
-              value={activeDevice ? `${activeDevice.platform}:${activeDevice.deviceId}` : ""}
+              value={activeDeviceKey}
               onChange={(event) => setSelectedDeviceKey(event.target.value)}
               className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
@@ -405,7 +426,9 @@ export function MobileDeviceInspector({
               data-testid="mobile-inspector-ios-blocked"
             >
               <p>{t("qa.inspector.unsupported")}</p>
-              <p className="mt-1 font-mono text-[var(--fg3)]">qa.ios_simulator_input / not_built</p>
+              <p className="mt-1 font-mono text-[var(--fg3)]">
+                {activeDevice?.touchBlockedReason || "qa.ios_simulator_input / not_built"}
+              </p>
             </div>
           )}
 
@@ -418,13 +441,13 @@ export function MobileDeviceInspector({
             </p>
           )}
 
-          {inspectorError && (
+          {activeState.error && (
             <p
               className="text-xs text-[var(--needs)]"
               data-testid="mobile-inspector-error"
               role="alert"
             >
-              {inspectorError}
+              {activeState.error}
             </p>
           )}
 
@@ -435,7 +458,7 @@ export function MobileDeviceInspector({
               variant="outline"
               data-testid="mobile-inspector-hierarchy-btn"
               disabled={!inspectionAllowed || busy}
-              onClick={() => hierarchyMutation.mutate(scopeGenRef.current)}
+              onClick={() => hierarchyMutation.mutate(currentScopeKey)}
             >
               <Layers className="mr-1.5 size-3.5" />
               {t("qa.inspector.hierarchy")}
@@ -446,7 +469,7 @@ export function MobileDeviceInspector({
               variant="outline"
               data-testid="mobile-inspector-baseline-btn"
               disabled={!inspectionAllowed || !canMutate || busy}
-              onClick={() => baselineMutation.mutate(scopeGenRef.current)}
+              onClick={() => baselineMutation.mutate(currentScopeKey)}
             >
               <Camera className="mr-1.5 size-3.5" />
               {t("qa.inspector.baseline")}
@@ -457,24 +480,27 @@ export function MobileDeviceInspector({
               variant="outline"
               data-testid="mobile-inspector-compare-btn"
               disabled={!inspectionAllowed || !canMutate || busy}
-              onClick={() => compareMutation.mutate(scopeGenRef.current)}
+              onClick={() => compareMutation.mutate(currentScopeKey)}
             >
               <GitCompare className="mr-1.5 size-3.5" />
               {t("qa.inspector.compare")}
             </Button>
           </div>
 
-          {hierarchy && (
+          {activeState.hierarchy && (
             <div
               className="space-y-[var(--s2u)] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/60 p-[var(--s3u)]"
               data-testid="mobile-inspector-hierarchy-list"
             >
               <p className="text-xs text-[var(--fg3)]">
-                Nodes: <span className="font-mono text-[var(--fg)]">{hierarchy.nodeCount}</span>
-                {hierarchy.truncated ? " (truncated)" : ""}
+                Nodes:{" "}
+                <span className="font-mono text-[var(--fg)]">
+                  {activeState.hierarchy.nodeCount}
+                </span>
+                {activeState.hierarchy.truncated ? " (truncated)" : ""}
               </p>
               <ul className="max-h-40 space-y-1 overflow-y-auto">
-                {hierarchy.nodes.map((node, index) => (
+                {activeState.hierarchy.nodes.map((node, index) => (
                   <li
                     key={`${node.resourceId}-${node.className}-${node.bounds.left}-${node.bounds.top}-${node.bounds.right}-${node.bounds.bottom}-${node.text}`}
                   >
@@ -536,6 +562,15 @@ export function MobileDeviceInspector({
                     }
                     className="in h-8 px-2 text-xs"
                   />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="mobile-inspector-clear-selector"
+                    onClick={() => setSelector({})}
+                  >
+                    {t("qa.inspector.clearSelector")}
+                  </Button>
                 </>
               ) : (
                 <>
@@ -624,46 +659,49 @@ export function MobileDeviceInspector({
               </Button>
             </div>
 
-            {actionResult && (
+            {activeState.actionResult && (
               <p
                 className="font-mono text-xs text-[var(--done)]"
                 data-testid="mobile-inspector-action-result"
               >
-                {actionResult.action === "tap" || actionResult.action === "input"
-                  ? `${actionResult.action} ok (${actionResult.tapped.x}, ${actionResult.tapped.y})`
-                  : actionResult.action === "wait"
-                    ? `wait ok (${actionResult.attempts} attempts)`
-                    : actionResult.action === "scroll"
-                      ? `scroll ok (${actionResult.swipes} swipes)`
-                      : `launch_app ok (${actionResult.package})`}
+                {activeState.actionResult.action === "tap" ||
+                activeState.actionResult.action === "input"
+                  ? `${activeState.actionResult.action} ok (${activeState.actionResult.tapped.x}, ${activeState.actionResult.tapped.y})`
+                  : activeState.actionResult.action === "wait"
+                    ? `wait ok (${activeState.actionResult.attempts} attempts)`
+                    : activeState.actionResult.action === "scroll"
+                      ? `scroll ok (${activeState.actionResult.swipes} swipes)`
+                      : `launch_app ok (${activeState.actionResult.package})`}
               </p>
             )}
           </div>
 
-          {baseline && (
+          {activeState.baseline && (
             <div
               className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/40 p-[var(--s3u)] text-xs"
               data-testid="mobile-inspector-baseline-result"
             >
               {t("qa.inspector.baselineCaptured", {
-                size: formatBytes(baseline.screenshotBytes),
-                count: baseline.nodeCount,
+                size: formatBytes(activeState.baseline.screenshotBytes),
+                count: activeState.baseline.nodeCount,
               })}
             </div>
           )}
 
-          {compareResult && (
+          {activeState.compareResult && (
             <div
               className="space-y-1 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/40 p-[var(--s3u)] text-xs"
               data-testid="mobile-inspector-compare-result"
             >
               <p className="font-mono text-[var(--fg)]">
-                diff {(compareResult.pixelChangeRatio * 100).toFixed(2)}% (
-                {compareResult.changedPixels}/{compareResult.totalPixels} px)
+                diff {(activeState.compareResult.pixelChangeRatio * 100).toFixed(2)}% (
+                {activeState.compareResult.changedPixels}/{activeState.compareResult.totalPixels}{" "}
+                px)
               </p>
               <p className="text-[var(--fg3)]">
-                +{compareResult.addedCount} / -{compareResult.removedCount} elements
-                {compareResult.dimensionsChanged ? " · dimensions changed" : ""}
+                +{activeState.compareResult.addedCount} / -{activeState.compareResult.removedCount}{" "}
+                elements
+                {activeState.compareResult.dimensionsChanged ? " · dimensions changed" : ""}
               </p>
             </div>
           )}
@@ -690,20 +728,23 @@ export function MobileDeviceInspector({
             </Button>
           </div>
 
-          {frameStats && (
+          {activeState.frameStats && (
             <div
               className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/40 p-[var(--s3u)] text-xs"
               data-testid="mobile-inspector-framestats-result"
             >
-              {!frameStats.hasFrames || frameStats.status === "no_frames_recorded" ? (
+              {!activeState.frameStats.hasFrames ||
+              activeState.frameStats.status === "no_frames_recorded" ? (
                 <p className="text-[var(--fg3)]" data-testid="mobile-inspector-framestats-empty">
                   {t("qa.inspector.noFrames")}
                 </p>
               ) : (
                 <p className="font-mono text-[var(--fg)]">
-                  frames={frameStats.totalFrames} janky={frameStats.jankyFrames} (
-                  {(frameStats.jankRatio * 100).toFixed(1)}%) p50={frameStats.p50Ms}ms p95=
-                  {frameStats.p95Ms}ms p99={frameStats.p99Ms}ms
+                  frames={activeState.frameStats.totalFrames} janky=
+                  {activeState.frameStats.jankyFrames} (
+                  {(activeState.frameStats.jankRatio * 100).toFixed(1)}%) p50=
+                  {activeState.frameStats.p50Ms}ms p95={activeState.frameStats.p95Ms}ms p99=
+                  {activeState.frameStats.p99Ms}ms
                 </p>
               )}
             </div>

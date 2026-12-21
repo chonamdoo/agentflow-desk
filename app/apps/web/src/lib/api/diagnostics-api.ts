@@ -1,8 +1,8 @@
-import { RunnerRecord } from "@codeden/contracts";
 import { z } from "zod";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { ApiRequestError, capabilityDetails, type Fetcher } from "./http";
+import { fetchRawAuthStatus, type RealtimeSessionContext } from "./ws-ticket";
 
 const ActiveEnvWireSchema = z.object({
   provider: z.string(),
@@ -96,8 +96,24 @@ const ProviderContractsResponseSchema = z.object({
 });
 export type ProviderContractsResponse = z.infer<typeof ProviderContractsResponseSchema>;
 
+const RunnerStatusEntrySchema = z.object({
+  id: z.string(),
+  backend: z.string(),
+  home: z.boolean(),
+  runnerId: z.string().nullable(),
+  sandboxRef: z.string().nullable(),
+  projectId: z.string().nullable(),
+  sessionId: z.string().nullable(),
+  state: z.string(),
+  version: z.string().nullable(),
+  imageVersion: z.string().nullable(),
+  createdAt: z.string(),
+  lastSeenAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+});
+
 const RunnerStatusResponseSchema = z.object({
-  runners: z.array(RunnerRecord),
+  runners: z.array(RunnerStatusEntrySchema),
 });
 export type RunnerStatusResponse = z.infer<typeof RunnerStatusResponseSchema>;
 
@@ -122,17 +138,25 @@ export interface DiagnosticsApi {
     readonly signal?: AbortSignal;
   }): Promise<ProviderContractsResponse>;
   getRunnerStatus(opts?: { readonly signal?: AbortSignal }): Promise<RunnerStatusResponse>;
+  getRealtimeAuthContext(opts?: { readonly signal?: AbortSignal }): Promise<RealtimeSessionContext>;
   probeTicketedWs(opts?: { readonly signal?: AbortSignal }): Promise<WsTicketProbeResult>;
 }
 
 export function sanitizeActiveEnvResponse(raw: unknown): SafeActiveEnv {
-  const parsed = ActiveEnvWireSchema.parse(raw);
+  const parsed = ActiveEnvWireSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ApiRequestError(
+      502,
+      "invalid_active_env",
+      "Invalid active environment diagnostic response",
+    );
+  }
   return {
-    provider: parsed.provider,
-    accountMatched: parsed.accountId !== null && parsed.accountId.trim().length > 0,
-    isolatedHomeConfigured: parsed.agyHome !== null && parsed.agyHome.trim().length > 0,
-    environmentEntryCount: Object.keys(parsed.env).length,
-    legacyFallbackUsed: parsed.legacyFallbackUsed,
+    provider: parsed.data.provider,
+    accountMatched: parsed.data.accountId !== null && parsed.data.accountId.trim().length > 0,
+    isolatedHomeConfigured: parsed.data.agyHome !== null && parsed.data.agyHome.trim().length > 0,
+    environmentEntryCount: Object.keys(parsed.data.env).length,
+    legacyFallbackUsed: parsed.data.legacyFallbackUsed,
   };
 }
 
@@ -217,6 +241,9 @@ export function httpDiagnosticsApi(
         onUnauthorized: authCallbacks?.onUnauthorized,
         onAuthLoss: authCallbacks?.onAuthLoss,
       });
+    },
+    getRealtimeAuthContext(opts) {
+      return fetchRawAuthStatus(origin, opts?.signal);
     },
     probeTicketedWs(opts) {
       return probeTicketedWs(opts?.signal);
@@ -311,7 +338,7 @@ export function mockDiagnosticsApi(): DiagnosticsApi {
             sandboxRef: null,
             projectId: null,
             sessionId: null,
-            state: "connected",
+            state: "ready",
             version: "0.0.0",
             imageVersion: null,
             createdAt: "2026-12-01T00:00:00.000Z",
@@ -319,6 +346,14 @@ export function mockDiagnosticsApi(): DiagnosticsApi {
             lastError: null,
           },
         ],
+      };
+    },
+    async getRealtimeAuthContext() {
+      return {
+        authenticated: true,
+        signedIn: true,
+        remote: false,
+        mode: "loopback",
       };
     },
     async probeTicketedWs() {

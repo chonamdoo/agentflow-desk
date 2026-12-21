@@ -1212,4 +1212,5 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "qa.inspector.error.elementDisabled":
     "요소가 비활성화되어 있어 동작할 수 없습니다 (element_disabled).",
   "qa.inspector.error.timeout": "장치 응답 시간이 초과되었습니다 (qa_timeout).",
+  "qa.inspector.clearSelector": "선택자 초기화",
 };

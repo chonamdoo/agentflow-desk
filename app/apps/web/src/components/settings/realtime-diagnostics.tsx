@@ -11,8 +11,8 @@ export function RealtimeDiagnosticsSection() {
   const { t } = useI18n();
 
   const authStatusQuery = useQuery({
-    queryKey: ["diagnostics", "auth-status"] as const,
-    queryFn: () => client.auth.status(),
+    queryKey: ["diagnostics", "realtime-auth-context"] as const,
+    queryFn: ({ signal }) => client.diagnostics.getRealtimeAuthContext({ signal }),
     staleTime: 15_000,
     retry: false,
   });
@@ -20,6 +20,7 @@ export function RealtimeDiagnosticsSection() {
   const authDecision = authStatusQuery.data
     ? resolveRealtimeAuthentication(authStatusQuery.data)
     : null;
+  const isSshAttach = authDecision?.reason === "ssh_attach_cookie";
 
   const probeMutation = useMutation({
     mutationFn: () => client.diagnostics.probeTicketedWs(),
@@ -47,7 +48,7 @@ export function RealtimeDiagnosticsSection() {
           size="sm"
           variant="outline"
           data-testid="diagnostics-ws-probe-btn"
-          disabled={probeMutation.isPending}
+          disabled={probeMutation.isPending || isSshAttach}
           onClick={() => probeMutation.mutate()}
         >
           <Radio className="mr-1.5 size-3.5" />

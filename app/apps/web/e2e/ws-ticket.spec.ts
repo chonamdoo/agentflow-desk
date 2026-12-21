@@ -6,6 +6,22 @@ test("ws-ticket probe succeeds once, rejects reuse, and keeps local owner cookie
 }) => {
   const server = await startE2eServer();
   try {
+    let primaryWsHellos = 0;
+    let primaryWsClosed = false;
+    await page.routeWebSocket(
+      (url) => url.pathname === "/ws" && !url.searchParams.has("ticket"),
+      (socket) => {
+        const upstream = socket.connectToServer();
+        upstream.onMessage((message) => {
+          if (JSON.parse(String(message)).type === "hello") primaryWsHellos += 1;
+          socket.send(message);
+        });
+        socket.onClose(() => {
+          primaryWsClosed = true;
+        });
+      },
+    );
+
     const headers = { authorization: `Bearer ${server.token}` };
     const setup = await page.request.post(`${server.url}/api/setup/complete`, {
       headers,
@@ -16,9 +32,11 @@ test("ws-ticket probe succeeds once, rejects reuse, and keeps local owner cookie
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/updates`);
     await expect(page.getByTestId("settings-diagnostics-ws")).toBeVisible();
+    await expect.poll(() => primaryWsHellos).toBeGreaterThan(0);
 
     await page.getByTestId("diagnostics-ws-probe-btn").click();
     await expect(page.getByTestId("diagnostics-ws-probe-result")).toBeVisible();
+    expect(primaryWsClosed).toBe(false);
 
     const ticketRes = await page.request.post(`${server.url}/api/auth/ws-ticket`, {
       headers,
@@ -56,6 +74,7 @@ test("ws-ticket probe succeeds once, rejects reuse, and keeps local owner cookie
 
     expect(wsReuseOutcome.first).toBe(true);
     expect(wsReuseOutcome.second).toBe(false);
+    expect(primaryWsClosed).toBe(false);
   } finally {
     await server.stop();
   }

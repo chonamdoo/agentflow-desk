@@ -140,6 +140,24 @@ describe("diagnostics-api", () => {
     });
   });
 
+  it("throws generic invalid_active_env without leaking env key names on malformed payload", () => {
+    let caught: unknown;
+    try {
+      sanitizeActiveEnvResponse({
+        provider: "agy",
+        accountId: "acct-1",
+        agyHome: "/tmp/home",
+        env: { TOP_SECRET_KEY_NAME: 12345 },
+        legacyFallbackUsed: false,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ApiRequestError);
+    expect((caught as ApiRequestError).code).toBe("invalid_active_env");
+    expect((caught as ApiRequestError).message).not.toContain("TOP_SECRET_KEY_NAME");
+  });
+
   it("validates GET /api/providers/contracts full schema", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("http://127.0.0.1:4318/api/providers/contracts");
@@ -169,15 +187,30 @@ describe("diagnostics-api", () => {
     expect(res.knownProviderIds).toEqual(["claude", "codex", "agy"]);
   });
 
-  it("calls GET /runner/status without /api prefix and parses nullable runner fields", async () => {
+  it("calls GET /runner/status without /api prefix and parses ready state, arbitrary backend, and nullable runner fields", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("http://127.0.0.1:4318/runner/status");
       return jsonResponse({
         runners: [
           {
             id: "home",
-            backend: "local",
+            backend: "embedded",
             home: true,
+            runnerId: "runner-ready-1",
+            sandboxRef: null,
+            projectId: null,
+            sessionId: null,
+            state: "ready",
+            version: "0.2.0",
+            imageVersion: null,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            lastSeenAt: "2026-12-01T00:01:00.000Z",
+            lastError: null,
+          },
+          {
+            id: "sandbox-starting",
+            backend: "local",
+            home: false,
             runnerId: null,
             sandboxRef: null,
             projectId: null,
@@ -195,9 +228,11 @@ describe("diagnostics-api", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const res = await fetchOriginRunnerStatus("http://127.0.0.1:4318");
-    expect(res.runners).toHaveLength(1);
-    expect(res.runners[0]?.runnerId).toBeNull();
-    expect(res.runners[0]?.lastError).toBe("waiting for handshake");
+    expect(res.runners).toHaveLength(2);
+    expect(res.runners[0]?.state).toBe("ready");
+    expect(res.runners[0]?.backend).toBe("embedded");
+    expect(res.runners[1]?.runnerId).toBeNull();
+    expect(res.runners[1]?.lastError).toBe("waiting for handshake");
   });
 
   it("throws ApiRequestError when /runner/status returns 500 database_error", async () => {

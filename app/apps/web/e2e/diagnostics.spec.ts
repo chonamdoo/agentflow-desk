@@ -22,11 +22,20 @@ test("diagnostics panels load active-env summary, provider contracts, and /runne
     });
     expect(setup.ok()).toBe(true);
 
+    const rawActiveEnvRes = await page.request.get(
+      `${server.url}/api/provider-accounts/active-env?provider=agy`,
+      { headers },
+    );
+    expect(rawActiveEnvRes.ok()).toBe(true);
+    const rawActiveEnv = (await rawActiveEnvRes.json()) as { agyHome: string | null };
+    expect(rawActiveEnv.agyHome).toContain(secretMarker);
+
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/providers`);
 
     await expect(page.getByTestId("settings-diagnostics-active-env")).toBeVisible();
     await expect(page.getByTestId("diagnostics-redacted-notice")).toBeVisible();
+    await expect(page.getByTestId("active-env-home")).toBeVisible();
     await expect(page.getByTestId("settings-diagnostics-contracts")).toBeVisible();
     await expect(page.getByTestId("diagnostics-default-skill-transport")).toContainText("host");
 
@@ -45,10 +54,11 @@ test("diagnostics panels load active-env summary, provider contracts, and /runne
     await page.goto(`${server.url}/settings/updates`);
     await expect(page.getByTestId("settings-diagnostics-runners")).toBeVisible();
     await expect(page.getByTestId("runner-live-status")).toBeVisible();
-    const runnerRes = await page.request.get(`${server.url}/runner/status`, { headers });
-    expect(runnerRes.ok()).toBe(true);
-    const runnerPayload = (await runnerRes.json()) as { runners: unknown[] };
-    expect(Array.isArray(runnerPayload.runners)).toBe(true);
+    await expect(page.getByTestId("diagnostics-runners-error")).toHaveCount(0);
+    const runnerUiRendered = page
+      .getByTestId("diagnostics-runners-list")
+      .or(page.getByTestId("diagnostics-runners-empty"));
+    await expect(runnerUiRendered).toBeVisible();
   } finally {
     await server.stop();
   }

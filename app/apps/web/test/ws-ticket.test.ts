@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "@/lib/api/http";
 import {
   buildTicketedWsUrl,
+  fetchRawAuthStatus,
   issueWsTicket,
   isWsTicketExpired,
   openTicketedRealtimeSocket,
@@ -40,6 +41,42 @@ describe("ws-ticket", () => {
       strategy: "ticket",
       reason: "mobile_remote_ticket",
     });
+  });
+
+  it("parses raw /api/auth/status shapes for loopback, ssh-attach, and tailscale without stripping mode or scope", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ authenticated: true, mode: "loopback" }))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            authenticated: true,
+            signedIn: true,
+            remote: true,
+            mode: "ssh-attach",
+            scope: "desktop:attach",
+          }),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            authenticated: true,
+            signedIn: true,
+            remote: true,
+            mode: "tailscale",
+            networkEnabled: true,
+          }),
+        ),
+    );
+
+    const loopback = await fetchRawAuthStatus("http://127.0.0.1:4318");
+    expect(resolveRealtimeAuthentication(loopback).reason).toBe("local_owner_cookie");
+
+    const sshAttach = await fetchRawAuthStatus("http://127.0.0.1:4318");
+    expect(resolveRealtimeAuthentication(sshAttach).reason).toBe("ssh_attach_cookie");
+
+    const tailscale = await fetchRawAuthStatus("http://127.0.0.1:4318");
+    expect(resolveRealtimeAuthentication(tailscale).reason).toBe("mobile_remote_ticket");
   });
 
   it("issues a 60s one-time ticket via POST /api/auth/ws-ticket and builds /ws?ticket= URL", async () => {
