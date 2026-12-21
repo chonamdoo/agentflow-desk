@@ -34,6 +34,46 @@ data class CatalogTool(val id: String, val title: String, val summary: String, v
 data class InstalledTool(val id: String, val catalogId: String, val title: String, val enabled: Boolean, val tested: Boolean?, val botCount: Int)
 data class ChannelTicket(val provider: String, val expiresAt: String, val used: Boolean)
 
+enum class ChannelPairingKind {
+    TELEGRAM,
+    SLACK,
+    DISCORD,
+    WHATSAPP,
+    MATRIX,
+    WEBHOOK,
+    UNKNOWN,
+}
+
+enum class ChannelPairingStatus {
+    PENDING,
+    CONNECTED,
+    OWNER_CONNECTED,
+}
+
+enum class ChannelPairingScope {
+    BOARD_READ,
+    REQUEST_START,
+    ACTION_APPROVE,
+    RUN_ABORT,
+    OTHER,
+}
+
+data class ChannelPairingItem(
+    val kind: ChannelPairingKind,
+    val status: ChannelPairingStatus,
+    val scopes: List<ChannelPairingScope> = emptyList(),
+    val allowedProjectCount: Int = 0,
+    val expiresAtEpochMs: Long? = null,
+)
+
+data class ChannelPairingsOverview(
+    val pending: List<ChannelPairingItem> = emptyList(),
+    val connected: List<ChannelPairingItem> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = pending.isEmpty() && connected.isEmpty()
+}
+
 data class BotFlow(val name: String, val description: String, val enabled: Boolean)
 
 sealed interface ProjectRecord {
@@ -55,6 +95,8 @@ interface Workspace {
     suspend fun installs(host: HostProfile): Result<List<InstalledTool>>
     suspend fun connectors(host: HostProfile): Result<List<com.agentflow.mobile.core.model.ConnectorHealthSummary>>
     suspend fun tickets(host: HostProfile): Result<List<ChannelTicket>>
+    suspend fun channelPairings(host: HostProfile): Result<ChannelPairingsOverview> =
+        Result.success(ChannelPairingsOverview())
     suspend fun flowRuns(host: HostProfile): Result<List<com.agentflow.mobile.core.model.WorkflowRunSummary>>
     suspend fun flows(host: HostProfile, bot: String): Result<List<BotFlow>>
     suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>>

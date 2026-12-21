@@ -364,7 +364,15 @@ fun SettingsScreen(
                 onOpenCliUpdatesSettings = null,
             )
         }
-        item { SettingsRow("기기 페어링", onClick = onOpenPairing) }
+        item {
+            SettingsRow(
+                title = "이 기기 QR 연결",
+                subtitle = "채널 페어링과 별개 · QR 코드로 이 기기를 Mac에 연결합니다",
+                leading = DsIcons.QrGrid,
+                onClick = onOpenPairing,
+                modifier = Modifier.testTag("settings-devices-qr-pairing"),
+            )
+        }
         item { SettingsRow("앱 정보", subtitle = BuildConfig.VERSION_NAME, onClick = { page = SettingsPage.ABOUT }) }
         }
         if (host == null && (current == SettingsPage.MODELS || current == SettingsPage.CHANNELS)) {

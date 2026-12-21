@@ -53,6 +53,8 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun tickets(host: HostProfile) = repository.tickets(host)
 
+    suspend fun channelPairings(host: HostProfile) = repository.channelPairings(host)
+
     suspend fun flowRuns(host: HostProfile) = repository.flowRuns(host)
 
     suspend fun flows(host: HostProfile, bot: String) = repository.flows(host, bot)

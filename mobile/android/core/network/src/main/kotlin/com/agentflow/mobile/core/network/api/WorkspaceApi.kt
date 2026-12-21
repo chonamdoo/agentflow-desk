@@ -65,6 +65,35 @@ data class TicketListDto(val tickets: List<TicketDto>)
 data class TicketDto(val provider: String, val expiresAt: String, val consumedAt: String? = null)
 
 @Serializable
+data class PendingChannelPairingDto(
+    val id: String? = null,
+    val pairingId: String? = null,
+    val status: String? = null,
+    val provider: String? = null,
+    val requestedScopes: List<String>? = null,
+    val allowedProjects: List<String>? = null,
+    val expiresAt: String? = null,
+)
+
+@Serializable
+data class PairedChannelDto(
+    val id: String? = null,
+    val provider: String? = null,
+    val scopes: List<String>? = null,
+    val allowedProjects: List<String>? = null,
+    val isOwner: Boolean = false,
+    val expiresAt: String? = null,
+    val revokedAt: String? = null,
+    val status: String? = null,
+)
+
+@Serializable
+data class ChannelPairingsResponseDto(
+    val pairings: List<PairedChannelDto>? = null,
+    val pending: List<PendingChannelPairingDto>? = null,
+)
+
+@Serializable
 data class WorkspaceChangeDto(val path: String, val status: String)
 
 @Serializable
@@ -94,6 +123,9 @@ interface WorkspaceApi {
 
     @GET("/api/channels/tickets")
     suspend fun tickets(@Tag host: HostBinding): Response<TicketListDto>
+
+    @GET("/api/channels/pairings")
+    suspend fun channelPairings(@Tag host: HostBinding): Response<ChannelPairingsResponseDto>
 
     @GET("/api/bots/workflows")
     suspend fun flowRuns(@Tag host: HostBinding): Response<com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto>
