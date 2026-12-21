@@ -4267,6 +4267,7 @@ async fn dispatch_authenticated(
             started_at: state.started_at,
             host_state: &state.host_state,
             model_discovery: Some(&state.model_discovery),
+            usage_cache: Some(&state.batch2_state.usage_cache),
             csp_host: csp_host_ref,
             skip_csp,
             host_mode: state.host_state.current_mode(),

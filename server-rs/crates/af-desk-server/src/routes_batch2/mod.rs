@@ -1291,6 +1291,7 @@ impl<'a> Batch2Context<'a> {
             started_at: Instant::now(),
             host_state: self.host_state,
             model_discovery: self.model_discovery,
+            usage_cache: Some(&self.state.usage_cache),
             csp_host: self.csp_host,
             skip_csp: self.skip_csp,
             host_mode: self.host_state.current_mode(),

@@ -41,6 +41,7 @@ pub struct Batch1Context<'a> {
     pub started_at: Instant,
     pub host_state: &'a HostRuntimeState,
     pub model_discovery: Option<&'a Arc<ModelDiscoveryCache>>,
+    pub usage_cache: Option<&'a Arc<crate::account_auth_runtime::UsageQueryCache>>,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
     pub host_mode: HostMode,
