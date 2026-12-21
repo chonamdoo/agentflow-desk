@@ -132,6 +132,7 @@ pub struct ThreadLoadedPayload {
     pub project_id: Option<String>,
     pub last_user_prompt: Option<(String, String)>,
     pub subagents: Option<desk_protocol::SubagentParentProjection>,
+    pub user_questions: Vec<desk_protocol::UserQuestionItemFields>,
 }
 
 pub enum BackendMsg {
@@ -332,6 +333,15 @@ pub enum BackendMsg {
     InboxActionResult {
         item_id: String,
         result: Result<(), String>,
+    },
+    SessionQuestionRespondResult {
+        inbox_id: String,
+        session_id: String,
+        request_id: String,
+        result: Result<
+            desk_protocol::SessionRequestRespondReceipt,
+            crate::session_question_card::SessionQuestionRespondError,
+        >,
     },
     AttachRetryResult {
         item_id: String,
@@ -2826,6 +2836,11 @@ impl BackendController {
                         }
                     }
                     let provider = snap.session.provider.clone();
+                    let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
+                        .items
+                        .iter()
+                        .filter_map(|rec| rec.item.as_user_question())
+                        .collect();
                     let views = build_thread_items(&snap);
                     let subagents = Some(build_subagent_projection(&snap));
                     let work_items = snap.work_items;
@@ -2851,6 +2866,7 @@ impl BackendController {
                         project_id,
                         last_user_prompt,
                         subagents,
+                        user_questions,
                     })
                 });
             let _ = tx
@@ -3264,6 +3280,102 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::InboxActionResult {
                     item_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn respond_session_question(
+        &self,
+        inbox_id: String,
+        session_id: String,
+        request_id: String,
+        response: RuntimeResponse,
+    ) {
+        if inbox_id.starts_with("af:") {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::SessionQuestionRespondResult {
+                    inbox_id,
+                    session_id,
+                    request_id,
+                    result: Err(
+                        crate::session_question_card::SessionQuestionRespondError::plain(
+                            "자동 검증으로 관리되는 항목은 직접 응답할 수 없습니다.",
+                        ),
+                    ),
+                });
+            return;
+        }
+        if desk_protocol::validate_session_question_identifier(&session_id, "sessionId").is_err()
+            || desk_protocol::validate_session_question_identifier(&request_id, "requestId")
+                .is_err()
+        {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::SessionQuestionRespondResult {
+                    inbox_id,
+                    session_id,
+                    request_id,
+                    result: Err(
+                        crate::session_question_card::SessionQuestionRespondError::plain(
+                            "질문 요청 식별자가 올바르지 않습니다.",
+                        ),
+                    ),
+                });
+            return;
+        }
+        if !matches!(
+            response,
+            RuntimeResponse::Answer { .. } | RuntimeResponse::Cancel
+        ) {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::SessionQuestionRespondResult {
+                    inbox_id,
+                    session_id,
+                    request_id,
+                    result: Err(
+                        crate::session_question_card::SessionQuestionRespondError::plain(
+                            "질문 요청은 답변 또는 취소만 전송할 수 있습니다.",
+                        ),
+                    ),
+                });
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::SessionQuestionRespondResult {
+                    inbox_id,
+                    session_id,
+                    request_id,
+                    result: Err(
+                        crate::session_question_card::SessionQuestionRespondError::plain(
+                            "Desk 서버에 연결되지 않았습니다.",
+                        ),
+                    ),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .respond_session_request_receipt(&session_id, &request_id, response)
+                .await
+                .map_err(|err| {
+                    crate::session_question_card::SessionQuestionRespondError::from_desk_error(&err)
+                });
+            if res.is_ok() || res.as_ref().is_err_and(|err| err.should_refresh) {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            }
+            let _ = tx
+                .send(BackendMsg::SessionQuestionRespondResult {
+                    inbox_id,
+                    session_id,
+                    request_id,
                     result: res,
                 })
                 .await;
@@ -12354,6 +12466,29 @@ fn format_other_item(
             genui_blocks: None,
         });
     }
+    if lower_kind == "user_question"
+        && let Some(summary) = format_user_question_summary(v)
+    {
+        let status = v
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let badge = match status.as_deref() {
+            Some("completed") => "응답 저장됨",
+            Some("cancelled" | "declined") => "질문 취소됨",
+            _ => "질문 대기",
+        };
+        return Some(ThreadItemView {
+            id,
+            badge: badge.to_string(),
+            role_kind: ThreadRoleKind::Other,
+            body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        });
+    }
 
     let readable = [
         "title",
@@ -12391,6 +12526,25 @@ fn format_other_item(
         file_evidence: None,
         genui_blocks: None,
     })
+}
+
+fn format_user_question_summary(v: &serde_json::Value) -> Option<String> {
+    let questions = v.get("questions").and_then(serde_json::Value::as_array)?;
+    let mut parts = Vec::new();
+    for q in questions {
+        if let Some(prompt) = q
+            .get("question")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(prompt.to_string());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join(" · "))
 }
 
 fn classify_approval_request_badge(v: &serde_json::Value, turn_ended: bool) -> &'static str {
@@ -17911,5 +18065,49 @@ Idle: 2
         backend.set_room_outbox_dir(Some(first.clone()));
         backend.set_room_outbox_dir(Some(second));
         assert_eq!(backend.room_outbox_dir.get(), Some(&first));
+    }
+
+    #[test]
+    fn respond_session_question_rejects_af_and_approval_locally_and_parses_receipt() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&rt), tx);
+
+        backend.respond_session_question(
+            "af:proj:card-1".to_string(),
+            "sess-1".to_string(),
+            "req-1".to_string(),
+            RuntimeResponse::Cancel,
+        );
+        backend.respond_session_question(
+            "inb-q-1".to_string(),
+            "sess-1".to_string(),
+            "req-1".to_string(),
+            RuntimeResponse::Approval {
+                decision: ApprovalDecision::AllowOnce,
+                message: None,
+                decided_by: None,
+            },
+        );
+
+        let mut err_count = 0usize;
+        rt.block_on(async {
+            while let Ok(Ok(msg)) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            {
+                if let Some(BackendMsg::SessionQuestionRespondResult { result, .. }) =
+                    msg.for_connection(backend.connection_generation())
+                {
+                    assert!(result.is_err());
+                    err_count += 1;
+                }
+            }
+        });
+        assert_eq!(err_count, 2);
     }
 }

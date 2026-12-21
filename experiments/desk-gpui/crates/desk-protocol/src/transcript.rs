@@ -239,6 +239,24 @@ pub struct NoticeItemFields {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserQuestionItemFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub request_id: String,
+    #[serde(default)]
+    pub questions: Vec<crate::session_question::UserQuestionPrompt>,
+    #[serde(default)]
+    pub answers: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub deferred: Option<bool>,
+    #[serde(default)]
+    pub mcp_server: Option<String>,
+}
+
 /// Resilient transcript item representation with `Other(Value)` fallback for unknown item kinds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Item {
@@ -336,6 +354,24 @@ impl Item {
         }
         let parsed: SubagentItemFields = serde_json::from_value(val.clone()).ok()?;
         if parsed.id.trim().is_empty() || parsed.child_thread_id.trim().is_empty() {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    pub fn as_user_question(&self) -> Option<UserQuestionItemFields> {
+        let Self::Other(val) = self else {
+            return None;
+        };
+        if !val
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("user_question"))
+        {
+            return None;
+        }
+        let parsed: UserQuestionItemFields = serde_json::from_value(val.clone()).ok()?;
+        if parsed.id.trim().is_empty() || parsed.request_id.trim().is_empty() {
             return None;
         }
         Some(parsed)

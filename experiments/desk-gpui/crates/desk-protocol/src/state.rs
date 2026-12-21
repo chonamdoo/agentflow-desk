@@ -85,6 +85,7 @@ pub fn apply_domain_event(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> Ap
         }
         "session.archived" => apply_session_archived(snapshot, raw),
         "inbox.created" | "inbox.updated" => apply_inbox_upsert(snapshot, &raw.payload),
+        "session.request.responded" => apply_session_request_responded(snapshot, &raw.payload),
         "automation.saved" | "automation.created" | "automation.updated" => {
             apply_value_upsert(&mut snapshot.automations, &raw.payload, "automation")
         }
@@ -269,6 +270,64 @@ fn apply_inbox_upsert(snapshot: &mut Snapshot, payload: &Value) -> bool {
     true
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionRequestRespondedPayload {
+    session_id: String,
+    request_id: String,
+    #[serde(default)]
+    inbox_id: Option<String>,
+    #[serde(default)]
+    response: Option<Value>,
+}
+
+fn apply_session_request_responded(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Ok(parsed) = serde_json::from_value::<SessionRequestRespondedPayload>(payload.clone())
+    else {
+        return false;
+    };
+    let next_status = match parsed
+        .response
+        .as_ref()
+        .and_then(|v| v.get("kind"))
+        .and_then(Value::as_str)
+    {
+        Some("cancel") => crate::inbox::InboxItemStatus::Dismissed,
+        Some("approval")
+            if parsed
+                .response
+                .as_ref()
+                .and_then(|v| v.get("decision"))
+                .and_then(Value::as_str)
+                == Some("deny") =>
+        {
+            crate::inbox::InboxItemStatus::Dismissed
+        }
+        _ => crate::inbox::InboxItemStatus::Resolved,
+    };
+    let mut updated = false;
+    for item in &mut snapshot.inbox {
+        if item.is_af_managed() || item.status != crate::inbox::InboxItemStatus::Open {
+            continue;
+        }
+        let id_matches = parsed
+            .inbox_id
+            .as_deref()
+            .is_none_or(|expected| item.id == expected);
+        if id_matches
+            && item.session_id.as_deref() == Some(parsed.session_id.as_str())
+            && item.request_id.as_deref() == Some(parsed.request_id.as_str())
+        {
+            item.status = next_status;
+            if let Some(resp) = parsed.response.clone() {
+                item.resolution = Some(resp);
+            }
+            updated = true;
+        }
+    }
+    updated
+}
+
 fn apply_project_removed(snapshot: &mut Snapshot, payload: &Value) -> bool {
     let Some(project_id) = extract_project_id_from_payload(payload) else {
         return false;
@@ -304,7 +363,11 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
         return false;
     };
     let session = parsed.session;
-    let prev = snapshot.sessions.iter().find(|s| s.id == session.id).cloned();
+    let prev = snapshot
+        .sessions
+        .iter()
+        .find(|s| s.id == session.id)
+        .cloned();
 
     if prev.is_none() && !created && session.archived_at.is_some() {
         return true;
@@ -409,11 +472,7 @@ fn apply_session_archived(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> bo
     true
 }
 
-fn shift_archived_count(
-    counts: &mut HashMap<String, u64>,
-    project_id: Option<&str>,
-    delta: i64,
-) {
+fn shift_archived_count(counts: &mut HashMap<String, u64>, project_id: Option<&str>, delta: i64) {
     let Some(project_id) = project_id else {
         return;
     };

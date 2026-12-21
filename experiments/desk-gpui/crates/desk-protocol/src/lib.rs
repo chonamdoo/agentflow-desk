@@ -56,6 +56,7 @@ pub mod rooms;
 pub mod routine_framing;
 pub mod schedule;
 pub mod search;
+pub mod session_question;
 pub mod sessions;
 pub mod settings_ext;
 pub mod setup;
@@ -349,6 +350,13 @@ pub use search::{
     SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,
     TranscriptSearchRole,
 };
+pub use session_question::{
+    MAX_SESSION_QUESTION_ANSWER_BYTES, MAX_SESSION_QUESTION_ANSWER_VALUES,
+    MAX_SESSION_QUESTION_COUNT, MAX_SESSION_QUESTION_ID_LEN, SessionQuestionValidationError,
+    SessionRequestRespondReceipt, UserQuestionOption, UserQuestionPrompt,
+    VerifiedSessionQuestionTarget, validate_question_schema, validate_session_question_answers,
+    validate_session_question_identifier, verify_session_question_target,
+};
 pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
@@ -401,7 +409,7 @@ pub use transcript::{
     ReasoningItemFields, SendMessageResponse, SendMessageStatus, SessionSnapshot, SessionWorkItem,
     SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields, Thread,
     ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
-    UserMessageFields, WhenBusy,
+    UserMessageFields, UserQuestionItemFields, WhenBusy,
 };
 pub use transcript_repair::{
     INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,
@@ -422,8 +430,7 @@ pub use types::{
     RunnerConnectionStatus, RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope,
     SessionStatus, SlashCommand, SlashCommandKind, Snapshot, SnapshotFeatures,
     StartSideChatRequest, StartSideChatResponse, WsClientMessage, WsServerMessage,
-    filter_af_efforts, is_capability_available,
-    resolve_capability_state,
+    filter_af_efforts, is_capability_available, resolve_capability_state,
 };
 pub use usage::{
     AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,

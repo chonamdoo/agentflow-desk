@@ -1,15 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use af_desk_db::write::new_uuid;
 use af_desk_db::{
-    ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
-    DecideSessionToolApprovalInput, DeskDb, SessionToolApprovalRecord,
-    TOOL_APPROVAL_DECISION_APPROVE, TOOL_APPROVAL_DECISION_DENY, TOOL_APPROVAL_STATUS_DENIED,
-    TOOL_APPROVAL_STATUS_EXPIRED, TOOL_APPROVAL_STATUS_PENDING, ToolApprovalRiskLevel,
-    compute_tool_action_hash,
+    ConsumeLiveSessionQuestionInput, ConsumeSessionToolApprovalInput, ConsumedLiveSessionQuestion,
+    CreateLiveSessionQuestionInput, CreateSessionToolApprovalInput, DecideSessionToolApprovalInput,
+    DeskDb, SessionToolApprovalRecord, TOOL_APPROVAL_DECISION_APPROVE, TOOL_APPROVAL_DECISION_DENY,
+    TOOL_APPROVAL_STATUS_DENIED, TOOL_APPROVAL_STATUS_EXPIRED, TOOL_APPROVAL_STATUS_PENDING,
+    ToolApprovalRiskLevel, compute_tool_action_hash,
 };
 use bytes::Bytes;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -21,6 +21,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
@@ -29,6 +30,17 @@ pub const DEFAULT_TOOL_APPROVAL_TTL_MS: u64 = 120_000;
 pub const MIN_TOOL_APPROVAL_TTL_MS: u64 = 100;
 pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 600_000;
 pub const TOOL_APPROVAL_TTL_ENV_VAR: &str = "AFDESK_TOOL_APPROVAL_TTL_MS";
+pub const CLAUDE_ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
+
+const MAX_USER_QUESTIONS: usize = 16;
+const MAX_USER_QUESTION_OPTIONS: usize = 24;
+const MAX_USER_QUESTION_ID_LEN: usize = 128;
+const MAX_USER_QUESTION_HEADER_LEN: usize = 128;
+const MAX_USER_QUESTION_TEXT_LEN: usize = 2_048;
+const MAX_USER_QUESTION_OPTION_LABEL_LEN: usize = 256;
+const MAX_USER_QUESTION_OPTION_DESC_LEN: usize = 1_024;
+const MAX_USER_QUESTION_TITLE_CHARS: usize = 120;
+const MAX_USER_QUESTION_BODY_CHARS: usize = 512;
 
 pub const CLAUDE_SUPERVISED_ASK_TOOLS: &[&str] = &[
     "Bash",
@@ -171,9 +183,23 @@ struct ListedApproval {
     target: LiveTarget,
 }
 
+struct QuestionWaiterRegistration<'a> {
+    broker: &'a ToolApprovalBroker,
+    session_id: String,
+    request_id: String,
+}
+
+impl Drop for QuestionWaiterRegistration<'_> {
+    fn drop(&mut self) {
+        self.broker
+            .remove_question_waiter(&self.session_id, &self.request_id);
+    }
+}
+
 #[derive(Default)]
 pub struct ToolApprovalBroker {
     waiters: Mutex<HashMap<String, ApprovalWaiter>>,
+    question_waiters: Mutex<HashMap<(String, String), oneshot::Sender<()>>>,
     ttl_override_ms: Mutex<Option<u64>>,
 }
 
@@ -214,6 +240,44 @@ impl ToolApprovalBroker {
             && let Some(waiter) = guard.remove(approval_id)
         {
             let _ = waiter.tx.send(());
+        }
+    }
+
+    pub fn notify_question_settled(&self, session_id: &str, request_id: &str) {
+        if let Ok(mut guard) = self.question_waiters.lock()
+            && let Some(tx) = guard.remove(&(session_id.to_string(), request_id.to_string()))
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    fn register_question_waiter<'a>(
+        &'a self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Option<(QuestionWaiterRegistration<'a>, oneshot::Receiver<()>)> {
+        let key = (session_id.to_string(), request_id.to_string());
+        let (tx, rx) = oneshot::channel();
+        let Ok(mut guard) = self.question_waiters.lock() else {
+            return None;
+        };
+        if guard.contains_key(&key) {
+            return None;
+        }
+        guard.insert(key, tx);
+        Some((
+            QuestionWaiterRegistration {
+                broker: self,
+                session_id: session_id.to_string(),
+                request_id: request_id.to_string(),
+            },
+            rx,
+        ))
+    }
+
+    fn remove_question_waiter(&self, session_id: &str, request_id: &str) {
+        if let Ok(mut guard) = self.question_waiters.lock() {
+            guard.remove(&(session_id.to_string(), request_id.to_string()));
         }
     }
 
@@ -455,6 +519,208 @@ impl TurnToolApprovalContext {
         }
     }
 
+    pub async fn request_user_question(
+        &self,
+        request_id: &str,
+        tool_input: &Value,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> (Value, ToolApprovalVerdict) {
+        if !matches!(
+            SupportedProvider::from_id(&self.provider),
+            Ok(SupportedProvider::Claude)
+        ) {
+            return (
+                json!({}),
+                ToolApprovalVerdict::Deny {
+                    message: "Interactive user questions are only supported for Claude sessions"
+                        .to_string(),
+                },
+            );
+        }
+        let req_id = request_id.trim();
+        if req_id.is_empty()
+            || req_id != request_id
+            || req_id.len() > 256
+            || req_id.chars().any(char::is_control)
+        {
+            return (
+                json!({}),
+                ToolApprovalVerdict::Deny {
+                    message: "User question request_id is invalid".to_string(),
+                },
+            );
+        }
+        let validated = match parse_claude_ask_user_question_input(tool_input) {
+            Ok(v) => v,
+            Err(msg) => {
+                return (
+                    json!({}),
+                    ToolApprovalVerdict::Deny {
+                        message: msg.to_string(),
+                    },
+                );
+            }
+        };
+        let Some((registration, waiter_rx)) = self
+            .broker
+            .register_question_waiter(&self.session_id, req_id)
+        else {
+            return (
+                json!({}),
+                ToolApprovalVerdict::Deny {
+                    message: "Duplicate user question request".to_string(),
+                },
+            );
+        };
+        let normalized_questions = validated.to_normalized_db_questions();
+        let (title, body) = validated.inbox_title_and_body();
+        let ttl = self.broker.effective_ttl();
+
+        let (sid_c, tid_c, req_c, title_c, body_c, questions_c) = (
+            self.session_id.clone(),
+            self.turn_id.clone(),
+            req_id.to_string(),
+            title,
+            body,
+            normalized_questions,
+        );
+        let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
+            d.create_live_session_user_question_unless_estopped(&CreateLiveSessionQuestionInput {
+                session_id: &sid_c,
+                turn_id: &tid_c,
+                request_id: &req_c,
+                title: &title_c,
+                body: &body_c,
+                questions: &questions_c,
+            })
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(af_desk_db::DbError::Forbidden {
+                code: "estop_active",
+                ..
+            }) => {
+                return (json!({}), ToolApprovalVerdict::Cancelled);
+            }
+            Err(af_desk_db::DbError::Conflict {
+                code: "duplicate_session_request",
+                ..
+            }) => {
+                return (
+                    json!({}),
+                    ToolApprovalVerdict::Deny {
+                        message: "Duplicate user question request".to_string(),
+                    },
+                );
+            }
+            Err(_) => {
+                return (
+                    json!({}),
+                    ToolApprovalVerdict::Deny {
+                        message: "Failed to persist user question request".to_string(),
+                    },
+                );
+            }
+        };
+        sync_db_events_and_notify(&self.db, &self.realtime).await;
+
+        enum WaitOutcome {
+            Signalled,
+            TimedOut,
+            Cancelled,
+        }
+        let wait_outcome = tokio::select! {
+            biased;
+            _ = wait_opt_cancel(cancel_rx) => WaitOutcome::Cancelled,
+            _ = waiter_rx => WaitOutcome::Signalled,
+            _ = tokio::time::sleep(ttl) => WaitOutcome::TimedOut,
+        };
+        drop(registration);
+
+        match wait_outcome {
+            WaitOutcome::Cancelled => {
+                self.expire_question_and_notify(req_id, "turn_cancelled")
+                    .await;
+                return (json!({}), ToolApprovalVerdict::Cancelled);
+            }
+            WaitOutcome::TimedOut => {
+                self.expire_question_and_notify(req_id, "expired").await;
+                return (
+                    json!({}),
+                    ToolApprovalVerdict::Deny {
+                        message: "User question request expired without a response".to_string(),
+                    },
+                );
+            }
+            WaitOutcome::Signalled => {}
+        }
+
+        let sid_stop = self.session_id.clone();
+        let estop_blocked = run_db(&self.db, move |d| {
+            let af_bound = d
+                .get_session(&sid_stop)
+                .map(|s| s.is_af_bound())
+                .unwrap_or(false);
+            let (estop_now, _, epoch_now) = d.get_estop_state()?;
+            Ok(!af_bound && (estop_now || epoch_now != created_estop_epoch))
+        })
+        .await
+        .unwrap_or(true);
+        if estop_blocked {
+            self.expire_question_and_notify(req_id, "estop_active")
+                .await;
+            return (json!({}), ToolApprovalVerdict::Cancelled);
+        }
+
+        let (sid_k, tid_k, req_k, inb_k, item_k) = (
+            self.session_id.clone(),
+            self.turn_id.clone(),
+            req_id.to_string(),
+            created.inbox_id.clone(),
+            created.item_id.clone(),
+        );
+        match run_db(&self.db, move |d| {
+            d.consume_settled_live_session_question(&ConsumeLiveSessionQuestionInput {
+                session_id: &sid_k,
+                turn_id: &tid_k,
+                request_id: &req_k,
+                inbox_id: &inb_k,
+                item_id: &item_k,
+            })
+        })
+        .await
+        {
+            Ok(ConsumedLiveSessionQuestion::Answered(answers)) => {
+                match validated.build_updated_input(&answers) {
+                    Ok(updated_input) => (updated_input, ToolApprovalVerdict::Allow),
+                    Err(msg) => (
+                        json!({}),
+                        ToolApprovalVerdict::Deny {
+                            message: msg.to_string(),
+                        },
+                    ),
+                }
+            }
+            Ok(ConsumedLiveSessionQuestion::Cancelled) => (
+                json!({}),
+                ToolApprovalVerdict::DeniedByUser {
+                    message: "User cancelled the question".to_string(),
+                },
+            ),
+            Ok(ConsumedLiveSessionQuestion::Unavailable) | Err(_) => {
+                self.expire_question_and_notify(req_id, "settlement_unavailable")
+                    .await;
+                (
+                    json!({}),
+                    ToolApprovalVerdict::Deny {
+                        message: "User question could not be settled".to_string(),
+                    },
+                )
+            }
+        }
+    }
+
     pub async fn expire_all_pending_for_turn(&self, reason: &str) {
         let sid = self.session_id.clone();
         let tid = self.turn_id.clone();
@@ -479,6 +745,43 @@ impl TurnToolApprovalContext {
                 self.broker.remove_waiter(&rec.approval_id);
             }
             if !rows.is_empty() {
+                sync_db_events_and_notify(&self.db, &self.realtime).await;
+            }
+        }
+        self.expire_pending_questions_for_turn(reason).await;
+    }
+
+    async fn expire_question_and_notify(&self, request_id: &str, reason: &str) {
+        let sid = self.session_id.clone();
+        let tid = self.turn_id.clone();
+        let req_id = request_id.to_string();
+        let reason_owned = reason.to_string();
+        let expired = run_db(&self.db, move |d| {
+            d.expire_live_session_questions(&sid, &tid, Some(&req_id), &reason_owned)
+        })
+        .await;
+        self.broker
+            .remove_question_waiter(&self.session_id, request_id);
+        if let Ok(ids) = expired
+            && !ids.is_empty()
+        {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+        }
+    }
+
+    async fn expire_pending_questions_for_turn(&self, reason: &str) {
+        let sid = self.session_id.clone();
+        let tid = self.turn_id.clone();
+        let reason_owned = reason.to_string();
+        let expired = run_db(&self.db, move |d| {
+            d.expire_live_session_questions(&sid, &tid, None, &reason_owned)
+        })
+        .await;
+        if let Ok(req_ids) = expired {
+            for req_id in &req_ids {
+                self.broker.remove_question_waiter(&self.session_id, req_id);
+            }
+            if !req_ids.is_empty() {
                 sync_db_events_and_notify(&self.db, &self.realtime).await;
             }
         }
@@ -908,6 +1211,332 @@ pub fn build_claude_control_response(
         }
     })
     .to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedAskUserQuestionOption {
+    id: String,
+    label: String,
+    description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedAskUserQuestion {
+    id: String,
+    question: String,
+    header: Option<String>,
+    options: Vec<ValidatedAskUserQuestionOption>,
+    multi_select: bool,
+    allow_free_text: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedAskUserQuestionInput {
+    questions: Vec<ValidatedAskUserQuestion>,
+}
+
+impl ValidatedAskUserQuestionInput {
+    fn to_normalized_db_questions(&self) -> Vec<Value> {
+        self.questions
+            .iter()
+            .map(|q| {
+                let mut map = serde_json::Map::new();
+                map.insert("id".to_string(), Value::String(q.id.clone()));
+                map.insert("question".to_string(), Value::String(q.question.clone()));
+                if let Some(ref hdr) = q.header {
+                    map.insert("header".to_string(), Value::String(hdr.clone()));
+                }
+                let opts = q
+                    .options
+                    .iter()
+                    .map(|opt| {
+                        let mut o = serde_json::Map::new();
+                        o.insert("id".to_string(), Value::String(opt.id.clone()));
+                        o.insert("label".to_string(), Value::String(opt.label.clone()));
+                        if let Some(ref desc) = opt.description {
+                            o.insert("description".to_string(), Value::String(desc.clone()));
+                        }
+                        Value::Object(o)
+                    })
+                    .collect();
+                map.insert("options".to_string(), Value::Array(opts));
+                map.insert("multiSelect".to_string(), Value::Bool(q.multi_select));
+                map.insert("allowFreeText".to_string(), Value::Bool(q.allow_free_text));
+                Value::Object(map)
+            })
+            .collect()
+    }
+
+    fn to_provider_questions(&self) -> Vec<Value> {
+        self.questions
+            .iter()
+            .map(|q| {
+                let mut map = serde_json::Map::new();
+                map.insert("question".to_string(), Value::String(q.question.clone()));
+                if let Some(ref hdr) = q.header {
+                    map.insert("header".to_string(), Value::String(hdr.clone()));
+                }
+                let opts = q
+                    .options
+                    .iter()
+                    .map(|opt| {
+                        let mut o = serde_json::Map::new();
+                        o.insert("label".to_string(), Value::String(opt.label.clone()));
+                        if let Some(ref desc) = opt.description {
+                            o.insert("description".to_string(), Value::String(desc.clone()));
+                        }
+                        Value::Object(o)
+                    })
+                    .collect();
+                map.insert("options".to_string(), Value::Array(opts));
+                map.insert("multiSelect".to_string(), Value::Bool(q.multi_select));
+                Value::Object(map)
+            })
+            .collect()
+    }
+
+    fn build_updated_input(
+        &self,
+        answers: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Value, &'static str> {
+        if answers.len() != self.questions.len() {
+            return Err("Settled answer keys do not match user question count");
+        }
+        let mut provider_answers = serde_json::Map::with_capacity(self.questions.len());
+        for q in &self.questions {
+            let Some(selected) = answers.get(&q.id) else {
+                return Err("Settled answer is missing a required question");
+            };
+            if selected.is_empty() || (!q.multi_select && selected.len() != 1) {
+                return Err("Settled answer count does not match question constraints");
+            }
+            let mut resolved_parts = Vec::with_capacity(selected.len());
+            for val in selected {
+                if let Some(opt) = q.options.iter().find(|o| o.id == *val) {
+                    resolved_parts.push(opt.label.as_str());
+                } else if q.allow_free_text {
+                    resolved_parts.push(val.as_str());
+                } else {
+                    return Err("Settled answer does not match an allowed option");
+                }
+            }
+            provider_answers.insert(q.question.clone(), Value::String(resolved_parts.join(", ")));
+        }
+        Ok(json!({
+            "questions": self.to_provider_questions(),
+            "answers": Value::Object(provider_answers),
+        }))
+    }
+
+    fn inbox_title_and_body(&self) -> (String, String) {
+        let first = &self.questions[0];
+        let raw_title = first.header.as_deref().unwrap_or(first.question.as_str());
+        let title = truncate_chars(raw_title, MAX_USER_QUESTION_TITLE_CHARS);
+        let raw_body = if self.questions.len() == 1 {
+            first.question.clone()
+        } else {
+            self.questions
+                .iter()
+                .map(|q| q.question.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let body = truncate_chars(&raw_body, MAX_USER_QUESTION_BODY_CHARS);
+        (title, body)
+    }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars().take(max_chars) {
+        out.push(ch);
+    }
+    out
+}
+
+fn validate_question_id_str(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.len() > MAX_USER_QUESTION_ID_LEN
+        || raw.chars().any(char::is_control)
+    {
+        return Err("User question identifier is invalid");
+    }
+    Ok(raw.to_string())
+}
+
+fn parse_claude_ask_user_question_input(
+    input: &Value,
+) -> Result<ValidatedAskUserQuestionInput, &'static str> {
+    let Some(obj) = input.as_object() else {
+        return Err("User question input must be an object");
+    };
+    for (k, v) in obj {
+        match k.as_str() {
+            "questions" => {}
+            "answers" => {
+                if !v.is_null() && !v.as_object().is_some_and(serde_json::Map::is_empty) {
+                    return Err("User question input must not pre-populate answers");
+                }
+            }
+            "metadata" => {
+                if !v.is_null() && !v.is_object() {
+                    return Err("User question metadata must be an object");
+                }
+            }
+            _ => return Err("User question input contains unsupported fields"),
+        }
+    }
+    let Some(raw_questions) = obj.get("questions").and_then(Value::as_array) else {
+        return Err("User question input requires a questions array");
+    };
+    if raw_questions.is_empty() || raw_questions.len() > MAX_USER_QUESTIONS {
+        return Err("User question input must contain between 1 and 16 questions");
+    }
+
+    let mut seen_ids = HashSet::with_capacity(raw_questions.len());
+    let mut seen_questions = HashSet::with_capacity(raw_questions.len());
+    let mut questions = Vec::with_capacity(raw_questions.len());
+
+    for (q_idx, raw_q) in raw_questions.iter().enumerate() {
+        let Some(q_obj) = raw_q.as_object() else {
+            return Err("Each user question must be an object");
+        };
+        for key in q_obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "id" | "question" | "header" | "options" | "multiSelect" | "allowFreeText"
+            ) {
+                return Err("User question definition contains unsupported fields");
+            }
+        }
+        let Some(q_text) = q_obj.get("question").and_then(Value::as_str) else {
+            return Err("Each user question requires a question string");
+        };
+        let q_text_trimmed = q_text.trim();
+        if q_text_trimmed.is_empty()
+            || q_text.contains('\0')
+            || q_text.len() > MAX_USER_QUESTION_TEXT_LEN
+        {
+            return Err("User question text is invalid or exceeds size limit");
+        }
+        if !seen_questions.insert(q_text.to_string()) {
+            return Err("Duplicate user question text is not allowed");
+        }
+
+        let header = match q_obj.get("header") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || s.contains('\0') || s.len() > MAX_USER_QUESTION_HEADER_LEN
+                {
+                    return Err("User question header is invalid or exceeds size limit");
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => return Err("User question header must be a string"),
+        };
+
+        let q_id = match q_obj.get("id") {
+            None | Some(Value::Null) => format!("q{q_idx}"),
+            Some(Value::String(s)) => validate_question_id_str(s)?,
+            Some(_) => return Err("User question id must be a string"),
+        };
+        if !seen_ids.insert(q_id.clone()) {
+            return Err("Duplicate user question id is not allowed");
+        }
+
+        let multi_select = match q_obj.get("multiSelect") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("User question multiSelect must be a boolean"),
+        };
+        let allow_free_text = match q_obj.get("allowFreeText") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("User question allowFreeText must be a boolean"),
+        };
+
+        let mut options = Vec::new();
+        match q_obj.get("options") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(raw_opts)) => {
+                if raw_opts.len() > MAX_USER_QUESTION_OPTIONS {
+                    return Err("User question exceeds maximum option count");
+                }
+                let mut seen_opt_ids = HashSet::with_capacity(raw_opts.len());
+                let mut seen_opt_labels = HashSet::with_capacity(raw_opts.len());
+                for (o_idx, raw_opt) in raw_opts.iter().enumerate() {
+                    let Some(opt_obj) = raw_opt.as_object() else {
+                        return Err("Each user question option must be an object");
+                    };
+                    for key in opt_obj.keys() {
+                        if !matches!(key.as_str(), "id" | "label" | "description") {
+                            return Err("User question option contains unsupported fields");
+                        }
+                    }
+                    let Some(label) = opt_obj.get("label").and_then(Value::as_str) else {
+                        return Err("Each user question option requires a label string");
+                    };
+                    let label_trimmed = label.trim();
+                    if label_trimmed.is_empty()
+                        || label.contains('\0')
+                        || label.len() > MAX_USER_QUESTION_OPTION_LABEL_LEN
+                    {
+                        return Err("User question option label is invalid or exceeds size limit");
+                    }
+                    if !seen_opt_labels.insert(label.to_string()) {
+                        return Err("Duplicate user question option label is not allowed");
+                    }
+                    let description = match opt_obj.get("description") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty()
+                                || s.contains('\0')
+                                || s.len() > MAX_USER_QUESTION_OPTION_DESC_LEN
+                            {
+                                return Err(
+                                    "User question option description is invalid or exceeds size limit",
+                                );
+                            }
+                            Some(trimmed.to_string())
+                        }
+                        Some(_) => return Err("User question option description must be a string"),
+                    };
+                    let opt_id = match opt_obj.get("id") {
+                        None | Some(Value::Null) => format!("{q_id}_o{o_idx}"),
+                        Some(Value::String(s)) => validate_question_id_str(s)?,
+                        Some(_) => return Err("User question option id must be a string"),
+                    };
+                    if !seen_opt_ids.insert(opt_id.clone()) {
+                        return Err("Duplicate user question option id is not allowed");
+                    }
+                    options.push(ValidatedAskUserQuestionOption {
+                        id: opt_id,
+                        label: label.to_string(),
+                        description,
+                    });
+                }
+            }
+            Some(_) => return Err("User question options must be an array"),
+        }
+
+        if options.is_empty() && !allow_free_text {
+            return Err("User question must define options or enable allowFreeText");
+        }
+
+        questions.push(ValidatedAskUserQuestion {
+            id: q_id,
+            question: q_text.to_string(),
+            header,
+            options,
+            multi_select,
+            allow_free_text,
+        });
+    }
+
+    Ok(ValidatedAskUserQuestionInput { questions })
 }
 
 pub fn is_desktop_owner_actor(actor: &str) -> bool {
@@ -1455,6 +2084,81 @@ mod tests {
             db.list_session_tool_approvals(Some(&sess.id), None, "2026-12-07T10:00:01Z")
                 .expect("list approvals")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn ask_user_question_input_normalizes_ids_and_maps_provider_answers() {
+        let raw = json!({
+            "questions": [
+                {
+                    "header": "설정 변경",
+                    "question": "기존 설정을 유지할까요?",
+                    "options": [
+                        { "label": "유지", "description": "현재 값 보존" },
+                        { "label": "변경" }
+                    ],
+                    "multiSelect": false
+                },
+                {
+                    "id": "notes",
+                    "question": "추가 메모를 입력할까요?",
+                    "options": [
+                        { "id": "none", "label": "없음" }
+                    ],
+                    "allowFreeText": true
+                }
+            ]
+        });
+        let parsed = parse_claude_ask_user_question_input(&raw).expect("valid ask_user_question");
+        let db_qs = parsed.to_normalized_db_questions();
+        assert_eq!(db_qs.len(), 2);
+        assert_eq!(db_qs[0]["id"], "q0");
+        assert_eq!(db_qs[0]["options"][0]["id"], "q0_o0");
+        assert_eq!(db_qs[0]["options"][1]["id"], "q0_o1");
+        assert_eq!(db_qs[0]["allowFreeText"], false);
+        assert!(db_qs[0].get("allowCustom").is_none());
+        assert_eq!(db_qs[1]["id"], "notes");
+        assert_eq!(db_qs[1]["options"][0]["id"], "none");
+        assert_eq!(db_qs[1]["allowFreeText"], true);
+
+        let mut answers = BTreeMap::new();
+        answers.insert("q0".to_string(), vec!["q0_o0".to_string()]);
+        answers.insert("notes".to_string(), vec!["포트만 8080".to_string()]);
+        let updated = parsed.build_updated_input(&answers).expect("updatedInput");
+        assert_eq!(updated["answers"]["기존 설정을 유지할까요?"], "유지");
+        assert_eq!(updated["answers"]["추가 메모를 입력할까요?"], "포트만 8080");
+        assert_eq!(updated["questions"][0]["options"][0]["label"], "유지");
+        assert!(updated["questions"][0].get("id").is_none());
+
+        assert!(
+            parse_claude_ask_user_question_input(&json!({
+                "questions": [
+                    {
+                        "question": "dup",
+                        "options": [{ "label": "A" }],
+                        "allowCustom": true
+                    }
+                ]
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_claude_ask_user_question_input(&json!({
+                "questions": [
+                    { "question": "same", "options": [{ "label": "A" }] },
+                    { "question": "same", "options": [{ "label": "B" }] }
+                ]
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_claude_ask_user_question_input(&json!({
+                "questions": [
+                    { "question": "empty opts", "options": [] }
+                ]
+            }))
+            .is_err()
         );
     }
 }

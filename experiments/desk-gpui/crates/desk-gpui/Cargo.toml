@@ -258,3 +258,8 @@ harness = false
 name = "lsp_real_server_journey"
 path = "tests/entrypoints/run_lsp_real_server_journey.rs"
 harness = false
+
+[[test]]
+name = "session_question_answer_real_server_journey"
+path = "tests/entrypoints/run_session_question_answer_real_server_journey.rs"
+harness = false

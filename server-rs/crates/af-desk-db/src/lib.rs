@@ -85,7 +85,9 @@ pub use af_delegations::{
     is_terminal_af_delegation_status, is_valid_af_delegation_status,
 };
 pub use bot_approvals::{
-    AttachPendingApprovalMetaInput, BotApprovalCardsResult, DenyBotApprovalInput,
+    AttachPendingApprovalMetaInput, BotApprovalCardsResult, ConsumeLiveSessionQuestionInput,
+    ConsumedLiveSessionQuestion, CreateLiveSessionQuestionInput, DenyBotApprovalInput,
+    LiveSessionQuestionCreated,
 };
 pub use bot_result_checklists::{
     BotResultChecklistItemRecord, BotResultChecklistResponse,

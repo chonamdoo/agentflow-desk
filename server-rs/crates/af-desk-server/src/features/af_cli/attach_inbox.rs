@@ -147,6 +147,7 @@ fn computed_item(card: &AttachBlockedCard) -> Option<InboxItemRecord> {
         updated_at,
         resolved_at: None,
         resolution: Some(json!({ "af": af })),
+        questions: None,
     })
 }
 
@@ -431,6 +432,7 @@ fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
                     updated_at: timestamp.clone(),
                     resolved_at: None,
                     resolution: Some(resolution),
+                    questions: None,
                 });
             }
         }
@@ -478,6 +480,7 @@ fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
                             "run": entry.run,
                         }
                     })),
+                    questions: None,
                 });
             }
         }

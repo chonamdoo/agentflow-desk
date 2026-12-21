@@ -389,6 +389,8 @@ pub struct InboxItemRecord {
     pub updated_at: String,
     pub resolved_at: Option<String>,
     pub resolution: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -39,7 +39,7 @@ fn actor_or_default(ctx: &Batch3Context<'_>) -> String {
 }
 
 fn reject_readonly_actor(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
-    if ctx.actor == "mobile:readonly" {
+    if ctx.actor == "mobile:readonly" || ctx.actor.starts_with("mobile:readonly:") {
         return Some(ctx.err(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -397,22 +397,26 @@ async fn handle_session_runtime_respond(
     body: Value,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    if let Some(err_resp) = reject_readonly_actor(ctx) {
+        return err_resp;
+    }
     let b1 = ctx.as_batch1();
     let req_id = body
         .get("requestId")
         .or_else(|| body.get("request_id"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            !s.is_empty() && *s == s.trim() && s.len() <= 256 && !s.chars().any(char::is_control)
+        })
         .map(ToString::to_string);
     let Some(request_id) = req_id else {
         return ctx.err(
             StatusCode::BAD_REQUEST,
             "invalid_request",
-            "requestId must be a non-empty string",
+            "requestId must be a valid non-empty identifier",
         );
     };
-    let Some(response_payload) = body.get("response").cloned() else {
+    let Some(response_payload) = body.get("response").filter(|v| v.is_object()).cloned() else {
         return ctx.err(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -420,11 +424,19 @@ async fn handle_session_runtime_respond(
         );
     };
 
+    let sid_notify = sid.clone();
+    let req_id_notify = request_id.clone();
     let res = run_db(ctx.db, move |db| {
         db.settle_session_inbox_request(&sid, &request_id, &response_payload)
     })
     .await;
-    if res.is_ok() {
+    if res
+        .as_ref()
+        .is_ok_and(|v| v.get("idempotentReplay").and_then(Value::as_bool) != Some(true))
+    {
+        ctx.state
+            .tool_approvals
+            .notify_question_settled(&sid_notify, &req_id_notify);
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     }
     match res {
@@ -445,11 +457,11 @@ pub async fn try_handle(
         && !raw_sid.contains('/')
         && let Ok(body) = serde_json::from_slice::<Value>(ctx.body)
         && body.get("input").is_none()
-        && body
-            .get("response")
-            .and_then(|v| v.get("kind"))
-            .and_then(Value::as_str)
-            .is_some()
+        && body.get("text").is_none()
+        && body.get("content").is_none()
+        && (body.get("response").is_some()
+            || body.get("requestId").is_some()
+            || body.get("request_id").is_some())
     {
         let sid = try_decode_uri_component(raw_sid);
         return Some(handle_session_runtime_respond(sid, body, ctx).await);

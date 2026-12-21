@@ -368,7 +368,54 @@ pub(crate) fn row_to_inbox(row: &Row<'_>) -> rusqlite::Result<InboxItemRecord> {
         updated_at: row.get(17)?,
         resolved_at: row.get(18)?,
         resolution: parse_json_opt(row.get(19)?),
+        questions: None,
     })
+}
+
+pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut InboxItemRecord) {
+    if item.kind != "question" || item.id.starts_with("af:") {
+        return;
+    }
+    let (Some(sid), Some(item_id), Some(req_id)) = (
+        item.session_id.as_deref(),
+        item.item_id.as_deref(),
+        item.request_id.as_deref(),
+    ) else {
+        return;
+    };
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT thread_id, data FROM items \
+             WHERE session_id = ?1 AND id = ?2 AND kind = 'user_question' LIMIT 1",
+            params![sid, item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((item_thread_id, raw_data)) = row else {
+        return;
+    };
+    if let (Some(inbox_tid), Some(item_tid)) =
+        (item.thread_id.as_deref(), item_thread_id.as_deref())
+        && inbox_tid != item_tid
+    {
+        return;
+    }
+    let Ok(data) = serde_json::from_str::<Value>(&raw_data) else {
+        return;
+    };
+    if data.get("kind").and_then(Value::as_str) != Some("user_question") {
+        return;
+    }
+    if data.get("requestId").and_then(Value::as_str) != Some(req_id) {
+        return;
+    }
+    if let Some(questions) = data.get("questions").and_then(Value::as_array)
+        && crate::bot_approvals::validate_question_schema(questions).is_ok()
+    {
+        item.questions = Some(questions.clone());
+    }
 }
 
 fn row_to_artifact(row: &Row<'_>) -> rusqlite::Result<ArtifactRecord> {
@@ -1036,7 +1083,9 @@ impl DeskDb {
             let rows = stmt.query_map(params_from_iter(args), row_to_inbox)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let mut item = row?;
+                hydrate_inbox_questions_on_conn(conn, &mut item);
+                out.push(item);
             }
             Ok(out)
         })
@@ -3476,17 +3525,20 @@ pub(crate) fn get_inbox_item_on_conn(
     conn: &Connection,
     id: &str,
 ) -> Result<InboxItemRecord, DbError> {
-    conn.query_row(
-        "SELECT id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, issue, pr, automation_run_id, attempts, created_at, updated_at, resolved_at, resolution
+    let mut item = conn
+        .query_row(
+            "SELECT id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, issue, pr, automation_run_id, attempts, created_at, updated_at, resolved_at, resolution
          FROM inbox_items WHERE id = ?1 LIMIT 1",
-        [id],
-        row_to_inbox,
-    )
-    .optional()?
-    .ok_or_else(|| DbError::NotFound {
-        code: "inbox_not_found",
-        message: format!("No inbox item {id}"),
-    })
+            [id],
+            row_to_inbox,
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "inbox_not_found",
+            message: format!("No inbox item {id}"),
+        })?;
+    hydrate_inbox_questions_on_conn(conn, &mut item);
+    Ok(item)
 }
 
 fn list_threads_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<ThreadRecord>, DbError> {

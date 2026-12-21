@@ -1829,3 +1829,408 @@ async fn codex_supervised_turn_skips_locked_projection_registry_lookup() {
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
 }
+
+fn write_fake_claude_ask_user_question_script(path: &Path, reply_log: &Path, steps: &Value) {
+    let steps_json = serde_json::to_string(steps).expect("steps json");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+_init_line = sys.stdin.readline()
+steps = json.loads(__STEPS__)
+recorded = []
+
+for step in steps:
+    req = {
+        "type": "control_request",
+        "request_id": step["request_id"],
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": step["tool_name"],
+            "input": step["input"],
+        },
+    }
+    sys.stdout.write(json.dumps(req) + "\n")
+    sys.stdout.flush()
+
+    resp_line = sys.stdin.readline()
+    if not resp_line:
+        recorded.append({"request_id": step["request_id"], "behavior": "eof"})
+        continue
+    resp = json.loads(resp_line)
+    inner = resp.get("response", {}).get("response", {})
+    recorded.append({
+        "request_id": step["request_id"],
+        "behavior": inner.get("behavior"),
+        "message": inner.get("message"),
+        "updatedInput": inner.get("updatedInput"),
+    })
+
+with open(__REPLY_LOG__, "w", encoding="utf-8") as f:
+    json.dump(recorded, f, ensure_ascii=False)
+
+summary = json.dumps(recorded, ensure_ascii=False)
+sys.stdout.write(json.dumps({
+    "type": "assistant",
+    "message": {
+        "id": "msg_uq_1",
+        "model": "claude-sonnet-4-5",
+        "content": [{"type": "text", "text": summary}],
+    },
+}) + "\n")
+sys.stdout.write(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "result": summary,
+    "session_id": "cl-uq-1",
+}) + "\n")
+sys.stdout.flush()
+"#
+    .replace(
+        "__REPLY_LOG__",
+        &serde_json::to_string(&reply_log.display().to_string()).unwrap(),
+    )
+    .replace("__STEPS__", &serde_json::to_string(&steps_json).unwrap());
+    write_executable(path, &script);
+}
+
+#[tokio::test]
+async fn claude_supervised_ask_user_question_live_transport_e2e() {
+    let stage = temp_dir("claude-ask-user-q-stage");
+    let fake_claude = stage.join("bin/claude");
+    let reply_log = stage.join("reply_log.json");
+
+    let steps = json!([
+        {
+            "request_id": "req-uq-live-1",
+            "tool_name": "AskUserQuestion",
+            "input": {
+                "questions": [
+                    {
+                        "header": "설정 변경",
+                        "question": "기존 설정을 유지할까요?",
+                        "options": [
+                            { "label": "유지", "description": "현재 설정 유지" },
+                            { "label": "변경", "description": "새 설정 적용" }
+                        ],
+                        "multiSelect": false
+                    },
+                    {
+                        "question": "추가 요청을 적어주세요",
+                        "options": [
+                            { "label": "없음" }
+                        ],
+                        "allowFreeText": true
+                    }
+                ]
+            }
+        }
+    ]);
+    write_fake_claude_ask_user_question_script(&fake_claude, &reply_log, &steps);
+
+    let fx =
+        ApprovalFixture::start("claude-uq-live", fake_claude, Some(Duration::from_secs(10))).await;
+    let sid = fx.create_supervised_session("claude").await;
+    let sid_other = fx.create_supervised_session("claude").await;
+
+    fx.send_message(&sid, "설정 변경을 진행해줘").await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let inbox_item = loop {
+        let (st, list) = send_json(
+            fx.port,
+            "GET",
+            &format!("/api/inbox?status=open&sessionId={sid}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "get inbox: {list}");
+        if let Some(found) = list
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|it| it["requestId"].as_str() == Some("req-uq-live-1"))
+            })
+            .cloned()
+        {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for live user_question inbox item, last={list}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    assert_eq!(inbox_item["kind"], "question");
+    assert_eq!(inbox_item["sessionId"], sid);
+    let questions = inbox_item["questions"]
+        .as_array()
+        .expect("top-level questions on GET /api/inbox");
+    assert_eq!(questions.len(), 2);
+    assert_eq!(questions[0]["id"], "q0");
+    assert_eq!(questions[0]["options"][0]["id"], "q0_o0");
+    assert_eq!(questions[0]["options"][1]["id"], "q0_o1");
+    assert_eq!(questions[0]["allowFreeText"], false);
+    assert!(questions[0].get("allowCustom").is_none());
+    assert_eq!(questions[1]["id"], "q1");
+    assert_eq!(questions[1]["options"][0]["id"], "q1_o0");
+    assert_eq!(questions[1]["allowFreeText"], true);
+
+    let (st_other_inbox, other_inbox) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/inbox?status=open&sessionId={sid_other}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_other_inbox, StatusCode::OK);
+    assert!(
+        other_inbox.as_array().is_some_and(Vec::is_empty),
+        "other session inbox must not include questions from another session: {other_inbox}"
+    );
+
+    let (st_bad, bad_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-uq-live-1",
+            "response": {
+                "kind": "answer",
+                "answers": {
+                    "q0": ["임의 텍스트"],
+                    "q1": ["q1_o0"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{bad_resp}");
+    assert_eq!(bad_resp["error"]["code"], "invalid_question_answer");
+
+    let (st_cross, cross_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid_other}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-uq-live-1",
+            "response": {
+                "kind": "answer",
+                "answers": {
+                    "q0": ["q0_o0"],
+                    "q1": ["q1_o0"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_cross, StatusCode::NOT_FOUND, "{cross_resp}");
+    assert_eq!(cross_resp["error"]["code"], "request_not_found");
+
+    let custom_note = "포트만 8080\n로그 유지";
+    let answer_payload = json!({
+        "requestId": "req-uq-live-1",
+        "response": {
+            "kind": "answer",
+            "answers": {
+                "q0": ["q0_o0"],
+                "q1": [custom_note]
+            }
+        }
+    });
+    let (st_ok, ok_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&answer_payload),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{ok_resp}");
+    assert_eq!(ok_resp["ok"], true);
+    assert_eq!(ok_resp["status"], "resolved");
+    assert_eq!(ok_resp["settledInboxCount"], 1);
+    assert_eq!(ok_resp["idempotentReplay"], false);
+    assert_eq!(ok_resp["runtimeResumed"], false);
+
+    let snap = fx.wait_turn_done(&sid).await;
+    let turns = snap["turns"].as_array().expect("turns");
+    assert_eq!(
+        turns.len(),
+        1,
+        "turn must continue without creating a new turn"
+    );
+    assert_eq!(turns[0]["status"], "completed");
+
+    let recorded: Value =
+        serde_json::from_str(&fs::read_to_string(&reply_log).expect("read reply log"))
+            .expect("parse reply log");
+    let entries = recorded.as_array().expect("recorded array");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["request_id"], "req-uq-live-1");
+    assert_eq!(entries[0]["behavior"], "allow");
+    assert_eq!(
+        entries[0]["updatedInput"]["answers"]["기존 설정을 유지할까요?"],
+        "유지"
+    );
+    assert_eq!(
+        entries[0]["updatedInput"]["answers"]["추가 요청을 적어주세요"],
+        custom_note
+    );
+    assert_eq!(
+        entries[0]["updatedInput"]["questions"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    let (st_replay, replay_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&answer_payload),
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::OK, "{replay_resp}");
+    assert_eq!(replay_resp["idempotentReplay"], true);
+    assert_eq!(replay_resp["settledInboxCount"], 0);
+
+    let (st_conflict, conflict_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-uq-live-1",
+            "response": {
+                "kind": "answer",
+                "answers": {
+                    "q0": ["q0_o1"],
+                    "q1": ["q1_o0"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT, "{conflict_resp}");
+    assert_eq!(conflict_resp["error"]["code"], "request_already_settled");
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn claude_supervised_ask_user_question_malformed_expiry_and_cancel_fail_closed_e2e() {
+    let stage = temp_dir("claude-ask-user-q-fail-closed");
+    let fake_claude = stage.join("bin/claude");
+    let reply_log = stage.join("reply_log.json");
+
+    let steps = json!([
+        {
+            "request_id": "req-uq-malformed",
+            "tool_name": "AskUserQuestion",
+            "input": {
+                "secretField": "SUPER_SECRET_DO_NOT_ECHO",
+                "questions": [
+                    {
+                        "question": "Bad schema?",
+                        "options": [{ "label": "A" }],
+                        "allowCustom": true
+                    }
+                ]
+            }
+        },
+        {
+            "request_id": "req-uq-expire",
+            "tool_name": "AskUserQuestion",
+            "input": {
+                "questions": [
+                    {
+                        "question": "Will expire?",
+                        "options": [{ "label": "Yes" }]
+                    }
+                ]
+            }
+        }
+    ]);
+    write_fake_claude_ask_user_question_script(&fake_claude, &reply_log, &steps);
+
+    let fx = ApprovalFixture::start(
+        "claude-uq-fail-closed",
+        fake_claude,
+        Some(Duration::from_millis(250)),
+    )
+    .await;
+    let sid = fx.create_supervised_session("claude").await;
+
+    fx.send_message(&sid, "run fail closed checks").await;
+    let snap = fx.wait_turn_done(&sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed");
+
+    let recorded: Value =
+        serde_json::from_str(&fs::read_to_string(&reply_log).expect("read reply log"))
+            .expect("parse reply log");
+    let entries = recorded.as_array().expect("recorded array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["request_id"], "req-uq-malformed");
+    assert_eq!(entries[0]["behavior"], "deny");
+    let malformed_msg = entries[0]["message"].as_str().unwrap_or("");
+    assert!(!malformed_msg.contains("SUPER_SECRET_DO_NOT_ECHO"));
+
+    assert_eq!(entries[1]["request_id"], "req-uq-expire");
+    assert_eq!(entries[1]["behavior"], "deny");
+
+    let (st_late, late_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-uq-expire",
+            "response": {
+                "kind": "answer",
+                "answers": { "q0": ["q0_o0"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_late, StatusCode::CONFLICT, "{late_resp}");
+    assert_eq!(late_resp["error"]["code"], "request_already_settled");
+
+    let (st_malformed_post, malformed_post_resp) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-uq-malformed",
+            "response": {
+                "kind": "answer",
+                "answers": { "q0": ["q0_o0"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_malformed_post,
+        StatusCode::NOT_FOUND,
+        "{malformed_post_resp}"
+    );
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
