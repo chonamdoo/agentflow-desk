@@ -468,6 +468,15 @@ impl Batch3State {
         taken
     }
 
+    pub fn has_bound_queued_turn_wake(&self, session_id: &str, turn_id: &str) -> bool {
+        self.queued_turn_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .and_then(|parked| parked.get(turn_id))
+            .is_some_and(|wake| wake.grant.binding_id().is_some())
+    }
+
     /// Drops every wake parked for `session_id`, used when its queued turns are interrupted, stopped, halted, or archived.
     pub fn clear_queued_turn_wakes(&self, session_id: &str) {
         self.queued_turn_wakes

@@ -4103,6 +4103,13 @@ async fn change_queued_owner_turn(
             "Delivery has taken this message",
         );
     }
+    if text.is_some() && ctx.state.has_bound_queued_turn_wake(&sid, turn_id) {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "bound_turn_immutable",
+            "Home-bound queued turn text cannot be edited",
+        );
+    }
     let sid_db = sid.clone();
     let tid_db = turn_id.to_owned();
     let messages = match run_db(ctx.db, move |db| {

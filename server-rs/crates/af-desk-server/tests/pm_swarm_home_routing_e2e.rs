@@ -83,6 +83,11 @@ with open(os.path.join(log_dir, f"call-{idx}.json"), "w") as f:
 if idx == 1 and any("SLOW_TURN" in a for a in argv):
     import time
     time.sleep(30)
+if idx == 1 and any("GATE_TURN" in a for a in argv):
+    import time
+    deadline = time.time() + 15
+    while not os.path.exists(os.path.join(log_dir, "gate-release")) and time.time() < deadline:
+        time.sleep(0.05)
 if "exec" in argv:
     print(json.dumps({"type":"thread.started","thread_id":"home-codex"}))
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))
@@ -1240,5 +1245,101 @@ async fn cancel_hold_blocks_home_relay_to_existing_pm() {
         .req(Method::GET, &format!("/api/sessions/{pm}"), None)
         .await;
     assert!(detail["turns"].as_array().unwrap().is_empty(), "{detail}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn home_bound_queued_pm_turn_rejects_edit_and_preserves_bound_prompt_on_delivery() {
+    let h = Harness::start("home-bound-queue-edit").await;
+    let (project, _) = h.project("Alpha").await;
+    let pm = pm_session(&h, &project).await;
+
+    let (st, first) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm}/messages"),
+            Some(json!({ "text": "GATE_TURN hold pm" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !h.log_dir.join("call-1.json").exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for held PM turn 1"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (st, queued_resp) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({ "content": "ORIGINAL_BOUND_PROMPT", "projectName": "Alpha" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{queued_resp}");
+    assert_eq!(queued_resp["kind"], "delivered", "{queued_resp}");
+    assert_eq!(queued_resp["turn"]["status"], "queued", "{queued_resp}");
+    let bound_turn_id = queued_resp["turn"]["turnId"]
+        .as_str()
+        .expect("bound turnId")
+        .to_string();
+
+    let (st, queue_list) = h
+        .req(Method::GET, &format!("/api/sessions/{pm}/queue"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{queue_list}");
+    let queued_msgs = queue_list["messages"].as_array().expect("messages");
+    assert_eq!(queued_msgs.len(), 1, "{queue_list}");
+    assert_eq!(queued_msgs[0]["id"], format!("turn-{bound_turn_id}"));
+    assert_eq!(queued_msgs[0]["input"]["text"], "ORIGINAL_BOUND_PROMPT");
+
+    let (st, edit_err) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{pm}/queue/turn-{bound_turn_id}"),
+            Some(json!({ "text": "REWRITTEN_UNBOUND_PROMPT" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{edit_err}");
+    assert_eq!(edit_err["error"]["code"], "bound_turn_immutable");
+
+    let (st, second_resp) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({ "content": "SECOND_BOUND_TO_DELETE", "projectName": "Alpha" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{second_resp}");
+    let second_turn_id = second_resp["turn"]["turnId"]
+        .as_str()
+        .expect("second turnId")
+        .to_string();
+    let (st, del_ok) = h
+        .req(
+            Method::DELETE,
+            &format!("/api/sessions/{pm}/queue/turn-{second_turn_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_ok}");
+
+    fs::write(h.log_dir.join("gate-release"), "go").expect("release gate");
+    h.wait_idle(&pm, 2).await;
+    assert_eq!(h.call_count(), 2);
+    let call2 = h.call(2);
+    let argv2 = call2["argv"]
+        .as_array()
+        .expect("argv")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(argv2.contains("ORIGINAL_BOUND_PROMPT"), "{argv2}");
+    assert!(!argv2.contains("REWRITTEN_UNBOUND_PROMPT"), "{argv2}");
+    assert!(!argv2.contains("SECOND_BOUND_TO_DELETE"), "{argv2}");
     h.finish().await;
 }
