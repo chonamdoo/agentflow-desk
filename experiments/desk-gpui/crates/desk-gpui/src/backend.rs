@@ -4400,13 +4400,16 @@ impl BackendController {
         recovery: Option<&crate::setup_recovery::Store>,
         start: bool,
     ) -> Result<(), &'static str> {
+        if self.client_for_view(generation).is_none() {
+            return Err("연결을 확인한 뒤 다시 시도하세요.");
+        }
+        let attempt = crate::setup_recovery::reserve(recovery, start)?;
         let Some((request, client)) =
             self.quota_request(generation, &self.quota_requests.setup_save)
         else {
             return Err("연결을 확인한 뒤 다시 시도하세요.");
         };
         let tx = self.ui_tx.clone();
-        let attempt = crate::setup_recovery::reserve(recovery, start)?;
         let scope = recovery.map(|store| store.scope().to_owned());
         self.runtime.spawn(async move {
             let res = client.complete_scoped_setup(scope.as_deref()).await;

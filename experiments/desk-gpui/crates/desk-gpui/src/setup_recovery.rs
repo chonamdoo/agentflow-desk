@@ -1,10 +1,15 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use desk_protocol::{DeskError, SetupCompleteResponse};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
+
+const MAX_RECORD_BYTES: u64 = 512;
+static LAST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub const RECOVERED: &str = "이전 설정을 저장하지 못했습니다. 여기서 이어가세요.";
 pub const BUSY: &str = "다른 창에서 설정 저장 기록을 변경하고 있습니다. 잠시 후 다시 시도하세요.";
@@ -47,6 +52,18 @@ pub enum ReconcileOutcome {
     Error,
 }
 
+enum RawFile {
+    Missing,
+    Bytes(Vec<u8>),
+    Oversized,
+}
+
+enum StoredRecord {
+    Missing,
+    Valid(Record),
+    Malformed { floor_sequence: u64 },
+}
+
 fn is_lock_contention(err: &anyhow::Error) -> bool {
     use std::fs::TryLockError;
 
@@ -54,7 +71,33 @@ fn is_lock_contention(err: &anyhow::Error) -> bool {
     matches!(lock_err, Some(TryLockError::WouldBlock))
 }
 
+fn is_owned_regular_file(meta: &fs::Metadata) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_owned_regular_or_missing(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(meta) => ensure!(is_owned_regular_file(&meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
 fn private_file(path: &Path, new: bool) -> Result<File> {
+    if !new {
+        ensure_owned_regular_or_missing(path)?;
+    }
     let mut options = OpenOptions::new();
     options
         .write(true)
@@ -65,8 +108,85 @@ fn private_file(path: &Path, new: bool) -> Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x0100);
     }
-    Ok(options.open(path)?)
+    let file = options.open(path)?;
+    ensure!(is_owned_regular_file(&file.metadata()?));
+    Ok(file)
+}
+
+fn read_raw_file(path: &Path) -> Result<RawFile> {
+    let lmeta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(RawFile::Missing),
+        Err(err) => return Err(err.into()),
+    };
+    ensure!(is_owned_regular_file(&lmeta));
+    if lmeta.len() > MAX_RECORD_BYTES {
+        return Ok(RawFile::Oversized);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0100);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(RawFile::Missing),
+        Err(err) => return Err(err.into()),
+    };
+    let fmeta = file.metadata()?;
+    ensure!(is_owned_regular_file(&fmeta));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(fmeta.dev() == lmeta.dev() && fmeta.ino() == lmeta.ino());
+    }
+    if fmeta.len() > MAX_RECORD_BYTES {
+        return Ok(RawFile::Oversized);
+    }
+    let mut bytes = Vec::with_capacity(MAX_RECORD_BYTES as usize);
+    file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Ok(RawFile::Oversized);
+    }
+    Ok(RawFile::Bytes(bytes))
+}
+
+fn fresh_sequence_after_corruption(floor: u64) -> Result<u64> {
+    let mut bytes = [0u8; 8];
+    let random = if SystemRandom::new().fill(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes)
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        nanos ^ (u64::from(std::process::id()) << 32)
+    };
+    let base = (1u64 << 61) | (random & ((1u64 << 61) - 1));
+    let step = (random & 0xFFFF).max(1);
+    let mut observed = LAST_SEQUENCE.load(Ordering::Acquire);
+    loop {
+        let anchor = floor.max(observed);
+        let min_next = anchor
+            .checked_add(step)
+            .or_else(|| anchor.checked_add(1))
+            .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))?;
+        let candidate = base.max(min_next);
+        match LAST_SEQUENCE.compare_exchange_weak(
+            observed,
+            candidate,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Ok(candidate),
+            Err(actual) => observed = actual,
+        }
+    }
 }
 
 fn wait_for_lock(file: &File, mut pause: impl FnMut()) -> Result<()> {
@@ -104,14 +224,20 @@ impl Store {
 
     fn lock(&self) -> Result<File> {
         let dir = self.path.parent().expect("recovery directory");
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+        match dir.symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_dir()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.recursive(true).create(dir)?;
+                ensure!(dir.symlink_metadata()?.is_dir());
+            }
+            Err(err) => return Err(err.into()),
         }
-        builder.recursive(true).create(dir)?;
-        ensure!(dir.symlink_metadata()?.is_dir());
         let file = private_file(&self.path.with_extension("lock"), false)?;
         wait_for_lock(&file, || {
             std::thread::sleep(std::time::Duration::from_millis(2))
@@ -119,19 +245,47 @@ impl Store {
         Ok(file)
     }
 
-    fn read(&self) -> Result<Option<Record>> {
-        let meta = match self.path.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+    fn inspect(&self) -> Result<StoredRecord> {
+        let bytes = match read_raw_file(&self.path)? {
+            RawFile::Missing => return Ok(StoredRecord::Missing),
+            RawFile::Oversized => return Ok(StoredRecord::Malformed { floor_sequence: 0 }),
+            RawFile::Bytes(bytes) => bytes,
         };
-        ensure!(meta.is_file() && meta.len() <= 512);
-        let record: Record = serde_json::from_slice(&fs::read(&self.path)?)?;
-        ensure!(record.scope == self.scope && record.sequence > 0);
-        Ok(Some(record))
+        if let Ok(record) = serde_json::from_slice::<Record>(&bytes)
+            && record.scope == self.scope
+            && record.sequence > 0
+        {
+            return Ok(StoredRecord::Valid(record));
+        }
+        let floor_sequence = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) => {
+                if value
+                    .get("scope")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|scope| scope != self.scope)
+                {
+                    bail!("foreign setup recovery scope");
+                }
+                value
+                    .get("sequence")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            }
+            Err(_) => 0,
+        };
+        Ok(StoredRecord::Malformed { floor_sequence })
+    }
+
+    fn read(&self) -> Result<Option<Record>> {
+        match self.inspect()? {
+            StoredRecord::Missing => Ok(None),
+            StoredRecord::Valid(record) => Ok(Some(record)),
+            StoredRecord::Malformed { .. } => bail!("malformed setup recovery record"),
+        }
     }
 
     fn write(&self, sequence: u64, phase: Phase) -> Result<()> {
+        ensure_owned_regular_or_missing(&self.path)?;
         let data = serde_json::to_vec(&Record {
             scope: self.scope.clone(),
             sequence,
@@ -155,11 +309,18 @@ impl Store {
 
     pub fn begin(&self, start: bool) -> Result<Attempt> {
         let _lock = self.lock()?;
-        let last = self.read()?.map_or(0, |record| record.sequence);
-        let sequence = last
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))?;
+        let sequence = match self.inspect()? {
+            StoredRecord::Missing => 1,
+            StoredRecord::Valid(record) => record
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))?,
+            StoredRecord::Malformed { floor_sequence } => {
+                fresh_sequence_after_corruption(floor_sequence)?
+            }
+        };
         self.write(sequence, if start { Phase::Start } else { Phase::Skip })?;
+        LAST_SEQUENCE.fetch_max(sequence, Ordering::AcqRel);
         Ok(Attempt {
             store: self.clone(),
             sequence,
@@ -167,8 +328,10 @@ impl Store {
     }
 
     pub fn reconcile(&self, complete: bool) -> Result<bool> {
-        if !self.path.try_exists()? {
-            return Ok(false);
+        match self.path.symlink_metadata() {
+            Ok(meta) => ensure!(is_owned_regular_file(&meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
         }
         let _lock = self.lock()?;
         let Some(record) = self.read()? else {
@@ -191,16 +354,14 @@ impl Store {
 }
 
 pub fn reserve(store: Option<&Store>, start: bool) -> Result<Option<Attempt>, &'static str> {
-    store
-        .map(|store| store.begin(start))
-        .transpose()
-        .map_err(|err| {
-            if is_lock_contention(&err) {
-                BUSY
-            } else {
-                RECORD_ERROR
-            }
-        })
+    let Some(store) = store else {
+        return Ok(None);
+    };
+    match store.begin(start) {
+        Ok(attempt) => Ok(Some(attempt)),
+        Err(err) if is_lock_contention(&err) => Err(BUSY),
+        Err(_) => Ok(None),
+    }
 }
 
 pub fn settle(
@@ -315,7 +476,6 @@ mod tests {
     };
     use desk_protocol::{ProviderRegistry, SetupStatusResponse};
     use serde_json::json;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture(PathBuf);
 
@@ -487,7 +647,8 @@ mod tests {
             .path
             .with_extension(format!("{}.2.tmp", std::process::id()));
         fs::write(&conflict, "kept").unwrap();
-        assert!(matches!(reserve(Some(&store), false), Err(RECORD_ERROR)));
+        assert!(store.begin(false).is_err());
+        assert!(reserve(Some(&store), false).unwrap().is_none());
         assert_eq!(fs::read_to_string(conflict).unwrap(), "kept");
         assert!(store.reconcile(false).unwrap());
         assert!(reserve(None, false).unwrap().is_none());
@@ -1012,5 +1173,472 @@ mod tests {
         state.reset_for_new_connection();
         assert!(!enter(&mut state, &ready, Some(store), false));
         assert!(state.error_message.is_none());
+    }
+
+    #[test]
+    fn setup_recovery_heals_damaged_oversized_and_unknown_records_without_reusing_old_sequences() {
+        let fixture = Fixture::new();
+        let store = fixture.open("a");
+        let done = SetupCompleteResponse {
+            setup_completed: Some(true),
+            ..Default::default()
+        };
+        let oversized_json = format!(
+            r#"{{"scope":"{}","sequence":1,"phase":"Start","pad":"{}"}}"#,
+            store.scope(),
+            "x".repeat(600)
+        );
+        let oversized_raw = "x".repeat(600);
+        let future_fields = json!({
+            "scope": store.scope(),
+            "sequence": 7,
+            "phase": "Future",
+            "version": 2
+        })
+        .to_string();
+        let unknown_schema = json!({"version": 2, "state": "pending"}).to_string();
+
+        for (payload, min_seq) in [
+            ("{", 1u64),
+            (r#"{"scope":"aaa"#, 1u64),
+            (oversized_json.as_str(), 1u64),
+            (oversized_raw.as_str(), 1u64),
+            (future_fields.as_str(), 7u64),
+            (unknown_schema.as_str(), 1u64),
+        ] {
+            let stale = store.begin(true).unwrap();
+            fs::write(&store.path, payload).unwrap();
+            assert!(store.reconcile(false).is_err());
+            assert_eq!(store.reconcile_outcome(false), ReconcileOutcome::Error);
+
+            let fresh = reserve(Some(&store), true).unwrap().unwrap();
+            assert_ne!(fresh.sequence, stale.sequence);
+            assert!(fresh.sequence > min_seq);
+            assert!(settle(Some(&stale), Some(&store), Err(refused(store.scope()))).is_none());
+            assert!(!stale.finish(Some(&refused(store.scope()))).unwrap());
+            assert_eq!(
+                settle(Some(&fresh), Some(&store), Err(refused(store.scope()))),
+                Some(Err(REJECTED.to_owned()))
+            );
+            assert!(store.reconcile(false).unwrap());
+
+            fs::write(&store.path, payload).unwrap();
+            let skip = reserve(Some(&store), false).unwrap().unwrap();
+            assert_ne!(skip.sequence, fresh.sequence);
+            assert_eq!(
+                settle(Some(&skip), Some(&store), Err(refused(store.scope()))),
+                Some(Err(REJECTED.to_owned()))
+            );
+            assert!(!store.reconcile(false).unwrap());
+
+            fs::write(&store.path, payload).unwrap();
+            let completed = reserve(Some(&store), true).unwrap().unwrap();
+            assert_ne!(completed.sequence, skip.sequence);
+            assert_eq!(
+                settle(Some(&completed), Some(&store), Ok(done.clone())),
+                Some(Ok(done.clone()))
+            );
+            assert!(!store.reconcile(false).unwrap());
+        }
+    }
+
+    #[test]
+    fn setup_recovery_refuses_links_foreign_data_and_unwritable_storage_without_banners() {
+        let done = SetupCompleteResponse {
+            setup_completed: Some(true),
+            ..Default::default()
+        };
+
+        let foreign_scope_fixture = Fixture::new();
+        let store = foreign_scope_fixture.open("a");
+        let other = foreign_scope_fixture.open("b");
+        fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+        let foreign_json = json!({
+            "scope": other.scope(),
+            "sequence": 1,
+            "phase": "Start"
+        })
+        .to_string();
+        fs::write(&store.path, &foreign_json).unwrap();
+        assert!(store.begin(true).is_err());
+        assert!(reserve(Some(&store), true).unwrap().is_none());
+        assert!(reserve(Some(&store), false).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&store.path).unwrap(), foreign_json);
+
+        let dir_target_fixture = Fixture::new();
+        let dir_store = dir_target_fixture.open("a");
+        fs::create_dir_all(&dir_store.path).unwrap();
+        let nested = dir_store.path.join("foreign.txt");
+        fs::write(&nested, "keep").unwrap();
+        assert!(dir_store.reconcile(false).is_err());
+        assert!(reserve(Some(&dir_store), true).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "keep");
+
+        let blocked_dir_fixture = Fixture::new();
+        let blocked_store = blocked_dir_fixture.open("a");
+        let recovery_dir = blocked_store.path.parent().unwrap();
+        fs::write(recovery_dir, "foreign-dir-file").unwrap();
+        assert!(reserve(Some(&blocked_store), true).unwrap().is_none());
+        assert!(reserve(Some(&blocked_store), false).unwrap().is_none());
+        assert_eq!(
+            fs::read_to_string(recovery_dir).unwrap(),
+            "foreign-dir-file"
+        );
+
+        let blocked_err = refused(blocked_store.scope());
+        let settled_err = settle(None, Some(&blocked_store), Err(blocked_err)).unwrap();
+        let err = settled_err.unwrap_err();
+        assert!(!is_banner_message(Some(&err)));
+        assert_eq!(
+            settle(None, Some(&blocked_store), Ok(done.clone())),
+            Some(Ok(done))
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            struct RestorePerms {
+                path: PathBuf,
+                mode: u32,
+            }
+
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+                }
+            }
+
+            let link_fixture = Fixture::new();
+            let link_store = link_fixture.open("a");
+            fs::create_dir_all(link_store.path.parent().unwrap()).unwrap();
+            let outside = link_fixture.0.join("outside.txt");
+            fs::write(&outside, "foreign-target").unwrap();
+            symlink(&outside, &link_store.path).unwrap();
+            assert!(link_store.reconcile(false).is_err());
+            assert!(reserve(Some(&link_store), true).unwrap().is_none());
+            let link_meta = link_store.path.symlink_metadata().unwrap();
+            assert!(link_meta.file_type().is_symlink());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "foreign-target");
+
+            let lock_link_fixture = Fixture::new();
+            let lock_link_store = lock_link_fixture.open("a");
+            fs::create_dir_all(lock_link_store.path.parent().unwrap()).unwrap();
+            let lock_target = lock_link_fixture.0.join("lock-outside.txt");
+            fs::write(&lock_target, "foreign-lock").unwrap();
+            symlink(&lock_target, lock_link_store.path.with_extension("lock")).unwrap();
+            assert!(reserve(Some(&lock_link_store), false).unwrap().is_none());
+            assert_eq!(fs::read_to_string(&lock_target).unwrap(), "foreign-lock");
+
+            let dir_link_fixture = Fixture::new();
+            let dir_link_store = dir_link_fixture.open("a");
+            let outside_dir = dir_link_fixture.0.join("outside-dir");
+            fs::create_dir(&outside_dir).unwrap();
+            symlink(&outside_dir, dir_link_store.path.parent().unwrap()).unwrap();
+            assert!(reserve(Some(&dir_link_store), true).unwrap().is_none());
+            assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+
+            let hardlink_fixture = Fixture::new();
+            let hardlink_store = hardlink_fixture.open("a");
+            fs::create_dir_all(hardlink_store.path.parent().unwrap()).unwrap();
+            let hard_outside = hardlink_fixture.0.join("hard-outside.txt");
+            fs::write(&hard_outside, "foreign-hardlink").unwrap();
+            fs::hard_link(&hard_outside, &hardlink_store.path).unwrap();
+            assert!(hardlink_store.reconcile(false).is_err());
+            assert!(reserve(Some(&hardlink_store), true).unwrap().is_none());
+            assert_eq!(
+                fs::read_to_string(&hard_outside).unwrap(),
+                "foreign-hardlink"
+            );
+
+            let ro_fixture = Fixture::new();
+            let ro_store = ro_fixture.open("a");
+            let ro_dir = ro_store.path.parent().unwrap().to_path_buf();
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let _restore = RestorePerms {
+                path: ro_dir.clone(),
+                mode: 0o700,
+            };
+            let probe_path = ro_dir.join("write-probe");
+            if let Ok(probe_file) = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe_path)
+            {
+                drop(probe_file);
+                let _ = fs::remove_file(&probe_path);
+            } else {
+                assert!(reserve(Some(&ro_store), true).unwrap().is_none());
+                assert!(reserve(Some(&ro_store), false).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn setup_recovery_send_seam_handles_damaged_unknown_unwritable_409_busy_and_normal() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use desk_protocol::{DeskClient, DeskConfig};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::backend::{BackendController, BackendMsg};
+
+        struct SendHarness {
+            backend: BackendController,
+            listener: TcpListener,
+            rx: async_channel::Receiver<BackendMsg>,
+            connection: u64,
+        }
+
+        async fn accept_post(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end(), "POST /api/setup/complete HTTP/1.1");
+            let mut len = 0usize;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; len];
+            reader.read_exact(&mut bytes).await.unwrap();
+            let body = serde_json::from_slice(&bytes).unwrap();
+            (socket, body)
+        }
+
+        async fn send_setup(
+            h: &SendHarness,
+            store: &Store,
+            start: bool,
+            status: &str,
+            body: &str,
+        ) -> (Option<Attempt>, Result<SetupCompleteResponse, DeskError>) {
+            h.backend
+                .complete_setup(h.connection, Some(store), start)
+                .unwrap();
+            let (mut socket, req_body) = accept_post(&h.listener).await;
+            assert_eq!(req_body, json!({"setupRecoveryScope": store.scope()}));
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let msg = h.rx.recv().await.unwrap();
+            assert!(!h.backend.superseded_quota_request(&msg));
+            let BackendMsg::SetupCompleted(conn, _, attempt, res) = msg else {
+                panic!("expected SetupCompleted");
+            };
+            assert_eq!(conn, h.connection);
+            (attempt, res)
+        }
+
+        async fn assert_no_request(h: &SendHarness) {
+            let wait = Duration::from_millis(40);
+            let extra = tokio::time::timeout(wait, h.listener.accept()).await;
+            assert!(extra.is_err());
+        }
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let client = DeskClient::new(
+                    DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).unwrap(),
+                )
+                .unwrap();
+                *backend.client_slot.lock().unwrap() = Some(client);
+                let connection = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let h = SendHarness {
+                    backend,
+                    listener,
+                    rx,
+                    connection,
+                };
+
+                let ok = json!({"setupCompleted": true}).to_string();
+                let conflict = json!({
+                    "error": {
+                        "code": "setup_scope_changed",
+                        "message": "Setup scope changed. Refresh setup before retrying."
+                    }
+                })
+                .to_string();
+
+                let normal_fixture = Fixture::new();
+                let normal = normal_fixture.open("a");
+                let refusal = json!({
+                    "error": {
+                        "code": "setup_save_failed",
+                        "message": "Setup settings could not be saved.",
+                        "setupRecoveryScope": normal.scope()
+                    }
+                })
+                .to_string();
+
+                let (attempt, res) =
+                    send_setup(&h, &normal, true, "500 Internal Server Error", &refusal).await;
+                assert!(attempt.is_some());
+                assert_eq!(
+                    settle(attempt.as_ref(), Some(&normal), res),
+                    Some(Err(REJECTED.to_owned()))
+                );
+                assert!(normal.reconcile(false).unwrap());
+
+                let (attempt, res) = send_setup(&h, &normal, true, "200 OK", &ok).await;
+                let settled = settle(attempt.as_ref(), Some(&normal), res).unwrap();
+                let mut ui_state = SetupViewState {
+                    recovery: Some(normal.clone()),
+                    completing: true,
+                    ..Default::default()
+                };
+                let mut center_mode = CenterMode::Setup;
+                let mut last_mode = CenterMode::WorkspaceEmpty;
+                let mut pending_focus = false;
+                assert!(apply_setup_completed(
+                    &mut ui_state,
+                    &mut center_mode,
+                    &mut last_mode,
+                    &mut pending_focus,
+                    settled,
+                ));
+                assert_eq!(center_mode, CenterMode::Home);
+                assert!(!normal.reconcile(false).unwrap());
+
+                let lock = normal.lock().unwrap();
+                assert_eq!(
+                    h.backend.complete_setup(connection, Some(&normal), true),
+                    Err(BUSY)
+                );
+                assert_eq!(
+                    h.backend.complete_setup(connection, Some(&normal), false),
+                    Err(BUSY)
+                );
+                assert_no_request(&h).await;
+                assert!(h.rx.try_recv().is_err());
+                drop(lock);
+
+                let damaged_fixture = Fixture::new();
+                let damaged = damaged_fixture.open("a");
+                let stale = damaged.begin(true).unwrap();
+                fs::write(&damaged.path, "{").unwrap();
+                let (attempt, res) =
+                    send_setup(&h, &damaged, true, "500 Internal Server Error", &refusal).await;
+                let healed = attempt.expect("healed attempt");
+                assert_ne!(healed.sequence, stale.sequence);
+                let stale_err = refused(damaged.scope());
+                assert!(settle(Some(&stale), Some(&damaged), Err(stale_err)).is_none());
+                assert_eq!(
+                    settle(Some(&healed), Some(&damaged), res),
+                    Some(Err(REJECTED.to_owned()))
+                );
+                assert!(damaged.reconcile(false).unwrap());
+
+                fs::write(&damaged.path, "{").unwrap();
+                let (attempt, res) =
+                    send_setup(&h, &damaged, false, "500 Internal Server Error", &refusal).await;
+                assert_eq!(
+                    settle(attempt.as_ref(), Some(&damaged), res),
+                    Some(Err(REJECTED.to_owned()))
+                );
+                assert!(!damaged.reconcile(false).unwrap());
+
+                let future_fixture = Fixture::new();
+                let future = future_fixture.open("a");
+                fs::create_dir_all(future.path.parent().unwrap()).unwrap();
+                fs::write(&future.path, "x".repeat(600)).unwrap();
+                let (attempt, res) = send_setup(&h, &future, true, "200 OK", &ok).await;
+                assert!(attempt.is_some());
+                let settled = settle(attempt.as_ref(), Some(&future), res).unwrap();
+                assert!(settled.is_ok());
+                assert!(!future.reconcile(false).unwrap());
+
+                fs::write(
+                    &future.path,
+                    json!({
+                        "scope": future.scope(),
+                        "sequence": 9,
+                        "phase": "Future",
+                        "version": 2
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let (attempt, res) = send_setup(&h, &future, false, "200 OK", &ok).await;
+                assert!(attempt.as_ref().is_some_and(|a| a.sequence > 9));
+                let settled = settle(attempt.as_ref(), Some(&future), res).unwrap();
+                assert!(settled.is_ok());
+                assert!(!future.reconcile(false).unwrap());
+
+                let unwritable_fixture = Fixture::new();
+                let unwritable = unwritable_fixture.open("a");
+                fs::write(unwritable.path.parent().unwrap(), "blocked").unwrap();
+
+                let (attempt, res) =
+                    send_setup(&h, &unwritable, true, "500 Internal Server Error", &refusal).await;
+                assert!(attempt.is_none());
+                let settled = settle(None, Some(&unwritable), res).unwrap();
+                let msg = settled.unwrap_err();
+                assert!(!is_banner_message(Some(&msg)));
+
+                let (attempt, res) =
+                    send_setup(&h, &unwritable, true, "409 Conflict", &conflict).await;
+                assert!(attempt.is_none());
+                assert!(matches!(
+                    res,
+                    Err(DeskError::HttpStatus { status: 409, .. })
+                ));
+                assert_no_request(&h).await;
+                let settled = settle(None, Some(&unwritable), res).unwrap();
+                let msg = settled.unwrap_err();
+                assert!(!is_banner_message(Some(&msg)));
+
+                let (attempt, res) = send_setup(&h, &unwritable, false, "200 OK", &ok).await;
+                assert!(attempt.is_none());
+                let settled_skip = settle(None, Some(&unwritable), res).unwrap();
+                let mut skip_state = SetupViewState {
+                    recovery: Some(unwritable.clone()),
+                    completing: true,
+                    ..Default::default()
+                };
+                let mut skip_mode = CenterMode::Setup;
+                let mut skip_last = CenterMode::WorkspaceEmpty;
+                let mut skip_focus = false;
+                assert!(apply_setup_completed(
+                    &mut skip_state,
+                    &mut skip_mode,
+                    &mut skip_last,
+                    &mut skip_focus,
+                    settled_skip,
+                ));
+                assert_eq!(skip_mode, CenterMode::Home);
+                assert_eq!(
+                    fs::read_to_string(unwritable.path.parent().unwrap()).unwrap(),
+                    "blocked"
+                );
+            })
+            .await
+            .unwrap();
+        });
     }
 }
