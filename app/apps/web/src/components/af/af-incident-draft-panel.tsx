@@ -496,6 +496,7 @@ export function AfIncidentDraftPanel({
             <Input
               id="incident-target-repo"
               data-testid="incident-target-repo-input"
+              disabled={!publishSupported}
               value={targetRepo}
               onChange={(e) => setTargetRepo(e.target.value)}
               className="h-9 text-xs"
@@ -508,6 +509,7 @@ export function AfIncidentDraftPanel({
             <select
               id="incident-publish-action"
               data-testid="incident-publish-action-select"
+              disabled={!publishSupported}
               value={action}
               onChange={(e) => setAction(e.target.value as AfIncidentPublishAction)}
               className="h-9 rounded-md border border-input bg-background px-2 text-xs"
@@ -525,7 +527,7 @@ export function AfIncidentDraftPanel({
               id="incident-issue-number"
               data-testid="incident-issue-number-input"
               placeholder="예: 78"
-              disabled={action === "create"}
+              disabled={!publishSupported || action === "create"}
               value={issueNumberInput}
               onChange={(e) => setIssueNumberInput(e.target.value)}
               className="h-9 text-xs"
@@ -538,6 +540,7 @@ export function AfIncidentDraftPanel({
           <Input
             aria-label="단일 작성자 ID"
             data-testid="incident-writer-id-input"
+            disabled={!publishSupported}
             value={writerId}
             onChange={(e) => setWriterId(e.target.value)}
             className="h-7 w-44 text-xs"

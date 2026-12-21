@@ -110,11 +110,21 @@ async function expectUnsupportedExternalControls(spies: {
   const toggleBtn = screen.getByTestId("incident-toggle-publish-btn") as HTMLButtonElement;
   const approveBtn = screen.getByTestId("incident-approve-btn") as HTMLButtonElement;
   const publishBtn = screen.getByTestId("incident-publish-btn") as HTMLButtonElement;
+  const targetRepoInput = screen.getByTestId("incident-target-repo-input") as HTMLInputElement;
+  const writerIdInput = screen.getByTestId("incident-writer-id-input") as HTMLInputElement;
+  const publishActionSelect = screen.getByTestId(
+    "incident-publish-action-select",
+  ) as HTMLSelectElement;
+  const issueNumberInput = screen.getByTestId("incident-issue-number-input") as HTMLInputElement;
 
   await waitFor(() => {
     expect(toggleBtn.disabled).toBe(true);
     expect(approveBtn.disabled).toBe(true);
     expect(publishBtn.disabled).toBe(true);
+    expect(targetRepoInput.disabled).toBe(true);
+    expect(writerIdInput.disabled).toBe(true);
+    expect(publishActionSelect.disabled).toBe(true);
+    expect(issueNumberInput.disabled).toBe(true);
   });
 
   expect(screen.queryAllByTestId("incident-retry-dispatch-btn")).toHaveLength(0);
@@ -411,9 +421,36 @@ describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/roll
     const retryButtons = screen.getAllByTestId("incident-retry-dispatch-btn");
     expect(retryButtons.length).toBeGreaterThan(0);
 
-    fireEvent.change(screen.getByTestId("incident-target-repo-input"), {
+    const targetRepoInput = screen.getByTestId("incident-target-repo-input") as HTMLInputElement;
+    const writerIdInput = screen.getByTestId("incident-writer-id-input") as HTMLInputElement;
+    const publishActionSelect = screen.getByTestId(
+      "incident-publish-action-select",
+    ) as HTMLSelectElement;
+    const issueNumberInput = screen.getByTestId("incident-issue-number-input") as HTMLInputElement;
+
+    expect(targetRepoInput.disabled).toBe(false);
+    expect(writerIdInput.disabled).toBe(false);
+    expect(publishActionSelect.disabled).toBe(false);
+    expect(publishActionSelect.value).toBe("create");
+    expect(issueNumberInput.disabled).toBe(true);
+
+    fireEvent.change(writerIdInput, { target: { value: "human-reviewer" } });
+    expect(writerIdInput.value).toBe("human-reviewer");
+
+    fireEvent.change(publishActionSelect, { target: { value: "reopen" } });
+    expect(publishActionSelect.value).toBe("reopen");
+    await waitFor(() => expect(issueNumberInput.disabled).toBe(false));
+    fireEvent.change(issueNumberInput, { target: { value: "78" } });
+    expect(issueNumberInput.value).toBe("78");
+
+    fireEvent.change(publishActionSelect, { target: { value: "create" } });
+    expect(publishActionSelect.value).toBe("create");
+    await waitFor(() => expect(issueNumberInput.disabled).toBe(true));
+
+    fireEvent.change(targetRepoInput, {
       target: { value: "chonamdoo/agentflow-core" },
     });
+    expect(targetRepoInput.value).toBe("chonamdoo/agentflow-core");
     expect(screen.getByTestId("incident-reapproval-required-badge").textContent).toContain(
       "재승인 필요",
     );
@@ -642,12 +679,16 @@ describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/roll
     );
 
     const targetInput = screen.getByTestId("incident-target-repo-input") as HTMLInputElement;
-    fireEvent.change(targetInput, { target: { value: "chonamdoo/agentflow-core" } });
-    expect(targetInput.value).toBe("chonamdoo/agentflow-core");
-
     const writerInput = screen.getByTestId("incident-writer-id-input") as HTMLInputElement;
-    fireEvent.change(writerInput, { target: { value: "local-editor" } });
-    expect(writerInput.value).toBe("local-editor");
+    const actionSelect = screen.getByTestId("incident-publish-action-select") as HTMLSelectElement;
+    const issueNumberInput = screen.getByTestId("incident-issue-number-input") as HTMLInputElement;
+    expect(targetInput.disabled).toBe(true);
+    expect(targetInput.value).toBe("chonamdoo/agentflow-desk");
+    expect(writerInput.disabled).toBe(true);
+    expect(writerInput.value).not.toBe("local-editor");
+    expect(actionSelect.disabled).toBe(true);
+    expect(actionSelect.value).toBe("create");
+    expect(issueNumberInput.disabled).toBe(true);
 
     fireEvent.change(screen.getByTestId("incident-owner-repo-select"), {
       target: { value: "core" },
@@ -790,14 +831,34 @@ describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/roll
     const toggleBtn = screen.getByTestId("incident-toggle-publish-btn") as HTMLButtonElement;
     const approveBtn = screen.getByTestId("incident-approve-btn") as HTMLButtonElement;
     const publishBtn = screen.getByTestId("incident-publish-btn") as HTMLButtonElement;
+    const targetRepoInput = screen.getByTestId("incident-target-repo-input") as HTMLInputElement;
+    const writerIdInput = screen.getByTestId("incident-writer-id-input") as HTMLInputElement;
+    const publishActionSelect = screen.getByTestId(
+      "incident-publish-action-select",
+    ) as HTMLSelectElement;
+    const issueNumberInput = screen.getByTestId("incident-issue-number-input") as HTMLInputElement;
 
     await waitFor(() => {
       expect(toggleBtn.disabled).toBe(false);
       expect(approveBtn.disabled).toBe(false);
       expect(publishBtn.disabled).toBe(false);
+      expect(targetRepoInput.disabled).toBe(false);
+      expect(writerIdInput.disabled).toBe(false);
+      expect(publishActionSelect.disabled).toBe(false);
+      expect(issueNumberInput.disabled).toBe(true);
     });
     expect(screen.getAllByTestId("incident-retry-dispatch-btn").length).toBeGreaterThan(0);
     expect(screen.queryByText(UNSUPPORTED_PUBLISH_COPY)).toBeNull();
+
+    fireEvent.change(targetRepoInput, { target: { value: "chonamdoo/agentflow-core" } });
+    expect(targetRepoInput.value).toBe("chonamdoo/agentflow-core");
+    fireEvent.change(writerIdInput, { target: { value: "reviewer-1" } });
+    expect(writerIdInput.value).toBe("reviewer-1");
+    fireEvent.change(publishActionSelect, { target: { value: "reopen" } });
+    expect(publishActionSelect.value).toBe("reopen");
+    await waitFor(() => expect(issueNumberInput.disabled).toBe(false));
+    fireEvent.change(issueNumberInput, { target: { value: "78" } });
+    expect(issueNumberInput.value).toBe("78");
 
     snapshotController.setMode({ kind: "unavailable", reason: "disabled" });
     await act(async () => {
@@ -805,6 +866,10 @@ describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/roll
     });
 
     await expectUnsupportedExternalControls(spies);
+    expect(targetRepoInput.value).toBe("chonamdoo/agentflow-core");
+    expect(writerIdInput.value).toBe("reviewer-1");
+    expect(publishActionSelect.value).toBe("reopen");
+    expect(issueNumberInput.value).toBe("78");
 
     expect(screen.getByTestId("incident-dispatch-row-pending_confirmation").textContent).toContain(
       "확인 대기",

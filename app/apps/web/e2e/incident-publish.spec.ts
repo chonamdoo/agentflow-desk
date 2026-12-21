@@ -69,6 +69,10 @@ test("disables external publish controls while keeping local draft reassignment"
   await expect(page.getByTestId("incident-toggle-publish-btn")).toBeDisabled();
   await expect(page.getByTestId("incident-approve-btn")).toBeDisabled();
   await expect(page.getByTestId("incident-publish-btn")).toBeDisabled();
+  await expect(page.getByTestId("incident-target-repo-input")).toBeDisabled();
+  await expect(page.getByTestId("incident-writer-id-input")).toBeDisabled();
+  await expect(page.getByTestId("incident-publish-action-select")).toBeDisabled();
+  await expect(page.getByTestId("incident-issue-number-input")).toBeDisabled();
   await expect(page.getByTestId("incident-retry-dispatch-btn")).toHaveCount(0);
 
   await expect(page.getByTestId("incident-owner-repo-select")).toHaveValue("desk");
