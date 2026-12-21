@@ -62,6 +62,15 @@ class AndroidParityRepositoriesTest {
             val err = res.exceptionOrNull() as ParityFailureException
             assertEquals("owner_approval_required", err.code)
             assertEquals(403, err.httpStatus)
+
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"ok":true,"botId":"b1","removed":true}"""),
+            )
+            val delRes = h.botRepo.deleteTone(h.host, "b1")
+            assertTrue(delRes.isFailure)
+            assertEquals("owner_approval_required", (delRes.exceptionOrNull() as ParityFailureException).code)
         } finally {
             server.shutdown()
         }
@@ -152,6 +161,50 @@ class AndroidParityRepositoriesTest {
             assertTrue(res.isFailure)
             assertEquals("invalid_milestone_status", (res.exceptionOrNull() as ParityFailureException).code)
             assertEquals(0, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun dashboardPreviewReloadsFullDashboardAndConfirmDecodesLayoutObject() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val h = Harness(server)
+            val previewJson = """
+                {"botId":"b1","preview":{
+                  "goal":"ship","milestones":[],"widgets":[],"staleAfterSec":60,"starterQuestions":[],
+                  "previewSha256":"sha123","generatedAt":10,"previewOnly":true,"confirmed":false,"countsAsApproval":false
+                },"confirmedVersion":0,"requiresExplicitConfirm":true,"runCreated":false}
+            """.trimIndent()
+            val dashboardJson = """
+                {"botId":"b1","state":"preview","starterQuestions":[],"confirmedVersion":0,
+                 "codingComplete":false,"goal":"ship","milestones":[],"preview":{
+                   "goal":"ship","milestones":[],"widgets":[],"staleAfterSec":60,"starterQuestions":[],
+                   "previewSha256":"sha123","generatedAt":10,"previewOnly":true,"confirmed":false,"countsAsApproval":false
+                 },"confirmed":null,"metrics":[],"decisionItems":[],"pendingApprovalsCount":0,
+                 "staleAfterSec":60,"freshness":"unknown","stale":false,"completionTruth":"bot_milestone"}
+            """.trimIndent()
+            val confirmJson = """
+                {"botId":"b1","confirmed":{
+                  "goal":"ship","milestones":[],"widgets":[],"staleAfterSec":60,"starterQuestions":[],
+                  "layoutSha256":"sha123","version":1,"confirmedAt":20,"confirmedBy":"mobile:standard",
+                  "requestId":"r1","codingComplete":false,"completionTruth":"bot_milestone"
+                },"confirmedVersion":1,"confirmedAt":20,"requestId":"r1","idempotentReplay":false,
+                  "codingComplete":false,"completionTruth":"bot_milestone"}
+            """.trimIndent()
+            server.enqueue(MockResponse().setResponseCode(200).setBody(previewJson))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(dashboardJson))
+            val previewed = h.botRepo.previewDashboard(h.host, "b1", "ship", emptyList(), null, null)
+            assertTrue(previewed.isSuccess)
+            assertEquals(2, server.requestCount)
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody(confirmJson))
+            val confirmed = h.botRepo.confirmDashboard(h.host, "b1", "sha123", "r1", null)
+            assertTrue(confirmed.isSuccess)
+            assertEquals("sha123", confirmed.getOrThrow().confirmed.layoutSha256)
+            assertEquals(1L, confirmed.getOrThrow().confirmedVersion)
         } finally {
             server.shutdown()
         }

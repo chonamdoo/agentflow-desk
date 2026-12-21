@@ -63,6 +63,7 @@ fun BotParitySection(
     onApproveMemory: (BotMemoryNote) -> Unit,
     onForgetMemory: (BotMemoryNote) -> Unit,
     onToggleChecklistItem: (String, Boolean, String?) -> Unit,
+    onSelectChecklistBlock: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
@@ -101,7 +102,7 @@ fun BotParitySection(
             BotParityTab.MEMORY -> BotMemoryCard(state, onEditMemoryDraft, onApproveMemory, onForgetMemory)
             BotParityTab.PAGES -> BotPagesCard(state, onOpenPage, onRevokePage)
             BotParityTab.TONE -> BotToneCard(state)
-            BotParityTab.CHECKLIST -> BotChecklistCard(state, onToggleChecklistItem)
+            BotParityTab.CHECKLIST -> BotChecklistCard(state, onSelectChecklistBlock, onToggleChecklistItem)
         }
         if (state.selectedPageBundle != null) {
             val bundle = state.selectedPageBundle
@@ -437,11 +438,49 @@ private fun BotMemoryEditorDialog(
 @Composable
 private fun BotChecklistCard(
     state: BotParityUiState,
+    onSelectBlock: (String) -> Unit,
     onToggleItem: (String, Boolean, String?) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    var manualBlockId by rememberSaveable(state.botId) { mutableStateOf(state.checklistBlockId.orEmpty()) }
     DsCard(Modifier.testTag("bot-checklist-card")) {
         Text("결과 체크리스트", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+        if (state.availableChecklistBlockIds.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            ) {
+                state.availableChecklistBlockIds.forEach { blockId ->
+                    FilterPill(
+                        label = blockId,
+                        selected = state.checklistBlockId == blockId,
+                        onClick = {
+                            manualBlockId = blockId
+                            onSelectBlock(blockId)
+                        },
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            OutlinedTextField(
+                value = manualBlockId,
+                onValueChange = { manualBlockId = it },
+                label = { Text("블록 ID") },
+                singleLine = true,
+                modifier = Modifier.weight(1f).testTag("bot-checklist-block-input"),
+            )
+            SecondaryActionButton(
+                label = "불러오기",
+                onClick = { onSelectBlock(manualBlockId) },
+                enabled = manualBlockId.isNotBlank(),
+                modifier = Modifier.testTag("bot-checklist-load-button"),
+            )
+        }
         if (state.checklistUnavailable) {
             NoticeBox(
                 "기능 비활성",

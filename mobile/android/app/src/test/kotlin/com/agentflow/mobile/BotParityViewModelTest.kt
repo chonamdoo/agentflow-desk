@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.BotChecklistItem
 import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
@@ -166,5 +167,52 @@ class BotParityViewModelTest {
         vm.attemptToneUpdate("tone.md", "hello")
         advanceUntilIdle()
         assertEquals("desktop only", vm.state.value.toneError)
+    }
+
+    @Test
+    fun checklistSelectionLoadsBlockAndTogglesItem() = runTest {
+        val repo = object : FakeBotParityRepo() {
+            override suspend fun loadChecklist(host: HostProfile, botId: String, blockId: String): Result<BotChecklistSnapshot> =
+                Result.success(
+                    BotChecklistSnapshot(
+                        botId = botId,
+                        blockId = blockId,
+                        conversationId = "conv-1",
+                        items = listOf(BotChecklistItem("i1", false, "2026-12-22T00:00:00Z")),
+                        isRunDoneTruth = false,
+                        createsApproval = false,
+                    ),
+                )
+            override suspend fun setChecklistItem(
+                host: HostProfile,
+                botId: String,
+                blockId: String,
+                itemId: String,
+                checked: Boolean,
+                conversationId: String?,
+            ): Result<BotChecklistSnapshot> =
+                Result.success(
+                    BotChecklistSnapshot(
+                        botId = botId,
+                        blockId = blockId,
+                        conversationId = conversationId,
+                        items = listOf(BotChecklistItem(itemId, checked, "2026-12-22T00:00:01Z")),
+                        isRunDoneTruth = false,
+                        createsApproval = false,
+                    ),
+                )
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        vm.syncChecklistBlockIds(listOf("blk-1", "bad/id"))
+        advanceUntilIdle()
+        assertEquals(listOf("blk-1"), vm.state.value.availableChecklistBlockIds)
+        assertEquals("blk-1", vm.state.value.checklistBlockId)
+        assertEquals(false, vm.state.value.checklist?.items?.single()?.checked)
+
+        vm.toggleChecklistItem("i1", true, "conv-1")
+        advanceUntilIdle()
+        assertEquals(true, vm.state.value.checklist?.items?.single()?.checked)
     }
 }

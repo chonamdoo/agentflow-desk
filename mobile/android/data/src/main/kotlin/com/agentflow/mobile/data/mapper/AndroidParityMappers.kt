@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.model.BotDashboardLayout
 import com.agentflow.mobile.core.model.BotDashboardMetric
 import com.agentflow.mobile.core.model.BotDashboardMilestone
 import com.agentflow.mobile.core.model.BotDashboardPreview
+import com.agentflow.mobile.core.model.BotDashboardPreviewReceipt
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotDashboardStarterQuestion
 import com.agentflow.mobile.core.model.BotDashboardStateKind
@@ -38,6 +39,7 @@ import com.agentflow.mobile.core.network.dto.DashboardEvidenceDto
 import com.agentflow.mobile.core.network.dto.DashboardMetricDto
 import com.agentflow.mobile.core.network.dto.DashboardMilestoneDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewDto
+import com.agentflow.mobile.core.network.dto.DashboardPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardStarterDto
 import com.agentflow.mobile.core.network.dto.MemoryForgetReceiptDto
@@ -321,14 +323,36 @@ object AndroidParityMappers {
         )
     }
 
+    fun mapDashboardPreviewReceipt(
+        dto: DashboardPreviewResponseDto,
+        expectedBotId: String,
+    ): BotDashboardPreviewReceipt {
+        val botId = requireText(dto.botId, "botId")
+        if (botId != expectedBotId) invalid("봇 식별자가 일치하지 않습니다.", "bot_id_mismatch")
+        val requiresExplicitConfirm = requireValue(dto.requiresExplicitConfirm, "requiresExplicitConfirm")
+        val runCreated = requireValue(dto.runCreated, "runCreated")
+        if (!requiresExplicitConfirm) {
+            invalid("미리보기가 명시적 확정 요구 계약과 다릅니다.", "dashboard_preview_contract_invalid")
+        }
+        if (runCreated) {
+            invalid("미리보기 단계에서 실행이 생성될 수 없습니다.", "dashboard_preview_contract_invalid")
+        }
+        return BotDashboardPreviewReceipt(
+            botId = botId,
+            preview = mapPreview(requireValue(dto.preview, "preview")),
+            confirmedVersion = requireValue(dto.confirmedVersion, "confirmedVersion"),
+            requiresExplicitConfirm = requiresExplicitConfirm,
+            runCreated = runCreated,
+        )
+    }
+
     fun mapDashboardConfirmReceipt(
         dto: DashboardConfirmReceiptDto,
         expectedBotId: String,
     ): BotDashboardConfirmReceipt {
         val botId = requireText(dto.botId, "botId")
         if (botId != expectedBotId) invalid("봇 식별자가 일치하지 않습니다.", "bot_id_mismatch")
-        val confirmed = requireValue(dto.confirmed, "confirmed")
-        if (!confirmed) invalid("대시보드 확정이 서버에서 확인되지 않았습니다.", "dashboard_not_confirmed")
+        val confirmed = mapConfirmed(requireValue(dto.confirmed, "confirmed"))
         return BotDashboardConfirmReceipt(
             botId = botId,
             confirmed = confirmed,

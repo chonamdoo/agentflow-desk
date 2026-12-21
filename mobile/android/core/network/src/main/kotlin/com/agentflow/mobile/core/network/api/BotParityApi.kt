@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
+import com.agentflow.mobile.core.network.dto.DashboardPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.MemoryApproveRequestDto
@@ -112,7 +113,7 @@ interface BotParityApi {
         @Tag host: HostBinding,
         @Path("id") id: String,
         @Body request: DashboardPreviewRequestDto,
-    ): Response<DashboardResponseDto>
+    ): Response<DashboardPreviewResponseDto>
 
     @POST("/api/bots/{id}/dashboard/confirm")
     suspend fun confirmDashboard(

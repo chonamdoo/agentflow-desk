@@ -876,6 +876,21 @@ fun AgentFlowAppShell(
                                 },
                             )
                         },
+                        toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
+                            {
+                                SessionToolApprovalsSection(
+                                    state = sessionParityState,
+                                    scope = actionScope,
+                                    nowMs = nowMs,
+                                    onRefresh = sessionParityViewModel::refreshToolApprovals,
+                                    onDecide = { approval, decision ->
+                                        sessionParityViewModel.decideToolApproval(approval, decision)
+                                    },
+                                )
+                            }
+                        } else {
+                            null
+                        },
                     )
                 }
                 entry<AppDestination.Bots> {
@@ -1145,12 +1160,8 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Approval> { key ->
-                    val approvalItem = snapshot?.approvals?.firstOrNull { it.approvalId == key.approvalId }
-                    LaunchedEffect(homeState.activeHost, approvalItem?.runId) {
-                        sessionParityViewModel.bind(homeState.activeHost, approvalItem?.runId)
-                    }
                     ApprovalScreen(
-                        item = approvalItem,
+                        item = snapshot?.approvals?.firstOrNull { it.approvalId == key.approvalId },
                         inbox = inboxState,
                         nowMs = nowMs,
                         dispatch = inboxViewModel::dispatch,
@@ -1160,21 +1171,6 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
                         onRetry = homeViewModel::refresh,
-                        toolApprovalsSlot = if (sessionParityState.toolApprovals.isNotEmpty() || sessionParityState.approvalsError != null) {
-                            {
-                                SessionToolApprovalsSection(
-                                    state = sessionParityState,
-                                    scope = actionScope,
-                                    nowMs = nowMs,
-                                    onRefresh = sessionParityViewModel::refreshToolApprovals,
-                                    onDecide = { approval, decision ->
-                                        sessionParityViewModel.decideToolApproval(approval, decision)
-                                    },
-                                )
-                            }
-                        } else {
-                            null
-                        },
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->
@@ -1305,8 +1301,22 @@ fun AgentFlowAppShell(
                             push(AppDestination.QaDetail(req.afRun, req.requestId, latestAttempt))
                         }
                     }
+                    val checklistBlockIds = remember(botLiveState.genUiBlocks) {
+                        botLiveState.genUiBlocks
+                            .filterIsInstance<com.agentflow.mobile.core.model.GenUiGateResult.Allowed>()
+                            .filter {
+                                it.approvalId == null &&
+                                    it.kind != com.agentflow.mobile.core.model.GenUiAllowedKind.FORM &&
+                                    com.agentflow.mobile.core.model.ParityPermissionPolicy.isValidChecklistId(it.blockId)
+                            }
+                            .map { it.blockId }
+                            .distinct()
+                    }
                     LaunchedEffect(activeHost, key.botId) {
                         botParityViewModel.bind(activeHost, key.botId)
+                    }
+                    LaunchedEffect(key.botId, checklistBlockIds) {
+                        botParityViewModel.syncChecklistBlockIds(checklistBlockIds)
                     }
                     BotThreadScreen(
                         bot = bot,
@@ -1369,6 +1379,7 @@ fun AgentFlowAppShell(
                                     onApproveMemory = botParityViewModel::approveMemoryProposal,
                                     onForgetMemory = botParityViewModel::forgetMemory,
                                     onToggleChecklistItem = botParityViewModel::toggleChecklistItem,
+                                    onSelectChecklistBlock = botParityViewModel::selectChecklistBlock,
                                 )
                             }
                         } else {

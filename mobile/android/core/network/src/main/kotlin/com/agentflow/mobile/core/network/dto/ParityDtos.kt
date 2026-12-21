@@ -208,9 +208,18 @@ data class DashboardConfirmRequestDto(
 )
 
 @Serializable
+data class DashboardPreviewResponseDto(
+    val botId: String? = null,
+    val preview: DashboardPreviewDto? = null,
+    val confirmedVersion: Long? = null,
+    val requiresExplicitConfirm: Boolean? = null,
+    val runCreated: Boolean? = null,
+)
+
+@Serializable
 data class DashboardConfirmReceiptDto(
     val botId: String? = null,
-    val confirmed: Boolean? = null,
+    val confirmed: DashboardConfirmedDto? = null,
     val confirmedVersion: Long? = null,
     val confirmedAt: Long? = null,
     val requestId: String? = null,

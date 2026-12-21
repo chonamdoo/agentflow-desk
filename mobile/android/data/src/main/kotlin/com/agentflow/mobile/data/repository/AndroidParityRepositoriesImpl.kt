@@ -202,7 +202,7 @@ class BotParityRepositoryImpl @Inject constructor(
                 if (response.code() == 401) throw UnauthorizedSessionException()
                 throw guard.parseError(response.code(), response.errorBody()?.string(), "말투 파일을 삭제하지 못했습니다")
             }
-            Unit
+            throw ParityFailureException("owner_approval_required", "모바일에서는 말투 파일 삭제 응답을 확정할 수 없습니다.")
         }
 
     override suspend fun loadPages(host: HostProfile, botId: String): Result<List<BotPageSummary>> =
@@ -325,26 +325,36 @@ class BotParityRepositoryImpl @Inject constructor(
                 "미리보기에서는 단계 상태를 completed로 보낼 수 없습니다.",
             )
         }
-        val body = guard.unwrap(
-            api.previewDashboard(
-                binding,
-                cleanBot,
-                DashboardPreviewRequestDto(
-                    goal = goal.trim(),
-                    milestones = milestones.map {
-                        DashboardMilestoneInputDto(
-                            milestoneId = it.milestoneId.trim(),
-                            title = it.title.trim(),
-                            status = it.status.trim(),
-                        )
-                    },
-                    widgets = widgets,
-                    staleAfterSec = staleAfterSec,
+        val previewReceipt = AndroidParityMappers.mapDashboardPreviewReceipt(
+            guard.unwrap(
+                api.previewDashboard(
+                    binding,
+                    cleanBot,
+                    DashboardPreviewRequestDto(
+                        goal = goal.trim(),
+                        milestones = milestones.map {
+                            DashboardMilestoneInputDto(
+                                milestoneId = it.milestoneId.trim(),
+                                title = it.title.trim(),
+                                status = it.status.trim(),
+                            )
+                        },
+                        widgets = widgets,
+                        staleAfterSec = staleAfterSec,
+                    ),
                 ),
+                "대시보드 미리보기를 만들지 못했습니다",
             ),
-            "대시보드 미리보기를 만들지 못했습니다",
+            cleanBot,
         )
-        AndroidParityMappers.mapDashboard(body, cleanBot)
+        val refreshed = AndroidParityMappers.mapDashboard(
+            guard.unwrap(api.dashboard(binding, cleanBot), "미리보기 후 대시보드를 불러오지 못했습니다"),
+            cleanBot,
+        )
+        when (refreshed) {
+            is BotDashboardSnapshot.Active -> refreshed.copy(preview = refreshed.preview ?: previewReceipt.preview)
+            is BotDashboardSnapshot.Deleted -> refreshed
+        }
     }
 
     override suspend fun confirmDashboard(

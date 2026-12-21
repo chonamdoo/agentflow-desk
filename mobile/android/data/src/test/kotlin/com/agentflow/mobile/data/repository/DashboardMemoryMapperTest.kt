@@ -3,6 +3,8 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotDashboardStateKind
 import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.DashboardConfirmReceiptDto
+import com.agentflow.mobile.core.network.dto.DashboardPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardResponseDto
 import com.agentflow.mobile.core.network.dto.MemoryListResponseDto
 import com.agentflow.mobile.core.network.dto.ProjectAddReceiptDto
@@ -91,6 +93,53 @@ class DashboardMemoryMapperTest {
     fun failsClosedWhenProjectAddCodeMissing() {
         val dto = ProjectAddReceiptDto(code = null, stdout = "", stderr = "", timedOut = false)
         AndroidParityMappers.mapProjectAddReceipt(dto, "/repo")
+    }
+
+    @Test
+    fun mapsLiveDashboardPreviewAndConfirmObjectReceipts() {
+        val previewRaw = """
+            {"botId":"b1","preview":{
+              "goal":"ship android","milestones":[
+                {"milestoneId":"m1","title":"Wire API","status":"in_progress","evidenceLinks":[],
+                 "codingComplete":false,"completionTruth":"bot_milestone"}
+              ],"widgets":["approvals"],"staleAfterSec":300,"starterQuestions":[],
+              "previewSha256":"deadbeef","generatedAt":1700000000000,
+              "previewOnly":true,"confirmed":false,"countsAsApproval":false
+            },"confirmedVersion":0,"requiresExplicitConfirm":true,"runCreated":false}
+        """.trimIndent()
+        val previewDto = json.decodeFromString<DashboardPreviewResponseDto>(previewRaw)
+        val previewReceipt = AndroidParityMappers.mapDashboardPreviewReceipt(previewDto, "b1")
+        assertEquals("deadbeef", previewReceipt.preview.previewSha256)
+        assertTrue(previewReceipt.requiresExplicitConfirm)
+        assertFalse(previewReceipt.runCreated)
+
+        val confirmRaw = """
+            {"botId":"b1","confirmed":{
+              "goal":"ship android","milestones":[],
+              "widgets":["approvals"],"staleAfterSec":300,"starterQuestions":[],
+              "layoutSha256":"deadbeef","version":1,"confirmedAt":1700000001000,
+              "confirmedBy":"mobile:standard","requestId":"req-1",
+              "codingComplete":false,"completionTruth":"bot_milestone"
+            },"confirmedVersion":1,"confirmedAt":1700000001000,"requestId":"req-1",
+              "idempotentReplay":false,"codingComplete":false,"completionTruth":"bot_milestone"}
+        """.trimIndent()
+        val confirmDto = json.decodeFromString<DashboardConfirmReceiptDto>(confirmRaw)
+        val confirmReceipt = AndroidParityMappers.mapDashboardConfirmReceipt(confirmDto, "b1")
+        assertEquals("deadbeef", confirmReceipt.confirmed.layoutSha256)
+        assertEquals(1L, confirmReceipt.confirmedVersion)
+        assertFalse(confirmReceipt.codingComplete)
+    }
+
+    @Test(expected = ParityFailureException::class)
+    fun failsClosedWhenPreviewClaimsRunCreated() {
+        val previewRaw = """
+            {"botId":"b1","preview":{
+              "goal":"g","milestones":[],"widgets":[],"staleAfterSec":60,"starterQuestions":[],
+              "previewSha256":"abc","generatedAt":1,"previewOnly":true,"confirmed":false,"countsAsApproval":false
+            },"confirmedVersion":0,"requiresExplicitConfirm":true,"runCreated":true}
+        """.trimIndent()
+        val dto = json.decodeFromString<DashboardPreviewResponseDto>(previewRaw)
+        AndroidParityMappers.mapDashboardPreviewReceipt(dto, "b1")
     }
 
     @Test(expected = ParityFailureException::class)

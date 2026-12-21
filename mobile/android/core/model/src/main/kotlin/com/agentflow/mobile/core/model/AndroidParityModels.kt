@@ -240,9 +240,18 @@ sealed interface BotDashboardSnapshot {
 }
 
 @Immutable
+data class BotDashboardPreviewReceipt(
+    val botId: String,
+    val preview: BotDashboardPreview,
+    val confirmedVersion: Long,
+    val requiresExplicitConfirm: Boolean,
+    val runCreated: Boolean,
+)
+
+@Immutable
 data class BotDashboardConfirmReceipt(
     val botId: String,
-    val confirmed: Boolean,
+    val confirmed: BotDashboardConfirmed,
     val confirmedVersion: Long,
     val confirmedAt: Long,
     val requestId: String,

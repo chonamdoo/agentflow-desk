@@ -54,6 +54,7 @@ data class BotParityUiState(
     val mutatingMemory: Boolean = false,
     val checklist: BotChecklistSnapshot? = null,
     val checklistBlockId: String? = null,
+    val availableChecklistBlockIds: ImmutableList<String> = persistentListOf(),
     val checklistUnavailable: Boolean = false,
     val checklistError: String? = null,
     val busyChecklistItemIds: ImmutableSet<String> = persistentSetOf(),
@@ -535,6 +536,64 @@ class BotParityViewModel @Inject constructor(
             } finally {
                 if (isCurrent(expectedGen, host, botId)) {
                     _state.update { it.copy(mutatingMemory = false) }
+                }
+            }
+        }
+    }
+
+    fun syncChecklistBlockIds(blockIds: List<String>) {
+        val valid = blockIds
+            .map { it.trim() }
+            .filter { ParityPermissionPolicy.isValidChecklistId(it) }
+            .distinct()
+            .toImmutableList()
+        if (valid == _state.value.availableChecklistBlockIds) return
+        _state.update { it.copy(availableChecklistBlockIds = valid) }
+        if (_state.value.checklistBlockId == null && valid.isNotEmpty()) {
+            selectChecklistBlock(valid.first())
+        }
+    }
+
+    fun selectChecklistBlock(blockId: String) {
+        val host = boundHost ?: return
+        val botId = boundBotId ?: return
+        val cleanBlock = blockId.trim()
+        if (!ParityPermissionPolicy.isValidChecklistId(cleanBlock)) {
+            _state.update {
+                it.copy(checklistError = "체크리스트 블록 ID는 영문/숫자/._:- 1~128자여야 합니다.")
+            }
+            return
+        }
+        val expectedGen = generation
+        _state.update {
+            it.copy(
+                checklistBlockId = cleanBlock,
+                checklist = null,
+                checklistUnavailable = false,
+                checklistError = null,
+            )
+        }
+        viewModelScope.launch {
+            repository.loadChecklist(host, botId, cleanBlock).onSuccess { snap ->
+                if (isCurrent(expectedGen, host, botId) && _state.value.checklistBlockId == cleanBlock) {
+                    _state.update {
+                        it.copy(
+                            checklist = snap,
+                            checklistUnavailable = false,
+                            checklistError = null,
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (isCurrent(expectedGen, host, botId) && _state.value.checklistBlockId == cleanBlock) {
+                    val capUnavailable = (err as? ParityFailureException)?.isCapabilityUnavailable == true
+                    _state.update {
+                        it.copy(
+                            checklist = null,
+                            checklistUnavailable = capUnavailable,
+                            checklistError = err.message,
+                        )
+                    }
                 }
             }
         }
