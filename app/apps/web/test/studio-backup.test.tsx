@@ -216,4 +216,64 @@ describe("StudioBackupDialog", () => {
     expect(screen.queryByTestId("studio-backup-file-input")).toBeNull();
     expect(verifyStudioBackup).not.toHaveBeenCalled();
   });
+
+  it("ignores stale async file reads when a newer backup file is selected", async () => {
+    const getStudioBackupManifest = vi.fn().mockResolvedValue({
+      bundle: { studios: [], generatedAt: "2026-12-21T12:00:00.000Z" },
+    });
+    const verifyStudioBackup = vi.fn().mockResolvedValue({
+      httpStatus: 200,
+      verification: {
+        valid: true,
+        errors: [],
+        verifiedFileCount: 1,
+        totalBytes: 2,
+        manifestSha256: "d".repeat(64),
+      },
+    });
+
+    renderWithQuery(
+      <StudioBackupDialog
+        open
+        onOpenChange={() => {}}
+        studiosApi={{ getStudioBackupManifest, verifyStudioBackup }}
+        canVerifyBackup
+      />,
+    );
+
+    let resolveSlowRead: ((text: string) => void) | undefined;
+    const slowManifest = makeValidManifest();
+    slowManifest.manifestSha256 = "c".repeat(64);
+    const slowFile = new File(["{}"], "slow.json", { type: "application/json" });
+    Object.defineProperty(slowFile, "text", {
+      value: () =>
+        new Promise<string>((resolve) => {
+          resolveSlowRead = resolve;
+        }),
+    });
+
+    const fastManifest = makeValidManifest();
+    fastManifest.manifestSha256 = "d".repeat(64);
+    const fastFile = makeJsonFile("fast.json", JSON.stringify(fastManifest));
+
+    const input = screen.getByTestId("studio-backup-file-input");
+    fireEvent.change(input, { target: { files: [slowFile] } });
+    fireEvent.change(input, { target: { files: [fastFile] } });
+
+    await waitFor(() => {
+      expect(
+        (screen.getByTestId("studio-backup-verify-submit") as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+
+    resolveSlowRead?.(JSON.stringify(slowManifest));
+    await Promise.resolve();
+
+    fireEvent.click(screen.getByTestId("studio-backup-verify-submit"));
+    await waitFor(() => {
+      expect(verifyStudioBackup).toHaveBeenCalledWith(
+        expect.objectContaining({ manifestSha256: "d".repeat(64) }),
+      );
+    });
+  });
 });

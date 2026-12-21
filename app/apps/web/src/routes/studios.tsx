@@ -11,7 +11,12 @@ import type { StudioSignOffPayload } from "@/components/studios/studio-session-v
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
-import type { StudioRecipeWire, StudioWire } from "@/lib/api/studios-wire";
+import {
+  MAX_BOT_NOTE_BYTES,
+  type StudioRecipeWire,
+  type StudioWire,
+  utf8ByteLength,
+} from "@/lib/api/studios-wire";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
@@ -107,12 +112,16 @@ export function StudiosPage({ initialTab = "studios" }: StudiosPageProps) {
     if (!canRunBotCommand) {
       throw new Error(t("studios.command.unavailable"));
     }
+    const trimmedNote = payload.note?.trim();
+    if (trimmedNote && utf8ByteLength(trimmedNote) > MAX_BOT_NOTE_BYTES) {
+      throw new Error(t("studios.command.failed"));
+    }
     try {
       await client.studios.executeStudioBotCommand({
         command: `/bot approve ${studioId} ${artifactId}`,
         confirmedHuman: true,
         expectedSha256: payload.expectedSha256,
-        ...(payload.note ? { note: payload.note } : {}),
+        ...(trimmedNote ? { note: trimmedNote } : {}),
       });
       await reloadWorkspace();
     } catch (error) {

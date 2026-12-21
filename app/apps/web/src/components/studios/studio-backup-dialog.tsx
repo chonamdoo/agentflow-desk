@@ -102,6 +102,7 @@ function StudioBackupDialogBody({
   const [verifyError, setVerifyError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fileSelectionIdRef = useRef(0);
 
   const manifestData = manifestQuery.data ?? null;
   const manifestError = manifestQuery.isError
@@ -125,6 +126,8 @@ function StudioBackupDialogBody({
 
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     if (verifying) return;
+    const selectionId = fileSelectionIdRef.current + 1;
+    fileSelectionIdRef.current = selectionId;
     const file = event.target.files?.[0];
     event.target.value = "";
     setVerifyResult(null);
@@ -150,9 +153,12 @@ function StudioBackupDialogBody({
     try {
       rawText = await file.text();
     } catch {
+      if (selectionId !== fileSelectionIdRef.current) return;
       setFileError(t("studios.backup.invalidJson"));
       return;
     }
+
+    if (selectionId !== fileSelectionIdRef.current) return;
 
     if (utf8ByteLength(rawText) > MAX_BACKUP_HTTP_BODY_BYTES) {
       setFileError(t("studios.backup.tooLarge"));

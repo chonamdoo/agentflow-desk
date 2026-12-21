@@ -298,7 +298,11 @@ export function StudioVaultTab({
                     <Button
                       type="button"
                       size="xs"
-                      disabled={readOnly || submitting}
+                      disabled={
+                        readOnly ||
+                        submitting ||
+                        !/^[0-9a-f]{64}$/.test(selectedEntry.deliverable.sha256)
+                      }
                       onClick={() => {
                         setSignOffError(null);
                         setPendingSignOff({ entry: selectedEntry, decision: "approved" });

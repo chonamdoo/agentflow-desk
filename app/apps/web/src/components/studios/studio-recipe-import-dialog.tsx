@@ -103,6 +103,7 @@ function StudioRecipeImportDialogBody({
     Boolean(parsedState.recipe) &&
     !importing &&
     !readOnly &&
+    !importedName &&
     (!conflictingRecipe || overwriteConfirmed);
 
   return (

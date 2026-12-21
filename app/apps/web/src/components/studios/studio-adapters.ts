@@ -2,6 +2,7 @@ import type {
   StudioDeliverableWire,
   StudioRecipeWire,
   StudioSessionWire,
+  StudioSignOffWire,
   StudioWire,
 } from "@/lib/api/studios-wire";
 import type { StudioBotRecipeCard, StudioCardItem } from "./studio-hub";
@@ -44,7 +45,7 @@ const CATEGORY_TO_PALETTE: Record<StudioCategory, StudioPaletteKey> = {
   custom: "stone",
 };
 
-export function mapServerCategoryToUi(raw: string): StudioCategory {
+function mapServerCategoryToUi(raw: string): StudioCategory {
   return SERVER_CATEGORY_TO_UI[raw] ?? "custom";
 }
 
@@ -68,8 +69,21 @@ function mapEffort(raw: string): StudioEffortLevel {
   return "medium";
 }
 
+function isSignedOffWire(signOff: StudioSignOffWire | undefined): boolean {
+  if (!signOff) return false;
+  if ("signedOff" in signOff && typeof signOff.signedOff === "boolean") {
+    return signOff.signedOff;
+  }
+  return (
+    "decision" in signOff &&
+    signOff.decision === "approved" &&
+    "confirmedHuman" in signOff &&
+    signOff.confirmedHuman === true
+  );
+}
+
 function mapVerificationStatus(raw: string, verified: boolean): VerificationStatus {
-  if (verified || raw === "verified" || raw === "approved") {
+  if (verified || raw === "verified" || raw === "approved" || raw === "signed_off") {
     return "verified";
   }
   if (raw === "recheck_requested") {
@@ -78,7 +92,42 @@ function mapVerificationStatus(raw: string, verified: boolean): VerificationStat
   return "unverified";
 }
 
-export function adaptStudioSession(session: StudioSessionWire): StudioSessionItem {
+function adaptSignOffEntry(entry: StudioSignOffWire, fallbackSha256: string): StudioSignOffEntry {
+  if ("signedOff" in entry && typeof entry.signedOff === "boolean") {
+    const signedAt = typeof entry.signedOffAt === "string" ? entry.signedOffAt : "";
+    const reviewer = typeof entry.reviewer === "string" ? entry.reviewer : "";
+    const note = typeof entry.note === "string" && entry.note.length > 0 ? entry.note : undefined;
+    return {
+      decision: entry.signedOff ? "approved" : "recheck_requested",
+      reviewer,
+      ...(note ? { note } : {}),
+      artifactSha256: fallbackSha256,
+      signedAt,
+      confirmedHuman: true,
+    };
+  }
+  const decision =
+    "decision" in entry && entry.decision === "recheck_requested"
+      ? "recheck_requested"
+      : "approved";
+  const reviewer = typeof entry.reviewer === "string" ? entry.reviewer : "";
+  const note = typeof entry.note === "string" && entry.note.length > 0 ? entry.note : undefined;
+  const artifactSha256 =
+    "artifactSha256" in entry && typeof entry.artifactSha256 === "string"
+      ? entry.artifactSha256
+      : fallbackSha256;
+  const signedAt = "signedAt" in entry && typeof entry.signedAt === "string" ? entry.signedAt : "";
+  return {
+    decision,
+    reviewer,
+    ...(note ? { note } : {}),
+    artifactSha256,
+    signedAt,
+    confirmedHuman: true,
+  };
+}
+
+function adaptStudioSession(session: StudioSessionWire): StudioSessionItem {
   return {
     id: session.id,
     studioId: session.studioId,
@@ -93,26 +142,39 @@ export function adaptStudioSession(session: StudioSessionWire): StudioSessionIte
   };
 }
 
-export function adaptStudioDeliverable(deliverable: StudioDeliverableWire): StudioDeliverableItem {
-  const signOffHistory: StudioSignOffEntry[] = deliverable.signOffHistory.map((entry) => ({
-    decision: entry.decision === "recheck_requested" ? "recheck_requested" : "approved",
-    reviewer: entry.reviewer,
-    ...(entry.note ? { note: entry.note } : {}),
-    artifactSha256: entry.artifactSha256,
-    signedAt: entry.signedAt,
-    confirmedHuman: true,
-  }));
+function adaptStudioDeliverable(
+  deliverable: StudioDeliverableWire,
+  fallbackStudioId: string,
+): StudioDeliverableItem {
+  const isVerified =
+    deliverable.verified === true ||
+    deliverable.verificationStatus === "verified" ||
+    deliverable.verificationStatus === "approved" ||
+    deliverable.verificationStatus === "signed_off" ||
+    isSignedOffWire(deliverable.signOff);
+
+  const historySource =
+    deliverable.signOffHistory.length > 0
+      ? deliverable.signOffHistory
+      : deliverable.signOff
+        ? [deliverable.signOff]
+        : [];
+  const signOffHistory = historySource.map((entry) => adaptSignOffEntry(entry, deliverable.sha256));
+
+  const resolvedId = deliverable.artifactId ?? deliverable.id ?? "";
+  const resolvedFilename = deliverable.filename || deliverable.title || resolvedId;
+
   return {
-    id: deliverable.artifactId ?? deliverable.id,
-    studioId: deliverable.studioId,
+    id: resolvedId,
+    studioId: deliverable.studioId || fallbackStudioId,
     ...(deliverable.sessionId ? { sessionId: deliverable.sessionId } : {}),
-    filename: deliverable.filename,
+    filename: resolvedFilename,
     kind: deliverable.kind,
     mimeType: deliverable.mimeType,
     sizeBytes: deliverable.sizeBytes,
     sha256: deliverable.sha256,
-    verificationStatus: mapVerificationStatus(deliverable.verificationStatus, deliverable.verified),
-    verified: deliverable.verified,
+    verificationStatus: mapVerificationStatus(deliverable.verificationStatus, isVerified),
+    verified: isVerified,
     unverifiedReason: deliverable.unverifiedReason ?? null,
     signOffHistory,
     createdAt: deliverable.createdAt,
@@ -157,7 +219,7 @@ export function adaptStudiosData(studios: readonly StudioWire[]): {
 
     for (const rawDeliverable of studio.deliverables) {
       deliverables.push({
-        deliverable: adaptStudioDeliverable(rawDeliverable),
+        deliverable: adaptStudioDeliverable(rawDeliverable, studio.id),
         studioName: studio.name,
         studioCategory: uiCategory,
       });

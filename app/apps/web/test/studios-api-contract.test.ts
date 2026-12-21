@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { adaptStudiosData } from "@/components/studios/studio-adapters";
 import { ApiRequestError, createFetcher } from "@/lib/api/http";
 import { httpStudiosApi } from "@/lib/api/studios-api";
 import {
@@ -6,6 +7,7 @@ import {
   MAX_BACKUP_HTTP_BODY_BYTES,
   pickImportableRecipeFields,
   type StudioBackupManifest,
+  StudioListSchema,
 } from "@/lib/api/studios-wire";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -247,5 +249,57 @@ describe("httpStudiosApi contract", () => {
     expect(isSafeBackupRelativePath("studio-1/a..b/report.md")).toBe(false);
     expect(isSafeBackupRelativePath("studio-1/bad\nname.md")).toBe(false);
     expect(isSafeBackupRelativePath("studio-1/bad\x7fname.md")).toBe(false);
+  });
+
+  it("parses Mac GPUI deliverables and skips malformed entries without crashing GET /api/studios", () => {
+    const parsed = StudioListSchema.parse({
+      studios: [
+        {
+          id: "studio-gpui",
+          name: "GPUI Studio",
+          category: "youtube",
+          deliverables: [
+            {
+              id: "deliv-gpui-1",
+              artifactId: "deliv-gpui-1",
+              studioId: "studio-gpui",
+              title: "GPUI Draft",
+              filename: "draft.md",
+              kind: "script",
+              verificationStatus: "signed_off",
+              signOff: {
+                signedOff: true,
+                reviewer: "owner",
+                note: "Signed off on desktop",
+                signedOffAt: "2026-12-21T12:00:00.000Z",
+              },
+              createdAt: "2026-12-21T11:00:00.000Z",
+              updatedAt: "2026-12-21T12:00:00.000Z",
+            },
+            {
+              id: "deliv-gpui-2",
+              title: "Unsigned GPUI Artifact",
+              filename: "notes.md",
+              kind: "notes",
+            },
+            {
+              malformed: true,
+            },
+          ],
+        },
+        { brokenStudioWithoutId: true },
+      ],
+    });
+
+    expect(parsed.studios).toHaveLength(1);
+    expect(parsed.studios[0]?.deliverables).toHaveLength(2);
+
+    const adapted = adaptStudiosData(parsed.studios);
+    expect(adapted.deliverables).toHaveLength(2);
+    expect(adapted.deliverables[0]?.deliverable.verified).toBe(true);
+    expect(adapted.deliverables[0]?.deliverable.verificationStatus).toBe("verified");
+    expect(adapted.deliverables[0]?.deliverable.signOffHistory[0]?.reviewer).toBe("owner");
+    expect(adapted.deliverables[1]?.deliverable.verified).toBe(false);
+    expect(adapted.deliverables[1]?.deliverable.sha256).toBe("");
   });
 });

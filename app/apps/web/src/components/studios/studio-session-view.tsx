@@ -357,7 +357,9 @@ export function StudioSessionView({
                     type="button"
                     size="xs"
                     variant="default"
-                    disabled={!canSignOff || submittingSignOff}
+                    disabled={
+                      !canSignOff || submittingSignOff || !/^[0-9a-f]{64}$/.test(item.sha256)
+                    }
                     onClick={() => beginSignOff(item, "approved")}
                   >
                     <CheckCircle2 className="size-3" />

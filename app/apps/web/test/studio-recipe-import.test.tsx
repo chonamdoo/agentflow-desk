@@ -75,6 +75,9 @@ describe("StudioRecipeImportDialog", () => {
     });
     expect(importStudioRecipe).toHaveBeenCalledTimes(1);
     expect(onImported).toHaveBeenCalledTimes(1);
+    expect((screen.getByTestId("studio-recipe-import-submit") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 
   it("requires explicit overwrite confirmation when recipeId conflicts with an existing recipe", async () => {
