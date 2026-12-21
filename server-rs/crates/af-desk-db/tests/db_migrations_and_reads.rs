@@ -142,8 +142,17 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
             [],
         )?;
         conn.execute(
-            "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, observed_at)
-             VALUES ('acc1', 'claude', '5h', 'ok', 12.5, '2026-11-28T00:01:06Z')",
+            "INSERT INTO provider_accounts (
+                id, provider_kind, label, auth_mode, profile_isolation,
+                enabled, priority, created_at, updated_at, auth_generation
+            ) VALUES ('acc1', 'claude', 'Account 1', 'subscription_cli', 'host_default', 1, 0, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z', 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO rate_limit_windows (
+                account_id, provider, auth_generation, window_id, status,
+                used_percent, observed_at, observation_source
+            ) VALUES ('acc1', 'claude', 1, '5h', 'ok', 12.5, '2026-11-28T00:01:06Z', 'rate_limit_header')",
             [],
         )?;
         conn.execute(
@@ -234,6 +243,11 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
             shim_count, 0,
             "shim_firings must be dropped by forward migration"
         );
+        let fk_errors: i64 = conn
+            .prepare("PRAGMA foreign_key_check")?
+            .query_map([], |_| Ok(()))?
+            .count() as i64;
+        assert_eq!(fk_errors, 0, "PRAGMA foreign_key_check must be empty");
         Ok(())
     })
     .expect("verify shim_firings dropped");
@@ -241,4 +255,183 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
 
     db.close().expect("close");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rate_limit_window_auth_scope_migration_preserves_legacy_rows_and_epochs() {
+    let all_mig_dir = migrations_dir();
+    let temp = unique_temp_dir("rate-limit-upgrade");
+    let pre_mig_dir = temp.join("pre_migrations");
+    fs::create_dir_all(&pre_mig_dir).expect("create pre_migrations");
+
+    let target_mig = "20261222010000_rate_limit_window_auth_scope";
+    for entry in fs::read_dir(&all_mig_dir).expect("read migrations dir") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+            continue;
+        }
+        let dst = pre_mig_dir.join(&name);
+        fs::create_dir_all(&dst).expect("dst dir");
+        fs::copy(
+            entry.path().join("migration.sql"),
+            dst.join("migration.sql"),
+        )
+        .expect("copy migration.sql");
+    }
+
+    let db_path = temp.join("agentflow.db");
+    let backup_path = temp.join("agentflow.backup.db");
+    let pre_count: i64;
+    {
+        let pre_db = DeskDb::open(&db_path, Some(&pre_mig_dir)).expect("open pre-migration db");
+        pre_db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO provider_accounts (
+                        id, provider_kind, label, auth_mode, profile_isolation,
+                        enabled, priority, created_at, updated_at, auth_generation
+                    ) VALUES ('acc-mig', 'codex', 'Legacy Codex', 'subscription_cli', 'host_default', 1, 0, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z', 2)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO usage_ledger (
+                        session_id, turn_id, thread_id, provider, account_id, model, role, source,
+                        input_tokens, output_tokens, ts, updated_at
+                    ) VALUES ('s-mig', 't-mig', 'th-mig', 'codex', 'acc-mig', 'gpt-5.4', 'agent', 'user', 42, 18, '2026-12-20T00:01:00Z', '2026-12-20T00:01:00Z')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO rate_limit_windows (
+                        account_id, provider, window_id, status, used_percent, used_percent_at,
+                        resets_at, observed_at, session_id
+                    ) VALUES ('acc-mig', 'codex', 'weekly', 'warning', 55.0, '2026-12-20T00:02:00Z', '2026-12-27T00:00:00Z', '2026-12-20T00:02:00Z', 's-mig')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("seed legacy rows");
+        pre_count = pre_db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
+                    r.get(0)
+                })
+                .map_err(Into::into)
+            })
+            .expect("pre count");
+        pre_db
+            .with_conn(|conn| {
+                conn.execute(
+                    "VACUUM INTO ?1",
+                    [backup_path.to_str().expect("backup path")],
+                )
+                .map(|_| ())
+                .map_err(Into::into)
+            })
+            .expect("backup db");
+        pre_db.close().expect("close pre db");
+    }
+
+    let post_count: i64;
+    {
+        let upgraded = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("upgrade db");
+        assert!(upgraded.usage_limits().expect("limits").windows.is_empty());
+        upgraded
+            .with_conn(|conn| {
+                let fk_errors: i64 = conn
+                    .prepare("PRAGMA foreign_key_check")?
+                    .query_map([], |_| Ok(()))?
+                    .count() as i64;
+                assert_eq!(fk_errors, 0);
+
+                let hist: (String, String, Option<i64>, String, Option<f64>, String, String) = conn
+                    .query_row(
+                        "SELECT account_id, provider, auth_generation, window_id, used_percent, observation_source, retired_reason
+                         FROM rate_limit_window_history",
+                        [],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                            ))
+                        },
+                    )?;
+                assert_eq!(
+                    hist,
+                    (
+                        "acc-mig".to_string(),
+                        "codex".to_string(),
+                        None,
+                        "weekly".to_string(),
+                        Some(55.0),
+                        "legacy_unverified".to_string(),
+                        "migration".to_string(),
+                    )
+                );
+
+                let ledger_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM usage_ledger WHERE account_id = 'acc-mig'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(ledger_count, 1);
+
+                let epoch: i64 = conn.query_row(
+                    "SELECT last_generation FROM provider_account_auth_epochs WHERE account_id = 'acc-mig'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(epoch, 2);
+                Ok(())
+            })
+            .expect("verify upgraded state");
+        post_count = upgraded
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
+                    r.get(0)
+                })
+                .map_err(Into::into)
+            })
+            .expect("post count");
+        assert_eq!(post_count, pre_count + 1);
+        upgraded.close().expect("close upgraded");
+    }
+
+    {
+        let reopened = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("reopen upgraded db");
+        let reopened_count: i64 = reopened
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
+                    r.get(0)
+                })
+                .map_err(Into::into)
+            })
+            .expect("reopened count");
+        assert_eq!(reopened_count, post_count);
+        reopened.close().expect("close reopened");
+    }
+
+    {
+        let restored = DeskDb::open(&backup_path, Some(&pre_mig_dir)).expect("open backup");
+        let restored_row: (String, Option<f64>) = restored
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT window_id, used_percent FROM rate_limit_windows WHERE account_id = 'acc-mig'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read restored legacy window");
+        assert_eq!(restored_row, ("weekly".to_string(), Some(55.0)));
+        restored.close().expect("close backup");
+    }
+
+    let _ = fs::remove_dir_all(&temp);
 }

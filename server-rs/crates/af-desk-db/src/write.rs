@@ -1157,13 +1157,17 @@ impl DeskDb {
                     .unwrap_or_else(|| {
                         crate::multi_account::default_account_display_label(default_display_number)
                     });
+                let auth_generation =
+                    crate::multi_account::allocate_provider_account_auth_generation_on_conn(
+                        tx, &aid,
+                    )?;
                 tx.execute(
                     "INSERT INTO provider_accounts (
                         id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
                         vault_secret_ref, endpoint_url, enabled, priority, default_model,
                         default_effort, created_at, updated_at, archived_at,
                         default_display_number, display_alias, auth_generation
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, ?14, ?15, 1)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, ?14, ?15, ?16)",
                     params![
                         aid,
                         provider_kind,
@@ -1180,6 +1184,7 @@ impl DeskDb {
                         now,
                         default_display_number,
                         display_alias,
+                        auth_generation,
                     ],
                 )?;
                 if let Some(registration_id) = register_key {
@@ -1502,6 +1507,26 @@ impl DeskDb {
                 }
                 let now = now_iso();
                 crate::multi_account::clear_account_from_project_defaults_on_tx(tx, &aid, &now)?;
+                if let Some(current_gen) = tx
+                    .query_row(
+                        "SELECT auth_generation FROM provider_accounts WHERE id = ?1 LIMIT 1",
+                        [&aid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                {
+                    crate::multi_account::record_provider_account_auth_epoch_on_conn(
+                        tx,
+                        &aid,
+                        current_gen,
+                    )?;
+                }
+                crate::multi_account::retire_rate_limit_windows_on_tx(
+                    tx,
+                    &aid,
+                    None,
+                    "account_deleted",
+                )?;
                 tx.execute("DELETE FROM provider_accounts WHERE id = ?1", [&aid])?;
                 if revoke_key {
                     bump_provider_account_key_generation_on_conn(tx, &aid, None)?;
