@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail, ensure};
 use desk_protocol::{DeskError, SetupCompleteResponse};
@@ -10,9 +10,10 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 const MAX_RECORD_BYTES: u64 = 512;
-const MAX_SEQUENCE: u64 = (1u64 << 63) - 1;
-const MAX_CORRUPTION_STEP: u64 = 0xFFFF;
-const MAX_TRACKED_SCOPES: usize = 256;
+const SCOPE_HEX_LEN: usize = 64;
+const ATTEMPT_ID_BYTES: usize = 16;
+const ATTEMPT_ID_HEX_LEN: usize = ATTEMPT_ID_BYTES * 2;
+const MAX_LEGACY_SEQUENCE: u64 = (1u64 << 63) - 1;
 
 pub const RECOVERED: &str = "이전 설정을 저장하지 못했습니다. 여기서 이어가세요.";
 pub const BUSY: &str = "다른 창에서 설정 저장 기록을 변경하고 있습니다. 잠시 후 다시 시도하세요.";
@@ -38,13 +39,42 @@ enum Phase {
 #[serde(deny_unknown_fields)]
 struct Record {
     scope: String,
+    attempt: String,
+    phase: Phase,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRecord {
+    scope: String,
     sequence: u64,
     phase: Phase,
 }
 
+enum ValidRecord {
+    Current(Record),
+    Legacy(LegacyRecord),
+}
+
+impl ValidRecord {
+    fn phase(&self) -> Phase {
+        match self {
+            Self::Current(record) => record.phase,
+            Self::Legacy(record) => record.phase,
+        }
+    }
+
+    fn attempt_id(&self) -> Option<&str> {
+        match self {
+            Self::Current(record) => Some(record.attempt.as_str()),
+            Self::Legacy(_) => None,
+        }
+    }
+}
+
 pub struct Attempt {
     store: Store,
-    sequence: u64,
+    attempt: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +93,67 @@ enum RawFile {
 
 enum StoredRecord {
     Missing,
-    Valid(Record),
-    Malformed { floor_sequence: u64 },
+    Valid(ValidRecord),
+    Malformed { existing_attempt: Option<String> },
+}
+
+fn is_valid_hex_id(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn is_valid_attempt_id(value: &str) -> bool {
+    is_valid_hex_id(value, ATTEMPT_ID_HEX_LEN)
+}
+
+fn encode_hex(bytes: &[u8; ATTEMPT_ID_BYTES]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(ATTEMPT_ID_HEX_LEN);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn fallback_attempt_bytes(counter: &AtomicU64) -> [u8; ATTEMPT_ID_BYTES] {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = counter.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let hi_time = (nanos >> 64) as u64;
+    let lo_time = nanos as u64;
+    let hi = hi_time ^ pid.rotate_left(16) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let lo = lo_time ^ pid ^ seq.rotate_left(32).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut bytes = [0u8; ATTEMPT_ID_BYTES];
+    bytes[..8].copy_from_slice(&hi.to_le_bytes());
+    bytes[8..].copy_from_slice(&lo.to_le_bytes());
+    bytes
+}
+
+fn fresh_attempt_id(avoid: Option<&str>) -> String {
+    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let rng = SystemRandom::new();
+    for _ in 0..8 {
+        let mut bytes = [0u8; ATTEMPT_ID_BYTES];
+        if rng.fill(&mut bytes).is_err() {
+            bytes = fallback_attempt_bytes(&FALLBACK_COUNTER);
+        }
+        let id = encode_hex(&bytes);
+        if avoid != Some(id.as_str()) {
+            return id;
+        }
+    }
+    loop {
+        let id = encode_hex(&fallback_attempt_bytes(&FALLBACK_COUNTER));
+        if avoid != Some(id.as_str()) {
+            return id;
+        }
+    }
 }
 
 fn is_lock_contention(err: &anyhow::Error) -> bool {
@@ -159,104 +248,25 @@ fn read_raw_file(path: &Path) -> Result<RawFile> {
     Ok(RawFile::Bytes(bytes))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ScopeKey {
-    path: PathBuf,
-    scope: String,
-}
-
-struct ScopeEntry {
-    sequence: u64,
-    tick: u64,
-}
-
-struct SequenceTracker {
-    max_entries: usize,
-    tick: u64,
-    entries: HashMap<ScopeKey, ScopeEntry>,
-}
-
-impl SequenceTracker {
-    fn with_capacity(max_entries: usize) -> Self {
-        Self {
-            max_entries,
-            tick: 0,
-            entries: HashMap::new(),
-        }
-    }
-
-    fn last(&mut self, key: &ScopeKey) -> u64 {
-        if let Some(entry) = self.entries.get_mut(key) {
-            self.tick = self.tick.saturating_add(1);
-            entry.tick = self.tick;
-            entry.sequence
-        } else {
-            0
-        }
-    }
-
-    fn record(&mut self, key: ScopeKey, sequence: u64) {
-        if self.max_entries == 0 || sequence == 0 || sequence > MAX_SEQUENCE {
-            return;
-        }
-        self.tick = self.tick.saturating_add(1);
-        let tick = self.tick;
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.sequence = entry.sequence.max(sequence);
-            entry.tick = tick;
-            return;
-        }
-        if self.entries.len() >= self.max_entries
-            && let Some(evict) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&evict);
-        }
-        self.entries.insert(key, ScopeEntry { sequence, tick });
-    }
-}
-
-static SCOPE_SEQUENCES: OnceLock<Mutex<SequenceTracker>> = OnceLock::new();
-
-fn scope_sequences() -> &'static Mutex<SequenceTracker> {
-    SCOPE_SEQUENCES.get_or_init(|| {
-        let tracker = SequenceTracker::with_capacity(MAX_TRACKED_SCOPES);
-        Mutex::new(tracker)
-    })
-}
-
-fn last_scope_sequence(key: &ScopeKey) -> u64 {
-    scope_sequences()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .last(key)
-}
-
-fn record_scope_sequence(key: ScopeKey, sequence: u64) {
-    scope_sequences()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .record(key, sequence);
-}
-
 struct Prepared<'a> {
     store: &'a Store,
     _lock: File,
-    sequence: u64,
+    avoid_attempt: Option<String>,
     phase: Phase,
 }
 
 impl Prepared<'_> {
-    fn commit(self) -> Result<Attempt> {
-        self.store.write(self.sequence, self.phase)?;
-        record_scope_sequence(self.store.scope_key(), self.sequence);
+    fn commit_with(self, attempt: String) -> Result<Attempt> {
+        self.store.write(&attempt, self.phase)?;
         Ok(Attempt {
             store: self.store.clone(),
-            sequence: self.sequence,
+            attempt,
         })
+    }
+
+    fn commit(self) -> Result<Attempt> {
+        let attempt = fresh_attempt_id(self.avoid_attempt.as_deref());
+        self.commit_with(attempt)
     }
 }
 
@@ -270,36 +280,6 @@ impl PendingCommit<'_> {
 
 pub fn lock_pause() {
     std::thread::sleep(std::time::Duration::from_millis(2));
-}
-
-fn next_monotonic_sequence(anchor: u64) -> Result<u64> {
-    anchor
-        .checked_add(1)
-        .filter(|&next| next <= MAX_SEQUENCE)
-        .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))
-}
-
-fn fresh_sequence_after_corruption(anchor: u64) -> Result<u64> {
-    ensure!(anchor <= MAX_SEQUENCE - MAX_CORRUPTION_STEP);
-    let mut bytes = [0u8; 8];
-    let random = if SystemRandom::new().fill(&mut bytes).is_ok() {
-        u64::from_le_bytes(bytes)
-    } else {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        nanos ^ (u64::from(std::process::id()) << 32)
-    };
-    let base = (1u64 << 61) | (random & ((1u64 << 61) - 1));
-    let step = (random & MAX_CORRUPTION_STEP).max(1);
-    let min_next = anchor
-        .checked_add(step)
-        .filter(|&next| next <= MAX_SEQUENCE)
-        .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))?;
-    let candidate = base.max(min_next);
-    ensure!(candidate <= MAX_SEQUENCE);
-    Ok(candidate)
 }
 
 fn wait_for_lock(file: &File, mut pause: impl FnMut()) -> Result<()> {
@@ -316,11 +296,7 @@ fn wait_for_lock(file: &File, mut pause: impl FnMut()) -> Result<()> {
 
 impl Store {
     pub fn resolve(registry: Option<&Path>, scope: Option<&str>) -> Option<Self> {
-        let scope = scope.filter(|s| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        })?;
+        let scope = scope.filter(|s| is_valid_hex_id(s, SCOPE_HEX_LEN))?;
         let path = registry?
             .parent()?
             .join("setup-recovery")
@@ -333,13 +309,6 @@ impl Store {
 
     pub fn scope(&self) -> &str {
         &self.scope
-    }
-
-    fn scope_key(&self) -> ScopeKey {
-        ScopeKey {
-            path: self.path.clone(),
-            scope: self.scope.clone(),
-        }
     }
 
     fn lock(&self) -> Result<File> {
@@ -375,12 +344,18 @@ impl Store {
         };
         if let Ok(record) = serde_json::from_slice::<Record>(&bytes)
             && record.scope == self.scope
-            && record.sequence > 0
-            && record.sequence <= MAX_SEQUENCE
+            && is_valid_attempt_id(&record.attempt)
         {
-            return Ok(StoredRecord::Valid(record));
+            return Ok(StoredRecord::Valid(ValidRecord::Current(record)));
         }
-        let floor_sequence = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Ok(record) = serde_json::from_slice::<LegacyRecord>(&bytes)
+            && record.scope == self.scope
+            && record.sequence > 0
+            && record.sequence <= MAX_LEGACY_SEQUENCE
+        {
+            return Ok(StoredRecord::Valid(ValidRecord::Legacy(record)));
+        }
+        let existing_attempt = match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(value) => {
                 if value
                     .get("scope")
@@ -388,20 +363,17 @@ impl Store {
                 {
                     bail!("foreign setup recovery scope");
                 }
-                match value.get("sequence") {
-                    None => 0,
-                    Some(seq) => match seq.as_u64() {
-                        Some(n) if n <= MAX_SEQUENCE => n,
-                        _ => bail!("invalid setup recovery sequence"),
-                    },
-                }
+                value
+                    .get("attempt")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
             }
-            Err(_) => 0,
+            Err(_) => None,
         };
-        Ok(StoredRecord::Malformed { floor_sequence })
+        Ok(StoredRecord::Malformed { existing_attempt })
     }
 
-    fn read(&self) -> Result<Option<Record>> {
+    fn read(&self) -> Result<Option<ValidRecord>> {
         match self.inspect()? {
             StoredRecord::Missing => Ok(None),
             StoredRecord::Valid(record) => Ok(Some(record)),
@@ -409,16 +381,17 @@ impl Store {
         }
     }
 
-    fn write(&self, sequence: u64, phase: Phase) -> Result<()> {
+    fn write(&self, attempt: &str, phase: Phase) -> Result<()> {
+        ensure!(is_valid_attempt_id(attempt));
         ensure_owned_regular_or_missing(&self.path)?;
         let data = serde_json::to_vec(&Record {
             scope: self.scope.clone(),
-            sequence,
+            attempt: attempt.to_owned(),
             phase,
         })?;
         let tmp = self
             .path
-            .with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
+            .with_extension(format!("{}.{}.tmp", std::process::id(), attempt));
         let mut file = private_file(&tmp, true)?;
         let result = (|| {
             file.write_all(&data)?;
@@ -434,18 +407,15 @@ impl Store {
 
     fn prepare_with(&self, start: bool, pause: impl FnMut()) -> Result<Prepared<'_>> {
         let lock = self.lock_with(pause)?;
-        let observed = last_scope_sequence(&self.scope_key());
-        let sequence = match self.inspect()? {
-            StoredRecord::Missing => next_monotonic_sequence(observed)?,
-            StoredRecord::Valid(r) => next_monotonic_sequence(r.sequence.max(observed))?,
-            StoredRecord::Malformed { floor_sequence } => {
-                fresh_sequence_after_corruption(floor_sequence.max(observed))?
-            }
+        let avoid_attempt = match self.inspect()? {
+            StoredRecord::Missing => None,
+            StoredRecord::Valid(record) => record.attempt_id().map(str::to_owned),
+            StoredRecord::Malformed { existing_attempt } => existing_attempt,
         };
         Ok(Prepared {
             store: self,
             _lock: lock,
-            sequence,
+            avoid_attempt,
             phase: if start { Phase::Start } else { Phase::Skip },
         })
     }
@@ -465,10 +435,11 @@ impl Store {
         let Some(record) = self.read()? else {
             return Ok(false);
         };
-        if complete && record.phase != Phase::Cleared {
-            self.write(record.sequence, Phase::Cleared)?;
+        if complete && record.phase() != Phase::Cleared {
+            let cleared = fresh_attempt_id(record.attempt_id());
+            self.write(&cleared, Phase::Cleared)?;
         }
-        Ok(!complete && record.phase == Phase::Rejected)
+        Ok(!complete && record.phase() == Phase::Rejected)
     }
 
     pub fn reconcile_outcome(&self, complete: bool) -> ReconcileOutcome {
@@ -590,19 +561,19 @@ impl Attempt {
         let Some(record) = self.store.read()? else {
             return Ok(false);
         };
-        if record.sequence != self.sequence || !matches!(record.phase, Phase::Start | Phase::Skip) {
+        if record.attempt_id() != Some(self.attempt.as_str())
+            || !matches!(record.phase(), Phase::Start | Phase::Skip)
+        {
             return Ok(false);
         }
         let rejected =
-            record.phase == Phase::Start && error.is_some_and(|err| self.is_refusal(err));
-        self.store.write(
-            self.sequence,
-            if rejected {
-                Phase::Rejected
-            } else {
-                Phase::Cleared
-            },
-        )?;
+            record.phase() == Phase::Start && error.is_some_and(|err| self.is_refusal(err));
+        let phase = if rejected {
+            Phase::Rejected
+        } else {
+            Phase::Cleared
+        };
+        self.store.write(&self.attempt, phase)?;
         Ok(true)
     }
 }
@@ -616,7 +587,6 @@ mod tests {
     };
     use desk_protocol::{ProviderRegistry, SetupStatusResponse};
     use serde_json::json;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture(PathBuf);
 
@@ -784,13 +754,15 @@ mod tests {
             Some(Err(REJECTED.to_owned()))
         );
         assert!(store.reconcile(false).unwrap());
-        let conflict = store
-            .path
-            .with_extension(format!("{}.2.tmp", std::process::id()));
+        let conflict_id = fresh_attempt_id(None);
+        let conflict =
+            store
+                .path
+                .with_extension(format!("{}.{}.tmp", std::process::id(), conflict_id));
         fs::write(&conflict, "kept").unwrap();
-        assert!(store.begin(false).is_err());
-        assert!(reserve(Some(&store), false).unwrap().is_none());
-        assert_eq!(fs::read_to_string(conflict).unwrap(), "kept");
+        let prepared = store.prepare_with(false, lock_pause).unwrap();
+        assert!(prepared.commit_with(conflict_id).is_err());
+        assert_eq!(fs::read_to_string(&conflict).unwrap(), "kept");
         assert!(store.reconcile(false).unwrap());
         assert!(reserve(None, false).unwrap().is_none());
     }
@@ -1324,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_recovery_heals_damaged_and_unknown_records_without_reusing_old_sequences() {
+    fn setup_recovery_heals_damaged_and_unknown_records_with_fresh_attempt_ids() {
         let fixture = Fixture::new();
         let store = fixture.open("a");
         let done = SetupCompleteResponse {
@@ -1348,12 +1320,12 @@ mod tests {
         );
         let unknown_schema = json!({"version": 2, "state": "pending"}).to_string();
 
-        for (payload, min_seq) in [
-            ("{", 1u64),
-            (r#"{"scope":"aaa"#, 1u64),
-            (future_fields.as_str(), 7u64),
-            (padded_self_512.as_str(), 7u64),
-            (unknown_schema.as_str(), 1u64),
+        for payload in [
+            "{",
+            r#"{"scope":"aaa"#,
+            future_fields.as_str(),
+            padded_self_512.as_str(),
+            unknown_schema.as_str(),
         ] {
             let stale = store.begin(true).unwrap();
             fs::write(&store.path, payload).unwrap();
@@ -1361,8 +1333,8 @@ mod tests {
             assert_eq!(store.reconcile_outcome(false), ReconcileOutcome::Error);
 
             let fresh = reserve(Some(&store), true).unwrap().unwrap();
-            assert_ne!(fresh.sequence, stale.sequence);
-            assert!(fresh.sequence > min_seq);
+            assert_ne!(fresh.attempt, stale.attempt);
+            assert!(is_valid_attempt_id(&fresh.attempt));
             assert!(settle(Some(&stale), Some(&store), Err(refused(store.scope()))).is_none());
             assert!(!stale.finish(Some(&refused(store.scope()))).unwrap());
             assert_eq!(
@@ -1373,7 +1345,7 @@ mod tests {
 
             fs::write(&store.path, payload).unwrap();
             let skip = reserve(Some(&store), false).unwrap().unwrap();
-            assert_ne!(skip.sequence, fresh.sequence);
+            assert_ne!(skip.attempt, fresh.attempt);
             assert_eq!(
                 settle(Some(&skip), Some(&store), Err(refused(store.scope()))),
                 Some(Err(REJECTED.to_owned()))
@@ -1382,13 +1354,28 @@ mod tests {
 
             fs::write(&store.path, payload).unwrap();
             let completed = reserve(Some(&store), true).unwrap().unwrap();
-            assert_ne!(completed.sequence, skip.sequence);
+            assert_ne!(completed.attempt, skip.attempt);
             assert_eq!(
                 settle(Some(&completed), Some(&store), Ok(done.clone())),
                 Some(Ok(done.clone()))
             );
             assert!(!store.reconcile(false).unwrap());
         }
+
+        let stale = store.begin(true).unwrap();
+        let future_with_same_attempt = json!({
+            "scope": store.scope(),
+            "attempt": stale.attempt,
+            "phase": "Future",
+            "version": 2
+        })
+        .to_string();
+        fs::write(&store.path, future_with_same_attempt).unwrap();
+        let healed = reserve(Some(&store), true).unwrap().unwrap();
+        assert_ne!(healed.attempt, stale.attempt);
+        assert!(!stale.finish(None).unwrap());
+        assert!(healed.finish(Some(&refused(store.scope()))).unwrap());
+        assert!(store.reconcile(false).unwrap());
     }
 
     #[test]
@@ -1694,7 +1681,7 @@ mod tests {
                 let (attempt, res) =
                     send_setup(&h, &damaged, true, "500 Internal Server Error", &refusal).await;
                 let healed = attempt.expect("healed attempt");
-                assert_ne!(healed.sequence, stale.sequence);
+                assert_ne!(healed.attempt, stale.attempt);
                 let stale_err = refused(damaged.scope());
                 assert!(settle(Some(&stale), Some(&damaged), Err(stale_err)).is_none());
                 assert_eq!(
@@ -1748,11 +1735,14 @@ mod tests {
                 })
                 .to_string();
                 fs::write(&future.path, &hostile_record).unwrap();
-                let (attempt, res) = send_setup(&h, &future, true, "200 OK", &ok).await;
-                assert!(attempt.is_none());
-                let settled = settle(attempt.as_ref(), Some(&future), res).unwrap();
-                assert!(settled.is_ok());
-                assert_eq!(fs::read_to_string(&future.path).unwrap(), hostile_record);
+                let (attempt, res) =
+                    send_setup(&h, &future, true, "500 Internal Server Error", &refusal).await;
+                assert!(attempt.is_some());
+                assert_eq!(
+                    settle(attempt.as_ref(), Some(&future), res),
+                    Some(Err(REJECTED.to_owned()))
+                );
+                assert!(future.reconcile(false).unwrap());
 
                 let (attempt, res) =
                     send_setup(&h, &normal, true, "500 Internal Server Error", &refusal).await;
@@ -1775,10 +1765,76 @@ mod tests {
                 )
                 .unwrap();
                 let (attempt, res) = send_setup(&h, &future, false, "200 OK", &ok).await;
-                assert!(attempt.as_ref().is_some_and(|a| a.sequence > 9));
+                assert!(attempt.is_some());
                 let settled = settle(attempt.as_ref(), Some(&future), res).unwrap();
                 assert!(settled.is_ok());
                 assert!(!future.reconcile(false).unwrap());
+
+                let retry_fixture = Fixture::new();
+                let retry_store = retry_fixture.open("a");
+                fs::create_dir_all(retry_store.path.parent().unwrap()).unwrap();
+                fs::write(
+                    &retry_store.path,
+                    json!({
+                        "scope": retry_store.scope(),
+                        "sequence": MAX_LEGACY_SEQUENCE - 1,
+                        "phase": "Cleared"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                h.backend
+                    .complete_setup(h.connection, Some(&retry_store), true)
+                    .unwrap();
+                let (mut socket1, body1) = accept_post(&h.listener).await;
+                assert_eq!(body1, json!({"setupRecoveryScope": retry_store.scope()}));
+                fs::remove_file(&retry_store.path).unwrap();
+                h.backend
+                    .complete_setup(h.connection, Some(&retry_store), true)
+                    .unwrap();
+                let (mut socket2, body2) = accept_post(&h.listener).await;
+                assert_eq!(body2, json!({"setupRecoveryScope": retry_store.scope()}));
+
+                let ok_reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                    ok.len()
+                );
+                socket1.write_all(ok_reply.as_bytes()).await.unwrap();
+                drop(socket1);
+                let msg1 = h.rx.recv().await.unwrap();
+                assert!(h.backend.superseded_quota_request(&msg1));
+                let BackendMsg::SetupCompleted(_, _, attempt1, res1) = msg1 else {
+                    panic!("expected SetupCompleted");
+                };
+                let first_attempt = attempt1.expect("first attempt");
+                assert_eq!(
+                    settle(Some(&first_attempt), Some(&retry_store), res1),
+                    Some(Ok(SetupCompleteResponse {
+                        setup_completed: Some(true),
+                        ..Default::default()
+                    }))
+                );
+
+                let refusal_reply = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+                    refusal.len()
+                );
+                socket2.write_all(refusal_reply.as_bytes()).await.unwrap();
+                drop(socket2);
+                let msg2 = h.rx.recv().await.unwrap();
+                assert!(!h.backend.superseded_quota_request(&msg2));
+                let BackendMsg::SetupCompleted(_, _, attempt2, res2) = msg2 else {
+                    panic!("expected SetupCompleted");
+                };
+                let second_attempt = attempt2.expect("retry attempt after delete");
+                assert_ne!(first_attempt.attempt, second_attempt.attempt);
+                assert_eq!(
+                    settle(Some(&second_attempt), Some(&retry_store), res2),
+                    Some(Err(REJECTED.to_owned()))
+                );
+                assert!(retry_store.reconcile(false).unwrap());
+                assert!(!first_attempt.finish(None).unwrap());
+                assert!(retry_store.reconcile(false).unwrap());
 
                 let unwritable_fixture = Fixture::new();
                 let unwritable = unwritable_fixture.open("a");
@@ -1910,24 +1966,141 @@ mod tests {
     }
 
     #[test]
-    fn setup_recovery_isolates_hostile_sequences_per_scope_with_bounded_tracking() {
+    fn setup_recovery_counterexample_max_sequence_delete_retry_and_delayed_completions() {
         let fixture = Fixture::new();
         let a = fixture.open("a");
         let b = fixture.open("b");
-        let c = fixture.open("c");
+        fs::create_dir_all(a.path.parent().unwrap()).unwrap();
+        let done = SetupCompleteResponse {
+            setup_completed: Some(true),
+            ..Default::default()
+        };
+
+        let at_valid_limit = json!({
+            "scope": a.scope(),
+            "sequence": MAX_LEGACY_SEQUENCE - 1,
+            "phase": "Cleared"
+        })
+        .to_string();
+        fs::write(&a.path, at_valid_limit).unwrap();
+        assert!(!a.reconcile(false).unwrap());
+
+        let first = reserve(Some(&a), true).unwrap().unwrap();
+        assert!(is_valid_attempt_id(&first.attempt));
+
+        fs::remove_file(&a.path).unwrap();
+        let second = reserve(Some(&a), true).unwrap().unwrap();
+        assert!(is_valid_attempt_id(&second.attempt));
+        assert_ne!(second.attempt, first.attempt);
+
+        assert!(!first.finish(None).unwrap());
+        assert_eq!(
+            settle(Some(&first), Some(&a), Ok(done.clone())),
+            Some(Ok(done))
+        );
+        let delayed_err = DeskError::Transport("delayed".to_owned());
+        assert!(settle(Some(&first), Some(&a), Err(delayed_err)).is_none());
+        assert!(settle(Some(&first), Some(&a), Err(refused(a.scope()))).is_none());
+
+        assert_eq!(
+            settle(Some(&second), Some(&a), Err(refused(a.scope()))),
+            Some(Err(REJECTED.to_owned()))
+        );
+        assert!(a.reconcile(false).unwrap());
+        assert!(!b.reconcile(false).unwrap());
+
+        assert!(!first.finish(None).unwrap());
+        assert!(
+            !first
+                .finish(Some(&DeskError::Transport("late".to_owned())))
+                .unwrap()
+        );
+        assert!(!first.finish(Some(&refused(a.scope()))).unwrap());
+        assert!(a.reconcile(false).unwrap());
+
+        fs::remove_file(&a.path).unwrap();
+        let third = reserve(Some(&a), true).unwrap().unwrap();
+        assert_ne!(third.attempt, second.attempt);
+        assert_ne!(third.attempt, first.attempt);
+        assert!(!second.finish(None).unwrap());
+        assert!(!second.finish(Some(&refused(a.scope()))).unwrap());
+        assert!(third.finish(Some(&refused(a.scope()))).unwrap());
+        assert!(a.reconcile(false).unwrap());
+        assert!(!b.reconcile(false).unwrap());
+        assert!(!a.reconcile(true).unwrap());
+        assert!(!a.reconcile(false).unwrap());
+    }
+
+    #[test]
+    fn setup_recovery_reads_legacy_and_heals_corrupt_records_per_scope() {
+        let fixture = Fixture::new();
+        let a = fixture.open("a");
+        let b = fixture.open("b");
         let d = fixture.open("d");
         fs::create_dir_all(a.path.parent().unwrap()).unwrap();
 
-        let hostile_payloads = [
+        let status = SetupStatusResponse {
+            ready: true,
+            ..Default::default()
+        };
+        let enter = |state: &mut SetupViewState, store| {
+            reconcile_setup_entry(state, &status, &ProviderRegistry::default(), store, false)
+        };
+        for seq in [1u64, MAX_LEGACY_SEQUENCE - 1, MAX_LEGACY_SEQUENCE] {
+            let legacy_rejected = json!({
+                "scope": a.scope(),
+                "sequence": seq,
+                "phase": "Rejected"
+            })
+            .to_string();
+            fs::write(&a.path, legacy_rejected).unwrap();
+            assert!(a.reconcile(false).unwrap());
+            assert_eq!(a.reconcile_outcome(false), ReconcileOutcome::Rejected);
+            let mut state = SetupViewState::default();
+            assert!(enter(&mut state, Some(a.clone())));
+            assert_eq!(state.error_message.as_deref(), Some(RECOVERED));
+            assert!(!enter(&mut state, Some(a.clone())));
+            assert!(!b.reconcile(false).unwrap());
+            assert!(!a.reconcile(true).unwrap());
+            assert!(!a.reconcile(false).unwrap());
+        }
+
+        let legacy_at_max = json!({
+            "scope": a.scope(),
+            "sequence": MAX_LEGACY_SEQUENCE,
+            "phase": "Start"
+        })
+        .to_string();
+        fs::write(&a.path, legacy_at_max).unwrap();
+        assert!(!a.reconcile(false).unwrap());
+        let migrated = reserve(Some(&a), true).unwrap().unwrap();
+        assert!(migrated.finish(Some(&refused(a.scope()))).unwrap());
+        assert!(a.reconcile(false).unwrap());
+
+        let invalid_payloads = [
+            json!({"scope": a.scope(), "sequence": 0, "phase": "Rejected"}).to_string(),
             json!({"scope": a.scope(), "sequence": u64::MAX - 1, "phase": "Future"}).to_string(),
             json!({"scope": a.scope(), "sequence": u64::MAX, "phase": "Future"}).to_string(),
             json!({"scope": a.scope(), "sequence": u64::MAX - 1, "phase": "Start"}).to_string(),
             json!({"scope": a.scope(), "sequence": u64::MAX, "phase": "Rejected"}).to_string(),
-            json!({"scope": a.scope(), "sequence": MAX_SEQUENCE, "phase": "Future"}).to_string(),
             json!({
                 "scope": a.scope(),
-                "sequence": MAX_SEQUENCE - MAX_CORRUPTION_STEP + 1,
+                "sequence": MAX_LEGACY_SEQUENCE,
                 "phase": "Future"
+            })
+            .to_string(),
+            json!({"scope": a.scope(), "attempt": "bad", "phase": "Rejected"}).to_string(),
+            json!({
+                "scope": a.scope(),
+                "attempt": "A".repeat(ATTEMPT_ID_HEX_LEN),
+                "phase": "Rejected"
+            })
+            .to_string(),
+            json!({
+                "scope": a.scope(),
+                "attempt": "a".repeat(ATTEMPT_ID_HEX_LEN),
+                "sequence": 1,
+                "phase": "Rejected"
             })
             .to_string(),
             format!(
@@ -1940,86 +2113,38 @@ mod tests {
             ),
         ];
 
-        for payload in &hostile_payloads {
+        for payload in &invalid_payloads {
             fs::write(&a.path, payload).unwrap();
             assert!(a.reconcile(false).is_err());
             assert_eq!(a.reconcile_outcome(false), ReconcileOutcome::Error);
-            assert!(a.begin(true).is_err());
-            assert!(reserve(Some(&a), true).unwrap().is_none());
-            assert_eq!(fs::read_to_string(&a.path).unwrap(), *payload);
-
-            fs::write(&b.path, "{").unwrap();
-            let healed_b = reserve(Some(&b), true).unwrap().unwrap();
-            assert!(healed_b.finish(Some(&refused(b.scope()))).unwrap());
-            assert!(b.reconcile(false).unwrap());
-            assert!(!b.reconcile(true).unwrap());
+            let healed = reserve(Some(&a), true).unwrap().unwrap();
+            assert!(is_valid_attempt_id(&healed.attempt));
+            assert!(healed.finish(Some(&refused(a.scope()))).unwrap());
+            assert!(a.reconcile(false).unwrap());
+            assert!(!b.reconcile(false).unwrap());
+            assert!(!a.reconcile(true).unwrap());
         }
 
-        let at_valid_limit = json!({
-            "scope": a.scope(),
-            "sequence": MAX_SEQUENCE - 1,
-            "phase": "Cleared"
-        })
-        .to_string();
-        fs::write(&a.path, at_valid_limit).unwrap();
-        let max_attempt = a.begin(true).unwrap();
-        assert_eq!(max_attempt.sequence, MAX_SEQUENCE);
-        assert!(a.begin(true).is_err());
-        assert!(reserve(Some(&a), true).unwrap().is_none());
-        assert!(b.begin(true).unwrap().finish(None).unwrap());
-
-        let at_heal_limit = json!({
-            "scope": c.scope(),
-            "sequence": MAX_SEQUENCE - MAX_CORRUPTION_STEP,
-            "phase": "Future"
-        })
-        .to_string();
-        fs::write(&c.path, at_heal_limit).unwrap();
-        let healed_c = c.begin(true).unwrap();
-        assert!(healed_c.sequence > MAX_SEQUENCE - MAX_CORRUPTION_STEP);
-        assert!(healed_c.sequence <= MAX_SEQUENCE);
-        assert!(healed_c.finish(Some(&refused(c.scope()))).unwrap());
-        assert!(c.reconcile(false).unwrap());
-
         let stale = d.begin(true).unwrap();
+        let stale_json = fs::read_to_string(&d.path).unwrap();
         fs::remove_file(&d.path).unwrap();
         let after_delete = d.begin(true).unwrap();
-        assert!(after_delete.sequence > stale.sequence);
+        assert_ne!(after_delete.attempt, stale.attempt);
         assert!(!stale.finish(Some(&refused(d.scope()))).unwrap());
 
-        let reverted = json!({
-            "scope": d.scope(),
-            "sequence": stale.sequence,
-            "phase": "Start"
-        })
-        .to_string();
-        fs::write(&d.path, reverted).unwrap();
+        fs::write(&d.path, stale_json).unwrap();
         let after_revert = d.begin(true).unwrap();
-        assert!(after_revert.sequence > after_delete.sequence);
+        assert_ne!(after_revert.attempt, stale.attempt);
+        assert_ne!(after_revert.attempt, after_delete.attempt);
+        assert!(!stale.finish(Some(&refused(d.scope()))).unwrap());
         assert!(!after_delete.finish(Some(&refused(d.scope()))).unwrap());
 
         fs::write(&d.path, "{").unwrap();
         let healed_d = d.begin(true).unwrap();
-        assert!(healed_d.sequence > after_revert.sequence);
-
-        let mut tracker = SequenceTracker::with_capacity(3);
-        let key = |tag: &str| ScopeKey {
-            path: fixture.0.join(tag),
-            scope: tag.to_owned(),
-        };
-        let (k1, k2, k3, k4) = (key("1"), key("2"), key("3"), key("4"));
-        tracker.record(k1.clone(), 10);
-        tracker.record(k2.clone(), 20);
-        tracker.record(k3.clone(), 30);
-        assert_eq!(tracker.last(&k1), 10);
-        tracker.record(k4.clone(), 40);
-        assert_eq!(tracker.entries.len(), 3);
-        assert_eq!(tracker.last(&k1), 10);
-        assert_eq!(tracker.last(&k2), 0);
-        assert_eq!(tracker.last(&k3), 30);
-        assert_eq!(tracker.last(&k4), 40);
-        tracker.record(k1.clone(), u64::MAX);
-        assert_eq!(tracker.last(&k1), 10);
+        assert_ne!(healed_d.attempt, after_revert.attempt);
+        assert!(!after_revert.finish(None).unwrap());
+        assert!(healed_d.finish(Some(&refused(d.scope()))).unwrap());
+        assert!(d.reconcile(false).unwrap());
     }
 
     #[test]
