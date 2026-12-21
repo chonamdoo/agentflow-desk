@@ -1046,6 +1046,7 @@ export const enPages = {
   "bots.workflows.predicate.thenNext": "If true, go to",
   "bots.workflows.predicate.elseNext": "If false, go to",
   "bots.workflows.predicate.endWorkflow": "End workflow",
+  "bots.workflows.predicate.selectOp": "Select operator...",
   "bots.workflows.predicate.selectBranchTarget": "Select target...",
   "bots.workflows.predicate.error.stateKeyRequired":
     "Enter a state key with 1 to 128 non-whitespace characters.",
@@ -1056,7 +1057,7 @@ export const enPages = {
   "bots.workflows.predicate.error.numberNotFinite": "Enter a finite number.",
   "bots.workflows.predicate.error.jsonInvalid": "Enter a valid JSON array or object.",
   "bots.workflows.predicate.error.legacyInvalid":
-    "Stored predicate is invalid. Update the expected value explicitly before saving.",
+    "Stored predicate is invalid. Review and update the predicate before saving.",
   "bots.workflows.predicate.error.branchInvalid":
     "Branch targets must point forward within workflow bounds.",
   "bots.workflows.error.E_WORKFLOW_PREDICATE_INVALID": "Workflow predicate definition is invalid.",

@@ -1,6 +1,8 @@
 import {
   PredicateOperatorSchema,
+  WORKFLOW_PREDICATE_ERROR_CODES,
   type WorkflowPredicate,
+  type WorkflowPredicateErrorCode,
   WorkflowPredicateSchema,
 } from "@codeden/contracts/bots";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
@@ -83,7 +85,7 @@ type PredicateValueDraft =
 
 interface PredicateDraft {
   readonly stateKey: string;
-  readonly op: PredicateOp;
+  readonly op: PredicateOp | "";
   readonly expected: PredicateValueDraft;
 }
 
@@ -105,13 +107,20 @@ const PREDICATE_OPERATORS: readonly PredicateOp[] = [
   "non_empty",
 ];
 
-const PREDICATE_ERROR_I18N_KEYS: Readonly<Record<string, MessageKey>> = {
+const PREDICATE_ERROR_CODE_KEY_MAP: Readonly<Record<WorkflowPredicateErrorCode, MessageKey>> = {
   E_WORKFLOW_PREDICATE_INVALID: "bots.workflows.error.E_WORKFLOW_PREDICATE_INVALID",
   E_WORKFLOW_PREDICATE_STATE_MISSING: "bots.workflows.error.E_WORKFLOW_PREDICATE_STATE_MISSING",
   E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER:
     "bots.workflows.error.E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER",
-  E_WORKFLOW_CHECK_FAILED: "bots.workflows.error.E_WORKFLOW_CHECK_FAILED",
 };
+
+const PREDICATE_ERROR_I18N_KEYS: ReadonlyMap<string, MessageKey> = new Map<string, MessageKey>([
+  ...WORKFLOW_PREDICATE_ERROR_CODES.map((code): readonly [string, MessageKey] => [
+    code,
+    PREDICATE_ERROR_CODE_KEY_MAP[code],
+  ]),
+  ["E_WORKFLOW_CHECK_FAILED", "bots.workflows.error.E_WORKFLOW_CHECK_FAILED"],
+]);
 
 let draftSequence = 0;
 
@@ -120,16 +129,39 @@ function nextDraftId(): string {
   return `wf_step_draft_${draftSequence}`;
 }
 
-function isEqualityOp(op: PredicateOp): boolean {
+function isEqualityOp(op: PredicateOp | ""): boolean {
   return op === "equals" || op === "not_equals";
 }
 
-function isNumericOp(op: PredicateOp): boolean {
+function isNumericOp(op: PredicateOp | ""): boolean {
   return op === "gt" || op === "gte" || op === "lt" || op === "lte";
 }
 
-function isUnaryOp(op: PredicateOp): boolean {
+function isUnaryOp(op: PredicateOp | ""): boolean {
   return op === "exists" || op === "non_empty";
+}
+
+function toExpectedDraftFromValue(value: unknown): PredicateValueDraft {
+  if (value === null) {
+    return { type: "null" };
+  }
+  if (typeof value === "boolean") {
+    return { type: "boolean", value };
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return { type: "number", text: String(value) };
+  }
+  if (typeof value === "string") {
+    return { type: "string", text: value };
+  }
+  if (typeof value === "object") {
+    try {
+      return { type: "json", text: JSON.stringify(value) };
+    } catch {
+      return { type: "missing" };
+    }
+  }
+  return { type: "missing" };
 }
 
 function toPredicateDraft(predicate: WorkflowPredicate): PredicateDraft {
@@ -137,20 +169,7 @@ function toPredicateDraft(predicate: WorkflowPredicate): PredicateDraft {
   if (op === "exists" || op === "non_empty") {
     return { stateKey, op, expected: { type: "forbidden" } };
   }
-  const value = predicate.expected;
-  if (value === null) {
-    return { stateKey, op, expected: { type: "null" } };
-  }
-  if (typeof value === "boolean") {
-    return { stateKey, op, expected: { type: "boolean", value } };
-  }
-  if (typeof value === "number") {
-    return { stateKey, op, expected: { type: "number", text: String(value) } };
-  }
-  if (typeof value === "string") {
-    return { stateKey, op, expected: { type: "string", text: value } };
-  }
-  return { stateKey, op, expected: { type: "json", text: JSON.stringify(value) } };
+  return { stateKey, op, expected: toExpectedDraftFromValue(predicate.expected) };
 }
 
 function toStoredStepDraft(
@@ -174,12 +193,17 @@ function toStoredStepDraft(
       : {};
   const stateKey = typeof raw.stateKey === "string" ? raw.stateKey : "";
   const parsedOp = PredicateOperatorSchema.safeParse(raw.op);
-  const op: PredicateOp = parsedOp.success ? parsedOp.data : "equals";
+  const op: PredicateOp | "" = parsedOp.success ? parsedOp.data : "";
+  const hasExpected = Object.hasOwn(raw, "expected");
   const expected: PredicateValueDraft = isUnaryOp(op)
     ? { type: "forbidden" }
     : isNumericOp(op)
-      ? { type: "number", text: "" }
-      : { type: "missing" };
+      ? hasExpected && typeof raw.expected === "number" && Number.isFinite(raw.expected)
+        ? { type: "number", text: String(raw.expected) }
+        : { type: "number", text: "" }
+      : isEqualityOp(op) && hasExpected
+        ? toExpectedDraftFromValue(raw.expected)
+        : { type: "missing" };
   return {
     id: nextDraftId(),
     step,
@@ -199,7 +223,7 @@ function changePredicateOp(draft: PredicateDraft, nextOp: PredicateOp): Predicat
       expected: draft.expected.type === "number" ? draft.expected : { type: "number", text: "" },
     };
   }
-  if (isUnaryOp(draft.op)) {
+  if (isUnaryOp(draft.op) || draft.op === "") {
     return { ...draft, op: nextOp, expected: { type: "missing" } };
   }
   return { ...draft, op: nextOp };
@@ -265,11 +289,15 @@ function buildPredicate(draft: PredicateDraft, t: (key: MessageKey) => string): 
   if (keyLength < 1 || keyLength > 128) {
     throw new Error(t("bots.workflows.predicate.error.stateKeyRequired"));
   }
+  const parsedOp = PredicateOperatorSchema.safeParse(draft.op);
+  if (!parsedOp.success) {
+    throw new Error(t("bots.workflows.predicate.error.legacyInvalid"));
+  }
   const base = {
     stateKey: draft.stateKey,
-    op: draft.op,
+    op: parsedOp.data,
   };
-  if (isUnaryOp(draft.op)) {
+  if (isUnaryOp(parsedOp.data)) {
     return WorkflowPredicateSchema.parse(base);
   }
   return WorkflowPredicateSchema.parse({
@@ -278,21 +306,45 @@ function buildPredicate(draft: PredicateDraft, t: (key: MessageKey) => string): 
   });
 }
 
-function reconcileDecideRuleTargets(drafts: readonly WorkflowStepDraft[]): WorkflowStepDraft[] {
-  const count = drafts.length;
-  return drafts.map((draft, idx) => {
+function reconcileDecideRuleTargets(
+  prevDrafts: readonly WorkflowStepDraft[],
+  nextDrafts: readonly WorkflowStepDraft[],
+): WorkflowStepDraft[] {
+  const prevIndexById = new Map<string, number>();
+  prevDrafts.forEach((draft, idx) => {
+    prevIndexById.set(draft.id, idx);
+  });
+  const nextIndexById = new Map<string, number>();
+  nextDrafts.forEach((draft, idx) => {
+    nextIndexById.set(draft.id, idx);
+  });
+
+  return nextDrafts.map((draft, nextIdx) => {
     if (draft.step.kind !== "decide_rule") return draft;
-    const minTarget = idx + 1;
-    const rawThen = Number(draft.step.thenNextIndex);
-    const rawElse = Number(draft.step.elseNextIndex);
-    const nextThen =
-      Number.isInteger(rawThen) && rawThen >= minTarget && rawThen <= count
-        ? rawThen
-        : Math.min(count, Math.max(minTarget, Number.isInteger(rawThen) ? rawThen : minTarget));
-    const nextElse =
-      Number.isInteger(rawElse) && rawElse >= minTarget && rawElse <= count
-        ? rawElse
-        : Math.min(count, Math.max(minTarget, Number.isInteger(rawElse) ? rawElse : minTarget));
+    const prevIdx = prevIndexById.get(draft.id);
+    if (prevIdx === undefined) return draft;
+
+    const remapTarget = (rawTarget: unknown): number | undefined => {
+      if (typeof rawTarget !== "number" || !Number.isInteger(rawTarget)) {
+        return undefined;
+      }
+      if (rawTarget <= prevIdx || rawTarget > prevDrafts.length) {
+        return undefined;
+      }
+      if (rawTarget === prevDrafts.length) {
+        return nextDrafts.length;
+      }
+      const targetDraft = prevDrafts[rawTarget];
+      if (!targetDraft) return undefined;
+      const mappedIdx = nextIndexById.get(targetDraft.id);
+      if (mappedIdx === undefined || mappedIdx <= nextIdx) {
+        return undefined;
+      }
+      return mappedIdx;
+    };
+
+    const nextThen = remapTarget(draft.step.thenNextIndex);
+    const nextElse = remapTarget(draft.step.elseNextIndex);
     if (nextThen === draft.step.thenNextIndex && nextElse === draft.step.elseNextIndex) {
       return draft;
     }
@@ -303,7 +355,6 @@ function reconcileDecideRuleTargets(drafts: readonly WorkflowStepDraft[]): Workf
         thenNextIndex: nextThen,
         elseNextIndex: nextElse,
       },
-      predicateError: undefined,
     };
   });
 }
@@ -895,12 +946,17 @@ function SingleBotWorkflowBuilder({
       if (!item) return prev;
       copy.splice(index, 1);
       copy.splice(nextIdx, 0, item);
-      return reconcileDecideRuleTargets(copy);
+      return reconcileDecideRuleTargets(prev, copy);
     });
   };
 
   const removeStep = (index: number) => {
-    setStepsDraft((prev) => reconcileDecideRuleTargets(prev.filter((_, i) => i !== index)));
+    setStepsDraft((prev) =>
+      reconcileDecideRuleTargets(
+        prev,
+        prev.filter((_, i) => i !== index),
+      ),
+    );
   };
 
   const updateStepField = (index: number, key: string, value: string | number) => {
@@ -1172,13 +1228,17 @@ function SingleBotWorkflowBuilder({
                           <select
                             data-testid="workflow-predicate-op"
                             value={predicateDraft.op}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              if (!e.target.value) return;
                               updatePredicateDraft(idx, (prev) =>
                                 changePredicateOp(prev, e.target.value as PredicateOp),
-                              )
-                            }
+                              );
+                            }}
                             className={`${AF_INPUT_CLASS} font-mono`}
                           >
+                            {predicateDraft.op === "" ? (
+                              <option value="">{t("bots.workflows.predicate.selectOp")}</option>
+                            ) : null}
                             {PREDICATE_OPERATORS.map((op) => (
                               <option key={op} value={op}>
                                 {op}
@@ -1187,7 +1247,7 @@ function SingleBotWorkflowBuilder({
                           </select>
                         </label>
                       </div>
-                      {!isUnaryOp(predicateDraft.op) ? (
+                      {predicateDraft.op !== "" && !isUnaryOp(predicateDraft.op) ? (
                         <div className="grid grid-cols-2 gap-1.5">
                           <label className="flex flex-col gap-0.5">
                             <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
@@ -1623,7 +1683,7 @@ function SingleBotWorkflowBuilder({
               s.status === "failed" && typeof output?.errorCode === "string"
                 ? output.errorCode
                 : null;
-            const i18nErrorKey = errorCode ? PREDICATE_ERROR_I18N_KEYS[errorCode] : undefined;
+            const i18nErrorKey = errorCode ? PREDICATE_ERROR_I18N_KEYS.get(errorCode) : undefined;
             const failureMessage = i18nErrorKey
               ? t(i18nErrorKey)
               : typeof output?.message === "string"

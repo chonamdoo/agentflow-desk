@@ -1042,6 +1042,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.workflows.predicate.thenNext": "참이면 이동",
   "bots.workflows.predicate.elseNext": "거짓이면 이동",
   "bots.workflows.predicate.endWorkflow": "워크플로우 종료",
+  "bots.workflows.predicate.selectOp": "연산자 선택...",
   "bots.workflows.predicate.selectBranchTarget": "이동 대상 선택...",
   "bots.workflows.predicate.error.stateKeyRequired": "상태 키를 공백 제외 1~128자로 입력해 주세요.",
   "bots.workflows.predicate.error.expectedRequired": "비교할 값을 선택해 주세요.",
@@ -1050,7 +1051,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.workflows.predicate.error.numberNotFinite": "유한한 숫자를 입력해 주세요.",
   "bots.workflows.predicate.error.jsonInvalid": "올바른 JSON 배열이나 객체를 입력해 주세요.",
   "bots.workflows.predicate.error.legacyInvalid":
-    "저장된 조건식이 올바르지 않습니다. 값을 직접 수정한 뒤 저장해 주세요.",
+    "저장된 조건식이 올바르지 않습니다. 조건식을 직접 수정한 뒤 저장해 주세요.",
   "bots.workflows.predicate.error.branchInvalid": "분기 대상은 현재 단계보다 뒤의 단계여야 합니다.",
   "bots.workflows.error.E_WORKFLOW_PREDICATE_INVALID":
     "조건식 정의가 올바르지 않아 평가를 중단했습니다.",

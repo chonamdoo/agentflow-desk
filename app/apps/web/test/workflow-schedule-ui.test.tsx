@@ -989,7 +989,7 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     await waitFor(() => expect(writeRequests).toBe(1));
   });
 
-  it("reconciles decide_rule branch targets on move/remove and lets out-of-range stored targets recover cleanly (#2335)", async () => {
+  it("remaps decide_rule branch targets by step id on reorder and requires explicit re-selection on delete, invalid move, or out-of-range targets (#2335)", async () => {
     const savedBodies: Array<Record<string, unknown>> = [];
     const storedDef = {
       workflowId: "wf_branch_recover",
@@ -1011,14 +1011,21 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
             stepName: "gate_1",
             predicate: { stateKey: "ready", op: "equals", expected: true },
             thenNextIndex: 0,
-            elseNextIndex: 0,
+            elseNextIndex: 2,
           },
           {
             kind: "ask_owner",
-            stepName: "ask_2",
-            question: "Proceed?",
+            stepName: "step_b",
+            question: "Step B?",
             inputStateKeys: [],
-            outputKey: "ans",
+            outputKey: "ans_b",
+          },
+          {
+            kind: "ask_owner",
+            stepName: "step_c",
+            question: "Step C?",
+            inputStateKeys: [],
+            outputKey: "ans_c",
           },
         ],
       },
@@ -1046,43 +1053,49 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     await screen.findByTestId("workflow-card-wf_branch_recover");
     fireEvent.click(screen.getByRole("button", { name: "편집" }));
 
-    const initialStep0 = screen.getByTestId("workflow-step-0");
-    expect(
-      (within(initialStep0).getByTestId("workflow-then-next") as HTMLSelectElement).value,
-    ).toBe("");
-    expect(
-      (within(initialStep0).getByTestId("workflow-else-next") as HTMLSelectElement).value,
-    ).toBe("");
+    const step0 = screen.getByTestId("workflow-step-0");
+    expect((within(step0).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe("");
+    expect((within(step0).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe("2");
+
+    fireEvent.click(
+      within(screen.getByTestId("workflow-step-2")).getByRole("button", { name: "위" }),
+    );
+    expect((within(step0).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe("");
+    expect((within(step0).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe("1");
+
     fireEvent.click(screen.getByTestId("workflow-save-btn"));
-    expect(within(initialStep0).getByTestId("workflow-predicate-error")).toBeTruthy();
+    expect(within(step0).getByTestId("workflow-predicate-error")).toBeTruthy();
     expect(savedBodies).toHaveLength(0);
 
-    fireEvent.change(within(initialStep0).getByTestId("workflow-then-next"), {
-      target: { value: "1" },
-    });
-    fireEvent.change(within(initialStep0).getByTestId("workflow-else-next"), {
+    fireEvent.change(within(step0).getByTestId("workflow-then-next"), {
       target: { value: "2" },
     });
 
-    fireEvent.click(within(initialStep0).getByRole("button", { name: "아래" }));
-    const movedStep1 = screen.getByTestId("workflow-step-1");
-    expect((within(movedStep1).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe(
-      "2",
+    fireEvent.click(
+      within(screen.getByTestId("workflow-step-1")).getByRole("button", { name: "제거" }),
     );
-    expect((within(movedStep1).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe(
-      "2",
+    expect((within(step0).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe("1");
+    expect((within(step0).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe("");
+
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    expect(within(step0).getByTestId("workflow-predicate-error")).toBeTruthy();
+    expect(savedBodies).toHaveLength(0);
+
+    fireEvent.click(within(step0).getByRole("button", { name: "아래" }));
+    const movedGate = screen.getByTestId("workflow-step-1");
+    expect((within(movedGate).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe(
+      "",
+    );
+    expect((within(movedGate).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe(
+      "",
     );
 
-    fireEvent.click(
-      within(screen.getByTestId("workflow-step-0")).getByRole("button", { name: "제거" }),
-    );
-    const soleStep0 = screen.getByTestId("workflow-step-0");
-    expect((within(soleStep0).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe(
-      "1",
-    );
-    expect((within(soleStep0).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe(
-      "1",
-    );
+    fireEvent.change(within(movedGate).getByTestId("workflow-then-next"), {
+      target: { value: "2" },
+    });
+    fireEvent.change(within(movedGate).getByTestId("workflow-else-next"), {
+      target: { value: "2" },
+    });
 
     fireEvent.click(screen.getByTestId("workflow-save-btn"));
     await waitFor(() => expect(savedBodies).toHaveLength(1));
@@ -1090,7 +1103,7 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       thenNextIndex?: number;
       elseNextIndex?: number;
     }>;
-    expect(savedSteps[0]?.thenNextIndex).toBe(1);
-    expect(savedSteps[0]?.elseNextIndex).toBe(1);
+    expect(savedSteps[1]?.thenNextIndex).toBe(2);
+    expect(savedSteps[1]?.elseNextIndex).toBe(2);
   });
 });
