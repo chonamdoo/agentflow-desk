@@ -147,4 +147,30 @@ describe("capability contract", () => {
         .success,
     ).toBe(false);
   });
+
+  it("handles af.incident_publish membership and state transitions", async () => {
+    const id = "af.incident_publish" as const;
+    const { CapabilityId } = await import("../src/capabilities");
+    expect(CapabilityId.parse(id)).toBe(id);
+    expect(CapabilityId.options).toContain(id);
+    const closed = { state: "unavailable", reason: "not_built" };
+    const missing = Capabilities.parse({ schema: 1, items: {} });
+    expect(capabilityState(missing, id)).toEqual(closed);
+    expect(capabilityState(undefined, id)).toEqual(closed);
+    const disabled = Capabilities.parse({
+      schema: 1,
+      items: { "af.incident_publish": { state: "unavailable", reason: "disabled" } },
+    });
+    expect(capabilityState(disabled, id)).toEqual({ state: "unavailable", reason: "disabled" });
+    const available = Capabilities.parse({
+      schema: 1,
+      items: { "af.incident_publish": { state: "available" } },
+    });
+    expect(capabilityState(available, id)).toEqual({ state: "available" });
+    const future = Capabilities.parse({
+      schema: 2,
+      items: { "af.incident_publish": { state: "available" } },
+    });
+    expect(capabilityState(future, id)).toEqual(closed);
+  });
 });

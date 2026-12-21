@@ -66,6 +66,7 @@ const EXPECTED_IDS: &[&str] = &[
     "qa.ios_simulator_input",
     "oncall.repro",
     "af.gc_run",
+    "af.incident_publish",
     "providers.agy_read_only",
     "bots.workflow_handoff_steps",
     "bots.workflow_triggers_skills",
@@ -975,6 +976,22 @@ async fn t7_automations_power_gate_endpoint_reports_platform_probe_and_fake_stat
     let (status, unauth) = request(h.port(), None, "GET", "/api/automations/power-gate").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth}");
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn af_incident_publish_is_announced_without_intercepting_routes() {
+    let h = Harness::start("incident-publish").await;
+    let items = h.snapshot_items().await;
+    assert_eq!(
+        items["af.incident_publish"],
+        json!({ "state": "unavailable", "reason": "disabled" }),
+        "af.incident_publish"
+    );
+    let row = rows()
+        .find(|row| row.capability == Capability::AfIncidentPublish)
+        .expect("af.incident_publish row");
+    assert!(row.routes.is_empty());
     h.shutdown().await;
 }
 

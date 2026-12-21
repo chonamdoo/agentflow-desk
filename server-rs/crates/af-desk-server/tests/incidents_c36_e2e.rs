@@ -503,3 +503,159 @@ async fn c36_repro_to_reopen_chain_and_null_track_guards_hold_over_real_http() {
 
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn af_incident_publish_unavailable_and_501_contract_hold_over_real_http() {
+    let srv = IncidentServer::start("publish-unavailable").await;
+
+    let (st, snapshot) = srv
+        .send(Method::GET, "/api/snapshot", Some(OWNER_TOKEN), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "GET /api/snapshot failed");
+    assert_eq!(snapshot["capabilities"]["schema"], 1);
+    assert_eq!(
+        snapshot["capabilities"]["items"]["af.incident_publish"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+
+    let (st, reported) = srv
+        .send(
+            Method::POST,
+            "/api/af/incidents/report",
+            Some(OWNER_TOKEN),
+            Some(&json!({
+                "title": "Publish unavailable capability contract",
+                "summary": "Verify af.incident_publish stays unavailable and publish returns 501",
+                "reproKey": "c36:publish-unsupported-e2e",
+                "failedSha": "39579b3c2"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "report failed: {reported}");
+    let draft_id = reported["id"].as_str().expect("draft id").to_string();
+
+    let (st, cfg) = srv
+        .send(
+            Method::POST,
+            "/api/af/incidents/publish-config",
+            Some(OWNER_TOKEN),
+            Some(&json!({
+                "draftId": draft_id,
+                "targetRepo": "chonamdoo/agentflow-desk",
+                "writerId": "desk-local-writer",
+                "enable": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "publish-config failed: {cfg}");
+
+    let (st, approved) = srv
+        .send(
+            Method::POST,
+            "/api/af/incidents/approve",
+            Some(OWNER_TOKEN),
+            Some(&json!({
+                "draftId": draft_id,
+                "targetRepo": "chonamdoo/agentflow-desk",
+                "action": "create"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "approve failed: {approved}");
+    let approval_id = approved["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+    assert_eq!(approved["approval_id"], approval_id);
+    assert_eq!(approved["action"], "create");
+    assert_eq!(approved["used"], false);
+
+    let (st, overview_before) = srv
+        .send(Method::GET, "/api/af/incidents", Some(OWNER_TOKEN), None)
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "GET /api/af/incidents failed: {overview_before}"
+    );
+    assert_eq!(overview_before["publishSupported"], false);
+    assert!(
+        overview_before["drafts"]
+            .as_array()
+            .expect("drafts")
+            .iter()
+            .any(|draft| draft["id"] == draft_id)
+    );
+    assert_eq!(
+        overview_before["approvals"][&draft_id]["approval_id"],
+        approval_id
+    );
+    assert_eq!(overview_before["approvals"][&draft_id]["action"], "create");
+    assert_eq!(overview_before["approvals"][&draft_id]["used"], false);
+    assert!(
+        overview_before["dispatchLedger"]["records"]
+            .as_array()
+            .expect("dispatch records")
+            .is_empty()
+    );
+    assert_eq!(
+        overview_before["dispatchLedger"]["delivery_keys"],
+        json!({})
+    );
+    assert_eq!(
+        overview_before["dispatchLedger"]["total_external_requests_sent"],
+        0
+    );
+
+    let publish_payload = json!({
+        "draftId": draft_id,
+        "targetRepo": "chonamdoo/agentflow-desk",
+        "action": "create",
+        "approvalId": approval_id,
+        "webhookDeliveryId": "wh-c36-publish-unsupported-once",
+        "offline": false
+    });
+
+    for attempt in 1..=2 {
+        let (st, published) = srv
+            .send(
+                Method::POST,
+                "/api/af/incidents/publish",
+                Some(OWNER_TOKEN),
+                Some(&publish_payload),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_IMPLEMENTED,
+            "publish attempt {attempt} must return 501: {published}"
+        );
+        assert_eq!(published["error"]["code"], "publish_unsupported");
+        assert_eq!(published["outcome"], "unsupported");
+        assert_eq!(published["realWorkCreated"], false);
+        assert_eq!(published["sideEffectCount"], 0);
+        assert_eq!(published["external_requests_sent"], 0);
+        assert!(published.get("duplicate").is_none());
+
+        let (st, overview_after) = srv
+            .send(Method::GET, "/api/af/incidents", Some(OWNER_TOKEN), None)
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "GET /api/af/incidents after publish attempt {attempt} failed: {overview_after}"
+        );
+        assert_eq!(overview_after["publishSupported"], false);
+        assert_eq!(overview_after["drafts"], overview_before["drafts"]);
+        assert_eq!(
+            overview_after["approvals"][&draft_id],
+            overview_before["approvals"][&draft_id]
+        );
+        assert_eq!(
+            overview_after["dispatchLedger"],
+            overview_before["dispatchLedger"]
+        );
+    }
+
+    srv.stop().await;
+}

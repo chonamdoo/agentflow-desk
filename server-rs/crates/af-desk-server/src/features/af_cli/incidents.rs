@@ -1342,6 +1342,13 @@ fn upsert_incident_list_entry(incidents: &mut Vec<Value>, id: &str, record: &Val
     }
 }
 
+fn incident_publish_supported() -> bool {
+    matches!(
+        crate::capability::misc::AF_INCIDENT_PUBLISH_STATE,
+        crate::capability::State::Available
+    )
+}
+
 fn normalize_incidents_store(mut val: Value) -> Value {
     let Some(obj) = val.as_object_mut() else {
         return empty_incidents_store();
@@ -1373,7 +1380,10 @@ fn normalize_incidents_store(mut val: Value) -> Value {
     if !obj.get("signalsLedger").is_some_and(Value::is_object) {
         obj.insert("signalsLedger".to_string(), json!({}));
     }
-    obj.insert("publishSupported".to_string(), json!(false));
+    obj.insert(
+        "publishSupported".to_string(),
+        json!(incident_publish_supported()),
+    );
     let draft_entries: Vec<(String, Value)> = obj
         .get("drafts")
         .and_then(Value::as_object)
@@ -1401,7 +1411,7 @@ fn empty_incidents_store() -> Value {
         "publishConfig": IncidentPublishConfig::default(),
         "dispatchLedger": IncidentDispatchLedger::default(),
         "signalsLedger": {},
-        "publishSupported": false,
+        "publishSupported": incident_publish_supported(),
     })
 }
 
@@ -1555,7 +1565,7 @@ fn build_incidents_overview_from_store(store: &Value) -> Value {
         "privateDrafts": private_drafts,
         "unobserved": [],
         "envOnly": [],
-        "publishSupported": false,
+        "publishSupported": incident_publish_supported(),
         "publishConfig": publish_config,
         "dispatchLedger": dispatch_ledger,
         "approvals": approvals_by_draft,
@@ -5775,9 +5785,22 @@ mod tests {
             assert_eq!(offline_resp["state"]["failed"], "offline");
         }
 
+        let (st, snapshot) =
+            send_request(port, "GET", "/api/snapshot", Some(TEST_TOKEN), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(snapshot["capabilities"]["schema"], 1);
+        assert_eq!(
+            snapshot["capabilities"]["items"]["af.incident_publish"],
+            json!({
+                "state": "unavailable",
+                "reason": "disabled"
+            })
+        );
+
         let (st, store_before_online) =
             send_request(port, "GET", "/api/af/incidents", Some(TEST_TOKEN), None).await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(store_before_online["publishSupported"], false);
         assert_eq!(
             store_before_online["dispatchLedger"]["total_external_requests_sent"],
             0
@@ -5789,7 +5812,15 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(
+            store_before_online["approvals"][&draft_id]["approval_id"],
+            approval_id
+        );
         assert_eq!(store_before_online["approvals"][&draft_id]["used"], false);
+        assert_eq!(
+            store_before_online["approvalsById"][&approval_id]["approval_id"],
+            approval_id
+        );
 
         let (st, online_pub) = send_request(
             port,
@@ -5809,10 +5840,21 @@ mod tests {
         assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(online_pub["error"]["code"], "publish_unsupported");
         assert_eq!(online_pub["external_requests_sent"], 0);
+        assert_eq!(online_pub["sideEffectCount"], 0);
+        assert_eq!(online_pub["realWorkCreated"], false);
         let (st, after_retry) =
             send_request(port, "GET", "/api/af/incidents", Some(TEST_TOKEN), None).await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(after_retry["publishSupported"], false);
         assert_eq!(after_retry["approvals"][&draft_id]["used"], false);
+        assert_eq!(
+            after_retry["approvals"][&draft_id],
+            store_before_online["approvals"][&draft_id]
+        );
+        assert_eq!(
+            after_retry["approvalsById"][&approval_id],
+            store_before_online["approvalsById"][&approval_id]
+        );
         assert_eq!(
             after_retry["dispatchLedger"],
             store_before_online["dispatchLedger"]
