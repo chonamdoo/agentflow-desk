@@ -3928,8 +3928,10 @@
     min-width: var(--composer-control);
   }
 
-  .message-tools .message-options:not(.message-role-options) button[data-composer-picker="model"] {
-    flex-basis: min(100%, calc(3 * var(--composer-control)));
+  @container writing (width > 556px) {
+    .message-tools .message-options:not(.message-role-options) button[data-composer-picker="model"] {
+      flex-basis: min(100%, calc(3 * var(--composer-control)));
+    }
   }
 
   .message-role-options {
@@ -3989,23 +3991,20 @@
     height: var(--sz-icon-lg);
   }
 
-  @container writing (width <= 380px) {
-    .message-tools.message-responsive,
-    .message-tools,
-    .message-role-options,
-    .message-send {
-      gap: var(--border-hairline);
-    }
-
-    .message-tools button[data-composer-picker="context"] span {
-      display: none;
-    }
-  }
-
   .message-settings,
-  .message-voice,
   .message-actions {
     display: contents;
+  }
+
+  .message-voice {
+    display: flex;
+    align-items: center;
+    gap: inherit;
+    flex-shrink: 0;
+  }
+
+  .message-voice:empty {
+    display: none;
   }
 
   @container writing (width <= 556px) {
@@ -4014,8 +4013,27 @@
       gap: var(--s1u);
     }
 
-    .message-responsive .message-options:not(.message-role-options),
+    .message-responsive:not([data-expanded="true"]) .message-options:not(.message-role-options) {
+      flex-wrap: nowrap;
+      justify-content: flex-end;
+    }
+
     .message-responsive .message-send {
+      flex-wrap: nowrap;
+      flex-shrink: 0;
+      gap: var(--s1u);
+    }
+
+    .message-responsive:not([data-expanded="true"]):has(
+        > button[data-composer-picker="model"]:not([hidden]),
+        > .message-options:not([hidden])
+      )
+      .message-send {
+      margin-left: 0;
+    }
+
+    .message-responsive[data-expanded="true"] .message-options:not(.message-role-options),
+    .message-responsive[data-expanded="true"] .message-send {
       display: contents;
     }
 
@@ -4024,12 +4042,37 @@
     }
 
     .message-responsive > button[data-composer-picker="model"],
-    .message-responsive
-      .message-options:not(.message-role-options)
-      button[data-composer-picker="model"] {
-      flex: 1 1 0;
-      justify-content: flex-start;
-      margin-right: auto;
+    .message-responsive .message-options button[data-composer-picker="model"] {
+      flex: 0 1 auto;
+      justify-content: flex-end;
+      margin-left: auto;
+      margin-right: 0;
+    }
+
+    .message-responsive[data-expanded="true"]:not(
+        :has(
+          > button[data-composer-picker="model"]:not([hidden]),
+          > .message-options:not(.message-role-options)
+            > button[data-composer-picker="model"]:not([hidden]),
+          > .message-role-options:not([hidden])
+        )
+      ) {
+      & > .message-voice:not(:empty):not([hidden]),
+      & > .message-send > .message-voice:not(:empty):not([hidden]) {
+        margin-left: auto;
+      }
+
+      &:not(
+          :has(
+            > .message-voice:not(:empty):not([hidden]),
+            > .message-send > .message-voice:not(:empty):not([hidden])
+          )
+        ) {
+        & > :is([data-composer-submit], [data-composer-stop]),
+        & > .message-send > :is([data-composer-submit], [data-composer-stop]) {
+          margin-left: auto;
+        }
+      }
     }
 
     .message-responsive [data-model-meta] {
@@ -4038,7 +4081,6 @@
 
     .message-responsive button[data-composer-picker="context"],
     .message-responsive .message-settings,
-    .message-responsive .message-voice[data-active="false"],
     .message-responsive .message-actions {
       display: none;
       order: 1;
@@ -4050,7 +4092,6 @@
 
     .message-responsive[data-expanded="true"] button[data-composer-picker="context"],
     .message-responsive[data-expanded="true"] .message-settings:not(:empty),
-    .message-responsive[data-expanded="true"] .message-voice[data-active="false"],
     .message-responsive[data-expanded="true"] .message-actions {
       display: flex;
       flex-wrap: wrap;
@@ -4058,15 +4099,24 @@
       gap: var(--s1u);
     }
 
-    .message-responsive [data-composer-submit],
-    .message-responsive .message-send > button {
-      margin-left: auto;
-    }
-
     @media (prefers-reduced-motion: no-preference) {
       .message-responsive[data-expanded="true"] .message-settings {
         animation: composer-reveal var(--dur-2) var(--e-out);
       }
+    }
+  }
+
+  @container writing (width <= 380px) {
+    .message-tools.message-responsive,
+    .message-tools,
+    .message-role-options,
+    .message-send,
+    .message-responsive .message-send {
+      gap: var(--border-hairline);
+    }
+
+    .message-tools button[data-composer-picker="context"] span {
+      display: none;
     }
   }
 
@@ -4082,9 +4132,12 @@
   }
 
   @container role-model (width < 155px) {
-    .message-tools button[data-composer-picker="model"] {
+    .message-tools button[data-composer-picker="model"],
+    .message-tools .message-options button[data-composer-picker="model"] {
+      flex: none;
       padding: 0;
       width: var(--composer-control);
+      justify-content: center;
     }
 
     .message-tools button[data-composer-picker="model"] > :not(.model-compact-icon) {
@@ -4092,6 +4145,36 @@
     }
 
     .message-tools button[data-composer-picker="model"] .model-compact-icon {
+      display: block;
+      width: var(--sz-icon-lg);
+      height: var(--sz-icon-lg);
+    }
+  }
+
+  @container writing (width < 320px) {
+    .message-responsive > button[data-composer-picker="model"],
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"] {
+      flex: none;
+      padding: 0;
+      width: var(--composer-control);
+      justify-content: center;
+    }
+
+    .message-responsive > button[data-composer-picker="model"] > :not(.model-compact-icon),
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"]
+      > :not(.model-compact-icon) {
+      display: none;
+    }
+
+    .message-responsive > button[data-composer-picker="model"] .model-compact-icon,
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"]
+      .model-compact-icon {
       display: block;
       width: var(--sz-icon-lg);
       height: var(--sz-icon-lg);
