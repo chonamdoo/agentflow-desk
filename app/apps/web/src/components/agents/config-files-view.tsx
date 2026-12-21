@@ -5,13 +5,14 @@ import {
   AgentConfigProvider,
   isUnifiedInstructionsFile,
 } from "@codeden/contracts";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FilePlus2, FileText, FolderOpen, Plus } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { FilePlus2, FileText, FolderOpen, Plus, RefreshCw } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { EmptyState, ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
+import type { AgentConfigSyncCliResponse } from "@/lib/api/feature-apis";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
@@ -78,8 +79,30 @@ export function ConfigFilesView({
   onFilesChanged?: () => void;
 }) {
   const files = useAgentConfigFiles(projectId);
+  const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
+  const [syncConfirmOpen, setSyncConfirmOpen] = useState(false);
+  const [syncResult, setSyncResult] = useState<AgentConfigSyncCliResponse | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const syncCliMutation = useMutation({
+    mutationFn: () => client.agentConfig.syncCli({}),
+    onSuccess: (res) => {
+      setSyncResult(res);
+      setSyncError(null);
+      setSyncConfirmOpen(false);
+      void files.refetch();
+      onFilesChanged?.();
+    },
+    onError: (err) => {
+      setSyncResult(null);
+      if (err instanceof ApiRequestError && err.code === "instructions_not_found") {
+        setSyncError(t("agents.syncCliEmpty"));
+      } else {
+        setSyncError(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
   const changed = () => {
     void files.refetch();
     onFilesChanged?.();
@@ -144,6 +167,74 @@ export function ConfigFilesView({
             <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
               <Plus /> New {create === "skill" ? "skill" : "subagent"}
             </Button>
+          </div>
+        )}
+        {!phone && kinds.includes("memory") && (
+          <div
+            data-testid="agent-config-sync-cli-bar"
+            className="space-y-2 border-b border-line px-3.5 py-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="caps text-3xs font-bold text-fg4">{t("agents.syncCli")}</span>
+              {syncConfirmOpen ? (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid="agent-config-sync-cli-confirm-btn"
+                    disabled={syncCliMutation.isPending}
+                    onClick={() => syncCliMutation.mutate()}
+                  >
+                    <RefreshCw className="size-3.5" /> {t("agents.syncCli")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSyncConfirmOpen(false)}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="agent-config-sync-cli-btn"
+                  disabled={syncCliMutation.isPending}
+                  onClick={() => {
+                    setSyncError(null);
+                    setSyncConfirmOpen(true);
+                  }}
+                >
+                  <RefreshCw className="size-3.5" /> {t("agents.syncCli")}
+                </Button>
+              )}
+            </div>
+            {syncConfirmOpen && <p className="text-3xs text-fg3">{t("agents.syncCliConfirm")}</p>}
+            {syncError && (
+              <p
+                role="alert"
+                data-testid="agent-config-sync-cli-error"
+                className="text-3xs text-[var(--failed)]"
+              >
+                {syncError}
+              </p>
+            )}
+            {syncResult && (
+              <ul
+                data-testid="agent-config-sync-cli-outcomes"
+                className="space-y-1 font-mono text-3xs text-fg3"
+              >
+                {syncResult.outcomes.map((o) => (
+                  <li key={`${o.root}:${o.path}`}>
+                    {o.path}: {o.status}
+                    {o.reason ? ` (${o.reason})` : ""}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
         <div className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin">

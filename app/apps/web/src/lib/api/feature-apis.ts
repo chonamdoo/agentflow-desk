@@ -165,6 +165,24 @@ export interface AgentConfigApi {
   listSkills(projectId: string | null): Promise<AgentSkillListResponse>;
   /** What a session's provider loads from its working directory. */
   loaded(sessionId: string): Promise<LoadedAgentConfig>;
+  syncCli(req?: AgentConfigSyncCliRequest): Promise<AgentConfigSyncCliResponse>;
+}
+
+export interface AgentConfigSyncCliRequest {
+  readonly targets?: string[] | null;
+}
+
+export interface AgentConfigSyncCliOutcome {
+  readonly root: string;
+  readonly path: string;
+  readonly status: string;
+  readonly reason?: string;
+  readonly backupPath?: string;
+}
+
+export interface AgentConfigSyncCliResponse {
+  readonly ok: boolean;
+  readonly outcomes: AgentConfigSyncCliOutcome[];
 }
 
 export interface ImagesApi {

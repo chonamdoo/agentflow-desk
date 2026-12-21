@@ -1,0 +1,463 @@
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BotDashboardPanel } from "@/components/bots/bot-dashboard-panel";
+import { BotMemoryPanel } from "@/components/bots/bot-memory-panel";
+import {
+  deleteBotDashboardResource,
+  proposeBotMemoryNote,
+} from "@/components/bots/dashboard-memory-api";
+import { createMockClient } from "@/lib/api/mock";
+import { renderWithClient } from "./utils";
+
+function jsonResp(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function makeEmptyDashboard(botId = "bot-1") {
+  return {
+    botId,
+    state: "empty" as const,
+    goal: "",
+    milestones: [],
+    preview: null,
+    confirmed: null,
+    confirmedVersion: 0,
+    metrics: [],
+    decisionItems: [],
+    pendingApprovalsCount: 0,
+    staleAfterSec: 3600,
+    lastDataUpdatedAt: null,
+    freshness: "unknown" as const,
+    stale: false,
+    starterQuestions: [
+      {
+        questionId: "q-1",
+        label: "Daily summary",
+        prompt: "Summarize today's progress",
+        autoSend: false as const,
+      },
+    ],
+    codingComplete: false as const,
+    completionTruth: "bot_milestone" as const,
+  };
+}
+
+function makeNote(overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    botId: "bot-1",
+    noteId: "note-1",
+    rev: 1,
+    title: "Release checklist",
+    body: "Verify migrations before deploy",
+    bodySha256: "a".repeat(64),
+    provenance: "owner",
+    status: "active",
+    sourceRunId: null,
+    sourceTaint: 0,
+    sourceRef: null,
+    scopeRef: null,
+    pinned: true,
+    priority: 1,
+    expiresAt: null,
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000,
+    expiryNoticeEmitted: false,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("BotDashboardPanel and dashboard API", () => {
+  it("wires preview, confirm, metrics (null vs 0), decisions, starter-draft, diagnostics, delete, restore, and revoke", async () => {
+    let state: Record<string, unknown> = makeEmptyDashboard("bot-1");
+    const calls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      calls.push(`${method} ${url.pathname}`);
+
+      if (method === "GET" && url.pathname === "/api/bots/bot-1/dashboard") {
+        if (state.revoked === true) {
+          return jsonResp({ error: { code: "dashboard_revoked", message: "Revoked" } }, 410);
+        }
+        return jsonResp(state);
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/starter-draft") {
+        return jsonResp({
+          draft: "Existing\nSummarize today's progress",
+          mode: "append",
+          preservedExistingDraft: true,
+          autoSend: false,
+          sent: false,
+          runCreated: false,
+          sideEffects: 0,
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/preview") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          goal: string;
+          milestones: Array<{ title: string; status?: string }>;
+        };
+        const preview = {
+          goal: body.goal,
+          milestones: body.milestones.map((m, idx) => ({
+            milestoneId: `ms-${idx + 1}`,
+            title: m.title,
+            status: m.status ?? "planned",
+            evidenceLinks: [],
+            codingComplete: false,
+            completionTruth: "bot_milestone",
+          })),
+          widgets: [],
+          staleAfterSec: 3600,
+          starterQuestions: [],
+          previewSha256: "b".repeat(64),
+          generatedAt: 1700000001000,
+          previewOnly: true,
+          confirmed: false,
+          countsAsApproval: false,
+        };
+        state = {
+          ...state,
+          state: "preview",
+          goal: body.goal,
+          milestones: preview.milestones,
+          preview,
+        };
+        return jsonResp({
+          botId: "bot-1",
+          preview,
+          confirmedVersion: 0,
+          requiresExplicitConfirm: true,
+          runCreated: false,
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/confirm") {
+        const currentPreview = state.preview as Record<string, unknown>;
+        const confirmed = {
+          goal: currentPreview.goal,
+          milestones: currentPreview.milestones,
+          widgets: [],
+          staleAfterSec: 3600,
+          starterQuestions: [],
+          layoutSha256: "c".repeat(64),
+          version: 1,
+          confirmedAt: 1700000002000,
+          confirmedBy: "desktop_owner:local-human",
+          requestId: "req-1",
+          codingComplete: false,
+          completionTruth: "bot_milestone",
+        };
+        state = {
+          ...state,
+          state: "confirmed",
+          preview: null,
+          confirmed,
+          confirmedVersion: 1,
+          freshness: "fresh",
+        };
+        return jsonResp({
+          botId: "bot-1",
+          confirmed,
+          confirmedVersion: 1,
+          confirmedAt: 1700000002000,
+          requestId: "req-1",
+          idempotentReplay: false,
+          codingComplete: false,
+          completionTruth: "bot_milestone",
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/metrics") {
+        const metrics = [
+          {
+            metricId: "errors",
+            label: "Errors",
+            value: 0,
+            valueState: "known",
+            isZero: true,
+            unit: "cnt",
+            updatedAt: 1700000003000,
+            staleAfterSec: 3600,
+            freshness: "fresh",
+            stale: false,
+          },
+          {
+            metricId: "latency",
+            label: "Latency",
+            value: null,
+            valueState: "unknown",
+            isZero: false,
+            unit: "ms",
+            updatedAt: null,
+            staleAfterSec: 3600,
+            freshness: "unknown",
+            stale: false,
+          },
+        ];
+        state = { ...state, metrics };
+        return jsonResp({
+          botId: "bot-1",
+          metrics,
+          deduplicatedEvents: 0,
+          freshness: "fresh",
+          stale: false,
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/decisions") {
+        const decisionItems = [
+          {
+            itemId: "dec-1",
+            title: "Ship canary first",
+            reason: "Lower risk",
+            status: "open",
+            evidenceLinks: [],
+            updatedAt: 1700000004000,
+          },
+        ];
+        state = { ...state, decisionItems };
+        return jsonResp({ botId: "bot-1", decisionItems });
+      }
+      if (method === "GET" && url.pathname === "/api/bots/bot-1/dashboard/diagnostics") {
+        return jsonResp({
+          botId: "bot-1",
+          state: state.state,
+          confirmedVersion: 1,
+          freshness: "fresh",
+          stale: false,
+          codingComplete: false,
+          secretsRedacted: true,
+        });
+      }
+      if (
+        (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/delete") ||
+        (method === "DELETE" && url.pathname === "/api/bots/bot-1/dashboard")
+      ) {
+        state = {
+          botId: "bot-1",
+          starterQuestions: [],
+          confirmedVersion: 1,
+          codingComplete: false,
+          state: "deleted",
+          deletedAt: 1700000005000,
+          canRestore: true,
+          dashboard: null,
+        };
+        return jsonResp({
+          ok: true,
+          botId: "bot-1",
+          state: "deleted",
+          deletedAt: 1700000005000,
+          canRestore: true,
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/restore") {
+        state = {
+          ...makeEmptyDashboard("bot-1"),
+          state: "confirmed",
+          goal: "Ship v2",
+          confirmedVersion: 1,
+        };
+        return jsonResp({ ok: true, botId: "bot-1", restored: true, confirmedVersion: 1 });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/revoke") {
+        state = { revoked: true };
+        return jsonResp({ ok: true, botId: "bot-1", revoked: true, revokedAt: 1700000006000 });
+      }
+      return jsonResp({ error: { code: "not_found" } }, 404);
+    });
+
+    const onApplyStarterDraft = vi.fn();
+    renderWithClient(
+      <BotDashboardPanel
+        botId="bot-1"
+        currentDraft="Existing"
+        onApplyStarterDraft={onApplyStarterDraft}
+      />,
+      createMockClient(),
+    );
+
+    await screen.findByTestId("bot-dashboard-empty");
+
+    fireEvent.click(screen.getByTestId("bot-dashboard-starter-q-1"));
+    await waitFor(() =>
+      expect(onApplyStarterDraft).toHaveBeenCalledWith("Existing\nSummarize today's progress"),
+    );
+
+    fireEvent.change(screen.getByTestId("bot-dashboard-goal-input"), {
+      target: { value: "Ship v2" },
+    });
+    fireEvent.change(screen.getByTestId("bot-dashboard-milestone-input"), {
+      target: { value: "Beta" },
+    });
+    fireEvent.click(screen.getByTestId("bot-dashboard-preview-btn"));
+    await screen.findByTestId("bot-dashboard-preview-box");
+
+    fireEvent.click(screen.getByTestId("bot-dashboard-confirm-btn"));
+    await screen.findByTestId("bot-dashboard-view-confirmed");
+
+    fireEvent.change(screen.getByTestId("bot-dashboard-metric-id-input"), {
+      target: { value: "errors" },
+    });
+    fireEvent.change(screen.getByTestId("bot-dashboard-metric-value-input"), {
+      target: { value: "0" },
+    });
+    fireEvent.click(screen.getByTestId("bot-dashboard-metric-submit-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-dashboard-metric-errors").textContent).toContain(
+        "0 cnt · known",
+      );
+      expect(screen.getByTestId("bot-dashboard-metric-latency").textContent).toContain(
+        "— · unknown",
+      );
+    });
+
+    fireEvent.change(screen.getByTestId("bot-dashboard-decision-title-input"), {
+      target: { value: "Ship canary first" },
+    });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+    await screen.findByTestId("bot-dashboard-decision-dec-1");
+
+    fireEvent.click(screen.getByTestId("bot-dashboard-diagnostics-btn"));
+    await screen.findByTestId("bot-dashboard-diagnostics-panel");
+
+    fireEvent.click(screen.getByTestId("bot-dashboard-delete-btn"));
+    await screen.findByTestId("bot-dashboard-deleted");
+
+    fireEvent.click(screen.getByTestId("bot-dashboard-restore-btn"));
+    await screen.findByTestId("bot-dashboard-view-confirmed");
+
+    fireEvent.click(screen.getByTestId("bot-dashboard-revoke-btn"));
+    await screen.findByTestId("bot-dashboard-revoked");
+
+    const delDirect = await deleteBotDashboardResource("bot-1");
+    expect(delDirect.state).toBe("deleted");
+    expect(calls).toContain("DELETE /api/bots/bot-1/dashboard");
+  });
+});
+
+describe("BotMemoryPanel and memory API", () => {
+  it("supports create, conflict-preserving edit, approve, forget, expire, pack, and propose", async () => {
+    let notes = [
+      makeNote({ noteId: "note-1", title: "Active note", status: "active", rev: 1 }),
+      makeNote({ noteId: "note-2", title: "Proposed note", status: "pending", rev: 1 }),
+    ];
+    let patchAttempts = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+
+      if (method === "GET" && url.pathname === "/api/bots/bot-1/memory") {
+        return jsonResp({ botId: "bot-1", notes, items: notes });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/memory") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { title: string; body: string };
+        const created = makeNote({ noteId: "note-3", title: body.title, body: body.body, rev: 1 });
+        notes = [...notes, created];
+        return jsonResp({ note: created, memoryGeneration: 2 }, 201);
+      }
+      if (method === "PATCH" && url.pathname === "/api/bots/bot-1/memory/note-1") {
+        patchAttempts += 1;
+        if (patchAttempts === 1) {
+          notes = notes.map((n) => (n.noteId === "note-1" ? { ...n, rev: 2 } : n));
+          return jsonResp({ error: { code: "rev_conflict", message: "Conflict" } }, 409);
+        }
+        return jsonResp({ note: notes[0], memoryGeneration: 3 });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/memory/note-2/approve") {
+        notes = notes.map((n) => (n.noteId === "note-2" ? { ...n, status: "active", rev: 2 } : n));
+        return jsonResp({ note: notes[1], memoryGeneration: 4 });
+      }
+      if (method === "DELETE" && url.pathname === "/api/bots/bot-1/memory/note-3") {
+        notes = notes.filter((n) => n.noteId !== "note-3");
+        return jsonResp({
+          ok: true,
+          botId: "bot-1",
+          noteId: "note-3",
+          tombstoneRev: 2,
+          forgottenAt: 1700000010000,
+          memoryGeneration: 5,
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/memory/expire") {
+        return jsonResp({
+          ok: true,
+          botId: "bot-1",
+          expiredCount: 1,
+          expiredNoteIds: ["old-1"],
+          memoryGeneration: 6,
+        });
+      }
+      if (method === "GET" && url.pathname === "/api/bots/bot-1/memory/pack") {
+        return jsonResp({
+          botId: "bot-1",
+          generatedAt: 1700000011000,
+          memoryGeneration: 6,
+          notes: [],
+          renderedText: "# Memory Pack",
+          totalBytes: 13,
+          estimatedTokens: 4,
+          memoryTokenCap: 1024,
+          memoryPackSha256: "d".repeat(64),
+          renderedSha256: "e".repeat(64),
+          skippedNoteIds: [],
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/memory/propose") {
+        return jsonResp({ note: makeNote({ noteId: "prop-1", status: "pending" }) }, 201);
+      }
+      return jsonResp({ error: { code: "not_found" } }, 404);
+    });
+
+    renderWithClient(<BotMemoryPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-memory-item-note-1");
+
+    fireEvent.change(screen.getByTestId("bot-memory-title-input"), {
+      target: { value: "New note" },
+    });
+    fireEvent.change(screen.getByTestId("bot-memory-body-input"), {
+      target: { value: "New body" },
+    });
+    fireEvent.click(screen.getByTestId("bot-memory-add-btn"));
+    await screen.findByTestId("bot-memory-item-note-3");
+
+    fireEvent.click(screen.getByTestId("bot-memory-edit-btn-note-1"));
+    fireEvent.change(screen.getByTestId("bot-memory-edit-body-input"), {
+      target: { value: "Edited draft kept on conflict" },
+    });
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await screen.findByTestId("bot-memory-notice");
+    expect((screen.getByTestId("bot-memory-edit-body-input") as HTMLTextAreaElement).value).toBe(
+      "Edited draft kept on conflict",
+    );
+
+    fireEvent.click(screen.getByTestId("bot-memory-approve-btn-note-2"));
+    await waitFor(() => expect(screen.queryByTestId("bot-memory-approve-btn-note-2")).toBeNull());
+
+    fireEvent.click(screen.getByTestId("bot-memory-forget-btn-note-3"));
+    await waitFor(() => expect(screen.queryByTestId("bot-memory-item-note-3")).toBeNull());
+
+    fireEvent.click(screen.getByTestId("bot-memory-expire-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-memory-notice").textContent).toContain("expired=1"),
+    );
+
+    fireEvent.click(screen.getByTestId("bot-memory-pack-btn"));
+    await screen.findByTestId("bot-memory-pack-preview");
+
+    const proposed = await proposeBotMemoryNote("bot-1", {
+      sourceRunId: "run-1",
+      title: "Proposal",
+      body: "Body",
+    });
+    expect(proposed.note.noteId).toBe("prop-1");
+  });
+});

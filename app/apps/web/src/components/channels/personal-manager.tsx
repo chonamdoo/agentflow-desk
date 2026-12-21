@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { useOptionalClient } from "@/lib/api";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { snapshotKey, snapshotQueryOptions } from "@/lib/snapshot-inbox";
+import { PersonalActionsPanel } from "./personal-actions-panel";
 import * as api from "./personal-api";
 
 const names = { gmail: "Gmail", google_calendar: "Google 캘린더" };
@@ -488,6 +489,7 @@ function AccountPanel() {
           }}
         />
       )}
+      <PersonalActionsPanel />
     </section>
   );
 }

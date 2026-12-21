@@ -143,11 +143,11 @@ import {
   resolveBotChatPhaseMeta,
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
+import { BotDashboardPanel } from "./bot-dashboard-panel";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
   AF_BTN_SECONDARY,
-  AF_SURFACE_LIST,
   AF_SURFACE_WELL,
   StatusGlyph,
   type StatusGlyphKind,
@@ -157,6 +157,7 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageSearch } from "./bot-message-search";
 import { BotModelPicker } from "./bot-model-picker";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
@@ -5879,17 +5880,18 @@ export function BotWorkspace({
                           !viewOnly && activeRoomStopHandler ? activeRoomStopHandler : undefined
                         }
                         onVoiceSend={
-                          composerMode === "send" &&
-                          !pendingRetry &&
-                          !disconnected &&
-                          !staleTarget &&
-                          !botSendLocked &&
-                          !roomOutbox.restoring &&
-                          Boolean(scope || onSendRoomMessage) &&
-                          !changesLocked &&
-                          !activeRoomSendBusy &&
-                          !heldRetry &&
-                          !retryBlockedByLaunchState
+                          (composerMode === "send" &&
+                            !pendingRetry &&
+                            !disconnected &&
+                            !staleTarget &&
+                            !botSendLocked &&
+                            !roomOutbox.restoring &&
+                            scope) ||
+                          (onSendRoomMessage &&
+                            !changesLocked &&
+                            !activeRoomSendBusy &&
+                            !heldRetry &&
+                            !retryBlockedByLaunchState)
                             ? () => {
                                 if (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) {
                                   void handleSendRoomMessage(activeRoom);
@@ -6436,6 +6438,18 @@ export function BotWorkspace({
                   onRefreshWorkspace={onRefreshWorkspace}
                 />
 
+                <BotDashboardPanel
+                  key={`dashboard:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  readOnly={viewOnly || changesLocked || bootHold}
+                  currentDraft={runPrompt}
+                  onApplyStarterDraft={(nextDraft) => {
+                    useBotDraftStore
+                      .getState()
+                      .writeDraft(activeHandle, nextDraft, nextDraft.length);
+                  }}
+                />
+
                 {activeBotPackCopy?.summary ? (
                   <div
                     data-testid="inspector-bot-description"
@@ -6650,38 +6664,13 @@ export function BotWorkspace({
                       {activeBot.memoryNotes.length}
                     </span>
                   </summary>
-                  <ul
-                    className={`${AF_SURFACE_LIST} mt-2.5 divide-y divide-[var(--line,var(--border))]`}
-                  >
-                    {activeBot.memoryNotes.length === 0 ? (
-                      <li className="p-3 text-center text-muted-foreground">
-                        저장된 메모리 노트가 없습니다.
-                      </li>
-                    ) : (
-                      activeBot.memoryNotes.map((note) => {
-                        const statusTone: ToneKey =
-                          note.status === "quarantined"
-                            ? "taint"
-                            : note.status === "pending"
-                              ? "needs"
-                              : note.status === "active"
-                                ? "done"
-                                : "idle";
-                        return (
-                          <li key={note.noteId} className="flex flex-col gap-1 p-3">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-semibold text-foreground">{note.title}</span>
-                              <ToneBadge tone={statusTone}>{note.status}</ToneBadge>
-                            </div>
-                            <div className="font-mono text-[10.5px] text-muted-foreground">
-                              출처: {note.provenance} · 상태: {note.status}
-                              {note.expiresAt ? ` · 만료: ${note.expiresAt}` : ""}
-                            </div>
-                          </li>
-                        );
-                      })
-                    )}
-                  </ul>
+                  <BotMemoryPanel
+                    key={`memory:${activeBot.botId}`}
+                    botId={activeBot.botId}
+                    readOnly={viewOnly || changesLocked || bootHold}
+                    fallbackNotes={activeBot.memoryNotes}
+                    onMemoryChanged={() => onRefreshWorkspace?.()}
+                  />
                 </details>
 
                 <details

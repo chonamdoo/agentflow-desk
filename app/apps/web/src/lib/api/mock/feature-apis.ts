@@ -186,6 +186,7 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     },
     ...hooksApi,
     ...skillsApi,
+    syncCli: () => delay({ ok: true, outcomes: [] }, 80),
     loaded: async (sessionId) => {
       const files = configFiles.filter((f) => f.exists);
       // The storefront project's hooks; the disabled ones (on the shelf) don't run.
