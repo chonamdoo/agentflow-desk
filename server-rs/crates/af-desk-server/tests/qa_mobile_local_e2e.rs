@@ -675,6 +675,29 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
     assert!((fs_body["maxMs"].as_f64().unwrap() - 22.0).abs() < 1e-6);
     assert_eq!(fs_body["isAfRunDone"], false);
 
+    let (fs_query_status, fs_query_body) = fixture
+        .request(
+            Method::GET,
+            &format!(
+                "/api/qa/mobile/devices/android/{ANDROID_ID}/framestats?package=com.example.shop"
+            ),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(fs_query_status, StatusCode::OK);
+    assert_eq!(fs_query_body["totalFrames"], 3);
+
+    let (fs_query_bad_status, _) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/qa/mobile/devices/android/{ANDROID_ID}/framestats?package=com.bad;id"),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(fs_query_bad_status, StatusCode::BAD_REQUEST);
+
     let (fs_post_status, fs_post_body) = fixture
         .request(
             Method::POST,
@@ -758,23 +781,57 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         assert_eq!(ios_input["error"]["reason"], "unsupported_platform");
     }
 
-    let (ios_blocked_status, ios_blocked) = fixture
-        .request(
-            Method::POST,
-            &format!("/api/qa/mobile/devices/ios/{IOS_UDID}/element-action"),
-            Some(json!({"action": "tap", "text": "Login"})),
-            true,
-        )
+    let (snap_status, snap) = fixture
+        .request(Method::GET, "/api/snapshot", None, true)
         .await;
-    assert_eq!(ios_blocked_status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(ios_blocked["error"]["code"], "capability_unavailable");
-    assert_eq!(ios_blocked["error"]["capability"], "qa.ios_simulator_input");
-    assert_eq!(ios_blocked["error"]["reason"], "not_built");
-    assert!(
-        ios_blocked["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("터치"))
+    assert_eq!(snap_status, StatusCode::OK);
+    assert_eq!(snap["capabilities"]["schema"], 1);
+    assert_eq!(
+        snap["capabilities"]["items"]["qa.ios_simulator_advanced"],
+        json!({ "state": "unavailable", "reason": "unsupported_platform" })
     );
+
+    let ios_base = format!("/api/qa/mobile/devices/ios/{IOS_UDID}");
+    for (method, suffix, body) in [
+        (Method::GET, "hierarchy", None),
+        (
+            Method::POST,
+            "element-action",
+            Some(json!({"action": "tap", "text": "Login"})),
+        ),
+        (Method::POST, "baseline", Some(json!({}))),
+        (Method::POST, "compare", Some(json!({}))),
+        (Method::GET, "framestats?package=com.example.shop", None),
+        (Method::GET, "framestats/com.example.shop", None),
+        (
+            Method::POST,
+            "framestats",
+            Some(json!({"package": "com.example.shop"})),
+        ),
+    ] {
+        let path = format!("{ios_base}/{suffix}");
+        let (status, resp) = fixture.request(method, &path, body, true).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_IMPLEMENTED,
+            "unexpected status for {path}"
+        );
+        assert_eq!(resp["error"]["code"], "capability_unavailable");
+        assert_eq!(resp["error"]["capability"], "qa.ios_simulator_advanced");
+        assert_eq!(resp["error"]["reason"], "unsupported_platform");
+        if suffix == "element-action" {
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("터치"))
+            );
+        }
+    }
+
+    let (ios_fs_missing_status, _) = fixture
+        .request(Method::GET, &format!("{ios_base}/framestats"), None, true)
+        .await;
+    assert_eq!(ios_fs_missing_status, StatusCode::BAD_REQUEST);
 
     let adb_log = fs::read_to_string(&fixture.adb_log).unwrap();
     assert!(adb_log.contains(&format!("-s {ANDROID_ID} shell input tap 310 280")));

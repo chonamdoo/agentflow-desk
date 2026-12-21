@@ -64,6 +64,7 @@ const EXPECTED_IDS: &[&str] = &[
     "qa.headless_browser",
     "qa.mobile_tooling",
     "qa.ios_simulator_input",
+    "qa.ios_simulator_advanced",
     "oncall.repro",
     "af.gc_run",
     "providers.agy_read_only",
@@ -608,6 +609,11 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
             other => panic!("{id}: unexpected state {other:?}"),
         }
     }
+
+    assert_eq!(
+        items["qa.ios_simulator_advanced"],
+        json!({ "state": "unavailable", "reason": "unsupported_platform" })
+    );
 
     let (_, body) = request(h.port(), Some(TOKEN), "GET", "/api/snapshot").await;
     assert!(body["features"]["automations"].is_boolean(), "{body}");
