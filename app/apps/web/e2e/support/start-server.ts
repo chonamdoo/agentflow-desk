@@ -76,9 +76,7 @@ if (!existsSync(tokenPath)) {
   writeFileSync(tokenPath, `${token}\n`, { mode: 0o600 });
 }
 
-const migrationsDir =
-  process.env.AFDESK_MIGRATIONS_DIR ||
-  join(repoRoot, "server-rs", "crates", "af-desk-db", "migrations");
+const migrationsDir = join(repoRoot, "server-rs", "crates", "af-desk-db", "migrations");
 const webDir = join(repoRoot, "app", "apps", "web", "dist");
 const args = [
   "--host",
@@ -130,7 +128,9 @@ child.stdout?.on("data", (chunk: Buffer) => {
         const host = parsed.host || "127.0.0.1";
         const fallbackUrl = `http://${host}:${parsed.port}`;
         const url =
-          typeof parsed.uiUrl === "string" && parsed.uiUrl.length > 0 ? parsed.uiUrl : fallbackUrl;
+          typeof parsed.uiUrl === "string" && parsed.uiUrl.length > 0
+            ? parsed.uiUrl
+            : fallbackUrl;
         const launchUrl = `${url}/?token=${token}`;
         console.log(`CODEDEN_E2E_READY ${JSON.stringify({ url, launchUrl, token })}`);
         return;
