@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.model.SubagentStopOutcomeStatus
 import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.formatSubagentStopErrorKo
 import com.agentflow.mobile.core.model.UnifiedPatchParser
+import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.VisualEvidence
@@ -180,6 +181,119 @@ class UsageRepositoryImpl @Inject constructor(
             model = summary.model?.takeIf(String::isNotBlank),
             compactionOwner = summary.compaction?.owner?.takeIf(String::isNotBlank),
         )
+    }
+
+    override suspend fun composerDirectory(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+    ): Result<List<String>> = runSuspendCatching {
+        val endpoint = registry.snapshot() ?: throw HostNotConnectedException()
+        fun matchesActiveHost(): Boolean {
+            val active = hostRepository.activeProfile.value ?: return false
+            return active.id == host.id &&
+                active.baseUrl == host.baseUrl &&
+                active.pairedAtEpochMs == host.pairedAtEpochMs &&
+                active.scope == host.scope &&
+                registry.snapshot() === endpoint
+        }
+        check(
+            matchesActiveHost() &&
+                endpoint.hostId == host.id &&
+                endpoint.pairedAtEpochMs == host.pairedAtEpochMs &&
+                endpoint.baseUrl == host.baseUrl,
+        ) { "연결된 서버가 바뀌었어요." }
+        if (endpoint.isRevoked) throw UnauthorizedSessionException()
+        check(MobileScope.isMobileOwner(host.scope)) { "읽기 전용 기기에서는 후보를 불러올 수 없어요." }
+
+        val targetId = when (target) {
+            ComposerDirectoryTarget.Home -> null
+            is ComposerDirectoryTarget.Project -> requireComposerTargetId(target.projectId)
+            is ComposerDirectoryTarget.Session -> requireComposerTargetId(target.sessionId)
+            is ComposerDirectoryTarget.Bot -> requireComposerTargetId(target.botId)
+        }
+
+        if (!skills) {
+            if (!target.hasFiles) return@runSuspendCatching emptyList()
+            val response = when (target) {
+                is ComposerDirectoryTarget.Project -> api.getProjectFiles(requireNotNull(targetId), endpoint.binding)
+                is ComposerDirectoryTarget.Session -> api.getSessionFiles(requireNotNull(targetId), endpoint.binding)
+                ComposerDirectoryTarget.Home,
+                is ComposerDirectoryTarget.Bot,
+                -> return@runSuspendCatching emptyList()
+            }
+            check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
+            if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
+            val body = response.body()
+            check(response.isSuccessful && body != null) { "파일 목록을 불러올 수 없습니다." }
+            return@runSuspendCatching body.entries
+                .asSequence()
+                .filter { it.kind == "file" }
+                .mapNotNull { normalizeComposerDirectoryEntry(it.path, skills = false) }
+                .distinct()
+                .toList()
+        }
+
+        if (target is ComposerDirectoryTarget.Bot) {
+            val id = requireNotNull(targetId)
+            val response = api.getBotSkills(id, endpoint.binding)
+            check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
+            if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
+            val body = response.body()?.takeIf { it.botId == id }
+            check(response.isSuccessful && body != null) { "스킬 목록을 불러올 수 없습니다." }
+            return@runSuspendCatching body.skills
+                .asSequence()
+                .map { pin -> pin.name?.takeIf(String::isNotBlank) ?: pin.skillId }
+                .mapNotNull { normalizeComposerDirectoryEntry(it, skills = true) }
+                .distinct()
+                .toList()
+        }
+
+        val response = when (target) {
+            ComposerDirectoryTarget.Home -> api.getCommands(endpoint.binding)
+            is ComposerDirectoryTarget.Project -> api.getProjectCommands(requireNotNull(targetId), endpoint.binding)
+            is ComposerDirectoryTarget.Session -> api.getSessionCommands(requireNotNull(targetId), endpoint.binding)
+            is ComposerDirectoryTarget.Bot -> error("unreachable")
+        }
+        check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
+        if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
+        val body = response.body()
+        check(response.isSuccessful && body != null) { "스킬 목록을 불러올 수 없습니다." }
+        body.asSequence()
+            .filter { it.kind == "skill" }
+            .mapNotNull { normalizeComposerDirectoryEntry(it.name, skills = true) }
+            .distinct()
+            .toList()
+    }
+
+    private fun requireComposerTargetId(id: String): String {
+        require(ComposerDirectoryTarget.isValidTargetId(id)) { "대상을 확인할 수 없어요." }
+        return id
+    }
+
+    private fun normalizeComposerDirectoryEntry(raw: String, skills: Boolean): String? {
+        val cleaned = if (skills) raw.removePrefix("skill:") else raw
+        if (cleaned.isEmpty() || cleaned.startsWith("/") || cleaned.startsWith("\\")) return null
+        if (cleaned.any { ch ->
+                ch.isISOControl() ||
+                    Character.getType(ch) == Character.FORMAT.toInt() ||
+                    ch == '@' ||
+                    ch == '"' ||
+                    ch == '\\'
+            }
+        ) {
+            return null
+        }
+        if (skills) {
+            if (cleaned == "." || cleaned == ".." || cleaned.any { it.isWhitespace() || it == '/' }) {
+                return null
+            }
+        } else {
+            if (cleaned.isBlank()) return null
+            if (cleaned.length >= 2 && cleaned[0].isLetter() && cleaned[1] == ':') return null
+            if (cleaned.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
+        }
+        return cleaned
     }
 
     override suspend fun load(): Result<UsageSnapshot> = runCatching {

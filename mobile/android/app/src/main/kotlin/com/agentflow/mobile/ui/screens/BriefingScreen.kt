@@ -110,6 +110,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.HomeProjectCandidate
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.HostMode
@@ -463,6 +464,15 @@ fun BriefingScreen(
         }
 
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
+        val directoryTarget = when {
+            !writable || !targetAvailable || estopActive ||
+                hostStatus?.mode == HostMode.QUARANTINE || hostStatus?.mode == HostMode.ADOPTING -> null
+            state.selectedProjectId != null -> selectedProject?.projectId
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { ComposerDirectoryTarget.Project(it) }
+            else -> ComposerDirectoryTarget.Home
+        }
         val matches = if (canEditDraft && botAvailable && canSelectModel) {
             HomeBriefingHelpers.mentionSuggestions(state.input, mentionable)
         } else {
@@ -582,6 +592,7 @@ fun BriefingScreen(
             } else {
                 null
             },
+            directoryTarget = directoryTarget,
         )
     }
 

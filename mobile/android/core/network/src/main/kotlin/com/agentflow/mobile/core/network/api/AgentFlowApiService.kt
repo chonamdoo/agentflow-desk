@@ -25,6 +25,7 @@ import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
+import com.agentflow.mobile.core.network.dto.BotPinnedSkillsDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
@@ -34,6 +35,8 @@ import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
+import com.agentflow.mobile.core.network.dto.ComposerFolderFilesDto
+import com.agentflow.mobile.core.network.dto.ComposerSlashCommandDto
 import com.agentflow.mobile.core.network.dto.ConfirmHomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
 import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
@@ -373,6 +376,39 @@ interface AgentFlowApiService {
 
     @GET("/api/usage/sessions/{id}")
     suspend fun getSessionUsage(@Path("id") id: String, @Tag binding: HostBinding): Response<SessionUsageDto>
+
+    @GET("/api/commands")
+    suspend fun getCommands(@Tag binding: HostBinding): Response<List<ComposerSlashCommandDto>>
+
+    @GET("/api/projects/{id}/commands")
+    suspend fun getProjectCommands(
+        @Path("id") id: String,
+        @Tag binding: HostBinding,
+    ): Response<List<ComposerSlashCommandDto>>
+
+    @GET("/api/projects/{id}/files")
+    suspend fun getProjectFiles(
+        @Path("id") id: String,
+        @Tag binding: HostBinding,
+    ): Response<ComposerFolderFilesDto>
+
+    @GET("/api/sessions/{id}/commands")
+    suspend fun getSessionCommands(
+        @Path("id") id: String,
+        @Tag binding: HostBinding,
+    ): Response<List<ComposerSlashCommandDto>>
+
+    @GET("/api/sessions/{id}/files")
+    suspend fun getSessionFiles(
+        @Path("id") id: String,
+        @Tag binding: HostBinding,
+    ): Response<ComposerFolderFilesDto>
+
+    @GET("/api/bots/{botId}/skills")
+    suspend fun getBotSkills(
+        @Path("botId") botId: String,
+        @Tag binding: HostBinding,
+    ): Response<BotPinnedSkillsDto>
 
     @GET("/api/usage/report")
     suspend fun getUsageReport(

@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import kotlinx.coroutines.flow.update
 import com.agentflow.mobile.core.model.BotDetailSummary
@@ -3145,6 +3146,12 @@ class UsageViewModel @Inject constructor(
     private val usageRepository: UsageRepository,
 ) : ViewModel() {
     suspend fun sessionUsage(host: HostProfile, id: String) = usageRepository.sessionUsage(host, id)
+
+    suspend fun composerDirectory(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+    ): Result<List<String>> = usageRepository.composerDirectory(host, target, skills)
 
     fun subscriptionLimits(host: HostProfile) = usageRepository.subscriptionLimits(host)
 
