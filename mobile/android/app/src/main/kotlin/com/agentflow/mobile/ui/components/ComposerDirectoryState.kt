@@ -78,12 +78,7 @@ internal sealed interface ComposerDirectoryQuery {
     }
 }
 
-internal fun ComposerDirectoryTarget.isValidTarget(): Boolean = when (this) {
-    ComposerDirectoryTarget.Home -> true
-    is ComposerDirectoryTarget.Project -> projectId.isNotBlank()
-    is ComposerDirectoryTarget.Session -> sessionId.isNotBlank()
-    is ComposerDirectoryTarget.Bot -> botId.isNotBlank()
-}
+internal fun ComposerDirectoryTarget.isValidTarget(): Boolean = isValid
 
 internal data class ComposerDirectoryScope(
     val hostId: String,

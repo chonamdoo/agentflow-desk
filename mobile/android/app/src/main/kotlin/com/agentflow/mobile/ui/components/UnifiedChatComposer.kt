@@ -179,6 +179,7 @@ internal fun UnifiedChatComposer(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val actionFocused by interactionSource.collectIsFocusedAsState()
+    val inputFocusRequester = remember(focusRequester) { focusRequester ?: FocusRequester() }
     var isInputFocused by remember { mutableStateOf(false) }
     var textFieldValue by remember {
         mutableStateOf(TextFieldValue(text = value, selection = TextRange(value.length)))
@@ -375,6 +376,15 @@ internal fun UnifiedChatComposer(
                     }
                 },
                 onDismiss = { directoryDismissed = true },
+                modifier = Modifier.onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                        directoryDismissed = true
+                        runCatching { inputFocusRequester.requestFocus() }
+                        true
+                    } else {
+                        false
+                    }
+                },
             )
         } else {
             suggestionsSlot?.invoke()
@@ -544,7 +554,7 @@ internal fun UnifiedChatComposer(
                                         }
                                     }
                                     .onFocusChanged { isInputFocused = it.isFocused }
-                                    .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+                                    .focusRequester(inputFocusRequester),
                                 enabled = enabled,
                                 textStyle = draftStyle.copy(
                                     lineHeight = AgentFlowLegacyTypeScale.lh24,

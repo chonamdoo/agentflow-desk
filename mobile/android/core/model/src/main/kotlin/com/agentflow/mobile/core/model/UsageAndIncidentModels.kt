@@ -26,10 +26,34 @@ sealed interface ComposerDirectoryTarget {
     val hasFiles: Boolean
         get() = this is Project || this is Session
 
+    val isValid: Boolean
+        get() = when (this) {
+            Home -> true
+            is Project -> isValidTargetId(projectId)
+            is Session -> isValidTargetId(sessionId)
+            is Bot -> isValidTargetId(botId)
+        }
+
     data object Home : ComposerDirectoryTarget
     data class Project(val projectId: String) : ComposerDirectoryTarget
     data class Session(val sessionId: String) : ComposerDirectoryTarget
     data class Bot(val botId: String) : ComposerDirectoryTarget
+
+    companion object {
+        fun isValidTargetId(id: String): Boolean =
+            id.isNotEmpty() &&
+                id != "." &&
+                id != ".." &&
+                id.none { ch ->
+                    ch == '/' ||
+                        ch == '\\' ||
+                        ch == '?' ||
+                        ch == '#' ||
+                        ch.isWhitespace() ||
+                        ch.isISOControl() ||
+                        Character.getType(ch) == Character.FORMAT.toInt()
+                }
+    }
 }
 
 enum class LimitLevel { OK, WARNING, LIMITED }

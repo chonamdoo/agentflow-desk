@@ -267,20 +267,7 @@ class UsageRepositoryImpl @Inject constructor(
     }
 
     private fun requireComposerTargetId(id: String): String {
-        require(
-            id.isNotEmpty() &&
-                id != "." &&
-                id != ".." &&
-                id.none { ch ->
-                    ch == '/' ||
-                        ch == '\\' ||
-                        ch == '?' ||
-                        ch == '#' ||
-                        ch.isWhitespace() ||
-                        ch.isISOControl() ||
-                        Character.getType(ch) == Character.FORMAT.toInt()
-                },
-        ) { "대상을 확인할 수 없어요." }
+        require(ComposerDirectoryTarget.isValidTargetId(id)) { "대상을 확인할 수 없어요." }
         return id
     }
 

@@ -31,6 +31,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -491,6 +492,116 @@ class ComposerDirectorySuggestionsTest {
         deferredDismissed.complete(Result.success(listOf("late-dismissed-skill")))
         composeRule.waitForIdle()
         composeRule.onAllNodesWithText("late-dismissed-skill", substring = true).assertCountEquals(0)
+    }
+
+    private fun assertDirectoryDismissalSuppressesLateResponseAndSameScopeTyping(
+        dismissWithEscape: Boolean,
+    ) {
+        var draft by mutableStateOf("")
+        var sends = 0
+        val target = ComposerDirectoryTarget.Session("sess-dismiss")
+        val pendingSkill = CompletableDeferred<Result<List<String>>>()
+        val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
+        var skillCalls = 0
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { reqTarget, skills ->
+            requests += reqTarget to skills
+            if (skills) {
+                skillCalls += 1
+                if (skillCalls == 1) {
+                    pendingSkill.await()
+                } else {
+                    Result.success(listOf("reopened-skill"))
+                }
+            } else {
+                Result.success(listOf("src/Main.kt"))
+            }
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = { sends += 1 },
+                        directoryTarget = target,
+                    )
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("/")
+        composeRule.waitForIdle()
+
+        assertEquals(listOf(target to true), requests)
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-directory-loading").assertIsDisplayed()
+
+        if (dismissWithEscape) {
+            input.assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+        } else {
+            composeRule.onNodeWithTag("composer-directory-dismiss").assertIsDisplayed().performClick()
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+
+        pendingSkill.complete(Result.success(listOf("late-dismissed-skill")))
+        composeRule.waitForIdle()
+
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+        suggestionNodes("late-dismissed-skill").assertCountEquals(0)
+        composeRule.onAllNodesWithText("late-dismissed-skill", substring = true).assertCountEquals(0)
+
+        input.performTextReplacement("/late")
+        composeRule.waitForIdle()
+
+        assertEquals("/late", draft)
+        assertEquals(1, requests.size)
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+        suggestionNodes("late-dismissed-skill").assertCountEquals(0)
+        composeRule.onAllNodesWithText("late-dismissed-skill", substring = true).assertCountEquals(0)
+
+        input.performTextReplacement("/late @src")
+        composeRule.waitForIdle()
+
+        assertEquals(2, requests.size)
+        assertEquals(target to false, requests.last())
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        suggestionNode("Main.kt").assertIsDisplayed()
+
+        input.performTextReplacement("")
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+
+        input.performTextReplacement("/")
+        composeRule.waitForIdle()
+
+        assertEquals(3, requests.size)
+        assertEquals(target to true, requests.last())
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        suggestionNode("reopened-skill").assertIsDisplayed()
+        composeRule.onAllNodesWithText("late-dismissed-skill", substring = true).assertCountEquals(0)
+        assertEquals(0, sends)
+    }
+
+    @Test
+    fun dismissButtonSuppressesLateResponseAndSameScopeTypingUntilNewToken() {
+        assertDirectoryDismissalSuppressesLateResponseAndSameScopeTyping(dismissWithEscape = false)
+    }
+
+    @Test
+    fun escapeKeySuppressesLateResponseAndSameScopeTypingUntilNewToken() {
+        assertDirectoryDismissalSuppressesLateResponseAndSameScopeTyping(dismissWithEscape = true)
     }
 
     @Test
@@ -1066,5 +1177,117 @@ class ComposerDirectorySuggestionsTest {
         assertEquals(0, sends)
         suggestionNodes("review-pr").assertCountEquals(0)
         suggestionNodes("deploy-check").assertCountEquals(0)
+    }
+
+    @Test
+    fun escapeFromFocusedSuggestionDismissesPanelKeepingDraftWithoutSending() {
+        var draft by mutableStateOf("")
+        var sends = 0
+        lateinit var inputModes: InputModeManager
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { _, skills ->
+            Result.success(
+                if (skills) listOf("review-pr", "deploy-check") else listOf("src/Main.kt"),
+            )
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                inputModes = LocalInputModeManager.current
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = { sends += 1 },
+                        directoryTarget = ComposerDirectoryTarget.Session("sess-esc"),
+                    )
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("/rev")
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        suggestionNode("review-pr").assertIsDisplayed()
+
+        composeRule.runOnIdle { inputModes.requestInputMode(InputMode.Keyboard) }
+        composeRule.onNodeWithTag("composer-directory-item-review-pr")
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+            .assertIsFocused()
+            .performKeyInput { pressKey(Key.Escape) }
+        composeRule.waitForIdle()
+
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+        suggestionNodes("review-pr").assertCountEquals(0)
+        assertEquals("/rev", draft)
+        assertEquals(0, sends)
+    }
+
+    @Test
+    fun malformedDirectoryTargetIdsNeitherReadNorShowPanel() {
+        val malformedTargets = listOf(
+            ComposerDirectoryTarget.Project("."),
+            ComposerDirectoryTarget.Project(".."),
+            ComposerDirectoryTarget.Session("a/b"),
+            ComposerDirectoryTarget.Session("a?x=1"),
+            ComposerDirectoryTarget.Project("a#frag"),
+            ComposerDirectoryTarget.Bot("a\\b"),
+            ComposerDirectoryTarget.Session("sess 1"),
+            ComposerDirectoryTarget.Bot("bot\u001B1"),
+            ComposerDirectoryTarget.Session("sess\u200B1"),
+        )
+        var draft by mutableStateOf("")
+        var target by mutableStateOf<ComposerDirectoryTarget>(malformedTargets.first())
+        val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { reqTarget, skills ->
+            requests += reqTarget to skills
+            Result.success(listOf(if (skills) "review-pr" else "src/Main.kt"))
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = {},
+                        directoryTarget = target,
+                    )
+                }
+            }
+        }
+
+        for (malformed in malformedTargets) {
+            target = malformed
+            for (trigger in listOf("/", "@")) {
+                draft = trigger
+                composeRule.waitForIdle()
+                assertTrue(requests.isEmpty())
+                composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+            }
+        }
+
+        target = ComposerDirectoryTarget.Session("sess-valid")
+        draft = "/"
+        composeRule.waitForIdle()
+        assertEquals(listOf(ComposerDirectoryTarget.Session("sess-valid") to true), requests)
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        suggestionNode("review-pr").assertIsDisplayed()
     }
 }
