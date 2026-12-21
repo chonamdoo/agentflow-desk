@@ -205,6 +205,13 @@ describe("orchestration contracts (§8)", () => {
       resolvedAt: null,
     };
     expect(ConflictRecord.parse(record)).toEqual(record);
+    const limited = { ...record, supportedResolutions: ["skip", "force"] };
+    expect(ConflictRecord.parse(limited)).toEqual(limited);
+    expect(ConflictRecord.safeParse({ ...record, supportedResolutions: ["other"] }).success).toBe(
+      false,
+    );
+    const blocked = { status: "conflict", existing: [work], supportedResolutions: ["skip"] };
+    expect(StartWorkResult.parse(blocked)).toEqual(blocked);
     expect(InboxItemKind.parse("conflict")).toBe("conflict");
     expect(
       StartWorkResult.parse({ status: "conflict", existing: [work], conflictId: "conflict:1" }),

@@ -1,3 +1,5 @@
+pub mod conflicts;
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -841,6 +843,8 @@ type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
     Option<&'a crate::pm_swarm::RoleTurnGuard>,
     Option<&'b PriorFlagNarrow<'c>>,
     Option<SessionTurnPublishHook<'d>>,
+    Option<&'a conflicts::Force>,
+    Option<&'a str>,
 );
 
 fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
@@ -2948,8 +2952,26 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, None, None),
+            (role_guard, None, None, None, None),
             origin,
+        )
+    }
+
+    pub fn append_initial_session_turn(
+        &self,
+        session_id: &str,
+        body: &Value,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        force: Option<&conflicts::Force>,
+        owner: Option<&str>,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            "messages",
+            body,
+            (None, &TurnEffortPatch::Unchanged),
+            (role_guard, None, None, force, owner),
+            TurnOrigin::Owner,
         )
     }
 
@@ -2967,7 +2989,7 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, Some(prior), publish),
+            (role_guard, Some(prior), publish, None, None),
             origin,
         )
     }
@@ -2978,7 +3000,7 @@ impl DeskDb {
         action: &str,
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish): SessionTurnInnerContext<'_, '_, '_, '_>,
+        (role_guard, prior, publish, force, owner): SessionTurnInnerContext<'_, '_, '_, '_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         Self::validate_session_turn_action(action)?;
@@ -3462,6 +3484,11 @@ impl DeskDb {
                     && !applied_quotes.is_empty()
                 {
                     response["appliedQuotes"] = Value::Array(applied_quotes.clone());
+                }
+                if let Some(force) = force {
+                    conflicts::finish_force(tx, force, &sid)?;
+                } else {
+                    conflicts::dismiss_replaced(tx, updated.project_id.as_deref(), owner, &payload)?;
                 }
                 if let Some(publish) = publish {
                     publish()?;
@@ -5068,76 +5095,6 @@ impl DeskDb {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
-        })
-    }
-
-    pub fn list_conflicts(&self, project_id: Option<&str>) -> Result<Vec<Value>, DbError> {
-        let pid = project_id.map(ToString::to_string);
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, project_id, record, created_at FROM conflicts \
-                 WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at DESC LIMIT 200",
-            )?;
-            let rows = stmt
-                .query_map([pid.as_deref()], |r| {
-                    let raw: String = r.get(2)?;
-                    let record: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "projectId": r.get::<_, Option<String>>(1)?,
-                        "record": record,
-                        "createdAt": r.get::<_, String>(3)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-    }
-
-    pub fn resolve_conflict(&self, id: &str, body: &Value) -> Result<Value, DbError> {
-        let cid = id.to_string();
-        let res = body.clone();
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let raw: Option<String> = tx
-                    .query_row(
-                        "SELECT record FROM conflicts WHERE id = ?1 LIMIT 1",
-                        [&cid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let Some(record_str) = raw else {
-                    return Err(DbError::NotFound {
-                        code: "conflict_not_found",
-                        message: format!("Conflict {cid} not found"),
-                    });
-                };
-                let mut record: Value =
-                    serde_json::from_str(&record_str).unwrap_or_else(|_| json!({}));
-                if let Some(obj) = record.as_object_mut() {
-                    obj.insert("status".to_string(), Value::String("resolved".to_string()));
-                    obj.insert("resolvedAt".to_string(), Value::String(now.clone()));
-                    obj.insert("resolution".to_string(), res.clone());
-                }
-                let updated_str = serde_json::to_string(&record)?;
-                tx.execute(
-                    "UPDATE conflicts SET record = ?2 WHERE id = ?1",
-                    params![cid, updated_str],
-                )?;
-                let _ = tx.execute(
-                    "UPDATE inbox_items SET status = 'resolved', resolved_at = ?2, updated_at = ?2 \
-                     WHERE id = ?1",
-                    params![cid, now],
-                );
-                let seq = append_event_on_conn(
-                    tx,
-                    None,
-                    "conflict.resolved",
-                    &json!({ "conflictId": cid }),
-                )?;
-                Ok(json!({ "ok": true, "seq": seq, "id": cid, "record": record }))
-            })
         })
     }
 

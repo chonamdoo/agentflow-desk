@@ -87,6 +87,7 @@ export const StartWorkResult = z.discriminatedUnion("status", [
     existing: z.array(WorkSummary).min(1),
     /** Inbox conflict item persisted for this attempt (user starts), resolvable later. */
     conflictId: Id.optional(),
+    supportedResolutions: z.array(z.lazy(() => ConflictResolution)).optional(),
   }),
 ]);
 export type StartWorkResult = z.infer<typeof StartWorkResult>;

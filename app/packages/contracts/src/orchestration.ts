@@ -2,7 +2,14 @@ import { z } from "zod";
 import { GitHubIssueRef, GitHubPrRef, Id, JsonValue, ProviderId, Timestamp } from "./common";
 import { InboxItemKind, InboxItemStatus } from "./entities/inbox";
 import { AutonomyMode, FactoryLoopState } from "./factory";
-import { ConflictDecision, ScheduledRun, StartedBy, WorkKey, WorkSummary } from "./work";
+import {
+  ConflictDecision,
+  ConflictResolution,
+  ScheduledRun,
+  StartedBy,
+  WorkKey,
+  WorkSummary,
+} from "./work";
 
 /**
  * Orchestration (§8): typed notices that wake the PM and the orchestrator, the status digest
@@ -360,6 +367,7 @@ export const ConflictRecord = z.object({
   start: JsonValue,
   status: InboxItemStatus,
   resolution: ConflictDecision.nullable(),
+  supportedResolutions: z.array(ConflictResolution).optional(),
   /** The `StartSessionResponse` of the retried start. */
   outcome: JsonValue.nullable(),
   createdAt: Timestamp,
