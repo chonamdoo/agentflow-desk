@@ -78,6 +78,8 @@ export const enShell = {
   "subscriptions.notSupported": "Limit check not supported",
   "subscriptions.refresh": "Refresh limits",
   "subscriptions.refreshing": "Refreshing limits…",
+  "subscriptions.refreshHost": "Refresh {host} host limits",
+  "subscriptions.refreshingHost": "Refreshing {host} host limits…",
   "subscriptions.refreshFailed": "Could not refresh limits.",
   "subscriptions.reset": "Resets {time}",
   "subscriptions.login": "Sign in again.",

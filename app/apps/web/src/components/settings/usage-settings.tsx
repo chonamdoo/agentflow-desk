@@ -15,7 +15,7 @@ import {
 import {
   type Account,
   accountStatusKey,
-  hasRefreshableHostEntry,
+  refreshableHostServices,
   summaryServices,
 } from "@/components/usage/summary-services";
 import { useI18n } from "@/lib/i18n";
@@ -125,10 +125,12 @@ function SubscriptionUsage() {
     undefined,
   );
   const now = useNow();
-  const { data, isError, isPending } = useRateLimits();
+  const { data, isError } = useRateLimits();
   const refresh = useRefreshHostRateLimits();
-  if (isError) return <p role="alert">{t("subscriptions.failed")}</p>;
-  if (isPending) return <p role="status">{t("settings.usage.loading")}</p>;
+  if (!data) {
+    if (isError) return <p role="alert">{t("subscriptions.failed")}</p>;
+    return <p role="status">{t("settings.usage.loading")}</p>;
+  }
   const services = summaryServices(
     data,
     session?.accountId,
@@ -137,13 +139,16 @@ function SubscriptionUsage() {
     "periods",
   );
   if (!services.length) return <p>{t("settings.usage.unavailable")}</p>;
-  const canRefreshHost = hasRefreshableHostEntry(services);
+  const refreshableHosts = refreshableHostServices(services);
+  const refreshHostLabel = refreshableHosts
+    .map((service) => service.displayName ?? PROVIDER_NAMES[service.provider] ?? service.provider)
+    .join(", ");
   const current = services.find(
     (s) => s.provider === session?.provider && s.accounts.some((a) => a.active),
   );
   return (
     <>
-      {canRefreshHost && (
+      {refreshableHosts.length > 0 && (
         <div className="space-y-[var(--s1u)]">
           <Button
             type="button"
@@ -155,7 +160,9 @@ function SubscriptionUsage() {
             }}
           >
             <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />
-            {refresh.isPending ? t("subscriptions.refreshing") : t("subscriptions.refresh")}
+            {refresh.isPending
+              ? t("subscriptions.refreshingHost", { host: refreshHostLabel })
+              : t("subscriptions.refreshHost", { host: refreshHostLabel })}
           </Button>
           {refresh.isError && (
             <p role="alert" className="text-xs text-[var(--failed)]">

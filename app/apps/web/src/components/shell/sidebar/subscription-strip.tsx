@@ -22,7 +22,7 @@ import {
 import {
   type Account,
   accountStatusKey,
-  hasRefreshableHostEntry,
+  refreshableHostServices,
   type Service,
   summaryServices,
 } from "@/components/usage/summary-services";
@@ -171,7 +171,12 @@ function ServiceButton({
   const first = services[0];
   const current = first?.accounts[0];
   if (!first || !current) return null;
-  const canRefreshHost = hasRefreshableHostEntry(services);
+  const refreshableHosts = refreshableHostServices(services);
+  const canRefreshHost = refreshableHosts.length > 0;
+  const refreshHostLabel = refreshableHosts
+    .map((service) => service.displayName ?? PROVIDER_NAMES[service.provider] ?? service.provider)
+    .join(", ");
+  const multiService = services.length > 1;
   const count = services.reduce((sum, g) => sum + g.accounts.length, 0);
   const title = bundle
     ? t("subscriptions.strip")
@@ -212,7 +217,7 @@ function ServiceButton({
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (!next) refresh.reset();
+        if (!next && !refresh.isPending) refresh.reset();
       }}
     >
       <PopoverTrigger asChild>
@@ -355,7 +360,13 @@ function ServiceButton({
                 }}
               >
                 <span>
-                  {refresh.isPending ? t("subscriptions.refreshing") : t("subscriptions.refresh")}
+                  {refresh.isPending
+                    ? multiService
+                      ? t("subscriptions.refreshingHost", { host: refreshHostLabel })
+                      : t("subscriptions.refreshing")
+                    : multiService
+                      ? t("subscriptions.refreshHost", { host: refreshHostLabel })
+                      : t("subscriptions.refresh")}
                 </span>
                 <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />
               </Button>
@@ -470,7 +481,10 @@ export function SubscriptionStrip({
   const fallback = useProviderAccountsList({ enabled: !!limits.data && !limits.data.summary });
   const { t } = useI18n();
   if (!limits.data?.summary && fallback.data?.isBOff) return null;
-  if (limits.isError || (!limits.data?.summary && fallback.isError)) {
+  if (
+    (!limits.data && limits.isError) ||
+    (!limits.data?.summary && !fallback.data && fallback.isError)
+  ) {
     return (
       <Link className="text-xs text-fg3" to="/reports">
         {t("subscriptions.failed")}

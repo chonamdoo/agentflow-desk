@@ -83,6 +83,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "subscriptions.notSupported": "한도 조회 미지원",
   "subscriptions.refresh": "한도 새로고침",
   "subscriptions.refreshing": "한도 확인 중…",
+  "subscriptions.refreshHost": "{host} 기본 연결 한도 새로고침",
+  "subscriptions.refreshingHost": "{host} 기본 연결 한도 확인 중…",
   "subscriptions.refreshFailed": "한도를 새로고침하지 못했습니다.",
   "subscriptions.reset": "초기화 {time}",
   "subscriptions.login": "다시 로그인해 주세요.",

@@ -42,12 +42,19 @@ export function accountStatusKey(account: Account): MessageKey {
   return "subscriptions.unknown";
 }
 
-export function hasRefreshableHostEntry(services: readonly Service[]): boolean {
-  return services.some((service) =>
-    service.accounts.some(
-      (account) => account.entry?.source === "host" && account.entry.state !== "unmetered",
-    ),
-  );
+function isRefreshableHostAccount(account: Account): boolean {
+  const entry = account.entry;
+  if (!entry || entry.source !== "host" || account.signedOut || entry.state === "unmetered") {
+    return false;
+  }
+  if (typeof entry.manualRefreshAllowed === "boolean") {
+    return entry.manualRefreshAllowed;
+  }
+  return entry.unavailableReason === "manual_only";
+}
+
+export function refreshableHostServices(services: readonly Service[]): Service[] {
+  return services.filter((service) => service.accounts.some(isRefreshableHostAccount));
 }
 
 export function summaryServices(

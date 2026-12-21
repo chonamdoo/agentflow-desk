@@ -556,6 +556,7 @@ describe("Sidebar subscription limits", () => {
             windowId: "5h",
             validity: "fresh",
             unavailableReason: null,
+            manualRefreshAllowed: true,
           },
           {
             provider: "agy",
@@ -570,6 +571,7 @@ describe("Sidebar subscription limits", () => {
             windowId: null,
             validity: "unavailable",
             unavailableReason: "manual_only",
+            manualRefreshAllowed: false,
           },
           {
             provider: "codex",
@@ -584,6 +586,7 @@ describe("Sidebar subscription limits", () => {
             windowId: null,
             validity: "unavailable",
             unavailableReason: "manual_only",
+            manualRefreshAllowed: false,
           },
         ],
       },
@@ -800,5 +803,522 @@ describe("Sidebar subscription limits", () => {
     });
     expect(unknownBtn.querySelector('circle[stroke="var(--line)"]')).toBeTruthy();
     expect(unknownBtn.querySelector('circle[stroke="var(--needs)"]')).toBeNull();
+  });
+
+  it("gates manual refresh by manualRefreshAllowed with old-server manual_only host fallback and blocks wrong-service triggers", async () => {
+    const futureReset = new Date(Date.now() + 3_600_000).toISOString();
+    const observedAt = new Date().toISOString();
+    const limitsPayload: RateLimitsResponse = {
+      summary: {
+        refreshAfterSeconds: 300,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "default:claude",
+            displayName: "Claude",
+            accountLabel: null,
+            source: "host",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: null,
+            manualRefreshAllowed: false,
+          },
+          {
+            provider: "unsupported",
+            accountId: "default:unsupported",
+            displayName: "Unsupported",
+            accountLabel: null,
+            source: "host",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: "not_supported",
+            manualRefreshAllowed: false,
+          },
+          {
+            provider: "signedout",
+            accountId: "default:signedout",
+            displayName: "SignedOut",
+            accountLabel: null,
+            source: "host",
+            state: "needs_login",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: "auth_failed",
+            manualRefreshAllowed: true,
+          },
+          {
+            provider: "expired",
+            accountId: "default:expired",
+            displayName: "ExpiredHost",
+            accountLabel: null,
+            source: "host",
+            state: "expired",
+            remainingPercent: null,
+            observedAt,
+            resetsAt: futureReset,
+            windowId: "5h",
+            validity: "expired",
+            unavailableReason: null,
+            manualRefreshAllowed: true,
+          },
+          {
+            provider: "fetchfailed",
+            accountId: "default:fetchfailed",
+            displayName: "FetchFailedHost",
+            accountLabel: null,
+            source: "host",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: "fetch_failed",
+            manualRefreshAllowed: true,
+          },
+          {
+            provider: "legacymanual",
+            accountId: "default:legacymanual",
+            displayName: "LegacyManual",
+            accountLabel: null,
+            source: "host",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: "manual_only",
+          },
+          {
+            provider: "legacypassive",
+            accountId: "default:legacypassive",
+            displayName: "LegacyPassive",
+            accountLabel: null,
+            source: "host",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: null,
+          },
+        ],
+      },
+      windows: [],
+      warnPercent: 85,
+      billing: {},
+    };
+
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const rawUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl, serverOrigin);
+        calls.push(`${url.pathname}${url.search}`);
+        if (url.pathname === "/api/usage/limits") return jsonResponse(limitsPayload);
+        throw new Error(`Unexpected fetch: ${url.pathname}${url.search}`);
+      }),
+    );
+
+    renderWithClient(<SubscriptionStrip />, createHttpClient(serverOrigin), { withRouter: true });
+
+    const checkPopover = async (
+      buttonPattern: RegExp,
+      dialogName: string,
+      expectedText: string,
+      expectsRefresh: boolean,
+    ) => {
+      fireEvent.click(await screen.findByRole("button", { name: buttonPattern }));
+      const dialog = within(await screen.findByRole("dialog", { name: dialogName }));
+      expect(dialog.getByText(expectedText)).toBeTruthy();
+      if (expectsRefresh) {
+        expect(dialog.getByRole("button", { name: "Refresh limits" })).toBeTruthy();
+      } else {
+        expect(dialog.queryByRole("button", { name: "Refresh limits" })).toBeNull();
+      }
+      fireEvent.keyDown(document, { key: "Escape" });
+    };
+
+    await checkPopover(
+      /Claude · Host connection · Limit unavailable/,
+      "Claude",
+      "Limit unavailable",
+      false,
+    );
+    await checkPopover(
+      /Unsupported · Host connection · Limit check not supported/,
+      "Unsupported",
+      "Limit check not supported",
+      false,
+    );
+    await checkPopover(
+      /SignedOut · Host connection · Sign in again\./,
+      "SignedOut",
+      "Sign in again.",
+      false,
+    );
+    await checkPopover(
+      /ExpiredHost · Host connection · Awaiting new reading/,
+      "ExpiredHost",
+      "Awaiting new reading",
+      true,
+    );
+    await checkPopover(
+      /FetchFailedHost · Host connection · Limit unavailable/,
+      "FetchFailedHost",
+      "Limit unavailable",
+      true,
+    );
+    await checkPopover(
+      /LegacyManual · Host connection · Manual refresh required/,
+      "LegacyManual",
+      "Manual refresh required",
+      true,
+    );
+    await checkPopover(
+      /LegacyPassive · Host connection · Limit unavailable/,
+      "LegacyPassive",
+      "Limit unavailable",
+      false,
+    );
+    expect(calls).toEqual(["/api/usage/limits"]);
+  });
+
+  it("retains last known limits in sidebar popover on failed update and recovers on retry", async () => {
+    const futureReset = new Date(Date.now() + 3_600_000).toISOString();
+    const observedAt = new Date().toISOString();
+    const makePayload = (fiveHourUsed: number, weeklyUsed: number): RateLimitsResponse => ({
+      summary: {
+        refreshAfterSeconds: 300,
+        entries: [
+          {
+            provider: "agy",
+            accountId: "default:agy",
+            displayName: "Antigravity (agy)",
+            accountLabel: null,
+            source: "host",
+            state: "available",
+            remainingPercent: 100 - fiveHourUsed,
+            observedAt,
+            resetsAt: futureReset,
+            windowId: "5h",
+            validity: "fresh",
+            unavailableReason: null,
+            manualRefreshAllowed: true,
+          },
+        ],
+      },
+      windows: [
+        reading("5h", fiveHourUsed, {
+          provider: "agy",
+          accountId: "default:agy",
+          label: "5h",
+          observedAt,
+          usedPercentAt: observedAt,
+          resetsAt: futureReset,
+        }),
+        reading("weekly", weeklyUsed, {
+          provider: "agy",
+          accountId: "default:agy",
+          label: "Weekly",
+          observedAt,
+          usedPercentAt: observedAt,
+          resetsAt: futureReset,
+        }),
+      ],
+      warnPercent: 85,
+      billing: { agy: "subscription" },
+    });
+
+    let limitsCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const rawUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl, serverOrigin);
+        if (url.pathname === "/api/usage/limits") {
+          limitsCalls += 1;
+          if (limitsCalls === 1) return jsonResponse(makePayload(36, 37));
+          if (limitsCalls === 2) {
+            return jsonResponse({ error: { code: "internal", message: "limits failed" } }, 500);
+          }
+          return jsonResponse(makePayload(42, 43));
+        }
+        if (url.pathname === "/api/setup/status" && url.search === "?refresh=1") {
+          return jsonResponse(setupOkPayload());
+        }
+        throw new Error(`Unexpected fetch: ${url.pathname}${url.search}`);
+      }),
+    );
+
+    renderWithClient(<SubscriptionStrip />, createHttpClient(serverOrigin), { withRouter: true });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Antigravity \(agy\) · Host connection · 5h 64%/ }),
+    );
+    const dialog = within(await screen.findByRole("dialog", { name: "Antigravity (agy)" }));
+    expect(dialog.getByText("64% left")).toBeTruthy();
+    expect(dialog.getByText("63% left")).toBeTruthy();
+
+    fireEvent.click(dialog.getByRole("button", { name: "Refresh limits" }));
+    expect(await dialog.findByRole("alert")).toBeTruthy();
+    expect(dialog.getByRole("alert").textContent).toBe("Could not refresh limits.");
+    expect(dialog.getByText("64% left")).toBeTruthy();
+    expect(dialog.getByText("63% left")).toBeTruthy();
+    expect(screen.queryByText("Usage unavailable")).toBeNull();
+
+    const retryBtn = dialog.getByRole("button", { name: "Refresh limits" }) as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(false);
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(dialog.getByText("58% left")).toBeTruthy();
+      expect(dialog.getByText("57% left")).toBeTruthy();
+    });
+    expect(dialog.queryByRole("alert")).toBeNull();
+  });
+
+  it("explicitly names the refreshable host in a multi-service bundle popover", async () => {
+    const limitsPayload: RateLimitsResponse = {
+      summary: {
+        refreshAfterSeconds: 300,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "default:claude",
+            displayName: "Claude",
+            accountLabel: null,
+            source: "host",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: null,
+            manualRefreshAllowed: false,
+          },
+          {
+            provider: "agy",
+            accountId: "default:agy",
+            displayName: "Antigravity (agy)",
+            accountLabel: null,
+            source: "host",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: "manual_only",
+            manualRefreshAllowed: true,
+          },
+        ],
+      },
+      windows: [],
+      warnPercent: 85,
+      billing: { claude: "subscription", agy: "subscription" },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const rawUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl, serverOrigin);
+        if (url.pathname === "/api/usage/limits") return jsonResponse(limitsPayload);
+        throw new Error(`Unexpected fetch: ${url.pathname}${url.search}`);
+      }),
+    );
+
+    renderWithClient(<SubscriptionStrip bundle />, createHttpClient(serverOrigin), {
+      withRouter: true,
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Remaining subscription limits/ }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(
+      dialog.getByRole("button", { name: "Refresh Antigravity (agy) host limits" }),
+    ).toBeTruthy();
+  });
+
+  it("preserves in-flight host refresh across popover close and reopen, surfaces failure, and retries without parallel requests", async () => {
+    const futureReset = new Date(Date.now() + 3_600_000).toISOString();
+    const observedAt = new Date().toISOString();
+    const initialLimits: RateLimitsResponse = {
+      summary: {
+        refreshAfterSeconds: 300,
+        entries: [
+          {
+            provider: "agy",
+            accountId: "default:agy",
+            displayName: "Antigravity (agy)",
+            accountLabel: null,
+            source: "host",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            validity: "unavailable",
+            unavailableReason: "manual_only",
+            manualRefreshAllowed: true,
+          },
+        ],
+      },
+      windows: [],
+      warnPercent: 85,
+      billing: { agy: "subscription" },
+    };
+    const refreshedLimits: RateLimitsResponse = {
+      summary: {
+        refreshAfterSeconds: 300,
+        entries: [
+          {
+            provider: "agy",
+            accountId: "default:agy",
+            displayName: "Antigravity (agy)",
+            accountLabel: null,
+            source: "host",
+            state: "available",
+            remainingPercent: 64,
+            observedAt,
+            resetsAt: futureReset,
+            windowId: "5h",
+            validity: "fresh",
+            unavailableReason: null,
+            manualRefreshAllowed: true,
+          },
+        ],
+      },
+      windows: [
+        reading("5h", 36, {
+          provider: "agy",
+          accountId: "default:agy",
+          label: "5h",
+          observedAt,
+          usedPercentAt: observedAt,
+          resetsAt: futureReset,
+        }),
+        reading("weekly", 37, {
+          provider: "agy",
+          accountId: "default:agy",
+          label: "Weekly",
+          observedAt,
+          usedPercentAt: observedAt,
+          resetsAt: futureReset,
+        }),
+      ],
+      warnPercent: 85,
+      billing: { agy: "subscription" },
+    };
+
+    const calls: string[] = [];
+    const firstSetup = Promise.withResolvers<Response>();
+    const secondSetup = Promise.withResolvers<Response>();
+    let setupCalls = 0;
+    let limitsCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl, serverOrigin);
+        const method = (init?.method ?? "GET").toUpperCase();
+        calls.push(`${method} ${url.pathname}${url.search}`);
+        if (url.pathname === "/api/usage/limits") {
+          limitsCalls += 1;
+          return jsonResponse(limitsCalls === 1 ? initialLimits : refreshedLimits);
+        }
+        if (url.pathname === "/api/setup/status" && url.search === "?refresh=1") {
+          setupCalls += 1;
+          return setupCalls === 1 ? firstSetup.promise : secondSetup.promise;
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url.pathname}${url.search}`);
+      }),
+    );
+
+    renderWithClient(<SubscriptionStrip />, createHttpClient(serverOrigin), { withRouter: true });
+
+    const trigger = await screen.findByRole("button", {
+      name: /Antigravity \(agy\) · Host connection · Manual refresh required/,
+    });
+    fireEvent.click(trigger);
+    const firstDialog = within(await screen.findByRole("dialog", { name: "Antigravity (agy)" }));
+
+    fireEvent.click(firstDialog.getByRole("button", { name: "Refresh limits" }));
+    await waitFor(() => {
+      expect(firstDialog.getByRole("button", { name: "Refreshing limits…" })).toBeTruthy();
+    });
+    expect(calls).toEqual(["GET /api/usage/limits", "GET /api/setup/status?refresh=1"]);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(trigger);
+    const reopenedDialog = within(await screen.findByRole("dialog", { name: "Antigravity (agy)" }));
+    const pendingBtn = reopenedDialog.getByRole("button", {
+      name: "Refreshing limits…",
+    }) as HTMLButtonElement;
+    expect(pendingBtn.disabled).toBe(true);
+    expect(pendingBtn.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");
+    fireEvent.click(pendingBtn);
+    expect(calls).toEqual(["GET /api/usage/limits", "GET /api/setup/status?refresh=1"]);
+
+    firstSetup.resolve(jsonResponse({ error: { code: "internal", message: "probe failed" } }, 500));
+    expect(await reopenedDialog.findByRole("alert")).toBeTruthy();
+    expect(reopenedDialog.getByRole("alert").textContent).toBe("Could not refresh limits.");
+
+    const retryBtn = reopenedDialog.getByRole("button", {
+      name: "Refresh limits",
+    }) as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(false);
+    expect(retryBtn.querySelector("svg")?.getAttribute("class") ?? "").not.toContain(
+      "animate-spin",
+    );
+    expect(calls).toEqual(["GET /api/usage/limits", "GET /api/setup/status?refresh=1"]);
+
+    fireEvent.click(retryBtn);
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(reopenedDialog.getByRole("button", { name: "Refreshing limits…" })).toBeTruthy();
+    });
+    expect(calls).toEqual([
+      "GET /api/usage/limits",
+      "GET /api/setup/status?refresh=1",
+      "GET /api/setup/status?refresh=1",
+    ]);
+
+    secondSetup.resolve(jsonResponse(setupOkPayload()));
+    await waitFor(() => {
+      expect(reopenedDialog.getByText("64% left")).toBeTruthy();
+      expect(reopenedDialog.getByText("63% left")).toBeTruthy();
+    });
+    expect(
+      reopenedDialog.getAllByRole("progressbar").map((el) => el.getAttribute("aria-valuenow")),
+    ).toEqual(["64", "63"]);
+    expect(reopenedDialog.queryByRole("alert")).toBeNull();
+    expect(calls).toEqual([
+      "GET /api/usage/limits",
+      "GET /api/setup/status?refresh=1",
+      "GET /api/setup/status?refresh=1",
+      "GET /api/usage/limits",
+    ]);
   });
 });
