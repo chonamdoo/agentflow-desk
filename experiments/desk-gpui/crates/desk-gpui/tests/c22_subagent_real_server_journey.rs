@@ -57,6 +57,10 @@ fn write_fake_c22_claude(dir: &Path) -> PathBuf {
     let claude_path = dir.join("claude");
     let script = r#"#!/bin/sh
 set -eu
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","accountId":"acct-c22-e2e-synthetic","orgId":"org-c22-e2e-synthetic"}'
+  exit 0
+fi
 case "$*" in
   *--version*)
     printf 'claude 2.1.100 (Claude Code)\n'
@@ -260,6 +264,18 @@ fn wait_server_session_idle(base_url: &str, token: &str, sid: &str) {
             token,
             None,
         );
+        if st == 200
+            && snap["turns"].as_array().is_some_and(|turns| {
+                turns
+                    .iter()
+                    .any(|t| matches!(t["status"].as_str(), Some("failed" | "cancelled")))
+            })
+        {
+            panic!(
+                "C22 session {sid} turn failed before producing two subagents: status={} turns={}",
+                snap["session"]["status"], snap["turns"]
+            );
+        }
         if st == 200
             && snap["session"]["status"] == "idle"
             && snap["items"].as_array().is_some_and(|items| {

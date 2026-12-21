@@ -227,6 +227,10 @@ fn write_fake_c58_cli(dir: &Path) -> PathBuf {
     let claude_script = r#"#!/bin/sh
 set -eu
 calls="${0%/*}/calls.log"
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","accountId":"acct-c58-e2e-synthetic","orgId":"org-c58-e2e-synthetic"}'
+  exit 0
+fi
 case "$*" in
   *--version*)
     printf 'claude 2.1.0\n'
@@ -502,6 +506,16 @@ fn wait_server_session_idle(base_url: &str, token: &str, sid: &str, min_turns: u
             None,
         );
         if st == 200 {
+            if snap["turns"].as_array().is_some_and(|turns| {
+                turns
+                    .iter()
+                    .any(|t| matches!(t["status"].as_str(), Some("failed" | "cancelled")))
+            }) {
+                panic!(
+                    "C58 session {sid} turn failed: status={} turns={}",
+                    snap["session"]["status"], snap["turns"]
+                );
+            }
             let done_turns = snap["turns"]
                 .as_array()
                 .map(|arr| {
