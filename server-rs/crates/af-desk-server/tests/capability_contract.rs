@@ -67,6 +67,7 @@ const EXPECTED_IDS: &[&str] = &[
     "qa.ios_simulator_input",
     "qa.ios_simulator_advanced",
     "oncall.repro",
+    "oncall.repro_mobile_lease",
     "af.gc_run",
     "af.incident_publish",
     "providers.agy_read_only",
@@ -114,6 +115,7 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
     "qa.mobile_tooling",
     "qa.ios_simulator_input",
     "oncall.repro",
+    "oncall.repro_mobile_lease",
     "automations.power_gate",
     "lsp.manager",
     "lsp.bridge",
@@ -637,6 +639,7 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
 
     let (_, body) = request(h.port(), Some(TOKEN), "GET", "/api/snapshot").await;
     assert!(body["features"]["automations"].is_boolean(), "{body}");
+    assert_eq!(items["oncall.repro_mobile_lease"], items["oncall.repro"]);
     h.shutdown().await;
 }
 
@@ -748,22 +751,10 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
         assert!(body["error"].get("capability").is_none(), "{body}");
     }
 
-    let (host_status, host_body) =
-        websocket_upgrade(h.port(), "/ws/browser-host", Some(TOKEN)).await;
-    assert_eq!(host_status, 501, "/ws/browser-host: {host_body}");
-    assert_rejected(
-        StatusCode::NOT_IMPLEMENTED,
-        &host_body,
-        "workbench.browser",
-        "not_built",
-        "WS /ws/browser-host",
-    );
-    for path in ["/ws/browser", "/ws/browser-host"] {
-        let (status, body) = websocket_upgrade(h.port(), path, None).await;
-        assert_eq!(status, 401, "unauthenticated WS {path}: {body}");
-        assert!(body["error"].get("capability").is_none(), "{body}");
-        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
-    }
+    let (status, body) = websocket_upgrade(h.port(), "/ws/browser", None).await;
+    assert_eq!(status, 401, "unauthenticated WS /ws/browser: {body}");
+    assert!(body["error"].get("capability").is_none(), "{body}");
+    assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
     if items["workbench.browser"]["state"] == "unavailable" {
         let browser_reason = items["workbench.browser"]["reason"]
             .as_str()
@@ -874,6 +865,29 @@ async fn t5_other_error_envelopes_keep_their_shape() {
     let (status, body) = request(h.port(), Some(TOKEN), "GET", "/api/updates").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.get("error") == Some(&Value::Null), "{body}");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn browser_host_ws_rejects_unauthenticated_and_authorized_requests() {
+    let h = Harness::start("browser-host").await;
+    for token in [None, Some("wrong-token-0123456789abcdef0123456789")] {
+        let (status, body) = websocket_upgrade(h.port(), "/ws/browser-host", token).await;
+        assert_eq!(status, 401, "unauthenticated WS /ws/browser-host: {body}");
+        assert!(body["error"].get("capability").is_none(), "{body}");
+        assert!(body["error"].get("reason").is_none(), "{body}");
+        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
+    }
+    let (host_status, host_body) =
+        websocket_upgrade(h.port(), "/ws/browser-host", Some(TOKEN)).await;
+    assert_eq!(host_status, 501, "/ws/browser-host: {host_body}");
+    assert_rejected(
+        StatusCode::NOT_IMPLEMENTED,
+        &host_body,
+        "workbench.browser",
+        "not_built",
+        "WS /ws/browser-host",
+    );
     h.shutdown().await;
 }
 

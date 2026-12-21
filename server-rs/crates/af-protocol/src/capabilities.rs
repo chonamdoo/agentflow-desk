@@ -72,6 +72,7 @@ define_capability_ids!(
     QaIosSimulatorInput => "qa.ios_simulator_input",
     QaIosSimulatorAdvanced => "qa.ios_simulator_advanced",
     OncallRepro => "oncall.repro",
+    OncallReproMobileLease => "oncall.repro_mobile_lease",
     AfGcRun => "af.gc_run",
     AfIncidentPublish => "af.incident_publish",
     ProvidersAgyReadOnly => "providers.agy_read_only",

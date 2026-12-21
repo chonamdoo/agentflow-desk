@@ -175,8 +175,6 @@ pub async fn serve_socket(
         "/ws/pty" => {
             super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, data_dir).await
         }
-        "/ws/browser" => run_browser_relay_ws(&mut ws, realtime, false).await,
-        "/ws/browser-host" => run_browser_relay_ws(&mut ws, realtime, true).await,
         _ => {
             let _ = ws.close(None).await;
         }
@@ -708,57 +706,6 @@ pub(super) async fn resolve_pty_ready_payload(
     }
 
     Value::Object(ready)
-}
-
-async fn run_browser_relay_ws(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
-    realtime: Arc<Batch4State>,
-    is_host: bool,
-) {
-    let role = if is_host { "host" } else { "client" };
-    let hello = json!({ "type": "browser.connected", "role": role });
-    if ws
-        .send(Message::Text(hello.to_string().into()))
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let mut rx = realtime.browser_relay_tx.subscribe();
-    loop {
-        tokio::select! {
-            incoming = ws.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(txt))) => {
-                        let envelope = json!({ "from": role, "message": serde_json::from_str::<Value>(&txt).unwrap_or(Value::String(txt.to_string())) });
-                        let _ = realtime.browser_relay_tx.send(envelope.to_string());
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        if ws.send(Message::Pong(data)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(_)) => break,
-                    _ => {}
-                }
-            }
-            relayed = rx.recv() => {
-                match relayed {
-                    Ok(raw) => {
-                        let parsed = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
-                        if parsed.get("from").and_then(Value::as_str) != Some(role)
-                            && ws.send(Message::Text(raw.into())).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

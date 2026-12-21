@@ -37,7 +37,6 @@ pub struct Batch4State {
     pub frame_tx: broadcast::Sender<Arc<str>>,
     pub db_notify_tx: broadcast::Sender<()>,
     pub personal_capability_tx: broadcast::Sender<()>,
-    pub browser_relay_tx: broadcast::Sender<String>,
     pub last_broadcast_seq: AtomicI64,
     pub computer_use: Arc<ComputerUseManager>,
     pub pty_sessions: Arc<PtySessionRegistry>,
@@ -54,14 +53,12 @@ impl Default for Batch4State {
         let (frame_tx, _) = broadcast::channel(64);
         let (db_notify_tx, _) = broadcast::channel(256);
         let (personal_capability_tx, _) = broadcast::channel(64);
-        let (browser_relay_tx, _) = broadcast::channel(128);
         Self {
             events_tx,
             ephemeral_tx,
             frame_tx,
             db_notify_tx,
             personal_capability_tx,
-            browser_relay_tx,
             last_broadcast_seq: AtomicI64::new(0),
             computer_use: Arc::new(ComputerUseManager::new()),
             pty_sessions: Arc::new(PtySessionRegistry::new()),

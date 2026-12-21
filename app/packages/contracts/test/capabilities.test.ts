@@ -75,6 +75,7 @@ describe("capability contract", () => {
     expect(capabilityState(known, "voice.speech")).toEqual(closed);
     expect(capabilityState(undefined, "voice.speech")).toEqual(closed);
     for (const id of [
+      "oncall.repro_mobile_lease",
       "bots.workflow_handoff_steps",
       "bots.workflow_triggers_skills",
       "bots.routine_run_once_on_wake",
@@ -99,6 +100,11 @@ describe("capability contract", () => {
       expect(capabilityState(known, id)).toEqual(closed);
       expect(capabilityState(undefined, id)).toEqual(closed);
     }
+    const generalOnly = Capabilities.parse({
+      schema: 1,
+      items: { "oncall.repro": { state: "available" } },
+    });
+    expect(capabilityState(generalOnly, "oncall.repro_mobile_lease")).toEqual(closed);
     const future = Capabilities.parse({
       schema: 2,
       items: { "voice.speech": { state: "available" } },
