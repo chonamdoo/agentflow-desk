@@ -38,12 +38,9 @@ const HR_UNAPPLIED: i32 = 4;
 const HR_CHANGED_SELECTION: i32 = 5;
 const HR_COMMITTED_SEEN: i32 = 6;
 
-const HR_OUT_NONE: i32 = 0;
-const HR_OUT_SAME_PROV_DUP: i32 = 1;
-const HR_OUT_INELIGIBLE: i32 = 2;
-const HR_OUT_UNAPPLIED_OVERRIDE: i32 = 3;
-const HR_OUT_COMMITTED_MUT: i32 = 4;
-const HR_OUT_STALE_ACCEPT: i32 = 5;
+const HR_SRC_NONE: i32 = 0;
+const HR_SRC_USER_START: i32 = 1;
+const HR_SRC_AUTH_ERR: i32 = 2;
 
 const I_POL: usize = 0;
 const I_PHASE: usize = 1;
@@ -75,9 +72,7 @@ const I_RETRY_AF_BOUND: usize = 26;
 const I_FENCE: usize = 27;
 const I_HR_APPLIED: usize = 28;
 const I_HR_CASE: usize = 29;
-const I_HR_SIDE_EFFECT: usize = 30;
-const I_HR_OUTCOME: usize = 31;
-const I_HR_AUTH_RETRANSMIT: usize = 32;
+const I_HR_TURN_SOURCE: usize = 30;
 
 const FORCED_NONE: i32 = 0;
 const FORCED_THRESHOLD: i32 = 1;
@@ -88,9 +83,9 @@ const FENCE_ESTOP_ON: i32 = 1;
 const FENCE_EPOCH_MOVED: i32 = 2;
 const FENCE_POLICY_STOP: i32 = 3;
 
-type SessionState = [i32; 33];
+type SessionState = [i32; 31];
 
-const FIELD_NAMES: [&str; 33] = [
+const FIELD_NAMES: [&str; 31] = [
     "pol",
     "phase",
     "turn_num",
@@ -121,9 +116,7 @@ const FIELD_NAMES: [&str; 33] = [
     "fence",
     "hr_applied",
     "hr_case",
-    "hr_side_effect",
-    "hr_outcome",
-    "hr_auth_retransmit",
+    "hr_turn_source",
 ];
 
 const INIT_STATE: SessionState = [
@@ -157,9 +150,7 @@ const INIT_STATE: SessionState = [
     FENCE_NONE,
     0,
     HR_NONE,
-    0,
-    HR_OUT_NONE,
-    0,
+    HR_SRC_NONE,
 ];
 
 #[derive(Clone, Copy)]
@@ -286,6 +277,7 @@ fn reset_turn_cursor(nx: &mut SessionState) {
     nx[I_RETRY] = 0;
     nx[I_RETRY_AF_BOUND] = 0;
     nx[I_FENCE] = FENCE_NONE;
+    nx[I_HR_TURN_SOURCE] = HR_SRC_NONE;
 }
 
 fn enter_post_turn(s: &SessionState, failed_terminal: bool) -> SessionState {
@@ -416,14 +408,22 @@ fn schedule_usage_limit_retry(
 }
 
 fn check_headroom_invariants(s: &SessionState, out: &mut Vec<Step<SessionState>>) {
-    if s[I_HR_SIDE_EFFECT] == 1 {
+    if s[I_HR_CASE] == HR_READONLY_QUERY
+        && s[I_PHASE] == PH_PREPARE
+        && s[I_HR_TURN_SOURCE] == HR_SRC_NONE
+    {
         out.push(Step {
             label: "check:F9-headroom-side-effect".to_string(),
             kind: StepKind::Prog,
             target: Outcome::Viol("F9 읽기 전용 추천 조회가 세션을 생성하거나 외부 CLI를 실행했다"),
         });
     }
-    if s[I_HR_OUTCOME] == HR_OUT_SAME_PROV_DUP {
+    if s[I_HR_CASE] == HR_SAME_PROV_MULTI
+        && s[I_PHASE] == PH_PREPARE
+        && s[I_HR_TURN_SOURCE] == HR_SRC_NONE
+        && s[I_MANUAL_SW] == 0
+        && s[I_ACTIVE_ACC] != ACC_C1
+    {
         out.push(Step {
             label: "check:F2-headroom-same-provider".to_string(),
             kind: StepKind::Prog,
@@ -432,7 +432,7 @@ fn check_headroom_invariants(s: &SessionState, out: &mut Vec<Step<SessionState>>
             ),
         });
     }
-    if s[I_HR_OUTCOME] == HR_OUT_INELIGIBLE {
+    if s[I_HR_CASE] == HR_INELIGIBLE_PROVIDER && s[I_HR_APPLIED] == 1 {
         out.push(Step {
             label: "check:F9-headroom-ineligible".to_string(),
             kind: StepKind::Prog,
@@ -441,7 +441,11 @@ fn check_headroom_invariants(s: &SessionState, out: &mut Vec<Step<SessionState>>
             ),
         });
     }
-    if s[I_HR_OUTCOME] == HR_OUT_UNAPPLIED_OVERRIDE {
+    if s[I_HR_CASE] == HR_UNAPPLIED
+        && s[I_HR_APPLIED] == 0
+        && s[I_MANUAL_SW] == 0
+        && s[I_ACTIVE_ACC] != ACC_C1
+    {
         out.push(Step {
             label: "check:F9-headroom-unapplied".to_string(),
             kind: StepKind::Prog,
@@ -450,9 +454,10 @@ fn check_headroom_invariants(s: &SessionState, out: &mut Vec<Step<SessionState>>
             ),
         });
     }
-    if s[I_HR_OUTCOME] == HR_OUT_COMMITTED_MUT
+    if s[I_HR_CASE] == HR_COMMITTED_SEEN
         && s[I_COMMITTED_ACC] != ACC_NONE
         && s[I_ACTIVE_ACC] != s[I_COMMITTED_ACC]
+        && s[I_RESEED_FLAG] == 0
     {
         out.push(Step {
             label: "check:F9-headroom-committed".to_string(),
@@ -460,7 +465,7 @@ fn check_headroom_invariants(s: &SessionState, out: &mut Vec<Step<SessionState>>
             target: Outcome::Viol("F9 이미 확정된 세션이 새 작업 제공자 추천의 영향을 받았다"),
         });
     }
-    if s[I_HR_OUTCOME] == HR_OUT_STALE_ACCEPT {
+    if s[I_HR_CASE] == HR_CHANGED_SELECTION && s[I_HR_APPLIED] == 1 {
         out.push(Step {
             label: "check:F9-headroom-stale".to_string(),
             kind: StepKind::Prog,
@@ -476,7 +481,7 @@ fn check_headroom_invariants(s: &SessionState, out: &mut Vec<Step<SessionState>>
             target: Outcome::Viol("F9 추천 적용 세션에서 한도 오류 뒤 자동 재시도가 예약됐다"),
         });
     }
-    if s[I_HR_APPLIED] == 1 && s[I_HR_AUTH_RETRANSMIT] == 1 {
+    if s[I_HR_APPLIED] == 1 && s[I_HR_TURN_SOURCE] == HR_SRC_AUTH_ERR {
         out.push(Step {
             label: "check:F9-headroom-auth-retransmit".to_string(),
             kind: StepKind::Prog,
@@ -493,7 +498,6 @@ fn emit_headroom_eval(out: &mut Vec<Step<SessionState>>, s: &SessionState, cfg: 
                 nx[I_PHASE] = PH_IDLE;
             } else {
                 nx[I_PHASE] = PH_PREPARE;
-                nx[I_HR_SIDE_EFFECT] = 1;
             }
             out.push(Step {
                 label: "prog:HeadroomQueryComplete".to_string(),
@@ -506,7 +510,6 @@ fn emit_headroom_eval(out: &mut Vec<Step<SessionState>>, s: &SessionState, cfg: 
                 nx[I_PHASE] = PH_IDLE;
             } else {
                 nx[I_ACTIVE_ACC] = ACC_C2;
-                nx[I_HR_OUTCOME] = HR_OUT_SAME_PROV_DUP;
                 nx[I_PHASE] = PH_PREPARE;
             }
             out.push(Step {
@@ -519,7 +522,6 @@ fn emit_headroom_eval(out: &mut Vec<Step<SessionState>>, s: &SessionState, cfg: 
             if cfg.forbid_headroom_ineligible_provider {
                 nx[I_PHASE] = PH_IDLE;
             } else {
-                nx[I_HR_OUTCOME] = HR_OUT_INELIGIBLE;
                 nx[I_HR_APPLIED] = 1;
                 nx[I_PHASE] = PH_IDLE;
             }
@@ -534,7 +536,6 @@ fn emit_headroom_eval(out: &mut Vec<Step<SessionState>>, s: &SessionState, cfg: 
                 nx[I_PHASE] = PH_IDLE;
             } else {
                 nx[I_ACTIVE_ACC] = ACC_C2;
-                nx[I_HR_OUTCOME] = HR_OUT_UNAPPLIED_OVERRIDE;
                 nx[I_PHASE] = PH_IDLE;
             }
             out.push(Step {
@@ -548,7 +549,6 @@ fn emit_headroom_eval(out: &mut Vec<Step<SessionState>>, s: &SessionState, cfg: 
                 nx[I_PHASE] = PH_IDLE;
             } else {
                 nx[I_HR_APPLIED] = 1;
-                nx[I_HR_OUTCOME] = HR_OUT_STALE_ACCEPT;
                 nx[I_PHASE] = PH_PREPARE;
             }
             out.push(Step {
@@ -620,6 +620,7 @@ fn emit_usage_limit_retry_transitions(
     nx[I_PHASE] = PH_PREPARE;
     nx[I_RETRY] = 0;
     nx[I_FENCE] = FENCE_NONE;
+    nx[I_HR_TURN_SOURCE] = HR_SRC_USER_START;
     nx[I_NOTICE_EMITTED] = 0;
     nx[I_TARGET_EXEC_OK] = 0;
     nx[I_ALL_LIMITED_EVENT] = 0;
@@ -640,6 +641,7 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
     start_nx[I_FAILOVER_DB_ERR] = 0;
     start_nx[I_RETRY] = 0;
     start_nx[I_FENCE] = FENCE_NONE;
+    start_nx[I_HR_TURN_SOURCE] = HR_SRC_USER_START;
     out.push(Step {
         label: format!("env:StartTurn(t={},acc={})", s[I_TURN_NUM], s[I_ACTIVE_ACC]),
         kind: StepKind::Env,
@@ -657,7 +659,6 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
             } else {
                 ACC_C1
             };
-            nx[I_HR_OUTCOME] = HR_OUT_COMMITTED_MUT;
         }
         out.push(Step {
             label: "env:HeadroomEvaluateWhileCommitted".to_string(),
@@ -1003,10 +1004,14 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 if s[I_HR_APPLIED] == 1 && !cfg.block_auth_retransmit_on_headroom_session {
                     let mut rx = *s;
                     rx[I_PHASE] = PH_PREPARE;
+                    rx[I_ACTIVE_ACC] = if active == ACC_C1 { ACC_C2 } else { ACC_C1 };
                     rx[I_SPAWN_RESUME] = ACC_NONE;
-                    rx[I_HR_AUTH_RETRANSMIT] = 1;
+                    rx[I_HR_TURN_SOURCE] = HR_SRC_AUTH_ERR;
                     out.push(Step {
-                        label: format!("env:CliAuthErrorRetransmit(acc={active})"),
+                        label: format!(
+                            "env:CliAuthErrorRetransmit(from={active},to={})",
+                            rx[I_ACTIVE_ACC]
+                        ),
                         kind: StepKind::Env,
                         target: Outcome::State(rx),
                     });
@@ -1492,7 +1497,29 @@ mod tests {
         );
         assert!(res.cycle.is_none());
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_IDLE));
+        assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_PREPARE));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_HEADROOM));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_READONLY_QUERY)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_SAME_PROV_MULTI)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_INELIGIBLE_PROVIDER)
+        );
+        assert!(res.state_table.iter().any(|s| s[I_HR_CASE] == HR_UNAPPLIED));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_CHANGED_SELECTION)
+        );
         assert!(
             res.state_table
                 .iter()
@@ -1507,13 +1534,17 @@ mod tests {
         assert!(
             res.state_table
                 .iter()
-                .all(|s| !(s[I_HR_APPLIED] == 1 && s[I_HR_AUTH_RETRANSMIT] == 1))
+                .all(|s| !(s[I_HR_CASE] == HR_INELIGIBLE_PROVIDER && s[I_HR_APPLIED] == 1))
         );
-        assert!(res.state_table.iter().all(|s| s[I_HR_SIDE_EFFECT] == 0));
         assert!(
             res.state_table
                 .iter()
-                .all(|s| s[I_HR_OUTCOME] == HR_OUT_NONE)
+                .all(|s| !(s[I_HR_CASE] == HR_CHANGED_SELECTION && s[I_HR_APPLIED] == 1))
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| s[I_HR_TURN_SOURCE] != HR_SRC_AUTH_ERR)
         );
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_RUN));
         assert!(

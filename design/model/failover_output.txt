@@ -1,32 +1,32 @@
 == 모델: 복수 계정 페일오버 안 B 및 추천 비전환 상태 기계 (F1~F8, #322 + ADR-0035 + #2408) ==
-설계(모든 불변식 활성)                                상태      317  전이       594  반례 0
+설계(모든 불변식 활성)                                상태      929  전이      1782  반례 0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-mut_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 구독 자동 전환 허용 (#1982 위반) 상태      282  전이       535  반례: F2
+mut_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 구독 자동 전환 허용 (#1982 위반) 상태      824  전이      1599  반례: F2
     기대 성질 F2: 나옴
-mut_ignore_opt_in_off autoSwitchOnLimit=false 관문 생략 상태      247  전이       476  반례: F2
+mut_ignore_opt_in_off autoSwitchOnLimit=false 관문 생략 상태      719  전이      1416  반례: F2
     기대 성질 F2: 나옴
-mut_ignore_class_b_off AFDESK_B_OFF=1 차단 생략  상태      247  전이       476  반례: F2
+mut_ignore_class_b_off AFDESK_B_OFF=1 차단 생략  상태      719  전이      1416  반례: F2
     기대 성질 F2: 나옴
-mut_failover_on_auth_error 인증 오류에서 페일오버 허용   상태      387  전이       702  반례: F2
+mut_failover_on_auth_error 인증 오류에서 페일오버 허용   상태     1139  전이      2100  반례: F2
     기대 성질 F2: 나옴
-mut_ignore_failover_on_limit failover_on_limit=false 무시 상태      276  전이       514  반례: F2
+mut_ignore_failover_on_limit failover_on_limit=false 무시 상태      806  전이      1526  반례: F2
     기대 성질 F2: 나옴
-mut_ignore_backup_allowlist backupAccountIds 허용 목록 검증 생략 상태      247  전이       488  반례: F2, F3
+mut_ignore_backup_allowlist backupAccountIds 허용 목록 검증 생략 상태      719  전이      1448  반례: F2, F3
     기대 성질 F2,F3: 나옴
-mut_proactive_premature_notice 사전 전환 실행 전 알림/tool_event 선발행 상태      282  전이       537  반례: F2, F4
+mut_proactive_premature_notice 사전 전환 실행 전 알림/tool_event 선발행 상태      824  전이      1601  반례: F2, F4
     기대 성질 F2,F4: 나옴
-mut_reactive_premature_notice 반응 전환 실행 전 알림/tool_event 선발행 상태      282  전이       545  반례: F2, F4
+mut_reactive_premature_notice 반응 전환 실행 전 알림/tool_event 선발행 상태      824  전이      1629  반례: F2, F4
     기대 성질 F2,F4: 나옴
-mut_allow_account_reuse 동일 턴 내 계정 재사용 허용     상태      247  전이       548  반례: F2, F3, F5
+mut_allow_account_reuse 동일 턴 내 계정 재사용 허용     상태      719  전이      1628  반례: F2, F3, F5
     기대 성질 F2,F5: 나옴
-mut_unbounded_retry_on_exhausted 백업 소진 뒤 무한 재시도 상태      721  전이      1010  반례: F6
+mut_unbounded_retry_on_exhausted 백업 소진 뒤 무한 재시도 상태     2141  전이      3030  반례: F6
     기대 성질 F6: 나옴
-mut_subagent_ignores_policy 하위 에이전트가 부모 페일오버 정책 미상속 상태      294  전이       583  반례: F2, F3, F7
+mut_subagent_ignores_policy 하위 에이전트가 부모 페일오버 정책 미상속 상태      860  전이      1743  반례: F2, F3, F7
     기대 성질 F2,F7: 나옴
-mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반) 상태      177  전이       358  반례: F8
+mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반) 상태      509  전이      1050  반례: F8
     기대 성질 F8: 나옴
-mut_headroom_triggers_runtime_switch 제공자 추천이 실행 중 교차 프로바이더 자동 전환 유발 (#2408) 상태      177  전이       358  반례: F8
+mut_headroom_triggers_runtime_switch 제공자 추천이 실행 중 교차 프로바이더 자동 전환 유발 (#2408) 상태      917  전이      1782  반례: F8
     기대 성질 F8: 나옴
-mut_headroom_triggers_same_provider_switch 제공자 추천이 같은 제공자 계정 자동 선택 유발 (#2408) 상태      177  전이       370  반례: F2, F3
+mut_headroom_triggers_same_provider_switch 제공자 추천이 같은 제공자 계정 자동 선택 유발 (#2408) 상태      917  전이      1826  반례: F2, F3
     기대 성질 F2: 나옴
 결과: 기대대로
