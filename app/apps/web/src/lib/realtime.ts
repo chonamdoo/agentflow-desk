@@ -22,10 +22,6 @@ import {
   resetBotChatProgressStore,
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
-import {
-  pendingToolApprovalsKey,
-  sessionToolApprovalsKey,
-} from "@/components/thread/session-tool-approvals";
 import { usageKeys } from "@/components/usage/api";
 import {
   sessionWorkItemsHistoryKey,
@@ -69,6 +65,7 @@ import {
   onSwarmBatchFrame,
   refreshActiveSwarmBatches,
 } from "./swarm-batch-events";
+import { invalidatePendingToolApprovals, sessionToolApprovalsKey } from "./tool-approvals";
 import { updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
@@ -182,7 +179,7 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     if (id) {
       void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(id) });
     }
-    void queryClient.invalidateQueries({ queryKey: pendingToolApprovalsKey() });
+    invalidatePendingToolApprovals(queryClient);
   }
 }
 

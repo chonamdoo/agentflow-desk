@@ -6,7 +6,7 @@ import {
   SessionToolApprovalResolvedPayload,
   type Snapshot,
 } from "@codeden/contracts";
-import { sessionToolApprovalToInboxItem } from "@/components/thread/session-tool-approvals";
+import { sessionToolApprovalToInboxItem } from "@/lib/tool-approvals";
 import { isOpenBlocking, mergeAttentionInboxItems, toolApprovalInboxId } from "./blocking";
 import { CHIME_DEBOUNCE_MS, createChimeDebouncer } from "./chime";
 import type { TitleState } from "./title";

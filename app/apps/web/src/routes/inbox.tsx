@@ -25,15 +25,6 @@ import {
   inboxEntryId,
 } from "@/components/inbox/inbox-entry";
 import { ConflictCard } from "@/components/project/conflict-card";
-import {
-  decideSessionToolApproval,
-  fetchPendingToolApprovals,
-  fetchSessionToolApprovals,
-  pendingToolApprovalsKey,
-  sessionToolApprovalsKey,
-  sessionToolApprovalToInboxItem,
-  toApprovalRequestItem,
-} from "@/components/thread/session-tool-approvals";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge } from "@/components/ui/badge";
 import { BotCharacter } from "@/components/ui/bot-character";
@@ -52,6 +43,16 @@ import {
   splitForDismiss,
 } from "@/lib/inbox";
 import { snapshotKey, useProject, useSnapshot, useTranscript } from "@/lib/queries";
+import {
+  decideSessionToolApproval,
+  fetchPendingToolApprovals,
+  fetchSessionToolApprovals,
+  invalidatePendingToolApprovals,
+  pendingToolApprovalsKey,
+  sessionToolApprovalsKey,
+  sessionToolApprovalToInboxItem,
+  toApprovalRequestItem,
+} from "@/lib/tool-approvals";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
@@ -186,7 +187,7 @@ function InboxApprovalInspectorDetail({
             void queryClient.invalidateQueries({
               queryKey: sessionToolApprovalsKey(targetSessionId),
             });
-            void queryClient.invalidateQueries({ queryKey: pendingToolApprovalsKey() });
+            invalidatePendingToolApprovals(queryClient);
             void queryClient.invalidateQueries({ queryKey: snapshotKey });
           }
         }

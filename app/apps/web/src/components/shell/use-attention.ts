@@ -1,13 +1,9 @@
 import type { SessionToolApprovalRecord, Snapshot } from "@codeden/contracts";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  fetchPendingToolApprovals,
-  pendingToolApprovalsKey,
-} from "@/components/thread/session-tool-approvals";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { type CodeDenClient, isMockMode, useClient } from "@/lib/api";
-import { createAttention } from "@/lib/attention/attention";
+import { type Attention, createAttention } from "@/lib/attention/attention";
 import { attentionTarget, nativeNotificationContent } from "@/lib/attention/blocking";
 import { chime } from "@/lib/attention/chime";
 import { createFaviconBadge } from "@/lib/attention/favicon";
@@ -19,12 +15,75 @@ import { createTitleFlasher } from "@/lib/attention/title";
 import { platform } from "@/lib/platform";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
+import {
+  attentionPendingToolApprovalsKey,
+  fetchPendingToolApprovals,
+  invalidatePendingToolApprovals,
+} from "@/lib/tool-approvals";
 import { useConnectionStore } from "@/stores/connection";
 import { dismissAttentionToast, showAttentionToast } from "./attention-toast";
 
 interface AttentionPendingApprovalsResult {
   approvals: SessionToolApprovalRecord[];
   fetchSeq: number;
+  scopeKey: string;
+}
+
+const DISABLED_ATTENTION_APPROVALS_KEY = ["__attention_pending_approvals_disabled__"] as const;
+
+type ConnectionSnapshot = ReturnType<typeof useConnectionStore.getState>;
+
+function isAttentionScopeSuspended(state: ConnectionSnapshot): boolean {
+  return state.auth === "unauthorized" || state.checkingDrafts;
+}
+
+function resolveAttentionAccount(state: ConnectionSnapshot): string | null {
+  return state.draftScope?.accountScope ?? state.accountScope ?? null;
+}
+
+function formatAttentionScopeKey(generation: number, state: ConnectionSnapshot): string | null {
+  if (isAttentionScopeSuspended(state)) return null;
+  const account = resolveAttentionAccount(state);
+  return account === null ? `${generation}:default` : `${generation}:acct:${account}`;
+}
+
+function createAttentionScopeTracker() {
+  let generation = 0;
+  let lastState = useConnectionStore.getState();
+  let currentKey = formatAttentionScopeKey(generation, lastState);
+
+  const sync = (next: ConnectionSnapshot): boolean => {
+    if (next === lastState) return false;
+    const prev = lastState;
+    const prevSuspended = isAttentionScopeSuspended(prev);
+    const nextSuspended = isAttentionScopeSuspended(next);
+    const prevAccount = resolveAttentionAccount(prev);
+    const nextAccount = resolveAttentionAccount(next);
+    lastState = next;
+    const authInvalidated =
+      (next.auth === "unauthorized" && prev.auth !== "unauthorized") ||
+      (prev.auth === "ok" && next.auth !== "ok");
+    const scopeSuspended = !prevSuspended && nextSuspended;
+    const accountChanged = !prevSuspended && !nextSuspended && prevAccount !== nextAccount;
+    if (authInvalidated || scopeSuspended || accountChanged) {
+      generation += 1;
+    }
+    const nextKey = formatAttentionScopeKey(generation, next);
+    if (nextKey === currentKey) return false;
+    currentKey = nextKey;
+    return true;
+  };
+
+  return {
+    read: (): string | null => {
+      sync(useConnectionStore.getState());
+      return currentKey;
+    },
+    subscribe: (notify: () => void) =>
+      useConnectionStore.subscribe((next) => {
+        if (sync(next)) notify();
+      }),
+  };
 }
 
 /** Whether the CodeDen tab is focused and visible, kept current. */
@@ -65,8 +124,12 @@ export function useAttention(): void {
   navigateRef.current = navigate;
   const { data } = useSnapshot();
   const focused = useWindowFocused();
-  const auth = useConnectionStore((s) => s.auth);
-  const accountScope = useConnectionStore((s) => s.accountScope);
+  const [scopeTracker] = useState(createAttentionScopeTracker);
+  const scopeKey = useSyncExternalStore(
+    scopeTracker.subscribe,
+    scopeTracker.read,
+    scopeTracker.read,
+  );
   const socket = useConnectionStore((s) => s.socket);
   const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
   const disconnected = useConnectionStore((s) => s.disconnected);
@@ -75,47 +138,55 @@ export function useAttention(): void {
   const title = useMemo(() => createTitleFlasher(), []);
   const attention = useMemo(
     () =>
-      createAttention({
-        chime: () => chime.play(),
-        showToast: (item, { offerNotifications }) =>
-          showAttentionToast(item, {
-            offerNotifications,
-            onOpen: () => void navigateRef.current(attentionTarget(item)),
-            onEnableNotifications: () => enableBrowserNotifications(client),
-            onDeclineNotifications: () => markNotificationOfferAnswered(),
+      scopeKey === null
+        ? null
+        : createAttention({
+            chime: () => chime.play(),
+            showToast: (item, { offerNotifications }) =>
+              showAttentionToast(item, {
+                offerNotifications,
+                onOpen: () => void navigateRef.current(attentionTarget(item)),
+                onEnableNotifications: () => enableBrowserNotifications(client),
+                onDeclineNotifications: () => markNotificationOfferAnswered(),
+              }),
+            dismissToast: dismissAttentionToast,
+            setFavicon: (active) => favicon.set(active),
+            setBadge: (count) => platform.setBadge(count),
+            setTitle: (state) => title.update(state),
+            notify: (item) => {
+              const content = nativeNotificationContent(item);
+              platform.notify(content.title, {
+                body: content.body,
+                tag: item.id,
+                onClick: () => void navigateRef.current(attentionTarget(item)),
+              });
+            },
+            canOfferNotifications: () => canOfferNotifications(platform.notificationPermission()),
           }),
-        dismissToast: dismissAttentionToast,
-        setFavicon: (active) => favicon.set(active),
-        setBadge: (count) => platform.setBadge(count),
-        setTitle: (state) => title.update(state),
-        notify: (item) => {
-          const content = nativeNotificationContent(item);
-          platform.notify(content.title, {
-            body: content.body,
-            tag: item.id,
-            onClick: () => void navigateRef.current(attentionTarget(item)),
-          });
-        },
-        canOfferNotifications: () => canOfferNotifications(platform.notificationPermission()),
-      }),
-    [client, favicon, title],
+    [client, favicon, scopeKey, title],
+  );
+  const attentionQueryKey = useMemo(
+    () => (scopeKey === null ? null : attentionPendingToolApprovalsKey(scopeKey)),
+    [scopeKey],
   );
 
   const approvalsQuery = useQuery<AttentionPendingApprovalsResult>({
-    queryKey: [...pendingToolApprovalsKey(), "attention", accountScope ?? ""],
-    queryFn: async () => {
-      const fetchSeq = attention.beginPendingFetch();
-      const approvals = await fetchPendingToolApprovals();
-      return { approvals, fetchSeq };
-    },
-    enabled: !isMockMode && auth !== "unauthorized",
+    queryKey: attentionQueryKey ?? DISABLED_ATTENTION_APPROVALS_KEY,
+    queryFn:
+      !isMockMode && attention !== null && scopeKey !== null
+        ? async () => {
+            const fetchSeq = attention.beginPendingFetch();
+            const approvals = await fetchPendingToolApprovals();
+            return { approvals, fetchSeq, scopeKey };
+          }
+        : skipToken,
+    enabled: !isMockMode && attention !== null && attentionQueryKey !== null,
     retry: false,
     refetchOnWindowFocus: true,
     structuralSharing: false,
   });
 
-  const prevAccountScopeRef = useRef<string | null>(accountScope);
-  const prevAuthRef = useRef<string | null>(null);
+  const prevAttentionRef = useRef<Attention | null>(null);
   const prevConnectionRef = useRef({
     connectionPeriod,
     disconnected,
@@ -126,12 +197,6 @@ export function useAttention(): void {
   useEffect(() => chime.installUnlock(), []);
 
   useEffect(() => {
-    const accountChanged =
-      prevAccountScopeRef.current !== null && prevAccountScopeRef.current !== accountScope;
-    prevAccountScopeRef.current = accountScope;
-    const becameUnauthorized = prevAuthRef.current !== "unauthorized" && auth === "unauthorized";
-    prevAuthRef.current = auth;
-
     const prev = prevConnectionRef.current;
     const reconnectedSocket =
       socket === "open" &&
@@ -143,61 +208,65 @@ export function useAttention(): void {
       prev.hostInstanceId !== hostInstanceId;
     prevConnectionRef.current = { connectionPeriod, disconnected, hostInstanceId, socket };
 
-    if (auth === "unauthorized" || accountChanged) {
-      if (accountChanged || becameUnauthorized) {
-        attention.reset();
-        queryClient.removeQueries({ queryKey: pendingToolApprovalsKey() });
-      }
+    const sameAttention = prevAttentionRef.current === attention;
+    prevAttentionRef.current = attention;
+
+    if (!attention || scopeKey === null || scopeTracker.read() !== scopeKey) {
       return;
     }
 
-    if (reconnectedSocket || recoveredDisconnect || hostChanged) {
+    if (sameAttention && (reconnectedSocket || recoveredDisconnect || hostChanged)) {
       attention.reconcilePending();
       if (!isMockMode) {
-        void queryClient.invalidateQueries({ queryKey: pendingToolApprovalsKey() });
+        invalidatePendingToolApprovals(queryClient);
       }
     }
 
     if (!data) return;
-    const pendingToolApprovalsResult = isMockMode ? undefined : approvalsQuery.data;
+    const pendingToolApprovalsResult =
+      !isMockMode && approvalsQuery.data?.scopeKey === scopeKey ? approvalsQuery.data : undefined;
     attention.sync(data, focused, {
       pendingToolApprovals: pendingToolApprovalsResult?.approvals,
-      pendingToolApprovalsLoaded: isMockMode ? false : approvalsQuery.isSuccess,
-      pendingToolApprovalsUpdatedAt: isMockMode ? undefined : approvalsQuery.dataUpdatedAt,
+      pendingToolApprovalsLoaded: pendingToolApprovalsResult ? approvalsQuery.isSuccess : false,
+      pendingToolApprovalsUpdatedAt: pendingToolApprovalsResult
+        ? approvalsQuery.dataUpdatedAt
+        : undefined,
       pendingToolApprovalsFetchSeq: pendingToolApprovalsResult?.fetchSeq,
     });
   }, [
-    accountScope,
     approvalsQuery.data,
     approvalsQuery.dataUpdatedAt,
     approvalsQuery.isSuccess,
     attention,
-    auth,
     connectionPeriod,
     data,
     disconnected,
     focused,
     hostInstanceId,
     queryClient,
+    scopeKey,
+    scopeTracker,
     socket,
   ]);
 
-  useEffect(
-    () =>
-      onLiveEvent((env) => {
-        if (useConnectionStore.getState().auth === "unauthorized") return;
-        const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
-        if (snap) attention.onEvent(env, snap);
-      }),
-    [attention, queryClient],
-  );
+  useEffect(() => {
+    if (!attention || scopeKey === null) return;
+    return onLiveEvent((env) => {
+      if (scopeTracker.read() !== scopeKey) return;
+      const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
+      if (snap) attention.onEvent(env, snap);
+    });
+  }, [attention, queryClient, scopeKey, scopeTracker]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    if (!attention || !attentionQueryKey) return;
+    return () => {
       attention.reset();
       title.stop();
       favicon.set(false);
-    },
-    [attention, title, favicon],
-  );
+      if (!isMockMode) {
+        queryClient.removeQueries({ queryKey: attentionQueryKey, exact: true });
+      }
+    };
+  }, [attention, attentionQueryKey, favicon, queryClient, title]);
 }
