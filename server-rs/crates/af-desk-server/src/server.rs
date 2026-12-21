@@ -4008,7 +4008,9 @@ async fn dispatch_authenticated(
             skip_csp,
         )
     {
-        let resp = if decoded_path == crate::personal_connections::device::DISCOVERY {
+        let resp = if capability::match_route(&parts.method, &decoded_path)
+            .is_some_and(|row| row.capability == capability::Capability::PersonalDeviceQuery)
+        {
             crate::routes_batch3::connectors_runtime::with_no_store(resp)
         } else {
             resp

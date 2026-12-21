@@ -1203,6 +1203,16 @@ async fn device_discovery_reports_supported_and_allowed_intersection() {
     );
     assert_eq!(cap_cc.as_deref(), Some("no-store"));
 
+    let (st_cap_slash, _, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        &format!("{DISCOVERY}/"),
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_cap_slash, StatusCode::NOT_FOUND);
+
     assert_eq!(
         set_presence(&s, &dev_a, true, &["calendar_busy", "contact_selected"])
             .await
@@ -1430,6 +1440,16 @@ async fn device_discovery_does_not_enqueue_or_read_personal_data() {
             Ok(n)
         })
         .unwrap();
+    let versions_before: i64 = db
+        .with_conn(|conn| {
+            let n = conn.query_row(
+                "SELECT COUNT(*) FROM personal_device_query_versions",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .unwrap();
 
     for _ in 0..3 {
         let (st, disc, cc) = req_with_cache_header(
@@ -1466,6 +1486,162 @@ async fn device_discovery_does_not_enqueue_or_read_personal_data() {
         })
         .unwrap();
     assert_eq!(count_after, count_before);
+    let versions_after: i64 = db
+        .with_conn(|conn| {
+            let n = conn.query_row(
+                "SELECT COUNT(*) FROM personal_device_query_versions",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .unwrap();
+    assert_eq!(versions_after, versions_before);
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn device_discovery_rejects_ssh_attach_caller_with_owner_required_no_store() {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let root = temp_root("device-discovery-ssh-attach");
+    let data_dir = root.join("data");
+    let lock_home = root.join("home");
+    let discovery_home = root.join("discovery-home");
+    let discovery_bin = root.join("discovery-bin");
+    for d in [&data_dir, &lock_home, &discovery_home, &discovery_bin] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    let config = af_desk_server::config::Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: Some(root.join("shadow.jsonl")),
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.7.14-conn-p3".to_string(),
+        instance_id: "conn-p3-attach".to_string(),
+        attach_port: Some(0),
+        headless_host: true,
+        host_mode: af_desk_server::config::HostMode::Normal,
+        resume_cmd: None,
+    };
+    let s = af_desk_server::server::spawn_server_with_isolated_discovery(
+        config,
+        discovery_home,
+        discovery_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    let db = s.state().db.clone().unwrap();
+    db.create_bot(&json!({
+        "botId": BOT_ID,
+        "slug": BOT_ID,
+        "displayName": "Device Bot",
+        "agentHarness": "codex",
+        "subagentConfig": {"mode": "off"}
+    }))
+    .unwrap();
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let attach_port = s.ssh_attach_port().expect("ssh attach active");
+    let (st_issue, issued) = req(
+        &s,
+        Method::POST,
+        "/api/auth/device/issue",
+        TOKEN,
+        Some(json!({ "label": "Attach Test" })),
+    )
+    .await;
+    assert_eq!(st_issue, StatusCode::OK, "{issued}");
+    let code = issued["code"].as_str().expect("code");
+    let host_hdr = format!("127.0.0.1:{attach_port}");
+    let origin = format!("http://{host_hdr}");
+
+    let stream = TcpStream::connect(("127.0.0.1", attach_port))
+        .await
+        .expect("connect attach");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let ex_body = serde_json::to_vec(&json!({
+        "code": code,
+        "deviceLabel": "Attach Test",
+        "instanceId": s.instance_id(),
+    }))
+    .unwrap();
+    let ex_req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/device/exchange")
+        .header("host", &host_hdr)
+        .header("origin", &origin)
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(ex_body)))
+        .unwrap();
+    let ex_resp = sender.send_request(ex_req).await.unwrap();
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let cookie_prefix = format!("codeden_attach_{attach_port}=");
+    let cookie = ex_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| {
+            let first = raw.split(';').next()?.trim();
+            first.starts_with(&cookie_prefix).then(|| first.to_string())
+        })
+        .expect("attach cookie");
+
+    let disc_stream = TcpStream::connect(("127.0.0.1", attach_port))
+        .await
+        .expect("connect attach disc");
+    let (mut disc_sender, disc_conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(disc_stream))
+            .await
+            .expect("handshake disc");
+    tokio::spawn(async move {
+        let _ = disc_conn.await;
+    });
+    let disc_bytes = serde_json::to_vec(&discovery_body(&dev_a.id, BOT_ID, CONV_ID)).unwrap();
+    let disc_req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri(DISCOVERY)
+        .header("host", &host_hdr)
+        .header("origin", &origin)
+        .header("cookie", cookie)
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(disc_bytes)))
+        .unwrap();
+    let disc_resp = disc_sender.send_request(disc_req).await.unwrap();
+    let disc_status = disc_resp.status();
+    let disc_cc = disc_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let disc_body_bytes = disc_resp.into_body().collect().await.unwrap().to_bytes();
+    let disc_json: Value = serde_json::from_slice(&disc_body_bytes).unwrap_or(Value::Null);
+    assert_eq!(disc_status, StatusCode::FORBIDDEN, "{disc_json}");
+    assert_eq!(disc_json["error"]["code"], "owner_required");
+    assert_eq!(disc_cc.as_deref(), Some("no-store"));
 
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();

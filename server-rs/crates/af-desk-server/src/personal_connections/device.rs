@@ -1103,46 +1103,7 @@ async fn handle_discovery(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
             let still_standard = b2
                 .verified_mobile_session_by_id(&device_id_check)
                 .is_some_and(|s| s.scope == SCOPE_MOBILE_STANDARD);
-            if !still_standard {
-                return Err(DbError::Conflict {
-                    code: "permission_changed",
-                    message: "Permission changed".into(),
-                });
-            }
-            let (current_owner, _) =
-                db.personal_install_owner(false)?
-                    .ok_or_else(|| DbError::Conflict {
-                        code: "permission_changed",
-                        message: "Permission changed".into(),
-                    })?;
-            if current_owner != owner {
-                return Err(DbError::Conflict {
-                    code: "permission_changed",
-                    message: "Permission changed".into(),
-                });
-            }
-            for expected in &expected_permits {
-                db.verify_personal_device_permit(
-                    &expected.owner,
-                    &expected.device_id,
-                    &expected.bot_id,
-                    &expected.conversation_id,
-                    expected.query_kind.as_str(),
-                    Some(expected),
-                )
-                .map_err(|err| match err {
-                    DbError::Forbidden { .. }
-                    | DbError::NotFound {
-                        code: "bot_not_found",
-                        ..
-                    } => DbError::Conflict {
-                        code: "permission_changed",
-                        message: "Permission changed".into(),
-                    },
-                    other => other,
-                })?;
-            }
-            Ok(())
+            recheck_discovery_permits(db, still_standard, &owner, &expected_permits)
         })
     })
     .await;
@@ -1159,6 +1120,54 @@ async fn handle_discovery(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         presence_expires_in_ms,
     };
     json_response_opts(StatusCode::OK, &body, ctx.csp_host, ctx.skip_csp)
+}
+
+fn recheck_discovery_permits(
+    db: &af_desk_db::DeskDb,
+    still_standard: bool,
+    owner: &str,
+    expected_permits: &[DeviceQueryPermit],
+) -> Result<(), DbError> {
+    if !still_standard {
+        return Err(DbError::Conflict {
+            code: "permission_changed",
+            message: "Permission changed".into(),
+        });
+    }
+    let (current_owner, _) =
+        db.personal_install_owner(false)?
+            .ok_or_else(|| DbError::Conflict {
+                code: "permission_changed",
+                message: "Permission changed".into(),
+            })?;
+    if current_owner != owner {
+        return Err(DbError::Conflict {
+            code: "permission_changed",
+            message: "Permission changed".into(),
+        });
+    }
+    for expected in expected_permits {
+        db.verify_personal_device_permit(
+            &expected.owner,
+            &expected.device_id,
+            &expected.bot_id,
+            &expected.conversation_id,
+            expected.query_kind.as_str(),
+            Some(expected),
+        )
+        .map_err(|err| match err {
+            DbError::Forbidden { .. }
+            | DbError::NotFound {
+                code: "bot_not_found",
+                ..
+            } => DbError::Conflict {
+                code: "permission_changed",
+                message: "Permission changed".into(),
+            },
+            other => other,
+        })?;
+    }
+    Ok(())
 }
 
 async fn handle_query(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
@@ -1671,5 +1680,114 @@ fn respond_error_response(ctx: &Batch3Context<'_>, err: RespondError) -> Respons
             "request_not_found",
             "Pending device query request not found",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recheck_discovery_permits_returns_permission_changed_on_races() {
+        let root = std::env::temp_dir().join(format!("af-disc-recheck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let db = af_desk_db::DeskDb::open(
+            &root.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-rc",
+            "slug": "bot-rc",
+            "displayName": "Recheck Bot",
+            "agentHarness": "codex",
+            "subagentConfig": {"mode": "off"}
+        }))
+        .expect("create bot");
+        let (owner, _) = db.personal_install_owner(true).expect("owner").unwrap();
+        db.set_personal_device_permission(
+            &owner,
+            "dev-rc",
+            "bot-rc",
+            "conv-bot-rc",
+            QUERY_KIND_CALENDAR_BUSY,
+            true,
+        )
+        .expect("grant cal");
+        let permit = db
+            .verify_personal_device_permit(
+                &owner,
+                "dev-rc",
+                "bot-rc",
+                "conv-bot-rc",
+                QUERY_KIND_CALENDAR_BUSY,
+                None,
+            )
+            .expect("permit");
+
+        assert!(
+            recheck_discovery_permits(&db, true, &owner, std::slice::from_ref(&permit)).is_ok()
+        );
+
+        let assert_changed = |res: Result<(), DbError>| match res {
+            Err(DbError::Conflict {
+                code: "permission_changed",
+                ..
+            }) => {}
+            other => panic!("expected permission_changed, got {other:?}"),
+        };
+
+        assert_changed(recheck_discovery_permits(
+            &db,
+            false,
+            &owner,
+            std::slice::from_ref(&permit),
+        ));
+        assert_changed(recheck_discovery_permits(
+            &db,
+            true,
+            "other-owner",
+            std::slice::from_ref(&permit),
+        ));
+
+        db.set_personal_device_permission(
+            &owner,
+            "dev-rc",
+            "bot-rc",
+            "conv-bot-rc",
+            QUERY_KIND_CONTACT_SELECTED,
+            true,
+        )
+        .expect("bump version");
+        assert_changed(recheck_discovery_permits(
+            &db,
+            true,
+            &owner,
+            std::slice::from_ref(&permit),
+        ));
+
+        let bumped = db
+            .verify_personal_device_permit(
+                &owner,
+                "dev-rc",
+                "bot-rc",
+                "conv-bot-rc",
+                QUERY_KIND_CALENDAR_BUSY,
+                None,
+            )
+            .expect("bumped permit");
+        db.set_personal_device_permission(
+            &owner,
+            "dev-rc",
+            "bot-rc",
+            "conv-bot-rc",
+            QUERY_KIND_CALENDAR_BUSY,
+            false,
+        )
+        .expect("revoke cal");
+        assert_changed(recheck_discovery_permits(&db, true, &owner, &[bumped]));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
