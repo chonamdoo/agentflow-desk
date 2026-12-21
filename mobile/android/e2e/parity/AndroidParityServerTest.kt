@@ -18,11 +18,12 @@ import com.agentflow.mobile.core.model.BotMemoryDraft
 import com.agentflow.mobile.core.model.BotMemoryNote
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneSnapshot
-import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostPreview
+import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.SessionToolApproval
@@ -32,6 +33,7 @@ import com.agentflow.mobile.core.network.api.BotParityApi
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.mapper.ReviewConfigMapper
 import com.agentflow.mobile.data.repository.AfParityRepositoryImpl
 import com.agentflow.mobile.data.repository.BotParityRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
@@ -65,7 +67,13 @@ class AndroidParityServerTest {
     private class SingleHostRepo(initial: HostProfile, private val token: String) : HostConnectionRepository {
         override val profiles: StateFlow<List<HostProfile>> = MutableStateFlow(listOf(initial))
         override val activeProfile: StateFlow<HostProfile?> = MutableStateFlow(initial)
-        override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState(vpnInterfaceActive = true, hasValidatedInternet = true, activeTransportLabel = "LAN"))
+        override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(
+            VpnTransportState(
+                vpnInterfaceActive = true,
+                hasValidatedInternet = true,
+                activeTransportLabel = "LAN",
+            ),
+        )
         override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
         override suspend fun switchActiveHost(profileId: String): HostProfile? = activeProfile.value
         override suspend fun removeProfile(profileId: String) = Unit
@@ -84,16 +92,22 @@ class AndroidParityServerTest {
         val toolApprovals: List<SessionToolApproval>,
     )
 
+    private fun requiredEnv(name: String): String =
+        requireNotNull(System.getenv(name)?.trim()?.takeIf { it.isNotEmpty() }) {
+            "Missing required live E2E env var: $name"
+        }
+
     @Test
     fun realServerParityRepositoriesDecodeMutateAndRenderBotAndSessionUi() {
-        val port = requireNotNull(System.getenv("AF_PARITY_PORT")).toInt()
+        val port = requiredEnv("AF_PARITY_PORT").toInt()
         require(port in 1..65535)
-        val key = requireNotNull(System.getenv("AF_PARITY_TEST_KEY"))
-        val botId = requireNotNull(System.getenv("AF_PARITY_BOT_ID"))
-        val sessionId = System.getenv("AF_PARITY_SESSION_ID")?.trim()?.takeIf { it.isNotEmpty() }
-        val projectId = System.getenv("AF_PARITY_PROJECT_ID")?.trim()?.takeIf { it.isNotEmpty() }
-        val pageId = System.getenv("AF_PARITY_PAGE_ID")?.trim()?.takeIf { it.isNotEmpty() }
-        val proposedNoteId = System.getenv("AF_PARITY_PROPOSED_NOTE_ID")?.trim()?.takeIf { it.isNotEmpty() }
+        val key = requiredEnv("AF_PARITY_TEST_KEY")
+        val botId = requiredEnv("AF_PARITY_BOT_ID")
+        val pageId = requiredEnv("AF_PARITY_PAGE_ID")
+        val proposedNoteId = requiredEnv("AF_PARITY_PROPOSED_NOTE_ID")
+        val sessionId = requiredEnv("AF_PARITY_SESSION_ID")
+        val projectId = requiredEnv("AF_PARITY_PROJECT_ID")
+        val projectAddPath = requiredEnv("AF_PARITY_PROJECT_ADD_PATH")
         val baseUrl = "http://127.0.0.1:$port"
 
         val host = HostProfile(
@@ -108,6 +122,7 @@ class AndroidParityServerTest {
         val hostRepo = SingleHostRepo(host, key)
         val registry = ActiveHostRegistry()
         registry.update(baseUrl, key, host.id, host.pairedAtEpochMs)
+        val binding = requireNotNull(registry.snapshot()).binding
         val expiry = SessionExpiry()
         val json = NetworkModule.provideJson()
         val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
@@ -130,14 +145,12 @@ class AndroidParityServerTest {
             assertEquals(403, delToneErr.httpStatus)
 
             val pages = botRepo.loadPages(host, botId).getOrThrow()
-            if (pageId != null) {
-                val bundle = botRepo.loadPageBundle(host, botId, pageId).getOrThrow()
-                assertEquals(pageId, bundle.page.pageId)
-                val revoked = botRepo.revokePage(host, botId, pageId).getOrThrow()
-                assertTrue(revoked.isRevoked)
-                val afterRevoke = botRepo.loadPageBundle(host, botId, pageId).exceptionOrNull() as ParityFailureException
-                assertTrue(afterRevoke.isGone)
-            }
+            val bundle = botRepo.loadPageBundle(host, botId, pageId).getOrThrow()
+            assertEquals(pageId, bundle.page.pageId)
+            val revoked = botRepo.revokePage(host, botId, pageId).getOrThrow()
+            assertTrue(revoked.isRevoked)
+            val afterRevoke = botRepo.loadPageBundle(host, botId, pageId).exceptionOrNull() as ParityFailureException
+            assertTrue(afterRevoke.isGone)
 
             val previewed = botRepo.previewDashboard(
                 host,
@@ -190,49 +203,77 @@ class AndroidParityServerTest {
             assertTrue(memory.any { it.noteId == updated.note.noteId && it.rev == updated.note.rev })
             botRepo.forgetMemory(host, botId, updated.note.noteId, updated.note.rev).getOrThrow()
 
-            if (proposedNoteId != null) {
-                val proposal = memory.first { it.noteId == proposedNoteId }
-                val approved = botRepo.approveMemory(
-                    host,
-                    botId,
-                    proposal.noteId,
-                    BotMemoryDraft(
-                        noteId = proposal.noteId,
-                        title = proposal.title,
-                        body = proposal.body,
-                        pinned = proposal.pinned,
-                        priority = proposal.priority,
-                        scopeRef = proposal.scopeRef,
-                        expectedRev = proposal.rev,
-                        expectedBodySha256 = proposal.bodySha256,
-                    ),
-                ).getOrThrow()
-                assertEquals("verified", approved.note.provenance)
-                assertNotNull(approved.note.expiresAt)
-            }
+            val proposal = memory.first { it.noteId == proposedNoteId }
+            val approved = botRepo.approveMemory(
+                host,
+                botId,
+                proposal.noteId,
+                BotMemoryDraft(
+                    noteId = proposal.noteId,
+                    title = proposal.title,
+                    body = proposal.body,
+                    pinned = proposal.pinned,
+                    priority = proposal.priority,
+                    scopeRef = proposal.scopeRef,
+                    expectedRev = proposal.rev,
+                    expectedBodySha256 = proposal.bodySha256,
+                ),
+            ).getOrThrow()
+            assertEquals("verified", approved.note.provenance)
+            assertNotNull(approved.note.expiresAt)
 
-            val checklistResult = botRepo.loadChecklist(host, botId, "result-block-1")
-            if (checklistResult.isSuccess) {
-                val patched = botRepo.setChecklistItem(host, botId, "result-block-1", "item-1", true, null).getOrThrow()
+            val snapshotRes = api.snapshot(binding)
+            assertEquals(200, snapshotRes.code())
+            val caps = requireNotNull(snapshotRes.body()).capabilities
+            val checklistCapState = caps?.items?.get(ParityPermissionPolicy.CAPABILITY_RESULT_CHECKLISTS)?.state
+            val checklistAvailable = ParityPermissionPolicy.isChecklistAvailable(caps?.schema, checklistCapState)
+            val blockId = "parity-checklist-block"
+            if (checklistAvailable) {
+                val loaded = botRepo.loadChecklist(host, botId, blockId).getOrThrow()
+                assertEquals(blockId, loaded.blockId)
+                val patched = botRepo.setChecklistItem(host, botId, blockId, "item-1", true, null).getOrThrow()
                 assertTrue(patched.items.any { it.itemId == "item-1" && it.checked })
             } else {
-                val err = checklistResult.exceptionOrNull() as ParityFailureException
+                val err = botRepo.loadChecklist(host, botId, blockId).exceptionOrNull() as ParityFailureException
                 assertTrue(err.isCapabilityUnavailable)
             }
 
-            val toolApprovals = if (sessionId != null) {
-                val listed = sessionRepo.listToolApprovals(host, sessionId, "pending").getOrThrow()
-                val compact = sessionRepo.compactSession(host, sessionId).getOrThrow()
-                assertEquals(sessionId, compact.sessionId)
-                listed
+            val toolApprovals = sessionRepo.listToolApprovals(host, sessionId, "pending").getOrThrow()
+            val missingDecisionErr = sessionRepo.decideToolApproval(
+                host = host,
+                sessionId = sessionId,
+                approvalId = "missing-approval-id",
+                decision = "deny",
+                actionHash = "a".repeat(64),
+                reason = "live-e2e-check",
+                nowEpochMs = System.currentTimeMillis(),
+            ).exceptionOrNull() as ParityFailureException
+            assertEquals("tool_approval_not_found", missingDecisionErr.code)
+            assertEquals(404, missingDecisionErr.httpStatus)
+
+            val compact = sessionRepo.compactSession(host, sessionId).getOrThrow()
+            assertEquals(sessionId, compact.sessionId)
+
+            val reviewStatusRes = api.reviewStatus(binding, projectId, null)
+            assertEquals(200, reviewStatusRes.code())
+            val reviewStatus = ReviewConfigMapper.parseStatus(requireNotNull(reviewStatusRes.body()), projectId)
+            val floorOutcome = afRepo.setReviewFloor(
+                host,
+                projectId,
+                ReviewFloorValue.CROSS_PROVIDER,
+                confirm = true,
+            ).getOrThrow()
+            if (ParityPermissionPolicy.hasSupportedReviewFloorKit(reviewStatus.kitCapabilities)) {
+                assertTrue(floorOutcome is ReviewFloorOutcome.Saved || floorOutcome is ReviewFloorOutcome.Rejected)
             } else {
-                emptyList()
+                assertTrue(floorOutcome is ReviewFloorOutcome.Rejected)
+                assertEquals("kit_too_old", (floorOutcome as ReviewFloorOutcome.Rejected).code)
             }
 
-            if (projectId != null) {
-                val rejected = afRepo.setReviewFloor(host, projectId, ReviewFloorValue.CROSS_PROVIDER, false).getOrThrow()
-                assertTrue(rejected is ReviewFloorOutcome.Rejected)
-            }
+            val addResult = afRepo.addProject(host, projectAddPath)
+            assertTrue(addResult.isFailure)
+            val addErr = addResult.exceptionOrNull() as ParityFailureException
+            assertTrue(addErr.code.isNotBlank())
 
             FetchedParity(
                 tone = tone,
@@ -251,11 +292,11 @@ class AndroidParityServerTest {
             pages = fetched.pages.toImmutableList(),
             dashboard = fetched.dashboard,
             memoryNotes = fetched.memory.toImmutableList(),
-            availableChecklistBlockIds = listOf("result-block-1").toImmutableList(),
+            availableChecklistBlockIds = listOf("parity-checklist-block").toImmutableList(),
         )
         val sessionState = SessionParityUiState(
             hostId = host.id,
-            sessionId = sessionId ?: "parity-session",
+            sessionId = sessionId,
             writable = true,
             toolApprovals = fetched.toolApprovals.toImmutableList(),
         )
