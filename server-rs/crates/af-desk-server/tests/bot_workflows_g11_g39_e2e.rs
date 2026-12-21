@@ -3246,6 +3246,29 @@ async fn workflow_delegate_af_late_done_cannot_revive_cancelled_run() {
     assert_eq!(st, StatusCode::OK, "{trace}");
     assert_eq!(trace["workflowRun"]["status"], "CANCELLED");
     assert_eq!(trace["workflowRun"]["completedSteps"], 0);
+    let db = h.open_db();
+    let dels = db
+        .list_af_delegations(Some("proj-wf-cancel"), Some(&bot_id))
+        .expect("list dels");
+    assert_eq!(dels.len(), 1);
+    assert!(
+        matches!(dels[0].status.as_str(), "CANCELLED" | "FAILED"),
+        "expected terminal delegation status after workflow cancel, got {}",
+        dels[0].status
+    );
+    assert_ne!(
+        dels[0]
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("verificationPending"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        db.get_af_run_seal(&dels[0].delegation_id)
+            .expect("seal")
+            .is_none()
+    );
     h.shutdown().await;
 }
 
@@ -3664,5 +3687,212 @@ async fn workflow_delegate_af_rejects_stale_step_and_state_conflict() {
             ..
         }
     ));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_delegate_af_ignores_client_fields_and_blocks_ai_handoff() {
+    let h = TestHarness::start("del-client-fields", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-client-fields").await;
+    let (repo, head) = h.init_git_repo("repo-client-fields");
+    h.register_project("proj-wf-cf", "WF Client Fields", &repo)
+        .await;
+    h.install_fake_af(&make_controllable_fake_af(
+        &h.root,
+        "af-run-cf-1",
+        "af-run-cf-1",
+        &head,
+        &head,
+    ));
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([{
+            "kind": "delegate_af",
+            "stepName": "implement",
+            "repoId": "proj-wf-cf",
+            "taskSummary": "Authoritative task",
+            "outputKey": "af_out"
+        }]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, approved) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({
+                "output": {
+                    "approved": true,
+                    "kind": "ask_owner",
+                    "repoId": "evil-repo",
+                    "taskSummary": "evil task"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["workflowRun"]["status"], "RUNNING");
+    assert_eq!(approved["workflowRun"]["completedSteps"], 0);
+    let db = h.open_db();
+    let dels = db
+        .list_af_delegations(Some("proj-wf-cf"), Some(&bot_id))
+        .expect("list dels");
+    assert_eq!(dels.len(), 1);
+    assert_eq!(dels[0].repo_id, "proj-wf-cf");
+    assert_eq!(
+        dels[0].task_sha256,
+        sha256_lower_hex("Authoritative task".as_bytes())
+    );
+
+    let ai_wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([{
+            "kind": "ai",
+            "stepName": "ai_step",
+            "goalPrompt": "Blocked AI",
+            "outputKey": "ai_out"
+        }]),
+    )
+    .await;
+    let ai_def = db
+        .get_bot_workflow_definition(&bot_id, &ai_wf_id)
+        .expect("ai def");
+    let ai_ver = ai_def["version"].as_i64().unwrap();
+    let ai_sha = ai_def["definitionSha256"].as_str().unwrap().to_string();
+    let ai_run_id = "wfr_ai_handoff_blocked";
+    let ai_hid = "hoff_ai_handoff_blocked";
+    let now = now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'WAITING_HANDOFF',1,0,0,1,'{}',?6,0,3,1,?7,?7)",
+            (
+                ai_run_id,
+                &ai_wf_id,
+                ai_ver,
+                &ai_sha,
+                &bot_id,
+                sha256_lower_hex(b"{}"),
+                now,
+            ),
+        )?;
+        conn.execute(
+            "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES (?1,?2,0,1,'ai',?3,'{}',?4,'dispatched',NULL,NULL,?5,?5)",
+            (
+                ai_hid,
+                ai_run_id,
+                sha256_lower_hex(b"ai-tok"),
+                now + 60_000,
+                now,
+            ),
+        )?;
+        Ok(())
+    })
+    .expect("seed ai handoff");
+    let (st, ai_err) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{ai_run_id}/handoffs/{ai_hid}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{ai_err}");
+    assert_eq!(ai_err["error"]["code"], "workflow_step_unavailable");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_resume_failure_transitions_to_needs_you() {
+    let h = TestHarness::start("del-resume-needs-you", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-resume-ny").await;
+    let (repo, head) = h.init_git_repo("repo-resume-ny");
+    h.register_project("proj-wf-rny", "WF Resume NY", &repo)
+        .await;
+    h.install_fake_af(&make_controllable_fake_af(
+        &h.root,
+        "af-run-rny-1",
+        "af-run-rny-1",
+        &head,
+        &head,
+    ));
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            {
+                "kind": "delegate_af",
+                "stepName": "implement",
+                "repoId": "proj-wf-rny",
+                "taskSummary": "Step 1",
+                "outputKey": "af_out"
+            },
+            {
+                "kind": "check",
+                "stepName": "verify_output",
+                "predicate": { "stateKey": "af_out", "op": "exists" },
+                "outputKey": "checked"
+            }
+        ]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, approved) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count_lines(&h.root.join("af-start.log")) < 1 {
+        assert!(Instant::now() < deadline, "af start not invoked");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let db = h.open_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bots SET policy_epoch = policy_epoch + 1 WHERE bot_id = ?1",
+            [bot_id.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("bump policy epoch");
+    fs::write(h.root.join("desired-done"), "1").expect("mark done");
+    let needs_you = wait_workflow_status(&h, &run_id, "NEEDS_YOU").await;
+    assert_eq!(needs_you["workflowRun"]["completedSteps"], 1);
+    assert_eq!(needs_you["workflowRun"]["verifiedStepIndexes"], json!([0]));
     h.shutdown().await;
 }

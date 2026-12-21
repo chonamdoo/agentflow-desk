@@ -357,15 +357,23 @@ pub async fn handle_bot_workflows_subroute(
                 },
             );
         });
+        let delegation_available = matches!(
+            crate::capability::capability_state(
+                crate::capability::Capability::BotsWorkflowHandoffSteps,
+                &crate::capability::ProbeCtx::default(),
+            ),
+            crate::capability::State::Available
+        );
         if let Some(steps) = def["definition"]["steps"].as_array() {
             if steps.iter().any(|s| s["kind"] == "connector_read") {
                 return Some(personal::execute(ctx, def, body).await);
             }
-            if let Some(blocked_kind) = steps
-                .iter()
-                .filter_map(|s| s["kind"].as_str())
-                .find(|k| !crate::features::af_cli::delegation::workflow_step_executable(k, true))
-            {
+            if let Some(blocked_kind) = steps.iter().filter_map(|s| s["kind"].as_str()).find(|k| {
+                !crate::features::af_cli::delegation::workflow_step_executable(
+                    k,
+                    delegation_available,
+                )
+            }) {
                 return Some(ctx.err(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "workflow_step_unavailable",
@@ -611,7 +619,17 @@ pub async fn handle_workflow_handoff_complete(
     if approved
         && let Some((bot_id_opt, Some(kind), handoff_gen_opt, repo_opt, task_opt)) = handoff_meta
     {
-        if !crate::features::af_cli::delegation::workflow_step_executable(&kind, true) {
+        let delegation_available = matches!(
+            crate::capability::capability_state(
+                crate::capability::Capability::BotsWorkflowHandoffSteps,
+                &crate::capability::ProbeCtx::default(),
+            ),
+            crate::capability::State::Available
+        );
+        if !crate::features::af_cli::delegation::workflow_step_executable(
+            &kind,
+            delegation_available,
+        ) {
             return ctx.err(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "workflow_step_unavailable",
