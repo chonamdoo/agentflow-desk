@@ -849,7 +849,7 @@ fn validate_rate_limit_write_scope_on_conn(
         ProviderAccountAuthState::Missing => {
             let expected_host_alias = format!("default:{}", scope.provider);
             if scope.account_id == expected_host_alias {
-                Ok(true)
+                Ok(scope.auth_generation == 0)
             } else if scope.account_id.starts_with("default:") {
                 Err(DbError::InvalidInput {
                     code: "rate_limit_scope_mismatch",
@@ -1145,15 +1145,16 @@ pub fn record_turn_usage_and_limits_scoped_on_conn(
     for window in limits {
         normalized_limits.push(normalize_window_for_scope(window, &normalized_scope)?);
     }
+    let apply_limits = if normalized_limits.is_empty() {
+        false
+    } else {
+        validate_rate_limit_write_scope_on_conn(tx, &normalized_scope)?
+    };
     record_turn_usage_with_delta_on_conn(tx, usage, codex_cumulative)?;
-    if normalized_limits.is_empty() {
-        return Ok(());
-    }
-    if !validate_rate_limit_write_scope_on_conn(tx, &normalized_scope)? {
-        return Ok(());
-    }
-    for window in &normalized_limits {
-        upsert_rate_limit_window_on_conn(tx, window)?;
+    if apply_limits {
+        for window in &normalized_limits {
+            upsert_rate_limit_window_on_conn(tx, window)?;
+        }
     }
     Ok(())
 }
@@ -2435,6 +2436,28 @@ mod tests {
         );
         assert!(db.usage_limits().expect("limits").windows.is_empty());
 
+        insert_test_provider_account(&db, "default:codex", "codex", 1, None);
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM provider_accounts WHERE id = 'default:codex'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("delete registered default:codex");
+        assert!(
+            !db.upsert_rate_limit_window_scoped(
+                &RateLimitWriteScope {
+                    provider: "codex".to_string(),
+                    account_id: "default:codex".to_string(),
+                    auth_generation: 1,
+                },
+                sample_window("codex", "default:codex", "5h", 88.0, "2026-12-22T00:55:00Z"),
+            )
+            .expect("deleted registered default:codex gen 1 rejected")
+        );
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+
         let host_scope = RateLimitWriteScope {
             provider: "codex".to_string(),
             account_id: "default:codex".to_string(),
@@ -2689,5 +2712,53 @@ mod tests {
         let limits = db.usage_limits().expect("limits");
         assert_eq!(limits.windows.len(), 1);
         assert_eq!(limits.windows[0].used_percent, Some(35.0));
+
+        let mismatch_err = db
+            .with_write_tx(|tx| {
+                record_turn_usage_and_limits_scoped_on_conn(
+                    tx,
+                    &RateLimitWriteScope {
+                        provider: "claude".to_string(),
+                        account_id: "codex-turn".to_string(),
+                        auth_generation: 2,
+                    },
+                    Some(RecordTurnUsageInput {
+                        session_id: "s-keep".to_string(),
+                        turn_id: "t-3".to_string(),
+                        thread_id: "th-keep".to_string(),
+                        provider: "codex".to_string(),
+                        account_id: Some("codex-turn".to_string()),
+                        model: "gpt-5.4".to_string(),
+                        role: "agent".to_string(),
+                        source: "user".to_string(),
+                        input_tokens: 999,
+                        output_tokens: 999,
+                        usage_observed: true,
+                        ts: Some("2026-12-22T02:02:00Z".to_string()),
+                        ..Default::default()
+                    }),
+                    None,
+                    &[sample_window(
+                        "claude",
+                        "codex-turn",
+                        "5h",
+                        50.0,
+                        "2026-12-22T02:02:00Z",
+                    )],
+                )
+            })
+            .expect_err("provider mismatch fails before writing turn usage");
+        assert!(matches!(
+            mismatch_err,
+            DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                ..
+            }
+        ));
+        let report_mismatch = db
+            .usage_report("2026-12-22", "2026-12-22", None)
+            .expect("report after mismatch");
+        assert_eq!(report_mismatch.totals.turns, 2);
+        assert_eq!(report_mismatch.totals.input_tokens, 800);
     }
 }
