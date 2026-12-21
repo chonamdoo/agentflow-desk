@@ -200,8 +200,7 @@ export function ComposerBox({
         return;
       }
       const reloadFocus = reloadFocusPending(draftKey);
-      if (!focusOnMount && (!reloadFocus || coarsePointer)) {
-        if (reloadFocus) consumeReloadFocus();
+      if (!focusOnMount && !reloadFocus) {
         initialFocusDoneRef.current = true;
         return;
       }
