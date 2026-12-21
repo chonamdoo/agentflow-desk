@@ -870,15 +870,15 @@ export async function fetchBotScopedData(
 
   const activeDetail =
     detail && typeof detail.bot?.botId === "string" && !isArchivedBotState(detail.bot.state)
-      ? Array.isArray(detail.memoryNotes)
+      ? rawMemoryNotes !== null
         ? {
             ...detail,
-            memoryNotes: detail.memoryNotes.map(normalizeBotMemoryNote),
+            memoryNotes: rawMemoryNotes.map(normalizeBotMemoryNote),
           }
-        : rawMemoryNotes !== null
+        : Array.isArray(detail.memoryNotes)
           ? {
               ...detail,
-              memoryNotes: rawMemoryNotes.map(normalizeBotMemoryNote),
+              memoryNotes: detail.memoryNotes.map(normalizeBotMemoryNote),
             }
           : detail
       : null;

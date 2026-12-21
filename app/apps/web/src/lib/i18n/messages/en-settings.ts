@@ -636,4 +636,7 @@ export const enSettings = {
   "settings.diagnostics.no": "No",
   "settings.diagnostics.defaultTransport": "Default skill transport",
   "settings.diagnostics.liveConnection": "Live connection",
+  "providers.probeAll": "Check all accounts",
+  "providers.probeAllRunning": "Checking...",
+  "providers.probeAllSummary": "Probe complete: {ok} succeeded, {failed} failed",
 } as const;

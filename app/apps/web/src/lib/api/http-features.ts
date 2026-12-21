@@ -37,6 +37,7 @@ import {
   SttResponse,
   VoiceListResponse,
 } from "@codeden/contracts";
+import { z } from "zod";
 import { openBrowserSocket } from "./browser-channel";
 import type {
   AfCompositionsApi,
@@ -98,6 +99,23 @@ export function httpBrowserApi(http: Fetcher, wsBase: string): BrowserApi {
   };
 }
 
+const AgentConfigSyncCliRequestSchema = z.strictObject({
+  targets: z.array(z.string()).nullish(),
+});
+
+const AgentConfigSyncCliResponseSchema = z.object({
+  ok: z.boolean(),
+  outcomes: z.array(
+    z.object({
+      root: z.string(),
+      path: z.string(),
+      status: z.string(),
+      reason: z.string().optional(),
+      backupPath: z.string().optional(),
+    }),
+  ),
+});
+
 export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
   const { get, post, call } = http;
   return {
@@ -134,6 +152,12 @@ export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
       get(`/agent-config/skills${qs({ projectId })}`, (v) => AgentSkillListResponse.parse(v)),
     loaded: (id) =>
       get(`/sessions/${enc(id)}/agent-config/loaded`, (v) => LoadedAgentConfig.parse(v)),
+    syncCli: (req) => {
+      const validated = AgentConfigSyncCliRequestSchema.parse(req ?? {});
+      return post("/agent-config/sync-cli", validated, (v) =>
+        AgentConfigSyncCliResponseSchema.parse(v),
+      );
+    },
   };
 }
 

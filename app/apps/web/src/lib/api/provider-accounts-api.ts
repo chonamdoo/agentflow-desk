@@ -12,6 +12,7 @@ import {
   type UpdateProviderAccountRequest,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
+import { z } from "zod";
 import { useClient } from "@/lib/api";
 import type { createFetcher } from "./http";
 
@@ -81,6 +82,7 @@ export interface ProviderAccountsApi {
   remove(id: string): Promise<void>;
   reorder(accountIds: string[]): Promise<ProviderAccountWithStatus[]>;
   probe(id: string, opts?: { refresh?: "manual" }): Promise<ProviderAccountWithStatus>;
+  probeAll(): Promise<ProviderAccountsProbeAllResponse>;
   loginCommand(id: string): Promise<AccountLoginCommandResponse>;
   getImpact(id: string): Promise<ProviderAccountImpactResponse>;
   logout(id: string): Promise<ProviderAccountLogoutResponse>;
@@ -477,6 +479,32 @@ function decodeProviderAccountsListResponse(raw: unknown): ProviderAccountsListR
   });
 }
 
+const ProviderAccountProbeResultSchema = z.object({
+  id: z.string(),
+  ok: z.boolean(),
+  error: z.string().optional(),
+});
+
+const ProviderAccountsProbeAllExtraSchema = z.object({
+  results: z.array(ProviderAccountProbeResultSchema),
+});
+
+export type ProviderAccountProbeResult = z.infer<typeof ProviderAccountProbeResultSchema>;
+
+export interface ProviderAccountsProbeAllResponse extends ProviderAccountsListResponse {
+  readonly results: ProviderAccountProbeResult[];
+}
+
+function decodeProviderAccountsProbeAllResponse(raw: unknown): ProviderAccountsProbeAllResponse {
+  const unwrapped = unwrapServerEnvelope(raw);
+  const base = decodeProviderAccountsListResponse(unwrapped);
+  const extra = ProviderAccountsProbeAllExtraSchema.parse(unwrapped);
+  return {
+    ...base,
+    results: extra.results,
+  };
+}
+
 function decodeAccountLoginCommandResponse(raw: unknown): AccountLoginCommandResponse {
   return AccountLoginCommandResponse.parse(unwrapServerEnvelope(raw));
 }
@@ -815,6 +843,8 @@ export function createHttpProviderAccountsApi(
         decodeProviderAccountWithStatus,
       );
     },
+    probeAll: () =>
+      http.post("/provider-accounts/probe-all", {}, decodeProviderAccountsProbeAllResponse),
     loginCommand: (id) =>
       http.post(
         `/provider-accounts/${enc(id)}/login-command`,
@@ -972,6 +1002,14 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
       const hit = items.find((entry) => entry.account.id === id);
       if (!hit) throw new Error(`Account ${id} not found`);
       return hit;
+    },
+    async probeAll() {
+      return {
+        accounts: items,
+        hostKind: "local_mac",
+        isBOff: false,
+        results: items.map((entry) => ({ id: entry.account.id, ok: true })),
+      };
     },
     async loginCommand(id) {
       const profileDir = `~/.codeden/provider-profiles/${id}`;

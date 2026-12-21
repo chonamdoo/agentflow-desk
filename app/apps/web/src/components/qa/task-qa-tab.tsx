@@ -41,6 +41,7 @@ import {
   shortSha,
   supportedQaPlatforms,
 } from "./qa-helpers";
+import { QaLocalSessionsPanel } from "./qa-local-sessions-panel";
 import { QaPlatformCard } from "./qa-platform-card";
 
 export interface TaskQaTabProps {
@@ -1015,6 +1016,7 @@ export function TaskQaTab({
         afRun={afRun}
         sessionScope={sessionScope}
       />
+      <QaLocalSessionsPanel projectId={normalizedProjectId} canMutate={canMutate} />
     </div>
   );
 }

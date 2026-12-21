@@ -7,8 +7,63 @@ import {
   QaRequest,
   QaRequestListResponse,
 } from "@codeden/contracts";
+import { z } from "zod";
 import type { Fetcher } from "./http";
 import { httpMobileQaApi, type MobileQaApi, mockMobileQaApi } from "./mobile-qa-api";
+
+const QaLocalBrowserSessionSchema = z.object({
+  sessionId: z.string(),
+  url: z.string(),
+  title: z.string(),
+  preset: z.enum(["desktop", "iphone", "android", "tablet"]),
+  width: z.number().int(),
+  height: z.number().int(),
+  isMobile: z.boolean(),
+  consoleErrorCount: z.number().int(),
+  networkErrorCount: z.number().int(),
+  frameSeq: z.number().int(),
+});
+
+const QaLocalBrowserSessionsResponseSchema = z.object({
+  browserAvailable: z.boolean(),
+  browserPath: z.string().nullable(),
+  sessions: z.array(QaLocalBrowserSessionSchema),
+});
+
+const QaLocalBrowserCreateResponseSchema = z.object({
+  session: QaLocalBrowserSessionSchema,
+});
+
+const QaLocalBrowserCloseResponseSchema = z.object({
+  closed: z.literal(true),
+  sessionId: z.string(),
+});
+
+const QaLocalMobileDeviceSchema = z.object({
+  platform: z.enum(["android", "ios"]),
+  deviceId: z.string(),
+  name: z.string(),
+  state: z.string(),
+  canTouch: z.boolean(),
+  touchBlockedReason: z.string().optional(),
+});
+
+const QaLocalMobileDevicesResponseSchema = z.object({
+  devices: z.array(QaLocalMobileDeviceSchema),
+});
+
+export type QaLocalBrowserSession = z.infer<typeof QaLocalBrowserSessionSchema>;
+export type QaLocalBrowserSessionsResponse = z.infer<typeof QaLocalBrowserSessionsResponseSchema>;
+export type QaLocalBrowserCreateResponse = z.infer<typeof QaLocalBrowserCreateResponseSchema>;
+export type QaLocalBrowserCloseResponse = z.infer<typeof QaLocalBrowserCloseResponseSchema>;
+export type QaLocalMobileDevice = z.infer<typeof QaLocalMobileDeviceSchema>;
+export type QaLocalMobileDevicesResponse = z.infer<typeof QaLocalMobileDevicesResponseSchema>;
+
+export interface CreateQaBrowserSessionBody {
+  readonly url?: string;
+  readonly preset?: "desktop" | "iphone" | "android" | "tablet";
+  readonly projectId?: string;
+}
 
 export interface QaArtifactContent {
   readonly contentType: string;
@@ -19,6 +74,14 @@ export interface QaArtifactContent {
 
 export interface QaApi {
   listNodes(opts?: { readonly signal?: AbortSignal }): Promise<QaNodeListResponse>;
+  listBrowserSessions(opts?: {
+    readonly signal?: AbortSignal;
+  }): Promise<QaLocalBrowserSessionsResponse>;
+  createBrowserSession(body?: CreateQaBrowserSessionBody): Promise<QaLocalBrowserCreateResponse>;
+  closeBrowserSession(sessionId: string): Promise<QaLocalBrowserCloseResponse>;
+  listMobileDevices(opts?: {
+    readonly signal?: AbortSignal;
+  }): Promise<QaLocalMobileDevicesResponse>;
   listRequests(query?: { projectId?: string; afRun?: string }): Promise<QaRequestListResponse>;
   getRequest(requestId: string): Promise<QaRequest>;
   createRequest(body: CreateQaRequestBody): Promise<QaRequest>;
@@ -61,6 +124,27 @@ export function httpQaApi(http: Fetcher, origin: string): QaApi {
       opts?.signal
         ? http.get("/qa/nodes", QaNodeListResponse.parse, { signal: opts.signal })
         : http.get("/qa/nodes", QaNodeListResponse.parse),
+    listBrowserSessions: (opts) =>
+      opts?.signal
+        ? http.get("/qa/browser/sessions", QaLocalBrowserSessionsResponseSchema.parse, {
+            signal: opts.signal,
+          })
+        : http.get("/qa/browser/sessions", QaLocalBrowserSessionsResponseSchema.parse),
+    createBrowserSession: (body = {}) =>
+      http.post("/qa/browser/sessions", body, QaLocalBrowserCreateResponseSchema.parse),
+    closeBrowserSession: (sessionId) =>
+      http.call(
+        "DELETE",
+        `/qa/browser/sessions/${enc(sessionId)}`,
+        undefined,
+        QaLocalBrowserCloseResponseSchema.parse,
+      ),
+    listMobileDevices: (opts) =>
+      opts?.signal
+        ? http.get("/qa/mobile/devices", QaLocalMobileDevicesResponseSchema.parse, {
+            signal: opts.signal,
+          })
+        : http.get("/qa/mobile/devices", QaLocalMobileDevicesResponseSchema.parse),
     listRequests(query = {}) {
       const params = new URLSearchParams();
       if (query.projectId) params.set("projectId", query.projectId);
@@ -98,6 +182,23 @@ export function mockQaApi(): QaApi {
   const requests = new Map<string, QaRequest>();
   return {
     listNodes: async () => ({ nodes: [], anyOnline: false }),
+    listBrowserSessions: async () => ({ browserAvailable: false, browserPath: null, sessions: [] }),
+    createBrowserSession: async (body = {}) => ({
+      session: {
+        sessionId: "mock-browser-1",
+        url: body.url ?? "about:blank",
+        title: "Mock",
+        preset: body.preset ?? "desktop",
+        width: 1280,
+        height: 800,
+        isMobile: false,
+        consoleErrorCount: 0,
+        networkErrorCount: 0,
+        frameSeq: 1,
+      },
+    }),
+    closeBrowserSession: async (sessionId) => ({ closed: true, sessionId }),
+    listMobileDevices: async () => ({ devices: [] }),
     listRequests: async (query = {}) => {
       const list = Array.from(requests.values()).filter((req) => {
         if (query.projectId && req.projectId !== query.projectId) return false;

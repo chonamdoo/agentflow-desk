@@ -7,7 +7,7 @@ import type {
   ProviderKind,
   RateLimitWindow,
 } from "@codeden/contracts";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
@@ -59,6 +59,7 @@ import {
   failoverSettingsKey,
   normalizeAccountFailoverProvider,
   providerAccountsKey,
+  providerUsageLimitsKey,
   useProviderAccountsList,
   useProviderUsageLimits,
   validateAccountAlias,
@@ -417,7 +418,29 @@ export function ProviderAccountsSettings({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const { settings, update: updateSettings } = useSettings();
+  const [probeAllSummary, setProbeAllSummary] = useState<string | null>(null);
+  const probeAllMutation = useMutation({
+    mutationFn: () => client.providerAccounts.probeAll(),
+    onSuccess: async (res) => {
+      const okCount = res.results.filter((r) => r.ok).length;
+      const failedCount = res.results.length - okCount;
+      const summary = t("providers.probeAllSummary", { ok: okCount, failed: failedCount });
+      setProbeAllSummary(summary);
+      toast.success(summary);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: providerAccountsKey }),
+        queryClient.invalidateQueries({ queryKey: providerUsageLimitsKey }),
+        queryClient.invalidateQueries({ queryKey: usageKeys.all }),
+      ]);
+    },
+    onError: (err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      setProbeAllSummary(message);
+      toast.error(message);
+    },
+  });
   const { data, isLoading, isError } = useProviderAccountsList();
   const { data: usageLimits } = useProviderUsageLimits();
   const snapshotProjects = useOptionalSnapshotData((s) => s.projects, [] as Project[]);
@@ -891,6 +914,21 @@ export function ProviderAccountsSettings({
                   type="button"
                   variant="outline"
                   size="sm"
+                  data-testid="probe-all-provider-accounts-btn"
+                  disabled={probeAllMutation.isPending}
+                  onClick={() => probeAllMutation.mutate()}
+                >
+                  <RefreshCw
+                    className={`mr-[var(--s1u)] size-[var(--sz-icon-sm)] ${probeAllMutation.isPending ? "animate-spin" : ""}`}
+                  />
+                  {probeAllMutation.isPending
+                    ? t("providers.probeAllRunning")
+                    : t("providers.probeAll")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
                   data-testid="connection-troubleshoot-btn"
                   onClick={() => setHelpOpen(true)}
                 >
@@ -917,6 +955,15 @@ export function ProviderAccountsSettings({
                   <Plus className="mr-[var(--s1u)] size-[var(--sz-icon-sm)]" /> 계정 추가
                 </Button>
               </div>
+              {probeAllSummary && (
+                <p
+                  role="status"
+                  data-testid="probe-all-provider-accounts-summary"
+                  className="mt-[var(--s1_5u)] text-2xs text-muted-foreground"
+                >
+                  {probeAllSummary}
+                </p>
+              )}
             </SettingRow>
             <SettingRow
               label="모바일 계정 전환 허용"

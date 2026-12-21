@@ -636,4 +636,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.diagnostics.no": "아니오",
   "settings.diagnostics.defaultTransport": "기본 스킬 전달 방식",
   "settings.diagnostics.liveConnection": "실시간 연결",
+  "providers.probeAll": "전체 계정 점검",
+  "providers.probeAllRunning": "점검 중...",
+  "providers.probeAllSummary": "전체 점검 완료: 성공 {ok}건, 실패 {failed}건",
 };
