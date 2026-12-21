@@ -2845,6 +2845,24 @@ impl AddBotModal {
         let preview = outcome.install_preview.clone();
         let files = outcome.files.clone();
         let policy_epoch = outcome.policy_epoch;
+        if self.state.import_state.has_matching_pending_approval()
+            && let Some(pending) = self.state.import_state.pending_approval.clone()
+            && let Some(cb) = &self.import_handlers.on_approve_commit
+        {
+            self.state.import_state.committing = true;
+            self.state.import_state.error_message = None;
+            cb(preview, files, pending.approval_id, policy_epoch);
+            cx.notify();
+            return;
+        }
+        if let Some(cb) = &self.import_handlers.on_create_approval {
+            self.state.import_state.creating_approval = true;
+            self.state.import_state.pending_approval = None;
+            self.state.import_state.error_message = None;
+            cb(preview, policy_epoch);
+            cx.notify();
+            return;
+        }
         self.state.import_state.committing = true;
         self.state.import_state.error_message = None;
         if let Some(cb) = &self.import_handlers.on_commit_import {
@@ -7425,6 +7443,8 @@ impl AddBotModal {
     ) -> gpui::Stateful<gpui::Div> {
         let active_tab = self.state.active_tab;
         let submitting = self.state.import_state.committing;
+        let creating_approval = self.state.import_state.creating_approval;
+        let has_pending_approval = self.state.import_state.has_matching_pending_approval();
         let can_approve = self.state.import_state.can_approve();
         let on_close_header = self.on_close.clone();
         let (action_bg, action_fg) = primary_action_style(palette, can_approve);
@@ -7586,10 +7606,21 @@ impl AddBotModal {
             import_scroll_body,
         ));
 
-        let footer_hint = match active_tab {
-            AddBotTab::Import => "안전 미리보기 후 차단 항목이 없을 때만 승인할 수 있습니다",
-            AddBotTab::Gallery | AddBotTab::Create => {
-                "카드를 선택하면 읽기 전용 안전 요약이 표시됩니다 · Esc 돌아가기"
+        let footer_hint = if has_pending_approval
+            && let Some(pending) = &self.state.import_state.pending_approval
+        {
+            format!(
+                "승인 대기 ID: {} · 확인 후 '승인 및 설치'를 눌러 주세요",
+                pending.approval_id
+            )
+        } else {
+            match active_tab {
+                AddBotTab::Import => {
+                    "안전 미리보기 후 차단 항목이 없을 때만 승인할 수 있습니다".to_string()
+                }
+                AddBotTab::Gallery | AddBotTab::Create => {
+                    "카드를 선택하면 읽기 전용 안전 요약이 표시됩니다 · Esc 돌아가기".to_string()
+                }
             }
         };
 
@@ -7610,6 +7641,28 @@ impl AddBotModal {
                         .text_color(rgb(palette.fg4))
                         .child(footer_hint),
                 )
+                .when(has_pending_approval && !submitting, |d| {
+                    d.child(
+                        div()
+                            .id("add-bot-import-cancel-approval")
+                            .flex_shrink_0()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::legacy::R8))
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(type_scale::legacy::T12))
+                            .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.import_state.clear_pending_approval();
+                                cx.notify();
+                            }))
+                            .child("취소"),
+                    )
+                })
                 .child(
                     div()
                         .id("add-bot-import-approve")
@@ -7629,6 +7682,10 @@ impl AddBotModal {
                         })
                         .child(if submitting {
                             "설치 중…"
+                        } else if creating_approval {
+                            "승인 요청 중…"
+                        } else if has_pending_approval {
+                            "승인 및 설치"
                         } else {
                             "승인"
                         }),

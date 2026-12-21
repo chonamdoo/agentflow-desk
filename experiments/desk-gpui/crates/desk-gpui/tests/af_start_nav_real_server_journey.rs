@@ -765,6 +765,105 @@ async fn verify_start_modes(
     }
 }
 
+async fn verify_wave2_2368_live_server(client: &DeskClient, session_id: &str) {
+    let upcoming = client
+        .list_upcoming_automations()
+        .await
+        .expect("list_upcoming_automations");
+    assert!(
+        upcoming.is_array(),
+        "upcoming must be JSON array: {upcoming}"
+    );
+
+    let created = client
+        .create_automation(&desk_protocol::CreateAutomationRequest {
+            name: "Wave2 2368 Check".to_string(),
+            description: None,
+            enabled: true,
+            trigger: json!({ "type": "manual" }),
+            action: json!({ "type": "prompt", "prompt": "check" }),
+            target: json!({}),
+            guards: json!({}),
+            work_key: None,
+        })
+        .await
+        .expect("create_automation");
+    let fetched = client
+        .get_automation(&created.id)
+        .await
+        .expect("get_automation");
+    assert_eq!(fetched.id, created.id);
+    assert_eq!(fetched.name, "Wave2 2368 Check");
+    let run_out = client
+        .run_automation(&created.id)
+        .await
+        .expect("run_automation");
+    assert!(
+        run_out.is_object(),
+        "run_automation must return JSON object: {run_out}"
+    );
+    let del_out = client
+        .delete_automation(&created.id)
+        .await
+        .expect("delete_automation");
+    assert!(
+        del_out.is_object(),
+        "delete_automation must return JSON object: {del_out}"
+    );
+
+    let wi = client
+        .get_session_work_items(session_id)
+        .await
+        .expect("get_session_work_items");
+    assert!(wi.work_items.is_empty());
+
+    let comp = client
+        .get_af_composition("proj-nav-1", "core-stage1")
+        .await
+        .expect("get_af_composition");
+    assert_eq!(comp.project, "proj-nav-1");
+    assert_eq!(comp.item.id, "core-stage1");
+
+    let issues = client
+        .list_project_github_issues_response("proj-nav-1")
+        .await
+        .expect("list_project_github_issues_response");
+    let prs = client
+        .list_project_github_prs_response("proj-nav-1")
+        .await
+        .expect("list_project_github_prs_response");
+    assert!(issues.issues.is_empty());
+    assert!(prs.prs.is_empty());
+
+    let draft_err = client
+        .get_incident_draft("missing-draft-2368")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            draft_err,
+            desk_protocol::DeskError::HttpStatus { status: 404, .. }
+        ),
+        "expected 404 draft_not_found, got {draft_err:?}"
+    );
+
+    let lesson_del = client
+        .delete_factory_lesson("proj-nav-1", "missing-lesson-2368")
+        .await
+        .expect("delete_factory_lesson");
+    assert_eq!(lesson_del.get("ok").and_then(Value::as_bool), Some(false));
+
+    let net_before = client
+        .get_network_status()
+        .await
+        .expect("get_network_status");
+    let net_after = client
+        .set_network_enabled(net_before.enabled)
+        .await
+        .expect("set_network_enabled");
+    assert_eq!(net_after.enabled, net_before.enabled);
+}
+
 async fn verify_factory_readouts(
     cx: &mut gpui::AsyncApp,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -1257,6 +1356,7 @@ pub fn run() {
                         pane.session_id.as_ref() == Some(&oldest_archive) && pane.controls_ready()
                     }).unwrap()
                 }).await;
+                verify_wave2_2368_live_server(&client, &oldest_archive).await;
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

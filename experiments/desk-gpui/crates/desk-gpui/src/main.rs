@@ -54,14 +54,6 @@ pub(crate) mod project_home_confirm;
 pub mod project_home_starters;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod project_home_starters;
-#[cfg(feature = "test-support")]
-pub mod swarm_batches;
-#[cfg(not(feature = "test-support"))]
-pub(crate) mod swarm_batches;
-#[cfg(feature = "test-support")]
-pub mod swarm_view;
-#[cfg(not(feature = "test-support"))]
-pub(crate) mod swarm_view;
 #[allow(dead_code)]
 pub(crate) mod provider_accounts_view;
 pub(crate) mod provider_cli_update_view;
@@ -86,6 +78,14 @@ pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
 mod subscription_rail;
 pub(crate) mod surface_state;
+#[cfg(feature = "test-support")]
+pub mod swarm_batches;
+#[cfg(not(feature = "test-support"))]
+pub(crate) mod swarm_batches;
+#[cfg(feature = "test-support")]
+pub mod swarm_view;
+#[cfg(not(feature = "test-support"))]
+pub(crate) mod swarm_view;
 pub(crate) mod task_pane;
 #[cfg(any(test, feature = "test-support"))]
 mod test_server_bin;
@@ -2401,7 +2401,11 @@ pub(crate) fn resolve_active_session_selection_with_source(
     } else {
         (None, None)
     };
-    let meta_effort = meta.effort.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let meta_effort = meta
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let role_effort = role_matches
         .and_then(|r| r.selection.as_ref()?.effort.as_deref())
         .map(str::trim)
@@ -2626,6 +2630,7 @@ pub struct DeskApp {
     pub active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
     pub(crate) capabilities: Option<desk_protocol::Capabilities>,
+    pub(crate) pack_caps_slot: Arc<Mutex<Option<desk_protocol::Capabilities>>>,
     ensured_orchestrator: bool,
     project_target_epochs: HashMap<String, String>,
     home_mode_active_slot: Arc<AtomicBool>,
@@ -3657,6 +3662,7 @@ impl DeskApp {
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let backend_for_work_items = backend.clone();
+        let backend_for_work_items_refresh = backend.clone();
         let sid_for_stop = session_slot.clone();
         let backend_for_model = backend.clone();
         let provider_accounts_for_model = provider_accounts_slot.clone();
@@ -3914,6 +3920,9 @@ impl DeskApp {
                     backend_for_work_items.transition_work_item(sid, item_id, status, evidence_ref);
                 },
             ));
+            pane.set_on_refresh_work_items(Arc::new(move |sid| {
+                backend_for_work_items_refresh.load_session_work_items(sid);
+            }));
             let explicit_override_for_change = explicit_model_override_sessions.clone();
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
                 if let Some(sid) = session_id {
@@ -4398,6 +4407,8 @@ impl DeskApp {
             let backend_for_bot_stop_conv = backend.clone();
             let backend_for_room_halt_bot = backend.clone();
             let backend_for_room_card_commit = backend.clone();
+            let backend_for_bot_genui_tri = backend.clone();
+            let backend_for_room_card_tri = backend.clone();
             let backend_for_bot_page = backend.clone();
             let backend_for_room_page = backend.clone();
             let backend_for_hold = backend.clone();
@@ -4463,6 +4474,12 @@ impl DeskApp {
                     },
                     click.bot_id,
                 );
+            }));
+            pane.on_triangulate_genui = Some(Arc::new(move |bot_id, block_id| {
+                backend_for_bot_genui_tri.triangulate_bot_genui(bot_id, block_id);
+            }));
+            pane.on_triangulate_room_card = Some(Arc::new(move |room_id, card_id| {
+                backend_for_room_card_tri.triangulate_room_card(room_id, card_id);
             }));
             pane.on_load_bot_messages_page = Some(Arc::new(move |req| {
                 backend_for_bot_page.load_bot_messages_page(
@@ -4806,6 +4823,12 @@ impl DeskApp {
         let backend_for_preview_link = backend.clone();
         let backend_for_preview_bundle = backend.clone();
         let backend_for_commit_import = backend.clone();
+        let backend_for_create_approval = backend.clone();
+        let backend_for_approve_commit = backend.clone();
+        let pack_caps_slot: Arc<Mutex<Option<desk_protocol::Capabilities>>> =
+            Arc::new(Mutex::new(None));
+        let pack_caps_for_create = pack_caps_slot.clone();
+        let pack_caps_for_approve = pack_caps_slot.clone();
         let add_bot_close_tx = backend.ui_tx.clone();
         let add_bot_open_tx = backend.ui_tx.clone();
         let add_bot_modal = cx.new(|cx| {
@@ -4855,6 +4878,20 @@ impl DeskApp {
                 })),
                 on_preview_bundle: Some(Arc::new(move |raw, file_name, slug| {
                     backend_for_preview_bundle.preview_bundle_import(raw, file_name, slug);
+                })),
+                on_create_approval: Some(Arc::new(move |preview, epoch| {
+                    let caps = pack_caps_for_create.lock().expect("pack caps").clone();
+                    backend_for_create_approval.create_pack_install_approval(preview, epoch, caps);
+                })),
+                on_approve_commit: Some(Arc::new(move |preview, files, approval_id, epoch| {
+                    let caps = pack_caps_for_approve.lock().expect("pack caps").clone();
+                    backend_for_approve_commit.approve_and_commit_pack_install(
+                        preview,
+                        files,
+                        approval_id,
+                        epoch,
+                        caps,
+                    );
                 })),
                 on_commit_import: Some(Arc::new(move |preview, files, epoch| {
                     backend_for_commit_import.approve_and_commit_bot_import(preview, files, epoch);
@@ -5085,7 +5122,21 @@ impl DeskApp {
         let pending_af_start_open_tasks_pr = Arc::new(AtomicBool::new(false));
         let af_start_callbacks =
             build_af_start_modal_callbacks(&backend, &pending_af_start_open_tasks_pr);
-        let af_start_modal = cx.new(|cx| AfStartTaskModal::new(cx, af_start_callbacks));
+        let backend_for_comp_detail = backend.clone();
+        let af_start_modal = cx.new(|cx| {
+            let mut modal = AfStartTaskModal::new(cx, af_start_callbacks);
+            modal.on_load_composition_detail =
+                Some(Arc::new(move |request, project_id, composition_id| {
+                    let conn = backend_for_comp_detail.connection_generation();
+                    backend_for_comp_detail.load_af_composition_detail(
+                        conn,
+                        request,
+                        project_id,
+                        composition_id,
+                    );
+                }));
+            modal
+        });
 
         let backend_wiz_upsert = backend.clone();
         let backend_wiz_oauth_start = backend.clone();
@@ -5537,6 +5588,7 @@ impl DeskApp {
             active_project_id: None,
             orchestrator_session_id: None,
             capabilities: None,
+            pack_caps_slot,
             ensured_orchestrator: false,
             project_target_epochs: HashMap::new(),
             home_mode_active_slot,
@@ -5550,9 +5602,9 @@ impl DeskApp {
                     swarm_decision_in_flight.clone(),
                 ),
             swarm_decision_in_flight,
-            swarm_submit_guard_slot: Arc::new(Mutex::new(
-                SwarmActiveQuestionSubmitGuard::default(),
-            )),
+            swarm_submit_guard_slot: Arc::new(
+                Mutex::new(SwarmActiveQuestionSubmitGuard::default()),
+            ),
             swarm_decision_dispatch_slot: Arc::new(Mutex::new(
                 SwarmDecisionDispatchState::default(),
             )),
@@ -6415,9 +6467,10 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.thread_question_notice_session_id = None;
-                    let has_matching_card = self.thread_pending_questions.iter().any(|meta| {
-                        meta.session_id == session_id && meta.request_id == request_id
-                    });
+                    let has_matching_card = self
+                        .thread_pending_questions
+                        .iter()
+                        .any(|meta| meta.session_id == session_id && meta.request_id == request_id);
                     let pane_error = err.fallback_pane_error(has_matching_card);
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.error_message = pane_error;
@@ -6572,8 +6625,7 @@ impl DeskApp {
             .swarm_batches_state
             .active_project_id()
             .map(str::to_string);
-        if let Some((pid, project_gen, epoch)) =
-            self.swarm_batches_state.select_project(project_id)
+        if let Some((pid, project_gen, epoch)) = self.swarm_batches_state.select_project(project_id)
         {
             self.swarm_batches_state
                 .seed_open_question_keys(&self.swarm_inbox_snapshot);
@@ -6621,9 +6673,7 @@ impl DeskApp {
                 })?;
             }
             let decision = {
-                let mut dispatch = dispatch_slot
-                    .lock()
-                    .expect("swarm_decision_dispatch");
+                let mut dispatch = dispatch_slot.lock().expect("swarm_decision_dispatch");
                 dispatch.begin_dispatch(
                     SwarmDecisionDispatchCheck {
                         expected_connection_gen: expected_gen,
@@ -6728,8 +6778,7 @@ impl DeskApp {
     }
 
     fn has_visible_live_answerable_question(&self, cx: &App) -> bool {
-        self.inbox_detail_question_card_visible(cx)
-            || self.has_live_answerable_thread_question(cx)
+        self.inbox_detail_question_card_visible(cx) || self.has_live_answerable_thread_question(cx)
     }
 
     fn handle_unfocused_question_tab_entry(
@@ -6804,7 +6853,7 @@ impl DeskApp {
                     || expected_sid_for_cb.as_deref() != Some(sid.as_str())
                 {
                     return Err(
-                        "현재 열린 대화 세션이 변경되어 응답을 전송할 수 없습니다.".to_string(),
+                        "현재 열린 대화 세션이 변경되어 응답을 전송할 수 없습니다.".to_string()
                     );
                 }
                 targets.dispatch(expected_gen, inbox_id, sid, req_id, response)
@@ -6843,24 +6892,22 @@ impl DeskApp {
                 .iter()
                 .find(|t| t.id == meta.item_id)
                 .cloned();
-            inner = inner.child(
-                crate::session_question_card::render_session_question_card(
-                    &meta,
-                    self,
-                    crate::session_question_card::SessionQuestionCardConfig {
-                        surface: "thread",
-                        expected_session_id: expected_session_id.clone(),
-                        transcript_item,
-                        gate_blocked,
-                        body_max_height_px: Some(body_max_height_px),
-                        palette,
-                        draft_store: |app| &app.thread_question_drafts,
-                        draft_store_mut: |app| &mut app.thread_question_drafts,
-                        on_respond: on_respond.clone(),
-                    },
-                    cx,
-                ),
-            );
+            inner = inner.child(crate::session_question_card::render_session_question_card(
+                &meta,
+                self,
+                crate::session_question_card::SessionQuestionCardConfig {
+                    surface: "thread",
+                    expected_session_id: expected_session_id.clone(),
+                    transcript_item,
+                    gate_blocked,
+                    body_max_height_px: Some(body_max_height_px),
+                    palette,
+                    draft_store: |app| &app.thread_question_drafts,
+                    draft_store_mut: |app| &mut app.thread_question_drafts,
+                    on_respond: on_respond.clone(),
+                },
+                cx,
+            ));
         }
         Some(
             div()
@@ -7124,7 +7171,10 @@ impl DeskApp {
         for check in &status.checks {
             if check.is_provider_ready() && !self.is_provider_disabled(&check.id) {
                 let norm = self.provider_registry.normalize_or_raw(&check.id);
-                if !ready_ids.iter().any(|id: &String| id.eq_ignore_ascii_case(&norm)) {
+                if !ready_ids
+                    .iter()
+                    .any(|id: &String| id.eq_ignore_ascii_case(&norm))
+                {
                     ready_ids.push(norm.clone());
                     let display = if !check.label.trim().is_empty() {
                         check.label.trim().to_string()
@@ -7420,8 +7470,7 @@ impl DeskApp {
                     (None, None)
                 };
                 if let Some(prov) = provider {
-                    let prov_norm =
-                        normalize_session_provider_id(&self.provider_registry, &prov);
+                    let prov_norm = normalize_session_provider_id(&self.provider_registry, &prov);
                     let provider_info = enabled_providers.iter().find(|p| {
                         normalize_session_provider_id(&self.provider_registry, &p.id)
                             .eq_ignore_ascii_case(&prov_norm)
@@ -7496,11 +7545,8 @@ impl DeskApp {
                     );
                     let (effort, effort_clamp, effort_source) = match provider_info {
                         Some(p) if !availability.is_unverified_or_blocked() => {
-                            let clamped = clamp_effort_for_model_with_reason(
-                                p,
-                                model.as_deref(),
-                                req_effort,
-                            );
+                            let clamped =
+                                clamp_effort_for_model_with_reason(p, model.as_deref(), req_effort);
                             let src = req_effort_source.or_else(|| {
                                 clamped
                                     .value
@@ -8519,7 +8565,16 @@ impl DeskApp {
                         b_net_pw.set_network_password(pw);
                     }),
                     on_update_network: Arc::new(move |req| {
-                        b_net_upd.update_network_settings(req);
+                        if let Some(enabled) = req.enabled
+                            && req.port.is_none()
+                            && req.bind_host.is_none()
+                            && req.mode.is_none()
+                            && req.tailscale.is_none()
+                        {
+                            b_net_upd.set_network_enabled(enabled);
+                        } else {
+                            b_net_upd.update_network_settings(req);
+                        }
                     }),
                     on_refresh_network_devices: Arc::new(move || {
                         b_net_dev_refresh.refresh_network_status();
@@ -8726,6 +8781,7 @@ impl DeskApp {
             self.add_bot_modal.update(cx, |modal, cx| {
                 modal.state.submitting = false;
                 modal.state.import_state.committing = false;
+                modal.state.import_state.clear_pending_approval();
                 cx.notify();
             });
             self.routine_modal.update(cx, |modal, cx| {
@@ -8760,6 +8816,9 @@ impl DeskApp {
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
             self.capabilities = None;
+            *self.pack_caps_slot.lock().expect("pack caps") = None;
+            self.automations_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.settings_pane
                 .update(cx, |pane, cx| pane.reset_capabilities_for_connection(cx));
             self.health_studio_pane
@@ -10014,10 +10073,12 @@ impl DeskApp {
                 read_epoch,
                 result,
             } => {
-                if self
-                    .swarm_batches_state
-                    .apply_list_result(&project_id, generation, read_epoch, result)
-                {
+                if self.swarm_batches_state.apply_list_result(
+                    &project_id,
+                    generation,
+                    read_epoch,
+                    result,
+                ) {
                     self.prune_swarm_question_drafts();
                     if let Some((pid, project_gen, epoch)) = self
                         .swarm_batches_state
@@ -10073,10 +10134,12 @@ impl DeskApp {
                 generation,
                 result,
             } => {
-                if let Some((pid, project_gen, epoch)) = self
-                    .swarm_batches_state
-                    .finish_retry(&project_id, &batch_id, generation, result)
-                {
+                if let Some((pid, project_gen, epoch)) = self.swarm_batches_state.finish_retry(
+                    &project_id,
+                    &batch_id,
+                    generation,
+                    result,
+                ) {
                     self.backend.load_swarm_batches(pid, project_gen, epoch);
                 }
                 self.sync_swarm_submit_guard();
@@ -10119,9 +10182,9 @@ impl DeskApp {
                 if !matched_pending {
                     return;
                 }
-                let same_active_project =
-                    self.swarm_batches_state.active_project_id() == Some(project_id.as_str())
-                        && self.swarm_batches_state.project_generation() == project_generation;
+                let same_active_project = self.swarm_batches_state.active_project_id()
+                    == Some(project_id.as_str())
+                    && self.swarm_batches_state.project_generation() == project_generation;
                 let belongs_to_active_project = same_active_project
                     || (self.swarm_batches_state.active_project_id() == Some(project_id.as_str())
                         && self.is_question_in_active_swarm_project(&run_id, &action_key));
@@ -10178,7 +10241,8 @@ impl DeskApp {
                 {
                     self.prune_swarm_question_drafts();
                     self.sync_swarm_submit_guard();
-                    self.backend.load_swarm_batches(project_id, generation, epoch);
+                    self.backend
+                        .load_swarm_batches(project_id, generation, epoch);
                     cx.notify();
                 }
             }
@@ -11398,6 +11462,40 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::BotImportApprovalCreated {
+                intent_id,
+                preview_sha256,
+                policy_epoch,
+                result,
+            } => {
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.import_state.apply_approval_created(
+                        &intent_id,
+                        &preview_sha256,
+                        policy_epoch,
+                        result,
+                    );
+                    cx.notify();
+                });
+            }
+            BackendMsg::BotGenUiTriangulated {
+                bot_id,
+                block_id,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_bot_genui_triangulated(&bot_id, &block_id, result, cx);
+                });
+            }
+            BackendMsg::RoomCardTriangulated {
+                room_id,
+                card_id,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_room_card_triangulated(&room_id, &card_id, result, cx);
+                });
+            }
             BackendMsg::BotImportCommitted(result) => match result {
                 Ok(bot_id) => {
                     self.show_add_bot_modal = false;
@@ -11417,8 +11515,7 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.add_bot_modal.update(cx, |modal, cx| {
-                        modal.state.import_state.committing = false;
-                        modal.state.import_state.error_message = Some(err);
+                        modal.state.import_state.apply_commit_error(err);
                         cx.notify();
                     });
                 }
@@ -12969,6 +13066,35 @@ impl DeskApp {
                 self.schedule_workspace_focus();
                 cx.notify();
             }
+            BackendMsg::AfCompositionDetailLoaded {
+                connection,
+                request,
+                project_id,
+                composition_id,
+                result,
+            } => {
+                if connection != self.backend.connection_generation() {
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.detail_request_gen == request {
+                            modal.state.clear_composition_detail();
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                self.af_start_modal.update(cx, |modal, cx| {
+                    if self.show_af_start_modal
+                        && modal.state.apply_composition_detail(
+                            request,
+                            &project_id,
+                            &composition_id,
+                            result.map(|b| *b),
+                        )
+                    {
+                        cx.notify();
+                    }
+                });
+            }
             BackendMsg::AfCompositionsLoaded {
                 connection,
                 request,
@@ -12995,6 +13121,7 @@ impl DeskApp {
                         self.af_start_modal.update(cx, |modal, cx| {
                             if self.show_af_start_modal && modal.state.project_id == project_id {
                                 modal.state.apply_compositions(list_val);
+                                modal.request_selected_composition_detail();
                                 cx.notify();
                             }
                         });
@@ -15166,7 +15293,18 @@ impl DeskApp {
             BackendMsg::NetworkSettingsUpdated(res) => {
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
-                        Ok(net) => {
+                        Ok(mut net) => {
+                            if let Some(prev) = p.network_status.as_ref() {
+                                if net.bind_host.is_none() {
+                                    net.bind_host = prev.bind_host.clone();
+                                }
+                                if net.mode.is_none() {
+                                    net.mode = prev.mode.clone();
+                                }
+                                if net.tailscale.is_none() {
+                                    net.tailscale = prev.tailscale.clone();
+                                }
+                            }
                             p.network_status = Some(net);
                             p.notice = Some(("네트워크 설정이 저장되었습니다.".to_string(), false));
                         }
@@ -15447,6 +15585,10 @@ impl DeskApp {
                 );
             });
             self.health_studio_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps.clone(), cx);
+            });
+            *self.pack_caps_slot.lock().expect("pack caps") = snap_caps.clone();
+            self.automations_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
             });
             self.connections_pane.update(cx, |p, cx| {
@@ -16091,6 +16233,10 @@ impl DeskApp {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
         self.health_studio_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        *self.pack_caps_slot.lock().expect("pack caps") = caps_for_panes.clone();
+        self.automations_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
         self.connections_pane.update(cx, |p, cx| {
@@ -19852,10 +19998,9 @@ impl DeskApp {
                         let swarm_guard = self.swarm_action_guard();
                         let swarm_can_mutate =
                             self.swarm_batches_state.can_mutate(swarm_guard).is_ok();
-                        let swarm_presentations = self.swarm_batches_state.present_visible_batches(
-                            &self.swarm_inbox_snapshot,
-                            swarm_guard,
-                        );
+                        let swarm_presentations = self
+                            .swarm_batches_state
+                            .present_visible_batches(&self.swarm_inbox_snapshot, swarm_guard);
                         let rendered_batch_id = self
                             .swarm_batches_state
                             .selected_batch_id()
@@ -19865,9 +20010,7 @@ impl DeskApp {
                                     .find(|b| b.batch_id == id)
                                     .map(|b| b.batch_id.clone())
                             })
-                            .or_else(|| {
-                                swarm_presentations.first().map(|b| b.batch_id.clone())
-                            })
+                            .or_else(|| swarm_presentations.first().map(|b| b.batch_id.clone()))
                             .unwrap_or_default();
                         let swarm_on_respond = self.swarm_question_respond_handler(
                             current_project.id.clone(),
@@ -19965,10 +20108,11 @@ impl DeskApp {
                                 on_retry_selected: Arc::new(move |batch_id, refs, _, cx| {
                                     app_swarm_retry.update(cx, |this, cx| {
                                         let guard = this.swarm_action_guard();
-                                        if let Ok(req) = this
-                                            .swarm_batches_state
-                                            .begin_retry(&batch_id, Some(refs), guard)
-                                        {
+                                        if let Ok(req) = this.swarm_batches_state.begin_retry(
+                                            &batch_id,
+                                            Some(refs),
+                                            guard,
+                                        ) {
                                             this.sync_swarm_submit_guard();
                                             this.backend.retry_swarm_batch(
                                                 req.project_id,
@@ -24569,8 +24713,7 @@ fn record_shared_session_question_respond_epoch(
 ) -> Result<(), String> {
     if live_gen != expected_gen {
         return Err(
-            "연결 상태가 변경되었습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요."
-                .to_string(),
+            "연결 상태가 변경되었습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요.".to_string(),
         );
     }
     pending_epochs
@@ -24641,8 +24784,7 @@ impl SwarmActiveQuestionSubmitGuard {
     fn verify_submit(&self, check: SwarmQuestionSubmitCheck<'_>) -> Result<(), String> {
         if self.connection_generation != check.expected_connection_gen {
             return Err(
-                "연결 상태가 변경되었습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요."
-                    .to_string(),
+                "연결 상태가 변경되었습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요.".to_string(),
             );
         }
         if !self.in_project_chat {
@@ -24653,8 +24795,7 @@ impl SwarmActiveQuestionSubmitGuard {
         }
         if !self.can_mutate {
             return Err(
-                "안전 보류·읽기 전용 또는 오프라인 상태에서는 응답을 보낼 수 없습니다."
-                    .to_string(),
+                "안전 보류·읽기 전용 또는 오프라인 상태에서는 응답을 보낼 수 없습니다.".to_string(),
             );
         }
         if self.active_project_id.as_deref() != Some(check.expected_project_id)
@@ -24666,9 +24807,7 @@ impl SwarmActiveQuestionSubmitGuard {
             );
         }
         if self.selected_batch_id.as_deref() != Some(check.expected_batch_id) {
-            return Err(
-                "선택된 묶음 작업이 변경되어 오래된 질문 응답을 중단했습니다.".to_string(),
-            );
+            return Err("선택된 묶음 작업이 변경되어 오래된 질문 응답을 중단했습니다.".to_string());
         }
         if !self.active_targets.contains(&(
             check.inbox_id.to_string(),
@@ -24740,7 +24879,10 @@ impl SwarmDecisionDispatchState {
         self.accepted_awaiting_refresh.clear();
     }
 
-    fn active_project_locked_pairs(&self, active_project_id: Option<&str>) -> HashSet<(String, String)> {
+    fn active_project_locked_pairs(
+        &self,
+        active_project_id: Option<&str>,
+    ) -> HashSet<(String, String)> {
         let mut locked = HashSet::new();
         let Some(pid) = active_project_id else {
             return locked;
@@ -24787,8 +24929,7 @@ impl SwarmDecisionDispatchState {
             || self.connection_generation != check.expected_connection_gen
         {
             return Err(
-                "연결 상태가 변경되었습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요."
-                    .to_string(),
+                "연결 상태가 변경되었습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요.".to_string(),
             );
         }
         if !self.in_project_chat {
@@ -24799,8 +24940,7 @@ impl SwarmDecisionDispatchState {
         }
         if !self.can_mutate {
             return Err(
-                "안전 보류·읽기 전용 또는 오프라인 상태에서는 응답을 보낼 수 없습니다."
-                    .to_string(),
+                "안전 보류·읽기 전용 또는 오프라인 상태에서는 응답을 보낼 수 없습니다.".to_string(),
             );
         }
         if self.active_project_id.as_deref() != Some(check.expected_project_id)
@@ -24812,9 +24952,7 @@ impl SwarmDecisionDispatchState {
             );
         }
         if self.selected_batch_id.as_deref() != Some(check.expected_batch_id) {
-            return Err(
-                "선택된 묶음 작업이 변경되어 오래된 질문 응답을 중단했습니다.".to_string(),
-            );
+            return Err("선택된 묶음 작업이 변경되어 오래된 질문 응답을 중단했습니다.".to_string());
         }
         if !check.inbox_id.starts_with("af:") {
             return Err(
@@ -24823,9 +24961,7 @@ impl SwarmDecisionDispatchState {
             );
         }
         let desk_protocol::RuntimeResponse::Answer { answers } = response else {
-            return Err(
-                "작업 질문은 선택지 또는 허용된 직접 답변만 보낼 수 있어요.".to_string(),
-            );
+            return Err("작업 질문은 선택지 또는 허용된 직접 답변만 보낼 수 있어요.".to_string());
         };
         let flight_key = SwarmDecisionFlightKey {
             project_id: check.expected_project_id.to_string(),
@@ -25722,7 +25858,10 @@ mod tests {
             &shared,
             true,
             Some(&[meta_active.clone(), meta_other.clone()]),
-            (meta_active.session_id.as_str(), meta_active.request_id.as_str()),
+            (
+                meta_active.session_id.as_str(),
+                meta_active.request_id.as_str(),
+            ),
             true,
             &Err(crate::backend::SwarmDecisionAnswerError::plain("transient")),
         );
@@ -25742,7 +25881,10 @@ mod tests {
             &shared,
             true,
             Some(&[meta_other.clone()]),
-            (meta_active.session_id.as_str(), meta_active.request_id.as_str()),
+            (
+                meta_active.session_id.as_str(),
+                meta_active.request_id.as_str(),
+            ),
             false,
             &Ok(()),
         );
@@ -29873,7 +30015,11 @@ mod tests {
             )]),
         };
 
-        let make_check = |conn_gen: u64, proj: &'static str, proj_gen: u64, batch: &'static str, req: &'static str| {
+        let make_check = |conn_gen: u64,
+                          proj: &'static str,
+                          proj_gen: u64,
+                          batch: &'static str,
+                          req: &'static str| {
             SwarmQuestionSubmitCheck {
                 expected_connection_gen: conn_gen,
                 expected_project_id: proj,
@@ -29885,23 +30031,59 @@ mod tests {
             }
         };
 
-        assert!(guard.verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-1")).is_ok());
-        assert!(guard.verify_submit(make_check(2, "proj-1", 2, "plan-1", "req-1")).is_err());
-        assert!(guard.verify_submit(make_check(3, "proj-2", 2, "plan-1", "req-1")).is_err());
-        assert!(guard.verify_submit(make_check(3, "proj-1", 1, "plan-1", "req-1")).is_err());
-        assert!(guard.verify_submit(make_check(3, "proj-1", 2, "plan-2", "req-1")).is_err());
-        assert!(guard.verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-other")).is_err());
+        assert!(
+            guard
+                .verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-1"))
+                .is_ok()
+        );
+        assert!(
+            guard
+                .verify_submit(make_check(2, "proj-1", 2, "plan-1", "req-1"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .verify_submit(make_check(3, "proj-2", 2, "plan-1", "req-1"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .verify_submit(make_check(3, "proj-1", 1, "plan-1", "req-1"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .verify_submit(make_check(3, "proj-1", 2, "plan-2", "req-1"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-other"))
+                .is_err()
+        );
 
         guard.can_mutate = false;
-        assert!(guard.verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-1")).is_err());
+        assert!(
+            guard
+                .verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-1"))
+                .is_err()
+        );
 
         guard.can_mutate = true;
         guard.in_project_chat = false;
-        assert!(guard.verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-1")).is_err());
+        assert!(
+            guard
+                .verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-1"))
+                .is_err()
+        );
 
         guard.in_project_chat = true;
         guard.active_targets.clear();
-        assert!(guard.verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-1")).is_err());
+        assert!(
+            guard
+                .verify_submit(make_check(3, "proj-1", 2, "plan-1", "req-1"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -29966,7 +30148,11 @@ mod tests {
             )]),
         };
 
-        let make_check = |live_gen: u64, revoked: bool, proj_gen: u64, batch: &'static str, inbox: &'static str| {
+        let make_check = |live_gen: u64,
+                          revoked: bool,
+                          proj_gen: u64,
+                          batch: &'static str,
+                          inbox: &'static str| {
             SwarmDecisionDispatchCheck {
                 expected_connection_gen: 3,
                 live_connection_gen: live_gen,
@@ -30157,7 +30343,10 @@ mod tests {
             &shared,
             true,
             Some(&[meta_primary.clone(), meta_other.clone()]),
-            (meta_primary.session_id.as_str(), meta_primary.request_id.as_str()),
+            (
+                meta_primary.session_id.as_str(),
+                meta_primary.request_id.as_str(),
+            ),
             true,
             &Err(crate::backend::SwarmDecisionAnswerError::plain("transient")),
         );
@@ -30176,7 +30365,10 @@ mod tests {
             &shared,
             true,
             Some(&[meta_primary.clone(), meta_other.clone()]),
-            (meta_primary.session_id.as_str(), meta_primary.request_id.as_str()),
+            (
+                meta_primary.session_id.as_str(),
+                meta_primary.request_id.as_str(),
+            ),
             true,
             &Err(crate::backend::SwarmDecisionAnswerError {
                 message: "stale".to_string(),
@@ -30200,7 +30392,10 @@ mod tests {
             &shared,
             true,
             Some(&[meta_other.clone()]),
-            (meta_other.session_id.as_str(), meta_other.request_id.as_str()),
+            (
+                meta_other.session_id.as_str(),
+                meta_other.request_id.as_str(),
+            ),
             true,
             &Ok(()),
         );
@@ -30225,7 +30420,8 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_swarm_decision_answer_with_no_open_metas_clears_only_settled_target_and_keeps_pending_lock() {
+    fn reconcile_swarm_decision_answer_with_no_open_metas_clears_only_settled_target_and_keeps_pending_lock()
+     {
         let prompt = desk_protocol::UserQuestionPrompt {
             id: "decision".to_string(),
             header: Some("설정".to_string()),
@@ -30375,12 +30571,10 @@ mod tests {
         );
         assert!(drafts.draft_for(&k2).is_none());
         assert!(drafts.is_in_flight(&meta_second.session_id, &meta_second.request_id));
-        assert!(
-            shared
-                .lock()
-                .expect("swarm_decision_in_flight")
-                .contains(&(meta_second.session_id.clone(), meta_second.request_id.clone()))
-        );
+        assert!(shared.lock().expect("swarm_decision_in_flight").contains(&(
+            meta_second.session_id.clone(),
+            meta_second.request_id.clone()
+        )));
         assert!(drafts.status_notice.is_some());
         assert_eq!(
             drafts
@@ -30399,7 +30593,8 @@ mod tests {
     }
 
     #[test]
-    fn prune_swarm_question_drafts_retains_through_untrusted_reload_and_clears_on_resolution_or_switch() {
+    fn prune_swarm_question_drafts_retains_through_untrusted_reload_and_clears_on_resolution_or_switch()
+     {
         let project_id = "proj-1";
         let run_id = "run-cfg";
         let decision_id = "dec-cfg";
@@ -30591,9 +30786,8 @@ mod tests {
             Some("커스텀 설정값")
         );
 
-        let (reload_pid, reload_gen, reload_epoch) = batches_state
-            .begin_refresh_active()
-            .expect("begin refresh");
+        let (reload_pid, reload_gen, reload_epoch) =
+            batches_state.begin_refresh_active().expect("begin refresh");
         assert!(!batches_state.has_trusted_batch_snapshot());
         prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &inbox, false);
         assert_eq!(
@@ -30618,12 +30812,7 @@ mod tests {
 
         let mut resolved_item = inbox_item;
         resolved_item.status = InboxItemStatus::Resolved;
-        prune_swarm_question_drafts_for_state(
-            &mut drafts,
-            &batches_state,
-            &[resolved_item],
-            false,
-        );
+        prune_swarm_question_drafts_for_state(&mut drafts, &batches_state, &[resolved_item], false);
         assert!(drafts.draft_for(&key).is_none());
 
         drafts.set_custom_text(&key, &meta.questions[0], "전환 전 답변".to_string());

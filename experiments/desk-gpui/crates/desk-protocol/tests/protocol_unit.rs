@@ -1171,3 +1171,645 @@ fn session_transcript_export_deserializes_markdown_and_json() {
     );
     assert_eq!(parsed.json.as_ref().unwrap()["schemaVersion"], json!(1));
 }
+
+mod wave2_2368_protocol {
+    use std::sync::{Arc, Mutex};
+
+    use desk_protocol::{
+        Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason,
+        CreateInstallApprovalRequest, DeskClient, DeskConfig, DeskError, is_capability_available,
+    };
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        request_line: String,
+        body: String,
+    }
+
+    async fn spawn_mock_server(
+        responses: Vec<(u16, Value)>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<RecordedRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let handle = tokio::spawn(async move {
+            for (status, body_json) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= hdr_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                let request_line = head.lines().next().unwrap_or("").to_string();
+                recorded_clone.lock().unwrap().push(RecordedRequest {
+                    request_line,
+                    body: body.to_string(),
+                });
+                let body_str = body_json.to_string();
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    409 => "Conflict",
+                    503 => "Service Unavailable",
+                    _ => "Status",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{addr}"), recorded, handle)
+    }
+
+    fn make_client(base_url: String) -> DeskClient {
+        let cfg = DeskConfig::new(base_url, "test-token").unwrap();
+        DeskClient::new(cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn automation_run_unscoped_posts_empty_object_once() {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                200,
+                json!({
+                    "status": "started",
+                    "sessionId": "sess-1",
+                    "run": {
+                        "id": "run-1",
+                        "automationId": "auto-1",
+                        "status": "running",
+                        "sessionId": "sess-1"
+                    }
+                }),
+            ),
+            (
+                409,
+                json!({
+                    "error": { "code": "conflict", "message": "already running" }
+                }),
+            ),
+        ])
+        .await;
+        let client = make_client(base);
+        let ok = client.run_automation("auto-1").await.unwrap();
+        assert_eq!(ok.get("status").and_then(Value::as_str), Some("started"));
+        let err = client.run_automation("auto-1").await.unwrap_err();
+        assert!(matches!(err, DeskError::HttpStatus { status: 409, .. }));
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("POST /api/automations/auto-1/run ")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[0].body).unwrap(),
+            json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn automation_upcoming_returns_array_and_respects_capability_gate() {
+        let mut caps = Capabilities {
+            schema: 1,
+            items: std::collections::BTreeMap::new(),
+        };
+        assert!(!is_capability_available(
+            None,
+            CapabilityId::AutomationsUpcoming
+        ));
+        assert!(!is_capability_available(
+            Some(&caps),
+            CapabilityId::AutomationsUpcoming
+        ));
+        caps.items.insert(
+            "automations.upcoming".to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            },
+        );
+        assert!(!is_capability_available(
+            Some(&caps),
+            CapabilityId::AutomationsUpcoming
+        ));
+        caps.items.insert(
+            "automations.upcoming".to_string(),
+            CapabilityState::Available,
+        );
+        assert!(is_capability_available(
+            Some(&caps),
+            CapabilityId::AutomationsUpcoming
+        ));
+
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                200,
+                json!([
+                    {
+                        "automationId": "a1",
+                        "projectId": null,
+                        "name": "Daily Digest",
+                        "workKey": null,
+                        "at": "2026-12-22T09:00:00Z",
+                        "skipped": false
+                    }
+                ]),
+            ),
+            (200, json!([])),
+        ])
+        .await;
+        let client = make_client(base);
+        let first = client.list_upcoming_automations().await.unwrap();
+        assert_eq!(first.as_array().map(Vec::len), Some(1));
+        let empty = client.list_upcoming_automations().await.unwrap();
+        assert_eq!(empty.as_array().map(Vec::len), Some(0));
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("GET /api/automations/upcoming ")
+        );
+    }
+
+    #[tokio::test]
+    async fn automation_edit_fetches_current_definition_and_handles_404() {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                200,
+                json!({
+                    "id": "auto-42",
+                    "name": "Nightly Check",
+                    "enabled": true,
+                    "trigger": { "type": "cron", "expression": "0 2 * * *" },
+                    "action": { "type": "prompt", "prompt": "check" }
+                }),
+            ),
+            (
+                404,
+                json!({ "error": { "code": "not_found", "message": "missing" } }),
+            ),
+        ])
+        .await;
+        let client = make_client(base);
+        let rec = client.get_automation("auto-42").await.unwrap();
+        assert_eq!(rec.id, "auto-42");
+        assert_eq!(rec.name, "Nightly Check");
+        let err = client.get_automation("auto-missing").await.unwrap_err();
+        assert!(matches!(err, DeskError::HttpStatus { status: 404, .. }));
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("GET /api/automations/auto-42 ")
+        );
+        assert!(
+            reqs[1]
+                .request_line
+                .starts_with("GET /api/automations/auto-missing ")
+        );
+    }
+
+    #[tokio::test]
+    async fn factory_lesson_delete_returns_ok_boolean_and_preserves_false() {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (200, json!({ "ok": true })),
+            (200, json!({ "ok": false })),
+        ])
+        .await;
+        let client = make_client(base);
+        let deleted = client
+            .delete_factory_lesson("proj-1", "les-1")
+            .await
+            .unwrap();
+        assert_eq!(deleted.get("ok").and_then(Value::as_bool), Some(true));
+        let failed = client
+            .delete_factory_lesson("proj-1", "les-2")
+            .await
+            .unwrap();
+        assert_eq!(failed.get("ok").and_then(Value::as_bool), Some(false));
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("DELETE /api/projects/proj-1/factory/lessons/les-1 ")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_work_items_loads_ordered_response() {
+        let (base, recorded, handle) = spawn_mock_server(vec![(
+            200,
+            json!({
+                "seq": 7,
+                "workItems": [
+                    {
+                        "id": "wi-1",
+                        "sessionId": "s-1",
+                        "originTurnSeq": 1,
+                        "title": "Verify wire",
+                        "status": "open"
+                    }
+                ]
+            }),
+        )])
+        .await;
+        let client = make_client(base);
+        let resp = client.get_session_work_items("s-1").await.unwrap();
+        assert_eq!(resp.seq, Some(7));
+        assert_eq!(resp.work_items.len(), 1);
+        assert_eq!(resp.work_items[0].id, "wi-1");
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("GET /api/sessions/s-1/work-items ")
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_preview_never_invokes_live_run_and_decodes_warnings() {
+        let (base, recorded, handle) = spawn_mock_server(vec![(
+            200,
+            json!({
+                "ok": false,
+                "botId": "bot-1",
+                "routineId": "rt-1",
+                "routineRemainedPaused": true,
+                "externalWritesAttempted": 0,
+                "state": "paused",
+                "summary": "paused preview",
+                "dryRun": {
+                    "valid": true,
+                    "wouldExecute": false,
+                    "nextRunLabel": "2026-12-22 09:00",
+                    "warnings": ["quiet hours active"],
+                    "errors": []
+                }
+            }),
+        )])
+        .await;
+        let client = make_client(base);
+        let preview = client
+            .dry_run_bot_routine_preview("bot-1", "rt-1")
+            .await
+            .unwrap();
+        assert!(!preview.ok);
+        assert!(preview.routine_remained_paused);
+        assert_eq!(preview.external_writes_attempted, 0);
+        assert_eq!(preview.dry_run.warnings, vec!["quiet hours active"]);
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("POST /api/bots/bot-1/routines/rt-1/run ")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[0].body).unwrap(),
+            json!({ "dryRun": true })
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_and_room_triangulation_send_empty_object_and_surface_errors() {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                200,
+                json!({
+                    "botId": "b-1",
+                    "blockId": "blk-1",
+                    "triangulation": null
+                }),
+            ),
+            (
+                503,
+                json!({ "error": { "code": "triangulation_disabled", "message": "off" } }),
+            ),
+            (
+                200,
+                json!({
+                    "roomId": "r-1",
+                    "cardId": "c-1",
+                    "triangulation": null
+                }),
+            ),
+            (
+                403,
+                json!({ "error": { "code": "subscription_owner_only_required", "message": "owner" } }),
+            ),
+        ])
+        .await;
+        let client = make_client(base);
+        let bot_ok = client.triangulate_bot_genui("b-1", "blk-1").await.unwrap();
+        assert_eq!(bot_ok.bot_id, "b-1");
+        assert_eq!(bot_ok.block_id, "blk-1");
+        let bot_err = client
+            .triangulate_bot_genui("b-1", "blk-2")
+            .await
+            .unwrap_err();
+        assert!(matches!(bot_err, DeskError::HttpStatus { status: 503, .. }));
+        let room_ok = client.triangulate_room_card("r-1", "c-1").await.unwrap();
+        assert_eq!(room_ok.room_id, "r-1");
+        assert_eq!(room_ok.card_id, "c-1");
+        let room_err = client
+            .triangulate_room_card("r-1", "c-2")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            room_err,
+            DeskError::HttpStatus { status: 403, .. }
+        ));
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("POST /api/bots/b-1/genui/blk-1/triangulate ")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[0].body).unwrap(),
+            json!({})
+        );
+        assert!(
+            reqs[2]
+                .request_line
+                .starts_with("POST /api/rooms/r-1/cards/c-1/triangulate ")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[2].body).unwrap(),
+            json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn incident_draft_detail_decodes_snake_case_and_404() {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                200,
+                json!({
+                    "draft_id": "d-1",
+                    "owner_repo": "org/repo",
+                    "visibility": "private",
+                    "tracking": { "status": "local" }
+                }),
+            ),
+            (
+                404,
+                json!({ "error": { "code": "draft_not_found", "message": "missing" } }),
+            ),
+        ])
+        .await;
+        let client = make_client(base);
+        let detail = client.get_incident_draft("d-1").await.unwrap();
+        assert_eq!(detail.get("draft_id").and_then(Value::as_str), Some("d-1"));
+        assert_eq!(
+            detail.get("owner_repo").and_then(Value::as_str),
+            Some("org/repo")
+        );
+        let err = client.get_incident_draft("d-missing").await.unwrap_err();
+        assert!(matches!(err, DeskError::HttpStatus { status: 404, .. }));
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("GET /api/af/incidents/drafts/d-1 ")
+        );
+    }
+
+    #[tokio::test]
+    async fn network_toggle_puts_enabled_only_and_surfaces_403() {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                200,
+                json!({ "enabled": true, "port": 39100, "hasPassword": true }),
+            ),
+            (
+                403,
+                json!({ "error": { "code": "local_ingress_required", "message": "local" } }),
+            ),
+        ])
+        .await;
+        let client = make_client(base);
+        let status = client.set_network_enabled(true).await.unwrap();
+        assert!(status.enabled);
+        assert_eq!(status.port, 39100);
+        assert!(status.password_set);
+        let err = client.set_network_enabled(false).await.unwrap_err();
+        assert!(matches!(err, DeskError::HttpStatus { status: 403, .. }));
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(reqs[0].request_line.starts_with("PUT /api/network "));
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[0].body).unwrap(),
+            json!({ "enabled": true })
+        );
+    }
+
+    #[tokio::test]
+    async fn composition_detail_sends_project_query_and_item_id() {
+        let (base, recorded, handle) = spawn_mock_server(vec![(
+            200,
+            json!({
+                "project": "proj-9",
+                "kit": { "installed": true },
+                "hasLiveRuns": true,
+                "activeRunCount": 2,
+                "item": {
+                    "id": "core-stage1",
+                    "selector": "core-stage1",
+                    "label": "Core Stage 1",
+                    "summary": "Core stage 1 summary",
+                    "source": "builtin",
+                    "readOnly": true,
+                    "valid": true
+                }
+            }),
+        )])
+        .await;
+        let client = make_client(base);
+        let detail = client
+            .get_af_composition("proj-9", "core-stage1")
+            .await
+            .unwrap();
+        assert_eq!(detail.project, "proj-9");
+        assert_eq!(detail.item.id, "core-stage1");
+        assert!(detail.item.read_only);
+        assert!(detail.has_live_runs);
+        assert_eq!(detail.active_run_count, 2);
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("GET /api/af/compositions/core-stage1?project=proj-9 ")
+        );
+    }
+
+    #[tokio::test]
+    async fn pack_install_approval_two_step_uses_exact_routes_and_payloads() {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                200,
+                json!({
+                    "approval": {
+                        "approvalId": "apr-77",
+                        "intentId": "int-1",
+                        "policyEpoch": 3
+                    }
+                }),
+            ),
+            (
+                200,
+                json!({
+                    "approved": true,
+                    "approvalId": "apr-77"
+                }),
+            ),
+        ])
+        .await;
+        let client = make_client(base);
+        let created = client
+            .create_pack_install_approval(&CreateInstallApprovalRequest {
+                intent_id: "int-1".to_string(),
+                payload_sha256: "a".repeat(64),
+                policy_epoch: Some(3),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.approval.approval_id, "apr-77");
+        let approved = client
+            .approve_pack_install_approval(&created.approval.approval_id)
+            .await
+            .unwrap();
+        assert!(approved.approved);
+        assert_eq!(approved.approval_id, "apr-77");
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("POST /api/bots/packs/install-approvals ")
+        );
+        assert!(
+            reqs[1]
+                .request_line
+                .starts_with("POST /api/bots/packs/install-approvals/apr-77/approve ")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[1].body).unwrap(),
+            json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn github_issues_and_prs_preserve_connection_and_sync_metadata() {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                200,
+                json!({
+                    "connection": { "connected": true },
+                    "sync": { "projectId": "p-1", "lastSyncAt": "2026-12-22T01:00:00Z" },
+                    "issues": [{ "number": 10, "title": "Fix wire", "state": "open" }]
+                }),
+            ),
+            (
+                200,
+                json!({
+                    "connection": { "connected": true },
+                    "sync": { "projectId": "p-1", "lastSyncAt": "2026-12-22T01:05:00Z" },
+                    "prs": [{ "number": 20, "title": "Wire PR", "state": "open" }]
+                }),
+            ),
+        ])
+        .await;
+        let client = make_client(base);
+        let issues = client
+            .list_project_github_issues_response("p-1")
+            .await
+            .unwrap();
+        assert_eq!(issues.connection.as_ref().map(|c| c.connected), Some(true));
+        assert_eq!(
+            issues.sync.as_ref().and_then(|s| s.last_sync_at.as_deref()),
+            Some("2026-12-22T01:00:00Z")
+        );
+        assert_eq!(issues.issues.len(), 1);
+
+        let prs = client
+            .list_project_github_prs_response("p-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            prs.sync.as_ref().and_then(|s| s.last_sync_at.as_deref()),
+            Some("2026-12-22T01:05:00Z")
+        );
+        assert_eq!(prs.prs.len(), 1);
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("GET /api/projects/p-1/github/issues ")
+        );
+        assert!(
+            reqs[1]
+                .request_line
+                .starts_with("GET /api/projects/p-1/github/prs ")
+        );
+    }
+}

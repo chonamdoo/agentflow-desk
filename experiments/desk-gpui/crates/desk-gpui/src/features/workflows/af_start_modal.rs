@@ -192,6 +192,10 @@ pub struct AfStartModalState {
     pub diagnostics_open: bool,
     pub review_status: Option<desk_protocol::AfReviewStatusResponse>,
     pub review_preflight: Option<desk_protocol::AfReviewPreflightSummary>,
+    pub selected_detail: Option<desk_protocol::AfCompositionDetailResponse>,
+    pub detail_loading: bool,
+    pub detail_error_ko: Option<String>,
+    pub detail_request_gen: u64,
     pub capabilities: Option<Capabilities>,
 }
 
@@ -265,6 +269,7 @@ impl AfStartModalState {
         self.diagnostics_open = false;
         self.review_status = None;
         self.review_preflight = None;
+        self.clear_composition_detail();
         self.apply_workflow_default_for_selected();
     }
 
@@ -351,9 +356,52 @@ impl AfStartModalState {
         }
     }
 
+    pub fn clear_composition_detail(&mut self) {
+        self.detail_request_gen = self.detail_request_gen.wrapping_add(1);
+        self.selected_detail = None;
+        self.detail_loading = false;
+        self.detail_error_ko = None;
+    }
+
+    pub fn apply_composition_detail(
+        &mut self,
+        request_gen: u64,
+        project_id: &str,
+        composition_id: &str,
+        result: Result<desk_protocol::AfCompositionDetailResponse, String>,
+    ) -> bool {
+        if self.detail_request_gen != request_gen || self.project_id != project_id {
+            return false;
+        }
+        let matches_selected = self
+            .selected_flow()
+            .is_some_and(|item| item.id == composition_id);
+        if !matches_selected {
+            return false;
+        }
+        self.detail_loading = false;
+        match result {
+            Ok(detail) => {
+                if detail.project != project_id || detail.item.id != composition_id {
+                    self.selected_detail = None;
+                    self.detail_error_ko = Some("구성 상세 대상이 일치하지 않습니다.".to_string());
+                    return true;
+                }
+                self.selected_detail = Some(detail);
+                self.detail_error_ko = None;
+            }
+            Err(err) => {
+                self.selected_detail = None;
+                self.detail_error_ko = Some(err);
+            }
+        }
+        true
+    }
+
     pub fn select_composition(&mut self, selector: String) {
         self.selected_selector = selector;
         self.choice_revision += 1;
+        self.clear_composition_detail();
         self.apply_workflow_default_for_selected();
     }
 
@@ -971,6 +1019,7 @@ pub struct AfStartTaskModal {
     task_caret_x: Option<Pixels>,
     pub(crate) body_scroll: ScrollHandle,
     callbacks: AfStartModalCallbacks,
+    pub on_load_composition_detail: Option<Arc<dyn Fn(u64, String, String) + Send + Sync>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub click_probe: Option<AfStartClickProbe>,
 }
@@ -988,6 +1037,7 @@ impl AfStartTaskModal {
             task_caret_x: None,
             body_scroll: ScrollHandle::new(),
             callbacks,
+            on_load_composition_detail: None,
             layout_probe: None,
             click_probe: None,
         }
@@ -998,6 +1048,26 @@ impl AfStartTaskModal {
             self.state.set_capabilities(capabilities);
             cx.notify();
         }
+    }
+
+    pub(crate) fn request_selected_composition_detail(&mut self) {
+        let (Some(cb), Some(flow)) = (
+            self.on_load_composition_detail.as_ref(),
+            self.state.selected_flow(),
+        ) else {
+            return;
+        };
+        let pid = self.state.project_id.clone();
+        let comp_id = flow.id.clone();
+        if pid.trim().is_empty() || comp_id.trim().is_empty() {
+            return;
+        }
+        self.state.detail_request_gen = self.state.detail_request_gen.wrapping_add(1);
+        let req_gen = self.state.detail_request_gen;
+        self.state.selected_detail = None;
+        self.state.detail_loading = true;
+        self.state.detail_error_ko = None;
+        cb(req_gen, pid, comp_id);
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -1777,6 +1847,7 @@ impl Render for AfStartTaskModal {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.select_composition(sel_val.clone());
+                            this.request_selected_composition_detail();
                             cx.notify();
                         }))
                         .child(label),
@@ -1830,6 +1901,7 @@ impl Render for AfStartTaskModal {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.select_composition(selector.clone());
+                            this.request_selected_composition_detail();
                             cx.notify();
                         }))
                         .child(label),
@@ -1850,6 +1922,51 @@ impl Render for AfStartTaskModal {
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child(summary),
+            );
+        }
+        if self.state.detail_loading {
+            flow_picker = flow_picker.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child("구성 상세 정보를 불러오는 중…"),
+            );
+        } else if let Some(ref err) = self.state.detail_error_ko {
+            flow_picker = flow_picker.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.needs))
+                    .child(format!("상세 조회 오류: {err}")),
+            );
+        } else if let Some(ref detail) = self.state.selected_detail {
+            let ro_label = if detail.item.read_only {
+                "읽기 전용"
+            } else {
+                "편집 가능"
+            };
+            let valid_label = if detail.item.valid {
+                "유효함"
+            } else {
+                "오류 있음"
+            };
+            let live_label = if detail.has_live_runs {
+                format!("활성 실행 {}건", detail.active_run_count)
+            } else {
+                "활성 실행 없음".to_string()
+            };
+            flow_picker = flow_picker.child(
+                div()
+                    .id("af-start-composition-detail")
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S2U))
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!(
+                        "{} · {ro_label} · {valid_label} · {live_label}",
+                        detail.item.id
+                    )),
             );
         }
         body_col = body_col.child(flow_picker);
@@ -1920,25 +2037,20 @@ impl Render for AfStartTaskModal {
                 ));
             }
             if preview.availability.is_unverified_or_blocked() {
-                badges_row = badges_row.child(div().id("af-start-model-source-badge").child(
-                    status_pill(
+                badges_row =
+                    badges_row.child(div().id("af-start-model-source-badge").child(status_pill(
                         palette,
                         "!",
                         preview.availability.label_ko(),
                         StatusTone::Needs,
-                    ),
-                ));
+                    )));
             } else {
                 match self.state.model_source {
                     AfStartModelSource::WorkflowDefault => {
-                        badges_row = badges_row.child(
-                            div().id("af-start-model-source-badge").child(status_pill(
-                                palette,
-                                "•",
-                                "흐름 기본값 적용됨",
-                                StatusTone::Done,
-                            )),
-                        );
+                        badges_row =
+                            badges_row.child(div().id("af-start-model-source-badge").child(
+                                status_pill(palette, "•", "흐름 기본값 적용됨", StatusTone::Done),
+                            ));
                     }
                     AfStartModelSource::ManualOverride => {
                         badges_row = badges_row.child(
@@ -3501,5 +3613,66 @@ mod tests {
                 requested: "haiku".into(),
             }
         );
+    }
+
+    #[test]
+    fn composition_detail_rejects_stale_or_mismatched_target_and_clears_on_select() {
+        let make_item = |id: &str| -> AfCompositionItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "selector": id,
+                "label": id,
+                "summary": "summary",
+                "source": "builtin",
+                "readOnly": true,
+                "valid": true
+            }))
+            .unwrap()
+        };
+        let mut state = AfStartModalState::default();
+        state.project_id = "proj-1".to_string();
+        state.builtins = vec![make_item("core-stage1"), make_item("core-stage2")];
+        state.selected_selector = "core-stage1".to_string();
+        state.detail_request_gen = 5;
+
+        let make_detail = |project: &str, id: &str| desk_protocol::AfCompositionDetailResponse {
+            project: project.to_string(),
+            kit: Default::default(),
+            has_live_runs: true,
+            active_run_count: 1,
+            item: make_item(id),
+        };
+
+        assert!(!state.apply_composition_detail(
+            4,
+            "proj-1",
+            "core-stage1",
+            Ok(make_detail("proj-1", "core-stage1"))
+        ));
+        assert!(!state.apply_composition_detail(
+            5,
+            "proj-other",
+            "core-stage1",
+            Ok(make_detail("proj-other", "core-stage1"))
+        ));
+        assert!(!state.apply_composition_detail(
+            5,
+            "proj-1",
+            "core-stage2",
+            Ok(make_detail("proj-1", "core-stage2"))
+        ));
+        assert!(state.selected_detail.is_none());
+
+        assert!(state.apply_composition_detail(
+            5,
+            "proj-1",
+            "core-stage1",
+            Ok(make_detail("proj-1", "core-stage1"))
+        ));
+        assert!(state.selected_detail.is_some());
+
+        state.select_composition("core-stage2".to_string());
+        assert!(state.selected_detail.is_none());
+        assert_eq!(state.detail_request_gen, 6);
     }
 }

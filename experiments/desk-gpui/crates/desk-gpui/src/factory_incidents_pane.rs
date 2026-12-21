@@ -12,9 +12,9 @@ use desk_protocol::ops_studios::{
     SPOT_CHECK_NOTE_MAX, SpotCheckVerdict, normalize_spot_check_note,
 };
 use desk_protocol::{
-    DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLoopRecord,
-    FactoryProjectState, FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry,
-    IncidentsStoreResponse, ProjectVisionResponse,
+    DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLessonRecord,
+    FactoryLoopRecord, FactoryProjectState, FactoryScorecard, FactoryWorkerStatus,
+    IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -1668,6 +1668,14 @@ pub struct FactoryIncidentsPane {
     vision_raw: String,
     incidents_store: Option<IncidentsStoreResponse>,
     selected_incident_id: Option<String>,
+    selected_draft_detail: Option<Value>,
+    draft_detail_id: Option<String>,
+    draft_detail_loading: bool,
+    draft_detail_error: Option<String>,
+    draft_detail_gen: u64,
+    confirm_delete_lesson_id: Option<String>,
+    lesson_deleting: bool,
+    lesson_delete_gen: u64,
     factory_stop: Entity<FactoryStopControl>,
     autonomy_mode: Option<String>,
     factory_limits: Option<Value>,
@@ -1705,6 +1713,20 @@ pub struct FactoryIncidentsPane {
     pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
 
+fn resolve_draft_detail_outcome(
+    res: Result<Value, (Option<u16>, String)>,
+) -> (Option<Value>, Option<String>) {
+    match res {
+        Ok(detail) => (Some(detail), None),
+        Err((Some(404), _)) => (None, Some("저장된 초안 상세 정보가 없습니다.".to_string())),
+        Err((Some(400), _)) => (
+            None,
+            Some("올바르지 않은 장애 초안 식별자입니다.".to_string()),
+        ),
+        Err((_, err)) => (None, Some(err)),
+    }
+}
+
 fn validate_spot_check_problem_note(raw: &str) -> Result<String, String> {
     if normalize_spot_check_note(Some(raw)).is_none() {
         return Err("발견한 문제를 입력해 주세요.".to_string());
@@ -1737,6 +1759,14 @@ impl FactoryIncidentsPane {
             vision_raw: String::new(),
             incidents_store: None,
             selected_incident_id: None,
+            selected_draft_detail: None,
+            draft_detail_id: None,
+            draft_detail_loading: false,
+            draft_detail_error: None,
+            draft_detail_gen: 0,
+            confirm_delete_lesson_id: None,
+            lesson_deleting: false,
+            lesson_delete_gen: 0,
             factory_stop,
             autonomy_mode: None,
             factory_limits: None,
@@ -1893,6 +1923,10 @@ impl FactoryIncidentsPane {
             self.factory_limits = None;
             self.has_snapshot_limits = false;
             self.daily_budget_input.clear();
+            self.confirm_delete_lesson_id = None;
+            self.lesson_deleting = false;
+            self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
+            self.clear_draft_detail();
             self.daily_budget_dirty = false;
             self.clear_spot_check_note();
             self.spot_check_notice = None;
@@ -1932,6 +1966,10 @@ impl FactoryIncidentsPane {
             self.factory_limits = None;
             self.has_snapshot_limits = false;
             self.daily_budget_input.clear();
+            self.confirm_delete_lesson_id = None;
+            self.lesson_deleting = false;
+            self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
+            self.clear_draft_detail();
             self.daily_budget_dirty = false;
             self.clear_spot_check_note();
             self.spot_check_notice = None;
@@ -2091,6 +2129,292 @@ impl FactoryIncidentsPane {
             let formatted = format_daily_budget_input(self.saved_daily_budget_usd());
             set_composer(&mut self.daily_budget_input, &formatted);
         }
+    }
+
+    fn clear_draft_detail(&mut self) {
+        self.draft_detail_gen = self.draft_detail_gen.wrapping_add(1);
+        self.selected_draft_detail = None;
+        self.draft_detail_id = None;
+        self.draft_detail_loading = false;
+        self.draft_detail_error = None;
+    }
+
+    fn delete_factory_lesson(&mut self, lesson_id: String, cx: &mut Context<Self>) {
+        if self.lesson_deleting {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.error_message = Some(FactoryBannerError {
+                kind: FactoryErrorKind::General,
+                conflict: None,
+                message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+            });
+            cx.notify();
+            return;
+        };
+        let Some(project_id) = self.active_project_id.clone() else {
+            self.error_message = Some(FactoryBannerError {
+                kind: FactoryErrorKind::General,
+                conflict: None,
+                message: "프로젝트를 선택해 주세요.".to_string(),
+            });
+            cx.notify();
+            return;
+        };
+        self.lesson_deleting = true;
+        self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
+        let delete_gen = self.lesson_delete_gen;
+        self.error_message = None;
+        let expected_project = project_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .delete_factory_lesson(&project_id, &lesson_id)
+                .await
+                .map(|val| val.get("ok").and_then(Value::as_bool) == Some(true))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.lesson_delete_gen != delete_gen
+                        || pane.active_project_id.as_deref() != Some(expected_project.as_str())
+                    {
+                        return;
+                    }
+                    pane.lesson_deleting = false;
+                    pane.confirm_delete_lesson_id = None;
+                    match res {
+                        Ok(true) => {
+                            pane.status_message = Some("교훈을 삭제했습니다.".to_string());
+                            pane.reload(cx);
+                        }
+                        Ok(false) => {
+                            pane.error_message = Some(FactoryBannerError {
+                                kind: FactoryErrorKind::General,
+                                conflict: None,
+                                message: "교훈이 삭제되지 않았습니다. 목록을 다시 확인해 주세요."
+                                    .to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            pane.error_message = Some(FactoryBannerError {
+                                kind: FactoryErrorKind::General,
+                                conflict: None,
+                                message: err,
+                            });
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_draft_detail_result(
+        &mut self,
+        req_gen: u64,
+        expected_id: &str,
+        res: Result<Value, (Option<u16>, String)>,
+    ) -> bool {
+        if self.draft_detail_gen != req_gen {
+            return false;
+        }
+        self.draft_detail_loading = false;
+        if self.selected_incident_id.as_deref() != Some(expected_id) {
+            return true;
+        }
+        let (detail, err) = resolve_draft_detail_outcome(res);
+        self.selected_draft_detail = detail;
+        self.draft_detail_id = Some(expected_id.to_string());
+        self.draft_detail_error = err;
+        true
+    }
+
+    fn load_incident_draft_detail(&mut self, draft_id: String, cx: &mut Context<Self>) {
+        self.selected_incident_id = Some(draft_id.clone());
+        self.clear_draft_detail();
+        let Some(client) = self.client.clone() else {
+            cx.notify();
+            return;
+        };
+        let req_gen = self.draft_detail_gen;
+        let expected_id = draft_id.clone();
+        self.draft_detail_id = Some(draft_id.clone());
+        self.draft_detail_loading = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client.get_incident_draft(&draft_id).await.map_err(|err| {
+                let status = match &err {
+                    desk_protocol::DeskError::HttpStatus { status, .. } => Some(*status),
+                    _ => None,
+                };
+                (status, err.to_string())
+            });
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.apply_draft_detail_result(req_gen, &expected_id, res) {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_factory_lessons_section(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let lessons: &[FactoryLessonRecord] = self
+            .factory_state
+            .as_ref()
+            .map(|s| s.lessons.as_slice())
+            .unwrap_or(&[]);
+        let mut section = div()
+            .id("fi-lessons-section")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("누적 교훈 ({})", lessons.len())),
+            );
+        if lessons.is_empty() {
+            return section.child(
+                div()
+                    .w_full()
+                    .p(px(space::S3U))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child("저장된 공장 교훈이 없습니다."),
+            );
+        }
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        for (ix, lesson) in lessons.iter().enumerate() {
+            let lid = lesson.id.clone();
+            let confirming = self.confirm_delete_lesson_id.as_deref() == Some(lesson.id.as_str());
+            let summary = lesson
+                .lesson
+                .get("summary")
+                .or_else(|| lesson.lesson.get("text"))
+                .or_else(|| lesson.lesson.get("message"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    if lesson.key.is_empty() {
+                        lesson.id.clone()
+                    } else {
+                        lesson.key.clone()
+                    }
+                });
+            let lid_confirm = lid.clone();
+            let lid_exec = lid.clone();
+            section = section.child(
+                div()
+                    .id(("fi-lesson-row", ix))
+                    .w_full()
+                    .p(px(space::S3U))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(summary),
+                            )
+                            .child(
+                                render_mono_caption(palette)
+                                    .child(format!("{} · {}", lesson.key, lesson.last_seen_at)),
+                            ),
+                    )
+                    .child(if confirming {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .id(("fi-lesson-del-confirm", ix))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::SM))
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_fg)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_factory_lesson(lid_exec.clone(), cx);
+                                    }))
+                                    .child(if self.lesson_deleting {
+                                        "삭제 중…"
+                                    } else {
+                                        "확인 삭제"
+                                    }),
+                            )
+                            .child(
+                                render_secondary_button(
+                                    ("fi-lesson-del-cancel", ix),
+                                    "취소",
+                                    palette,
+                                )
+                                .rounded(px(radius::SM))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.confirm_delete_lesson_id = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                    } else {
+                        div().child(
+                            render_secondary_button(("fi-lesson-del", ix), "삭제", palette)
+                                .rounded(px(radius::SM))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_delete_lesson_id = Some(lid_confirm.clone());
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+        section
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -4790,6 +5114,7 @@ impl FactoryIncidentsPane {
         }
 
         col = col.child(self.render_factory_digests_section(palette));
+        col = col.child(self.render_factory_lessons_section(palette, cx));
 
         col
     }
@@ -5172,8 +5497,7 @@ impl FactoryIncidentsPane {
                     .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_incident_id = Some(entry_id.clone());
-                        cx.notify();
+                        this.load_incident_draft_detail(entry_id.clone(), cx);
                     }))
                     .child(
                         div()
@@ -5245,6 +5569,76 @@ impl FactoryIncidentsPane {
                                 .child(summary_text.to_string()),
                         )
                     })
+                    .when(
+                        self.draft_detail_loading
+                            && self.draft_detail_id.as_deref() == Some(sel.id.as_str()),
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("초안 상세 정보를 불러오는 중…"),
+                            )
+                        },
+                    )
+                    .when_some(
+                        self.draft_detail_error
+                            .as_deref()
+                            .filter(|_| self.draft_detail_id.as_deref() == Some(sel.id.as_str())),
+                        |d, msg| {
+                            d.child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.needs))
+                                    .child(msg.to_string()),
+                            )
+                        },
+                    )
+                    .when_some(
+                        self.selected_draft_detail
+                            .as_ref()
+                            .filter(|_| self.draft_detail_id.as_deref() == Some(sel.id.as_str())),
+                        |d, detail| {
+                            let repo = detail
+                                .get("owner_repo")
+                                .and_then(Value::as_str)
+                                .unwrap_or("-");
+                            let visibility = detail
+                                .get("visibility")
+                                .and_then(Value::as_str)
+                                .unwrap_or("-");
+                            let tracking_state = detail
+                                .get("tracking")
+                                .and_then(|t| t.get("status").or_else(|| t.get("url")))
+                                .and_then(Value::as_str)
+                                .unwrap_or("없음");
+                            d.child(
+                                div()
+                                    .id("fi-inc-draft-detail")
+                                    .w_full()
+                                    .p(px(space::S2_5U))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(space::S2U))
+                                    .child(
+                                        render_mono_caption(palette)
+                                            .child(format!("저장소: {repo}")),
+                                    )
+                                    .child(
+                                        render_mono_caption(palette)
+                                            .child(format!("공개 범위: {visibility}")),
+                                    )
+                                    .child(
+                                        render_mono_caption(palette)
+                                            .child(format!("추적: {tracking_state}")),
+                                    ),
+                            )
+                        },
+                    )
                     .child(self.render_input_box(
                         "fi-inc-target",
                         FiField::IncidentTarget,
@@ -7455,6 +7849,33 @@ mod tests {
         assert_eq!(parsed.stage_durations.len(), 1);
         assert_eq!(parsed.stage_durations[0].stage, "building");
         assert_eq!(parsed.stage_durations[0].median_duration_ms, 60_000);
+    }
+
+    #[test]
+    fn draft_detail_404_preserves_selection_and_maps_errors() {
+        let (detail, err) =
+            super::resolve_draft_detail_outcome(Err((Some(404), "not found".to_string())));
+        assert!(detail.is_none());
+        assert_eq!(err.as_deref(), Some("저장된 초안 상세 정보가 없습니다."));
+
+        let (detail_400, err_400) =
+            super::resolve_draft_detail_outcome(Err((Some(400), "bad".to_string())));
+        assert!(detail_400.is_none());
+        assert_eq!(
+            err_400.as_deref(),
+            Some("올바르지 않은 장애 초안 식별자입니다.")
+        );
+
+        let (detail_ok, err_ok) =
+            super::resolve_draft_detail_outcome(Ok(serde_json::json!({ "draft_id": "d1" })));
+        assert_eq!(
+            detail_ok
+                .as_ref()
+                .and_then(|v| v.get("draft_id"))
+                .and_then(serde_json::Value::as_str),
+            Some("d1")
+        );
+        assert!(err_ok.is_none());
     }
 
     #[test]

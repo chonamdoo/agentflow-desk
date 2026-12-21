@@ -2031,6 +2031,7 @@ pub struct ThreadPane {
     pub work_items_expanded: bool,
     pub work_items_show_closed: bool,
     on_transition_work_item: Option<WorkItemTransitionHandler>,
+    on_refresh_work_items: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
@@ -2229,6 +2230,7 @@ impl ThreadPane {
             work_items_expanded: false,
             work_items_show_closed: false,
             on_transition_work_item: None,
+            on_refresh_work_items: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
             work_items_layout_probe: None,
@@ -2243,6 +2245,18 @@ impl ThreadPane {
 
     pub fn set_on_transition_work_item(&mut self, handler: WorkItemTransitionHandler) {
         self.on_transition_work_item = Some(handler);
+    }
+
+    pub fn set_on_refresh_work_items(&mut self, handler: Arc<dyn Fn(String) + Send + Sync>) {
+        self.on_refresh_work_items = Some(handler);
+    }
+
+    fn trigger_work_items_refresh(&self) {
+        if let (Some(sid), Some(cb)) =
+            (self.session_id.clone(), self.on_refresh_work_items.as_ref())
+        {
+            cb(sid);
+        }
     }
 
     pub fn set_work_items(&mut self, session_id: String, items: Vec<SessionWorkItem>) {
@@ -2477,6 +2491,26 @@ impl ThreadPane {
                     .child("남은 작업 이어서 하기"),
             );
         }
+        actions_row = actions_row.child(
+            div()
+                .id("work-items-refresh")
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.trigger_work_items_refresh();
+                }))
+                .child("새로고침"),
+        );
         actions_row = actions_row.child(
             div()
                 .id("work-items-toggle")
@@ -8179,18 +8213,20 @@ impl Render for ThreadPane {
                                             .relative()
                                             .track_focus(&self.model_picker_focus)
                                             .tab_index(0)
-                                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                                let key = ev.keystroke.key.as_str();
-                                                if matches!(key, "enter" | "space") {
-                                                    this.toggle_model_picker(cx);
-                                                    cx.stop_propagation();
-                                                } else if key == "escape"
-                                                    && this.model_picker.model_picker_open
-                                                {
-                                                    this.close_model_picker(cx);
-                                                    cx.stop_propagation();
-                                                }
-                                            }))
+                                            .on_key_down(cx.listener(
+                                                |this, ev: &KeyDownEvent, _, cx| {
+                                                    let key = ev.keystroke.key.as_str();
+                                                    if matches!(key, "enter" | "space") {
+                                                        this.toggle_model_picker(cx);
+                                                        cx.stop_propagation();
+                                                    } else if key == "escape"
+                                                        && this.model_picker.model_picker_open
+                                                    {
+                                                        this.close_model_picker(cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
                                             .child(render_sized_model_picker_trigger_with_hint(
                                                 "thread-model-picker-btn",
                                                 (label, resolved_hint),

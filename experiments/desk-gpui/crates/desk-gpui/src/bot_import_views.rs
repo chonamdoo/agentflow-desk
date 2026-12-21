@@ -27,6 +27,9 @@ pub type PreviewBundleImportHandler =
     Arc<dyn Fn(String, Option<String>, Option<String>) + Send + Sync>;
 pub type CommitBotImportHandler =
     Arc<dyn Fn(InstallIntentPreview, Vec<ImportBundleFile>, u64) + Send + Sync>;
+pub type CreateInstallApprovalHandler = Arc<dyn Fn(InstallIntentPreview, u64) + Send + Sync>;
+pub type ApproveCommitInstallHandler =
+    Arc<dyn Fn(InstallIntentPreview, Vec<ImportBundleFile>, String, u64) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct AddBotImportHandlers {
@@ -34,6 +37,8 @@ pub struct AddBotImportHandlers {
     pub on_preview_template: Option<PreviewTemplateHandler>,
     pub on_preview_link: Option<PreviewLinkImportHandler>,
     pub on_preview_bundle: Option<PreviewBundleImportHandler>,
+    pub on_create_approval: Option<CreateInstallApprovalHandler>,
+    pub on_approve_commit: Option<ApproveCommitInstallHandler>,
     pub on_commit_import: Option<CommitBotImportHandler>,
 }
 
@@ -86,6 +91,14 @@ pub struct BotImportPreviewOutcome {
     pub files: Vec<ImportBundleFile>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingInstallApproval {
+    pub approval_id: String,
+    pub intent_id: String,
+    pub preview_sha256: String,
+    pub policy_epoch: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GalleryImportState {
     pub templates: Vec<BotTemplateListing>,
@@ -94,7 +107,9 @@ pub struct GalleryImportState {
     pub selected_template_id: Option<String>,
     pub loading_templates: bool,
     pub preview_loading: bool,
+    pub creating_approval: bool,
     pub committing: bool,
+    pub pending_approval: Option<PendingInstallApproval>,
     pub error_message: Option<String>,
     pub search_composer: ComposerBuffer,
     pub import_mode: ImportInputMode,
@@ -112,7 +127,9 @@ impl GalleryImportState {
         }
         self.selected_template_id = None;
         self.preview_loading = false;
+        self.creating_approval = false;
         self.committing = false;
+        self.pending_approval = None;
         self.error_message = None;
         self.selected_agent_slug = None;
         self.active_preview = None;
@@ -121,8 +138,68 @@ impl GalleryImportState {
     pub fn clear_preview(&mut self) {
         self.active_preview = None;
         self.preview_loading = false;
+        self.creating_approval = false;
         self.committing = false;
+        self.pending_approval = None;
         self.error_message = None;
+    }
+
+    pub fn clear_pending_approval(&mut self) {
+        self.creating_approval = false;
+        self.pending_approval = None;
+    }
+
+    pub fn apply_commit_error(&mut self, err: String) {
+        self.committing = false;
+        self.clear_pending_approval();
+        self.error_message = Some(err);
+    }
+
+    pub fn has_matching_pending_approval(&self) -> bool {
+        let (Some(preview), Some(pending)) = (&self.active_preview, &self.pending_approval) else {
+            return false;
+        };
+        pending.intent_id == preview.install_preview.intent_id
+            && pending.preview_sha256 == preview.install_preview.preview_sha256
+            && pending.policy_epoch == preview.policy_epoch
+            && !pending.approval_id.trim().is_empty()
+    }
+
+    pub fn apply_approval_created(
+        &mut self,
+        intent_id: &str,
+        preview_sha256: &str,
+        policy_epoch: u64,
+        result: Result<desk_protocol::InstallApprovalRecord, String>,
+    ) {
+        self.creating_approval = false;
+        let matches_active = self.active_preview.as_ref().is_some_and(|preview| {
+            preview.install_preview.intent_id == intent_id
+                && preview.install_preview.preview_sha256 == preview_sha256
+                && preview.policy_epoch == policy_epoch
+        });
+        if !matches_active {
+            return;
+        }
+        match result {
+            Ok(record) if !record.approval_id.trim().is_empty() => {
+                self.pending_approval = Some(PendingInstallApproval {
+                    approval_id: record.approval_id,
+                    intent_id: intent_id.to_string(),
+                    preview_sha256: preview_sha256.to_string(),
+                    policy_epoch,
+                });
+                self.error_message = None;
+            }
+            Ok(_) => {
+                self.pending_approval = None;
+                self.error_message = Some("설치 승인 식별자가 비어 있습니다.".to_string());
+            }
+            Err(err) => {
+                self.pending_approval = None;
+                self.error_message = Some(err);
+            }
+        }
     }
 
     pub fn active_categories(&self) -> Vec<(String, String)> {
@@ -165,7 +242,7 @@ impl GalleryImportState {
     }
 
     pub fn can_approve(&self) -> bool {
-        if self.committing || self.preview_loading {
+        if self.committing || self.creating_approval || self.preview_loading {
             return false;
         }
         let Some(preview) = &self.active_preview else {
@@ -196,6 +273,8 @@ impl GalleryImportState {
 
     pub fn apply_preview_result(&mut self, result: Result<Box<BotImportPreviewOutcome>, String>) {
         self.preview_loading = false;
+        self.creating_approval = false;
+        self.pending_approval = None;
         match result {
             Ok(outcome) => {
                 self.error_message = None;
@@ -1023,5 +1102,86 @@ mod tests {
                 "forbidden token found: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn pending_install_approval_requires_exact_match_and_clears_on_reset() {
+        let mut state = safe_preview(false, 0, vec![]);
+        let sha = "b".repeat(64);
+        assert!(!state.has_matching_pending_approval());
+
+        state.apply_approval_created(
+            "wrong-intent",
+            &sha,
+            3,
+            Ok(desk_protocol::InstallApprovalRecord {
+                approval_id: "apr-1".to_string(),
+                intent_id: "wrong-intent".to_string(),
+                policy_epoch: 3,
+            }),
+        );
+        assert!(!state.has_matching_pending_approval());
+
+        state.apply_approval_created(
+            "intent-gpui-1",
+            &sha,
+            3,
+            Ok(desk_protocol::InstallApprovalRecord {
+                approval_id: String::new(),
+                intent_id: "intent-gpui-1".to_string(),
+                policy_epoch: 3,
+            }),
+        );
+        assert!(!state.has_matching_pending_approval());
+        assert!(state.error_message.is_some());
+
+        state.apply_approval_created(
+            "intent-gpui-1",
+            &sha,
+            3,
+            Ok(desk_protocol::InstallApprovalRecord {
+                approval_id: "apr-ok".to_string(),
+                intent_id: "intent-gpui-1".to_string(),
+                policy_epoch: 3,
+            }),
+        );
+        assert!(state.has_matching_pending_approval());
+
+        state.clear_pending_approval();
+        assert!(!state.has_matching_pending_approval());
+
+        state.apply_approval_created(
+            "intent-gpui-1",
+            &sha,
+            3,
+            Ok(desk_protocol::InstallApprovalRecord {
+                approval_id: "apr-ok-2".to_string(),
+                intent_id: "intent-gpui-1".to_string(),
+                policy_epoch: 3,
+            }),
+        );
+        state.apply_preview_result(Err("preview invalidated".to_string()));
+        assert!(!state.has_matching_pending_approval());
+
+        let mut retry_state = safe_preview(false, 0, vec![]);
+        retry_state.apply_approval_created(
+            "intent-gpui-1",
+            &sha,
+            3,
+            Ok(desk_protocol::InstallApprovalRecord {
+                approval_id: "apr-expired".to_string(),
+                intent_id: "intent-gpui-1".to_string(),
+                policy_epoch: 3,
+            }),
+        );
+        retry_state.committing = true;
+        assert!(retry_state.has_matching_pending_approval());
+        retry_state.apply_commit_error("409 approval_expired".to_string());
+        assert!(!retry_state.committing);
+        assert!(!retry_state.has_matching_pending_approval());
+        assert_eq!(
+            retry_state.error_message.as_deref(),
+            Some("409 approval_expired")
+        );
     }
 }
