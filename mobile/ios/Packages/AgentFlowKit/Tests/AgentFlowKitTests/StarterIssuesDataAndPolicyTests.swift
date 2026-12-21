@@ -38,12 +38,15 @@ private final class StarterIssuesStubURLProtocol: URLProtocol, @unchecked Sendab
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) async throws -> (HTTPURLResponse, Data))?
     nonisolated(unsafe) private static var records: [StarterRecordedRequest] = []
+    nonisolated(unsafe) private static var activeProtocols: [UUID: StarterIssuesStubURLProtocol] = [:]
+    private let token = UUID()
     private var loadTask: Task<Void, Never>?
 
     static func configure(_ block: @escaping @Sendable (URLRequest) async throws -> (HTTPURLResponse, Data)) {
         lock.lock()
         handler = block
         records = []
+        activeProtocols = [:]
         lock.unlock()
     }
 
@@ -51,6 +54,24 @@ private final class StarterIssuesStubURLProtocol: URLProtocol, @unchecked Sendab
         lock.lock()
         defer { lock.unlock() }
         return records
+    }
+
+    private static func takeProtocol(for token: UUID) -> StarterIssuesStubURLProtocol? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeProtocols.removeValue(forKey: token)
+    }
+
+    private static func finish(token: UUID, response: HTTPURLResponse, data: Data) {
+        guard let target = takeProtocol(for: token) else { return }
+        target.client?.urlProtocol(target, didReceive: response, cacheStoragePolicy: .notAllowed)
+        target.client?.urlProtocol(target, didLoad: data)
+        target.client?.urlProtocolDidFinishLoading(target)
+    }
+
+    private static func fail(token: UUID, error: Error) {
+        guard let target = takeProtocol(for: token) else { return }
+        target.client?.urlProtocol(target, didFailWithError: error)
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -65,9 +86,13 @@ private final class StarterIssuesStubURLProtocol: URLProtocol, @unchecked Sendab
             query: current.url?.query,
             authorization: current.value(forHTTPHeaderField: "Authorization")
         )
+        let currentToken = token
         Self.lock.lock()
         Self.records.append(entry)
         let active = Self.handler
+        if active != nil {
+            Self.activeProtocols[currentToken] = self
+        }
         Self.lock.unlock()
 
         guard let active else {
@@ -78,16 +103,15 @@ private final class StarterIssuesStubURLProtocol: URLProtocol, @unchecked Sendab
         loadTask = Task {
             do {
                 let (response, data) = try await active(current)
-                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-                self.client?.urlProtocol(self, didLoad: data)
-                self.client?.urlProtocolDidFinishLoading(self)
+                Self.finish(token: currentToken, response: response, data: data)
             } catch {
-                self.client?.urlProtocol(self, didFailWithError: error)
+                Self.fail(token: currentToken, error: error)
             }
         }
     }
 
     override func stopLoading() {
+        _ = Self.takeProtocol(for: token)
         loadTask?.cancel()
         loadTask = nil
     }

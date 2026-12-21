@@ -2066,6 +2066,24 @@ public final class AppStores {
                     } catch {
                         dispatch(.devicesFailed("연결을 해제하지 못했습니다: \(error.localizedDescription)"))
                     }
+                case .signOutCurrent(let profileId):
+                    do {
+                        let client = await MainActor.run { connectionRef.store?.state.workspace?.wave3ParityClient() }
+                        guard let client else {
+                            throw DomainError.noActiveProfile
+                        }
+                        let outcome = try await client.signOut()
+                        guard outcome.ok, outcome.hostId == profileId else {
+                            throw DomainError.serverRefused(
+                                code: "sign_out_unconfirmed",
+                                message: "서버에서 로그아웃 완료를 확인하지 못했습니다."
+                            )
+                        }
+                        try await connectionRepo.deleteProfile(id: profileId)
+                        dispatch(.disconnected(profileId))
+                    } catch {
+                        dispatch(.signOutFailed("로그아웃하지 못했습니다: \(error.localizedDescription)"))
+                    }
                 }
             }
         }

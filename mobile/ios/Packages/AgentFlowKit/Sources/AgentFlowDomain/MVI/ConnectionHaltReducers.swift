@@ -61,6 +61,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var devicesError: String?
     public var errorMessage: String?
     public var requiresRepair: Bool
+    public var isSigningOut: Bool
 
     public init(
         profiles: [RemoteHostProfile] = [],
@@ -87,7 +88,8 @@ public struct ConnectionState: Sendable, Equatable {
         hostEnvironment: HostEnvironmentState = .idle,
         devicesError: String? = nil,
         errorMessage: String? = nil,
-        requiresRepair: Bool = false
+        requiresRepair: Bool = false,
+        isSigningOut: Bool = false
     ) {
         self.profiles = profiles
         self.activeProfileId = activeProfileId
@@ -109,6 +111,7 @@ public struct ConnectionState: Sendable, Equatable {
         self.devicesError = devicesError
         self.errorMessage = errorMessage
         self.requiresRepair = requiresRepair
+        self.isSigningOut = isSigningOut
     }
 
     public var shouldPollInForeground: Bool {
@@ -161,6 +164,8 @@ public enum ConnectionIntent: Sendable, Equatable {
     case pushRegistration(PushRegistrationStatus)
     case sessionUnauthorized
     case disconnectThisDevice
+    case signOutThisDevice
+    case signOutFailed(String)
     case disconnected(String)
 }
 
@@ -174,6 +179,7 @@ public enum ConnectionEffect: Sendable, Equatable {
     case fetchHostEnvironment(URL, attemptId: UInt64)
     case registerPendingPush
     case disconnectCurrent(profileId: String)
+    case signOutCurrent(profileId: String)
 }
 
 public struct ConnectionReducer: MviReducer {
@@ -506,6 +512,7 @@ public struct ConnectionReducer: MviReducer {
         case .sessionUnauthorized:
             next.requiresRepair = true
             next.isCheckingHealth = false
+            next.isSigningOut = false
             next.health = nil
             next.errorMessage = "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요."
             return ReduceResult(state: next)
@@ -515,9 +522,20 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .disconnectThisDevice:
-            guard let active = next.activeProfile else { return ReduceResult(state: next) }
+            guard let active = next.activeProfile, !next.isSigningOut else { return ReduceResult(state: next) }
             next.devicesError = nil
             return ReduceResult(state: next, effects: [.disconnectCurrent(profileId: active.id)])
+
+        case .signOutThisDevice:
+            guard let active = next.activeProfile, !next.isSigningOut else { return ReduceResult(state: next) }
+            next.isSigningOut = true
+            next.devicesError = nil
+            return ReduceResult(state: next, effects: [.signOutCurrent(profileId: active.id)])
+
+        case .signOutFailed(let message):
+            next.isSigningOut = false
+            next.devicesError = message
+            return ReduceResult(state: next)
 
         case .disconnected(let id):
             next.profiles.removeAll { $0.id == id }
@@ -527,6 +545,7 @@ public struct ConnectionReducer: MviReducer {
             next.serverPush = nil
             next.pushRegistration = .notRegistered
             next.requiresRepair = false
+            next.isSigningOut = false
             return ReduceResult(state: next)
         }
     }

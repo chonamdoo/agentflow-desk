@@ -202,6 +202,7 @@ public struct SettingsView: View {
     private let bots: BotsStore?
     private let projects: ProjectsStore?
     private let accountFailover: AccountFailoverStore?
+    private let estopActive: Bool
     private let reviewConfigClient: (any ReviewConfigClientProtocol)?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let mcpInstalls: [McpInstallSummary]
@@ -241,6 +242,7 @@ public struct SettingsView: View {
         bots: BotsStore? = nil,
         projects: ProjectsStore? = nil,
         accountFailover: AccountFailoverStore? = nil,
+        estopActive: Bool = false,
         reviewConfigClient: (any ReviewConfigClientProtocol)? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         mcpInstalls: [McpInstallSummary] = [],
@@ -259,6 +261,7 @@ public struct SettingsView: View {
         self.bots = bots
         self.projects = projects
         self.accountFailover = accountFailover
+        self.estopActive = estopActive
         self.reviewConfigClient = reviewConfigClient
         self.recallClient = recallClient
         self.mcpInstalls = mcpInstalls
@@ -325,6 +328,10 @@ public struct SettingsView: View {
                     SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
                     SettingsConnectionStatusContainer(connection: connection, actions: actionRelay)
                     SettingsDeviceListGate(connection: connection)
+                    if page == .device {
+                        HostSetupStatusSectionView(connection: connection).id(DirectoryScope(connection.state))
+                    }
+                    SettingsSignOutGate(connection: connection)
                     SettingsDisconnectGate(connection: connection)
                 }
                 if let accountFailover, page == nil {
@@ -345,12 +352,13 @@ public struct SettingsView: View {
                     )
                 }
                 if page == .personalDevice {
-                    SettingsPersonalDeviceGate(connection: connection)
+                    SettingsPersonalDeviceGate(connection: connection, estopActive: estopActive)
                 }
                 if page == .flow, let controls {
                     WorkflowDirectory(connection: connection, bots: bots?.state.bots ?? [], router: controls.router) {
                         controls.onSelectPage?(.connectors)
                     }.id(DirectoryScope(connection.state))
+                    HarnessProgressSectionView(connection: connection).id(DirectoryScope(connection.state))
                 }
                 if page == nil || page == .flow {
                     SettingsBrowseSectionView(
@@ -369,6 +377,7 @@ public struct SettingsView: View {
                         pair: onPair,
                         device: { controls?.onSelectPage?(.device) }
                     )
+                    ChannelPairingsSectionView(connection: connection).id(DirectoryScope(connection.state))
                 } else if page == nil {
                     SettingsMcpContainer(bots: bots, fallbackInstalls: mcpInstalls)
                     SettingsConnectorsContainer(
