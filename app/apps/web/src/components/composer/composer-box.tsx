@@ -80,6 +80,8 @@ export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
 const isExistingSessionDraftKey = (draftKey: string) =>
   draftKey.length > 0 && !draftKey.startsWith("new:") && !draftKey.startsWith("role:");
 
+const isCoarsePointer = () => window.matchMedia?.("(pointer: coarse)").matches ?? false;
+
 /**
  * The composer's input box (§13), shared by session composers and the composer of a role
  * session that does not exist yet: text, image and file paste, drag-and-drop and the attach
@@ -194,16 +196,18 @@ export function ComposerBox({
   const initialFocusDoneRef = useRef(false);
   const composingRef = useRef(false);
   const isExistingSession = !projectStart && isExistingSessionDraftKey(draftKey);
+  const allowDesktopReloadFocus = !(projectStart && !focusOnMount);
   const bindTextareaRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
       ref.current = node;
       if (!node || locked || initialFocusDoneRef.current) return;
+      const coarsePointer = isCoarsePointer();
+      const allowReloadFocus = coarsePointer ? isExistingSession : allowDesktopReloadFocus;
       const reloadFocus = reloadFocusPending(draftKey);
-      const canRestoreReloadFocus = isExistingSession && reloadFocus;
+      const canRestoreReloadFocus = allowReloadFocus && reloadFocus;
       if (reloadFocus && !canRestoreReloadFocus) {
         consumeReloadFocus();
       }
-      const coarsePointer = window.matchMedia?.("(pointer: coarse)").matches ?? false;
       const canFocusOnMount = Boolean(focusOnMount) && (!coarsePointer || isExistingSession);
       if (!canFocusOnMount && !canRestoreReloadFocus) {
         initialFocusDoneRef.current = true;
@@ -226,7 +230,7 @@ export function ComposerBox({
       initialFocusDoneRef.current = true;
       node.focus({ preventScroll: true });
     },
-    [draftKey, focusOnMount, isExistingSession, locked, ref],
+    [allowDesktopReloadFocus, draftKey, focusOnMount, isExistingSession, locked, ref],
   );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
@@ -381,8 +385,11 @@ export function ComposerBox({
             value={draft.text}
             rows={1}
             onFocus={() => {
-              if (isExistingSession) rememberComposerFocus(draftKey);
-              else forgetComposerFocus(draftKey);
+              if (isCoarsePointer() ? isExistingSession : allowDesktopReloadFocus) {
+                rememberComposerFocus(draftKey);
+              } else {
+                forgetComposerFocus(draftKey);
+              }
             }}
             onBlur={() => forgetComposerFocus(draftKey)}
             onCompositionStart={() => {

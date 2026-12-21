@@ -447,3 +447,68 @@ test("coarse-pointer /new reload with typed draft or stale focus marker does not
     await server.stop();
   }
 });
+
+test("fine-pointer PM role composer saves focus marker and restores focus on reload", async ({
+  browser,
+}) => {
+  const server = await startE2eServer({ legacyFixture: true });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const mutationPosts: string[] = [];
+
+  try {
+    await srvApi(server, "POST", "/setup/complete", {});
+    const { project } = await srvApi<{ project: { id: string } }>(server, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    page.on("request", (req) => {
+      if (
+        req.method() === "POST" &&
+        /\/api\/(sessions|orchestration|projects\/[^/]+\/pm)(\b|\/)/.test(req.url())
+      ) {
+        mutationPosts.push(req.url());
+      }
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${project.id}`, { waitUntil: "networkidle" });
+
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    const input = page.locator("textarea").first();
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    const rawDraft = "데스크톱 PM 포커스 복원 확인   ";
+    await input.click();
+    await input.fill(rawDraft);
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(rawDraft);
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBe(JSON.stringify({ key: `role:pm:${project.id}`, path: `/projects/${project.id}` }));
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).toBeFocused();
+
+    await page.getByTestId("pm-starter-writing").focus();
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    expect(mutationPosts).toEqual([]);
+  } finally {
+    await context.close();
+    await server.stop();
+  }
+});
