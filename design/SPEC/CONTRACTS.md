@@ -2089,6 +2089,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 8. **클라이언트.** 웹(`app/packages/contracts` `BrokenExecutable`)과 Mac(`desk-protocol` `BrokenExecutable`)은 이미 `path`, `reason`, `target`을 읽는다. `code`를 더해 읽되 **모르는 값과 빠진 값으로 응답 전체의 해석이 실패하면 안 된다.** 웹은 `code`를 선택 필드로 두고 모르는 값을 `unknown`으로 받는다(`.catch`). Mac은 `Option`과 `#[serde(other)] Unknown`으로 받는다. 깨진 설치(`installed == false`이고 `broken`이 비지 않음)를 `미설치`와 다르게 보이고, 상세 영역에 `broken[]`의 `path`, `reason`, `target`을 모두 보인다.
 9. **수락 시험.** 서버(Step 2): 가짜 bin 디렉터리 픽스처로 세 프로바이더 각각 Unix `dangling_link`·`not_executable`·링크 고리, Windows 규칙의 `.cmd`+`.ps1`·sh shim `shim_target_missing`, 모르는 형식(깨졌다고 보고하지 않음), 권한 오류(보고하지 않음), 중복 디렉터리, 깨진 사본 뒤 실행 가능 사본(참고용 `broken`)을 시험한다. 깨진 설치에서 CLI를 실행하지 않는 것도 본다. 웹(Step 3): 원형 `79690cef4`의 `app/apps/web/e2e/setup-broken.spec.ts` 여정을 실제 `af-desk-server`로 되살린다. 개발 기기의 진짜 CLI가 끼지 않게 `AFDESK_ISOLATED_BIN_DIR`(`providers/drivers.rs`, `SetupProbeEnv::for_isolated_path`)로 탐색 경로를 가짜 bin 디렉터리 하나로 고정한다. 문구는 이 절의 한국어 고정 문구로 바꾼다. 끄면 실패: 판정 함수를 지금의 `find_executable`로 되돌리면 깨진 설치가 `missing`·`broken` 없음으로 나와 시험이 실패한다.
 
+### 31.1 Mac 초기 설정 저장 실패 복구 (#2208)
+
+- `GET /api/setup/status?recovery=1`은 인증된 로컬 설치본 소유자만 `setupRecoveryScope`를 받을 수 있다. 일반 조회와 기존 응답은 그대로 둔다. 설정을 읽지 못했거나 안정적인 사용자를 식별할 수 없으면 이 필드를 생략한다. 모바일 권한이나 원격 세션 번호로 사용자를 추정하지 않는다.
+- 공개 범위는 설치별 임의 식별자, 설치 DB 생성 시각, 소유자와 인증 주체를 구분하는 64자리 소문자 16진수다. 인증에 쓸 수 없다. 서버가 진단 캐시 밖에서 응답마다 추가한다. 인증값과 계정 정보는 이 값에 사용하지 않는다.
+- `POST /api/setup/complete`는 기존 빈 객체를 계속 받는다. 선택 필드 `setupRecoveryScope`가 현재 인증 범위와 다르면 저장하지 않고 `409 setup_scope_changed`를 보낸다. 같은 범위를 명시한 저장이 실패하면 `500`과 `error.code` 값 `setup_save_failed`, `error.setupRecoveryScope`를 반환한다. 통신 오류와 작업 중단은 저장 거절을 뜻하지 않는다.
+- Mac은 앱 전용 폴더에서 같은 범위의 최신 요청 순서와 상태만 관리한다. 시작하기 요청의 확정된 저장 거절만 다음 미완료 조회에서 첫 안내로 복구한다. 건너뛰기, 성공, 완료 확인은 이전 거절을 무효화한다. 자동 재저장이나 권한 변경은 하지 않는다.
+
 ---
 
 ## 32. 프로바이더 CLI 새 판 알림, 수동 갱신과 소유자 선택형 자동 업데이트 (#667 P6, #684, #1982)

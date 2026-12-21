@@ -782,8 +782,17 @@ pub enum BackendMsg {
     },
     AccountLoginCommandLoaded(u64, u64, Result<AccountLoginCommandResponse, String>),
     DismissAccountLoginCommand(u64, u64),
-    SetupStatusLoaded(u64, u64, Result<SetupStatusResponse, String>),
-    SetupCompleted(u64, Result<SetupCompleteResponse, String>),
+    SetupStatusLoaded(
+        u64,
+        u64,
+        Result<(SetupStatusResponse, Option<String>), String>,
+    ),
+    SetupCompleted(
+        u64,
+        u64,
+        Option<crate::setup_recovery::Attempt>,
+        Result<SetupCompleteResponse, desk_protocol::DeskError>,
+    ),
     SetupLoginCommandLoaded {
         generation: u64,
         tool: String,
@@ -1097,7 +1106,7 @@ impl BackendMsg {
             | Self::AccountLoginCommandLoaded(generation, ..)
             | Self::ConnectionSnapshotUpdated(generation, _)
             | Self::SetupStatusLoaded(generation, ..)
-            | Self::SetupCompleted(generation, _)
+            | Self::SetupCompleted(generation, ..)
             | Self::SetupLoginCommandLoaded { generation, .. }
             | Self::ProvidersUpdated {
                 connection: generation,
@@ -1271,6 +1280,7 @@ struct QuotaRequests {
     action: AtomicU64,
     login: AtomicU64,
     setup: AtomicU64,
+    setup_save: AtomicU64,
 }
 
 impl QuotaRequests {
@@ -1283,6 +1293,7 @@ impl QuotaRequests {
             BackendMsg::AccountLoginCommandLoaded(_, request, _)
             | BackendMsg::DismissAccountLoginCommand(_, request) => (&self.login, request),
             BackendMsg::SetupStatusLoaded(_, request, _) => (&self.setup, request),
+            BackendMsg::SetupCompleted(_, request, ..) => (&self.setup_save, request),
             _ => return false,
         };
         latest.load(Ordering::Acquire) != *request
@@ -4373,7 +4384,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .get_setup_status(refresh)
+                .get_scoped_setup_status(refresh)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx
@@ -4383,15 +4394,33 @@ impl BackendController {
         true
     }
 
-    pub fn complete_setup(&self, generation: u64) {
-        let Some((_, client)) = self.quota_request(generation, &self.quota_requests.action) else {
-            return;
+    pub fn complete_setup(
+        &self,
+        generation: u64,
+        recovery: Option<&crate::setup_recovery::Store>,
+        start: bool,
+    ) -> bool {
+        let Some((request, client)) =
+            self.quota_request(generation, &self.quota_requests.setup_save)
+        else {
+            return false;
         };
         let tx = self.ui_tx.clone();
+        let attempt = match recovery.map(|store| store.begin(start)).transpose() {
+            Ok(attempt) => attempt,
+            Err(err) if err.is::<std::fs::TryLockError>() => return false,
+            Err(_) => None,
+        };
+        let scope = recovery.map(|store| store.scope().to_owned());
         self.runtime.spawn(async move {
-            let res = client.complete_setup().await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::SetupCompleted(generation, res)).await;
+            let res = client.complete_scoped_setup(scope.as_deref()).await;
+            let _ = tx
+                .send(BackendMsg::SetupCompleted(
+                    generation, request, attempt, res,
+                ))
+                .await;
         });
+        true
     }
 
     pub fn fetch_setup_login_command(

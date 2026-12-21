@@ -72,6 +72,7 @@ pub(crate) mod selectable_text;
 pub(crate) mod server_host;
 pub(crate) mod settings_code_review;
 pub(crate) mod settings_pane;
+mod setup_recovery;
 pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
 mod subscription_rail;
@@ -12819,26 +12820,27 @@ impl DeskApp {
             BackendMsg::SetupStatusLoaded(_, _, res) => {
                 self.setup_state.loading = false;
                 match res {
-                    Ok(status) => {
+                    Ok((status, scope)) => {
                         let user_navigated_away = !matches!(
                             self.center_mode,
                             CenterMode::Home | CenterMode::WorkspaceEmpty
                         );
-                        let should_enter = should_auto_enter_setup(
+                        let should_enter = reconcile_setup_entry(
+                            &mut self.setup_state,
                             &status,
                             &self.provider_registry,
-                            self.setup_state.settings_setup_completed,
-                            self.setup_state.auto_entry_evaluated,
+                            setup_recovery::Store::resolve(
+                                self.cloud_registry_path.as_deref(),
+                                scope.as_deref(),
+                            ),
                             user_navigated_away,
                         );
-                        self.setup_state.auto_entry_evaluated = true;
                         clear_recovered_provider_auth_expiry(
                             &mut self.provider_accounts_state,
                             &mut self.pending_auth_expired_sessions,
                             &status,
                         );
                         self.setup_state.status = Some(status);
-                        self.setup_state.error_message = None;
                         self.backend.refresh_usage_limits();
                         if self.center_mode == CenterMode::Reports {
                             self.backend.load_usage_server_limits();
@@ -12856,7 +12858,25 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::SetupCompleted(_, res) => {
+            BackendMsg::SetupCompleted(_, _, attempt, res) => {
+                if let Some(attempt) = &attempt
+                    && (!attempt.matches(self.setup_state.recovery.as_ref())
+                        || matches!(attempt.finish(res.as_ref().err()), Ok(false)))
+                {
+                    self.setup_state.completing = false;
+                    cx.notify();
+                    return;
+                }
+                let res = res.map_err(|err| {
+                    if attempt
+                        .as_ref()
+                        .is_some_and(|attempt| attempt.is_refusal(&err))
+                    {
+                        setup_recovery::REJECTED.to_owned()
+                    } else {
+                        err.to_string()
+                    }
+                });
                 if apply_setup_completed(
                     &mut self.setup_state,
                     &mut self.center_mode,
@@ -12953,8 +12973,16 @@ impl DeskApp {
                     }
                     SetupAction::Complete | SetupAction::Skip => {
                         if !self.setup_state.completing {
-                            begin_setup_completion(&mut self.setup_state);
-                            self.backend.complete_setup(generation);
+                            if self.backend.complete_setup(
+                                generation,
+                                self.setup_state.recovery.as_ref(),
+                                action == SetupAction::Complete,
+                            ) {
+                                begin_setup_completion(&mut self.setup_state);
+                            } else {
+                                self.setup_state.error_message =
+                                    Some("연결을 확인한 뒤 다시 시도하세요.".to_owned());
+                            }
                         }
                     }
                 }
@@ -22856,6 +22884,32 @@ fn plan_provider_login_terminal_action(
         env,
         cwd,
     }
+}
+
+fn reconcile_setup_entry(
+    state: &mut SetupViewState,
+    status: &desk_protocol::SetupStatusResponse,
+    registry: &desk_protocol::ProviderRegistry,
+    store: Option<setup_recovery::Store>,
+    user_navigated_away: bool,
+) -> bool {
+    let complete = state.settings_setup_completed || status.is_completed();
+    state.recovery = store;
+    let recovered = state
+        .recovery
+        .as_ref()
+        .is_some_and(|store| store.reconcile(complete).unwrap_or(false));
+    state.error_message = recovered.then(|| setup_recovery::RECOVERED.to_owned());
+    let enter = (recovered && !state.auto_entry_evaluated && !user_navigated_away)
+        || should_auto_enter_setup(
+            status,
+            registry,
+            state.settings_setup_completed,
+            state.auto_entry_evaluated,
+            user_navigated_away,
+        );
+    state.auto_entry_evaluated = true;
+    enter
 }
 
 fn begin_setup_completion(state: &mut SetupViewState) {

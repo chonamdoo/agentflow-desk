@@ -258,23 +258,64 @@ impl DeskClient {
     }
 
     pub async fn get_setup_status(&self, refresh: bool) -> Result<SetupStatusResponse, DeskError> {
+        self.setup_status_request(refresh, false)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    pub async fn get_scoped_setup_status(
+        &self,
+        refresh: bool,
+    ) -> Result<(SetupStatusResponse, Option<String>), DeskError> {
+        self.setup_status_request(refresh, true).await
+    }
+
+    async fn setup_status_request(
+        &self,
+        refresh: bool,
+        scoped: bool,
+    ) -> Result<(SetupStatusResponse, Option<String>), DeskError> {
         let mut url = self.config().http_url("api/setup/status")?;
         if refresh {
             url.query_pairs_mut().append_pair("refresh", "1");
+        }
+        if scoped {
+            url.query_pairs_mut().append_pair("recovery", "1");
         }
         let response = self
             .authorized_request(Method::GET, url)?
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(response).await
+        let raw: Value = decode_json_response(response).await?;
+        let scope = raw["setupRecoveryScope"]
+            .as_str()
+            .filter(|s| {
+                scoped
+                    && raw["setupCompleted"].is_boolean()
+                    && s.len() == 64
+                    && s.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            .map(str::to_owned);
+        Ok((serde_json::from_value(raw)?, scope))
     }
 
     pub async fn complete_setup(&self) -> Result<SetupCompleteResponse, DeskError> {
+        self.complete_scoped_setup(None).await
+    }
+
+    pub async fn complete_scoped_setup(
+        &self,
+        scope: Option<&str>,
+    ) -> Result<SetupCompleteResponse, DeskError> {
         let url = self.config().http_url("api/setup/complete")?;
+        let mut body = json!({});
+        if let Some(scope) = scope {
+            body["setupRecoveryScope"] = json!(scope);
+        }
         let response = self
             .authorized_request(Method::POST, url)?
-            .json(&json!({}))
+            .json(&body)
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -328,6 +369,34 @@ mod tests {
             socket.write_all(reply.as_bytes()).await.expect("write");
         });
         (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[tokio::test]
+    async fn setup_recovery_accepts_only_explicit_valid_scopes_and_completion_flags() {
+        let scope = "a".repeat(64);
+        for (payload, expected) in [
+            (
+                json!({"ready":true,"setupCompleted":false,"setupRecoveryScope":scope}),
+                Some(scope.clone()),
+            ),
+            (json!({"ready":true,"setupCompleted":false}), None),
+            (
+                json!({"ready":true,"setupRecoveryScope":"../invalid"}),
+                None,
+            ),
+            (
+                json!({"setupCompleted":false,"setupRecoveryScope":"../invalid"}),
+                None,
+            ),
+        ] {
+            let (base_url, handle) =
+                spawn_mock_server("GET", "/api/setup/status?recovery=1", payload.to_string()).await;
+            let client =
+                DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+            let (_, actual) = client.get_scoped_setup_status(false).await.unwrap();
+            handle.await.unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

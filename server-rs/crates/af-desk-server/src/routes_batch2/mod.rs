@@ -4,6 +4,7 @@ pub mod automations_github_qa;
 pub mod network_mobile_config;
 pub mod projects_settings;
 pub mod providers_secrets;
+pub(crate) mod setup_recovery;
 pub mod smalls;
 pub mod smalls_history;
 
@@ -167,6 +168,7 @@ pub struct Batch2State {
     remote_image_grant_ttl: Mutex<Option<Duration>>,
     pub ws_tickets: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Mutex<DiagnosticsState>,
+    pub(crate) setup_recovery_scope: Option<String>,
     pub setup_status_cache: Arc<crate::setup_status::SetupStatusCache>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
