@@ -980,7 +980,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
 
     public func fetchWorkflowRuns(botId: String?) async throws -> [WorkflowRunSummary] {
         let (profile, token) = try await activeContext()
-        var queryItems: [URLQueryItem] = []
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "includeDelegation", value: "1")
+        ]
         if let botId, !botId.isEmpty {
             queryItems.append(URLQueryItem(name: "botId", value: botId))
         }
@@ -999,6 +1001,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         let response: WorkflowRunStepsResponseDTO = try await apiClient.get(
             baseURL: profile.baseURL,
             path: "/api/bots/workflows/\(encodedRun)/steps",
+            queryItems: [URLQueryItem(name: "includeDelegation", value: "1")],
             bearerToken: token
         )
         return (response.handoffs ?? []).map(DtoMapper.mapWorkflowHandoff)

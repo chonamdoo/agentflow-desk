@@ -1293,6 +1293,31 @@ public struct WorkflowHandoffSummary: Identifiable, Codable, Sendable, Equatable
     }
 }
 
+public struct WorkflowDelegationProgress: Codable, Sendable, Equatable, Hashable {
+    public let stepIndex: Int
+    public let generation: Int
+    public let delegationStatus: String
+    public let afRunId: String?
+    public let verificationPending: Bool
+    public let reason: String?
+
+    public init(
+        stepIndex: Int,
+        generation: Int,
+        delegationStatus: String,
+        afRunId: String? = nil,
+        verificationPending: Bool = false,
+        reason: String? = nil
+    ) {
+        self.stepIndex = stepIndex
+        self.generation = generation
+        self.delegationStatus = delegationStatus
+        self.afRunId = afRunId
+        self.verificationPending = verificationPending
+        self.reason = reason
+    }
+}
+
 public struct WorkflowRunSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let workflowRunId: String
     public let workflowId: String
@@ -1306,6 +1331,8 @@ public struct WorkflowRunSummary: Identifiable, Codable, Sendable, Equatable, Ha
     public let policyEpoch: Int
     public let createdAt: Int64
     public let updatedAt: Int64
+    public let delegation: WorkflowDelegationProgress?
+    public let verifiedStepIndexes: [Int]?
 
     public var id: String { workflowRunId }
 
@@ -1321,7 +1348,9 @@ public struct WorkflowRunSummary: Identifiable, Codable, Sendable, Equatable, Ha
         authorityCeiling: Int = 3,
         policyEpoch: Int = 1,
         createdAt: Int64 = 0,
-        updatedAt: Int64 = 0
+        updatedAt: Int64 = 0,
+        delegation: WorkflowDelegationProgress? = nil,
+        verifiedStepIndexes: [Int]? = nil
     ) {
         self.workflowRunId = workflowRunId
         self.workflowId = workflowId
@@ -1335,6 +1364,8 @@ public struct WorkflowRunSummary: Identifiable, Codable, Sendable, Equatable, Ha
         self.policyEpoch = policyEpoch
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.delegation = delegation
+        self.verifiedStepIndexes = verifiedStepIndexes
     }
 
     public var displayStepNumber: Int {

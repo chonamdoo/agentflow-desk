@@ -46,6 +46,37 @@ enum WorkflowAction {
     }
 }
 
+func workflowRunProgressLabel(_ run: WorkflowRunSummary) -> String {
+    switch run.status {
+    case .cancelled, .failed, .pending:
+        return run.status.labelKo
+    case .needsYou:
+        return "확인 필요"
+    case .waitingHandoff:
+        return "승인 대기"
+    case .running:
+        guard let delegation = run.delegation, delegation.stepIndex == run.currentStepIndex else {
+            return run.status.labelKo
+        }
+        if delegation.verificationPending {
+            return "코딩 완료 검증 대기"
+        }
+        switch delegation.delegationStatus.uppercased() {
+        case "PENDING":
+            return "코딩 위임 제출 준비"
+        case "SUBMITTED", "RUNNING":
+            return "코딩 실행 중"
+        default:
+            return run.status.labelKo
+        }
+    case .succeeded:
+        if let verified = run.verifiedStepIndexes, !verified.isEmpty {
+            return "코딩 검증 완료"
+        }
+        return "기록상 완료 · 코딩 검증 미확인"
+    }
+}
+
 struct WorkflowDirectory: View {
     let connection: ConnectionStore
     let bots: [BotSummary]
@@ -219,7 +250,7 @@ private struct PlanBrowser: View {
                         } else {
                             if runs.isEmpty { Text("아직 실행 기록이 없습니다.") }
                             ForEach(runs) { run in
-                                KeyValueCard(rows: [("작업 흐름", run.workflowId), ("상태", run.status.labelKo), ("단계", "\(run.completedSteps) / \(run.stepCount)")])
+                                KeyValueCard(rows: [("작업 흐름", run.workflowId), ("상태", workflowRunProgressLabel(run)), ("단계", "\(run.completedSteps) / \(run.stepCount)")])
                             }
                         }
                     }
