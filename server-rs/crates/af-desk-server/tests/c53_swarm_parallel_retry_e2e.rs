@@ -2150,6 +2150,23 @@ async fn c21_c53_batch_list_state_all_revise_stale_sha_and_realtime_frames_e2e()
     assert_eq!(stale_approve_v1["error"]["code"], "plan_sha_mismatch");
     assert!(fx.af_start_lines().is_empty());
 
+    let (st, pre_approval_retry) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": sha_v3 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{pre_approval_retry}");
+    assert_eq!(pre_approval_retry["error"]["code"], "batch_not_consumed");
+    assert!(fx.af_start_lines().is_empty());
+    let unapproved_plan = fx.db().get_pm_plan(&plan_id).unwrap().unwrap();
+    assert!(unapproved_plan.approved_at.is_none());
+    assert!(unapproved_plan.consumed_at.is_none());
+
     let (st, unsupported_provider_patch) = fx
         .api(
             Method::PATCH,
@@ -2207,6 +2224,10 @@ async fn c21_c53_batch_list_state_all_revise_stale_sha_and_realtime_frames_e2e()
         [StatusCode::OK, StatusCode::CONFLICT],
         "{r1:?} {r2:?}"
     );
+    let committed_plan = fx.db().get_pm_plan(&plan_id).unwrap().unwrap();
+    assert!(committed_plan.approved_at.is_some());
+    assert!(committed_plan.consumed_at.is_some());
+    assert_eq!(committed_plan.plan_sha, sha_v3);
     let approved_frame = next_swarm_batch_frame(&mut ws, "approved", &plan_id).await;
     assert_eq!(approved_frame["planSha"], sha_v3);
     assert_eq!(approved_frame["state"], "partial_failure");
