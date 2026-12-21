@@ -2,9 +2,9 @@ use crate::icons::{IconName, icon_svg};
 use crate::settings_code_review::chip_button;
 use crate::theme::{StatusTone, ThemePalette, component_size, dim, space, status_pill, type_scale};
 use crate::ui_components::{
-    build_room_hint_tooltip, render_muted_note_panel, render_primary_button,
-    render_raised_card_column, render_row_title_semibold, render_secondary_button,
-    render_secondary_button_frame, render_section_stack, render_wrap_row, render_wrap_row_between,
+    build_room_hint_tooltip, render_muted_note_panel, render_raised_card_column,
+    render_row_title_semibold, render_secondary_button, render_secondary_button_frame,
+    render_section_stack, render_wrap_row, render_wrap_row_between,
 };
 use crate::{DeskApp, ProjectPicker, project_directory};
 use chrono::{DateTime, Local, Utc};
@@ -256,6 +256,13 @@ fn review_card(palette: &ThemePalette, basis: f32) -> Div {
         .flex_basis(px(basis))
 }
 
+fn verdict_label(verdict: &Value) -> &'static str {
+    VERDICTS
+        .iter()
+        .find(|&&(key, _)| verdict == key)
+        .map_or("판정 전", |&(_, label)| label)
+}
+
 fn needs_review(row: &Value) -> bool {
     row["owner_verdict"].is_null() || row["owner_verdict"] == "unclear"
 }
@@ -377,17 +384,6 @@ fn models(palette: &ThemePalette, data: &Value, full: bool) -> Div {
     card
 }
 
-fn pending(palette: &'static ThemePalette, id: &'static str, label: &'static str) -> Div {
-    render_wrap_row()
-        .child(
-            render_primary_button(id, label, palette, false)
-                .min_w(px(dim::legacy::D80))
-                .min_h(px(space::legacy::PX40))
-                .text_size(px(type_scale::BODY)),
-        )
-        .child(status_pill(palette, "●", "연결 대기", StatusTone::Needs))
-}
-
 impl DeskApp {
     pub(super) fn sync_review_outcomes(&mut self, cx: &mut Context<Self>) {
         let available = self
@@ -476,67 +472,30 @@ impl DeskApp {
                 .map(|p| (p.id.as_str(), p.name.as_str())),
         );
         body = body
-            .child(
-                render_wrap_row_between()
-                    .child(
-                        render_secondary_button(
-                            "evaluation-project",
-                            format!("{title}  ▾"),
-                            palette,
-                        )
-                        .max_w_full()
-                        .min_h(px(space::legacy::PX40))
-                        .text_size(px(type_scale::BODY))
-                        .truncate()
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_review_project(cx))),
+            .child(render_wrap_row_between().child(
+                render_secondary_button("evaluation-project", format!("{title}  ▾"), palette)
+                    .max_w_full()
+                    .min_h(px(space::legacy::PX40))
+                    .text_size(px(type_scale::BODY))
+                    .truncate()
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_review_project(cx))),
+            ))
+            .child(render_wrap_row().children(
+                TABS.into_iter().enumerate().map(|(i, (page, label))| {
+                    let active = state.page == page
+                        || (matches!(state.page, Page::Detail(_)) && page == Page::Candidates);
+                    chip_button(
+                        format!("evaluation-tab-{i}"),
+                        label,
+                        active,
+                        false,
+                        palette,
                     )
-                    .when(state.page == Page::Overview, |row| {
-                        row.child(
-                            render_primary_button(
-                                "evaluation-tab-2",
-                                "평가 세트 편집",
-                                palette,
-                                true,
-                            )
-                            .min_h(px(space::legacy::PX40 + space::S0_5U))
-                            .px(px(space::legacy::PX15))
-                            .text_size(px(type_scale::BODY))
-                            .gap(px(space::S2U))
-                            .child(icon_svg(
-                                IconName::Pencil,
-                                component_size::ICON_MD,
-                                crate::theme::primary_action_style(palette, true).1.into(),
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_evaluation_page(Page::Editor, cx)
-                            })),
-                        )
-                    }),
-            )
-            .child(
-                render_wrap_row().children(
-                    TABS.into_iter()
-                        .enumerate()
-                        .filter(|(_, (page, _))| {
-                            state.page != Page::Overview || *page != Page::Editor
-                        })
-                        .map(|(i, (page, label))| {
-                            let active = state.page == page
-                                || (matches!(state.page, Page::Detail(_))
-                                    && page == Page::Candidates);
-                            chip_button(
-                                format!("evaluation-tab-{i}"),
-                                label,
-                                active,
-                                false,
-                                palette,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| this.show_evaluation_page(page, cx),
-                            ))
-                        }),
-                ),
-            );
+                    .on_click(cx.listener(
+                        move |this, _, _, cx| this.show_evaluation_page(page, cx),
+                    ))
+                }),
+            ));
         let mut summary = render_wrap_row().gap(px(space::S1_5U));
         if let Report::Ready(value) = &state.report
             && let Some(time) = value["at"]
@@ -587,28 +546,51 @@ impl DeskApp {
         }
 
         if state.page == Page::Daily {
-            return body.child(render_raised_card_column(palette)
-                .child(render_row_title_semibold(palette).child("일일 자동 수집"))
-                .child("프로젝트 안에서 커밋과 후속 수정 내역만 집계합니다. 코드 전송과 모델 호출은 포함하지 않습니다.")
-                .child(pending(palette,"evaluation-schedule","예약 설정")))
-                .child(render_raised_card_column(palette)
-                    .child(render_row_title_semibold(palette).child("모델 응답 평가"))
-                    .child("모델 호출은 별도 절차입니다. 이 화면에서는 모델을 실행하지 않습니다.")
-                    .child(pending(palette,"evaluation-grade","응답 채점")));
+            return body
+                .child(
+                    render_raised_card_column(palette)
+                        .child(render_row_title_semibold(palette).child("일일 자동 수집"))
+                        .child(
+                            "프로젝트 안에서 커밋과 후속 수정 내역만 집계합니다. 코드 전송과 모델 호출은 포함하지 않습니다.",
+                        ),
+                )
+                .child(
+                    render_raised_card_column(palette)
+                        .child(render_row_title_semibold(palette).child("모델 응답 평가"))
+                        .child(
+                            "모델 호출은 별도 절차입니다. 이 화면에서는 모델을 실행하지 않습니다.",
+                        ),
+                );
         }
         let data = match &state.report {
             Report::Ready(value) => value,
             other => {
-                let message = match other {
-                    Report::Loading => "평가 결과를 불러오고 있습니다.",
-                    Report::Missing => {
-                        "조회 연결 대기 · 프로젝트에 평가 데이터가 연결되지 않았습니다."
-                    }
-                    Report::Forbidden => "이 프로젝트의 평가 결과를 읽을 권한이 없습니다.",
-                    Report::Unavailable => "최신 집계가 없습니다. 집계가 끝난 뒤 새로고침하세요.",
-                    _ => "조회 실패 · 연결 상태와 프로젝트 권한을 확인한 뒤 새로고침하세요.",
+                let (heading, message) = match other {
+                    Report::Loading => (None, "평가 결과를 불러오고 있습니다."),
+                    Report::Missing => (
+                        Some("연결된 평가 결과 없음"),
+                        "이 프로젝트에 저장된 평가 결과가 없습니다.",
+                    ),
+                    Report::Forbidden => (
+                        Some("읽기 권한 없음"),
+                        "이 프로젝트의 평가 결과를 읽을 권한이 없습니다.",
+                    ),
+                    Report::Unavailable => (
+                        Some("최신 집계 없음"),
+                        "최신 집계가 없습니다. 집계가 끝난 뒤 새로고침하세요.",
+                    ),
+                    _ => (
+                        Some("조회 실패"),
+                        "평가 결과를 읽지 못했습니다. 연결 상태를 확인한 뒤 새로고침하세요.",
+                    ),
                 };
-                return body.child(render_muted_note_panel(palette).child(message));
+                return body.child(
+                    render_muted_note_panel(palette)
+                        .when_some(heading, |panel, heading| {
+                            panel.child(render_row_title_semibold(palette).child(heading))
+                        })
+                        .child(message),
+                );
             }
         };
         let rows = data["candidates"]
@@ -627,8 +609,7 @@ impl DeskApp {
                         "사례가 필요한 결함 {}건 · 연결 확인 {}건",
                         data["needs_case"], data["links_checked"]
                     ))
-                    .child("편집 가능한 원본 변경 내용이 없습니다.")
-                    .child(pending(palette, "evaluation-build", "평가 세트 생성")),
+                    .child("저장된 집계 결과만 표시합니다."),
             ),
             Page::Models => body.child(models(palette, data, true)),
             Page::Detail(index) if index < rows.len() => {
@@ -693,11 +674,7 @@ impl DeskApp {
             } else {
                 "직접 연결"
             };
-            let label = VERDICTS
-                .iter()
-                .find(|(key, _)| row["owner_verdict"] == *key)
-                .map(|(_, label)| *label)
-                .unwrap_or("미판정");
+            let label = verdict_label(&row["owner_verdict"]);
             card = card.child(
                 render_wrap_row_between()
                     .id(("evaluation-candidate", i))
@@ -770,32 +747,11 @@ impl DeskApp {
                         )
                 }),
         );
-        let verdicts = render_raised_card_column(palette)
+        let verdict = render_raised_card_column(palette)
             .p(px(space::legacy::PX22))
             .gap(px(space::S4U))
-            .child(
-                render_row_title_semibold(palette).child(if row["owner_verdict"].is_null() {
-                    "사용자 판정 · 미판정"
-                } else {
-                    "사용자 판정"
-                }),
-            )
-            .children(VERDICTS.chunks(2).map(|pair| {
-                render_wrap_row()
-                    .gap(px(space::S4U))
-                    .children(pair.iter().map(|&(key, label)| {
-                        chip_button(key, label, row["owner_verdict"] == key, true, palette)
-                            .max_w_full()
-                            .min_w_0()
-                            .flex_1()
-                            .flex_basis(px(dim::legacy::D200))
-                            .flex()
-                            .items_center()
-                            .min_h(px(space::legacy::PX46))
-                            .text_size(px(type_scale::UI))
-                    }))
-            }))
-            .child(pending(palette, "evaluation-save", "판정 저장"));
+            .child(render_row_title_semibold(palette).child("사용자 판정"))
+            .child(verdict_label(&row["owner_verdict"]));
         render_section_stack()
             .child(render_wrap_row().child(
                 render_secondary_button("evaluation-back", "← 후보 목록", palette).on_click(
@@ -807,9 +763,9 @@ impl DeskApp {
                     .text_size(px(type_scale::H2))
                     .child("결함 후보 상세"),
             )
-            .child("후속 수정만으로 결함을 확정할 수 없습니다. 두 변경을 비교해 판정하세요.")
+            .child("후속 수정만으로 결함을 확정할 수 없습니다.")
             .child(commits)
-            .child(verdicts)
+            .child(verdict)
     }
 }
 
@@ -830,6 +786,24 @@ mod tests {
         assert_eq!(candidate_indices(&rows, true), vec![1, 3]);
         assert_eq!(candidate_indices(&rows, false), vec![0, 1, 2, 3, 4]);
         assert!(candidate_indices(&rows[..1], true).is_empty());
+    }
+
+    #[test]
+    fn review_outcomes_label_every_stored_verdict_and_unjudged_rows() {
+        for (stored, label) in [
+            (json!("true_defect"), "실제 결함"),
+            (json!("false_positive"), "오탐"),
+            (json!("non_reviewable_escape"), "리뷰로 찾기 어려움"),
+            (json!("unclear"), "판단 보류"),
+            (Value::Null, "판정 전"),
+        ] {
+            assert_eq!(verdict_label(&stored), label, "{stored}");
+            assert_eq!(
+                verdict_label(&json!({"owner_verdict": stored})["owner_verdict"]),
+                label
+            );
+        }
+        assert_eq!(verdict_label(&json!({})["owner_verdict"]), "판정 전");
     }
 
     #[test]
