@@ -300,6 +300,7 @@ describe("web coarse touch targets single SSOT and mouse size guards (#1456)", (
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "Context" })).toBeNull();
       expect(screen.queryByTestId("context-window-reading")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
     });
   });
 });

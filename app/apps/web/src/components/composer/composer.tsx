@@ -63,6 +63,7 @@ export function Composer({
   placeholder,
   options,
   hasOverflowOptions = false,
+  contextSession,
   aboveBox,
   pinnedBanner,
   footer,
@@ -80,6 +81,7 @@ export function Composer({
   placeholder: string;
   options: ReactNode;
   hasOverflowOptions?: boolean;
+  contextSession?: Session;
   aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   footer?: ReactNode;
@@ -202,6 +204,7 @@ export function Composer({
       }
       options={options}
       hasOverflow={hasOverflowOptions || Boolean(running && canSteer)}
+      contextSession={contextSession}
       actions={
         running &&
         canSteer && (
@@ -726,6 +729,9 @@ export function SessionComposer({
           )
         }
         hasOverflowOptions={!compact && session.role !== "orchestrator" && session.role !== "pm"}
+        contextSession={
+          !compact && session.role !== "orchestrator" && session.role !== "pm" ? session : undefined
+        }
         aboveBox={compact ? undefined : aboveBox}
         pinnedBanner={
           missingContext ? (

@@ -85,26 +85,49 @@ export type ComposerToolsContext = {
   onOpen?: () => void;
 };
 
+function hasExternalFocusTarget(trigger: HTMLElement | null, closingContent: EventTarget | null) {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  if (!(active instanceof Element) || !active.isConnected) return false;
+  if (active === document.body || active === document.documentElement) return false;
+  if (trigger?.contains(active)) return false;
+  if (closingContent instanceof Node && closingContent.contains(active)) return false;
+  return true;
+}
+
 export function ComposerToolsMenu({
   onAttach,
   disabled,
   overflow,
   context,
+  alwaysMenu = false,
   "data-testid": testId,
 }: {
   onAttach: () => void;
   disabled?: boolean;
   overflow?: ComposerToolsOverflow;
   context?: ComposerToolsContext;
+  alwaysMenu?: boolean;
   "data-testid"?: string;
 }) {
   const { t } = useI18n();
+  const [menuOpen, setMenuOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const openingContextRef = useRef(false);
   const restoreFocusOnPopoverCloseRef = useRef(false);
+  const hasContext = Boolean(context);
+  const showMenu = Boolean(alwaysMenu || overflow || context);
+  const triggerDisabled = Boolean(disabled && !hasContext && !overflow);
 
-  if (!overflow && !context) {
+  if (!hasContext && contextOpen) {
+    setContextOpen(false);
+  }
+  if ((!showMenu || triggerDisabled) && menuOpen) {
+    setMenuOpen(false);
+  }
+
+  if (!showMenu) {
     return <ComposerAttachButton data-testid={testId} disabled={disabled} onClick={onAttach} />;
   }
 
@@ -116,7 +139,7 @@ export function ComposerToolsMenu({
       size="icon"
       className="message-attach"
       aria-label={t("composer.inputTools")}
-      disabled={context ? false : disabled}
+      disabled={triggerDisabled}
       data-testid={testId}
     >
       <Plus aria-hidden="true" className="size-[var(--sz-icon-lg)]" />
@@ -129,9 +152,14 @@ export function ComposerToolsMenu({
       align="start"
       className="w-auto min-w-36"
       onCloseAutoFocus={(event) => {
-        if (openingContextRef.current) {
+        const shouldOpenContext = openingContextRef.current;
+        openingContextRef.current = false;
+        if (hasExternalFocusTarget(triggerRef.current, event.currentTarget)) {
           event.preventDefault();
-          openingContextRef.current = false;
+          return;
+        }
+        if (shouldOpenContext && hasContext && !triggerDisabled) {
+          event.preventDefault();
           setContextOpen(true);
         }
       }}
@@ -176,31 +204,24 @@ export function ComposerToolsMenu({
     </DropdownMenuContent>
   );
 
-  if (!context) {
-    return (
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>{triggerButton}</DropdownMenuTrigger>
-        {menuContent}
-      </DropdownMenu>
-    );
-  }
-
   return (
     <Popover
-      open={contextOpen}
+      open={hasContext && contextOpen}
       onOpenChange={(open) => {
+        if (open && !hasContext) return;
         if (open) restoreFocusOnPopoverCloseRef.current = false;
         setContextOpen(open);
-        if (open) context.onOpen?.();
       }}
     >
       <DropdownMenu
+        open={!triggerDisabled && menuOpen}
         onOpenChange={(open) => {
+          if (triggerDisabled && open) return;
+          setMenuOpen(open);
           if (open) {
             openingContextRef.current = false;
             restoreFocusOnPopoverCloseRef.current = false;
             setContextOpen(false);
-            context.onOpen?.();
           }
         }}
       >
@@ -209,25 +230,32 @@ export function ComposerToolsMenu({
         </PopoverAnchor>
         {menuContent}
       </DropdownMenu>
-      <PopoverContent
-        aria-label={context.label}
-        side="top"
-        align="start"
-        collisionPadding={12}
-        onEscapeKeyDown={() => {
-          restoreFocusOnPopoverCloseRef.current = true;
-        }}
-        onCloseAutoFocus={(event) => {
-          if (restoreFocusOnPopoverCloseRef.current) {
+      {context ? (
+        <PopoverContent
+          aria-label={context.label}
+          side="top"
+          align="start"
+          collisionPadding={12}
+          onEscapeKeyDown={() => {
+            restoreFocusOnPopoverCloseRef.current = true;
+          }}
+          onCloseAutoFocus={(event) => {
+            const shouldRestoreFocus = restoreFocusOnPopoverCloseRef.current;
             restoreFocusOnPopoverCloseRef.current = false;
-            event.preventDefault();
-            triggerRef.current?.focus();
-          }
-        }}
-        className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-s1 p-(--s4u)"
-      >
-        {context.content}
-      </PopoverContent>
+            if (hasExternalFocusTarget(triggerRef.current, event.currentTarget)) {
+              event.preventDefault();
+              return;
+            }
+            if (shouldRestoreFocus) {
+              event.preventDefault();
+              triggerRef.current?.focus();
+            }
+          }}
+          className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-s1 p-(--s4u)"
+        >
+          {context.content}
+        </PopoverContent>
+      ) : null}
     </Popover>
   );
 }

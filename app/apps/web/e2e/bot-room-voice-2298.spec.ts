@@ -7,213 +7,243 @@ import {
   type Page,
   test,
 } from "@playwright/test";
-import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
-import { startE2eServer } from "./support/server";
+import {
+  CANCEL_LABEL,
+  installFakeSpeechRecognition,
+  setupVoiceWorkspace,
+  trackMessagePosts,
+} from "./support/voice-2298";
 
-type FakeSegment = {
-  isFinal: boolean;
-  transcript: string;
-};
-
-type FakeRecognitionSnapshot = {
-  started: boolean;
-  stopped: boolean;
-  aborted: boolean;
-  hasLiveOnResult: boolean;
-  hasLiveOnEnd: boolean;
-};
-
-type FakeVoiceHarness = {
-  count(): number;
-  state(index?: number): FakeRecognitionSnapshot | null;
-  emitResult(segments: FakeSegment[], index?: number): void;
-  emitEnd(index?: number): void;
-  emitLateResult(segments: FakeSegment[], index: number): void;
-  emitLateEnd(index: number): void;
-};
-
-declare global {
-  interface Window {
-    __voice2298?: FakeVoiceHarness;
-  }
-}
-
-const CANCEL_LABEL = /받아쓰기 취소|Cancel dictation/;
 const STOP_LABEL = /녹음 정지 후 초안에 넣기|Stop dictation/;
 const TRANSCRIBING_TEXT = /글자로 바꾸는 중|Transcribing/;
 
-function installFakeSpeechRecognition() {
-  try {
-    window.localStorage.removeItem("codeden.voice.browserSttUnavailable");
-  } catch {
-    undefined;
+type BoxRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+type ComposerBottomBaseline = {
+  form: BoxRect;
+  tools: BoxRect;
+  mic: BoxRect;
+};
+
+async function readComposerBottomBaseline(
+  form: Locator,
+  label: string,
+): Promise<ComposerBottomBaseline> {
+  const [formBox, toolsBox, micBox] = await Promise.all([
+    form.boundingBox(),
+    form.locator(".message-tools").first().boundingBox(),
+    form.locator(".message-voice button").first().boundingBox(),
+  ]);
+  for (const [name, box] of [
+    ["form", formBox],
+    ["standard tools", toolsBox],
+    ["mic button", micBox],
+  ] as const) {
+    expect(box, `${label}: ${name} bounding box`).not.toBeNull();
   }
+  if (!formBox || !toolsBox || !micBox) {
+    throw new Error(`${label}: missing baseline composer bottom geometry`);
+  }
+  expect(toolsBox.width, `${label}: standard tools width`).toBeGreaterThan(0);
+  expect(toolsBox.height, `${label}: standard tools height`).toBeGreaterThan(0);
+  const viewport = form.page().viewportSize();
+  if (viewport) {
+    for (const [name, box] of [
+      ["form", formBox],
+      ["standard tools", toolsBox],
+      ["mic", micBox],
+    ] as const) {
+      expect(box.y, `${label}: ${name} top in viewport`).toBeGreaterThanOrEqual(0);
+      expect(box.y + box.height, `${label}: ${name} bottom in viewport`).toBeLessThanOrEqual(
+        viewport.height + 1,
+      );
+    }
+  }
+  return { form: formBox, tools: toolsBox, mic: micBox };
+}
 
-  type ResultEvent = {
-    resultIndex: number;
-    results: Record<number, { isFinal: boolean; 0: { transcript: string } }> & { length: number };
-  };
+async function assertRestoredComposerBottom(
+  form: Locator,
+  baseline: ComposerBottomBaseline,
+  label: string,
+) {
+  const restored = await readComposerBottomBaseline(form, label);
+  const checks: Array<[keyof ComposerBottomBaseline, ReadonlyArray<keyof BoxRect>, string]> = [
+    ["form", ["width", "height", "y"], "form"],
+    ["tools", ["width", "height", "x", "y"], "bottom tools"],
+    ["mic", ["x", "y", "height"], "mic"],
+  ];
+  for (const [part, props, name] of checks) {
+    for (const prop of props) {
+      expect(
+        Math.abs(restored[part][prop] - baseline[part][prop]),
+        `${label}: restored ${name} ${prop}`,
+      ).toBeLessThanOrEqual(2);
+    }
+  }
+}
 
-  type InstanceRecord = {
-    instance: FakeSpeechRecognition;
-    started: boolean;
-    stopped: boolean;
-    aborted: boolean;
-    savedOnResult: ((event: ResultEvent) => void) | null;
-    savedOnEnd: (() => void) | null;
-  };
+async function assertPaintedVoiceWaveBars(wave: Locator, label: string) {
+  const snapshot = await wave.evaluate((waveEl) => {
+    const toOpacity = (raw: string): number => {
+      const value = Number.parseFloat(raw);
+      return Number.isFinite(value) ? value : 0;
+    };
 
-  const records: InstanceRecord[] = [];
-
-  class FakeSpeechRecognition {
-    lang = "";
-    continuous = false;
-    interimResults = false;
-    onresult: ((event: ResultEvent) => void) | null = null;
-    onerror: ((event: { error: string }) => void) | null = null;
-    onend: (() => void) | null = null;
-    private readonly record: InstanceRecord;
-
-    constructor() {
-      this.record = {
-        instance: this,
-        started: false,
-        stopped: false,
-        aborted: false,
-        savedOnResult: null,
-        savedOnEnd: null,
+    const parseColorAlpha = (raw: string): number => {
+      const value = raw.trim().toLowerCase();
+      if (!value || value === "transparent" || value === "none") return 0;
+      const parseChannel = (token: string): number => {
+        const trimmed = token.trim();
+        const num = Number.parseFloat(trimmed);
+        if (!Number.isFinite(num)) return 0;
+        return trimmed.endsWith("%") ? num / 100 : num;
       };
-      records.push(this.record);
-    }
+      const slashMatch = /\/\s*([^)]+)\)$/.exec(value);
+      if (slashMatch) {
+        const alphaToken = slashMatch[1];
+        return alphaToken !== undefined ? parseChannel(alphaToken) : 0;
+      }
+      const commaFunc = /^(?:rgba|hsla)\(([^)]+)\)$/.exec(value);
+      if (commaFunc) {
+        const args = commaFunc[1];
+        if (args === undefined) return 0;
+        const parts = args.split(",");
+        if (parts.length === 3) return 1;
+        const alphaToken = parts[3];
+        if (parts.length !== 4 || alphaToken === undefined) return 0;
+        return parseChannel(alphaToken);
+      }
+      return /^(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)\(/.test(value) ? 1 : 0;
+    };
 
-    start() {
-      this.record.started = true;
-      this.record.savedOnResult = this.onresult;
-      this.record.savedOnEnd = this.onend;
-    }
+    const computeEffectiveOpacity = (el: Element): number => {
+      let product = 1;
+      for (let current: Element | null = el; current; current = current.parentElement) {
+        const op = Number.parseFloat(window.getComputedStyle(current).opacity);
+        if (!Number.isFinite(op)) return 0;
+        product *= op;
+      }
+      return product;
+    };
 
-    stop() {
-      this.record.stopped = true;
-    }
+    const waveRect = waveEl.getBoundingClientRect();
+    const waveStyle = window.getComputedStyle(waveEl);
+    const allBars = Array.from(waveEl.querySelectorAll(".voice-wave-bar"));
+    const centerLeft = waveRect.left + waveRect.width * 0.15;
+    const centerRight = waveRect.right - waveRect.width * 0.15;
+    const isInsideWave = (rect: DOMRect) =>
+      rect.left >= waveRect.left - 0.5 &&
+      rect.right <= waveRect.right + 0.5 &&
+      rect.top >= waveRect.top - 0.5 &&
+      rect.bottom <= waveRect.bottom + 0.5;
 
-    abort() {
-      this.record.aborted = true;
-    }
-  }
+    const centerBars = allBars
+      .map((el, index) => ({ el, index, rect: el.getBoundingClientRect() }))
+      .filter(
+        ({ rect }) => rect.left >= centerLeft && rect.right <= centerRight && isInsideWave(rect),
+      );
 
-  const toResultEvent = (segments: FakeSegment[]): ResultEvent => {
-    const results: Record<number, { isFinal: boolean; 0: { transcript: string } }> & {
-      length: number;
-    } = { length: segments.length };
-    segments.forEach((segment, idx) => {
-      results[idx] = { isFinal: segment.isFinal, 0: { transcript: segment.transcript } };
-    });
-    return { resultIndex: 0, results };
-  };
+    const sampleCount = Math.min(8, centerBars.length);
+    const startIdx = Math.max(0, Math.floor((centerBars.length - sampleCount) / 2));
+    const selected = centerBars.slice(startIdx, startIdx + sampleCount);
 
-  const resolveRecord = (index?: number) => (index === undefined ? records.at(-1) : records[index]);
-
-  window.__voice2298 = {
-    count() {
-      return records.length;
-    },
-    state(index?: number) {
-      const rec = resolveRecord(index);
-      if (!rec) return null;
+    const sampledBars = selected.map(({ el, index, rect }) => {
+      const style = window.getComputedStyle(el);
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const inViewport = cx >= 0 && cx <= window.innerWidth && cy >= 0 && cy <= window.innerHeight;
+      const hit = inViewport ? document.elementFromPoint(cx, cy) : null;
+      const hitMatchesBar = hit !== null && (hit === el || el.contains(hit));
       return {
-        started: rec.started,
-        stopped: rec.stopped,
-        aborted: rec.aborted,
-        hasLiveOnResult: rec.instance.onresult !== null,
-        hasLiveOnEnd: rec.instance.onend !== null,
+        index,
+        width: rect.width,
+        height: rect.height,
+        backgroundColor: style.backgroundColor,
+        alpha: parseColorAlpha(style.backgroundColor),
+        opacity: toOpacity(style.opacity),
+        effectiveOpacity: computeEffectiveOpacity(el),
+        visibility: style.visibility,
+        display: style.display,
+        insideWave: isInsideWave(rect),
+        inViewport,
+        hitMatchesBar,
+        hitMatchesBarOrWave: hitMatchesBar || hit === waveEl,
+        hitTag: hit ? `${hit.tagName.toLowerCase()}.${String(hit.className)}` : null,
       };
-    },
-    emitResult(segments: FakeSegment[], index?: number) {
-      const rec = resolveRecord(index);
-      rec?.instance.onresult?.(toResultEvent(segments));
-    },
-    emitEnd(index?: number) {
-      const rec = resolveRecord(index);
-      rec?.instance.onend?.();
-    },
-    emitLateResult(segments: FakeSegment[], index: number) {
-      const rec = records[index];
-      rec?.savedOnResult?.(toResultEvent(segments));
-    },
-    emitLateEnd(index: number) {
-      const rec = records[index];
-      rec?.savedOnEnd?.();
-    },
-  };
-
-  const target = window as unknown as {
-    SpeechRecognition?: typeof FakeSpeechRecognition;
-    webkitSpeechRecognition?: typeof FakeSpeechRecognition;
-  };
-  target.SpeechRecognition = FakeSpeechRecognition;
-  target.webkitSpeechRecognition = FakeSpeechRecognition;
-}
-
-async function setupVoiceWorkspace(request: APIRequestContext) {
-  const server = await startE2eServer({
-    env: (base, env) => withClaudeDiscovery(base, env),
-  });
-  const api = async <T = unknown>(method: string, path: string, data?: object): Promise<T> => {
-    const response = await request.fetch(`${server.url}/api${path}`, {
-      method,
-      headers: { authorization: `Bearer ${server.token}` },
-      data,
     });
-    const text = await response.text();
-    expect(response.ok(), `${method} ${path} ${response.status()}: ${text}`).toBe(true);
-    return (text ? JSON.parse(text) : null) as T;
-  };
 
-  await api("POST", "/setup/complete", {});
-  await api("PATCH", "/settings", {
-    providers: {
-      allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
-    },
-    voice: {
-      dictation: {
-        engine: "browser",
-      },
-    },
+    const adjacentGaps: number[] = [];
+    let prevBar: (typeof selected)[number] | undefined;
+    for (const bar of selected) {
+      if (prevBar) {
+        adjacentGaps.push(bar.rect.left - prevBar.rect.right);
+      }
+      prevBar = bar;
+    }
+
+    return {
+      waveWidth: waveRect.width,
+      waveHeight: waveRect.height,
+      waveVisibility: waveStyle.visibility,
+      waveDisplay: waveStyle.display,
+      waveOpacity: toOpacity(waveStyle.opacity),
+      totalBars: allBars.length,
+      centerBarCount: centerBars.length,
+      sampledBars,
+      adjacentGaps,
+    };
   });
 
-  for (const botId of ["alpha-voice", "beta-voice"]) {
-    await api("POST", "/bots", {
-      botId,
-      slug: botId,
-      displayName: botId,
-      role: "writer",
-      agentHarness: "claude",
-      model: discoveredModel,
-      instructionsMd: "Answer briefly.",
-    });
+  expect(snapshot.waveWidth, `${label}: voice wave width`).toBeGreaterThan(40);
+  expect(snapshot.waveHeight, `${label}: voice wave height`).toBeGreaterThanOrEqual(16);
+  expect(snapshot.waveVisibility, `${label}: voice wave visibility`).toBe("visible");
+  expect(snapshot.waveDisplay, `${label}: voice wave display`).not.toBe("none");
+  expect(snapshot.waveOpacity, `${label}: voice wave opacity`).toBeGreaterThan(0);
+  expect(snapshot.totalBars, `${label}: voice wave bar count`).toBeGreaterThanOrEqual(8);
+  expect(snapshot.centerBarCount, `${label}: non-clipped center bars`).toBeGreaterThanOrEqual(5);
+  expect(snapshot.sampledBars.length, `${label}: sampled center bars`).toBeGreaterThanOrEqual(5);
+
+  for (const bar of snapshot.sampledBars) {
+    expect(bar.visibility, `${label}: bar[${bar.index}] visibility`).toBe("visible");
+    expect(bar.display, `${label}: bar[${bar.index}] display`).not.toBe("none");
+    for (const [metric, value] of [
+      [`computed backgroundColor (${bar.backgroundColor})`, bar.alpha],
+      ["opacity", bar.opacity],
+      ["effective opacity", bar.effectiveOpacity],
+      ["painted alpha * opacity", bar.alpha * bar.effectiveOpacity],
+    ] as const) {
+      expect(value, `${label}: bar[${bar.index}] ${metric}`).toBeGreaterThan(0.05);
+    }
+    expect(bar.width, `${label}: bar[${bar.index}] width`).toBeGreaterThanOrEqual(2);
+    expect(bar.height, `${label}: bar[${bar.index}] height`).toBeGreaterThanOrEqual(1);
+    expect(bar.height, `${label}: bar[${bar.index}] height within wave`).toBeLessThanOrEqual(
+      snapshot.waveHeight + 0.5,
+    );
+    expect(bar.insideWave, `${label}: bar[${bar.index}] inside wave bounds`).toBe(true);
+    expect(bar.inViewport, `${label}: bar[${bar.index}] in viewport`).toBe(true);
+    expect(
+      bar.hitMatchesBarOrWave,
+      `${label}: bar[${bar.index}] hit test obscured by ${bar.hitTag}`,
+    ).toBe(true);
   }
 
-  await api("POST", "/bots/rooms", {
-    roomId: "voice-room",
-    name: "음성 검증 방",
-    mode: "coordinator",
-    coordinatorBotId: "alpha-voice",
-    members: ["alpha-voice", "beta-voice"],
-  });
-
-  return server;
-}
-
-function trackMessagePosts(page: Page) {
-  const posts: string[] = [];
-  page.on("request", (req) => {
-    if (req.method() !== "POST") return;
-    const pathname = new URL(req.url()).pathname;
-    if (/\/api\/bots\/.+\/messages$/.test(pathname)) {
-      posts.push(pathname);
-    }
-  });
-  return posts;
+  expect(
+    Math.max(...snapshot.sampledBars.map((bar) => bar.height)),
+    `${label}: sampled center bars vertical height`,
+  ).toBeGreaterThanOrEqual(3);
+  expect(
+    snapshot.sampledBars.filter((bar) => bar.hitMatchesBar).length,
+    `${label}: sampled center bars directly hit without obscuring layer`,
+  ).toBeGreaterThanOrEqual(Math.min(3, snapshot.sampledBars.length));
+  for (const gap of snapshot.adjacentGaps) {
+    expect(gap, `${label}: horizontal gap between adjacent center bars`).toBeGreaterThan(0.5);
+  }
 }
 
 async function assertSharedDictationRowNoBanner(
@@ -221,6 +251,7 @@ async function assertSharedDictationRowNoBanner(
   form: Locator,
   input: Locator,
   label: string,
+  baseline?: ComposerBottomBaseline,
 ) {
   const toolbar = form.getByTestId("dictation-toolbar");
   const standardTools = form.locator(".message-tools").first();
@@ -285,6 +316,19 @@ async function assertSharedDictationRowNoBanner(
   const centerY = (box: { y: number; height: number }) => box.y + box.height / 2;
   expect(Math.abs(centerY(cancelBox) - centerY(stopBox))).toBeLessThanOrEqual(6);
   expect(Math.abs(centerY(stopBox) - centerY(sendBox))).toBeLessThanOrEqual(6);
+
+  if (baseline) {
+    expect(
+      Math.abs(toolbarBox.width - baseline.tools.width),
+      `${label}: dictation toolbar width should match standard bottom width`,
+    ).toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(toolbarBox.x - baseline.tools.x),
+      `${label}: dictation toolbar x should align with standard bottom x`,
+    ).toBeLessThanOrEqual(2);
+  }
+
+  await assertPaintedVoiceWaveBars(wave, label);
 }
 
 async function pairScopedDevice(
@@ -394,8 +438,17 @@ test("bot and room share dictation common row with no banners across active, can
       await expect(page.getByTestId("composer-pinned-banner")).toHaveCount(0);
 
       await input.fill("초안 시작");
+      await form.scrollIntoViewIfNeeded();
+      await micButton.scrollIntoViewIfNeeded();
+      const bottomBaseline = await readComposerBottomBaseline(form, `${target.label}-baseline`);
       await micButton.click();
-      await assertSharedDictationRowNoBanner(page, form, input, `${target.label}-cancel`);
+      await assertSharedDictationRowNoBanner(
+        page,
+        form,
+        input,
+        `${target.label}-cancel`,
+        bottomBaseline,
+      );
 
       const cancelRunIndex = (await page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
       expect(cancelRunIndex).toBeGreaterThanOrEqual(0);
@@ -424,6 +477,7 @@ test("bot and room share dictation common row with no banners across active, can
       await expect(form.locator(".message-tools").first()).toBeVisible();
       await expect(input).toHaveValue("초안 시작");
       await expect(input).toBeEditable();
+      await assertRestoredComposerBottom(form, bottomBaseline, `${target.label}-after-cancel`);
 
       const cancelledState = await page.evaluate(
         (idx) => window.__voice2298?.state(idx) ?? null,
@@ -445,7 +499,13 @@ test("bot and room share dictation common row with no banners across active, can
       expect(messagePosts).toEqual([]);
 
       await micButton.click();
-      await assertSharedDictationRowNoBanner(page, form, input, `${target.label}-stop`);
+      await assertSharedDictationRowNoBanner(
+        page,
+        form,
+        input,
+        `${target.label}-stop`,
+        bottomBaseline,
+      );
       const stopRunIndex = (await page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
       expect(stopRunIndex).toBeGreaterThan(cancelRunIndex);
 
@@ -481,6 +541,7 @@ test("bot and room share dictation common row with no banners across active, can
       await expect(form.locator(".message-tools").first()).toBeVisible();
       await expect(input).toBeEditable();
       await expect(input).toHaveValue("초안 시작 복사될 문장 마무리");
+      await assertRestoredComposerBottom(form, bottomBaseline, `${target.label}-after-stop`);
       expect(messagePosts).toEqual([]);
     }
   } finally {

@@ -72,20 +72,40 @@ if (ask === "FAIL") {
     await expect(plusBtn).toHaveAttribute("aria-label", /^(입력 도구|Input tools)$/);
     await assertNoStandaloneBotComposerContext(form, "bot-context-refresh-initial");
 
+    type UsagePhase = "auto" | "menu_open" | "context_select";
+    const requestPhases = new WeakMap<object, UsagePhase>();
+    let usagePhase: UsagePhase = "auto";
     let autoRequests = 0;
     let autoResponses = 0;
-    let inspectingMenu = false;
+    let menuOpenRequests = 0;
+    let contextSelectRequests = 0;
+
+    page.on("request", (request) => {
+      if (!isUsageUrl(request.url())) return;
+      requestPhases.set(request, usagePhase);
+      if (usagePhase === "auto") autoRequests += 1;
+      else if (usagePhase === "menu_open") menuOpenRequests += 1;
+      else contextSelectRequests += 1;
+    });
+    page.on("response", (response) => {
+      if (!isUsageUrl(response.url())) return;
+      if (requestPhases.get(response.request()) === "auto") autoResponses += 1;
+    });
 
     const contextShows = async (label: RegExp, viaKeyboard = false) => {
       await expect(form.locator('.message-tools [data-composer-picker="context"]')).toHaveCount(0);
-      inspectingMenu = true;
+      const beforeOpen = menuOpenRequests;
+      usagePhase = "menu_open";
       try {
-        await Promise.all([
-          page.waitForResponse((response) => isUsageUrl(response.url())),
-          viaKeyboard ? plusBtn.focus().then(() => page.keyboard.press("Enter")) : plusBtn.click(),
-        ]);
+        if (viaKeyboard) {
+          await plusBtn.focus();
+          await page.keyboard.press("Enter");
+        } else {
+          await plusBtn.click();
+        }
         const menu = page.getByRole("menu");
         await expect(menu).toBeVisible();
+        await expect(menu.getByRole("menuitem")).toHaveCount(2);
         await expect(
           menu.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }),
         ).toBeVisible();
@@ -95,20 +115,14 @@ if (ask === "FAIL") {
         await page.keyboard.press("Escape");
         await expect(menu).toBeHidden();
         await expect(plusBtn).toBeFocused();
+        expect(menuOpenRequests - beforeOpen).toBe(0);
       } finally {
-        inspectingMenu = false;
+        usagePhase = "auto";
       }
     };
 
     await contextShows(/^컨텍스트 —$/, true);
     await page.evaluate(() => document.body.setAttribute("data-same-document", "yes"));
-
-    page.on("request", (request) => {
-      if (!inspectingMenu && isUsageUrl(request.url())) autoRequests += 1;
-    });
-    page.on("response", (response) => {
-      if (!inspectingMenu && isUsageUrl(response.url())) autoResponses += 1;
-    });
     const refreshed = async (count: number) => {
       await expect.poll(() => autoRequests, { timeout: 20_000 }).toBe(count);
       await expect.poll(() => autoResponses, { timeout: 20_000 }).toBe(count);
@@ -166,16 +180,18 @@ if (ask === "FAIL") {
       countStatus: "exact",
     });
 
-    inspectingMenu = true;
+    const beforeMenuOpen = menuOpenRequests;
+    const beforeSelect = contextSelectRequests;
+    usagePhase = "menu_open";
     try {
-      await Promise.all([
-        page.waitForResponse((response) => isUsageUrl(response.url())),
-        plusBtn.click(),
-      ]);
+      await plusBtn.click();
       const menu = page.getByRole("menu");
       await expect(menu).toBeVisible();
       const contextItem = menu.locator('[data-composer-picker="context"]');
       await expect(contextItem).toHaveAttribute("aria-label", /^컨텍스트 2\.2K \//);
+      expect(menuOpenRequests - beforeMenuOpen).toBe(0);
+
+      usagePhase = "context_select";
       await contextItem.click();
       await expect(menu).toBeHidden();
       const dialog = page.getByRole("dialog", { name: /컨텍스트|Context/ });
@@ -192,9 +208,14 @@ if (ask === "FAIL") {
       );
       await page.keyboard.press("Escape");
       await expect(dialog).toBeHidden();
+      await expect(plusBtn).toBeFocused();
+      expect(contextSelectRequests - beforeSelect).toBeLessThanOrEqual(1);
     } finally {
-      inspectingMenu = false;
+      usagePhase = "auto";
     }
+    expect(menuOpenRequests).toBe(0);
+    expect(autoRequests).toBe(5);
+    expect(autoResponses).toBe(5);
   } finally {
     await server.stop();
   }

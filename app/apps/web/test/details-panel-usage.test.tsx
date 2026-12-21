@@ -371,13 +371,28 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
         />,
       );
       const trigger = await screen.findByRole("button", { name: "Input tools" });
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
       fireEvent.keyDown(trigger, { key: "Enter" });
       const menuItem = await screen.findByRole("menuitem", { name: /Context .*75%/ });
-      await waitFor(() => expect(menuItem.getAttribute("aria-label")).toContain("Previous usage"));
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(menuItem.getAttribute("aria-label")).not.toContain("Previous usage");
       fireEvent.click(menuItem);
       await screen.findByText("Showing the last reported context usage.");
       expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
-      expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(read).toHaveBeenCalledTimes(2);
+      const staleDialog = await screen.findByRole("dialog", { name: "Context" });
+      fireEvent.keyDown(staleDialog, { key: "Escape" });
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "Context" })).toBeNull();
+        expect(document.activeElement).toBe(trigger);
+      });
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      const staleMenuItem = await screen.findByRole("menuitem", { name: /Context .*75%/ });
+      expect(staleMenuItem.getAttribute("aria-label")).toContain("Previous usage");
+      expect(read).toHaveBeenCalledTimes(2);
+      fireEvent.click(staleMenuItem);
+      await screen.findByText("Showing the last reported context usage.");
+      expect(read).toHaveBeenCalledTimes(3);
       read.mockResolvedValue(
         SessionUsage.parse({
           ...initial,
@@ -401,9 +416,11 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
       await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
       await contextWindow("150K / 200K tokens · 75%");
       expect(screen.queryByText(/Showing the last reported context usage/)).toBeNull();
+      const callsBeforeRefreshMenu = read.mock.calls.length;
       fireEvent.keyDown(trigger, { key: "Enter" });
       const refreshedItem = await screen.findByRole("menuitem", { name: /Context .*75%/ });
       expect(refreshedItem.getAttribute("aria-label")).not.toContain("Previous usage");
+      expect(read.mock.calls.length).toBe(callsBeforeRefreshMenu);
     },
   );
 

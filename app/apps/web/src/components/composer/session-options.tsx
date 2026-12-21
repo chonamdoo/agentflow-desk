@@ -204,26 +204,30 @@ export function SessionOptions({
         }
         // The orchestrator and PMs can't be handed off: their provider is the role's setting.
         switchHint={roleChat ? roleSwitchHint(role) : undefined}
-        footer={(close) => (
-          <div className="flex w-full flex-col gap-(--s2u) px-(--s2u) py-(--s1u)">
-            <ContextWindow key={session.id} session={session} />
-            {roleChat && providers.length >= 2 && (
-              <div className="border-t border-border pt-(--s1_5u)">
-                <PickerFooterAction
-                  note={`${session.role === "orchestrator" ? "The orchestrator" : "Project managers"} can run on another provider.`}
-                  action="Change provider"
-                  onClick={() => {
-                    close();
-                    void navigate({
-                      to: "/settings/$section",
-                      params: { section: "providers" },
-                    });
-                  }}
-                />
-              </div>
-            )}
-          </div>
-        )}
+        footer={
+          roleChat
+            ? (close) => (
+                <div className="flex w-full flex-col gap-(--s2u) px-(--s2u) py-(--s1u)">
+                  <ContextWindow key={session.id} session={session} />
+                  {providers.length >= 2 && (
+                    <div className="border-t border-border pt-(--s1_5u)">
+                      <PickerFooterAction
+                        note={`${session.role === "orchestrator" ? "The orchestrator" : "Project managers"} can run on another provider.`}
+                        action="Change provider"
+                        onClick={() => {
+                          close();
+                          void navigate({
+                            to: "/settings/$section",
+                            params: { section: "providers" },
+                          });
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )
+            : undefined
+        }
         value={{
           provider: session.provider,
           accountId: session.accountId,

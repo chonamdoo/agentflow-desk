@@ -1,7 +1,10 @@
-.voice-composer {
+.voice-composer,
+.voice-toolbar {
   --voice-tick: calc(var(--s1u) - var(--border-hairline));
-  --voice-width: 810px;
   --voice-hit: 44px;
+}
+.voice-composer {
+  --voice-width: 810px;
   --voice-gap: 5px;
   --voice-icon: 21px;
   --voice-inset: var(--s2_5u);
@@ -122,9 +125,13 @@
   flex: 0 0 40px;
   color: var(--voice-sub);
 }
+.voice-toolbar {
+  min-height: var(--voice-hit);
+  height: auto;
+  gap: var(--s1_5u);
+}
 .voice-composer .voice-toolbar {
   height: 46px;
-  gap: var(--s1_5u);
 }
 .voice-composer .voice-toolbar button {
   min-width: var(--voice-hit);
@@ -204,7 +211,7 @@
   .voice-composer .message-body {
     margin: var(--s2_5u) var(--s1_5u);
   }
-  .voice-composer .voice-toolbar {
+  .voice-toolbar {
     gap: var(--s1u);
   }
   .voice-composer .composer-file {
@@ -266,7 +273,7 @@
   }
 }
 @container writing (width <= 380px) {
-  .voice-composer .voice-wave {
+  .voice-toolbar .voice-wave {
     margin-inline: var(--s1u);
   }
 }

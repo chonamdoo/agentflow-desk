@@ -3467,7 +3467,8 @@
   --mobile-nav-active-fg: var(--fg);
 }
 
-.voice-composer {
+.voice-composer,
+.voice-toolbar {
   --voice-fg: #17243e;
   --voice-sub: #586880;
   --voice-chip: #edf1f7;
@@ -3479,7 +3480,10 @@
   --op-voice-bar: 0.82;
 }
 
-.dark .voice-composer {
+.dark .voice-composer,
+.dark .voice-toolbar,
+[data-theme="dark"] .voice-composer,
+[data-theme="dark"] .voice-toolbar {
   --voice-fg: #f2f5fb;
   --voice-sub: #adbad1;
   --voice-chip: #343b4a;
@@ -3662,6 +3666,10 @@
     gap: var(--s1u);
     flex-wrap: wrap;
     min-width: 0;
+  }
+
+  .message-tools:has(.message-voice:not(:empty)) {
+    min-height: var(--sz-control-lg);
   }
 
   .message-send {

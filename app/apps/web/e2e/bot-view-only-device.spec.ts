@@ -151,34 +151,20 @@ async function openSettings(page: Page) {
 async function expectLockedAttachmentControl(page: Page, trigger: Locator, fileInput: Locator) {
   await expect(fileInput).toBeDisabled();
   await expect(trigger).toBeVisible();
-  const hasMenu = (await trigger.getAttribute("aria-haspopup")) === "menu";
+  await expect(trigger).toHaveAttribute("aria-haspopup", "menu");
+  await expect(trigger).toHaveAttribute("aria-label", /^(입력 도구|Input tools)$/);
   let fileChooserOpened = false;
   const onFileChooser = () => {
     fileChooserOpened = true;
   };
   page.on("filechooser", onFileChooser);
   try {
-    if (!hasMenu) {
-      await expect(trigger).toBeDisabled();
-      await expect(trigger).not.toHaveAttribute("aria-haspopup", "menu");
-      const box = await trigger.boundingBox();
-      expect(box).not.toBeNull();
-      if (!box) throw new Error("Missing attachment button bounds");
-      expect(box.width).toBeGreaterThan(0);
-      expect(box.height).toBeGreaterThan(0);
-      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-      await expect(trigger).not.toBeFocused();
-      await expect(page.getByRole("menu")).toHaveCount(0);
-      expect(fileChooserOpened).toBe(false);
-      return;
-    }
-
     await expect(trigger).toBeEnabled();
-    await expect(trigger).toHaveAttribute("aria-haspopup", "menu");
-    await expect(trigger).toHaveAttribute("aria-label", /^(입력 도구|Input tools)$/);
     await trigger.click();
     const menu = page.getByRole("menu");
     await expect(menu).toBeVisible();
+    await expect(menu.getByRole("menuitem")).toHaveCount(2);
+    await expect(menu.locator('[role="separator"]')).toHaveCount(1);
 
     const attachItem = menu.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ });
     await expect(attachItem).toBeVisible();
@@ -213,6 +199,7 @@ async function expectLockedAttachmentControl(page: Page, trigger: Locator, fileI
     await expect(contextDialog.getByTestId("context-window-reading")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(contextDialog).toBeHidden();
+    await expect(trigger).toBeFocused();
     expect(fileChooserOpened).toBe(false);
   } finally {
     page.off("filechooser", onFileChooser);
@@ -479,12 +466,42 @@ test("a refused group message keeps the draft and locks the group composer", asy
     const { api } = setupResult;
     const { roomId } = await api("POST", "/bots/rooms", { title: "Room", memberBotIds: ["idle"] });
     const messages = `POST /api/bots/rooms/${roomId}/messages`;
+    const roomUsageSessionId = `room:${roomId}`;
     const device = await openDevice(browser, request, setupResult, "mobile:readonly");
     const { page, sent, writes } = device;
     await device.open("idle");
+    const roomUsageReady = page.waitForResponse((response) => {
+      if (response.request().method() !== "GET" || !response.ok()) return false;
+      const pathname = new URL(response.url()).pathname;
+      return (
+        pathname === `/api/usage/sessions/${roomUsageSessionId}` ||
+        pathname === `/api/usage/sessions/${encodeURIComponent(roomUsageSessionId)}`
+      );
+    });
     await page.goto(`${new URL(page.url()).origin}/bots?room=${encodeURIComponent(roomId)}`);
+    await (await roomUsageReady).finished();
     const input = page.getByTestId("room-composer-input");
     const submit = page.getByTestId("room-composer-submit-btn");
+    const roomAttach = page.getByTestId("room-attach-btn");
+    await expect(roomAttach).toBeVisible();
+    await expect(roomAttach).toBeEnabled();
+    await expect(roomAttach).toHaveAttribute("aria-haspopup", "menu");
+    await expect(roomAttach).toHaveAttribute("aria-label", /^(입력 도구|Input tools)$/);
+    await roomAttach.click();
+    const initialMenu = page.getByRole("menu");
+    await expect(initialMenu).toBeVisible();
+    await expect(initialMenu.getByRole("menuitem")).toHaveCount(2);
+    await expect(
+      initialMenu.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }),
+    ).toBeEnabled();
+    const initialContext = initialMenu.locator('[data-composer-picker="context"]');
+    await expect(initialContext).toHaveCount(1);
+    await expect(initialContext).toBeVisible();
+    await expect(initialContext).toBeEnabled();
+    await expect(initialMenu.locator('[role="separator"]')).toHaveCount(1);
+    await page.keyboard.press("Escape");
+    await expect(initialMenu).toBeHidden();
+    await expect(roomAttach).toBeFocused();
     await input.fill("room draft");
     sent.length = 0;
     writes.length = 0;
@@ -495,11 +512,7 @@ test("a refused group message keeps the draft and locks the group composer", asy
     for (const control of [input, submit]) {
       await expect(control).toBeDisabled();
     }
-    await expectLockedAttachmentControl(
-      page,
-      page.getByTestId("room-attach-btn"),
-      page.getByTestId("room-file-input"),
-    );
+    await expectLockedAttachmentControl(page, roomAttach, page.getByTestId("room-file-input"));
     await submit.click({ force: true });
     await input.press("Enter", { timeout: 1_000 }).catch(() => undefined);
     await expect(page.locator("body")).not.toContainText(RAW_REFUSAL);

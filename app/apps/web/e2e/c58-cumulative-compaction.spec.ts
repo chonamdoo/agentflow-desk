@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import {
-  assertDirectPlusAttachPreserved,
   assertNoStandaloneComposerContextBetweenModelAndMic,
-  openComposerContextEntry,
+  assertStablePlusInputToolsMenu,
+  openPlusContextDialog,
 } from "./support/composer-context-check";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -719,9 +719,11 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     });
     const desktopComposer = page.locator(".message-box").first();
     await assertNoStandaloneComposerContextBetweenModelAndMic(desktopComposer, "c58-desktop-1280");
-    await assertDirectPlusAttachPreserved(desktopComposer, "c58-desktop-1280");
-    const desktopComposerContext = await openComposerContextEntry(page, desktopComposer);
-    expect(desktopComposerContext.source).toBe("model_menu");
+    await assertStablePlusInputToolsMenu(desktopComposer, "c58-desktop-1280");
+    const desktopComposerContext = await openPlusContextDialog(page, desktopComposer, {
+      label: "c58-desktop-1280",
+    });
+    expect(desktopComposerContext.source).toBe("plus_extras");
     await expect(
       desktopComposerContext.surface.getByTestId("context-window-reading"),
     ).toBeVisible();
@@ -731,6 +733,12 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await expect(
       desktopComposerContext.surface.getByTestId("session-compaction-controls"),
     ).toBeVisible();
+    const desktopDialogMeasure = await measureControls(page, "session-compaction-controls");
+    expect(desktopDialogMeasure, "composer context dialog 1280x800").not.toBeNull();
+    expect(desktopDialogMeasure?.overflowX).toBe(0);
+    expect(desktopDialogMeasure?.overlap).toBe(false);
+    expect(desktopDialogMeasure?.clipped).toBe(false);
+    expect(desktopDialogMeasure?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
     await desktopComposerContext.close();
     await openDetailsTab(page, false);
     await expect(page.getByTestId("context-compaction-policy")).toBeVisible();
@@ -776,10 +784,12 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     });
     const touchComposer = touchMeasurePage.locator(".message-box").first();
     await assertNoStandaloneComposerContextBetweenModelAndMic(touchComposer, "c58-narrow-390");
-    const touchComposerContext = await openComposerContextEntry(touchMeasurePage, touchComposer, {
+    await assertStablePlusInputToolsMenu(touchComposer, "c58-narrow-390");
+    const touchComposerContext = await openPlusContextDialog(touchMeasurePage, touchComposer, {
       isTouch: true,
+      label: "c58-narrow-390",
     });
-    expect(touchComposerContext.source).toBe("model_menu");
+    expect(touchComposerContext.source).toBe("plus_extras");
     await expect(touchComposerContext.surface.getByTestId("context-window-reading")).toBeVisible();
     await expect(
       touchComposerContext.surface.getByTestId("context-compaction-policy"),
@@ -787,6 +797,15 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await expect(
       touchComposerContext.surface.getByTestId("session-compaction-controls"),
     ).toBeVisible();
+    const touchDialogMeasure = await measureControls(
+      touchMeasurePage,
+      "session-compaction-controls",
+    );
+    expect(touchDialogMeasure, "composer context dialog 390x844").not.toBeNull();
+    expect(touchDialogMeasure?.overflowX).toBe(0);
+    expect(touchDialogMeasure?.overlap).toBe(false);
+    expect(touchDialogMeasure?.clipped).toBe(false);
+    expect(touchDialogMeasure?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
     await touchComposerContext.close();
     await openDetailsTab(touchMeasurePage, true);
     await expect(touchMeasurePage.getByTestId("session-compaction-controls")).toBeVisible();
@@ -954,15 +973,16 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       restartedDesktopComposer,
       "c58-desktop-1280-after-restart",
     );
-    await assertDirectPlusAttachPreserved(
+    await assertStablePlusInputToolsMenu(
       restartedDesktopComposer,
       "c58-desktop-1280-after-restart",
     );
-    const restartedDesktopComposerContext = await openComposerContextEntry(
+    const restartedDesktopComposerContext = await openPlusContextDialog(
       page,
       restartedDesktopComposer,
+      { label: "c58-desktop-1280-after-restart" },
     );
-    expect(restartedDesktopComposerContext.source).toBe("model_menu");
+    expect(restartedDesktopComposerContext.source).toBe("plus_extras");
     await expect(
       restartedDesktopComposerContext.surface.getByTestId("context-window-reading"),
     ).toBeVisible();

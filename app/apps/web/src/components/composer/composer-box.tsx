@@ -38,6 +38,7 @@ import {
   toInputAttachments,
 } from "./attachments";
 import { ComposerFrame, ComposerToolbar, ComposerToolsMenu } from "./composer-frame";
+import { ComposerContextToolsButton } from "./context-window";
 import { DictationToolbar } from "./dictation-strip";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
@@ -90,6 +91,7 @@ export function ComposerBox({
   aboveBox,
   pinnedBanner,
   hasOverflow = false,
+  contextSession,
   options,
   actions,
   footer,
@@ -113,6 +115,7 @@ export function ComposerBox({
   aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   hasOverflow?: boolean;
+  contextSession?: Session;
   options?: ReactNode;
   actions?: ReactNode;
   footer?: ReactNode;
@@ -434,17 +437,32 @@ export function ComposerBox({
                 void attach(picked);
               }}
             />
-            <ComposerToolsMenu
-              onAttach={() => fileInput.current?.click()}
-              overflow={
-                hasOverflow && narrow
-                  ? {
-                      expanded: more,
-                      onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),
-                    }
-                  : undefined
-              }
-            />
+            {contextSession ? (
+              <ComposerContextToolsButton
+                source={{ session: contextSession }}
+                onAttach={() => fileInput.current?.click()}
+                overflow={
+                  hasOverflow && narrow
+                    ? {
+                        expanded: more,
+                        onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),
+                      }
+                    : undefined
+                }
+              />
+            ) : (
+              <ComposerToolsMenu
+                onAttach={() => fileInput.current?.click()}
+                overflow={
+                  hasOverflow && narrow
+                    ? {
+                        expanded: more,
+                        onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),
+                      }
+                    : undefined
+                }
+              />
+            )}
             {options}
             <div className="message-send">
               {actions && <div className="message-actions">{actions}</div>}

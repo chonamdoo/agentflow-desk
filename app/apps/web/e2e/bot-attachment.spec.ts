@@ -141,6 +141,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.keyboard.press("Enter");
         const menu = page.getByRole("menu");
         await expect(menu).toBeVisible();
+        await expect(menu.getByRole("menuitem")).toHaveCount(2);
         await expect(
           menu.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }),
         ).toBeVisible();
@@ -158,6 +159,7 @@ for (const theme of ["light", "dark"] as const) {
         await expect(contextDialog.getByTestId("context-window-reading")).toBeVisible();
         await page.keyboard.press("Escape");
         await expect(contextDialog).toBeHidden();
+        await expect(add).toBeFocused();
       }
       await add.click();
       const menu = page.getByRole("menu");
@@ -237,6 +239,7 @@ for (const theme of ["light", "dark"] as const) {
             await expect(contextDialog.getByTestId("context-window-reading")).toBeVisible();
             await page.keyboard.press("Escape");
             await expect(contextDialog).toBeHidden();
+            await expect(add).toBeFocused();
             expect(fileChooserOpened).toBe(false);
             await form.evaluate((el) => (el as HTMLFormElement).requestSubmit());
           } finally {
@@ -269,6 +272,7 @@ for (const theme of ["light", "dark"] as const) {
       await expect(reopenedAttachItem).not.toHaveAttribute("aria-disabled", "true");
       await page.keyboard.press("Escape");
       await expect(menu).toBeHidden();
+      await expect(add).toBeFocused();
       await expect.poll(() => ids.length).toBe(3);
       expect(ids[0]).toBeTruthy();
       expect(new Set(ids).size).toBe(1);

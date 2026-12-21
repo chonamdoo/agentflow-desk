@@ -362,6 +362,7 @@ export function ComposerContextToolsButton({
   return (
     <ComposerToolsMenu
       data-testid={testId}
+      alwaysMenu
       disabled={disabled}
       onAttach={onAttach}
       overflow={overflow}

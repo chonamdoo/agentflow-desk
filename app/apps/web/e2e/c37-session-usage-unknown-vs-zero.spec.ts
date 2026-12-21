@@ -3,9 +3,9 @@ import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, type TestInfo, test } from "@playwright/test";
 import {
-  assertDirectPlusAttachPreserved,
   assertNoStandaloneComposerContextBetweenModelAndMic,
-  openComposerContextEntry,
+  assertStablePlusInputToolsMenu,
+  openPlusContextDialog,
 } from "./support/composer-context-check";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -450,9 +450,11 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       });
       const unknownComposer = page.locator(".message-box").first();
       await assertNoStandaloneComposerContextBetweenModelAndMic(unknownComposer, "c37-unknown");
-      await assertDirectPlusAttachPreserved(unknownComposer, "c37-unknown");
-      const unknownComposerContext = await openComposerContextEntry(page, unknownComposer);
-      expect(unknownComposerContext.source).toBe("model_menu");
+      await assertStablePlusInputToolsMenu(unknownComposer, "c37-unknown");
+      const unknownComposerContext = await openPlusContextDialog(page, unknownComposer, {
+        label: "c37-unknown",
+      });
+      expect(unknownComposerContext.source).toBe("plus_extras");
       const unknownComposerReading =
         unknownComposerContext.surface.getByTestId("context-window-reading");
       await expect(unknownComposerReading).toHaveText("— / 200K tokens");
@@ -470,9 +472,11 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       });
       const zeroComposer = page.locator(".message-box").first();
       await assertNoStandaloneComposerContextBetweenModelAndMic(zeroComposer, "c37-zero");
-      await assertDirectPlusAttachPreserved(zeroComposer, "c37-zero");
-      const zeroComposerContext = await openComposerContextEntry(page, zeroComposer);
-      expect(zeroComposerContext.source).toBe("model_menu");
+      await assertStablePlusInputToolsMenu(zeroComposer, "c37-zero");
+      const zeroComposerContext = await openPlusContextDialog(page, zeroComposer, {
+        label: "c37-zero",
+      });
+      expect(zeroComposerContext.source).toBe("plus_extras");
       const zeroComposerReading = zeroComposerContext.surface.getByTestId("context-window-reading");
       await expect(zeroComposerReading).toHaveText("0 / 200K tokens · 0%");
       await expect(zeroComposerReading).toHaveAttribute("data-usage-status", "observed");
@@ -492,9 +496,11 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       const positiveExpected = `${formatCompactTokens(positiveUsed)} / 200K tokens · ${positivePct}%`;
       const positiveComposer = page.locator(".message-box").first();
       await assertNoStandaloneComposerContextBetweenModelAndMic(positiveComposer, "c37-positive");
-      await assertDirectPlusAttachPreserved(positiveComposer, "c37-positive");
-      const positiveComposerContext = await openComposerContextEntry(page, positiveComposer);
-      expect(positiveComposerContext.source).toBe("model_menu");
+      await assertStablePlusInputToolsMenu(positiveComposer, "c37-positive");
+      const positiveComposerContext = await openPlusContextDialog(page, positiveComposer, {
+        label: "c37-positive",
+      });
+      expect(positiveComposerContext.source).toBe("plus_extras");
       const positiveComposerReading =
         positiveComposerContext.surface.getByTestId("context-window-reading");
       await expect(positiveComposerReading).toHaveText(positiveExpected);

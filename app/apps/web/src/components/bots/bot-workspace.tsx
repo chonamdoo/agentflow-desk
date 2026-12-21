@@ -4848,20 +4848,24 @@ export function BotWorkspace({
                         className="justify-between"
                       >
                         {ambientQueryClient && !promptLocked ? (
-                          <ComposerContextToolsButton
-                            key={`${activeBot.botId}:${authEpoch}`}
-                            data-testid="bot-attach-btn"
-                            disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
-                            onAttach={() => botFileInputRef.current?.click()}
-                            source={{
-                              usageSessionId: `bot:${activeBot.botId}`,
-                              conversationId: activeBotConversationId ?? `conv-${activeBot.botId}`,
-                              refreshKey: lastFinishedAnswerId ?? "",
-                            }}
-                          />
+                          !voice.active ? (
+                            <ComposerContextToolsButton
+                              key={`${activeBot.botId}:${authEpoch}`}
+                              data-testid="bot-attach-btn"
+                              disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
+                              onAttach={() => botFileInputRef.current?.click()}
+                              source={{
+                                usageSessionId: `bot:${activeBot.botId}`,
+                                conversationId:
+                                  activeBotConversationId ?? `conv-${activeBot.botId}`,
+                                refreshKey: lastFinishedAnswerId ?? "",
+                              }}
+                            />
+                          ) : null
                         ) : (
                           <ComposerToolsMenu
                             data-testid="bot-attach-btn"
+                            alwaysMenu
                             disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
                             onAttach={() => botFileInputRef.current?.click()}
                           />
@@ -5745,6 +5749,10 @@ export function BotWorkspace({
                           if ((roomPromptRefMap.current[draftKey] ?? "") !== previous) return false;
                           roomPromptRevision.current += 1;
                           roomOutbox.dismissRecoveryNotice(draftKey);
+                          roomPromptRefMap.current = {
+                            ...roomPromptRefMap.current,
+                            [draftKey]: text,
+                          };
                           setRoomPromptByRoomId((prev) => {
                             if ((prev[draftKey] ?? "") !== previous) return prev;
                             const next = { ...prev, [draftKey]: text };
@@ -5953,19 +5961,22 @@ export function BotWorkspace({
                               className="@container"
                             >
                               {ambientQueryClient && !promptLocked ? (
-                                <ComposerContextToolsButton
-                                  key={`${activeRoom.roomId}:${authEpoch}`}
-                                  data-testid="room-attach-btn"
-                                  disabled={draftLocked}
-                                  onAttach={() => roomFileInputRef.current?.click()}
-                                  source={{
-                                    usageSessionId: `room:${activeRoom.roomId}`,
-                                    refreshKey: `${activeRoom.turnSeq}:${phase}:${baseRoomMessages.at(-1)?.messageId}`,
-                                  }}
-                                />
+                                !voice.active ? (
+                                  <ComposerContextToolsButton
+                                    key={`${activeRoom.roomId}:${authEpoch}`}
+                                    data-testid="room-attach-btn"
+                                    disabled={draftLocked}
+                                    onAttach={() => roomFileInputRef.current?.click()}
+                                    source={{
+                                      usageSessionId: `room:${activeRoom.roomId}`,
+                                      refreshKey: `${activeRoom.turnSeq}:${phase}:${baseRoomMessages.at(-1)?.messageId}`,
+                                    }}
+                                  />
+                                ) : null
                               ) : (
                                 <ComposerToolsMenu
                                   data-testid="room-attach-btn"
+                                  alwaysMenu
                                   disabled={draftLocked}
                                   onAttach={() => roomFileInputRef.current?.click()}
                                 />

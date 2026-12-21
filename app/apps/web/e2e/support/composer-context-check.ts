@@ -11,6 +11,7 @@ export type OpenedComposerContext = {
 
 const CONTEXT_NAME = /컨텍스트|대화 문맥|Context/i;
 const ATTACH_NAME = /^(파일 첨부|Attach files)$/;
+const INPUT_TOOLS_NAME = /^(입력 도구|Input tools)$/;
 
 export async function assertNoStandaloneComposerContextBetweenModelAndMic(
   composer: Locator,
@@ -112,16 +113,37 @@ export async function assertDirectPlusAttachPreserved(
   await expect(plusTrigger, `${label}: direct + attach button should be visible`).toBeVisible();
   await expect(
     plusTrigger,
-    `${label}: wide session + button should preserve direct attach aria-label`,
+    `${label}: direct + button should preserve attach aria-label`,
   ).toHaveAttribute("aria-label", ATTACH_NAME);
   await expect(
     plusTrigger,
-    `${label}: wide session + button should stay a direct attach trigger`,
+    `${label}: direct + button should stay a direct attach trigger`,
   ).not.toHaveAttribute("aria-haspopup", /.+/);
   await expect(
     plusTrigger,
-    `${label}: wide session + button should not expose aria-expanded`,
+    `${label}: direct + button should not expose aria-expanded`,
   ).not.toHaveAttribute("aria-expanded", /.+/);
+}
+
+export async function assertStablePlusInputToolsMenu(
+  composer: Locator,
+  label: string,
+): Promise<void> {
+  const tools = composer.locator(".message-tools").first();
+  const plusTrigger = tools.locator("button.message-attach").first();
+  await expect(plusTrigger, `${label}: + Input tools button should be visible`).toBeVisible();
+  await expect(
+    plusTrigger,
+    `${label}: + trigger should expose Input tools aria-label`,
+  ).toHaveAttribute("aria-label", INPUT_TOOLS_NAME);
+  await expect(
+    plusTrigger,
+    `${label}: + trigger should expose aria-haspopup="menu"`,
+  ).toHaveAttribute("aria-haspopup", "menu");
+  await expect(
+    plusTrigger,
+    `${label}: closed + trigger should expose aria-expanded="false"`,
+  ).toHaveAttribute("aria-expanded", "false");
 }
 
 export async function assertNoStandaloneBotComposerContext(
@@ -174,88 +196,127 @@ async function activateControl(locator: Locator, isTouch: boolean): Promise<void
   await locator.click();
 }
 
-export async function openComposerContextEntry(
+export async function openPlusContextDialog(
   page: Page,
   composer: Locator,
-  options?: { isTouch?: boolean },
+  options?: { isTouch?: boolean; label?: string },
 ): Promise<OpenedComposerContext> {
   const isTouch = options?.isTouch ?? false;
+  const label = options?.label ?? "plus-context";
   const tools = composer.locator(".message-tools").first();
   const plusTrigger = tools.locator("button.message-attach").first();
-  const overlaySelector = '[role="menu"], [role="dialog"]:not([data-testid="right-sheet"])';
+  await assertStablePlusInputToolsMenu(composer, label);
 
-  if ((await plusTrigger.count()) > 0 && (await plusTrigger.isVisible())) {
-    const hasPopup = await plusTrigger.getAttribute("aria-haspopup");
-    const expanded = await plusTrigger.getAttribute("aria-expanded");
-    if (hasPopup !== null || expanded !== null) {
-      await activateControl(plusTrigger, isTouch);
-      const surface = page.locator(overlaySelector).last();
-      if (await surface.isVisible({ timeout: 3_000 }).catch(() => false)) {
-        const hasAttachAction =
-          (await surface.getByRole("menuitem", { name: ATTACH_NAME }).count()) > 0 ||
-          (await surface.getByRole("button", { name: ATTACH_NAME }).count()) > 0;
-        const inlineReading = surface.getByTestId("context-window-reading").first();
-        if (await inlineReading.isVisible().catch(() => false)) {
-          return {
-            source: "plus_extras",
-            surface,
-            hasAttachAction,
-            close: async () => {
-              await page.keyboard.press("Escape");
-              await expect(surface).toBeHidden();
-            },
-          };
-        }
-        const contextAction = surface
-          .locator('[role="menuitem"], button')
-          .filter({ hasText: CONTEXT_NAME })
-          .first();
-        if (await contextAction.isVisible().catch(() => false)) {
-          await activateControl(contextAction, isTouch);
-          const contextSurface = page
-            .locator(overlaySelector)
-            .filter({ has: page.getByTestId("context-window-reading") })
-            .last();
-          await expect(contextSurface).toBeVisible({ timeout: 5_000 });
-          return {
-            source: "plus_extras",
-            surface: contextSurface,
-            hasAttachAction,
-            close: async () => {
-              await page.keyboard.press("Escape");
-              await expect(contextSurface).toBeHidden();
-            },
-          };
-        }
-        await page.keyboard.press("Escape");
-        await expect(surface).toBeHidden();
-      }
-    }
-  }
+  await activateControl(plusTrigger, isTouch);
+  const menu = page.getByRole("menu").last();
+  await expect(menu, `${label}: + Input tools menu should open`).toBeVisible({ timeout: 5_000 });
+  await expect(menu, `${label}: + Input tools menu should stay in viewport`).toBeInViewport({
+    ratio: 1,
+  });
+  const attachItem = menu.getByRole("menuitem", { name: ATTACH_NAME });
+  await expect(attachItem, `${label}: + menu should include attach item`).toBeVisible();
+  const contextItem = menu.locator('[data-composer-picker="context"]');
+  await expect(contextItem, `${label}: + menu should include context item`).toHaveCount(1);
+  await expect(contextItem, `${label}: + menu context item should be visible`).toBeVisible();
 
-  const modelTrigger = tools.locator('button[data-composer-picker="model"]').first();
-  if ((await modelTrigger.count()) > 0 && (await modelTrigger.isVisible())) {
-    await activateControl(modelTrigger, isTouch);
-    const modelPicker = page.getByTestId("model-picker");
-    if (await modelPicker.isVisible({ timeout: 3_000 }).catch(() => false)) {
-      const modelReading = modelPicker.getByTestId("context-window-reading").first();
-      if (await modelReading.isVisible().catch(() => false)) {
-        return {
-          source: "model_menu",
-          surface: modelPicker,
-          hasAttachAction: false,
-          close: async () => {
-            await page.keyboard.press("Escape");
-            await expect(modelPicker).toBeHidden();
-          },
-        };
-      }
+  await activateControl(contextItem, isTouch);
+  await expect(menu, `${label}: + menu should close after selecting context`).toBeHidden();
+  const contextDialog = page.getByRole("dialog", { name: CONTEXT_NAME }).last();
+  await expect(contextDialog, `${label}: context dialog should open`).toBeVisible({
+    timeout: 5_000,
+  });
+  await expect(contextDialog, `${label}: context dialog should stay in viewport`).toBeInViewport({
+    ratio: 1,
+  });
+  await expect(
+    contextDialog.getByTestId("context-window-reading"),
+    `${label}: context dialog should show reading`,
+  ).toBeVisible();
+
+  return {
+    source: "plus_extras",
+    surface: contextDialog,
+    hasAttachAction: true,
+    close: async () => {
       await page.keyboard.press("Escape");
-      await expect(modelPicker).toBeHidden();
-    }
-  }
+      await expect(contextDialog, `${label}: context dialog should close on Escape`).toBeHidden();
+      await expect(
+        plusTrigger,
+        `${label}: Escape from context dialog should restore focus to +`,
+      ).toBeFocused();
+    },
+  };
+}
 
-  throw new Error(
-    "Context usage entry point was not found in composer + extras menu or model menu",
-  );
+export async function openModelMenuContext(
+  page: Page,
+  composer: Locator,
+  options?: { isTouch?: boolean; label?: string },
+): Promise<OpenedComposerContext> {
+  const isTouch = options?.isTouch ?? false;
+  const label = options?.label ?? "model-menu-context";
+  const tools = composer.locator(".message-tools").first();
+  const modelTrigger = tools.locator('button[data-composer-picker="model"]').first();
+  await expect(modelTrigger, `${label}: model picker trigger should be visible`).toBeVisible();
+
+  await activateControl(modelTrigger, isTouch);
+  const modelPicker = page.getByTestId("model-picker");
+  await expect(modelPicker, `${label}: model picker should open`).toBeVisible({ timeout: 5_000 });
+  await expect(modelPicker, `${label}: model picker should stay in viewport`).toBeInViewport({
+    ratio: 1,
+  });
+  await expect(
+    modelPicker.locator('[data-composer-picker="context"]'),
+    `${label}: model picker should not render duplicate context trigger`,
+  ).toHaveCount(0);
+  const modelReading = modelPicker.getByTestId("context-window-reading").first();
+  await modelReading.scrollIntoViewIfNeeded();
+  await expect(
+    modelReading,
+    `${label}: model picker footer should show context reading`,
+  ).toBeVisible();
+
+  return {
+    source: "model_menu",
+    surface: modelPicker,
+    hasAttachAction: false,
+    close: async () => {
+      await page.keyboard.press("Escape");
+      await expect(modelPicker, `${label}: model picker should close on Escape`).toBeHidden();
+      await expect(
+        modelTrigger,
+        `${label}: Escape from role model picker should restore focus to model button`,
+      ).toBeFocused();
+    },
+  };
+}
+
+export async function assertModelMenuHasNoContext(
+  page: Page,
+  composer: Locator,
+  options?: { isTouch?: boolean; label?: string },
+): Promise<void> {
+  const isTouch = options?.isTouch ?? false;
+  const label = options?.label ?? "model-menu-no-context";
+  const tools = composer.locator(".message-tools").first();
+  const modelTrigger = tools.locator('button[data-composer-picker="model"]').first();
+  await expect(modelTrigger, `${label}: model picker trigger should be visible`).toBeVisible();
+
+  await activateControl(modelTrigger, isTouch);
+  const modelPicker = page.getByTestId("model-picker");
+  await expect(modelPicker, `${label}: model picker should open`).toBeVisible({ timeout: 5_000 });
+  await expect(
+    modelPicker.getByTestId("context-window-reading"),
+    `${label}: model picker must not render context reading`,
+  ).toHaveCount(0);
+  await expect(
+    modelPicker.locator('[data-composer-picker="context"]'),
+    `${label}: model picker must not render context item`,
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(modelPicker, `${label}: model picker should close on Escape`).toBeHidden();
+  await expect(
+    modelTrigger,
+    `${label}: Escape from model picker should restore focus to model button`,
+  ).toBeFocused();
 }

@@ -99,8 +99,11 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       await page.keyboard.type("@");
       await page.getByRole("listbox").getByRole("option").filter({ hasText: file }).first().click();
       await expect(targetTextarea).toHaveValue(`@${file} `);
+      await expect(targetTextarea).toBeFocused();
       await page.keyboard.type(suffix, { delay: 0 });
       await expect(targetTextarea).toHaveValue(`@${file} ${suffix}`);
+      await expect(page.locator('[role="menu"]')).toHaveCount(0);
+      await expect(targetTextarea).toBeFocused();
     };
     const persistedInputs = async (sessionId: string) => {
       const detail = await page.request.get(`${server.url}/api/sessions/${sessionId}`, { headers });

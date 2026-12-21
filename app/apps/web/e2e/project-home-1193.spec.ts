@@ -129,6 +129,7 @@ async function openConversation(page: Page, url: string, sessionId: string) {
   await expect(panel.getByRole("button")).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(panel).toBeHidden();
+  await expect(toolsTrigger).toBeFocused();
 }
 
 async function expectRoomControls(page: Page) {

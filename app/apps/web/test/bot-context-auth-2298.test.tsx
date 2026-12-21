@@ -7,6 +7,7 @@ import {
   type BotRosterItem,
   BotWorkspace,
 } from "@/components/bots/bot-workspace";
+import * as channelsApi from "@/components/channels/channels-api";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
 import { useBotDraftStore } from "@/stores/bot-drafts";
@@ -15,6 +16,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const ATTACH_NAME = /^(파일 첨부|Attach files)$/;
+const INPUT_TOOLS_NAME = /^(입력 도구|Input tools)$/;
 const CONTEXT_NAME = /컨텍스트|대화 문맥|Context/i;
 
 type WorkspaceProps = ComponentProps<typeof BotWorkspace>;
@@ -119,7 +121,13 @@ function makeDeskUsage(sessionId: string, usedPercent = 60) {
 }
 
 function mockDeskUsage(sessionId: string, usedPercent = 60) {
-  vi.spyOn(mockUsageApi, "session").mockResolvedValue(makeDeskUsage(sessionId, usedPercent));
+  return vi.spyOn(mockUsageApi, "session").mockResolvedValue(makeDeskUsage(sessionId, usedPercent));
+}
+
+function mockDeskUsageWithoutContext(sessionId: string) {
+  return vi
+    .spyOn(mockUsageApi, "session")
+    .mockResolvedValue({ ...makeDeskUsage(sessionId), contextUsage: undefined });
 }
 
 function buildWorkspaceProps(
@@ -143,6 +151,7 @@ function buildWorkspaceProps(
 }
 
 function renderWorkspace(mode: "bot" | "room", overrides: Partial<WorkspaceProps> = {}) {
+  stubUnrelatedChannelReads();
   return renderWithClient(
     <BotWorkspace {...buildWorkspaceProps(mode, overrides)} />,
     createMockClient(),
@@ -223,12 +232,14 @@ async function waitForMenuTrigger(testId: string): Promise<HTMLButtonElement> {
     expect(button.isConnected).toBe(true);
     expect(button.disabled).toBe(false);
     expect(button.getAttribute("aria-haspopup")).toBe("menu");
+    expect(button.getAttribute("aria-label")).toMatch(INPUT_TOOLS_NAME);
     return button;
   });
 }
 
 async function openToolsMenu(testId: string): Promise<HTMLElement> {
   const trigger = await waitForMenuTrigger(testId);
+  trigger.focus();
   fireEvent.keyDown(trigger, { key: "Enter" });
   return waitFor(() => {
     const menu = document.querySelector('[role="menu"]');
@@ -240,10 +251,10 @@ async function openToolsMenu(testId: string): Promise<HTMLElement> {
 }
 
 function findContextMenuItem(menu: HTMLElement): HTMLElement {
-  const item = Array.from(menu.querySelectorAll('[role="menuitem"], button')).find((node) =>
-    CONTEXT_NAME.test(node.textContent ?? ""),
-  );
-  if (!item) throw new Error("context menu item not found");
+  const item = menu.querySelector('[role="menuitem"][data-composer-picker="context"]');
+  if (!item || !CONTEXT_NAME.test(item.textContent ?? "")) {
+    throw new Error("context menu item not found");
+  }
   return item as HTMLElement;
 }
 
@@ -272,6 +283,8 @@ async function expectContextOverlaysClosed() {
 function expectLockedTriggerBlocksMenu(testId: string) {
   const trigger = screen.getByTestId(testId) as HTMLButtonElement;
   expect(trigger.disabled).toBe(true);
+  expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+  expect(trigger.getAttribute("aria-label")).toMatch(INPUT_TOOLS_NAME);
   fireEvent.keyDown(trigger, { key: "Enter" });
   fireEvent.click(trigger);
   expect(document.querySelector('[role="menu"]')).toBeNull();
@@ -293,9 +306,11 @@ async function expectViewOnlyComposerGuards(config: {
   const fileClickSpy = vi.spyOn(fileInput, "click");
 
   const menu = await openToolsMenu(config.attachBtnTestId);
+  const trigger = screen.getByTestId(config.attachBtnTestId) as HTMLButtonElement;
   const attachItem = within(menu).getByRole("menuitem", { name: ATTACH_NAME });
   expect(attachItem.getAttribute("aria-disabled")).toBe("true");
   fireEvent.click(attachItem);
+  expect(document.querySelector('[role="menu"]')).toBeTruthy();
   expect(fileClickSpy).not.toHaveBeenCalled();
   expect(fileInput.disabled).toBe(true);
 
@@ -310,6 +325,10 @@ async function expectViewOnlyComposerGuards(config: {
     expect(screen.getByTestId("context-compaction-policy")).toBeTruthy();
   }
   fireEvent.keyDown(reading, { key: "Escape" });
+  await expectContextOverlaysClosed();
+  await waitFor(() => {
+    expect(document.activeElement).toBe(trigger);
+  });
 
   const promptInput = screen.getByTestId(config.promptInputTestId) as HTMLTextAreaElement;
   expect(promptInput.disabled).toBe(true);
@@ -340,8 +359,18 @@ function resetAuthState() {
   useBotDraftStore.getState().purgeAll();
 }
 
+function stubUnrelatedChannelReads() {
+  vi.spyOn(channelsApi, "fetchBotChannelBindings").mockResolvedValue({ bindings: [] });
+  vi.spyOn(channelsApi, "fetchUnifiedConnectors").mockResolvedValue({
+    connectors: [],
+    gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+    mcpConnectors: [],
+  });
+}
+
 beforeEach(() => {
   resetAuthState();
+  stubUnrelatedChannelReads();
 });
 
 afterEach(() => {
@@ -587,5 +616,108 @@ describe("bot and room context controls under auth lock, draft epoch change, and
 
     const restored = await openContextDialog("bot-attach-btn");
     expect(restored.reading.textContent).toContain("60%");
+  });
+
+  it("keeps bot and room + as a stable Input tools menu without usage, with only attachment and zero extra fetches", async () => {
+    for (const [mode, sessionId, triggerId, fileInputId] of [
+      ["bot", `bot:${SAMPLE_BOT.botId}`, "bot-attach-btn", "bot-attach-input"],
+      ["room", `room:${SAMPLE_ROOM.roomId}`, "room-attach-btn", "room-file-input"],
+    ] as const) {
+      const sessionSpy = mockDeskUsageWithoutContext(sessionId);
+      const view = renderWorkspace(mode, mode === "room" ? { onSendRoomMessage: vi.fn() } : {});
+      const trigger = await waitForMenuTrigger(triggerId);
+      await waitFor(() => {
+        expect(sessionSpy).toHaveBeenCalled();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const callsBeforeOpen = sessionSpy.mock.calls.length;
+
+      const menu = await openToolsMenu(triggerId);
+      const items = within(menu).getAllByRole("menuitem");
+      expect(items).toHaveLength(1);
+      for (const item of items) {
+        expect((item.textContent ?? "").trim().length).toBeGreaterThan(0);
+      }
+      const attachItem = within(menu).getByRole("menuitem", { name: ATTACH_NAME });
+      expect(attachItem.getAttribute("aria-disabled")).not.toBe("true");
+      expect(menu.querySelector('[data-composer-picker="context"]')).toBeNull();
+      expect(menu.querySelector('[role="separator"]')).toBeNull();
+      expect(sessionSpy.mock.calls.length - callsBeforeOpen).toBe(0);
+
+      fireEvent.keyDown(menu, { key: "Escape" });
+      await expectContextOverlaysClosed();
+      await waitFor(() => {
+        expect(document.activeElement).toBe(trigger);
+      });
+
+      const fileInput = screen.getByTestId(fileInputId) as HTMLInputElement;
+      const fileClickSpy = vi.spyOn(fileInput, "click");
+      const reopened = await openToolsMenu(triggerId);
+      fireEvent.click(within(reopened).getByRole("menuitem", { name: ATTACH_NAME }));
+      expect(fileClickSpy).toHaveBeenCalledTimes(1);
+
+      view.unmount();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("does not refetch usage on opening +, refetches at most once on selecting context, and restores focus on Escape", async () => {
+    const sessionSpy = mockDeskUsage(`bot:${SAMPLE_BOT.botId}`);
+    renderWorkspace("bot");
+
+    const trigger = await waitForMenuTrigger("bot-attach-btn");
+    await waitFor(() => {
+      expect(sessionSpy).toHaveBeenCalled();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const callsBeforeOpen = sessionSpy.mock.calls.length;
+
+    const menu = await openToolsMenu("bot-attach-btn");
+    const contextItem = findContextMenuItem(menu);
+    expect(sessionSpy.mock.calls.length - callsBeforeOpen).toBe(0);
+
+    fireEvent.click(contextItem);
+    const reading = await screen.findByTestId("context-window-reading");
+    expect(reading.textContent).toContain("60%");
+    expect(sessionSpy.mock.calls.length - callsBeforeOpen).toBeLessThanOrEqual(1);
+
+    fireEvent.keyDown(reading, { key: "Escape" });
+    await expectContextOverlaysClosed();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(trigger);
+    });
+  });
+
+  it("keeps stable Input tools trigger and locks attachment without usage in viewOnly", async () => {
+    const sessionSpy = mockDeskUsageWithoutContext(`room:${SAMPLE_ROOM.roomId}`);
+    useConnectionStore.setState({ auth: "ok", checkingDrafts: false, viewOnly: true });
+    const onSendRoomMessage = vi.fn();
+
+    renderWorkspace("room", { onSendRoomMessage });
+    const form = await screen.findByTestId("room-composer-form");
+    const fileInput = screen.getByTestId("room-file-input") as HTMLInputElement;
+    const promptInput = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const fileClickSpy = vi.spyOn(fileInput, "click");
+
+    await waitFor(() => {
+      expect(sessionSpy).toHaveBeenCalled();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expectLockedTriggerBlocksMenu("room-attach-btn");
+    expect(fileInput.disabled).toBe(true);
+    expect(promptInput.disabled).toBe(true);
+    expect(getControl("room-composer-submit-btn").disabled).toBe(true);
+    expect(fileClickSpy).not.toHaveBeenCalled();
+    fireEvent.change(promptInput, { target: { value: "blocked room draft" } });
+    expect(promptInput.value).toBe("");
+    fireEvent.submit(form);
+    expect(onSendRoomMessage).not.toHaveBeenCalled();
   });
 });

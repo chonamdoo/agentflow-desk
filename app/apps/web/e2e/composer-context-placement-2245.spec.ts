@@ -4,9 +4,12 @@ import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import {
   assertDirectPlusAttachPreserved,
+  assertModelMenuHasNoContext,
   assertNoStandaloneBotComposerContext,
   assertNoStandaloneComposerContextBetweenModelAndMic,
-  openComposerContextEntry,
+  assertStablePlusInputToolsMenu,
+  openModelMenuContext,
+  openPlusContextDialog,
 } from "./support/composer-context-check";
 import { startE2eServer } from "./support/server";
 
@@ -16,7 +19,7 @@ const botUsagePaths = [
 ];
 const isBotUsageUrl = (url: string) => botUsagePaths.includes(new URL(url).pathname);
 
-test("session keeps context in model menu footer out of model-to-mic row while preserving direct + attach, compaction settings, and role model menu", async ({
+test("ordinary session opens context via stable + Input tools menu on wide and narrow while role PM/orchestrator keep model menu footer and empty home stays direct attach", async ({
   page,
 }) => {
   test.setTimeout(90_000);
@@ -79,7 +82,23 @@ process.stdout.write(JSON.stringify({
       autonomy: "supervised",
       cwd: server.repo,
     });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+    const emptyHomeComposer = page.locator(".message-box").first();
+    await assertNoStandaloneComposerContextBetweenModelAndMic(
+      emptyHomeComposer,
+      "empty-home-wide-1440",
+    );
+    await assertDirectPlusAttachPreserved(emptyHomeComposer, "empty-home-wide-1440");
+    await assertModelMenuHasNoContext(page, emptyHomeComposer, {
+      label: "empty-home-wide-1440",
+    });
+
     await call("POST", "/orchestration/orchestrator/messages", { content: "상태 확인" });
+    await call("POST", `/orchestration/projects/${project.id}/pm/messages`, {
+      content: "프로젝트 상태 확인",
+    });
 
     for (const vp of [
       { label: "wide-1440", width: 1440, height: 900 },
@@ -89,13 +108,26 @@ process.stdout.write(JSON.stringify({
       await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
       const homeComposer = page.locator(".message-box").first();
       await assertNoStandaloneComposerContextBetweenModelAndMic(homeComposer, `home-${vp.label}`);
-      if (vp.width >= 1440) {
-        await assertDirectPlusAttachPreserved(homeComposer, `home-${vp.label}`);
-      }
-      const homeContext = await openComposerContextEntry(page, homeComposer);
+      await assertDirectPlusAttachPreserved(homeComposer, `home-${vp.label}`);
+      const homeContext = await openModelMenuContext(page, homeComposer, {
+        label: `home-${vp.label}`,
+      });
       expect(homeContext.source).toBe("model_menu");
       await expect(homeContext.surface.getByTestId("context-window-reading")).toBeVisible();
       await homeContext.close();
+
+      await page.goto(`${server.url}/projects/${encodeURIComponent(project.id)}`, {
+        waitUntil: "networkidle",
+      });
+      const pmComposer = page.locator(".message-box").first();
+      await assertNoStandaloneComposerContextBetweenModelAndMic(pmComposer, `pm-${vp.label}`);
+      await assertDirectPlusAttachPreserved(pmComposer, `pm-${vp.label}`);
+      const pmContext = await openModelMenuContext(page, pmComposer, {
+        label: `pm-${vp.label}`,
+      });
+      expect(pmContext.source).toBe("model_menu");
+      await expect(pmContext.surface.getByTestId("context-window-reading")).toBeVisible();
+      await pmContext.close();
 
       await page.goto(`${server.url}/sessions/${encodeURIComponent(session.id)}`, {
         waitUntil: "networkidle",
@@ -105,15 +137,18 @@ process.stdout.write(JSON.stringify({
         sessionComposer,
         `session-${vp.label}`,
       );
-      if (vp.width >= 1440) {
-        await assertDirectPlusAttachPreserved(sessionComposer, `session-${vp.label}`);
-      }
-      const sessionContext = await openComposerContextEntry(page, sessionComposer);
-      expect(sessionContext.source).toBe("model_menu");
+      await assertStablePlusInputToolsMenu(sessionComposer, `session-${vp.label}`);
+      const sessionContext = await openPlusContextDialog(page, sessionComposer, {
+        label: `session-${vp.label}`,
+      });
+      expect(sessionContext.source).toBe("plus_extras");
       await expect(sessionContext.surface.getByTestId("context-window-reading")).toBeVisible();
       await expect(sessionContext.surface.getByTestId("context-compaction-source")).toBeVisible();
       await expect(sessionContext.surface.getByTestId("session-compaction-controls")).toBeVisible();
       await sessionContext.close();
+      await assertModelMenuHasNoContext(page, sessionComposer, {
+        label: `session-${vp.label}`,
+      });
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -201,18 +236,37 @@ send({
     await firstUsage;
 
     const form = page.getByTestId("bot-run-form");
+    let botUsageRequestCount = 0;
+    page.on("request", (req) => {
+      if (isBotUsageUrl(req.url())) botUsageRequestCount += 1;
+    });
+
     for (const vp of [
       { label: "bot-wide-1440", width: 1440, height: 900 },
       { label: "bot-narrow-390", width: 390, height: 844 },
     ]) {
       await page.setViewportSize({ width: vp.width, height: vp.height });
       await assertNoStandaloneBotComposerContext(form, vp.label);
-      const initialContext = await openComposerContextEntry(page, form);
+      await assertStablePlusInputToolsMenu(form, vp.label);
+      const plusTrigger = form.locator(".message-tools button.message-attach").first();
+      const countBeforePlus = botUsageRequestCount;
+      await plusTrigger.click();
+      const menu = page.getByRole("menu").last();
+      await expect(menu).toBeVisible();
+      await expect(menu.locator('[data-composer-picker="context"]')).toBeVisible();
+      expect(botUsageRequestCount).toBe(countBeforePlus);
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeHidden();
+      await expect(plusTrigger).toBeFocused();
+
+      const countBeforeOpenContext = botUsageRequestCount;
+      const initialContext = await openPlusContextDialog(page, form, { label: vp.label });
       expect(initialContext.source).toBe("plus_extras");
       await expect(initialContext.surface.getByTestId("context-window-reading")).toHaveAttribute(
         "data-usage-status",
         "unknown",
       );
+      expect(botUsageRequestCount - countBeforeOpenContext).toBeLessThanOrEqual(1);
       await initialContext.close();
     }
 
@@ -223,7 +277,10 @@ send({
     await usageRefresh;
 
     await assertNoStandaloneBotComposerContext(form, "bot-after-run-1440");
-    const observedContext = await openComposerContextEntry(page, form);
+    await assertStablePlusInputToolsMenu(form, "bot-after-run-1440");
+    const observedContext = await openPlusContextDialog(page, form, {
+      label: "bot-after-run-1440",
+    });
     expect(observedContext.source).toBe("plus_extras");
     const reading = observedContext.surface.getByTestId("context-window-reading");
     await expect(reading).toHaveAttribute("data-usage-status", "observed");
