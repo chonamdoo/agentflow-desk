@@ -72,6 +72,7 @@ export function Composer({
   options,
   pinnedBanner,
   footer,
+  focusOnMount,
   running = false,
   stoppable = false,
   stopping = false,
@@ -86,6 +87,7 @@ export function Composer({
   options: ReactNode;
   pinnedBanner?: ReactNode;
   footer?: ReactNode;
+  focusOnMount?: boolean;
   running?: boolean;
   stoppable?: boolean;
   stopping?: boolean;
@@ -168,6 +170,7 @@ export function Composer({
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
       textareaRef={ref}
+      focusOnMount={focusOnMount}
       combobox={{
         listId,
         open: suggestions.open,
