@@ -70,6 +70,13 @@ impl ValidRecord {
             Self::Legacy(_) => None,
         }
     }
+
+    fn requires_persist(&self) -> bool {
+        match self.phase() {
+            Phase::Start | Phase::Skip | Phase::Rejected => true,
+            Phase::Cleared => false,
+        }
+    }
 }
 
 pub struct Attempt {
@@ -433,7 +440,10 @@ impl Store {
         if !meta.is_dir() {
             return false;
         }
-        matches!(self.inspect(), Ok(StoredRecord::Valid(_)))
+        matches!(
+            self.inspect(),
+            Ok(StoredRecord::Valid(record)) if record.requires_persist()
+        )
     }
 
     fn read(&self) -> Result<Option<ValidRecord>> {
@@ -473,7 +483,10 @@ impl Store {
         let lock = self.lock_with(pause)?;
         let (avoid_attempt, require_persist) = match self.inspect()? {
             StoredRecord::Missing => (None, false),
-            StoredRecord::Valid(record) => (record.attempt_id().map(str::to_owned), true),
+            StoredRecord::Valid(record) => (
+                record.attempt_id().map(str::to_owned),
+                record.requires_persist(),
+            ),
             StoredRecord::Malformed { existing_attempt } => (existing_attempt, false),
         };
         Ok(Prepared {
@@ -2607,5 +2620,134 @@ mod tests {
     #[test]
     fn setup_recovery_rejected_record_blocks_restart_post_when_atomic_replace_fails() {
         assert_rejected_record_blocks_post_when_replace_fails(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_recovery_cleared_record_falls_back_when_persist_fails_while_rejected_stays_protected()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms {
+            path: PathBuf,
+            mode: u32,
+        }
+
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+            }
+        }
+
+        run_send_harness(|h| async move {
+            let cleared_fixture = Fixture::new();
+            let cleared_store = cleared_fixture.open("a");
+            assert!(cleared_store.begin(true).unwrap().finish(None).unwrap());
+            assert!(!cleared_store.reconcile(false).unwrap());
+
+            let cleared_dir = cleared_store.path().parent().unwrap().to_path_buf();
+            let _restore_cleared = RestorePerms {
+                path: cleared_dir.clone(),
+                mode: 0o700,
+            };
+            fs::set_permissions(&cleared_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(cleared_dir.join("write-probe"))
+                    .is_err()
+            );
+            drop(cleared_store.lock().unwrap());
+
+            assert!(reserve(Some(&cleared_store), true).unwrap().is_none());
+            assert!(reserve(Some(&cleared_store), false).unwrap().is_none());
+
+            let refusal = json!({
+                "error": {
+                    "code": "setup_save_failed",
+                    "message": "Setup settings could not be saved.",
+                    "setupRecoveryScope": cleared_store.scope()
+                }
+            })
+            .to_string();
+            let (dispatch, res) = send_setup(
+                &h,
+                &cleared_store,
+                true,
+                "500 Internal Server Error",
+                &refusal,
+            )
+            .await;
+            assert_eq!(dispatch.scope(), Some(cleared_store.scope()));
+            assert!(dispatch.attempt.is_none());
+            let msg = settle(&dispatch, Some(&cleared_store), res)
+                .unwrap()
+                .unwrap_err();
+            assert!(!is_banner_message(Some(&msg)));
+            assert!(!cleared_store.reconcile(false).unwrap());
+
+            let ok = json!({"setupCompleted": true}).to_string();
+            let (dispatch, res) = send_setup(&h, &cleared_store, false, "200 OK", &ok).await;
+            assert_eq!(dispatch.scope(), Some(cleared_store.scope()));
+            assert!(dispatch.attempt.is_none());
+            assert_eq!(
+                settle(&dispatch, Some(&cleared_store), res),
+                Some(Ok(SetupCompleteResponse {
+                    setup_completed: Some(true),
+                    ..Default::default()
+                }))
+            );
+            assert!(!cleared_store.reconcile(false).unwrap());
+
+            let rejected_fixture = Fixture::new();
+            let rejected_store = rejected_fixture.open("a");
+            let rejected = refused(rejected_store.scope());
+            assert!(
+                rejected_store
+                    .begin(true)
+                    .unwrap()
+                    .finish(Some(&rejected))
+                    .unwrap()
+            );
+            assert!(rejected_store.reconcile(false).unwrap());
+
+            let rejected_dir = rejected_store.path().parent().unwrap().to_path_buf();
+            let _restore_rejected = RestorePerms {
+                path: rejected_dir.clone(),
+                mode: 0o700,
+            };
+            fs::set_permissions(&rejected_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(rejected_dir.join("write-probe"))
+                    .is_err()
+            );
+            drop(rejected_store.lock().unwrap());
+
+            assert!(matches!(
+                reserve(Some(&rejected_store), true),
+                Err(RECORD_ERROR)
+            ));
+            assert!(matches!(
+                reserve(Some(&rejected_store), false),
+                Err(RECORD_ERROR)
+            ));
+            assert_eq!(
+                h.backend
+                    .complete_setup(h.connection, Some(&rejected_store), true),
+                Err(RECORD_ERROR)
+            );
+            assert_eq!(
+                h.backend
+                    .complete_setup(h.connection, Some(&rejected_store), false),
+                Err(RECORD_ERROR)
+            );
+            assert_no_request(&h).await;
+            assert!(h.rx.try_recv().is_err());
+            assert!(rejected_store.reconcile(false).unwrap());
+        });
     }
 }
