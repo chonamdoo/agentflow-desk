@@ -37,6 +37,8 @@ import {
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
+import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
+import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
 import {
   AutonomySettings,
   GeneralSettings,
@@ -323,7 +325,7 @@ const SECTIONS: SettingsSectionDef[] = [
     labelKey: "settings.nav.updates",
     descKey: "settings.desc.updates",
     keywords:
-      "기기 업데이트 네트워크 페어링 모바일 원격 tailscale 버전 릴리스 노트 새로고침 cli devices updates network pairing remote version release notes refresh",
+      "기기 업데이트 네트워크 페어링 모바일 원격 tailscale 버전 릴리스 노트 새로고침 진단 실행기 실시간 티켓 cli devices updates network pairing remote version release notes refresh diagnostics runner ws ticket",
     icon: RefreshCw,
     render: () => (
       <>
@@ -349,6 +351,8 @@ const SECTIONS: SettingsSectionDef[] = [
         </SettingsSection>
         <WebUpdateSection />
         <NetworkSettings />
+        <RunnerDiagnosticsSection />
+        <RealtimeDiagnosticsSection />
       </>
     ),
   },

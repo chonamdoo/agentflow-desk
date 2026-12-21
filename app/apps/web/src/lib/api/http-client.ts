@@ -88,6 +88,7 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpDecisionMetricsApi } from "./decision-metrics-api";
+import { httpDiagnosticsApi } from "./diagnostics-api";
 import { httpFactoryApi } from "./factory-api";
 import { ApiRequestError, capabilityDetails, createFetcher, type Fetcher } from "./http";
 import {
@@ -111,6 +112,7 @@ import { httpStudiosApi } from "./studios-api";
 import { openTerminalSocket } from "./terminal-channel";
 import type { MentionCandidate } from "./types";
 import { httpUpdatesApi } from "./updates-api";
+import { probeTicketedRealtimeConnection } from "./ws-ticket";
 
 const ProviderBindingsListResponse = z.object({
   bindings: z.array(ProviderBindingSchema),
@@ -635,6 +637,18 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     qa: httpQaApi(http, origin),
     studios: httpStudiosApi(http),
     decisionMetrics: httpDecisionMetricsApi(http),
+    diagnostics: httpDiagnosticsApi(
+      http,
+      origin,
+      (signal) => probeTicketedRealtimeConnection(origin, signal),
+      {
+        onUnauthorized: opts.onUnauthorized,
+        onAuthLoss: () => {
+          liveSocket.clearConnectionId();
+          useTranscriptsStore.getState().clearSubagentControls();
+        },
+      },
+    ),
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),

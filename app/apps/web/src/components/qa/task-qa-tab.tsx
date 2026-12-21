@@ -18,6 +18,7 @@ import {
 import { type CSSProperties, useId, useMemo, useState } from "react";
 import { useClient } from "@/lib/api";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { MobileDeviceInspector } from "./mobile-device-inspector";
 import { QaEvidenceViewer, type SelectedEvidenceTarget } from "./qa-evidence-viewer";
 import {
   canMutateQaSession,
@@ -1008,6 +1009,12 @@ export function TaskQaTab({
           </section>
         </div>
       )}
+
+      <MobileDeviceInspector
+        projectId={normalizedProjectId}
+        afRun={afRun}
+        sessionScope={sessionScope}
+      />
     </div>
   );
 }

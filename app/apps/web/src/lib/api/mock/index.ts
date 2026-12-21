@@ -14,6 +14,7 @@ import {
 import { providerAvailability } from "@/components/composer/model-picker/logic";
 import type { CodeDenClient } from "../client";
 import { mockDecisionMetricsApi } from "../decision-metrics-api";
+import { mockDiagnosticsApi } from "../diagnostics-api";
 import { ApiRequestError } from "../http";
 import { mockIncidentsApi } from "../incidents-api";
 import { createMockProviderAccountsApi } from "../provider-accounts-api";
@@ -868,6 +869,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     qa: mockQaApi(),
     studios: mockStudiosApi(),
     decisionMetrics: mockDecisionMetricsApi(),
+    diagnostics: mockDiagnosticsApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
     ...mockAfCompositionsApi(world),

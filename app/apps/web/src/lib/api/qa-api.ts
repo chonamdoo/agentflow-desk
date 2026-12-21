@@ -8,6 +8,7 @@ import {
   QaRequestListResponse,
 } from "@codeden/contracts";
 import type { Fetcher } from "./http";
+import { httpMobileQaApi, type MobileQaApi, mockMobileQaApi } from "./mobile-qa-api";
 
 export interface QaArtifactContent {
   readonly contentType: string;
@@ -31,6 +32,7 @@ export interface QaApi {
     attempt: number,
     artifactId: string,
   ): Promise<QaArtifactContent>;
+  readonly mobile: MobileQaApi;
 }
 
 const enc = encodeURIComponent;
@@ -88,6 +90,7 @@ export function httpQaApi(http: Fetcher, origin: string): QaApi {
       const text = isTextualContentType(contentType) ? await blob.text() : null;
       return { contentType, sha256, blob, text };
     },
+    mobile: httpMobileQaApi(http),
   };
 }
 
@@ -212,5 +215,6 @@ export function mockQaApi(): QaApi {
         text,
       };
     },
+    mobile: mockMobileQaApi(),
   };
 }
