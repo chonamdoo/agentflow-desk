@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -18,7 +18,7 @@ import {
   reconcilePersonalAction,
 } from "./personal-actions-api";
 
-export const personalActionsQueryKey = ["personal-connections", "actions"] as const;
+const personalActionsQueryKey = ["personal-connections", "actions"] as const;
 
 export function PersonalActionsPanel() {
   const { t } = useI18n();
@@ -41,6 +41,16 @@ export function PersonalActionsPanel() {
   const actions = actionsQuery.data ?? [];
   const selectedAction: PersonalAction | null =
     actions.find((a) => a.actionId === selectedActionId) ?? actions[0] ?? null;
+  const resolvedActionId = selectedAction?.actionId ?? null;
+  const activeActionIdRef = useRef<string | null>(resolvedActionId);
+  activeActionIdRef.current = resolvedActionId;
+
+  const [prevResolvedActionId, setPrevResolvedActionId] = useState<string | null>(resolvedActionId);
+  if (prevResolvedActionId !== resolvedActionId) {
+    setPrevResolvedActionId(resolvedActionId);
+    setProviderResultId("");
+    setAuditEntries(null);
+  }
 
   const invalidate = async () => {
     await queryClient.invalidateQueries({ queryKey: personalActionsQueryKey });
@@ -92,11 +102,15 @@ export function PersonalActionsPanel() {
 
   const auditMutation = useMutation({
     mutationFn: (actionId: string) => getPersonalActionAudit(actionId),
-    onSuccess: (entries) => {
+    onSuccess: (entries, actionId) => {
+      if (activeActionIdRef.current !== actionId) return;
       setAuditEntries(entries);
       setStatusMessage(null);
     },
-    onError: (err) => setStatusMessage(err instanceof Error ? err.message : String(err)),
+    onError: (err, actionId) => {
+      if (activeActionIdRef.current !== actionId) return;
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    },
   });
 
   if (!actionCapAvailable) {
@@ -164,6 +178,7 @@ export function PersonalActionsPanel() {
                     aria-current={active ? "true" : undefined}
                     onClick={() => {
                       setSelectedActionId(action.actionId);
+                      setProviderResultId("");
                       setAuditEntries(null);
                       setStatusMessage(null);
                     }}

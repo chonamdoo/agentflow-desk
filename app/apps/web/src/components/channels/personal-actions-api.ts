@@ -5,20 +5,20 @@ const S = z.string();
 const I = z.number().int();
 const B = z.boolean();
 
-export const PersonalActionIdSchema = S.regex(/^[A-Za-z0-9_-]{1,96}$/);
+const PersonalActionIdSchema = S.regex(/^[A-Za-z0-9_-]{1,96}$/);
 
-export const PersonalActionBoundDecisionSchema = z.strictObject({
+const PersonalActionBoundDecisionSchema = z.strictObject({
   approvalId: S.min(1),
   canonicalPayloadSha256: S.min(1),
   permissionVersion: I,
   effectId: S.min(1),
 });
 
-export const PersonalActionReconcileRequestSchema = z.strictObject({
+const PersonalActionReconcileRequestSchema = z.strictObject({
   providerResultId: S.regex(/^[A-Za-z0-9_.:-]{1,128}$/).optional(),
 });
 
-export const PersonalActionAuditEntrySchema = z.object({
+const PersonalActionAuditEntrySchema = z.object({
   auditId: S,
   actionId: PersonalActionIdSchema,
   effectId: S,
@@ -35,7 +35,7 @@ export const PersonalActionAuditEntrySchema = z.object({
   permissionVersion: I,
 });
 
-export const PersonalActionSchema = z.object({
+const PersonalActionSchema = z.object({
   actionId: PersonalActionIdSchema,
   approvalId: S.nullable(),
   owner: S,
@@ -85,24 +85,24 @@ const PersonalActionResultBaseSchema = PersonalActionSchema.pick({
   action: PersonalActionSchema,
 });
 
-export const PersonalActionExecuteResultSchema = PersonalActionResultBaseSchema.extend({
+const PersonalActionExecuteResultSchema = PersonalActionResultBaseSchema.extend({
   ok: B,
   reconcileRequired: B,
 });
 
-export const PersonalActionReconcileResultSchema = PersonalActionResultBaseSchema.extend({
+const PersonalActionReconcileResultSchema = PersonalActionResultBaseSchema.extend({
   reconciled: B,
 });
 
-export const PersonalActionListSchema = z.object({
+const PersonalActionListSchema = z.object({
   actions: z.array(PersonalActionSchema),
 });
 
-export const PersonalActionDetailSchema = z.object({
+const PersonalActionDetailSchema = z.object({
   action: PersonalActionSchema,
 });
 
-export const PersonalActionAuditResultSchema = z.object({
+const PersonalActionAuditResultSchema = z.object({
   audit: z.array(PersonalActionAuditEntrySchema),
 });
 
@@ -113,7 +113,7 @@ export type PersonalActionExecuteResult = z.infer<typeof PersonalActionExecuteRe
 export type PersonalActionReconcileResult = z.infer<typeof PersonalActionReconcileResultSchema>;
 export type PersonalActionAuditEntry = z.infer<typeof PersonalActionAuditEntrySchema>;
 
-export class PersonalActionError extends Error {
+class PersonalActionError extends Error {
   readonly status: number;
   readonly code: string;
   readonly isCapabilityUnavailable: boolean;

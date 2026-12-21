@@ -4,23 +4,23 @@ const S = z.string();
 const I = z.number().int();
 const B = z.boolean();
 
-export const BotDashboardFreshnessSchema = z.enum(["unknown", "fresh", "stale"]);
+const BotDashboardFreshnessSchema = z.enum(["unknown", "fresh", "stale"]);
 
-export const BotDashboardEvidenceSchema = z.object({
+const BotDashboardEvidenceSchema = z.object({
   kind: z.enum(["bot_message", "bot_page", "work_item", "approval", "memory_note", "bot_run"]),
   targetId: S,
   label: S,
   verified: B,
 });
 
-export const BotDashboardStarterSchema = z.object({
+const BotDashboardStarterSchema = z.object({
   questionId: S,
   label: S,
   prompt: S,
   autoSend: z.literal(false),
 });
 
-export const BotDashboardMilestoneSchema = z.object({
+const BotDashboardMilestoneSchema = z.object({
   milestoneId: S,
   title: S,
   status: z.enum(["planned", "in_progress", "completed"]),
@@ -29,7 +29,7 @@ export const BotDashboardMilestoneSchema = z.object({
   completionTruth: z.literal("bot_milestone"),
 });
 
-export const BotDashboardLayoutSchema = z.object({
+const BotDashboardLayoutSchema = z.object({
   goal: S,
   milestones: z.array(BotDashboardMilestoneSchema),
   widgets: z.array(S),
@@ -37,7 +37,7 @@ export const BotDashboardLayoutSchema = z.object({
   starterQuestions: z.array(BotDashboardStarterSchema),
 });
 
-export const BotDashboardPreviewSchema = BotDashboardLayoutSchema.extend({
+const BotDashboardPreviewSchema = BotDashboardLayoutSchema.extend({
   previewSha256: S,
   generatedAt: I,
   previewOnly: z.literal(true),
@@ -45,7 +45,7 @@ export const BotDashboardPreviewSchema = BotDashboardLayoutSchema.extend({
   countsAsApproval: z.literal(false),
 });
 
-export const BotDashboardConfirmedSchema = BotDashboardLayoutSchema.extend({
+const BotDashboardConfirmedSchema = BotDashboardLayoutSchema.extend({
   layoutSha256: S,
   version: I,
   confirmedAt: I,
@@ -55,7 +55,7 @@ export const BotDashboardConfirmedSchema = BotDashboardLayoutSchema.extend({
   completionTruth: z.literal("bot_milestone"),
 });
 
-export const BotDashboardMetricSchema = z.object({
+const BotDashboardMetricSchema = z.object({
   metricId: S,
   label: S,
   value: z.number().nullable(),
@@ -69,7 +69,7 @@ export const BotDashboardMetricSchema = z.object({
   stale: B,
 });
 
-export const BotDashboardDecisionSchema = z.object({
+const BotDashboardDecisionSchema = z.object({
   itemId: S,
   title: S,
   reason: S,
@@ -85,14 +85,14 @@ const BotDashboardBaseSchema = z.object({
   codingComplete: z.literal(false),
 });
 
-export const BotDashboardDeletedSchema = BotDashboardBaseSchema.extend({
+const BotDashboardDeletedSchema = BotDashboardBaseSchema.extend({
   state: z.literal("deleted"),
   deletedAt: I,
   canRestore: z.literal(true),
   dashboard: z.null(),
 });
 
-export const BotDashboardActiveSchema = BotDashboardBaseSchema.extend({
+const BotDashboardActiveSchema = BotDashboardBaseSchema.extend({
   state: z.enum(["empty", "preview", "confirmed"]),
   goal: S,
   milestones: z.array(BotDashboardMilestoneSchema),
@@ -133,7 +133,7 @@ export const BotDashboardStarterDraftResponseSchema = z.object({
   sideEffects: z.literal(0),
 });
 
-export const BotDashboardPreviewMilestoneInputSchema = z.strictObject({
+const BotDashboardPreviewMilestoneInputSchema = z.strictObject({
   milestoneId: S.optional(),
   title: S.min(1),
   status: z.enum(["planned", "in_progress"]).optional(),
@@ -182,7 +182,7 @@ export const BotDashboardConfirmResponseSchema = z.object({
   completionTruth: z.literal("bot_milestone"),
 });
 
-export const BotDashboardMetricInputSchema = z.strictObject({
+const BotDashboardMetricInputSchema = z.strictObject({
   metricId: S.min(1),
   eventKey: S.optional(),
   label: S.optional(),
@@ -206,7 +206,7 @@ export const BotDashboardMetricsResponseSchema = z.object({
   stale: B,
 });
 
-export const BotDashboardDecisionInputSchema = z.strictObject({
+const BotDashboardDecisionInputSchema = z.strictObject({
   itemId: S.optional(),
   title: S.min(1),
   reason: S.optional(),
@@ -255,7 +255,7 @@ export const BotDashboardDiagnosticsSchema = z.object({
   secretsRedacted: z.literal(true),
 });
 
-export const BotMemoryNoteSchema = z.object({
+const BotMemoryNoteSchema = z.object({
   botId: S,
   noteId: S,
   rev: I,
@@ -308,7 +308,7 @@ export const BotMemoryExpireResponseSchema = z.object({
   memoryGeneration: I,
 });
 
-export const BotMemoryPackNoteSchema = z.object({
+const BotMemoryPackNoteSchema = z.object({
   noteId: S,
   rev: I,
   title: S,

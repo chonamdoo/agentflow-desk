@@ -29,7 +29,7 @@ export interface BotDashboardPanelProps {
   readonly onApplyStarterDraft?: (nextDraft: string) => void;
 }
 
-export function botDashboardQueryKey(botId: string) {
+function botDashboardQueryKey(botId: string) {
   return ["bot-dashboard", botId] as const;
 }
 
@@ -145,13 +145,20 @@ export function BotDashboardPanel({
     mutationFn: () => {
       const id = metricIdInput.trim();
       const rawVal = metricValueInput.trim();
-      const parsedVal = rawVal === "" ? null : Number(rawVal);
+      let parsedVal: number | null = null;
+      if (rawVal !== "") {
+        const numeric = Number(rawVal);
+        if (!Number.isFinite(numeric)) {
+          throw new Error("Metric value must be a valid number");
+        }
+        parsedVal = numeric;
+      }
       return recordBotDashboardMetrics(botId, {
         metrics: [
           {
             metricId: id,
             label: metricLabelInput.trim() || id,
-            value: parsedVal !== null && Number.isFinite(parsedVal) ? parsedVal : null,
+            value: parsedVal,
             unit: metricUnitInput.trim(),
           },
         ],

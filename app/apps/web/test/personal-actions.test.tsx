@@ -193,4 +193,71 @@ describe("PersonalActionsPanel", () => {
       "upstream_timeout",
     );
   });
+
+  it("ignores stale audit responses after switching actions and clears providerResultId on switch", async () => {
+    const actionA = makeAction({
+      actionId: "act_a",
+      state: "outcome_uncertain",
+      targetRef: "a@example.com",
+    });
+    const actionB = makeAction({
+      actionId: "act_b",
+      state: "outcome_uncertain",
+      targetRef: "b@example.com",
+    });
+
+    const auditDeferred: { resolve: ((resp: Response) => void) | null } = { resolve: null };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.pathname === "/api/personal-connections/actions") {
+        return jsonResp({ actions: [actionA, actionB] });
+      }
+      if (method === "GET" && url.pathname === "/api/personal-connections/actions/act_a/audit") {
+        return new Promise<Response>((resolve) => {
+          auditDeferred.resolve = resolve;
+        });
+      }
+      return jsonResp({ error: { code: "not_found" } }, 404);
+    });
+
+    renderWithClient(<PersonalActionsPanel />, makeClientWithPersonalActionCap(true));
+    await screen.findByTestId("personal-action-row-act_a");
+
+    fireEvent.change(screen.getByTestId("personal-action-provider-result-input"), {
+      target: { value: "res_from_a" },
+    });
+    fireEvent.click(screen.getByTestId("personal-action-audit-btn"));
+    await waitFor(() => expect(auditDeferred.resolve).not.toBeNull());
+
+    fireEvent.click(screen.getByTestId("personal-action-row-act_b"));
+    expect(
+      (screen.getByTestId("personal-action-provider-result-input") as HTMLInputElement).value,
+    ).toBe("");
+
+    auditDeferred.resolve?.(
+      jsonResp({
+        audit: [
+          {
+            auditId: "aud-stale-a",
+            actionId: "act_a",
+            effectId: "eff_1",
+            eventKind: "execute",
+            actor: "desktop_owner:local-human",
+            deviceId: "desktop_owner:local-human",
+            recordedAt: 1700000001000,
+            actionKind: "mail.send",
+            connectionId: "conn-1",
+            targetRef: "a@example.com",
+            outcome: "uncertain",
+            outcomeCode: "stale_from_a",
+            externalRef: null,
+            permissionVersion: 3,
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => expect(screen.queryByTestId("personal-action-audit-list")).toBeNull());
+  });
 });

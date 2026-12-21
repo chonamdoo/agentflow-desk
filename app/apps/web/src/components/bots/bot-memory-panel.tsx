@@ -30,7 +30,7 @@ export interface BotMemoryPanelProps {
   readonly onMemoryChanged?: () => void;
 }
 
-export function botMemoryQueryKey(botId: string, includeInactive: boolean) {
+function botMemoryQueryKey(botId: string, includeInactive: boolean) {
   return ["bot-memory", botId, includeInactive] as const;
 }
 

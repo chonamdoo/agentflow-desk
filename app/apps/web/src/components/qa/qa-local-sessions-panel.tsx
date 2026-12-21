@@ -12,8 +12,8 @@ export interface QaLocalSessionsPanelProps {
   readonly canMutate: boolean;
 }
 
-export const qaBrowserSessionsQueryKey = ["qa", "local", "browser-sessions"] as const;
-export const qaMobileDevicesQueryKey = ["qa", "local", "mobile-devices"] as const;
+const qaBrowserSessionsQueryKey = ["qa", "local", "browser-sessions"] as const;
+const qaMobileDevicesQueryKey = ["qa", "local", "mobile-devices"] as const;
 
 export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPanelProps) {
   const client = useClient();

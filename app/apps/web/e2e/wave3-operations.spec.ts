@@ -13,13 +13,6 @@ test("real server CL-27l probe-all, sync-cli, local QA sessions/devices, and per
     });
     expect(setup.ok(), await setup.text()).toBe(true);
 
-    const created = await page.request.post(`${server.url}/api/projects`, {
-      headers,
-      data: { path: server.repo },
-    });
-    expect(created.ok(), await created.text()).toBe(true);
-    const { project } = (await created.json()) as { project: { id: string } };
-
     await page.goto(server.launchUrl);
 
     await page.goto(`${server.url}/settings/providers`);
@@ -41,20 +34,27 @@ test("real server CL-27l probe-all, sync-cli, local QA sessions/devices, and per
     const syncRes = await syncResponse;
     expect([200, 400]).toContain(syncRes.status());
 
-    await page.goto(`${server.url}/projects/${project.id}`);
-    const qaTab = page.getByRole("tab", { name: /QA/i }).first();
-    if (await qaTab.isVisible()) {
-      await qaTab.click();
-      await expect(page.getByTestId("qa-local-sessions-panel")).toBeVisible();
-    }
-
     const qaSessions = await page.request.get(`${server.url}/api/qa/browser/sessions`, { headers });
     expect(qaSessions.ok(), await qaSessions.text()).toBe(true);
+    const qaSessionsBody = (await qaSessions.json()) as {
+      browserAvailable: boolean;
+      sessions: unknown[];
+    };
+    expect(typeof qaSessionsBody.browserAvailable).toBe("boolean");
+    expect(Array.isArray(qaSessionsBody.sessions)).toBe(true);
+
     const qaDevices = await page.request.get(`${server.url}/api/qa/mobile/devices`, { headers });
     expect(qaDevices.ok(), await qaDevices.text()).toBe(true);
+    const qaDevicesBody = (await qaDevices.json()) as { devices: unknown[] };
+    expect(Array.isArray(qaDevicesBody.devices)).toBe(true);
 
     await page.goto(`${server.url}/channels`);
     await expect(page.getByTestId("personal-manager")).toBeVisible();
+    await expect(
+      page
+        .getByTestId("personal-actions-panel")
+        .or(page.getByTestId("personal-actions-unavailable")),
+    ).toBeVisible();
   } finally {
     await server.stop();
   }

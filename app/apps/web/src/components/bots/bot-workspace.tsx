@@ -5880,18 +5880,17 @@ export function BotWorkspace({
                           !viewOnly && activeRoomStopHandler ? activeRoomStopHandler : undefined
                         }
                         onVoiceSend={
-                          (composerMode === "send" &&
-                            !pendingRetry &&
-                            !disconnected &&
-                            !staleTarget &&
-                            !botSendLocked &&
-                            !roomOutbox.restoring &&
-                            scope) ||
-                          (onSendRoomMessage &&
-                            !changesLocked &&
-                            !activeRoomSendBusy &&
-                            !heldRetry &&
-                            !retryBlockedByLaunchState)
+                          composerMode === "send" &&
+                          !pendingRetry &&
+                          !disconnected &&
+                          !staleTarget &&
+                          !botSendLocked &&
+                          !roomOutbox.restoring &&
+                          Boolean(scope || onSendRoomMessage) &&
+                          !changesLocked &&
+                          !activeRoomSendBusy &&
+                          !heldRetry &&
+                          !retryBlockedByLaunchState
                             ? () => {
                                 if (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) {
                                   void handleSendRoomMessage(activeRoom);

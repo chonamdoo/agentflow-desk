@@ -11,7 +11,7 @@ import { z } from "zod";
 import type { Fetcher } from "./http";
 import { httpMobileQaApi, type MobileQaApi, mockMobileQaApi } from "./mobile-qa-api";
 
-export const QaLocalBrowserSessionSchema = z.object({
+const QaLocalBrowserSessionSchema = z.object({
   sessionId: z.string(),
   url: z.string(),
   title: z.string(),
@@ -24,22 +24,22 @@ export const QaLocalBrowserSessionSchema = z.object({
   frameSeq: z.number().int(),
 });
 
-export const QaLocalBrowserSessionsResponseSchema = z.object({
+const QaLocalBrowserSessionsResponseSchema = z.object({
   browserAvailable: z.boolean(),
   browserPath: z.string().nullable(),
   sessions: z.array(QaLocalBrowserSessionSchema),
 });
 
-export const QaLocalBrowserCreateResponseSchema = z.object({
+const QaLocalBrowserCreateResponseSchema = z.object({
   session: QaLocalBrowserSessionSchema,
 });
 
-export const QaLocalBrowserCloseResponseSchema = z.object({
+const QaLocalBrowserCloseResponseSchema = z.object({
   closed: z.literal(true),
   sessionId: z.string(),
 });
 
-export const QaLocalMobileDeviceSchema = z.object({
+const QaLocalMobileDeviceSchema = z.object({
   platform: z.enum(["android", "ios"]),
   deviceId: z.string(),
   name: z.string(),
@@ -48,7 +48,7 @@ export const QaLocalMobileDeviceSchema = z.object({
   touchBlockedReason: z.string().optional(),
 });
 
-export const QaLocalMobileDevicesResponseSchema = z.object({
+const QaLocalMobileDevicesResponseSchema = z.object({
   devices: z.array(QaLocalMobileDeviceSchema),
 });
 

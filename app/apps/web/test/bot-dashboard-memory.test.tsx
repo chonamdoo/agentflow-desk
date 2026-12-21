@@ -304,6 +304,17 @@ describe("BotDashboardPanel and dashboard API", () => {
     await screen.findByTestId("bot-dashboard-view-confirmed");
 
     fireEvent.change(screen.getByTestId("bot-dashboard-metric-id-input"), {
+      target: { value: "bad_metric" },
+    });
+    fireEvent.change(screen.getByTestId("bot-dashboard-metric-value-input"), {
+      target: { value: "not-a-number" },
+    });
+    fireEvent.click(screen.getByTestId("bot-dashboard-metric-submit-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toContain("valid number"),
+    );
+
+    fireEvent.change(screen.getByTestId("bot-dashboard-metric-id-input"), {
       target: { value: "errors" },
     });
     fireEvent.change(screen.getByTestId("bot-dashboard-metric-value-input"), {
