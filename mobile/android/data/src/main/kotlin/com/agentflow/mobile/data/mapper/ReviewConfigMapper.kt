@@ -139,6 +139,7 @@ object ReviewConfigMapper {
             availableModels = models(raw.obj("availableModels")),
             supportsEffort = raw.obj("supportsEffort")?.mapValues { (_, v) -> (v as? JsonPrimitive)?.booleanOrNull ?: false } ?: emptyMap(),
             parseIssues = issues.toList(),
+            kitCapabilities = raw["kitCapabilities"]?.strings() ?: emptyList(),
         )
     }
 

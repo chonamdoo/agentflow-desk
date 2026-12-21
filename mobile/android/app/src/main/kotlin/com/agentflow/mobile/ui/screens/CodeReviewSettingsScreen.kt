@@ -43,12 +43,16 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.ReviewCandidate
 import com.agentflow.mobile.core.model.ReviewConfigStatus
 import com.agentflow.mobile.core.model.ReviewDirection
+import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.ReviewPolicyDrafts
 import com.agentflow.mobile.core.model.ReviewSubscriptionTier
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.ReviewConfigUiState
 import com.agentflow.mobile.viewmodel.ReviewConfigViewModel
 import java.util.UUID
@@ -71,17 +75,40 @@ internal fun CodeReviewSettingsRoute(
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: ReviewConfigViewModel = hiltViewModel(),
+    afParityViewModel: AfParityViewModel? = null,
     changingConfigurations: () -> Boolean = LocalActivity.current.let { activity -> { activity?.isChangingConfigurations == true } },
     onCloseSettings: (() -> Unit)? = null,
 ) {
     val entry = rememberSaveable { UUID.randomUUID().toString() }
-    LaunchedEffect(host, writable, entry) { viewModel.bind(host, writable, entry) }
+    LaunchedEffect(host, writable, entry) {
+        viewModel.bind(host, writable, entry)
+        afParityViewModel?.bind(host)
+    }
     val isChangingConfigurations by rememberUpdatedState(changingConfigurations)
     DisposableEffect(viewModel, entry) {
         onDispose { if (!isChangingConfigurations()) viewModel.leave(entry) }
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    CodeReviewSettingsScreen(state, viewModel, host != null, onBack, onOpenPairing, modifier, onCloseSettings)
+    val afParityState = afParityViewModel?.state?.collectAsStateWithLifecycle()?.value
+    CodeReviewSettingsScreen(
+        state = state,
+        viewModel = viewModel,
+        connected = host != null,
+        onBack = onBack,
+        onOpenPairing = onOpenPairing,
+        modifier = modifier,
+        onCloseSettings = onCloseSettings,
+        settingFloor = afParityState?.settingFloor ?: false,
+        floorError = afParityState?.floorError,
+        floorSavedMessage = afParityState?.floorSavedMessage,
+        onSetFloor = afParityViewModel?.let { vm ->
+            { projectId: String, floor: ReviewFloorValue ->
+                vm.setReviewFloor(projectId, floor, confirm = true) {
+                    viewModel.reload()
+                }
+            }
+        },
+    )
 }
 
 @Composable
@@ -93,6 +120,10 @@ internal fun CodeReviewSettingsScreen(
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    settingFloor: Boolean = false,
+    floorError: String? = null,
+    floorSavedMessage: String? = null,
+    onSetFloor: ((String, ReviewFloorValue) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var picker by remember { mutableStateOf<ReviewPicker?>(null) }
@@ -153,6 +184,53 @@ internal fun CodeReviewSettingsScreen(
         }
         if (status == null || draft == null) return@SettingsLayerList
         item { SummaryCard(status) }
+        if (onSetFloor != null) {
+            item {
+                val floorSupported = ParityPermissionPolicy.hasSupportedReviewFloorKit(status.kitCapabilities)
+                var pendingFloor by remember { mutableStateOf<ReviewFloorValue?>(null) }
+                DsCard(Modifier.testTag("code-review-floor-card")) {
+                    Text("검토 하한", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                    KeyValueRow("현재 하한", status.floor ?: "미확인")
+                    if (!floorSupported) {
+                        NoticeBox(
+                            "kit 지원 필요",
+                            "afdesk/6 또는 afdesk/9 kit 기능이 확인되지 않아 검토 하한 변경이 잠겨 있습니다.",
+                            tone = NoticeTone.WARN,
+                            emphasized = false,
+                        )
+                    } else if (state.writable) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                            ReviewFloorValue.entries.forEach { option ->
+                                SecondaryActionButton(
+                                    label = option.labelKo,
+                                    onClick = { pendingFloor = option },
+                                    enabled = !settingFloor && status.floor != option.wire,
+                                    modifier = Modifier.testTag("code-review-floor-${option.wire}"),
+                                )
+                            }
+                        }
+                    }
+                    floorSavedMessage?.let { msg -> NoticeBox("변경 완료", msg, emphasized = false) }
+                    floorError?.let { err -> NoticeBox("변경 실패", err, tone = NoticeTone.DANGER) }
+                }
+                pendingFloor?.let { chosen ->
+                    AlertDialog(
+                        onDismissRequest = { pendingFloor = null },
+                        title = { Text("검토 하한을 변경할까요?") },
+                        text = { Text("${status.projectId} 프로젝트의 검토 하한을 ${chosen.labelKo}(${chosen.wire})로 바꿉니다.") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                pendingFloor = null
+                                onSetFloor(status.projectId, chosen)
+                            }) { Text("확인") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingFloor = null }) { Text("취소") }
+                        },
+                    )
+                }
+            }
+        }
         val lockReasons = ReviewPolicyDrafts.lockReasons(status)
         if (lockReasons.isNotEmpty()) {
             item {

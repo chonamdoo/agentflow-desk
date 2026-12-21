@@ -506,6 +506,7 @@ fun BotThreadScreen(
     resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
     resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
     onResumeSession: (String) -> Unit = {},
+    botParitySlot: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val stream = live.streamState
@@ -752,6 +753,7 @@ fun BotThreadScreen(
             resumableSessions = resumableSessions,
             resumingSessionIds = resumingSessionIds,
             onResumeSession = onResumeSession,
+            botParitySlot = botParitySlot,
             modifier = Modifier.weight(1f),
         )
         if (
@@ -913,6 +915,7 @@ private fun BotThreadMessageList(
     resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
     resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
     onResumeSession: (String) -> Unit = {},
+    botParitySlot: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -962,6 +965,11 @@ private fun BotThreadMessageList(
         if (browserCapability.readEnabled) {
             item(key = "browser-cap", contentType = "browser-cap") {
                 BotBrowserCapabilityRow(capability = browserCapability)
+            }
+        }
+        if (botParitySlot != null) {
+            item(key = "bot-parity", contentType = "bot-parity") {
+                botParitySlot()
             }
         }
         if (browserActivity.hasActivity) {

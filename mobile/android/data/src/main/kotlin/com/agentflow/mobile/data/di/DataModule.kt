@@ -2,7 +2,13 @@ package com.agentflow.mobile.data.di
 
 import com.agentflow.mobile.data.repository.AccountFailoverRepositoryImpl
 import com.agentflow.mobile.data.repository.AfActionRepositoryImpl
+import com.agentflow.mobile.data.repository.AfParityRepositoryImpl
 import com.agentflow.mobile.data.repository.ApprovalRepositoryImpl
+import com.agentflow.mobile.data.repository.BotParityRepositoryImpl
+import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
+import com.agentflow.mobile.domain.repository.AfParityRepository
+import com.agentflow.mobile.domain.repository.BotParityRepository
+import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
 import com.agentflow.mobile.data.repository.IncidentRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
@@ -231,4 +237,16 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindSessionWorkItemsRepository(impl: SessionWorkItemsRepositoryImpl): SessionWorkItemsRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindBotParityRepository(impl: BotParityRepositoryImpl): BotParityRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindSessionParityRepository(impl: SessionParityRepositoryImpl): SessionParityRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindAfParityRepository(impl: AfParityRepositoryImpl): AfParityRepository
 }

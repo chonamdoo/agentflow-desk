@@ -96,6 +96,7 @@ internal fun WorkspaceScreen(
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    onAddProjectAf: (suspend (String) -> Result<String>)? = null,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -128,7 +129,12 @@ internal fun WorkspaceScreen(
         error = null
         coroutine.launch {
             try {
-                workspace.apply(host, change).onSuccess { id ->
+                val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
+                    onAddProjectAf(change.path)
+                } else {
+                    workspace.apply(host, change)
+                }
+                result.onSuccess { id ->
                     show(null)
                     revision++
                     onRefresh()

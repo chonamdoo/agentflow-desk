@@ -77,6 +77,7 @@ data class ReviewConfigStatus(
     val availableModels: Map<String, List<ReviewModelOption>> = emptyMap(),
     val supportsEffort: Map<String, Boolean> = emptyMap(),
     val parseIssues: List<String> = emptyList(),
+    val kitCapabilities: List<String> = emptyList(),
 )
 
 @Immutable

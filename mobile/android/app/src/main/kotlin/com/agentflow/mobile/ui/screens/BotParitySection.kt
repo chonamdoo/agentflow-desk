@@ -1,0 +1,526 @@
+package com.agentflow.mobile.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.FilterPill
+import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotDashboardSnapshot
+import com.agentflow.mobile.core.model.BotDashboardStateKind
+import com.agentflow.mobile.core.model.BotMemoryDraft
+import com.agentflow.mobile.core.model.BotMemoryNote
+import com.agentflow.mobile.core.model.BotPageBlock
+import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.viewmodel.BotParityUiState
+
+private enum class BotParityTab(val label: String) {
+    DASHBOARD("대시보드"),
+    MEMORY("기억"),
+    PAGES("자료"),
+    TONE("말투"),
+    CHECKLIST("체크리스트"),
+}
+
+@Composable
+fun BotParitySection(
+    state: BotParityUiState,
+    onRefresh: () -> Unit,
+    onOpenPage: (String) -> Unit,
+    onClosePage: () -> Unit,
+    onRevokePage: (String) -> Unit,
+    onConfirmDashboard: (String) -> Unit,
+    onEditMemoryDraft: (BotMemoryDraft?) -> Unit,
+    onSaveMemoryDraft: () -> Unit,
+    onApproveMemory: (BotMemoryNote) -> Unit,
+    onForgetMemory: (BotMemoryNote) -> Unit,
+    onToggleChecklistItem: (String, Boolean, String?) -> Unit,
+    onSelectChecklistBlock: (String) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
+    val tokens = AgentFlowTokens.colors
+    Column(
+        modifier = modifier.fillMaxWidth().testTag("bot-parity-section"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SectionLabel("봇 상세 · 패리티")
+            TextButton(onClick = onRefresh, enabled = !state.loading) {
+                Text(if (state.loading) "불러오는 중" else "새로고침")
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        ) {
+            BotParityTab.entries.forEach { tab ->
+                FilterPill(
+                    label = tab.label,
+                    selected = selectedTab == tab,
+                    onClick = { selectedTab = tab },
+                )
+            }
+        }
+        state.noticeMessage?.let { msg ->
+            NoticeBox("알림", msg, emphasized = false)
+        }
+        when (selectedTab) {
+            BotParityTab.DASHBOARD -> BotDashboardCard(state, onConfirmDashboard)
+            BotParityTab.MEMORY -> BotMemoryCard(state, onEditMemoryDraft, onApproveMemory, onForgetMemory)
+            BotParityTab.PAGES -> BotPagesCard(state, onOpenPage, onRevokePage)
+            BotParityTab.TONE -> BotToneCard(state)
+            BotParityTab.CHECKLIST -> BotChecklistCard(state, onSelectChecklistBlock, onToggleChecklistItem)
+        }
+        if (state.selectedPageBundle != null) {
+            val bundle = state.selectedPageBundle
+            AlertDialog(
+                onDismissRequest = onClosePage,
+                title = { Text(bundle.page.title.ifBlank { bundle.page.pageId }) },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    ) {
+                        Text(
+                            "형식: ${bundle.sourceKind} · v${bundle.page.currentVersion}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                        bundle.blocks.forEach { block ->
+                            when (block) {
+                                is BotPageBlock.Heading -> Text(block.text, style = MaterialTheme.typography.titleSmall)
+                                is BotPageBlock.Text -> Text(block.text, style = MaterialTheme.typography.bodyMedium)
+                                is BotPageBlock.Metric -> KeyValueRow(block.label, block.value)
+                                is BotPageBlock.BulletList -> Column {
+                                    block.items.forEach { item -> Text("· $item", style = MaterialTheme.typography.bodyMedium) }
+                                }
+                                is BotPageBlock.Code -> Text(
+                                    block.content,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                )
+                                is BotPageBlock.Unsupported -> Text(
+                                    "지원하지 않는 블록: ${block.kind}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.fg3,
+                                )
+                            }
+                        }
+                        val safePreview = bundle.safeTextPreview
+                        if (bundle.blocks.isEmpty() && !safePreview.isNullOrBlank()) {
+                            Text(safePreview, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = onClosePage) { Text("닫기") }
+                },
+            )
+        }
+        state.memoryDraft?.let { draft ->
+            BotMemoryEditorDialog(
+                draft = draft,
+                conflict = state.memoryConflict,
+                error = state.memoryError,
+                saving = state.mutatingMemory,
+                writable = state.writable,
+                onChange = onEditMemoryDraft,
+                onSave = onSaveMemoryDraft,
+                onDismiss = { onEditMemoryDraft(null) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotToneCard(state: BotParityUiState) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(Modifier.testTag("bot-tone-card")) {
+        Text("말투 지침", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+        state.toneError?.let { err ->
+            NoticeBox("말투 조회 알림", err, tone = NoticeTone.DANGER)
+        }
+        val tone = state.tone?.tone
+        if (tone == null) {
+            Text("등록된 말투 파일이 없습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        } else {
+            KeyValueRow("파일", tone.fileName)
+            KeyValueRow("크기", "${tone.bytes} B")
+            Text(
+                tone.content,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = tokens.fg2,
+            )
+        }
+        NoticeBox(
+            title = "모바일 변경 제한",
+            body = state.tone?.mutationBlockedReason
+                ?: "말투 파일 변경은 데스크톱 소유자 또는 SSH 연결에서만 가능합니다 (owner_approval_required).",
+            emphasized = false,
+        )
+    }
+}
+
+@Composable
+private fun BotPagesCard(
+    state: BotParityUiState,
+    onOpenPage: (String) -> Unit,
+    onRevokePage: (String) -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(Modifier.testTag("bot-pages-card")) {
+        Text("봇 자료", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+        state.pagesError?.let { err ->
+            NoticeBox("자료 알림", err, tone = NoticeTone.WARN)
+        }
+        if (state.pages.isEmpty()) {
+            Text("등록된 자료가 없습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        } else {
+            state.pages.forEach { page ->
+                val busy = page.pageId in state.busyPageIds
+                val revoked = page.isRevoked
+                val expired = page.isExpired(System.currentTimeMillis())
+                val statusLabel = when {
+                    revoked -> "철회됨"
+                    expired -> "만료됨"
+                    else -> "v${page.currentVersion}"
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(page.title.ifBlank { page.pageId }, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                        StatusPill(
+                            text = statusLabel,
+                            tone = if (revoked || expired) StatusTone.FAILED else StatusTone.IDLE,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        TextButton(
+                            onClick = { onOpenPage(page.pageId) },
+                            enabled = !busy && !revoked && !expired,
+                        ) { Text("열기") }
+                        if (state.writable && !revoked) {
+                            TextButton(
+                                onClick = { onRevokePage(page.pageId) },
+                                enabled = !busy,
+                            ) { Text("철회", color = tokens.failed) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotDashboardCard(
+    state: BotParityUiState,
+    onConfirmDashboard: (String) -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(Modifier.testTag("bot-dashboard-card")) {
+        Text("봇 대시보드", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+        if (state.dashboardRevoked) {
+            NoticeBox("대시보드가 철회됐습니다", "이전 내용은 제거됐습니다.", tone = NoticeTone.DANGER)
+            return@DsCard
+        }
+        state.dashboardError?.let { err ->
+            NoticeBox("대시보드 알림", err, tone = NoticeTone.WARN)
+        }
+        when (val dash = state.dashboard) {
+            null -> Text("표시할 대시보드 정보가 없습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            is BotDashboardSnapshot.Deleted -> {
+                NoticeBox(
+                    "삭제된 대시보드",
+                    if (dash.canRestore) "복구할 수 있는 상태입니다." else "삭제 상태입니다.",
+                    tone = NoticeTone.WARN,
+                )
+            }
+            is BotDashboardSnapshot.Active -> {
+                StatusPill("상태: ${dash.state.wire}", if (dash.stale) StatusTone.NEEDS else StatusTone.IDLE)
+                if (dash.goal.isNotBlank()) KeyValueRow("목표", dash.goal)
+                KeyValueRow("대기 승인", "${dash.pendingApprovalsCount}건")
+                dash.metrics.forEach { metric ->
+                    val displayValue = when {
+                        metric.valueState != "known" || metric.value == null -> "미확인"
+                        metric.isKnownZero -> "0 ${metric.unit}".trim()
+                        else -> "${metric.value} ${metric.unit}".trim()
+                    }
+                    KeyValueRow(metric.label, displayValue)
+                }
+                val preview = dash.preview
+                if (dash.state == BotDashboardStateKind.PREVIEW && preview != null && state.writable) {
+                    PrimaryActionButton(
+                        label = if (state.mutatingDashboard) "확정 중" else "대시보드 확정",
+                        onClick = { onConfirmDashboard(preview.previewSha256) },
+                        enabled = !state.mutatingDashboard,
+                        modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-confirm"),
+                    )
+                }
+                if (dash.decisionItems.isNotEmpty()) {
+                    Text("결정 항목 ${dash.decisionItems.size}건", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+                    dash.decisionItems.forEach { item ->
+                        Text("· ${item.title} (${item.status})", style = MaterialTheme.typography.bodySmall, color = tokens.fg2)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotMemoryCard(
+    state: BotParityUiState,
+    onEditMemoryDraft: (BotMemoryDraft?) -> Unit,
+    onApproveMemory: (BotMemoryNote) -> Unit,
+    onForgetMemory: (BotMemoryNote) -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(Modifier.testTag("bot-memory-card")) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("봇 기억", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+            if (state.writable) {
+                TextButton(
+                    onClick = { onEditMemoryDraft(BotMemoryDraft(title = "", body = "")) },
+                    enabled = !state.mutatingMemory,
+                ) { Text("기억 추가") }
+            }
+        }
+        state.memoryError?.let { err ->
+            NoticeBox(
+                title = if (state.memoryConflict) "기억이 변경됐습니다" else "기억 알림",
+                body = err,
+                tone = if (state.memoryConflict) NoticeTone.WARN else NoticeTone.DANGER,
+            )
+        }
+        if (state.memoryNotes.isEmpty()) {
+            Text("저장된 기억이 없습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        } else {
+            state.memoryNotes.forEach { note ->
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(note.title.ifBlank { note.noteId }, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                        StatusPill("${note.status} · r${note.rev}", StatusTone.IDLE)
+                    }
+                    Text(note.body, style = MaterialTheme.typography.bodySmall, color = tokens.fg2)
+                    if (state.writable) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                            if (note.status == "active") {
+                                TextButton(
+                                    onClick = {
+                                        onEditMemoryDraft(
+                                            BotMemoryDraft(
+                                                noteId = note.noteId,
+                                                title = note.title,
+                                                body = note.body,
+                                                pinned = note.pinned,
+                                                priority = note.priority,
+                                                expiresAt = note.expiresAt,
+                                                sourceRef = note.sourceRef,
+                                                scopeRef = note.scopeRef,
+                                                expectedRev = note.rev,
+                                                expectedBodySha256 = note.bodySha256,
+                                            ),
+                                        )
+                                    },
+                                    enabled = !state.mutatingMemory,
+                                ) { Text("수정") }
+                            }
+                            if (note.status == "pending" || note.status == "quarantined") {
+                                TextButton(
+                                    onClick = { onApproveMemory(note) },
+                                    enabled = !state.mutatingMemory,
+                                ) { Text("승인") }
+                            }
+                            TextButton(
+                                onClick = { onForgetMemory(note) },
+                                enabled = !state.mutatingMemory,
+                            ) { Text("삭제", color = tokens.failed) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotMemoryEditorDialog(
+    draft: BotMemoryDraft,
+    conflict: Boolean,
+    error: String?,
+    saving: Boolean,
+    writable: Boolean,
+    onChange: (BotMemoryDraft) -> Unit,
+    onSave: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text(if (draft.noteId == null) "기억 추가" else "기억 수정") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                OutlinedTextField(
+                    value = draft.title,
+                    onValueChange = { onChange(draft.copy(title = it)) },
+                    label = { Text("제목") },
+                    singleLine = true,
+                    enabled = writable && !saving,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = draft.body,
+                    onValueChange = { onChange(draft.copy(body = it)) },
+                    label = { Text("내용") },
+                    minLines = 3,
+                    enabled = writable && !saving,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (conflict) {
+                    NoticeBox(
+                        "버전 충돌",
+                        "초안을 유지했습니다. 최신 버전을 확인한 뒤 다시 저장하세요.",
+                        tone = NoticeTone.WARN,
+                    )
+                }
+                error?.takeIf { !conflict }?.let { err ->
+                    NoticeBox("저장 실패", err, tone = NoticeTone.DANGER)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onSave,
+                enabled = writable && !saving && draft.title.isNotBlank() && draft.body.isNotBlank(),
+            ) { Text(if (saving) "저장 중" else "저장") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) { Text("닫기") }
+        },
+    )
+}
+
+@Composable
+private fun BotChecklistCard(
+    state: BotParityUiState,
+    onSelectBlock: (String) -> Unit,
+    onToggleItem: (String, Boolean, String?) -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    var manualBlockId by rememberSaveable(state.botId) { mutableStateOf(state.checklistBlockId.orEmpty()) }
+    DsCard(Modifier.testTag("bot-checklist-card")) {
+        Text("결과 체크리스트", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+        if (state.availableChecklistBlockIds.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            ) {
+                state.availableChecklistBlockIds.forEach { blockId ->
+                    FilterPill(
+                        label = blockId,
+                        selected = state.checklistBlockId == blockId,
+                        onClick = {
+                            manualBlockId = blockId
+                            onSelectBlock(blockId)
+                        },
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            OutlinedTextField(
+                value = manualBlockId,
+                onValueChange = { manualBlockId = it },
+                label = { Text("블록 ID") },
+                singleLine = true,
+                modifier = Modifier.weight(1f).testTag("bot-checklist-block-input"),
+            )
+            SecondaryActionButton(
+                label = "불러오기",
+                onClick = { onSelectBlock(manualBlockId) },
+                enabled = manualBlockId.isNotBlank(),
+                modifier = Modifier.testTag("bot-checklist-load-button"),
+            )
+        }
+        if (state.checklistUnavailable) {
+            NoticeBox(
+                "기능 비활성",
+                "서버 기능 표지 bots.result_checklists가 사용 불가 상태입니다.",
+                tone = NoticeTone.WARN,
+            )
+            return@DsCard
+        }
+        state.checklistError?.let { err ->
+            NoticeBox("체크리스트 알림", err, tone = NoticeTone.WARN)
+        }
+        val checklist = state.checklist
+        if (checklist == null) {
+            Text("표시할 체크리스트 블록이 없습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            return@DsCard
+        }
+        checklist.items.forEach { item ->
+            val busy = item.itemId in state.busyChecklistItemIds
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                Checkbox(
+                    checked = item.checked,
+                    onCheckedChange = { checked ->
+                        onToggleItem(item.itemId, checked, checklist.conversationId)
+                    },
+                    enabled = state.writable && !busy,
+                )
+                Text(item.itemId, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+            }
+        }
+    }
+}

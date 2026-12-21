@@ -138,6 +138,8 @@ fun ProjectSessionScreen(
     recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(),
     subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
+    compactAction: (@Composable () -> Unit)? = null,
+    toolApprovalsSlot: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -241,6 +243,7 @@ fun ProjectSessionScreen(
                             onClick = recallActions.onOpenSearchSheet,
                             modifier = Modifier.testTag("project-session-recall-search-button"),
                         )
+                        compactAction?.invoke()
                     }
                 }
             }
@@ -254,6 +257,11 @@ fun ProjectSessionScreen(
                         isArchived = session?.isArchived == true,
                         actions = workItemsActions,
                     )
+                }
+                if (toolApprovalsSlot != null) {
+                    item(key = "session-tool-approvals") {
+                        toolApprovalsSlot()
+                    }
                 }
             }
             if (state.subagents.items.isNotEmpty()) {

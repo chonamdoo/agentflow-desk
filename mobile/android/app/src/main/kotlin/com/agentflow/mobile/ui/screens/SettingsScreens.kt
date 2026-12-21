@@ -131,6 +131,7 @@ fun SettingsScreen(
     onRequestProviderCliUpdate: ((CliProviderId) -> Unit)? = null,
     projects: List<RegisteredProject> = emptyList(),
     start: SettingsStart = SettingsStart.INDEX,
+    afParityViewModel: com.agentflow.mobile.viewmodel.AfParityViewModel? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -202,7 +203,15 @@ fun SettingsScreen(
         return
     }
     if (current == SettingsPage.REVIEW) {
-        CodeReviewSettingsRoute(host, writable, onBack = { page = null }, onOpenPairing = onOpenPairing, modifier = modifier, onCloseSettings = onBack)
+        CodeReviewSettingsRoute(
+            host,
+            writable,
+            onBack = { page = null },
+            onOpenPairing = onOpenPairing,
+            modifier = modifier,
+            afParityViewModel = afParityViewModel,
+            onCloseSettings = onBack,
+        )
         return
     }
     if (current == SettingsPage.APPROVED_MEMORY) {
