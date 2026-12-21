@@ -50,18 +50,38 @@ test("project settings → code review shows a disconnected project without mode
   };
   await expectReadOnly();
   await page.screenshot({ path: info.outputPath("review-desktop.png") });
-  await page.setViewportSize({ width: 375, height: 812 });
+  const resize = async (width: number) => {
+    await page.setViewportSize({ width, height: 812 });
+    const innerWidth = await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
+      return window.innerWidth;
+    });
+    expect(innerWidth).toBe(width);
+    return innerWidth;
+  };
+  await resize(375);
   const menu = page.getByRole("combobox", { name: "코드 리뷰 메뉴" });
   await expect(menu).toBeVisible();
-  for (const width of [320, 375]) {
-    await page.setViewportSize({ width, height: 812 });
+  for (const [step, width] of [320, 375, 320, 375].entries()) {
+    const innerWidth = await resize(width);
     const projectMenu = page.getByRole("combobox", { name: "프로젝트 전환" });
+    const measured: { innerWidth: number; left: number; right: number; height: number }[] = [];
     for (const control of [menu, projectMenu, page.getByRole("button", { name: "다시 조회" })]) {
       const box = await control.boundingBox();
       if (!box) throw new Error("Missing project review control");
-      expect(box.height).toBeGreaterThanOrEqual(44);
-      expect(box.x).toBeGreaterThanOrEqual(0);
-      expect(box.x + box.width).toBeLessThanOrEqual(width);
+      measured.push({ innerWidth, left: box.x, right: box.x + box.width, height: box.height });
+    }
+    await info.attach(`review-layout-${step + 1}-${width}.json`, {
+      body: JSON.stringify(measured),
+      contentType: "application/json",
+    });
+    for (const { left, right, height } of measured) {
+      expect(height).toBeGreaterThanOrEqual(44);
+      expect(left).toBeGreaterThanOrEqual(0);
+      expect(right).toBeLessThanOrEqual(width);
     }
   }
   for (const view of ["candidates", "editor", "models"]) {
@@ -75,7 +95,7 @@ test("project settings → code review shows a disconnected project without mode
   const back = page.getByRole("button", { name: "평가로" });
   await expect(back).toBeEnabled();
   for (const width of [320, 375]) {
-    await page.setViewportSize({ width, height: 812 });
+    await resize(width);
     for (const control of [menu, back]) {
       const box = await control.boundingBox();
       if (!box) throw new Error("Missing project review control");

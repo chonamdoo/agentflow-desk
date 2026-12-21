@@ -159,8 +159,6 @@ function DailyReview() {
   );
 }
 
-const noReportCodes = new Set(["review_not_connected", "not_connected"]);
-
 function describeState(busy: boolean, error: unknown) {
   if (busy)
     return {
@@ -176,11 +174,17 @@ function describeState(busy: boolean, error: unknown) {
     };
   const status = error instanceof ApiRequestError ? error.status : undefined;
   const code = error instanceof ApiRequestError ? error.code : undefined;
-  if (status === 404 && code !== undefined && noReportCodes.has(code))
+  if (status === 404 && code === "review_not_connected")
     return {
       title: "연결된 평가 결과 없음",
       description: "이 프로젝트에 저장된 코드 리뷰 평가 보고서가 없습니다.",
       Icon: Layers,
+    };
+  if (status === 404 && code === "not_connected")
+    return {
+      title: "평가 조회 불가",
+      description: "이 연결에서는 코드 리뷰 평가를 조회할 수 없습니다.",
+      Icon: AlertTriangle,
     };
   if (status === 401)
     return {
@@ -310,7 +314,7 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
     queryKey: ["project-review-outcomes", scope],
     queryFn: ({ signal }) => {
       if (!client.getProjectReviewOutcomes)
-        throw new ApiRequestError(404, "not_connected", "연결된 평가 결과 없음");
+        throw new ApiRequestError(404, "not_connected", "평가 조회 불가");
       return client.getProjectReviewOutcomes(projectId, signal).then((report) => report ?? null);
     },
     retry: false,

@@ -230,12 +230,16 @@ describe("project review outcomes", () => {
     expect(screen.queryByText("model-a")).toBeNull();
   });
   it("tells permission, missing connection, stale and generic failures apart", async () => {
-    const cases = [
+    const cases: ReadonlyArray<readonly [ApiRequestError, string | RegExp]> = [
+      [new ApiRequestError(401, "unauthorized", "expired"), "다시 연결 필요"],
       [new ApiRequestError(403, "forbidden", "denied"), "조회 권한 없음"],
       [new ApiRequestError(404, "review_not_connected", "missing"), "연결된 평가 결과 없음"],
+      [new ApiRequestError(404, "not_connected", "조회 연결 대기"), "평가 조회 불가"],
+      [new ApiRequestError(404, "project_not_found", "gone"), /찾을 수 없음/],
+      [new ApiRequestError(0, "network", "offline"), "서버 연결 실패"],
       [new ApiRequestError(503, "unavailable", "stale"), "최신 집계 없음"],
       [new ApiRequestError(500, "internal", "broken"), "조회 실패"],
-    ] as const;
+    ];
     for (const [error, heading] of cases) {
       const client = createMockClient();
       const read = vi.fn(async () => {
@@ -260,6 +264,23 @@ describe("project review outcomes", () => {
       } finally {
         unmount();
       }
+    }
+  });
+  it("keeps a missing client method apart from a missing report", async () => {
+    const client = Object.assign(createMockClient(), { getProjectReviewOutcomes: undefined });
+    const { unmount } = renderWithClient(<ProjectReviewPage projectId="a" />, client, {
+      withRouter: true,
+    });
+    try {
+      expect(await screen.findByRole("heading", { name: "평가 조회 불가" })).toBeTruthy();
+      expect(screen.queryByRole("heading", { name: "연결된 평가 결과 없음" })).toBeNull();
+      expect(screen.queryByText("연결된 평가 결과 없음")).toBeNull();
+      expect(screen.queryByText("조회 연결 대기")).toBeNull();
+      expect(screen.queryByText("model-a")).toBeNull();
+      expect(screen.getByRole("button", { name: /다시 조회/ })).toBeTruthy();
+      expectReadOnly();
+    } finally {
+      unmount();
     }
   });
   it("asks to reconnect without reading while unauthorized and reads after authorization returns", async () => {
@@ -329,6 +350,7 @@ describe("project review outcomes", () => {
     fireEvent.click(screen.getByText("switch"));
     expect(await screen.findByRole("heading", { name: "연결된 평가 결과 없음" })).toBeTruthy();
     expect(screen.queryByText("조회 연결 대기")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "평가 조회 불가" })).toBeNull();
     expect(read.mock.calls[0]?.[1]?.aborted).toBe(true);
     deferred.resolve(report());
     await deferred.promise;
