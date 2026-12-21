@@ -2666,6 +2666,7 @@ struct BotCliTurn {
     cli: ProviderCli,
     provider: String,
     account_id: Option<String>,
+    auth_generation: Option<i64>,
     model: Option<String>,
     effort: Option<String>,
     extra_env: BTreeMap<String, String>,
@@ -2905,6 +2906,11 @@ fn is_supported_isolated_provider(norm_provider: &str) -> bool {
         || LegacySubagentHarness::from_id(norm_provider).is_some()
 }
 
+pub(crate) struct ResolvedAccountRuntimeEnv {
+    pub(crate) env: ProviderAccountRuntimeEnv,
+    pub(crate) auth_generation: Option<i64>,
+}
+
 pub(crate) async fn resolve_account_runtime_env(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -2913,6 +2919,26 @@ pub(crate) async fn resolve_account_runtime_env(
     profile_dir: Option<&str>,
     subscription_only: bool,
 ) -> Result<ProviderAccountRuntimeEnv, CliTurnError> {
+    resolve_account_runtime_env_with_generation(
+        db,
+        data_dir,
+        provider,
+        account_id,
+        profile_dir,
+        subscription_only,
+    )
+    .await
+    .map(|resolved| resolved.env)
+}
+
+pub(crate) async fn resolve_account_runtime_env_with_generation(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+    profile_dir: Option<&str>,
+    subscription_only: bool,
+) -> Result<ResolvedAccountRuntimeEnv, CliTurnError> {
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
@@ -2938,7 +2964,10 @@ pub(crate) async fn resolve_account_runtime_env(
                 return Err(CliTurnError::new(pre_err.code, pre_err.message));
             }
         }
-        return Ok(ProviderAccountRuntimeEnv { env, env_remove });
+        return Ok(ResolvedAccountRuntimeEnv {
+            env: ProviderAccountRuntimeEnv { env, env_remove },
+            auth_generation: Some(0),
+        });
     };
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
@@ -3045,7 +3074,16 @@ pub(crate) async fn resolve_account_runtime_env(
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
         env_remove.extend(provider_isolated_subscription_env_removals(&norm_provider));
     }
-    Ok(ProviderAccountRuntimeEnv { env, env_remove })
+    let auth_generation = Some(
+        acc.get("authGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1),
+    );
+    Ok(ResolvedAccountRuntimeEnv {
+        env: ProviderAccountRuntimeEnv { env, env_remove },
+        auth_generation,
+    })
 }
 
 struct BotCliSpec<'a> {
@@ -3112,7 +3150,7 @@ impl BotCliTurn {
                 )?
             }
         };
-        let runtime_env = resolve_account_runtime_env(
+        let resolved_runtime_env = resolve_account_runtime_env_with_generation(
             &runtime.db,
             &runtime.data_dir,
             &spec.provider,
@@ -3121,6 +3159,8 @@ impl BotCliTurn {
             spec.subscription_only,
         )
         .await?;
+        let runtime_env = resolved_runtime_env.env;
+        let auth_generation = resolved_runtime_env.auth_generation;
         let agy_env = if SupportedProvider::from_id(&spec.provider)
             .is_ok_and(|p| p.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
         {
@@ -3180,6 +3220,7 @@ impl BotCliTurn {
             cli,
             provider: spec.provider,
             account_id: spec.account_id,
+            auth_generation,
             model: spec.model,
             effort: spec.effort,
             extra_env: runtime_env.env,
@@ -3478,6 +3519,7 @@ impl BotCliTurn {
             project_id: self.usage_attribution.project_id.clone(),
             provider: self.provider.clone(),
             account_id: self.account_id.clone(),
+            auth_generation: self.auth_generation,
             model: self.model.clone(),
             role: self.usage_attribution.role.clone(),
             source: self.usage_attribution.source.clone(),
@@ -4767,6 +4809,7 @@ struct SubagentPoolResolution {
     class_b_disabled: bool,
     account_auth_modes: BTreeMap<String, String>,
     account_labels: BTreeMap<String, String>,
+    host_default_account_auth_generations: BTreeMap<String, i64>,
     max_concurrency: u8,
     failover_on_limit: bool,
     primary_limited: bool,
@@ -4815,6 +4858,22 @@ impl SubagentPoolResolution {
         account_id
             .and_then(|id| self.account_auth_modes.get(id))
             .map(String::as_str)
+    }
+
+    fn resolve_failed_auth_generation(
+        &self,
+        effective_account_id: Option<&str>,
+        explicit_account_id: Option<&str>,
+        captured_auth_generation: Option<i64>,
+    ) -> Option<i64> {
+        if effective_account_id == explicit_account_id {
+            captured_auth_generation
+        } else if captured_auth_generation == Some(0) {
+            effective_account_id
+                .and_then(|id| self.host_default_account_auth_generations.get(id).copied())
+        } else {
+            None
+        }
     }
 
     fn begin_failover(
@@ -5274,6 +5333,7 @@ fn resolve_subagent_pool_on_db(
     let mut default_account_by_provider: BTreeMap<String, String> = BTreeMap::new();
     let mut account_auth_modes: BTreeMap<String, String> = BTreeMap::new();
     let mut account_labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut host_default_account_auth_generations: BTreeMap<String, i64> = BTreeMap::new();
     for acc in &accounts {
         if acc.get("enabled").and_then(Value::as_bool) != Some(true)
             || acc.get("archivedAt").is_some_and(|v| !v.is_null())
@@ -5298,6 +5358,16 @@ fn resolve_subagent_pool_on_db(
             .filter(|s| !s.is_empty())
         {
             account_labels.insert(id.to_string(), label.to_string());
+        }
+        if acc.get("profileIsolation").and_then(Value::as_str) == Some("host_default")
+            && acc.get("authMode").and_then(Value::as_str) == Some("subscription_cli")
+        {
+            let auth_gen = acc
+                .get("authGeneration")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+                .max(1);
+            host_default_account_auth_generations.insert(id.to_string(), auth_gen);
         }
         let Some(kind) = acc.get("providerKind").and_then(Value::as_str) else {
             continue;
@@ -5449,6 +5519,7 @@ fn resolve_subagent_pool_on_db(
         class_b_disabled,
         account_auth_modes,
         account_labels,
+        host_default_account_auth_generations,
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
         primary_limited,
@@ -5883,6 +5954,7 @@ async fn set_bot_account_rate_limit(
     db: &Arc<DeskDb>,
     provider: &str,
     account_id: Option<&str>,
+    auth_generation: Option<i64>,
     resets_at: Option<&str>,
     limited: bool,
 ) {
@@ -5896,6 +5968,7 @@ async fn set_bot_account_rate_limit(
             d,
             &p,
             a.as_deref(),
+            auth_generation,
             r.as_deref(),
             limited,
             None,
@@ -6141,6 +6214,7 @@ async fn finalize_proactive_success(
         &runtime.db,
         &active_cli.provider,
         active_cli.account_id.as_deref(),
+        active_cli.auth_generation,
         None,
         false,
     )
@@ -6277,10 +6351,16 @@ async fn run_pass_with_failover_and_evidence(
         first_err.resets_at.as_deref(),
         &first_err.message,
     );
+    let failed_auth_generation = pool.resolve_failed_auth_generation(
+        effective_failed_account.as_deref(),
+        primary_cli.account_id.as_deref(),
+        primary_cli.auth_generation,
+    );
     set_bot_account_rate_limit(
         &runtime.db,
         &primary_cli.provider,
         effective_failed_account.as_deref(),
+        failed_auth_generation,
         primary_resets_at.as_deref(),
         true,
     )
@@ -6431,6 +6511,7 @@ async fn run_pass_with_failover_and_evidence(
                     &runtime.db,
                     &backup_cli.provider,
                     backup_cli.account_id.as_deref(),
+                    backup_cli.auth_generation,
                     None,
                     false,
                 )
@@ -6480,6 +6561,7 @@ async fn run_pass_with_failover_and_evidence(
                         &runtime.db,
                         &backup_cli.provider,
                         backup_cli.account_id.as_deref(),
+                        backup_cli.auth_generation,
                         b_reset.as_deref(),
                         true,
                     )
@@ -6613,50 +6695,58 @@ async fn run_single_subagent_task(
     )
     .await;
 
-    let (attempt_res, mut used_provider, mut used_model, mut used_account, mut failover_from) =
-        match sub_cli {
-            Ok(mut cli) => {
-                cli.subagent_pending = Some(pending_registry.clone());
-                let res = cli
-                    .run_cancellable_pass(
-                        BotPassCancel::for_turn(runtime, turn, Some(cancel_rx)),
-                        BotPassParams {
-                            thread_id: &sub_thread_id,
-                            turn_id: &sub_turn_id,
-                            prompt: &task_call.task,
-                            resume_token: None,
-                            instructions: &turn_instructions,
-                            heartbeat_interval,
-                            pass_context: BotTurnContext::Subagent,
-                        },
-                        |signal| {
-                            emit_bot_progress(
-                                runtime,
-                                turn,
-                                &sub_trace,
-                                "subagent",
-                                &format!("하위 에이전트 {} 실행 중…", task_call.slot.harness),
-                                signal,
-                            );
-                        },
-                    )
-                    .await;
-                (
-                    res,
-                    cli.provider.clone(),
-                    cli.model.clone(),
-                    cli.account_id.clone(),
-                    None,
+    let (
+        attempt_res,
+        mut used_provider,
+        mut used_model,
+        mut used_account,
+        used_auth_generation,
+        mut failover_from,
+    ) = match sub_cli {
+        Ok(mut cli) => {
+            cli.subagent_pending = Some(pending_registry.clone());
+            let res = cli
+                .run_cancellable_pass(
+                    BotPassCancel::for_turn(runtime, turn, Some(cancel_rx)),
+                    BotPassParams {
+                        thread_id: &sub_thread_id,
+                        turn_id: &sub_turn_id,
+                        prompt: &task_call.task,
+                        resume_token: None,
+                        instructions: &turn_instructions,
+                        heartbeat_interval,
+                        pass_context: BotTurnContext::Subagent,
+                    },
+                    |signal| {
+                        emit_bot_progress(
+                            runtime,
+                            turn,
+                            &sub_trace,
+                            "subagent",
+                            &format!("하위 에이전트 {} 실행 중…", task_call.slot.harness),
+                            signal,
+                        );
+                    },
                 )
-            }
-            Err(err) => (
-                Err(err),
-                primary_slot.harness.clone(),
-                primary_slot.model.clone(),
-                primary_slot.account_id.clone(),
+                .await;
+            (
+                res,
+                cli.provider.clone(),
+                cli.model.clone(),
+                cli.account_id.clone(),
+                cli.auth_generation,
                 None,
-            ),
-        };
+            )
+        }
+        Err(err) => (
+            Err(err),
+            primary_slot.harness.clone(),
+            primary_slot.model.clone(),
+            primary_slot.account_id.clone(),
+            None,
+            None,
+        ),
+    };
 
     let final_res = match attempt_res {
         Ok(ok) => Ok(ok),
@@ -6676,10 +6766,16 @@ async fn run_single_subagent_task(
                 let eff = pool
                     .effective_account_id(&used_provider, used_account.as_deref())
                     .map(str::to_string);
+                let eff_auth_gen = pool.resolve_failed_auth_generation(
+                    eff.as_deref(),
+                    used_account.as_deref(),
+                    used_auth_generation,
+                );
                 set_bot_account_rate_limit(
                     &runtime.db,
                     &used_provider,
                     eff.as_deref(),
+                    eff_auth_gen,
                     first_reset.as_deref(),
                     true,
                 )
@@ -6817,6 +6913,7 @@ async fn run_single_subagent_task(
                             &runtime.db,
                             &backup_cli.provider,
                             backup_cli.account_id.as_deref(),
+                            backup_cli.auth_generation,
                             None,
                             false,
                         )
@@ -6858,6 +6955,7 @@ async fn run_single_subagent_task(
                             &runtime.db,
                             &backup_cli.provider,
                             backup_cli.account_id.as_deref(),
+                            backup_cli.auth_generation,
                             b_reset.as_deref(),
                             true,
                         )
@@ -9640,6 +9738,126 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 )
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn implicit_primary_bot_rate_limit_uses_pool_generation_and_rejects_stale() {
+        let dir = std::env::temp_dir().join(format!("bot-imp-gen-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        db.create_bot(&json!({
+            "botId": "imp-bot",
+            "slug": "imp-bot",
+            "agentHarness": "codex",
+            "subagentConfig": {
+                "mode": "auto",
+                "maxConcurrency": 2,
+                "failoverOnLimit": true,
+                "subAgents": []
+            }
+        }))
+        .expect("bot");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-imp",
+            "providerKind": "codex",
+            "label": "Codex Imp",
+            "authMode": "subscription_cli",
+            "profileIsolation": "host_default",
+            "enabled": true
+        }))
+        .expect("account");
+
+        let pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+            .expect("initial pool");
+        let eff = pool.effective_account_id("codex", None);
+        assert_eq!(eff, Some("acc-codex-imp"));
+        assert_eq!(
+            pool.host_default_account_auth_generations
+                .get("acc-codex-imp")
+                .copied(),
+            Some(1)
+        );
+        assert_eq!(
+            pool.resolve_failed_auth_generation(eff, None, Some(0)),
+            Some(1)
+        );
+        assert_eq!(pool.resolve_failed_auth_generation(eff, None, None), None);
+
+        let stale_gen = pool.resolve_failed_auth_generation(eff, None, Some(0));
+        let bumped = db
+            .bump_provider_account_auth_generation("acc-codex-imp")
+            .expect("bump gen");
+        assert_eq!(bumped, 2);
+        let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        set_bot_account_rate_limit(&db, "codex", eff, stale_gen, Some(&future), true).await;
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+
+        let fresh_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+            .expect("fresh pool");
+        let fresh_gen = fresh_pool.resolve_failed_auth_generation(eff, None, Some(0));
+        assert_eq!(fresh_gen, Some(bumped));
+        set_bot_account_rate_limit(&db, "codex", eff, fresh_gen, Some(&future), true).await;
+        let limited_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+            .expect("limited pool");
+        assert!(limited_pool.primary_limited);
+
+        set_bot_account_rate_limit(&db, "codex", eff, fresh_gen, None, false).await;
+        let cleared_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+            .expect("cleared pool");
+        assert!(!cleared_pool.primary_limited);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn implicit_primary_host_limit_never_attributes_to_isolated_account() {
+        let dir = std::env::temp_dir().join(format!("bot-imp-iso-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        db.create_bot(&json!({
+            "botId": "imp-iso-bot",
+            "slug": "imp-iso-bot",
+            "agentHarness": "codex",
+            "subagentConfig": {
+                "mode": "auto",
+                "maxConcurrency": 2,
+                "failoverOnLimit": true,
+                "subAgents": []
+            }
+        }))
+        .expect("bot");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-iso",
+            "providerKind": "codex",
+            "label": "Codex Iso",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/codex-iso",
+            "enabled": true
+        }))
+        .expect("isolated account");
+
+        let pool =
+            resolve_subagent_pool_on_db(&db, &dir, "imp-iso-bot", "codex", None, 0).expect("pool");
+        let eff = pool.effective_account_id("codex", None);
+        assert_eq!(eff, Some("acc-codex-iso"));
+        assert!(
+            pool.host_default_account_auth_generations
+                .get("acc-codex-iso")
+                .is_none()
+        );
+        let mapped = pool.resolve_failed_auth_generation(eff, None, Some(0));
+        assert_eq!(mapped, None);
+        let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        set_bot_account_rate_limit(&db, "codex", eff, mapped, Some(&future), true).await;
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+        let after = resolve_subagent_pool_on_db(&db, &dir, "imp-iso-bot", "codex", None, 0)
+            .expect("after pool");
+        assert!(!after.primary_limited);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

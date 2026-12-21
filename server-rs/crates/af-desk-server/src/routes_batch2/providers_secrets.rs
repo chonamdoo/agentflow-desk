@@ -1235,19 +1235,9 @@ pub async fn handle(
                                                     .effective_verification_state()
                                                     == "verified"
                                                 {
-                                                    let mut quota_acc = acc_for_probe.clone();
-                                                    if let Some(snap_gen) =
-                                                        codex_out.snapshot.auth_generation
-                                                        && let Some(obj) = quota_acc.as_object_mut()
-                                                    {
-                                                        obj.insert(
-                                                            "authGeneration".to_string(),
-                                                            Value::from(snap_gen.max(acc_gen)),
-                                                        );
-                                                    }
                                                     let fresh = refresh_account_quota(
                                                         provider,
-                                                        &quota_acc,
+                                                        &acc_for_probe,
                                                         ctx,
                                                         manual_refresh,
                                                     )
@@ -1378,10 +1368,18 @@ pub async fn handle(
                                             {
                                                 Ok(generation) => {
                                                     let apply_key = acc_id.clone();
+                                                    let stale_scope =
+                                                        af_desk_db::RateLimitWriteScope {
+                                                            provider: SupportedProvider::Codex
+                                                                .id()
+                                                                .to_string(),
+                                                            account_id: apply_key,
+                                                            auth_generation: acc_gen,
+                                                        };
                                                     let started = probe_started.clone();
                                                     if let Err(err) = run_db(ctx.db, move |db| {
-                                                        db.apply_codex_quota_probe(
-                                                            &apply_key,
+                                                        db.apply_codex_quota_probe_scoped(
+                                                            &stale_scope,
                                                             generation,
                                                             &started,
                                                             Vec::new(),
@@ -1486,14 +1484,24 @@ pub async fn handle(
                                 && SupportedProvider::from_id(kind) == Ok(SupportedProvider::Claude)
                                 && crate::oncall_repro::is_owner_approval_actor(ctx.actor)
                             {
-                                crate::providers::claude_auth::reset_claude_bound_identity_for_rebind(
-                                    ctx.data_dir,
-                                    &acc_id,
-                                );
-                                ctx.state
-                                    .auth_checks
-                                    .pin_expected_identity(&acc_id, None, None);
-                                clear_probe_bound_identity(ctx.data_dir, &acc_id);
+                                let rebind_id = acc_id.clone();
+                                let db_gen = match run_db(ctx.db, move |db| {
+                                    db.bump_provider_account_auth_generation(&rebind_id)
+                                })
+                                .await
+                                {
+                                    Ok(g) => g,
+                                    Err(err) => return Some(db_error_response(err, &b1)),
+                                };
+                                let _ =
+                                    crate::providers::claude_auth::reset_claude_bound_identity_for_rebind(
+                                        ctx.data_dir,
+                                        &acc_id,
+                                        Some(db_gen),
+                                    );
+                                ctx.state.auth_checks.invalidate_account(&acc_id, db_gen);
+                                ctx.state.usage_cache.invalidate_account(&acc_id);
+                                clear_probe_bound_identity(ctx.data_dir, &acc_id, db_gen);
                             }
                             let Some(payload) = build_login_command_payload(
                                 &acc_id,
@@ -2959,13 +2967,14 @@ pub(crate) fn persist_probe_entry(
     }
 }
 
-fn clear_probe_bound_identity(data_dir: &Path, account_id: &str) {
+fn clear_probe_bound_identity(data_dir: &Path, account_id: &str, auth_generation: i64) {
     let _guard = PROBE_CACHE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let mut map = read_probes_map(data_dir);
     if let Some(entry) = map.get_mut(account_id) {
+        entry.auth_generation = Some(auth_generation);
         entry.bound_subject = None;
         entry.bound_org = None;
         entry.identity_subject = None;
@@ -4030,16 +4039,21 @@ async fn persist_checked_probe_outcome(
     let latest_account = run_db(ctx.db, move |db| db.get_provider_account(&gid))
         .await
         .ok();
-    let Some(latest_gen) = latest_account
-        .as_ref()
-        .and_then(|latest| latest.get("authGeneration").and_then(Value::as_i64))
-    else {
+    let Some(latest_acc) = latest_account.as_ref() else {
+        return false;
+    };
+    if !latest_acc["archivedAt"].is_null() {
+        return false;
+    }
+    let Some(latest_gen) = latest_acc.get("authGeneration").and_then(Value::as_i64) else {
         return false;
     };
     if latest_gen != acc_gen {
         return false;
     }
-    let prev = read_probes_map(ctx.data_dir).remove(account_id);
+    let prev = read_probes_map(ctx.data_dir)
+        .remove(account_id)
+        .filter(|p| p.auth_generation.is_none_or(|g| g >= acc_gen));
     let prev_bound_sub = prev.as_ref().and_then(|p| p.bound_subject.clone());
     let prev_bound_org = prev.as_ref().and_then(|p| p.bound_org.clone());
     match outcome {
@@ -4129,9 +4143,19 @@ async fn probe_account_quota(
     let Some(cache) = ctx.model_discovery else {
         return Ok(None);
     };
-    let auth_generation = account
-        .and_then(|a| a.get("authGeneration").and_then(Value::as_i64))
-        .unwrap_or(1);
+    let auth_generation = match account {
+        Some(a) => a
+            .get("authGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1),
+        None => 0,
+    };
+    let captured_scope = af_desk_db::RateLimitWriteScope {
+        provider: provider.id().to_string(),
+        account_id: id.to_string(),
+        auth_generation,
+    };
     let usage_key = crate::account_auth_runtime::UsageCacheKey {
         host_id: ctx.data_dir.display().to_string(),
         provider: provider.id().to_string(),
@@ -4148,8 +4172,9 @@ async fn probe_account_quota(
         .state
         .usage_cache
         .get_or_fetch(usage_key, floor_secs, manual_refresh, || async {
-            let account_id = id.to_owned();
-            let provider_id = provider.id().to_owned();
+            let account_id = captured_scope.account_id.clone();
+            let provider_id = captured_scope.provider.clone();
+            let apply_scope = captured_scope.clone();
             let started = now_iso();
             let key = account_id.clone();
             let generation = match run_db(ctx.db, move |db| db.begin_codex_quota_probe(&key)).await
@@ -4189,9 +4214,8 @@ async fn probe_account_quota(
                     session_id: None,
                 })
                 .collect();
-            let apply_account_id = account_id.clone();
             let applied = run_db(ctx.db, move |db| {
-                db.apply_codex_quota_probe(&apply_account_id, generation, &started, windows)
+                db.apply_codex_quota_probe_scoped(&apply_scope, generation, &started, windows)
             })
             .await;
             match applied {
@@ -5126,7 +5150,7 @@ async fn handle_provider_account_logout(
         Err(err) => return db_error_response(err, b1),
     };
     let next_gen = provider_gen.map_or(db_gen, |pg| db_gen.max(pg));
-    ctx.state.auth_checks.invalidate_account(&id, next_gen);
+    ctx.state.auth_checks.invalidate_account(&id, db_gen);
     ctx.state.usage_cache.invalidate_account(&id);
     logged_out_snapshot.auth_generation = Some(next_gen);
     persist_probe_entry(ctx.data_dir, &id, &logged_out_snapshot);

@@ -3337,10 +3337,14 @@ pub(crate) async fn resolve_session_account_isolation(
     account_id: Option<&str>,
     turn: Option<(&str, &str)>,
 ) -> Result<(BTreeMap<String, String>, Vec<String>, Option<String>), CliTurnError> {
-    resolve_session_account_isolation_with_agy_home(db, data_dir, provider, account_id, turn, None)
-        .await
+    let (env, env_remove, resolved_id, _) = resolve_session_account_isolation_with_agy_home(
+        db, data_dir, provider, account_id, turn, None,
+    )
+    .await?;
+    Ok((env, env_remove, resolved_id))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn resolve_session_account_isolation_for_state(
     state: &Batch3State,
     db: &Arc<DeskDb>,
@@ -3349,6 +3353,30 @@ pub(crate) async fn resolve_session_account_isolation_for_state(
     account_id: Option<&str>,
     turn: Option<(&str, &str)>,
 ) -> Result<(BTreeMap<String, String>, Vec<String>, Option<String>), CliTurnError> {
+    let (env, env_remove, resolved_id, _) =
+        resolve_session_account_isolation_for_state_with_generation(
+            state, db, data_dir, provider, account_id, turn,
+        )
+        .await?;
+    Ok((env, env_remove, resolved_id))
+}
+
+pub(crate) async fn resolve_session_account_isolation_for_state_with_generation(
+    state: &Batch3State,
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+    turn: Option<(&str, &str)>,
+) -> Result<
+    (
+        BTreeMap<String, String>,
+        Vec<String>,
+        Option<String>,
+        Option<i64>,
+    ),
+    CliTurnError,
+> {
     let isolated_home = drivers::test_provider_home_dir(state);
     resolve_session_account_isolation_with_agy_home(
         db,
@@ -3396,7 +3424,15 @@ async fn resolve_session_account_isolation_with_agy_home(
     account_id: Option<&str>,
     turn: Option<(&str, &str)>,
     isolated_home: Option<&Path>,
-) -> Result<(BTreeMap<String, String>, Vec<String>, Option<String>), CliTurnError> {
+) -> Result<
+    (
+        BTreeMap<String, String>,
+        Vec<String>,
+        Option<String>,
+        Option<i64>,
+    ),
+    CliTurnError,
+> {
     let official = SupportedProvider::from_id(provider)
         .map_err(|err| CliTurnError::new("unsupported_provider", err.to_string()))?;
     let desc = official.descriptor();
@@ -3538,11 +3574,20 @@ async fn resolve_session_account_isolation_with_agy_home(
             matched_endpoint,
         );
     }
+    let auth_generation = match matched.as_ref() {
+        Some(acc) => Some(
+            acc.get("authGeneration")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+                .max(1),
+        ),
+        None => Some(0),
+    };
     let resolved_id = matched.and_then(|mut a| match a.get_mut("id")?.take() {
         Value::String(id) => Some(id),
         _ => None,
     });
-    Ok((env, env_remove, resolved_id))
+    Ok((env, env_remove, resolved_id, auth_generation))
 }
 
 pub(crate) async fn resolve_agy_env_for_session(
@@ -6384,6 +6429,7 @@ pub(crate) struct UsagePersistenceTarget {
     pub(crate) project_id: Option<String>,
     pub(crate) provider: String,
     pub(crate) account_id: Option<String>,
+    pub(crate) auth_generation: Option<i64>,
     pub(crate) model: Option<String>,
     pub(crate) role: String,
     pub(crate) source: String,
@@ -6546,6 +6592,7 @@ pub(crate) async fn persist_usage_snapshot(
     let codex_is_resumed = target.codex_is_resumed;
     let prefix_sha256 = target.prefix_sha256;
     let started_at = target.started_at;
+    let auth_generation = target.auth_generation;
 
     let usage_mode = SupportedProvider::from_id(&provider)
         .map(|p| p.descriptor().capabilities.usage_mode)
@@ -6622,12 +6669,38 @@ pub(crate) async fn persist_usage_snapshot(
                     session_id: Some(session_id.clone()),
                 })
                 .collect();
-            af_desk_db::write_usage::record_turn_usage_and_limits_on_conn(
-                tx,
-                usage_input,
-                codex_ctx,
-                &limits,
-            )?;
+            if let Some(auth_gen) = auth_generation.filter(|g| *g >= 0) {
+                let scope = af_desk_db::RateLimitWriteScope {
+                    provider: provider.clone(),
+                    account_id: account_id.clone(),
+                    auth_generation: auth_gen,
+                };
+                match af_desk_db::write_usage::record_turn_usage_and_limits_scoped_on_conn(
+                    tx,
+                    &scope,
+                    usage_input.clone(),
+                    codex_ctx.clone(),
+                    &limits,
+                ) {
+                    Ok(()) => {}
+                    Err(DbError::InvalidInput { .. }) => {
+                        af_desk_db::write_usage::record_turn_usage_and_limits_on_conn(
+                            tx,
+                            usage_input,
+                            codex_ctx,
+                            &[],
+                        )?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                af_desk_db::write_usage::record_turn_usage_and_limits_on_conn(
+                    tx,
+                    usage_input,
+                    codex_ctx,
+                    &[],
+                )?;
+            }
             if let Some((flag_key, next_state)) = acp_cost_update
                 && let Ok(payload) = serde_json::to_string(&next_state)
             {
@@ -6677,6 +6750,7 @@ fn classify_usage_snapshot_limit_scope(
 
 struct SessionTurnUsageMeta<'a> {
     resolved_account_id: Option<&'a str>,
+    auth_generation: Option<i64>,
     thread_id: &'a str,
     turn_id: &'a str,
     parsed_resume_token: Option<&'a str>,
@@ -6725,6 +6799,7 @@ async fn persist_session_turn_usage(
             project_id: a.project_id,
             provider: a.provider,
             account_id: Some(meta.resolved_account_id.map_or(a.account_id, str::to_owned)),
+            auth_generation: meta.auth_generation,
             model: executed_model_override.or(Some(a.model)),
             role: a.role,
             source: a.source,
@@ -6745,6 +6820,7 @@ async fn persist_session_turn_usage(
                 .resolved_account_id
                 .map(str::to_owned)
                 .or_else(|| session.account_id.clone()),
+            auth_generation: meta.auth_generation,
             model: executed_model_override.or_else(|| session.model.clone()),
             role: session.role.clone(),
             source: "user".to_string(),
@@ -8811,8 +8887,8 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
 
-        let (account_env, account_env_remove, mut resolved_account_id) =
-            match resolve_session_account_isolation_for_state(
+        let (account_env, account_env_remove, mut resolved_account_id, mut turn_auth_generation) =
+            match resolve_session_account_isolation_for_state_with_generation(
                 &state,
                 &db,
                 &data_dir,
@@ -9985,6 +10061,7 @@ pub fn spawn_session_turn_with_provenance(
                 &session,
                 SessionTurnUsageMeta {
                     resolved_account_id: resolved_account_id.as_deref(),
+                    auth_generation: turn_auth_generation,
                     thread_id: &thread_id,
                     turn_id: &turn_id,
                     parsed_resume_token: None,
@@ -10068,6 +10145,7 @@ pub fn spawn_session_turn_with_provenance(
                 .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
             let meta = SessionTurnUsageMeta {
                 resolved_account_id: resolved_account_id.as_deref(),
+                auth_generation: turn_auth_generation,
                 thread_id: &thread_id,
                 turn_id: &turn_id,
                 parsed_resume_token: None,
@@ -10103,6 +10181,7 @@ pub fn spawn_session_turn_with_provenance(
                 first_limit_scope: &first_limit_scope,
                 first_zero_side_effects,
                 public_project_id: &public_project_id_slot,
+                initial_auth_generation: turn_auth_generation,
             };
             let cancel_failover_turn = |cancelled_files: Option<Value>, sess: &SessionRecord| {
                 let (s_id, t_id, th_id) = (sess.id.clone(), turn_id.clone(), thread_id.clone());
@@ -10148,6 +10227,7 @@ pub fn spawn_session_turn_with_provenance(
                 work_items_delivery = switched.work_items_delivery;
                 evidence_sink = switched.evidence_sink;
                 turn_started_at_ms = switched.started_ms;
+                turn_auth_generation = switched.auth_generation;
                 (
                     Ok(switched.output),
                     (switched.origin, switched.origin_reset),
@@ -10286,6 +10366,7 @@ pub fn spawn_session_turn_with_provenance(
                 &session,
                 SessionTurnUsageMeta {
                     resolved_account_id: resolved_account_id.as_deref(),
+                    auth_generation: turn_auth_generation,
                     thread_id: &thread_id,
                     turn_id: &turn_id,
                     parsed_resume_token: resume_tok,
@@ -10375,6 +10456,7 @@ pub fn spawn_session_turn_with_provenance(
                     &session,
                     SessionTurnUsageMeta {
                         resolved_account_id: resolved_account_id.as_deref(),
+                        auth_generation: turn_auth_generation,
                         thread_id: &thread_id,
                         turn_id: &turn_id,
                         parsed_resume_token: (!has_one_shot_quotes)
@@ -10595,7 +10677,12 @@ pub fn spawn_session_turn_with_provenance(
                                     let _ = d.clear_session_resume_token(&sid)?;
                                 }
                                 if !downgraded {
-                                    clear_account_rate_limit(d, &prov, acct.as_deref());
+                                    clear_account_rate_limit(
+                                        d,
+                                        &prov,
+                                        acct.as_deref(),
+                                        turn_auth_generation,
+                                    );
                                 }
                                 if downgrade_done.is_some() || origin_done.is_some() {
                                     let accounts = d.list_provider_accounts().unwrap_or_default();
@@ -10718,6 +10805,7 @@ pub fn spawn_session_turn_with_provenance(
                 if !limit_usage_persisted {
                     let meta = SessionTurnUsageMeta {
                         resolved_account_id: resolved_account_id.as_deref(),
+                        auth_generation: turn_auth_generation,
                         thread_id: &thread_id,
                         turn_id: &turn_id,
                         parsed_resume_token: None,
@@ -11259,6 +11347,7 @@ struct SessionFailoverContext<'a> {
     first_limit_scope: &'a crate::account_failover::RateLimitScope,
     first_zero_side_effects: bool,
     public_project_id: &'a TurnPublicProjectIdSlot,
+    initial_auth_generation: Option<i64>,
 }
 
 struct SwitchedSessionFailover {
@@ -11271,6 +11360,7 @@ struct SwitchedSessionFailover {
     work_items_delivery: Option<crate::work_items::PendingWorkItemsDelivery>,
     evidence_sink: TurnExecutionEvidenceSink,
     started_ms: i64,
+    auth_generation: Option<i64>,
 }
 
 enum SessionFailoverResult {
@@ -11314,6 +11404,7 @@ struct FailoverAttemptRateLimit {
     prefix_sha256: Option<String>,
     started_ms: i64,
     resolved_account_id: Option<String>,
+    auth_generation: Option<i64>,
 }
 
 async fn record_failover_attempt_rate_limit(
@@ -11329,8 +11420,10 @@ async fn record_failover_attempt_rate_limit(
     Option<String>,
     CliTurnError,
 ) {
+    let attempt_auth_generation = rl.auth_generation;
     let meta = SessionTurnUsageMeta {
         resolved_account_id,
+        auth_generation: attempt_auth_generation,
         thread_id: ctx.thread_id,
         turn_id: ctx.turn_id,
         parsed_resume_token: None,
@@ -11359,6 +11452,7 @@ async fn record_failover_attempt_rate_limit(
                 d,
                 &prov,
                 acct.as_deref(),
+                attempt_auth_generation,
                 &sc,
                 rst.as_deref(),
                 Some(&sid),
@@ -11389,8 +11483,8 @@ async fn execute_session_failover_attempt(
     is_account_failover: bool,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> FailoverAttemptOutcome {
-    let (account_env, account_env_remove, next_resolved_id) =
-        match resolve_session_account_isolation_for_state(
+    let (account_env, account_env_remove, next_resolved_id, next_auth_generation) =
+        match resolve_session_account_isolation_for_state_with_generation(
             ctx.state,
             ctx.db,
             ctx.data_dir,
@@ -11817,6 +11911,7 @@ async fn execute_session_failover_attempt(
         let backup_usage = usage_sink.lock().ok().and_then(|g| g.clone());
         let meta = SessionTurnUsageMeta {
             resolved_account_id: next_resolved_id.as_deref(),
+            auth_generation: next_auth_generation,
             thread_id: ctx.thread_id,
             turn_id: ctx.turn_id,
             parsed_resume_token: None,
@@ -11855,6 +11950,7 @@ async fn execute_session_failover_attempt(
                 work_items_delivery: backup_work_items_delivery,
                 evidence_sink: backup_evidence_sink,
                 started_ms,
+                auth_generation: next_auth_generation,
             }),
             next_resolved_id,
         ),
@@ -11875,6 +11971,7 @@ async fn execute_session_failover_attempt(
                 prefix_sha256: backup_prefix_sha256,
                 started_ms,
                 resolved_account_id: next_resolved_id,
+                auth_generation: next_auth_generation,
             }))
         }
         Err(err) => FailoverAttemptOutcome::OtherError {
@@ -11900,6 +11997,7 @@ async fn run_session_account_failover(
     let mut last_limit_err: Option<CliTurnError> = None;
     let (mut current_scope, mut current_zero_side_effects) =
         (ctx.first_limit_scope.clone(), ctx.first_zero_side_effects);
+    let mut current_auth_generation = ctx.initial_auth_generation;
     let mut term_acct = resolved_account_id
         .clone()
         .or_else(|| session.account_id.clone());
@@ -11921,6 +12019,7 @@ async fn run_session_account_failover(
             ctx.data_dir.to_path_buf(),
             ctx.provider.id().to_string(),
             failed_acct.clone(),
+            current_auth_generation,
             current_reset.clone(),
             session.id.clone(),
             attempted.clone(),
@@ -11931,10 +12030,11 @@ async fn run_session_account_failover(
                 data_dir: &a.0,
                 provider: &a.1,
                 failed_account_id: a.2.as_deref(),
-                resets_at: a.3.as_deref(),
-                session_id: &a.4,
-                attempted: &a.5,
-                scope: &a.6,
+                failed_account_auth_generation: a.3,
+                resets_at: a.4.as_deref(),
+                session_id: &a.5,
+                attempted: &a.6,
+                scope: &a.7,
             };
             Ok(crate::account_failover::plan_session_failover_on_db_with_scope(d, &inp))
         })
@@ -12103,6 +12203,7 @@ async fn run_session_account_failover(
             }
             FailoverAttemptOutcome::RateLimited(mut rl) => {
                 *resolved_account_id = rl.resolved_account_id.take();
+                current_auth_generation = rl.auth_generation;
                 term_acct = resolved_account_id
                     .clone()
                     .or_else(|| session.account_id.clone());
@@ -14019,6 +14120,7 @@ done
             project_id: None,
             provider: "agy".to_string(),
             account_id: Some("default:agy".to_string()),
+            auth_generation: Some(0),
             model: Some("gemini-4-neon".to_string()),
             role: "pm".to_string(),
             source: "user".to_string(),
@@ -14170,6 +14272,7 @@ done
             project_id: None,
             provider: "agy".to_string(),
             account_id: Some("default:agy".to_string()),
+            auth_generation: Some(0),
             model: Some("gemini-4-neon".to_string()),
             role: "pm".to_string(),
             source: "user".to_string(),
@@ -14256,6 +14359,7 @@ done
             project_id: None,
             provider: "agy".to_string(),
             account_id: Some("default:agy".to_string()),
+            auth_generation: Some(0),
             model: Some("gemini-4-neon".to_string()),
             role: "pm".to_string(),
             source: "user".to_string(),
@@ -14570,6 +14674,7 @@ done
                 project_id: None,
                 provider: "claude".to_string(),
                 account_id: Some("default:claude".to_string()),
+                auth_generation: Some(0),
                 model: Some("claude-sonnet-5-5".to_string()),
                 role: "pm".to_string(),
                 source: "user".to_string(),
@@ -14604,6 +14709,141 @@ done
                 22_000
             )
         );
+    }
+
+    #[tokio::test]
+    async fn persist_usage_snapshot_rejects_stale_window_generation_but_keeps_turn_usage() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        db.create_provider_account(&json!({
+            "id": "acc-turn-gen",
+            "providerKind": "codex",
+            "label": "Turn Gen",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-turn-gen",
+            "enabled": true
+        }))
+        .expect("create account");
+        let bumped = db
+            .bump_provider_account_auth_generation("acc-turn-gen")
+            .expect("bump generation");
+        assert_eq!(bumped, 2);
+
+        let snap = super::CliUsageSnapshot {
+            input_tokens: 400,
+            output_tokens: 100,
+            rate_limits: vec![super::CliRateLimitWindow {
+                window_id: "5h".to_string(),
+                status: "warning".to_string(),
+                used_percent: Some(88.0),
+                resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+            }],
+            ..Default::default()
+        };
+        super::persist_usage_snapshot(
+            &db,
+            super::UsagePersistenceTarget {
+                session_id: "sess-gen-1".to_string(),
+                turn_id: "turn-gen-1".to_string(),
+                thread_id: "th-gen-1".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: Some("acc-turn-gen".to_string()),
+                auth_generation: Some(1),
+                model: Some("gpt-5.4".to_string()),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                initiator_kind: super::UsageInitiatorKind::Owner,
+                codex_thread_id: None,
+                codex_is_resumed: false,
+                prefix_sha256: None,
+                started_at: None,
+            },
+            Some(&snap),
+        )
+        .await;
+
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+        let recorded_tokens: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens FROM usage_ledger
+                     WHERE session_id = 'sess-gen-1' AND turn_id = 'turn-gen-1'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("query turn usage");
+        assert_eq!(recorded_tokens, 400);
+
+        super::persist_usage_snapshot(
+            &db,
+            super::UsagePersistenceTarget {
+                session_id: "sess-gen-2".to_string(),
+                turn_id: "turn-gen-2".to_string(),
+                thread_id: "th-gen-2".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: Some("acc-turn-gen".to_string()),
+                auth_generation: Some(2),
+                model: Some("gpt-5.4".to_string()),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                initiator_kind: super::UsageInitiatorKind::Owner,
+                codex_thread_id: None,
+                codex_is_resumed: false,
+                prefix_sha256: None,
+                started_at: None,
+            },
+            Some(&snap),
+        )
+        .await;
+        let windows = db.usage_limits().expect("limits after gen 2").windows;
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].account_id, "acc-turn-gen");
+        assert_eq!(windows[0].used_percent, Some(88.0));
+
+        super::persist_usage_snapshot(
+            &db,
+            super::UsagePersistenceTarget {
+                session_id: "sess-gen-mismatch".to_string(),
+                turn_id: "turn-gen-mismatch".to_string(),
+                thread_id: "th-gen-mismatch".to_string(),
+                project_id: None,
+                provider: "claude".to_string(),
+                account_id: Some("acc-turn-gen".to_string()),
+                auth_generation: Some(2),
+                model: Some("claude-sonnet-5-5".to_string()),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                initiator_kind: super::UsageInitiatorKind::Owner,
+                codex_thread_id: None,
+                codex_is_resumed: false,
+                prefix_sha256: None,
+                started_at: None,
+            },
+            Some(&snap),
+        )
+        .await;
+        let mismatch_tokens: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens FROM usage_ledger
+                     WHERE session_id = 'sess-gen-mismatch' AND turn_id = 'turn-gen-mismatch'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("query mismatch turn usage");
+        assert_eq!(mismatch_tokens, 400);
+        let windows_after_mismatch = db.usage_limits().expect("limits after mismatch").windows;
+        assert_eq!(windows_after_mismatch.len(), 1);
+        assert_eq!(windows_after_mismatch[0].provider, "codex");
     }
 
     #[cfg(unix)]
@@ -18133,6 +18373,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
                 first_zero_side_effects: true,
                 public_project_id: &public_project_id,
+                initial_auth_generation: Some(1),
             },
             &mut session,
             &mut resolved_account_id,
@@ -18950,6 +19191,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
                 first_zero_side_effects: true,
                 public_project_id: &public_project_id,
+                initial_auth_generation: Some(1),
             },
             &mut session,
             &mut resolved_account_id,
@@ -20100,6 +20342,7 @@ sys.stdout.flush()
             first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
             first_zero_side_effects: true,
             public_project_id: &public_project_id_slot,
+            initial_auth_generation: Some(1),
         };
 
         let result = super::run_session_account_failover(
