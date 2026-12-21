@@ -193,7 +193,7 @@ export function ConfigFilesView({
                     variant="ghost"
                     onClick={() => setSyncConfirmOpen(false)}
                   >
-                    Cancel
+                    {t("agents.syncCliCancel")}
                   </Button>
                 </div>
               ) : (

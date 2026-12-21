@@ -69,6 +69,7 @@ export function PersonalActionsPanel() {
       };
       const latest = await getPersonalAction(action.actionId);
       if (!canExecutePersonalAction(latest) || !matchesBoundDecision(latest, expected)) {
+        await invalidate();
         throw new Error(t("personal.actions.staleMismatch"));
       }
       return executePersonalAction(action.actionId, expected);
@@ -141,7 +142,7 @@ export function PersonalActionsPanel() {
           disabled={actionsQuery.isFetching}
           onClick={() => void actionsQuery.refetch()}
         >
-          새로고침
+          {t("personal.actions.refresh")}
         </Button>
       </div>
 
@@ -280,7 +281,9 @@ export function PersonalActionsPanel() {
                   className="divide-y divide-line rounded border border-line bg-sunk"
                 >
                   {auditEntries.length === 0 ? (
-                    <li className="p-2 text-muted-foreground">0 entries</li>
+                    <li className="p-2 text-muted-foreground">
+                      {t("personal.actions.auditEmpty")}
+                    </li>
                   ) : (
                     auditEntries.map((entry) => (
                       <li key={entry.auditId} className="p-2 font-mono text-3xs">

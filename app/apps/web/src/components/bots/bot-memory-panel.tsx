@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/lib/i18n";
+import { ToneBadge, type ToneKey } from "./bot-design-tokens";
 import {
   approveBotMemoryNote,
   BotDashboardMemoryError,
@@ -34,6 +35,13 @@ function botMemoryQueryKey(botId: string, includeInactive: boolean) {
   return ["bot-memory", botId, includeInactive] as const;
 }
 
+function statusToneForMemory(status: string): ToneKey {
+  if (status === "quarantined") return "taint";
+  if (status === "pending") return "needs";
+  if (status === "active") return "done";
+  return "idle";
+}
+
 export function BotMemoryPanel({
   botId,
   readOnly = false,
@@ -53,6 +61,8 @@ export function BotMemoryPanel({
   const [editPinned, setEditPinned] = useState(false);
   const [editPriority, setEditPriority] = useState(0);
   const [editExpectedRev, setEditExpectedRev] = useState(0);
+  const [conflictNoteId, setConflictNoteId] = useState<string | null>(null);
+  const [confirmForgetId, setConfirmForgetId] = useState<string | null>(null);
   const [pack, setPack] = useState<BotMemoryPack | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -99,11 +109,13 @@ export function BotMemoryPanel({
       }),
     onSuccess: async () => {
       setEditingNoteId(null);
+      setConflictNoteId(null);
       setNotice(null);
       await invalidate();
     },
-    onError: async (err) => {
+    onError: async (err, noteId) => {
       if (err instanceof BotDashboardMemoryError && err.isConflict) {
+        setConflictNoteId(noteId);
         setNotice(t("bots.memory.conflict"));
         await queryClient.invalidateQueries({ queryKey: ["bot-memory", botId] });
         return;
@@ -138,16 +150,25 @@ export function BotMemoryPanel({
   const forgetMutation = useMutation({
     mutationFn: (note: BotMemoryNote) => forgetBotMemoryNote(botId, note.noteId, note.rev),
     onSuccess: async () => {
+      setConfirmForgetId(null);
       setNotice(null);
       await invalidate();
     },
-    onError: (err) => setNotice(err instanceof Error ? err.message : String(err)),
+    onError: async (err) => {
+      setConfirmForgetId(null);
+      if (err instanceof BotDashboardMemoryError && err.isConflict) {
+        setNotice(t("bots.memory.conflict"));
+        await queryClient.invalidateQueries({ queryKey: ["bot-memory", botId] });
+        return;
+      }
+      setNotice(err instanceof Error ? err.message : String(err));
+    },
   });
 
   const expireMutation = useMutation({
     mutationFn: () => expireBotMemoryNotes(botId),
     onSuccess: async (res) => {
-      setNotice(`expired=${res.expiredCount}`);
+      setNotice(t("bots.memory.expiredCount", { count: res.expiredCount }));
       await invalidate();
     },
     onError: (err) => setNotice(err instanceof Error ? err.message : String(err)),
@@ -184,6 +205,8 @@ export function BotMemoryPanel({
     setEditPinned(note.pinned);
     setEditPriority(note.priority);
     setEditExpectedRev(note.rev);
+    setConflictNoteId(null);
+    setConfirmForgetId(null);
     setNotice(null);
   };
 
@@ -230,17 +253,17 @@ export function BotMemoryPanel({
           }}
         >
           <Input
-            aria-label="Memory title"
+            aria-label={t("bots.memory.titlePlaceholder")}
             data-testid="bot-memory-title-input"
-            placeholder="Title"
+            placeholder={t("bots.memory.titlePlaceholder")}
             value={newTitle}
             onChange={(e) => setNewTitle(e.target.value)}
             disabled={busy}
           />
           <textarea
-            aria-label="Memory body"
+            aria-label={t("bots.memory.bodyPlaceholder")}
             data-testid="bot-memory-body-input"
-            placeholder="Body"
+            placeholder={t("bots.memory.bodyPlaceholder")}
             value={newBody}
             onChange={(e) => setNewBody(e.target.value)}
             disabled={busy}
@@ -256,7 +279,7 @@ export function BotMemoryPanel({
                 onChange={(e) => setNewPinned(e.target.checked)}
                 disabled={busy}
               />
-              pinned
+              {t("bots.memory.pinned")}
             </label>
             <Button
               type="submit"
@@ -274,7 +297,7 @@ export function BotMemoryPanel({
       {liveNotes !== null ? (
         filteredLiveNotes.length === 0 ? (
           <p data-testid="bot-memory-empty" className="p-2 text-center text-muted-foreground">
-            저장된 메모리 노트가 없습니다.
+            {t("bots.memory.empty")}
           </p>
         ) : (
           <ul
@@ -283,7 +306,10 @@ export function BotMemoryPanel({
           >
             {filteredLiveNotes.map((note) => {
               const isEditing = editingNoteId === note.noteId;
-              const isProposal = note.status === "pending" || note.status === "proposed";
+              const isProposal = note.status === "pending" || note.status === "quarantined";
+              const isQuarantined = note.status === "quarantined";
+              const hasConflict = isEditing && conflictNoteId === note.noteId;
+              const confirmingForget = confirmForgetId === note.noteId;
               return (
                 <li
                   key={note.noteId}
@@ -299,15 +325,42 @@ export function BotMemoryPanel({
                         updateMutation.mutate(note.noteId);
                       }}
                     >
+                      {hasConflict && (
+                        <div
+                          data-testid="bot-memory-conflict-box"
+                          className="space-y-1 rounded border border-[var(--needs)]/50 bg-[var(--sunk)] p-2 text-2xs"
+                        >
+                          <p className="font-semibold text-foreground">
+                            {t("bots.memory.conflictReview", { rev: note.rev })}
+                          </p>
+                          <p className="text-muted-foreground">
+                            {note.title}: {note.body}
+                          </p>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="bot-memory-conflict-confirm-btn"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditExpectedRev(note.rev);
+                              setConflictNoteId(null);
+                              setNotice(null);
+                            }}
+                          >
+                            {t("bots.memory.conflictUseLatest")}
+                          </Button>
+                        </div>
+                      )}
                       <Input
-                        aria-label="Edit memory title"
+                        aria-label={t("bots.memory.titlePlaceholder")}
                         data-testid="bot-memory-edit-title-input"
                         value={editTitle}
                         onChange={(e) => setEditTitle(e.target.value)}
                         disabled={busy}
                       />
                       <textarea
-                        aria-label="Edit memory body"
+                        aria-label={t("bots.memory.bodyPlaceholder")}
                         data-testid="bot-memory-edit-body-input"
                         value={editBody}
                         onChange={(e) => setEditBody(e.target.value)}
@@ -320,7 +373,7 @@ export function BotMemoryPanel({
                           type="submit"
                           size="sm"
                           data-testid="bot-memory-save-btn"
-                          disabled={busy || !editTitle.trim()}
+                          disabled={busy || hasConflict || !editTitle.trim()}
                         >
                           {t("bots.memory.save")}
                         </Button>
@@ -328,9 +381,12 @@ export function BotMemoryPanel({
                           type="button"
                           size="sm"
                           variant="ghost"
-                          onClick={() => setEditingNoteId(null)}
+                          onClick={() => {
+                            setEditingNoteId(null);
+                            setConflictNoteId(null);
+                          }}
                         >
-                          Cancel
+                          {t("bots.memory.cancel")}
                         </Button>
                       </div>
                     </form>
@@ -338,11 +394,24 @@ export function BotMemoryPanel({
                     <>
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-foreground">{note.title}</span>
-                        <span className="font-mono text-3xs text-muted-foreground">
-                          {note.status} · r{note.rev}
-                          {note.pinned ? " · pin" : ""}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <ToneBadge tone={statusToneForMemory(note.status)}>
+                            {note.status}
+                          </ToneBadge>
+                          <span className="font-mono text-3xs text-muted-foreground">
+                            r{note.rev}
+                            {note.pinned ? " · pin" : ""}
+                          </span>
+                        </div>
                       </div>
+                      {isQuarantined && (
+                        <p
+                          data-testid={`bot-memory-quarantined-badge-${note.noteId}`}
+                          className="text-3xs text-[var(--needs)]"
+                        >
+                          {t("bots.memory.quarantinedHint")}
+                        </p>
+                      )}
                       <p className="whitespace-pre-wrap text-2xs text-foreground">{note.body}</p>
                       <div className="font-mono text-3xs text-muted-foreground">
                         {note.provenance}
@@ -350,16 +419,18 @@ export function BotMemoryPanel({
                       </div>
                       {!readOnly && (
                         <div className="flex flex-wrap gap-1.5 pt-0.5">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            data-testid={`bot-memory-edit-btn-${note.noteId}`}
-                            disabled={busy}
-                            onClick={() => beginEdit(note)}
-                          >
-                            Edit
-                          </Button>
+                          {!isProposal && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`bot-memory-edit-btn-${note.noteId}`}
+                              disabled={busy}
+                              onClick={() => beginEdit(note)}
+                            >
+                              {t("bots.memory.edit")}
+                            </Button>
+                          )}
                           {isProposal && (
                             <Button
                               type="button"
@@ -371,16 +442,40 @@ export function BotMemoryPanel({
                               {t("bots.memory.approve")}
                             </Button>
                           )}
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="danger"
-                            data-testid={`bot-memory-forget-btn-${note.noteId}`}
-                            disabled={busy}
-                            onClick={() => forgetMutation.mutate(note)}
-                          >
-                            {t("bots.memory.forget")}
-                          </Button>
+                          {confirmingForget ? (
+                            <>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="danger"
+                                data-testid={`bot-memory-forget-confirm-btn-${note.noteId}`}
+                                disabled={busy}
+                                onClick={() => forgetMutation.mutate(note)}
+                              >
+                                {t("bots.memory.forgetConfirm")}
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={busy}
+                                onClick={() => setConfirmForgetId(null)}
+                              >
+                                {t("bots.memory.cancel")}
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="danger"
+                              data-testid={`bot-memory-forget-btn-${note.noteId}`}
+                              disabled={busy}
+                              onClick={() => setConfirmForgetId(note.noteId)}
+                            >
+                              {t("bots.memory.forget")}
+                            </Button>
+                          )}
                         </div>
                       )}
                     </>
@@ -391,14 +486,14 @@ export function BotMemoryPanel({
           </ul>
         )
       ) : fallbackNotes.length === 0 ? (
-        <p className="p-2 text-center text-muted-foreground">저장된 메모리 노트가 없습니다.</p>
+        <p className="p-2 text-center text-muted-foreground">{t("bots.memory.empty")}</p>
       ) : (
         <ul className="divide-y divide-[var(--line)] rounded-md border border-[var(--line)] bg-[var(--s1)]">
           {fallbackNotes.map((note) => (
             <li key={note.noteId} className="flex flex-col gap-1 p-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-foreground">{note.title}</span>
-                <span className="font-mono text-3xs text-muted-foreground">{note.status}</span>
+                <ToneBadge tone={statusToneForMemory(note.status)}>{note.status}</ToneBadge>
               </div>
               <div className="font-mono text-3xs text-muted-foreground">
                 {note.provenance}

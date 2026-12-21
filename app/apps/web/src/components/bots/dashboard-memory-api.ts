@@ -54,7 +54,8 @@ export class BotDashboardMemoryError extends Error {
     this.status = status;
     this.code = code;
     this.isRevoked = status === 410 && code === "dashboard_revoked";
-    this.isConflict = status === 409;
+    this.isConflict =
+      status === 409 && (code === "memory_revision_conflict" || code === "body_hash_mismatch");
     this.isCapabilityUnavailable =
       (status === 501 || status === 503) && code === "capability_unavailable";
   }

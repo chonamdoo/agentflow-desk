@@ -75,9 +75,11 @@ afterEach(() => {
 });
 
 describe("BotDashboardPanel and dashboard API", () => {
-  it("wires preview, confirm, metrics (null vs 0), decisions, starter-draft, diagnostics, delete, restore, and revoke", async () => {
+  it("wires preview, confirm with requestId, metrics (null vs 0, invalid number rejected), decisions, starter-draft, diagnostics, delete, restore, and confirmed revoke", async () => {
     let state: Record<string, unknown> = makeEmptyDashboard("bot-1");
     const calls: string[] = [];
+    let lastConfirmBody: Record<string, unknown> | null = null;
+    let revokeRequests = 0;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://127.0.0.1:4317");
@@ -141,6 +143,7 @@ describe("BotDashboardPanel and dashboard API", () => {
         });
       }
       if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/confirm") {
+        lastConfirmBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         const currentPreview = state.preview as Record<string, unknown>;
         const confirmed = {
           goal: currentPreview.goal,
@@ -152,7 +155,7 @@ describe("BotDashboardPanel and dashboard API", () => {
           version: 1,
           confirmedAt: 1700000002000,
           confirmedBy: "desktop_owner:local-human",
-          requestId: "req-1",
+          requestId: String(lastConfirmBody.requestId ?? "req-1"),
           codingComplete: false,
           completionTruth: "bot_milestone",
         };
@@ -169,7 +172,7 @@ describe("BotDashboardPanel and dashboard API", () => {
           confirmed,
           confirmedVersion: 1,
           confirmedAt: 1700000002000,
-          requestId: "req-1",
+          requestId: String(lastConfirmBody.requestId ?? "req-1"),
           idempotentReplay: false,
           codingComplete: false,
           completionTruth: "bot_milestone",
@@ -268,6 +271,7 @@ describe("BotDashboardPanel and dashboard API", () => {
         return jsonResp({ ok: true, botId: "bot-1", restored: true, confirmedVersion: 1 });
       }
       if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/revoke") {
+        revokeRequests += 1;
         state = { revoked: true };
         return jsonResp({ ok: true, botId: "bot-1", revoked: true, revokedAt: 1700000006000 });
       }
@@ -302,6 +306,7 @@ describe("BotDashboardPanel and dashboard API", () => {
 
     fireEvent.click(screen.getByTestId("bot-dashboard-confirm-btn"));
     await screen.findByTestId("bot-dashboard-view-confirmed");
+    expect(typeof (lastConfirmBody as { requestId?: unknown } | null)?.requestId).toBe("string");
 
     fireEvent.change(screen.getByTestId("bot-dashboard-metric-id-input"), {
       target: { value: "bad_metric" },
@@ -346,7 +351,12 @@ describe("BotDashboardPanel and dashboard API", () => {
     await screen.findByTestId("bot-dashboard-view-confirmed");
 
     fireEvent.click(screen.getByTestId("bot-dashboard-revoke-btn"));
+    await screen.findByTestId("bot-dashboard-revoke-confirm-box");
+    expect(revokeRequests).toBe(0);
+
+    fireEvent.click(screen.getByTestId("bot-dashboard-revoke-confirm-btn"));
     await screen.findByTestId("bot-dashboard-revoked");
+    expect(revokeRequests).toBe(1);
 
     const delDirect = await deleteBotDashboardResource("bot-1");
     expect(delDirect.state).toBe("deleted");
@@ -355,12 +365,20 @@ describe("BotDashboardPanel and dashboard API", () => {
 });
 
 describe("BotMemoryPanel and memory API", () => {
-  it("supports create, conflict-preserving edit, approve, forget, expire, pack, and propose", async () => {
+  it("handles 409 conflict->confirm->retry save, quarantined approval without editedTitle/editedBody, forget confirm, expire, pack, and propose", async () => {
     let notes = [
       makeNote({ noteId: "note-1", title: "Active note", status: "active", rev: 1 }),
-      makeNote({ noteId: "note-2", title: "Proposed note", status: "pending", rev: 1 }),
+      makeNote({
+        noteId: "note-2",
+        title: "Quarantined proposal",
+        status: "quarantined",
+        provenance: "bot_proposed",
+        sourceTaint: 1,
+        rev: 1,
+      }),
     ];
-    let patchAttempts = 0;
+    let approveBody: Record<string, unknown> | null = null;
+    let forgetRequests = 0;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://127.0.0.1:4317");
@@ -376,18 +394,38 @@ describe("BotMemoryPanel and memory API", () => {
         return jsonResp({ note: created, memoryGeneration: 2 }, 201);
       }
       if (method === "PATCH" && url.pathname === "/api/bots/bot-1/memory/note-1") {
-        patchAttempts += 1;
-        if (patchAttempts === 1) {
-          notes = notes.map((n) => (n.noteId === "note-1" ? { ...n, rev: 2 } : n));
-          return jsonResp({ error: { code: "rev_conflict", message: "Conflict" } }, 409);
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          expectedRev: number;
+          title: string;
+          body: string;
+        };
+        if (body.expectedRev !== 2) {
+          notes = notes.map((n) =>
+            n.noteId === "note-1" ? { ...n, rev: 2, body: "Server updated body" } : n,
+          );
+          return jsonResp(
+            { error: { code: "memory_revision_conflict", message: "Revision conflict" } },
+            409,
+          );
         }
-        return jsonResp({ note: notes[0], memoryGeneration: 3 });
+        const updated = makeNote({
+          ...notes[0],
+          rev: 3,
+          title: body.title,
+          body: body.body,
+        });
+        notes = notes.map((n) => (n.noteId === "note-1" ? updated : n));
+        return jsonResp({ note: updated, memoryGeneration: 3 });
       }
       if (method === "POST" && url.pathname === "/api/bots/bot-1/memory/note-2/approve") {
-        notes = notes.map((n) => (n.noteId === "note-2" ? { ...n, status: "active", rev: 2 } : n));
+        approveBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        notes = notes.map((n) =>
+          n.noteId === "note-2" ? { ...n, status: "active", provenance: "verified", rev: 2 } : n,
+        );
         return jsonResp({ note: notes[1], memoryGeneration: 4 });
       }
       if (method === "DELETE" && url.pathname === "/api/bots/bot-1/memory/note-3") {
+        forgetRequests += 1;
         notes = notes.filter((n) => n.noteId !== "note-3");
         return jsonResp({
           ok: true,
@@ -416,7 +454,7 @@ describe("BotMemoryPanel and memory API", () => {
           renderedText: "# Memory Pack",
           totalBytes: 13,
           estimatedTokens: 4,
-          memoryTokenCap: 1024,
+          memoryTokenCap: null,
           memoryPackSha256: "d".repeat(64),
           renderedSha256: "e".repeat(64),
           skippedNoteIds: [],
@@ -430,6 +468,9 @@ describe("BotMemoryPanel and memory API", () => {
 
     renderWithClient(<BotMemoryPanel botId="bot-1" />, createMockClient());
     await screen.findByTestId("bot-memory-item-note-1");
+
+    expect(screen.queryByTestId("bot-memory-edit-btn-note-2")).toBeNull();
+    expect(screen.getByTestId("bot-memory-quarantined-badge-note-2")).toBeTruthy();
 
     fireEvent.change(screen.getByTestId("bot-memory-title-input"), {
       target: { value: "New note" },
@@ -445,21 +486,33 @@ describe("BotMemoryPanel and memory API", () => {
       target: { value: "Edited draft kept on conflict" },
     });
     fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
-    await screen.findByTestId("bot-memory-notice");
+    await screen.findByTestId("bot-memory-conflict-box");
     expect((screen.getByTestId("bot-memory-edit-body-input") as HTMLTextAreaElement).value).toBe(
       "Edited draft kept on conflict",
     );
 
+    fireEvent.click(screen.getByTestId("bot-memory-conflict-confirm-btn"));
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-memory-item-note-1").textContent).toContain(
+        "Edited draft kept on conflict",
+      ),
+    );
+
     fireEvent.click(screen.getByTestId("bot-memory-approve-btn-note-2"));
     await waitFor(() => expect(screen.queryByTestId("bot-memory-approve-btn-note-2")).toBeNull());
+    expect(approveBody).not.toBeNull();
+    expect("editedTitle" in (approveBody ?? {})).toBe(false);
+    expect("editedBody" in (approveBody ?? {})).toBe(false);
 
     fireEvent.click(screen.getByTestId("bot-memory-forget-btn-note-3"));
+    expect(forgetRequests).toBe(0);
+    fireEvent.click(screen.getByTestId("bot-memory-forget-confirm-btn-note-3"));
     await waitFor(() => expect(screen.queryByTestId("bot-memory-item-note-3")).toBeNull());
+    expect(forgetRequests).toBe(1);
 
     fireEvent.click(screen.getByTestId("bot-memory-expire-btn"));
-    await waitFor(() =>
-      expect(screen.getByTestId("bot-memory-notice").textContent).toContain("expired=1"),
-    );
+    await waitFor(() => expect(screen.getByTestId("bot-memory-notice").textContent).toContain("1"));
 
     fireEvent.click(screen.getByTestId("bot-memory-pack-btn"));
     await screen.findByTestId("bot-memory-pack-preview");

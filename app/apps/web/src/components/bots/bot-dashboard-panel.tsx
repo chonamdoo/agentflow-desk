@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/lib/i18n";
@@ -60,6 +60,8 @@ export function BotDashboardPanel({
   const [diagnostics, setDiagnostics] = useState<BotDashboardDiagnostics | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [revokedNotice, setRevokedNotice] = useState(false);
+  const [confirmRevokeOpen, setConfirmRevokeOpen] = useState(false);
+  const confirmReqRef = useRef<{ previewSha256: string; requestId: string } | null>(null);
 
   const queryKey = botDashboardQueryKey(botId);
 
@@ -124,9 +126,16 @@ export function BotDashboardPanel({
       if (!preview) {
         throw new Error("No preview available to confirm");
       }
+      if (confirmReqRef.current?.previewSha256 !== preview.previewSha256) {
+        confirmReqRef.current = {
+          previewSha256: preview.previewSha256,
+          requestId: crypto.randomUUID(),
+        };
+      }
       return confirmBotDashboard(botId, {
         confirm: true,
         previewSha256: preview.previewSha256,
+        requestId: confirmReqRef.current.requestId,
         milestones: preview.milestones.map((m) => ({
           milestoneId: m.milestoneId,
           title: m.title,
@@ -135,6 +144,7 @@ export function BotDashboardPanel({
       });
     },
     onSuccess: async () => {
+      confirmReqRef.current = null;
       setStatusMessage(null);
       await invalidate();
     },
@@ -216,6 +226,7 @@ export function BotDashboardPanel({
   const revokeMutation = useMutation({
     mutationFn: () => revokeBotDashboard(botId),
     onSuccess: () => {
+      setConfirmRevokeOpen(false);
       setRevokedNotice(true);
       queryClient.removeQueries({ queryKey });
       setDiagnostics(null);
@@ -283,7 +294,7 @@ export function BotDashboardPanel({
             {queryError instanceof Error ? queryError.message : String(queryError)}
           </p>
         ) : !dashboard ? (
-          <p className="text-muted-foreground">Loading...</p>
+          <p className="text-muted-foreground">{t("bots.dashboard.loading")}</p>
         ) : dashboard.state === "deleted" ? (
           <div data-testid="bot-dashboard-deleted" className="space-y-2">
             <p className="text-muted-foreground">{t("bots.dashboard.deleted")}</p>
@@ -305,10 +316,42 @@ export function BotDashboardPanel({
                   variant="danger"
                   data-testid="bot-dashboard-revoke-btn"
                   disabled={busy}
-                  onClick={() => revokeMutation.mutate()}
+                  onClick={() => setConfirmRevokeOpen(true)}
                 >
                   {t("bots.dashboard.revoke")}
                 </Button>
+              </div>
+            )}
+            {!readOnly && confirmRevokeOpen && (
+              <div
+                data-testid="bot-dashboard-revoke-confirm-box"
+                className="space-y-1.5 rounded-md border border-[var(--failed)]/40 bg-[var(--s1)] p-2"
+              >
+                <p className="text-2xs text-foreground">
+                  {t("bots.dashboard.revokeConfirmPrompt")}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="danger"
+                    data-testid="bot-dashboard-revoke-confirm-btn"
+                    disabled={busy}
+                    onClick={() => revokeMutation.mutate()}
+                  >
+                    {t("bots.dashboard.revokeConfirmAction")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="bot-dashboard-revoke-cancel-btn"
+                    disabled={busy}
+                    onClick={() => setConfirmRevokeOpen(false)}
+                  >
+                    {t("bots.dashboard.cancel")}
+                  </Button>
+                </div>
               </div>
             )}
           </div>
@@ -322,7 +365,9 @@ export function BotDashboardPanel({
 
             {dashboard.goal && (
               <div className="rounded-md border border-[var(--line)] bg-[var(--s1)] p-2">
-                <div className="text-3xs font-semibold text-muted-foreground uppercase">Goal</div>
+                <div className="text-3xs font-semibold text-muted-foreground uppercase">
+                  {t("bots.dashboard.goalLabel")}
+                </div>
                 <div data-testid="bot-dashboard-goal" className="font-medium text-foreground">
                   {dashboard.goal}
                 </div>
@@ -342,7 +387,7 @@ export function BotDashboardPanel({
                     size="sm"
                     variant="outline"
                     data-testid={`bot-dashboard-starter-${q.questionId}`}
-                    disabled={busy}
+                    disabled={busy || readOnly}
                     onClick={() => starterMutation.mutate(q.questionId)}
                   >
                     {q.label}
@@ -357,7 +402,9 @@ export function BotDashboardPanel({
                 className="space-y-1.5 rounded-md border border-[var(--needs)]/40 bg-[var(--s1)] p-2.5"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-foreground">Preview</span>
+                  <span className="font-semibold text-foreground">
+                    {t("bots.dashboard.previewLabel")}
+                  </span>
                   <span className="font-mono text-3xs text-muted-foreground">
                     {dashboard.preview.previewSha256.slice(0, 12)}
                   </span>
@@ -589,13 +636,46 @@ export function BotDashboardPanel({
                     variant="danger"
                     data-testid="bot-dashboard-revoke-btn"
                     disabled={busy}
-                    onClick={() => revokeMutation.mutate()}
+                    onClick={() => setConfirmRevokeOpen(true)}
                   >
                     {t("bots.dashboard.revoke")}
                   </Button>
                 </>
               )}
             </div>
+
+            {!readOnly && confirmRevokeOpen && (
+              <div
+                data-testid="bot-dashboard-revoke-confirm-box"
+                className="space-y-1.5 rounded-md border border-[var(--failed)]/40 bg-[var(--s1)] p-2"
+              >
+                <p className="text-2xs text-foreground">
+                  {t("bots.dashboard.revokeConfirmPrompt")}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="danger"
+                    data-testid="bot-dashboard-revoke-confirm-btn"
+                    disabled={busy}
+                    onClick={() => revokeMutation.mutate()}
+                  >
+                    {t("bots.dashboard.revokeConfirmAction")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="bot-dashboard-revoke-cancel-btn"
+                    disabled={busy}
+                    onClick={() => setConfirmRevokeOpen(false)}
+                  >
+                    {t("bots.dashboard.cancel")}
+                  </Button>
+                </div>
+              </div>
+            )}
 
             {diagnostics && (
               <div

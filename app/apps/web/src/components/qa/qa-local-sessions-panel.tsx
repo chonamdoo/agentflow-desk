@@ -151,7 +151,7 @@ export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPa
 
           {(browserData?.sessions.length ?? 0) === 0 ? (
             <p data-testid="qa-local-browser-empty" className="text-muted-foreground">
-              0 active browser sessions
+              {t("qa.browserSessionsEmpty")}
             </p>
           ) : (
             <ul data-testid="qa-local-browser-list" className="space-y-1.5">
@@ -208,7 +208,7 @@ export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPa
           </p>
         ) : devices.length === 0 ? (
           <p data-testid="qa-local-devices-empty" className="text-muted-foreground">
-            0 local devices
+            {t("qa.localDevicesEmpty")}
           </p>
         ) : (
           <ul data-testid="qa-local-devices-list" className="space-y-1.5">

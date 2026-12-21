@@ -1,7 +1,9 @@
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("real server bot dashboard lifecycle and bot memory CRUD/pack/expire", async ({ page }) => {
+test("real server bot dashboard lifecycle (incl. 410 revoke) and bot memory CRUD/propose/approve/pack/expire", async ({
+  page,
+}) => {
   const server = await startE2eServer();
   try {
     const headers = { authorization: `Bearer ${server.token}` };
@@ -23,15 +25,32 @@ test("real server bot dashboard lifecycle and bot memory CRUD/pack/expire", asyn
     const createdJson = (await created.json()) as { bot: { botId: string } };
     const botId = createdJson.bot.botId;
 
+    const proposed = await page.request.post(
+      `${server.url}/api/bots/${encodeURIComponent(botId)}/memory/propose`,
+      {
+        headers,
+        data: {
+          sourceRunId: "run-e2e-1",
+          title: "Proposed run note",
+          body: "Learned from run-e2e-1",
+          sourceTaint: 1,
+          sourceRef: "run:run-e2e-1",
+        },
+      },
+    );
+    expect(proposed.status(), await proposed.text()).toBe(201);
+    const proposedJson = (await proposed.json()) as { note: { noteId: string; status: string } };
+    const proposedNoteId = proposedJson.note.noteId;
+
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/bots`);
     await expect(page.getByText("Wave3 Parity Bot").first()).toBeVisible();
     await page.getByText("Wave3 Parity Bot").first().click();
+    await page
+      .getByRole("button", { name: /^설정( 열기)?$/ })
+      .first()
+      .click();
 
-    const inspectorBtn = page.getByRole("button", { name: /설정|인스펙터|Inspector/i }).first();
-    if (await inspectorBtn.isVisible()) {
-      await inspectorBtn.click();
-    }
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
 
     await expect(page.getByTestId("bot-dashboard-state")).toHaveText("empty");
@@ -65,13 +84,27 @@ test("real server bot dashboard lifecycle and bot memory CRUD/pack/expire", asyn
     await page.getByTestId("bot-dashboard-restore-btn").click();
     await expect(page.getByTestId("bot-dashboard-state")).toHaveText("confirmed");
 
-    const memoryTab = page.getByRole("tab", { name: /도구|관리|설정/i }).nth(1);
-    if (await memoryTab.isVisible()) {
-      await memoryTab.click();
-    }
+    await page.getByTestId("bot-dashboard-revoke-btn").click();
+    await expect(page.getByTestId("bot-dashboard-revoke-confirm-box")).toBeVisible();
+    await page.getByTestId("bot-dashboard-revoke-confirm-btn").click();
+    await expect(page.getByTestId("bot-dashboard-revoked")).toBeVisible();
+
+    const revokedResp = await page.request.get(
+      `${server.url}/api/bots/${encodeURIComponent(botId)}/dashboard`,
+      { headers },
+    );
+    expect(revokedResp.status()).toBe(410);
+
     const memoryDisclosure = page.getByTestId("inspector-disclosure-memory");
     await expect(memoryDisclosure).toBeVisible();
     await memoryDisclosure.locator("summary").click();
+    await page.getByTestId("bot-memory-include-inactive").check();
+
+    await expect(page.getByTestId(`bot-memory-item-${proposedNoteId}`)).toBeVisible();
+    await expect(page.getByTestId(`bot-memory-quarantined-badge-${proposedNoteId}`)).toBeVisible();
+    await expect(page.getByTestId(`bot-memory-edit-btn-${proposedNoteId}`)).toHaveCount(0);
+    await page.getByTestId(`bot-memory-approve-btn-${proposedNoteId}`).click();
+    await expect(page.getByTestId(`bot-memory-approve-btn-${proposedNoteId}`)).toHaveCount(0);
 
     await page.getByTestId("bot-memory-title-input").fill("Deploy rule");
     await page.getByTestId("bot-memory-body-input").fill("Always run lint-diff before commit");
@@ -82,15 +115,28 @@ test("real server bot dashboard lifecycle and bot memory CRUD/pack/expire", asyn
     await expect(page.getByTestId("bot-memory-pack-preview")).toContainText("Deploy rule");
 
     await page.getByTestId("bot-memory-expire-btn").click();
-    await expect(page.getByTestId("bot-memory-notice")).toContainText("expired=");
+    await expect(page.getByTestId("bot-memory-notice")).toContainText("0");
 
     const memCheck = await page.request.get(
       `${server.url}/api/bots/${encodeURIComponent(botId)}/memory`,
-      {
-        headers,
-      },
+      { headers },
     );
     expect(memCheck.ok(), await memCheck.text()).toBe(true);
+    const memBody = (await memCheck.json()) as {
+      notes: Array<{
+        noteId: string;
+        title: string;
+        provenance: string;
+        status: string;
+        expiresAt: number | null;
+      }>;
+    };
+    const approved = memBody.notes.find((n) => n.noteId === proposedNoteId);
+    expect(approved).toBeDefined();
+    expect(approved?.status).toBe("active");
+    expect(approved?.provenance).toBe("verified");
+    expect(approved?.expiresAt).not.toBeNull();
+    expect(memBody.notes.some((n) => n.title === "Deploy rule")).toBe(true);
   } finally {
     await server.stop();
   }
