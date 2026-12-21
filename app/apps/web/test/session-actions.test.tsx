@@ -227,6 +227,44 @@ describe("useSessionActions", () => {
     expect(safeTitle).toBe("The worktree folder was kept for safety.");
     expect(safeOptions.action.label).toBe("Undo");
     expect(safeOptions.cancel).toBeUndefined();
+
+    toast.mockClear();
+    announceArchive(
+      {
+        session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
+        worktree: {
+          status: "kept_changes",
+          reason: "open_terminal",
+          message: null,
+        },
+      },
+      actions,
+    );
+    const [termTitle, termOptions] = toast.mock.calls[0] ?? [];
+    expect(termTitle).toBe("Close the open terminal and review again.");
+    expect(termOptions.action.label).toBe("Review worktree removal");
+
+    for (const nonRemovableReason of [
+      "unsafe_worktree",
+      "session_unarchived",
+      "already_removed",
+    ] as const) {
+      toast.mockClear();
+      announceArchive(
+        {
+          session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
+          worktree: {
+            status: "kept_changes",
+            reason: nonRemovableReason,
+            message: null,
+          },
+        },
+        actions,
+      );
+      const [, opts] = toast.mock.calls[0] ?? [];
+      expect(opts.action.label).toBe("Undo");
+      expect(opts.cancel).toBeUndefined();
+    }
   });
 
   it("offers Push the branch first and Delete anyway for a container kept for unpushed commits", async () => {

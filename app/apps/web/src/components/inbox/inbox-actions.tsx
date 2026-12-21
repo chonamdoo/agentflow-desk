@@ -19,6 +19,10 @@ import { useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
+import {
+  canReviewPreservedWorktree,
+  describeWorktreePreservationReason,
+} from "@/lib/worktree-preservation";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { RunFailedActions } from "./run-failed-actions";
@@ -136,22 +140,6 @@ export function InboxActions({ item }: { item: InboxItem }) {
         toast.success(unpushed ? "Container deleted" : "Worktree removed", {
           description: message ?? undefined,
         });
-      } else if (status === "skipped_external") {
-        const title =
-          reason === "unknown_origin"
-            ? t("worktree.removal.unknown")
-            : t("worktree.removal.external");
-        toast(title, {
-          description: message ?? undefined,
-          action:
-            item.sessionId && reason !== "unapproved_repository" && reason !== "unsafe_worktree"
-              ? {
-                  label: t("worktree.removal.review"),
-                  onClick: () => setWorktreeRemovalSessionId(item.sessionId),
-                }
-              : undefined,
-          duration: 10_000,
-        });
       } else if (status === "kept_changes" && unpushed) {
         toast.warning("The container was kept: it holds work that isn't pushed", {
           description: [message, "Delete anyway deletes this work for good."]
@@ -160,13 +148,17 @@ export function InboxActions({ item }: { item: InboxItem }) {
           action: { label: "Delete anyway", onClick: () => removeAgain.mutate(true) },
           duration: 20_000,
         });
-      } else if (status === "kept_changes" && item.sessionId) {
-        toast("The worktree has uncommitted changes, so it was kept.", {
+      } else if (status === "skipped_external" || status === "kept_changes") {
+        const title = describeWorktreePreservationReason(status, reason, t);
+        toast(title, {
           description: message ?? undefined,
-          action: {
-            label: t("worktree.removal.review"),
-            onClick: () => setWorktreeRemovalSessionId(item.sessionId),
-          },
+          action:
+            item.sessionId && canReviewPreservedWorktree(reason)
+              ? {
+                  label: t("worktree.removal.review"),
+                  onClick: () => setWorktreeRemovalSessionId(item.sessionId),
+                }
+              : undefined,
           duration: 10_000,
         });
       } else {

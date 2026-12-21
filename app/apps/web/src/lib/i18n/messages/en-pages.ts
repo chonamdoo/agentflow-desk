@@ -1029,4 +1029,7 @@ export const enPages = {
   "worktree.removal.inspectionFailed":
     "Safety inspection could not be completed, so the folder was kept.",
   "worktree.removal.unsupported": "This server does not support manual worktree removal review.",
+  "worktree.removal.invalidRequest": "The worktree removal confirmation request is invalid.",
+  "worktree.removal.failed": "Could not remove the worktree folder. Check its state and try again.",
+  "worktree.removal.sessionNotFound": "Session not found.",
 } as const;

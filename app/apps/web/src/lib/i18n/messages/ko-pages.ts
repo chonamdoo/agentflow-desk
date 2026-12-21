@@ -1024,4 +1024,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "worktree.removal.inspectionFailed": "워크트리 안전 검사를 완료할 수 없어 폴더를 보존했습니다.",
   "worktree.removal.unsupported":
     "현재 서버가 수동 워크트리 삭제 확인을 지원하지 않아 삭제할 수 없습니다.",
+  "worktree.removal.invalidRequest": "삭제 확인 요청이 올바르지 않습니다. 다시 확인하세요.",
+  "worktree.removal.failed":
+    "워크트리 폴더를 삭제하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.",
+  "worktree.removal.sessionNotFound": "세션을 찾을 수 없습니다.",
 };

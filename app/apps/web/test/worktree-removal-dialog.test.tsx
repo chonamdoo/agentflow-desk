@@ -84,8 +84,33 @@ describe("WorktreeRemovalDialog", () => {
     expect(removeWorktree).not.toHaveBeenCalled();
   });
 
-  it("fails closed on 409/404/503 errors, discards confirmation, and never calls archiveSession force", async () => {
+  it("fails closed on CONTRACTS §49 error codes, discards confirmation, and never calls archiveSession force", async () => {
     const cases: Array<{ status: number; code: string; expected: string }> = [
+      {
+        status: 400,
+        code: "invalid_worktree_removal",
+        expected: "The worktree removal confirmation request is invalid.",
+      },
+      {
+        status: 403,
+        code: "owner_required",
+        expected: "Owner permissions are required.",
+      },
+      {
+        status: 404,
+        code: "session_not_found",
+        expected: "Session not found.",
+      },
+      {
+        status: 404,
+        code: "worktree_missing",
+        expected: "The registered worktree directory was not found.",
+      },
+      {
+        status: 409,
+        code: "af_worktree_forbidden",
+        expected: "This worktree cannot be deleted manually.",
+      },
       {
         status: 409,
         code: "worktree_identity_mismatch",
@@ -102,14 +127,9 @@ describe("WorktreeRemovalDialog", () => {
         expected: "Close the open terminal and review again.",
       },
       {
-        status: 409,
-        code: "external_worktree_delete_forbidden",
-        expected: "This worktree cannot be deleted manually.",
-      },
-      {
-        status: 404,
-        code: "worktree_missing",
-        expected: "The registered worktree directory was not found.",
+        status: 500,
+        code: "worktree_removal_failed",
+        expected: "Could not remove the worktree folder. Check its state and try again.",
       },
       {
         status: 503,
@@ -160,23 +180,56 @@ describe("WorktreeRemovalDialog", () => {
     }
   });
 
-  it("disables removal and fails closed when GET preview returns 404 worktree_missing", async () => {
+  it("hides stale target details when review-again GET fails", async () => {
     const client = createMockClient();
-    vi.spyOn(client, "getSessionWorktreeRemoval").mockRejectedValueOnce(
-      new ApiRequestError(404, "worktree_missing", "missing"),
+    vi.spyOn(client, "getSessionWorktreeRemoval")
+      .mockResolvedValueOnce(TARGET)
+      .mockRejectedValueOnce(new ApiRequestError(404, "worktree_missing", "missing"));
+    vi.spyOn(client, "removeSessionWorktree").mockRejectedValueOnce(
+      new ApiRequestError(409, "worktree_dirty_files", "dirty"),
     );
-    const removeWorktree = vi.spyOn(client, "removeSessionWorktree");
 
     renderWithClient(<WorktreeRemovalDialog />, client, { withRouter: true });
     act(() => useUiStore.getState().setWorktreeRemovalSessionId("s-deps"));
 
+    await screen.findByTestId("worktree-removal-path");
+    fireEvent.click(screen.getByTestId("worktree-removal-confirm-checkbox"));
+    fireEvent.click(screen.getByTestId("worktree-removal-submit-btn"));
+
+    await screen.findByTestId("worktree-removal-error");
+    fireEvent.click(screen.getByTestId("worktree-removal-review-again-btn"));
+
     expect((await screen.findByTestId("worktree-removal-error")).textContent).toContain(
       "The registered worktree directory was not found.",
     );
-    expect((screen.getByTestId("worktree-removal-submit-btn") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("worktree-removal-path")).toBeNull();
+  });
+
+  it("disables removal and fails closed when GET preview returns 404 worktree_missing or 403 owner_required", async () => {
+    for (const [status, code, text] of [
+      [404, "worktree_missing", "The registered worktree directory was not found."],
+      [403, "owner_required", "Owner permissions are required."],
+    ] as const) {
+      const client = createMockClient();
+      vi.spyOn(client, "getSessionWorktreeRemoval").mockRejectedValueOnce(
+        new ApiRequestError(status, code, code),
+      );
+      const removeWorktree = vi.spyOn(client, "removeSessionWorktree");
+
+      const { unmount } = renderWithClient(<WorktreeRemovalDialog />, client, {
+        withRouter: true,
+      });
+      act(() => useUiStore.getState().setWorktreeRemovalSessionId("s-deps"));
+
+      expect((await screen.findByTestId("worktree-removal-error")).textContent).toContain(text);
+      expect(
+        (screen.getByTestId("worktree-removal-submit-btn") as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect(removeWorktree).not.toHaveBeenCalled();
+
+      unmount();
+      act(() => useUiStore.getState().setWorktreeRemovalSessionId(null));
+    }
   });
 
   it("provides accurate ko and en settings and removal copy", () => {

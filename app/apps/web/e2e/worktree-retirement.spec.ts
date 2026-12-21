@@ -63,7 +63,7 @@ function cleanupExternalWorktree(repo: string, worktreePath: string, branch: str
 }
 
 test.describe("external worktree preservation and manual removal (#2327)", () => {
-  test("preserves externally registered worktree on archive and supports explicit manual removal from archived list", async ({
+  test("preserves externally registered worktree on archive and supports explicit manual removal with zero force archive calls", async ({
     page,
   }) => {
     const repo = env("CODEDEN_E2E_REPO");
@@ -98,6 +98,23 @@ test.describe("external worktree preservation and manual removal (#2327)", () =>
       expect(archived.session.worktreeRemovedAt).toBeNull();
       expect(existsSync(ext.path)).toBe(true);
 
+      const archiveRequests: string[] = [];
+      const removalPosts: string[] = [];
+      page.on("request", (req) => {
+        if (
+          req.method() === "POST" &&
+          req.url().includes(`/sessions/${started.sessionId}/archive`)
+        ) {
+          archiveRequests.push(req.postData() ?? "");
+        }
+        if (
+          req.method() === "POST" &&
+          req.url().includes(`/sessions/${started.sessionId}/worktree-removal`)
+        ) {
+          removalPosts.push(req.postData() ?? "");
+        }
+      });
+
       await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}?tab=work&archived=true`);
       const reviewBtn = page.getByTestId(`review-worktree-removal-${started.sessionId}`);
       await expect(reviewBtn).toBeVisible();
@@ -112,6 +129,7 @@ test.describe("external worktree preservation and manual removal (#2327)", () =>
 
       await page.getByTestId("worktree-removal-cancel-btn").click();
       await expect(dialog).toHaveCount(0);
+      expect(removalPosts).toHaveLength(0);
       expect(existsSync(ext.path)).toBe(true);
 
       await reviewBtn.click();
@@ -121,6 +139,8 @@ test.describe("external worktree preservation and manual removal (#2327)", () =>
       await submitBtn.click();
 
       await expect(dialog).toHaveCount(0);
+      expect(removalPosts).toHaveLength(1);
+      expect(archiveRequests).toHaveLength(0);
       expect(existsSync(ext.path)).toBe(false);
 
       const branchCheck = execFileSync("git", ["branch", "--list", ext.branch], {
@@ -142,7 +162,7 @@ test.describe("external worktree preservation and manual removal (#2327)", () =>
     }
   });
 
-  test("rejects manual removal when worktree has dirty files and preserves files", async ({
+  test("rejects manual removal with exact worktree_dirty_files code and preserves files", async ({
     page,
   }) => {
     const repo = env("CODEDEN_E2E_REPO");
@@ -172,13 +192,145 @@ test.describe("external worktree preservation and manual removal (#2327)", () =>
 
       await expect(page.getByTestId("worktree-removal-dialog")).toBeVisible();
       await page.getByTestId("worktree-removal-confirm-checkbox").check();
-      await page.getByTestId("worktree-removal-submit-btn").click();
 
-      await expect(page.getByTestId("worktree-removal-error")).toBeVisible();
+      const responsePromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === "POST" &&
+          res.url().includes(`/sessions/${started.sessionId}/worktree-removal`),
+      );
+      await page.getByTestId("worktree-removal-submit-btn").click();
+      const postRes = await responsePromise;
+      expect(postRes.status()).toBe(409);
+      const payload = (await postRes.json()) as { error?: { code?: string } };
+      expect(payload.error?.code).toBe("worktree_dirty_files");
+
+      await expect(page.getByTestId("worktree-removal-error")).toContainText(
+        /(modified or untracked files|커밋되지 않은 변경이나 추적되지 않은 파일)/,
+      );
       await expect(page.getByTestId("worktree-removal-submit-btn")).toBeDisabled();
       expect(existsSync(dirtyFile)).toBe(true);
     } finally {
       cleanupExternalWorktree(repo, ext.path, ext.branch);
+    }
+  });
+
+  test("rejects manual removal with exact worktree_ignored_files code and preserves ignored file", async ({
+    page,
+  }) => {
+    const repo = env("CODEDEN_E2E_REPO");
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await api(page, "POST", "/setup/complete");
+    const project = await ensureProjectId(page);
+    const ext = createExternalWorktree(repo, "ignored");
+
+    try {
+      writeFileSync(join(ext.path, ".gitignore"), "local-secret.env\n", "utf8");
+      execFileSync("git", ["add", ".gitignore"], { cwd: ext.path, stdio: "pipe" });
+      execFileSync("git", ["commit", "-m", "ignore local secret"], {
+        cwd: ext.path,
+        stdio: "pipe",
+      });
+      const ignoredFile = join(ext.path, "local-secret.env");
+      writeFileSync(ignoredFile, "SECRET=keep\n", "utf8");
+
+      const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+        projectId: project,
+        role: "agent",
+        provider: "codex",
+        purpose: `Ignored file worktree ${Date.now()}`,
+        workKey: `task:e2e-ext-ignored-${Date.now()}`,
+        worktreePath: ext.path,
+      });
+      expect(started.status).toBe("started");
+
+      await api(page, "POST", `/sessions/${started.sessionId}/archive`, { force: false });
+
+      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}?tab=work&archived=true`);
+      await page.getByTestId(`review-worktree-removal-${started.sessionId}`).click();
+
+      await expect(page.getByTestId("worktree-removal-dialog")).toBeVisible();
+      await page.getByTestId("worktree-removal-confirm-checkbox").check();
+
+      const responsePromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === "POST" &&
+          res.url().includes(`/sessions/${started.sessionId}/worktree-removal`),
+      );
+      await page.getByTestId("worktree-removal-submit-btn").click();
+      const postRes = await responsePromise;
+      expect(postRes.status()).toBe(409);
+      const payload = (await postRes.json()) as { error?: { code?: string } };
+      expect(payload.error?.code).toBe("worktree_ignored_files");
+
+      await expect(page.getByTestId("worktree-removal-error")).toContainText(
+        /(ignored files|Git이 무시하는 파일)/,
+      );
+      await expect(page.getByTestId("worktree-removal-submit-btn")).toBeDisabled();
+      expect(existsSync(ignoredFile)).toBe(true);
+    } finally {
+      cleanupExternalWorktree(repo, ext.path, ext.branch);
+    }
+  });
+
+  test("rejects manual removal with worktree_identity_mismatch when directory is swapped after preview", async ({
+    page,
+  }) => {
+    const repo = env("CODEDEN_E2E_REPO");
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await api(page, "POST", "/setup/complete");
+    const project = await ensureProjectId(page);
+    const ext = createExternalWorktree(repo, "swap");
+    const swappedBranch = `e2e-ext-swapped-${Date.now()}`;
+
+    try {
+      const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+        projectId: project,
+        role: "agent",
+        provider: "codex",
+        purpose: `Swapped worktree ${Date.now()}`,
+        workKey: `task:e2e-ext-swap-${Date.now()}`,
+        worktreePath: ext.path,
+      });
+      expect(started.status).toBe("started");
+
+      await api(page, "POST", `/sessions/${started.sessionId}/archive`, { force: false });
+
+      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}?tab=work&archived=true`);
+      await page.getByTestId(`review-worktree-removal-${started.sessionId}`).click();
+      await expect(page.getByTestId("worktree-removal-path")).toHaveText(ext.path);
+
+      execFileSync("git", ["worktree", "remove", "--force", ext.path], {
+        cwd: repo,
+        stdio: "pipe",
+      });
+      execFileSync("git", ["worktree", "add", "-b", swappedBranch, ext.path], {
+        cwd: repo,
+        stdio: "pipe",
+      });
+      const markerFile = join(ext.path, "replacement-marker.txt");
+      writeFileSync(markerFile, "do-not-delete\n", "utf8");
+
+      await page.getByTestId("worktree-removal-confirm-checkbox").check();
+      const responsePromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === "POST" &&
+          res.url().includes(`/sessions/${started.sessionId}/worktree-removal`),
+      );
+      await page.getByTestId("worktree-removal-submit-btn").click();
+      const postRes = await responsePromise;
+      expect(postRes.status()).toBe(409);
+      const payload = (await postRes.json()) as { error?: { code?: string } };
+      expect(payload.error?.code).toBe("worktree_identity_mismatch");
+
+      await expect(page.getByTestId("worktree-removal-error")).toContainText(
+        /(path or worktree changed|경로나 워크트리가 변경)/,
+      );
+      expect(existsSync(markerFile)).toBe(true);
+    } finally {
+      cleanupExternalWorktree(repo, ext.path, ext.branch);
+      try {
+        execFileSync("git", ["branch", "-D", swappedBranch], { cwd: repo, stdio: "pipe" });
+      } catch {}
     }
   });
 });

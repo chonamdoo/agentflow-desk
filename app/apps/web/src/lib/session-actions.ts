@@ -32,6 +32,10 @@ import {
   useReviewBlocked,
 } from "./session-availability";
 import { withArchivedSession } from "./snapshot-reducer";
+import {
+  canReviewPreservedWorktree,
+  describeWorktreePreservationReason,
+} from "./worktree-preservation";
 
 export {
   canReview,
@@ -105,20 +109,6 @@ const WIDE_ACTIONS = {
   actionButton: "ml-1.5!",
 };
 
-/**
- * Toast for an archive: what happened to the worktree, with Undo. A worktree kept because of
- * uncommitted changes offers Remove anyway; a removal that failed (a file still in use) offers
- * Try again. A container kept because its clone holds work that exists nowhere else (#337) says
- * what, offers Push the branch first when that would save it, and Delete anyway, saying the work
- * is deleted for good.
- */
-export type WorktreeRemovalActions = {
-  requestRemoval: (sessionId: string) => void;
-  busy: boolean;
-};
-
-const NON_REMOVABLE_PRESERVATION_REASONS = new Set(["unapproved_repository", "unsafe_worktree"]);
-
 export function announceArchive(
   result: ArchiveSessionResponse,
   actions: {
@@ -140,23 +130,6 @@ export function announceArchive(
     );
   } else if (status === "none") {
     toast.success("Session archived", { action: undo });
-  } else if (status === "skipped_external") {
-    if (reason && NON_REMOVABLE_PRESERVATION_REASONS.has(reason)) {
-      toast(t("worktree.removal.preservedSafe"), {
-        description: brief(detail),
-        action: undo,
-        duration: 10_000,
-      });
-      return;
-    }
-    const title =
-      reason === "unknown_origin" ? t("worktree.removal.unknown") : t("worktree.removal.external");
-    toast(title, {
-      description: brief(detail),
-      action: { label: t("worktree.removal.review"), onClick: actions.requestRemoval },
-      cancel: undo,
-      duration: 10_000,
-    });
   } else if (status === "kept_changes" && unpushed) {
     const work = describeUnpushedWork(unpushed);
     const remove = { label: "Delete anyway", onClick: actions.forceContainer };
@@ -168,8 +141,17 @@ export function announceArchive(
       duration: 20_000,
       classNames: WIDE_ACTIONS,
     });
-  } else if (status === "kept_changes") {
-    toast("Session archived. The worktree has uncommitted changes, so it was kept.", {
+  } else if (status === "skipped_external" || status === "kept_changes") {
+    const title = describeWorktreePreservationReason(status, reason, t);
+    if (!canReviewPreservedWorktree(reason)) {
+      toast(title, {
+        description: brief(detail),
+        action: undo,
+        duration: 10_000,
+      });
+      return;
+    }
+    toast(title, {
       description: brief(detail),
       action: { label: t("worktree.removal.review"), onClick: actions.requestRemoval },
       cancel: undo,

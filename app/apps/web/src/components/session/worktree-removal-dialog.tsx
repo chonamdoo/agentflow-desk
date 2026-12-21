@@ -27,6 +27,8 @@ const ORIGIN_KEY: Record<WorktreeOrigin, MessageKey> = {
 };
 
 const ERROR_CODE_KEY: Record<string, MessageKey> = {
+  invalid_worktree_removal: "worktree.removal.invalidRequest",
+  session_not_found: "worktree.removal.sessionNotFound",
   worktree_identity_mismatch: "worktree.removal.changed",
   worktree_binding_mismatch: "worktree.removal.changed",
   worktree_ignored_files: "worktree.removal.ignored",
@@ -42,10 +44,10 @@ const ERROR_CODE_KEY: Record<string, MessageKey> = {
   worktree_unapproved_repository: "worktree.removal.forbidden",
   worktree_unsafe: "worktree.removal.forbidden",
   af_worktree_forbidden: "worktree.removal.forbidden",
-  external_worktree_delete_forbidden: "worktree.removal.forbidden",
   session_not_archived: "worktree.removal.notArchived",
   owner_required: "worktree.removal.ownerRequired",
   worktree_inspection_failed: "worktree.removal.inspectionFailed",
+  worktree_removal_failed: "worktree.removal.failed",
 };
 
 export function describeWorktreeRemovalError(
@@ -68,15 +70,31 @@ export function describeWorktreeRemovalError(
 export function WorktreeRemovalDialog() {
   const sessionId = useUiStore((s) => s.worktreeRemovalSessionId);
   const setSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
+  const [submitting, setSubmitting] = useState(false);
   const open = Boolean(sessionId);
 
+  const closeFor = (targetSessionId: string) => {
+    setSubmitting(false);
+    if (useUiStore.getState().worktreeRemovalSessionId === targetSessionId) {
+      setSessionId(null);
+    }
+  };
+
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && setSessionId(null)}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && !submitting) {
+          setSessionId(null);
+        }
+      }}
+    >
       {sessionId && (
         <WorktreeRemovalDialogBody
           key={sessionId}
           sessionId={sessionId}
-          onClose={() => setSessionId(null)}
+          onSubmittingChange={setSubmitting}
+          onClose={() => closeFor(sessionId)}
         />
       )}
     </Dialog>
@@ -85,9 +103,11 @@ export function WorktreeRemovalDialog() {
 
 function WorktreeRemovalDialogBody({
   sessionId,
+  onSubmittingChange,
   onClose,
 }: {
   sessionId: string;
+  onSubmittingChange: (submitting: boolean) => void;
   onClose: () => void;
 }) {
   const client = useClient();
@@ -109,6 +129,9 @@ function WorktreeRemovalDialogBody({
     mutationFn: (request: RemoveSessionWorktreeRequest) =>
       client.removeSessionWorktree(request.sessionId, request),
     retry: false,
+    onMutate: () => {
+      onSubmittingChange(true);
+    },
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       if (res.session.projectId) {
@@ -124,9 +147,12 @@ function WorktreeRemovalDialogBody({
       setConfirmedFingerprint(null);
       setStaleTarget(true);
     },
+    onSettled: () => {
+      onSubmittingChange(false);
+    },
   });
 
-  const target = targetQuery.data;
+  const target = targetQuery.isError ? undefined : targetQuery.data;
   const isConfirmed =
     target !== undefined &&
     confirmedFingerprint !== null &&
@@ -159,7 +185,19 @@ function WorktreeRemovalDialogBody({
   };
 
   return (
-    <DialogContent className="sm:max-w-lg" data-testid="worktree-removal-dialog">
+    <DialogContent
+      className="sm:max-w-lg"
+      data-testid="worktree-removal-dialog"
+      onEscapeKeyDown={(event) => {
+        if (removal.isPending) event.preventDefault();
+      }}
+      onPointerDownOutside={(event) => {
+        if (removal.isPending) event.preventDefault();
+      }}
+      onInteractOutside={(event) => {
+        if (removal.isPending) event.preventDefault();
+      }}
+    >
       <DialogHeader>
         <DialogTitle className="flex items-center gap-2">
           <FolderX className="size-4 text-destructive" aria-hidden />
