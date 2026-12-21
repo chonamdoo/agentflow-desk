@@ -1357,12 +1357,12 @@ function ScopedBotsPage({
 
   const pageAuthEpochRef = useRef(getComposerDraftAuthEpoch());
   const handleStopBotConversation = useCallback(
-    async (botId: string, conversationId: string): Promise<void> => {
+    async (botId: string, conversationId: string): Promise<boolean> => {
       const authEpoch = pageAuthEpochRef.current;
-      if (!mountedRef.current || authEpoch !== getComposerDraftAuthEpoch()) return;
+      if (!mountedRef.current || authEpoch !== getComposerDraftAuthEpoch()) return false;
       const trimmedBotId = botId.trim();
       const trimmedConversationId = conversationId.trim();
-      if (!trimmedBotId || !trimmedConversationId) return;
+      if (!trimmedBotId || !trimmedConversationId) return false;
       const isSameScope = () => {
         if (
           selectedRoomIdRef.current !== null ||
@@ -1374,23 +1374,28 @@ function ScopedBotsPage({
           botTranscriptsRef.current[trimmedBotId]?.conversationId?.trim() ?? null;
         return !currentConversationId || currentConversationId === trimmedConversationId;
       };
-      if (!isSameScope()) return;
+      if (!isSameScope()) return false;
       setDispatchError(null);
       const result = await postStopBotConversation(trimmedBotId, trimmedConversationId);
-      if (!mountedRef.current || authEpoch !== getComposerDraftAuthEpoch()) return;
+      if (!mountedRef.current || authEpoch !== getComposerDraftAuthEpoch()) return false;
       if (!result.ok) {
         if (result.statusCode === 401) {
           useConnectionStore.getState().setAuth("unauthorized");
-          return;
+          return false;
         }
         if (isSameScope()) {
           setDispatchError(result.error);
         }
-        return;
+        return false;
       }
-      if (isSameScope()) {
-        triggerRefresh();
+      if (result.botId !== trimmedBotId || result.conversationId !== trimmedConversationId) {
+        return false;
       }
+      if (!isSameScope()) {
+        return false;
+      }
+      triggerRefresh();
+      return true;
     },
     [triggerRefresh],
   );

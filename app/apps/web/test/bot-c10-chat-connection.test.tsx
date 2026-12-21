@@ -332,8 +332,22 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const stopRealtime = startRealtime(client, queryClient);
-    const onStopBotConversation = vi.fn();
+    const firstStop = Promise.withResolvers<boolean>();
+    const secondStop = Promise.withResolvers<boolean>();
+    const thirdStop = Promise.withResolvers<boolean>();
+    const onStopBotConversation = vi
+      .fn((_botId: string, _conversationId: string): Promise<boolean> => Promise.resolve(true))
+      .mockImplementationOnce(() => firstStop.promise)
+      .mockImplementationOnce(() => secondStop.promise)
+      .mockImplementationOnce(() => thirdStop.promise);
     const onToggleBotState = vi.fn();
+    const stopBtn = () => screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
+    const settleStop = async (deferred: typeof firstStop, ok: boolean) => {
+      await act(async () => {
+        deferred.resolve(ok);
+        await deferred.promise;
+      });
+    };
 
     try {
       await waitFor(() => {
@@ -422,9 +436,25 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       expect(screen.getAllByTestId("bot-run-stop-btn")).toHaveLength(1);
       expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
 
-      fireEvent.click(screen.getByTestId("bot-run-stop-btn"));
+      expect(stopBtn().disabled).toBe(false);
+      fireEvent.click(stopBtn());
       expect(onStopBotConversation).toHaveBeenCalledTimes(1);
       expect(onStopBotConversation).toHaveBeenCalledWith("bot-alpha", "conv-A");
+      expect(onToggleBotState).not.toHaveBeenCalled();
+
+      expect(stopBtn().disabled).toBe(true);
+      fireEvent.click(stopBtn());
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+
+      await settleStop(firstStop, true);
+
+      expect(screen.getByTestId("bot-chat-progress")).toBeTruthy();
+      expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
+      expect(stopBtn().disabled).toBe(true);
+      fireEvent.click(stopBtn());
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
       expect(onToggleBotState).not.toHaveBeenCalled();
 
       act(() => {
@@ -495,6 +525,27 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         });
       });
       expect(screen.getByTestId("bot-chat-progress").textContent).toContain("isFinal 종결 테스트");
+      expect(stopBtn().disabled).toBe(false);
+
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(2);
+      expect(onStopBotConversation).toHaveBeenLastCalledWith("bot-alpha", "conv-A");
+      expect(stopBtn().disabled).toBe(true);
+
+      await settleStop(secondStop, false);
+
+      expect(stopBtn().disabled).toBe(false);
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(3);
+      expect(onStopBotConversation).toHaveBeenLastCalledWith("bot-alpha", "conv-A");
+      expect(onToggleBotState).not.toHaveBeenCalled();
+      expect(stopBtn().disabled).toBe(true);
+
+      await settleStop(thirdStop, true);
+
+      expect(stopBtn().disabled).toBe(true);
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(3);
 
       act(() => {
         wsListener?.({
@@ -518,6 +569,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         });
       });
       expect(screen.queryByTestId("bot-chat-progress")).toBeNull();
+      expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+      expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
 
       expect(
         resolveActiveBotChatProgress(

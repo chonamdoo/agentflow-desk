@@ -135,7 +135,7 @@ import {
 import { BotC10PersonaPanel } from "./bot-c10-persona-panel";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
-import { useBotChatProgress } from "./bot-chat-progress";
+import { isSameBotTurnMessageId, useBotChatProgress } from "./bot-chat-progress";
 import {
   compareBotChatMessages,
   formatBotChatTimestamp,
@@ -402,7 +402,7 @@ export interface BotWorkspaceProps {
   liveComputerFrame?: LiveComputerFrame | null;
   liveComputerConnected?: boolean;
   onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
-  readonly onStopBotConversation?: (botId: string, conversationId: string) => Promise<void> | void;
+  readonly onStopBotConversation?: (botId: string, conversationId: string) => Promise<boolean>;
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
   readonly botRuns?: readonly BotRunSummaryRow[];
@@ -2015,17 +2015,27 @@ export function BotWorkspace({
     chronologicalMessages,
   );
 
-  const [pendingBotStopKeys, setPendingBotStopKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
+  const [botStopByScope, setBotStopByScope] = useState<
+    ReadonlyMap<string, { readonly messageId: string | null; readonly inFlight: boolean }>
+  >(() => new Map());
+  const botStopByScopeRef = useRef(botStopByScope);
+  const setBotStopEntry = useCallback(
+    (
+      key: string,
+      entry: { readonly messageId: string | null; readonly inFlight: boolean } | null,
+    ) => {
+      const next = new Map(botStopByScopeRef.current);
+      if (entry) {
+        next.set(key, entry);
+      } else if (!next.delete(key)) {
+        return;
+      }
+      botStopByScopeRef.current = next;
+      setBotStopByScope(next);
+    },
+    [],
   );
-  const pendingBotStopsRef = useRef(pendingBotStopKeys);
-  const setBotStopPendingKey = useCallback((key: string, pending: boolean) => {
-    const next = new Set(pendingBotStopsRef.current);
-    if (pending) next.add(key);
-    else next.delete(key);
-    pendingBotStopsRef.current = next;
-    setPendingBotStopKeys(next);
-  }, []);
+
   const stopConversationId =
     liveBotProgress?.conversationId?.trim() ||
     scopedStreamingChatMessage?.conversationId?.trim() ||
@@ -2036,21 +2046,49 @@ export function BotWorkspace({
     activeBotIdForStop && stopConversationId
       ? `${activeBotIdForStop}\0${stopConversationId}`
       : null;
+  const activeBotStopMessageId =
+    liveBotProgress?.messageId?.trim() || scopedStreamingChatMessage?.messageId?.trim() || null;
+  const activeBotStopEntry = activeBotStopScopeKey
+    ? (botStopByScope.get(activeBotStopScopeKey) ?? null)
+    : null;
   const botStopPending = Boolean(
-    activeBotStopScopeKey && pendingBotStopKeys.has(activeBotStopScopeKey),
+    activeBotStopEntry &&
+      (activeBotStopEntry.inFlight ||
+        (activeBotStopEntry.messageId &&
+          activeBotStopMessageId &&
+          isSameBotTurnMessageId(activeBotStopEntry.messageId, activeBotStopMessageId))),
   );
   const handleStopActiveBotAnswer = useMemo<(() => void) | undefined>(() => {
     if (!activeBotIdForStop) return undefined;
     if (activeBotStopScopeKey && stopConversationId && onStopBotConversation) {
       return () => {
         if (useConnectionStore.getState().viewOnly) return;
-        if (pendingBotStopsRef.current.has(activeBotStopScopeKey)) return;
-        setBotStopPendingKey(activeBotStopScopeKey, true);
+        const current = botStopByScopeRef.current.get(activeBotStopScopeKey);
+        if (
+          current &&
+          (current.inFlight ||
+            (current.messageId &&
+              activeBotStopMessageId &&
+              isSameBotTurnMessageId(current.messageId, activeBotStopMessageId)))
+        ) {
+          return;
+        }
+        const targetBotId = activeBotIdForStop;
+        const targetConversationId = stopConversationId;
+        const targetScopeKey = activeBotStopScopeKey;
+        const targetMessageId = activeBotStopMessageId;
+        setBotStopEntry(targetScopeKey, { messageId: targetMessageId, inFlight: true });
         void (async () => {
+          let acked = false;
           try {
-            await onStopBotConversation(activeBotIdForStop, stopConversationId);
+            acked = (await onStopBotConversation(targetBotId, targetConversationId)) === true;
+          } catch {
+            toast.error("답변을 멈추지 못했습니다.");
           } finally {
-            setBotStopPendingKey(activeBotStopScopeKey, false);
+            setBotStopEntry(
+              targetScopeKey,
+              acked && targetMessageId ? { messageId: targetMessageId, inFlight: false } : null,
+            );
           }
         })();
       };
@@ -2064,11 +2102,12 @@ export function BotWorkspace({
     return undefined;
   }, [
     activeBotIdForStop,
+    activeBotStopMessageId,
     activeBotStopScopeKey,
     onStopBotConversation,
     onToggleBotState,
     runBusy,
-    setBotStopPendingKey,
+    setBotStopEntry,
     stopConversationId,
   ]);
   const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || runBusy);
