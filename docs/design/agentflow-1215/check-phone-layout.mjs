@@ -58,6 +58,28 @@ async function checkInputToolsRegression(page, device, theme) {
   await botModal.waitFor({state:"visible"});
   await botModal.getByRole("heading",{name:"봇 고르기",exact:true}).waitFor({state:"visible"});
   console.log(baseHomeKey,"pass");
+
+  const groupKey = ["flow-group",device,theme,"360-file"].join("-");
+  const groupFrame = await preview(page,device,theme,"flow-group");
+  assert.equal(await page.locator("#dev").inputValue(),device,groupKey+" device");
+  assert.equal(new URL(page.url()).hash,"#flow-group",groupKey+" hash");
+  const groupComposer = groupFrame.locator(".af-entry:visible").first();
+  const groupDraft = groupComposer.locator("textarea:visible").first();
+  const uniqueDraft = ["draft",device,theme,"file"].join("-");
+  await groupDraft.fill(uniqueDraft);
+  const sheet = await openInputTools(groupFrame);
+  const [fileChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    sheet.getByRole("button",{name:"파일 추가",exact:true}).click(),
+  ]);
+  await fileChooser.setFiles({name:"proof-name.txt",mimeType:"text/plain",buffer:Buffer.from("proof")});
+  const chip = groupComposer.getByRole("button",{name:"첨부 제거 · proof-name.txt",exact:true});
+  await chip.waitFor({state:"visible"});
+  await chip.getByText("proof-name.txt",{exact:true}).waitFor({state:"visible"});
+  await chip.click();
+  await chip.waitFor({state:"detached"});
+  assert.equal(await groupDraft.inputValue(),uniqueDraft,groupKey+" draft");
+  console.log(groupKey,"pass");
 }
 
 async function check(device, theme) {

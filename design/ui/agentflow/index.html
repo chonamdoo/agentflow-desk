@@ -2819,14 +2819,6 @@ html body #af-plus-menu .af-pm-sep{height:1px;background:var(--af-stroke);margin
       });
       return;
     }
-    if(docKind==='mob'){
-      const input=document.createElement('input');
-      input.type='file';input.multiple=true;input.hidden=true;
-      host.after(input);
-      input.oncancel=()=>input.remove();
-      input.onchange=()=>input.remove();
-      input.click();
-    }
   }
   function openProjectPrompt(host,t,ctx){
     if(ctx.nativeProjectBtn){
@@ -2891,7 +2883,7 @@ html body #af-plus-menu .af-pm-sep{height:1px;background:var(--af-stroke);margin
       parent.postMessage({jump:'flow-bots'},'*');
     };
     const fieldLocked=!!(t.disabled||t.readOnly);
-    const canAttach=!!(ctx.nativeAttach||(docKind==='base'&&t.id==='draft'&&t.tagName==='TEXTAREA')||docKind==='new'||docKind==='mob'||window.afEntry?.pick);
+    const canAttach=!!(ctx.nativeAttach||(docKind==='base'&&t.id==='draft'&&t.tagName==='TEXTAREA')||docKind==='new'||window.afEntry?.pick);
     if(canAttach){
       addBtn(g1,fileGlyph,'파일 추가','',()=>triggerAttachFor(host,t,ctx),fieldLocked||!!ctx.nativeAttach?.disabled);
     }
@@ -3293,7 +3285,7 @@ html body #af-plus-menu .af-pm-sep{height:1px;background:var(--af-stroke);margin
     const fieldLocked=!!(t.disabled||t.readOnly);
     const nativeControls=[nativeAttach,modelBtn,voiceBtn.dataset.afSynth!=='voice'?voiceBtn:null,accessBtn].filter(Boolean);
     const allNativeDisabled=nativeControls.length>0&&nativeControls.every(b=>b.disabled);
-    const attachEnabled=!fieldLocked&&!(nativeAttach&&nativeAttach.disabled)&&!!(nativeAttach||(isHandheld&&(docKind==='new'||docKind==='mob'||(docKind==='base'&&t.id==='draft')))||window.afEntry?.pick);
+    const attachEnabled=!fieldLocked&&!(nativeAttach&&nativeAttach.disabled)&&!!(nativeAttach||(isHandheld&&(docKind==='new'||(docKind==='base'&&t.id==='draft')))||window.afEntry?.pick);
     const hasOtherEnabledAction=!!(
       (accessBtn&&!accessBtn.disabled)
       ||(permSelect&&!permSelect.disabled)
