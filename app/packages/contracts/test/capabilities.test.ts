@@ -31,10 +31,10 @@ describe("capability contract", () => {
     const capabilities = {
       schema: 1,
       items: {
-        "github.pr_merge": { state: "unavailable", reason: "not_built" },
-        "bots.computer_control": { state: "available" },
         "agent_config.diff": { state: "available" },
         "agent_config.hooks_skills_write": { state: "unavailable", reason: "disabled" },
+        "github.pr_merge": { state: "unavailable", reason: "not_built" },
+        "bots.computer_control": { state: "available" },
       },
     };
     const parsed = Snapshot.parse(JSON.parse(JSON.stringify({ ...baseSnapshot, capabilities })));
@@ -80,10 +80,10 @@ describe("capability contract", () => {
       "sessions.approved_recall",
       "lsp.manager",
       "lsp.bridge",
+      "agent_config.hooks_skills_write",
       "providers.anthropic_messages",
       "providers.openai_responses",
       "providers.google_generate_content",
-      "agent_config.hooks_skills_write",
     ] as const) {
       expect(capabilityState(known, id)).toEqual(closed);
       expect(capabilityState(undefined, id)).toEqual(closed);

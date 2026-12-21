@@ -592,6 +592,12 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
     let h = Harness::start("t1").await;
     let items = h.snapshot_items().await;
 
+    assert_eq!(
+        items["agent_config.hooks_skills_write"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    assert_eq!(items["agent_config.diff"], json!({ "state": "available" }));
+
     let snapshot_ids: BTreeSet<&str> = items.keys().map(String::as_str).collect();
     let enum_ids: BTreeSet<&str> = Capability::ALL.iter().map(|c| c.id()).collect();
     let expected: BTreeSet<&str> = EXPECTED_IDS.iter().copied().collect();
@@ -609,12 +615,6 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
             other => panic!("{id}: unexpected state {other:?}"),
         }
     }
-
-    assert_eq!(
-        items["agent_config.hooks_skills_write"],
-        json!({ "state": "unavailable", "reason": "disabled" })
-    );
-    assert_eq!(items["agent_config.diff"], json!({ "state": "available" }));
 
     let (_, body) = request(h.port(), Some(TOKEN), "GET", "/api/snapshot").await;
     assert!(body["features"]["automations"].is_boolean(), "{body}");
