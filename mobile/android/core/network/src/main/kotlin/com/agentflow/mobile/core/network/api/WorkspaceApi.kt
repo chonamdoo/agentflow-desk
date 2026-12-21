@@ -89,8 +89,8 @@ data class PairedChannelDto(
 
 @Serializable
 data class ChannelPairingsResponseDto(
-    val pairings: List<PairedChannelDto> = emptyList(),
-    val pending: List<PendingChannelPairingDto> = emptyList(),
+    val pairings: List<PairedChannelDto>? = null,
+    val pending: List<PendingChannelPairingDto>? = null,
 )
 
 @Serializable

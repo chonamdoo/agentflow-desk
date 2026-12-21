@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.ChannelPairingKind
 import com.agentflow.mobile.domain.repository.ChannelPairingScope
 import com.agentflow.mobile.domain.repository.ChannelPairingStatus
+import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -20,6 +21,9 @@ import dagger.Lazy
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -31,6 +35,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -292,7 +297,20 @@ class ChannelPairingsRepositoryTest {
             }
             val repo = buildRepository(profiles, registry)
 
-            val job = async(Dispatchers.IO) { repo.channelPairings(host) }
+            val returnedResult = AtomicReference<Result<ChannelPairingsOverview>?>(null)
+            val caughtCancellation = AtomicBoolean(false)
+            val finished = CountDownLatch(1)
+
+            val job = async(Dispatchers.IO) {
+                try {
+                    returnedResult.set(repo.channelPairings(host))
+                } catch (error: CancellationException) {
+                    caughtCancellation.set(true)
+                    throw error
+                } finally {
+                    finished.countDown()
+                }
+            }
             assertTrue(requestArrived.await(5, TimeUnit.SECONDS))
             job.cancel()
             allowResponse.countDown()
@@ -303,7 +321,10 @@ class ChannelPairingsRepositoryTest {
             } catch (_: CancellationException) {
                 true
             }
+            assertTrue(finished.await(5, TimeUnit.SECONDS))
             assertTrue(cancelled)
+            assertNull(returnedResult.get())
+            assertTrue(caughtCancellation.get())
             assertEquals(listOf("GET"), methods)
         } finally {
             allowResponse.countDown()
@@ -364,6 +385,107 @@ class ChannelPairingsRepositoryTest {
             )
             val resBadJson = repoBadJson.channelPairings(hostBadJson)
             assertEquals("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요.", resBadJson.exceptionOrNull()?.message)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun rejectsEmptyObjectAndStructurallyEmptyItemsOverHttp() = runBlocking {
+        val payloads = listOf(
+            """{}""",
+            """{"pairings":[{}]}""",
+            """{"pending":[{}]}""",
+        )
+        val server = MockWebServer()
+        val methods = CopyOnWriteArrayList<String>()
+        val paths = CopyOnWriteArrayList<String>()
+        val index = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                methods += request.method.orEmpty()
+                paths += request.path.orEmpty()
+                val body = payloads[index.getAndIncrement()]
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody(body)
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            payloads.forEachIndexed { idx, payload ->
+                val host = hostFor(
+                    baseUrl,
+                    id = "host-invalid-$idx",
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    pairedAt = 2000L + idx,
+                )
+                val registry = ActiveHostRegistry().apply {
+                    update(baseUrl, "cds_invalid_$idx", hostId = host.id, pairedAtEpochMs = host.pairedAtEpochMs)
+                }
+                val repo = buildRepository(TestHostRepository(host), registry)
+
+                val result = repo.channelPairings(host)
+
+                assertTrue("expected failure for $payload", result.isFailure)
+                assertFalse(result.isSuccess)
+                assertFalse(result.exceptionOrNull() is UnauthorizedSessionException)
+            }
+            assertEquals(List(payloads.size) { "GET" }, methods)
+            assertEquals(List(payloads.size) { "/api/channels/pairings" }, paths)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun acceptsSingleEmptyCollectionKeyAndBothEmptyCollectionKeysOverHttp() = runBlocking {
+        val payloads = listOf(
+            """{"pairings":[]}""",
+            """{"pending":[]}""",
+            """{"pairings":[],"pending":[]}""",
+        )
+        val server = MockWebServer()
+        val methods = CopyOnWriteArrayList<String>()
+        val paths = CopyOnWriteArrayList<String>()
+        val index = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                methods += request.method.orEmpty()
+                paths += request.path.orEmpty()
+                val body = payloads[index.getAndIncrement()]
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody(body)
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            payloads.forEachIndexed { idx, payload ->
+                val host = hostFor(
+                    baseUrl,
+                    id = "host-empty-$idx",
+                    scope = MobileScope.MOBILE_READONLY.wire,
+                    pairedAt = 3000L + idx,
+                )
+                val registry = ActiveHostRegistry().apply {
+                    update(baseUrl, "cds_empty_$idx", hostId = host.id, pairedAtEpochMs = host.pairedAtEpochMs)
+                }
+                val repo = buildRepository(TestHostRepository(host), registry)
+
+                val result = repo.channelPairings(host)
+
+                assertTrue("expected success for $payload: ${result.exceptionOrNull()}", result.isSuccess)
+                val overview = result.getOrThrow()
+                assertTrue(overview.pending.isEmpty())
+                assertTrue(overview.connected.isEmpty())
+            }
+            assertEquals(List(payloads.size) { "GET" }, methods)
+            assertEquals(List(payloads.size) { "/api/channels/pairings" }, paths)
         } finally {
             server.shutdown()
         }
