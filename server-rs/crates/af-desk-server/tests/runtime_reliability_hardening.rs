@@ -392,6 +392,74 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
     assert_eq!(q2["messages"].as_array().map(Vec::len), Some(1));
     assert_eq!(q2["message"]["id"], q1["message"]["id"]);
 
+    let queue = format!("/api/sessions/{sid}/queue");
+    let messages = format!("/api/sessions/{sid}/messages");
+    for body in [
+        json!({"text":"edit this","clientMessageId":"edit-me"}),
+        json!({"text":"edit this","clientMessageId":"edit-me"}),
+        json!({"text":"discard this","clientMessageId":"delete-me"}),
+    ] {
+        let (status, result) = http_req(port, Method::POST, &messages, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["status"], "queued");
+    }
+    let (status, listed) = http_req(port, Method::GET, &queue, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let rows = listed["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let path = |text: &str| {
+        let row = rows
+            .iter()
+            .find(|row| row["input"]["text"] == text)
+            .unwrap();
+        format!("{queue}/{}", row["id"].as_str().unwrap())
+    };
+    let edit = path("edit this");
+    let delete = path("discard this");
+    let (bad_status, invalid) = http_req(
+        port,
+        Method::PATCH,
+        &edit,
+        Some(json!({"text":"forged","origin":"owner"})),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid["error"]["code"], "invalid_message");
+    let (edited_status, edited) = http_req(
+        port,
+        Method::PATCH,
+        &edit,
+        Some(json!({"text":"edited text"})),
+    )
+    .await;
+    assert_eq!(edited_status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["input"]["text"], "edited text");
+    let (removed_status, removed) = http_req(port, Method::DELETE, &delete, None).await;
+    assert_eq!(removed_status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        http_req(port, Method::DELETE, &delete, None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        http_req(
+            port,
+            Method::POST,
+            &format!("{edit}/send-now"),
+            Some(json!({}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (_, pending) = http_req(port, Method::GET, &queue, None).await;
+    assert!(
+        pending["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["input"]["text"] == "edited text")
+    );
     fs::write(&gate_file, "go").expect("release turn");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -409,7 +477,13 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
         .expect("read call log")
         .lines()
         .count();
-    assert_eq!(call_count, 1);
+    assert_eq!(call_count, 2);
+    let (_, remaining) = http_req(port, Method::GET, &queue, None).await;
+    assert_eq!(remaining["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["messages"][0]["id"], q1["message"]["id"]);
+    let (late, conflict) = http_req(port, Method::PATCH, &edit, Some(json!({"text":"late"}))).await;
+    assert_eq!(late, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "already_sent");
 
     let db_for_wt = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
         .expect("open server db for worktree fixture");

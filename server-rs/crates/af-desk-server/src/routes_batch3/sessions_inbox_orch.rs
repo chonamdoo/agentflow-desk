@@ -3956,6 +3956,91 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     )
 }
 
+async fn change_queued_owner_turn(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+    message_id: &str,
+    turn_id: &str,
+    method: &Method,
+) -> Response<Full<Bytes>> {
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the owner can change queued turns",
+        );
+    }
+    let text = if *method == Method::PATCH {
+        let body = match ctx.parse_json() {
+            Ok(value) => value,
+            Err(response) => return *response,
+        };
+        let Some(text) = body
+            .as_object()
+            .filter(|obj| obj.len() == 1)
+            .and_then(|obj| obj.get("text"))
+            .and_then(Value::as_str)
+        else {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_message",
+                "Only text can be edited",
+            );
+        };
+        Some(text.to_owned())
+    } else {
+        None
+    };
+    let lock = ctx.state.session_lock(&sid);
+    let _guard = lock.lock().await;
+    if ctx
+        .state
+        .active_turns
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&sid)
+        .is_some_and(|active| active.turn_id == turn_id)
+    {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "already_sent",
+            "Delivery has taken this message",
+        );
+    }
+    let sid_db = sid.clone();
+    let tid_db = turn_id.to_owned();
+    let messages = match run_db(ctx.db, move |db| {
+        let messages = db.change_queued_owner_turn(&sid_db, &tid_db, text.as_deref())?;
+        if text.is_none() {
+            crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);
+        }
+        Ok(messages)
+    })
+    .await
+    {
+        Ok(messages) => messages,
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    };
+    let mut result = if *method == Method::DELETE {
+        ctx.state.take_queued_turn_wake(&sid, turn_id);
+        json!({"ok":true})
+    } else {
+        let Some(edited) = messages.iter().find(|m| m.id == message_id) else {
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Edited message missing from queue",
+            );
+        };
+        let mut edited = json!(edited);
+        edited["from"] = json!("user");
+        edited
+    };
+    result["messages"] = json!(messages);
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
+}
+
 async fn handle_queue(
     method: &Method,
     sid: String,
@@ -4200,6 +4285,11 @@ async fn handle_queue(
         ));
     }
     if !msg_part.contains('/') {
+        if (*method == Method::PATCH || *method == Method::DELETE)
+            && let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(msg_part)
+        {
+            return Some(change_queued_owner_turn(ctx, sid, msg_part, turn_id, method).await);
+        }
         let mid_owned = msg_part.to_string();
         if *method == Method::PATCH {
             let body = match ctx.parse_json() {
