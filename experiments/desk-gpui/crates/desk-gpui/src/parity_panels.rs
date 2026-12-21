@@ -1,12 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use desk_protocol::parity::{
-    BotDashboardView, BotMemoryListView, BotMemoryNoteView, BotResultChecklistView,
-    DashboardStateKind, HarnessProgressListView, HarnessRunView, PersonalActionAuditEntry,
-    PersonalActionOutcomeView, PersonalActionView, ProjectMaterialDetailView,
-    ProjectMaterialsListView, extract_memory_conflict_code, is_dashboard_revoked_error,
-    is_material_ref_guard_available, is_personal_action_available, is_project_materials_available,
-    is_result_checklists_available,
+    BotDashboardView, BotMemoryListView, BotMemoryNoteView, DashboardStateKind,
+    HarnessProgressListView, HarnessRunView, PersonalActionAuditEntry, PersonalActionOutcomeView,
+    PersonalActionView, ProjectMaterialDetailView, ProjectMaterialsListView,
+    extract_memory_conflict_code, is_dashboard_revoked_error, is_material_ref_guard_available,
+    is_personal_action_available, is_project_materials_available,
 };
 use desk_protocol::{Capabilities, DeskError};
 use gpui::{FontWeight, ParentElement, Styled, div, px, rgb, rgba};
@@ -214,6 +213,7 @@ pub struct BotMemoryPanelState {
     pub editing_note_meta: Option<MemoryNotePatchMeta>,
     pub conflict_notice: Option<String>,
     pub conflict_needs_refetch: bool,
+    pub preserving_conflict_notice_on_refetch: bool,
 }
 
 impl BotMemoryPanelState {
@@ -221,6 +221,7 @@ impl BotMemoryPanelState {
         self.bot_id = None;
         self.notes.clear();
         self.clear_draft();
+        self.preserving_conflict_notice_on_refetch = false;
         self.state = ParityLoadState::Idle;
     }
 
@@ -228,6 +229,7 @@ impl BotMemoryPanelState {
         if self.bot_id.as_deref() != Some(bot_id.as_str()) {
             self.notes.clear();
             self.clear_draft();
+            self.preserving_conflict_notice_on_refetch = false;
         }
         self.serial = self.serial.wrapping_add(1);
         self.bot_id = Some(bot_id);
@@ -245,6 +247,7 @@ impl BotMemoryPanelState {
             return;
         }
         self.conflict_needs_refetch = false;
+        let keep_notice = std::mem::take(&mut self.preserving_conflict_notice_on_refetch);
         match result {
             Ok(list) => {
                 self.state = if list.notes.is_empty() {
@@ -253,7 +256,35 @@ impl BotMemoryPanelState {
                     ParityLoadState::Ready
                 };
                 self.notes = list.notes;
-                if self.editing_note_id.is_none() {
+                if let Some(editing_id) = self.editing_note_id.clone() {
+                    if let Some(fresh) = self.notes.iter().find(|n| n.note_id == editing_id) {
+                        if fresh.status == "active" {
+                            self.editing_expected_rev = Some(fresh.rev);
+                            self.editing_note_meta = Some(MemoryNotePatchMeta {
+                                original_title: fresh.title.clone(),
+                                original_body: fresh.body.clone(),
+                                pinned: fresh.pinned,
+                                priority: fresh.priority,
+                                expires_at: fresh.expires_at,
+                                scope_ref: fresh.scope_ref.clone(),
+                                source_ref: fresh.source_ref.clone(),
+                            });
+                        } else {
+                            self.editing_note_id = None;
+                            self.editing_expected_rev = None;
+                            self.editing_note_meta = None;
+                            self.conflict_notice = Some(
+                                "편집 중이던 기억의 상태가 변경되어 초안만 유지합니다.".to_string(),
+                            );
+                        }
+                    } else {
+                        self.editing_note_id = None;
+                        self.editing_expected_rev = None;
+                        self.editing_note_meta = None;
+                        self.conflict_notice =
+                            Some("편집 중이던 기억이 삭제되어 초안만 유지합니다.".to_string());
+                    }
+                } else if !keep_notice {
                     self.conflict_notice = None;
                 }
             }
@@ -270,6 +301,7 @@ impl BotMemoryPanelState {
         if let Some(code) = extract_memory_conflict_code(err) {
             self.conflict_notice = Some(classify_memory_conflict_code(Some(&code)).to_string());
             self.conflict_needs_refetch = true;
+            self.preserving_conflict_notice_on_refetch = true;
             self.state = if self.notes.is_empty() {
                 ParityLoadState::Empty
             } else {
@@ -351,58 +383,6 @@ impl BotMemoryPanelState {
                 } else {
                     false
                 }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct BotResultChecklistState {
-    pub state: ParityLoadState,
-    pub checklist: Option<BotResultChecklistView>,
-    pub saving_items: BTreeSet<String>,
-    pub error: Option<String>,
-}
-
-impl BotResultChecklistState {
-    pub fn can_access(caps: Option<&Capabilities>) -> bool {
-        is_result_checklists_available(caps)
-    }
-
-    pub fn begin_toggle(&mut self, item_id: &str, caps: Option<&Capabilities>) -> bool {
-        if !Self::can_access(caps) {
-            self.state =
-                ParityLoadState::Forbidden("체크리스트 기능을 사용할 수 없습니다.".to_string());
-            return false;
-        }
-        self.error = None;
-        self.saving_items.insert(item_id.to_string())
-    }
-
-    pub fn finish_response(
-        &mut self,
-        item_id: Option<&str>,
-        result: Result<BotResultChecklistView, DeskError>,
-    ) {
-        if let Some(id) = item_id {
-            self.saving_items.remove(id);
-        }
-        match result {
-            Ok(view) => {
-                self.state = if view.items.is_empty() {
-                    ParityLoadState::Empty
-                } else {
-                    ParityLoadState::Ready
-                };
-                self.checklist = Some(view);
-                self.error = None;
-            }
-            Err(err) if err.is_forbidden() => {
-                self.state = ParityLoadState::Forbidden("체크리스트 권한이 없습니다.".to_string());
-                self.error = Some(err.to_string());
-            }
-            Err(err) => {
-                self.error = Some(err.to_string());
             }
         }
     }
@@ -966,6 +946,87 @@ mod tests {
     }
 
     #[test]
+    fn memory_409_refetch_advances_rev_and_preserves_notice() {
+        let old_note = BotMemoryNoteView {
+            bot_id: "bot-1".to_string(),
+            note_id: "n1".to_string(),
+            rev: 2,
+            title: "제목".to_string(),
+            body: "원본".to_string(),
+            body_sha256: "sha2".to_string(),
+            provenance: "owner".to_string(),
+            status: "active".to_string(),
+            pinned: true,
+            priority: 7,
+            scope_ref: Some("proj-1".to_string()),
+            source_ref: None,
+            expires_at: None,
+            updated_at: 100,
+        };
+        let mut panel = BotMemoryPanelState::default();
+        panel.bot_id = Some("bot-1".to_string());
+        panel.begin_edit_draft(&old_note);
+        panel.draft_body = "사용자 초안".to_string();
+
+        panel.apply_mutation_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"memory_revision_conflict"}}"#.to_string(),
+        });
+        assert!(panel.conflict_needs_refetch);
+        assert!(panel.preserving_conflict_notice_on_refetch);
+
+        let serial = panel.begin_load("bot-1".to_string());
+        let mut refreshed = old_note.clone();
+        refreshed.rev = 5;
+        refreshed.priority = 9;
+        refreshed.body = "원격 수정본".to_string();
+        panel.apply_list(
+            "bot-1",
+            serial,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![refreshed],
+            }),
+        );
+        assert_eq!(panel.editing_expected_rev, Some(5));
+        assert_eq!(
+            panel.editing_note_meta.as_ref().map(|m| m.priority),
+            Some(9)
+        );
+        assert_eq!(panel.draft_body, "사용자 초안");
+        assert!(panel.conflict_notice.is_some());
+        let payload = build_memory_patch_payload(
+            panel.editing_expected_rev.unwrap(),
+            &panel.draft_title,
+            &panel.draft_body,
+            panel.editing_note_meta.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(payload["expectedRev"], json!(5));
+        assert_eq!(payload["priority"], json!(9));
+        assert_eq!(payload["body"], json!("사용자 초안"));
+
+        let mut non_edit = BotMemoryPanelState::default();
+        non_edit.bot_id = Some("bot-1".to_string());
+        non_edit.apply_mutation_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"active_limit_exceeded"}}"#.to_string(),
+        });
+        let expected_notice = non_edit.conflict_notice.clone();
+        let s2 = non_edit.begin_load("bot-1".to_string());
+        non_edit.apply_list(
+            "bot-1",
+            s2,
+            Ok(BotMemoryListView {
+                bot_id: "bot-1".to_string(),
+                notes: vec![],
+            }),
+        );
+        assert_eq!(non_edit.conflict_notice, expected_notice);
+        assert!(!non_edit.preserving_conflict_notice_on_refetch);
+    }
+
+    #[test]
     fn memory_409_exits_loading_and_distinguishes_codes() {
         let mut panel = BotMemoryPanelState {
             draft_title: "작성 중 제목".to_string(),
@@ -1032,31 +1093,6 @@ mod tests {
         );
         assert!(dash.dashboard.is_none());
         assert!(dash.revoked);
-    }
-
-    #[test]
-    fn checklist_requires_capability_and_tracks_saving() {
-        let mut state = BotResultChecklistState::default();
-        assert!(!state.begin_toggle("i-1", None));
-        let caps = caps_with(CapabilityId::BotsResultChecklists, true);
-        assert!(state.begin_toggle("i-1", Some(&caps)));
-        assert!(state.saving_items.contains("i-1"));
-        let view = desk_protocol::parity::parse_bot_result_checklist_value(
-            &json!({
-                "botId": "bot-1",
-                "blockId": "blk-1",
-                "conversationId": "c1",
-                "items": [{ "itemId": "i-1", "checked": true, "updatedAt": "2026-12-22T00:00:00Z" }],
-                "isRunDoneTruth": false,
-                "createsApproval": false
-            }),
-            "bot-1",
-            "blk-1",
-        )
-        .unwrap();
-        state.finish_response(Some("i-1"), Ok(view));
-        assert!(!state.saving_items.contains("i-1"));
-        assert!(state.checklist.unwrap().items[0].checked);
     }
 
     #[test]

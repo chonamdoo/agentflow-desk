@@ -2914,16 +2914,12 @@ pub struct BotsPane {
         Option<Arc<dyn Fn(String, String, bool) + Send + Sync>>,
     pub(crate) on_load_harness_progress: Option<Arc<dyn Fn(Option<String>, u64) + Send + Sync>>,
     pub(crate) on_load_harness_progress_detail: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
-    pub(crate) on_patch_result_checklist:
-        Option<Arc<dyn Fn(String, String, String, bool, Option<String>) + Send + Sync>>,
     pub(crate) parity_capabilities: Option<desk_protocol::Capabilities>,
     pub(crate) active_project_id: Option<String>,
     pub(crate) dashboard_panel: crate::parity_panels::BotDashboardPanelState,
     pub(crate) memory_panel: crate::parity_panels::BotMemoryPanelState,
     pub(crate) materials_panel: crate::parity_panels::ProjectMaterialsPanelState,
     pub(crate) harness_panel: crate::parity_panels::HarnessProgressPanelState,
-    pub(crate) result_checklists:
-        std::collections::BTreeMap<String, crate::parity_panels::BotResultChecklistState>,
     pub on_import_bot_skill_zip: Option<BotFileUploadHandler>,
     pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_upload_bot_tone: Option<BotFileUploadHandler>,
@@ -3144,14 +3140,12 @@ impl BotsPane {
             on_load_project_material_detail: None,
             on_load_harness_progress: None,
             on_load_harness_progress_detail: None,
-            on_patch_result_checklist: None,
             parity_capabilities: None,
             active_project_id: None,
             dashboard_panel: crate::parity_panels::BotDashboardPanelState::default(),
             memory_panel: crate::parity_panels::BotMemoryPanelState::default(),
             materials_panel: crate::parity_panels::ProjectMaterialsPanelState::default(),
             harness_panel: crate::parity_panels::HarnessProgressPanelState::default(),
-            result_checklists: std::collections::BTreeMap::new(),
             on_import_bot_skill_zip: None,
             on_unpin_bot_skill: None,
             on_upload_bot_tone: None,
@@ -5593,16 +5587,12 @@ impl BotsPane {
             self.memory_panel.clear();
             self.materials_panel.clear();
             self.harness_panel.clear();
-            self.result_checklists.clear();
             cx.notify();
             return;
         }
         if project_changed || !crate::parity_panels::ProjectMaterialsPanelState::can_list(caps) {
             self.materials_panel.clear();
             self.harness_panel.clear();
-        }
-        if !crate::parity_panels::BotResultChecklistState::can_access(caps) {
-            self.result_checklists.clear();
         }
         cx.notify();
     }

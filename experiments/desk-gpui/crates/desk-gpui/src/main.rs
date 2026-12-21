@@ -4576,18 +4576,6 @@ impl DeskApp {
             pane.on_load_harness_progress_detail = Some(Arc::new(move |run_id, serial| {
                 harness_detail_backend.load_harness_progress_detail(run_id, serial);
             }));
-            let checklist_backend = backend.clone();
-            pane.on_patch_result_checklist = Some(Arc::new(
-                move |bot_id, block_id, item_id, checked, conversation_id| {
-                    checklist_backend.patch_bot_result_checklist_item(
-                        bot_id,
-                        block_id,
-                        item_id,
-                        checked,
-                        conversation_id,
-                    );
-                },
-            ));
             let backend_for_skill_import = backend.clone();
             pane.on_import_bot_skill_zip = Some(Arc::new(move |bot_id, zip_base64, filename| {
                 backend_for_skill_import.import_bot_skill_zip(bot_id, zip_base64, filename);
@@ -12974,32 +12962,6 @@ impl DeskApp {
                 if let Some(serial) = refetch_serial {
                     self.backend.load_bot_memory(bot_id, true, serial);
                 }
-            }
-            BackendMsg::BotResultChecklistLoaded {
-                bot_id,
-                block_id,
-                item_id,
-                result,
-                forbidden,
-            } => {
-                self.bots_pane.update(cx, |pane, cx| {
-                    if pane.selected_bot_id() != Some(bot_id.as_str()) {
-                        return;
-                    }
-                    let entry = pane.result_checklists.entry(block_id).or_default();
-                    let mapped = result.map_err(|msg| {
-                        if forbidden {
-                            desk_protocol::DeskError::HttpStatus {
-                                status: 403,
-                                message: msg,
-                            }
-                        } else {
-                            desk_protocol::DeskError::Protocol(msg)
-                        }
-                    });
-                    entry.finish_response(item_id.as_deref(), mapped);
-                    cx.notify();
-                });
             }
             BackendMsg::ProjectMaterialsLoaded {
                 project_id,

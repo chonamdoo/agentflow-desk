@@ -837,13 +837,6 @@ pub enum BackendMsg {
         forbidden: bool,
         message: String,
     },
-    BotResultChecklistLoaded {
-        bot_id: String,
-        block_id: String,
-        item_id: Option<String>,
-        result: Result<desk_protocol::parity::BotResultChecklistView, String>,
-        forbidden: bool,
-    },
     ProjectMaterialsLoaded {
         project_id: String,
         serial: u64,
@@ -1267,7 +1260,6 @@ impl BackendMsg {
                 | Self::BotDashboardLoaded { .. }
                 | Self::BotMemoryLoaded { .. }
                 | Self::BotMemoryMutationFailed { .. }
-                | Self::BotResultChecklistLoaded { .. }
                 | Self::ProjectMaterialsLoaded { .. }
                 | Self::ProjectMaterialDetailLoaded { .. }
                 | Self::HarnessProgressLoaded { .. }
@@ -7542,47 +7534,6 @@ impl BackendController {
                 .send(BackendMsg::BotMemoryLoaded {
                     bot_id,
                     serial,
-                    result,
-                    forbidden,
-                })
-                .await;
-        });
-    }
-
-    pub(crate) fn patch_bot_result_checklist_item(
-        &self,
-        bot_id: String,
-        block_id: String,
-        item_id: String,
-        checked: bool,
-        conversation_id: Option<String>,
-    ) {
-        let (client, tx) = self.scoped_client();
-        self.runtime.spawn(async move {
-            let (result, forbidden) = match client {
-                Some(client) => match client
-                    .patch_bot_result_checklist_item(
-                        &bot_id,
-                        &block_id,
-                        &item_id,
-                        checked,
-                        conversation_id.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(view) => (Ok(view), false),
-                    Err(err) => {
-                        let forbidden = err.is_forbidden();
-                        (Err(err.to_string()), forbidden)
-                    }
-                },
-                None => (Err("Desk 서버에 연결되지 않았습니다.".to_string()), false),
-            };
-            let _ = tx
-                .send(BackendMsg::BotResultChecklistLoaded {
-                    bot_id,
-                    block_id,
-                    item_id: Some(item_id),
                     result,
                     forbidden,
                 })
