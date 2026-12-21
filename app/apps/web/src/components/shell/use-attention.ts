@@ -1,4 +1,4 @@
-import type { Snapshot } from "@codeden/contracts";
+import type { SessionToolApprovalRecord, Snapshot } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -21,6 +21,11 @@ import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
 import { dismissAttentionToast, showAttentionToast } from "./attention-toast";
+
+interface AttentionPendingApprovalsResult {
+  approvals: SessionToolApprovalRecord[];
+  fetchSeq: number;
+}
 
 /** Whether the CodeDen tab is focused and visible, kept current. */
 export function useWindowFocused(): boolean {
@@ -66,14 +71,6 @@ export function useAttention(): void {
   const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
   const disconnected = useConnectionStore((s) => s.disconnected);
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
-  const approvalsQuery = useQuery({
-    queryKey: pendingToolApprovalsKey(),
-    queryFn: fetchPendingToolApprovals,
-    enabled: !isMockMode && auth !== "unauthorized",
-    retry: false,
-    refetchOnWindowFocus: true,
-  });
-
   const favicon = useMemo(() => createFaviconBadge(), []);
   const title = useMemo(() => createTitleFlasher(), []);
   const attention = useMemo(
@@ -103,6 +100,19 @@ export function useAttention(): void {
       }),
     [client, favicon, title],
   );
+
+  const approvalsQuery = useQuery<AttentionPendingApprovalsResult>({
+    queryKey: [...pendingToolApprovalsKey(), "attention", accountScope ?? ""],
+    queryFn: async () => {
+      const fetchSeq = attention.beginPendingFetch();
+      const approvals = await fetchPendingToolApprovals();
+      return { approvals, fetchSeq };
+    },
+    enabled: !isMockMode && auth !== "unauthorized",
+    retry: false,
+    refetchOnWindowFocus: true,
+    structuralSharing: false,
+  });
 
   const prevAccountScopeRef = useRef<string | null>(accountScope);
   const prevAuthRef = useRef<string | null>(null);
@@ -149,10 +159,12 @@ export function useAttention(): void {
     }
 
     if (!data) return;
+    const pendingToolApprovalsResult = isMockMode ? undefined : approvalsQuery.data;
     attention.sync(data, focused, {
-      pendingToolApprovals: isMockMode ? undefined : approvalsQuery.data,
+      pendingToolApprovals: pendingToolApprovalsResult?.approvals,
       pendingToolApprovalsLoaded: isMockMode ? false : approvalsQuery.isSuccess,
       pendingToolApprovalsUpdatedAt: isMockMode ? undefined : approvalsQuery.dataUpdatedAt,
+      pendingToolApprovalsFetchSeq: pendingToolApprovalsResult?.fetchSeq,
     });
   }, [
     accountScope,

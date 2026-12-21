@@ -27,6 +27,7 @@ export interface AttentionSyncOptions {
   pendingToolApprovals?: readonly SessionToolApprovalRecord[];
   pendingToolApprovalsLoaded?: boolean;
   pendingToolApprovalsUpdatedAt?: number;
+  pendingToolApprovalsFetchSeq?: number;
 }
 
 export interface Attention {
@@ -34,6 +35,7 @@ export interface Attention {
   sync(snapshot: Snapshot, focused: boolean, opts?: AttentionSyncOptions): void;
   /** A live event arrived. `snapshot` is the cache after the event was applied. */
   onEvent(env: EventEnvelope, snapshot: Snapshot): void;
+  beginPendingFetch(): number;
   reconcilePending(): void;
   reset(): void;
 }
@@ -56,11 +58,19 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
   let lastFocused = true;
   let lastCacheUpdatedAt = 0;
   let reconnectCacheFloor: number | null = null;
+  let fetchSeq = 0;
+  let lastCacheFetchSeq = 0;
+  let reconnectFetchFloor: number | null = null;
   /** Items with a sticky toast, and the event seq that raised it. */
   const toasts = new Map<string, number>();
   const liveApprovals = new Map<
     string,
-    { item: InboxItem; seenInCache: boolean; staleOnNextFreshCache: boolean }
+    {
+      item: InboxItem;
+      seenInCache: boolean;
+      staleOnNextFreshCache: boolean;
+      requestedAtFetchSeq: number;
+    }
   >();
   const cacheApprovals = new Map<string, InboxItem>();
   const resolvedApprovals = new Set<string>();
@@ -88,6 +98,21 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
 
   const toPendingInboxItem = (rec: SessionToolApprovalRecord, snapshot: Snapshot): InboxItem =>
     sessionToolApprovalToInboxItem(rec, rec.projectId ?? projectIdFor(snapshot, rec.sessionId));
+
+  const notifyApproval = (item: InboxItem, snapshot: Snapshot, raisedAt: number) => {
+    if (!isOpenBlocking(item)) return;
+    const notifications = snapshot.settings.notifications;
+    if (notifications.sound) requestChime();
+    if (notifications.browser && !lastFocused) {
+      effects.notify?.(item);
+    }
+    if (notifications.toasts) {
+      const offerNotifications = offerItemId === null && effects.canOfferNotifications();
+      if (offerNotifications) offerItemId = item.id;
+      toasts.set(item.id, raisedAt);
+      effects.showToast(item, { offerNotifications });
+    }
+  };
 
   const effectiveItems = (snapshot: Snapshot): InboxItem[] => {
     if (cacheApprovals.size === 0 && liveApprovals.size === 0) {
@@ -127,39 +152,64 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       if (syncOpts?.pendingToolApprovals !== undefined) {
         const loaded = syncOpts.pendingToolApprovalsLoaded ?? true;
         const updatedAt = syncOpts.pendingToolApprovalsUpdatedAt;
-        const isStaleCache =
+        const cacheFetchSeq = syncOpts.pendingToolApprovalsFetchSeq;
+        const isStaleByFetch =
+          cacheFetchSeq !== undefined &&
+          (cacheFetchSeq < lastCacheFetchSeq ||
+            (reconnectFetchFloor !== null && cacheFetchSeq <= reconnectFetchFloor));
+        const isStaleByTime =
           updatedAt !== undefined &&
           (updatedAt < lastCacheUpdatedAt ||
-            (reconnectCacheFloor !== null && updatedAt <= reconnectCacheFloor));
-        if (loaded && !isStaleCache) {
+            (cacheFetchSeq === undefined &&
+              reconnectCacheFloor !== null &&
+              updatedAt <= reconnectCacheFloor));
+        if (loaded && !isStaleByFetch && !isStaleByTime) {
           if (updatedAt !== undefined) {
             lastCacheUpdatedAt = updatedAt;
           }
+          if (cacheFetchSeq !== undefined) {
+            lastCacheFetchSeq = cacheFetchSeq;
+          }
+          const prevCacheIds = new Set(cacheApprovals.keys());
           const nextPendingIds = new Set<string>();
           cacheApprovals.clear();
           for (const rec of syncOpts.pendingToolApprovals) {
             if (rec.status !== "pending") continue;
             const itemId = toolApprovalInboxId(rec.approvalId);
             if (resolvedApprovals.has(itemId)) continue;
+            const item = toPendingInboxItem(rec, snapshot);
             nextPendingIds.add(itemId);
-            cacheApprovals.set(itemId, toPendingInboxItem(rec, snapshot));
+            cacheApprovals.set(itemId, item);
             if (!pendingSeeded) {
               known?.add(itemId);
+            } else if (!known?.has(itemId)) {
+              known?.add(itemId);
+              notifyApproval(item, snapshot, snapshot.seq);
             }
           }
           if (!pendingSeeded) {
             pendingSeeded = true;
           }
+          for (const itemId of prevCacheIds) {
+            if (!nextPendingIds.has(itemId) && !liveApprovals.has(itemId) && toasts.has(itemId)) {
+              dismiss(itemId);
+            }
+          }
           for (const [itemId, entry] of liveApprovals) {
             if (nextPendingIds.has(itemId)) {
               entry.seenInCache = true;
               entry.staleOnNextFreshCache = false;
-            } else if (entry.seenInCache || entry.staleOnNextFreshCache) {
+            } else if (
+              entry.seenInCache ||
+              entry.staleOnNextFreshCache ||
+              (cacheFetchSeq !== undefined && cacheFetchSeq > entry.requestedAtFetchSeq)
+            ) {
               liveApprovals.delete(itemId);
               if (toasts.has(itemId)) dismiss(itemId);
             }
           }
           reconnectCacheFloor = null;
+          reconnectFetchFloor = null;
         }
       }
       updateCues(snapshot, focused);
@@ -198,19 +248,9 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
           item,
           seenInCache: cacheApprovals.has(item.id),
           staleOnNextFreshCache: false,
+          requestedAtFetchSeq: fetchSeq,
         });
-        if (!isOpenBlocking(item)) return;
-        const notifications = snapshot.settings.notifications;
-        if (notifications.sound) requestChime();
-        if (notifications.browser && !lastFocused) {
-          effects.notify?.(item);
-        }
-        if (notifications.toasts) {
-          const offerNotifications = offerItemId === null && effects.canOfferNotifications();
-          if (offerNotifications) offerItemId = item.id;
-          toasts.set(item.id, env.seq);
-          effects.showToast(item, { offerNotifications });
-        }
+        notifyApproval(item, snapshot, env.seq);
         updateCues(snapshot, lastFocused);
         return;
       }
@@ -228,8 +268,14 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       }
     },
 
+    beginPendingFetch() {
+      fetchSeq += 1;
+      return fetchSeq;
+    },
+
     reconcilePending() {
       reconnectCacheFloor = lastCacheUpdatedAt;
+      reconnectFetchFloor = fetchSeq;
       for (const entry of liveApprovals.values()) {
         entry.staleOnNextFreshCache = true;
       }
@@ -243,6 +289,9 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       pendingSeeded = false;
       lastCacheUpdatedAt = 0;
       reconnectCacheFloor = null;
+      fetchSeq += 1;
+      lastCacheFetchSeq = fetchSeq;
+      reconnectFetchFloor = null;
       liveApprovals.clear();
       cacheApprovals.clear();
       resolvedApprovals.clear();

@@ -698,4 +698,170 @@ describe("session tool approval attention", () => {
     expect(effects.chime).toHaveBeenCalledTimes(1);
     expect(effects.showToast).toHaveBeenCalledTimes(1);
   });
+
+  it("alerts once for a new approval discovered on reconnect refetch and ignores replayed requested events", () => {
+    const effects = toolEffects();
+    const attention = createAttention(effects);
+    const snap = snapshot(10, [], { browser: true });
+    const existing = toolApprovalRecord("apr-seed", { sessionId: "s1" });
+    const missed = toolApprovalRecord("apr-during-disconnect", { sessionId: "s2" });
+
+    const f1 = attention.beginPendingFetch();
+    attention.sync(snap, true, {
+      pendingToolApprovals: [existing],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 1000,
+      pendingToolApprovalsFetchSeq: f1,
+    });
+    expect(effects.chime).not.toHaveBeenCalled();
+    expect(effects.showToast).not.toHaveBeenCalled();
+    expect(effects.notify).not.toHaveBeenCalled();
+    expect(effects.setBadge).toHaveBeenLastCalledWith(1);
+
+    attention.reconcilePending();
+    const f2 = attention.beginPendingFetch();
+    attention.sync(snap, false, {
+      pendingToolApprovals: [existing, missed],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 2000,
+      pendingToolApprovalsFetchSeq: f2,
+    });
+    expect(effects.chime).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.notify).toHaveBeenCalledTimes(1);
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(true);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(2);
+    expect(effects.setTitle).toHaveBeenLastCalledWith({ count: 2, flashing: true });
+
+    attention.onEvent(approvalRequested(11, missed), snap);
+    expect(effects.chime).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.notify).toHaveBeenCalledTimes(1);
+
+    const f3 = attention.beginPendingFetch();
+    attention.sync(snap, false, {
+      pendingToolApprovals: [existing],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 3000,
+      pendingToolApprovalsFetchSeq: f3,
+    });
+    expect(effects.dismissToast).toHaveBeenCalledWith(toolApprovalInboxId("apr-during-disconnect"));
+    expect(effects.setBadge).toHaveBeenLastCalledWith(1);
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(true);
+  });
+
+  it("keeps a live approval across an in-flight empty fetch started earlier, then clears it on a fresh fetch started after the event", () => {
+    const effects = toolEffects();
+    const attention = createAttention(effects);
+    const snap = snapshot(10, []);
+    const rec = toolApprovalRecord("apr-lost-resolved", { sessionId: "s1" });
+
+    const f1 = attention.beginPendingFetch();
+    attention.sync(snap, true, {
+      pendingToolApprovals: [],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 1000,
+      pendingToolApprovalsFetchSeq: f1,
+    });
+
+    const inFlightFetch = attention.beginPendingFetch();
+    attention.onEvent(approvalRequested(11, rec), snap);
+    expect(effects.chime).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(true);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(1);
+
+    attention.sync(snap, true, {
+      pendingToolApprovals: [],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 1500,
+      pendingToolApprovalsFetchSeq: inFlightFetch,
+    });
+    expect(effects.dismissToast).not.toHaveBeenCalled();
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(true);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(1);
+
+    const failedFreshFetch = attention.beginPendingFetch();
+    attention.sync(snap, true, {
+      pendingToolApprovals: [],
+      pendingToolApprovalsLoaded: false,
+      pendingToolApprovalsUpdatedAt: 1900,
+      pendingToolApprovalsFetchSeq: failedFreshFetch,
+    });
+    expect(effects.dismissToast).not.toHaveBeenCalled();
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(true);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(1);
+
+    const afterResolveFetch = attention.beginPendingFetch();
+    attention.sync(snap, true, {
+      pendingToolApprovals: [],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 2000,
+      pendingToolApprovalsFetchSeq: afterResolveFetch,
+    });
+    expect(effects.dismissToast).toHaveBeenCalledTimes(1);
+    expect(effects.dismissToast).toHaveBeenCalledWith(toolApprovalInboxId("apr-lost-resolved"));
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(false);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(0);
+    expect(effects.setTitle).toHaveBeenLastCalledWith({ count: 0, flashing: false });
+
+    attention.onEvent(approvalRequested(12, rec), snap);
+    expect(effects.chime).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(false);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(0);
+  });
+
+  it("ignores pre-reconnect and pre-reset in-flight fetches even when they finish with a newer timestamp", () => {
+    const effects = toolEffects();
+    const attention = createAttention(effects);
+    const snap = snapshot(10, []);
+    const preReconnect = toolApprovalRecord("apr-pre-reconnect", { sessionId: "s1" });
+    const accountA = toolApprovalRecord("apr-account-a", { sessionId: "s2" });
+
+    const f1 = attention.beginPendingFetch();
+    attention.sync(snap, true, {
+      pendingToolApprovals: [],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 1000,
+      pendingToolApprovalsFetchSeq: f1,
+    });
+    attention.onEvent(approvalRequested(11, preReconnect), snap);
+
+    const staleBeforeReconnect = attention.beginPendingFetch();
+    attention.reconcilePending();
+
+    attention.sync(snap, true, {
+      pendingToolApprovals: [preReconnect],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 2000,
+      pendingToolApprovalsFetchSeq: staleBeforeReconnect,
+    });
+    expect(effects.dismissToast).not.toHaveBeenCalled();
+
+    const postReconnect = attention.beginPendingFetch();
+    attention.sync(snap, true, {
+      pendingToolApprovals: [],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 2000,
+      pendingToolApprovalsFetchSeq: postReconnect,
+    });
+    expect(effects.dismissToast).toHaveBeenCalledWith(toolApprovalInboxId("apr-pre-reconnect"));
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(false);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(0);
+
+    const inFlightBeforeReset = attention.beginPendingFetch();
+    attention.reset();
+
+    attention.sync(snap, true, {
+      pendingToolApprovals: [accountA],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 3000,
+      pendingToolApprovalsFetchSeq: inFlightBeforeReset,
+    });
+    expect(effects.chime).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(false);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(0);
+  });
 });
