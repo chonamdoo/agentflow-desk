@@ -270,8 +270,12 @@
     flex-wrap: nowrap;
     align-items: center;
     gap: var(--s1u);
-    margin-left: 0;
     flex-shrink: 0;
+  }
+  .voice-composer
+    .message-responsive[data-expanded="false"]:has(button[data-composer-picker="model"])
+    .message-send {
+    margin-left: 0;
   }
   .voice-composer .message-responsive button[data-composer-picker="model"] {
     min-width: var(--voice-hit);

@@ -4021,17 +4021,20 @@
 
     .message-responsive .message-attach {
       flex-shrink: 0;
-      margin-right: auto;
     }
 
     .message-responsive > button[data-composer-picker="model"],
-    .message-responsive .message-options button[data-composer-picker="model"],
-    .message-responsive
-      .message-options:not(.message-role-options)
-      button[data-composer-picker="model"] {
+    .message-responsive .message-options button[data-composer-picker="model"] {
       flex: 0 1 auto;
       justify-content: flex-end;
+      margin-left: auto;
       margin-right: 0;
+    }
+
+    .message-responsive:not(:has(button[data-composer-picker="model"])) .message-voice button,
+    .message-responsive:not(:has(button[data-composer-picker="model"], .message-voice button))
+      :is([data-composer-submit], [data-composer-stop]) {
+      margin-left: auto;
     }
 
     .message-responsive [data-model-meta] {
