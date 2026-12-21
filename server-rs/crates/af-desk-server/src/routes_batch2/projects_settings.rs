@@ -437,11 +437,26 @@ pub async fn handle(
             ));
         }
         let changes_reply_style = body.get("personalAssist").is_some();
-        let is_owner = if changes_reply_style {
-            crate::personal_access::is_install_owner(ctx)
+        let is_local_desktop_owner = matches!(ctx.ingress_mode, crate::auth::IngressMode::Local)
+            && ctx.actor.starts_with("desktop_owner:");
+        let writer = if changes_reply_style {
+            if crate::personal_access::is_install_owner(ctx) {
+                if is_local_desktop_owner {
+                    af_desk_db::SettingsWriter::LocalOwner
+                } else {
+                    af_desk_db::SettingsWriter::OwnerApproval
+                }
+            } else {
+                af_desk_db::SettingsWriter::Other
+            }
+        } else if is_local_desktop_owner {
+            af_desk_db::SettingsWriter::LocalOwner
+        } else if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            af_desk_db::SettingsWriter::OwnerApproval
         } else {
-            crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+            af_desk_db::SettingsWriter::Other
         };
+        let is_owner = writer != af_desk_db::SettingsWriter::Other;
         if changes_reply_style && !is_owner {
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,
@@ -510,7 +525,7 @@ pub async fn handle(
                 &personal_state,
                 &data_dir_for_write,
                 &body,
-                is_owner,
+                writer,
             )
         })
         .await;

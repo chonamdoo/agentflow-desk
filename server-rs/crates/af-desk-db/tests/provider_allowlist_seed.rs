@@ -82,8 +82,11 @@ fn non_owner_cannot_replace_provider_settings() {
         json!(0),
         json!({"agyReadOnlySandbox":null}),
     ] {
-        let result =
-            db.patch_settings_json_for_actor(&dir, &json!({"providers": providers}), false);
+        let result = db.patch_settings_json_for_actor(
+            &dir,
+            &json!({"providers": providers}),
+            af_desk_db::SettingsWriter::Other,
+        );
         assert!(
             matches!(
                 result,
@@ -174,8 +177,12 @@ fn owner_enable_seeds_missing_allowlist_using_current_account_models() {
     db.update_provider_account("acc-off", &json!({"defaultModel":"stored-model"}))
         .expect("patch without owner enrollment");
     assert!(read_provider_allowlist(&af_desk_db::read_settings_json(&dir)).is_none());
-    db.patch_settings_json_for_actor(&dir, &json!({"providers":{"disabled":["agy"]}}), true)
-        .expect("owner enables codex");
+    db.patch_settings_json_for_actor(
+        &dir,
+        &json!({"providers":{"disabled":["agy"]}}),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .expect("owner enables codex");
     let entries = seeded_allowlist(&dir);
     for account in ["acc-off", "default"] {
         assert!(entries.contains(&ProviderAllowlistEntry {

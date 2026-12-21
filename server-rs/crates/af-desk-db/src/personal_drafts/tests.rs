@@ -434,7 +434,10 @@ fn disabling_stays_off_after_cleanup_failure_and_repeating_it_finishes_cleanup()
     let off = serde_json::json!({"personalAssist":{"replyStyleEnabled":false}});
 
     block_suggestion_cleanup(&db);
-    assert!(db.patch_settings_json_for_actor(&dir, &off, true).is_err());
+    assert!(
+        db.patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+            .is_err()
+    );
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
     assert_eq!(saved["personalAssist"]["replyStyleEnabled"], false);
@@ -442,7 +445,8 @@ fn disabling_stays_off_after_cleanup_failure_and_repeating_it_finishes_cleanup()
 
     db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_cleanup")?))
         .unwrap();
-    db.patch_settings_json_for_actor(&dir, &off, true).unwrap();
+    db.patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+        .unwrap();
     assert_eq!(counts(&db), (0, 0, 3, 3));
     assert!(matches!(
         retry(&db, &scope, None, NOW),
@@ -477,7 +481,7 @@ fn disabling_after_failed_startup_cleanup_reports_failure_then_retries_without_r
 
     for _ in 0..2 {
         let error = db
-            .patch_settings_json_for_actor(&dir, &off, true)
+            .patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
             .unwrap_err();
         assert!(error.to_string().contains("cleanup"), "{error}");
         let saved: serde_json::Value =
@@ -488,7 +492,8 @@ fn disabling_after_failed_startup_cleanup_reports_failure_then_retries_without_r
 
     db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_cleanup")?))
         .unwrap();
-    db.patch_settings_json_for_actor(&dir, &off, true).unwrap();
+    db.patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+        .unwrap();
     assert_eq!(counts(&db), (0, 0, 3, 3));
     let status: String = db
         .with_conn(|conn| {
@@ -528,7 +533,7 @@ fn failed_settings_save_keeps_drafts_and_suggestions_and_returns_the_save_error(
 
     let assert_save_fails = || {
         let error = db
-            .patch_settings_json_for_actor(&dir, &off, true)
+            .patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
             .unwrap_err();
         assert!(error.to_string().contains("settings save"), "{error}");
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), enabled);
@@ -544,7 +549,8 @@ fn failed_settings_save_keeps_drafts_and_suggestions_and_returns_the_save_error(
         Ok(conn.execute_batch("DROP TRIGGER fail_save; DROP TRIGGER fail_cleanup;")?)
     })
     .unwrap();
-    db.patch_settings_json_for_actor(&dir, &off, true).unwrap();
+    db.patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+        .unwrap();
     assert_eq!(counts(&db), (0, 0, 3, 3));
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -890,3 +890,72 @@ async fn agy_write_bot_bound_to_a_repository_is_refused_with_repo_copy_and_zero_
     assert_eq!(fx.calls(), 0, "refused turns must spawn no process");
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn patch_settings_validates_opt_in_keys_and_rejects_parent_bypasses_over_http() {
+    let fx = Fx::start().await;
+
+    let (st, initial) = fx.req(Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK, "{initial}");
+    assert!(initial.pointer("/lsp/enabled").is_none(), "{initial}");
+    assert!(
+        initial.pointer("/bots/memoryRestoreReview").is_none(),
+        "{initial}"
+    );
+    assert!(
+        initial.pointer("/providers/multiAccountLogin").is_none(),
+        "{initial}"
+    );
+
+    let (st, enabled) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "lsp": { "enabled": true, "bridgeEnabled": false, "directDownload": false },
+                "sessions": { "conversationQuote": true, "approvedRecall": false },
+                "bots": { "memoryRestoreReview": true },
+                "providers": { "multiAccountLogin": false, "claudeForceLivePreflight": false }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{enabled}");
+    assert_eq!(enabled["lsp"]["enabled"], json!(true));
+    assert_eq!(enabled["lsp"]["bridgeEnabled"], json!(false));
+    assert_eq!(enabled["lsp"]["directDownload"], json!(false));
+    assert_eq!(enabled["sessions"]["conversationQuote"], json!(true));
+    assert_eq!(enabled["sessions"]["approvedRecall"], json!(false));
+    assert_eq!(enabled["bots"]["memoryRestoreReview"], json!(true));
+    assert_eq!(enabled["providers"]["multiAccountLogin"], json!(false));
+    assert_eq!(
+        enabled["providers"]["claudeForceLivePreflight"],
+        json!(false)
+    );
+
+    for bad in [
+        json!({ "lsp": null }),
+        json!({ "sessions": null }),
+        json!({ "bots": null }),
+        json!({ "providers": null }),
+        json!({ "lsp": { "enabled": "true" } }),
+        json!({ "lsp": { "directDownload": null } }),
+        json!({ "bots": { "memoryRestoreReview": 1 } }),
+        json!({ "providers": { "claudeForceLivePreflight": "yes" } }),
+    ] {
+        let (st, err) = fx
+            .req(Method::PATCH, "/api/settings", Some(bad.clone()))
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {err}");
+        assert_eq!(
+            err["error"]["code"], "invalid_settings_patch",
+            "{bad}: {err}"
+        );
+    }
+
+    let (st, after) = fx.req(Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK, "{after}");
+    assert_eq!(after["lsp"]["enabled"], json!(true));
+    assert_eq!(after["bots"]["memoryRestoreReview"], json!(true));
+    assert_eq!(after["providers"]["multiAccountLogin"], json!(false));
+    fx.finish().await;
+}
