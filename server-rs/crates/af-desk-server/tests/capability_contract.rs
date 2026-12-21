@@ -57,6 +57,7 @@ const EXPECTED_IDS: &[&str] = &[
     "automations.upcoming",
     "automations.power_gate",
     "agent_config.diff",
+    "agent_config.hooks_skills_write",
     "mcp_marketplace.preview",
     "setup.claude_sdk",
     "providers.history",
@@ -605,6 +606,12 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
     let h = Harness::start("t1").await;
     let items = h.snapshot_items().await;
 
+    assert_eq!(
+        items["agent_config.hooks_skills_write"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    assert_eq!(items["agent_config.diff"], json!({ "state": "available" }));
+
     let snapshot_ids: BTreeSet<&str> = items.keys().map(String::as_str).collect();
     let enum_ids: BTreeSet<&str> = Capability::ALL.iter().map(|c| c.id()).collect();
     let expected: BTreeSet<&str> = EXPECTED_IDS.iter().copied().collect();
@@ -838,6 +845,10 @@ async fn t4_gate_runs_after_authentication() {
         ("POST", "/api/bots/tickets/issue"),
         ("POST", "/api/updates/install"),
         ("GET", "/api/bots/library"),
+        ("POST", "/api/agent-config/hooks"),
+        ("POST", "/api/agent-config/hooks/diff"),
+        ("POST", "/api/agent-config/skills"),
+        ("POST", "/api/agent-config/skills/diff"),
     ] {
         for token in [None, Some("wrong-token-0123456789abcdef0123456789")] {
             let (status, body) = request(h.port(), token, method, path).await;
@@ -845,6 +856,7 @@ async fn t4_gate_runs_after_authentication() {
             assert!(body["error"].get("capability").is_none(), "{body}");
             assert!(body["error"].get("reason").is_none(), "{body}");
             assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
+            assert_ne!(body["error"]["code"], "read_only_config", "{body}");
         }
     }
     h.shutdown().await;

@@ -365,6 +365,8 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
     let host_cwd = root.join("host-cwd");
     let proj_a = root.join("proj-a");
     let proj_b = root.join("proj-b");
+    let proj_a_skill_dir = proj_a.join(".claude/skills/alpha-ro-skill");
+    let proj_a_skill_file = proj_a_skill_dir.join("SKILL.md");
     let hook_side_effect_marker = root.join("hook-must-not-run.marker");
 
     for dir in [
@@ -372,6 +374,7 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
         host_cwd.join(".claude"),
         proj_a.join(".agent-flow"),
         proj_a.join(".claude/agents"),
+        proj_a_skill_dir.clone(),
         proj_a.join(".codex/agents"),
         proj_b.join(".agent-flow"),
         proj_b.join(".claude/agents"),
@@ -380,6 +383,11 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
         fs::create_dir_all(&dir).expect("mkdir");
     }
 
+    fs::write(
+        &proj_a_skill_file,
+        "---\nname: alpha-ro-skill\ndescription: Alpha read-only skill fixture\n---\nAlpha skill body\n",
+    )
+    .expect("write proj_a claude skill");
     fs::write(
         proj_a.join(".agent-flow/INSTRUCTIONS.md"),
         "ALPHA_ONLY_RULE_7741\n",
@@ -671,29 +679,45 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
         );
         assert!(!hooks_b.to_string().contains("alpha-proj-first"));
 
+        let skills_url = format!("/api/agent-config/skills?projectId={pid_a}");
+        let (st, skills_a) = http_req(srv.port, Method::GET, &skills_url, None).await;
+        assert_eq!(st, StatusCode::OK, "{skills_a}");
+        let has_skill = skills_a["skills"]
+            .as_array()
+            .expect("skills array")
+            .iter()
+            .any(|s| s["name"] == "alpha-ro-skill" && s["scope"] == "project");
+        assert!(has_skill, "seeded project A skill missing: {skills_a}");
+
         let before_settings = fs::read_to_string(proj_a.join(".claude/settings.json")).unwrap();
-        let (st_mut, mut_body) = http_req(
-            srv.port,
-            Method::POST,
+        let before_skill = fs::read(&proj_a_skill_file).unwrap();
+        for path in [
             "/api/agent-config/hooks",
-            Some(json!({ "action": "delete", "projectId": pid_a })),
-        )
-        .await;
-        assert_eq!(st_mut, StatusCode::NOT_IMPLEMENTED, "{mut_body}");
-        assert_eq!(mut_body["error"]["code"], "read_only_config");
-        let (st_diff, diff_body) = http_req(
-            srv.port,
-            Method::POST,
             "/api/agent-config/hooks/diff",
-            Some(json!({ "action": "delete", "projectId": pid_a })),
-        )
-        .await;
-        assert_eq!(st_diff, StatusCode::NOT_IMPLEMENTED, "{diff_body}");
+            "/api/agent-config/skills",
+            "/api/agent-config/skills/diff",
+        ] {
+            let (st_mut, mut_body) = http_req(
+                srv.port,
+                Method::POST,
+                path,
+                Some(json!({ "action": "delete", "projectId": pid_a })),
+            )
+            .await;
+            assert_eq!(st_mut, StatusCode::NOT_IMPLEMENTED, "{path}: {mut_body}");
+            assert_eq!(mut_body["error"]["code"], "read_only_config", "{path}");
+        }
         assert_eq!(
             fs::read_to_string(proj_a.join(".claude/settings.json")).unwrap(),
             before_settings,
             "read-only hook endpoints must cause zero file mutations"
         );
+        assert_eq!(fs::read(&proj_a_skill_file).unwrap(), before_skill);
+        assert_eq!(
+            fs::read_dir(proj_a.join(".claude/skills")).unwrap().count(),
+            1
+        );
+        assert_eq!(fs::read_dir(&proj_a_skill_dir).unwrap().count(), 1);
     }
 
     assert!(

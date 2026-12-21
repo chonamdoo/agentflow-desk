@@ -62,6 +62,7 @@ define_capability_ids!(
     AutomationsUpcoming => "automations.upcoming",
     AutomationsPowerGate => "automations.power_gate",
     AgentConfigDiff => "agent_config.diff",
+    AgentConfigHooksSkillsWrite => "agent_config.hooks_skills_write",
     McpMarketplacePreview => "mcp_marketplace.preview",
     SetupClaudeSdk => "setup.claude_sdk",
     ProvidersHistory => "providers.history",

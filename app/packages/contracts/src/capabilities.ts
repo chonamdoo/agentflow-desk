@@ -40,6 +40,7 @@ export const CapabilityId = z.enum([
   "automations.upcoming",
   "automations.power_gate",
   "agent_config.diff",
+  "agent_config.hooks_skills_write",
   "mcp_marketplace.preview",
   "setup.claude_sdk",
   "providers.history",

@@ -32,6 +32,8 @@ describe("capability contract", () => {
     const capabilities = {
       schema: 1,
       items: {
+        "agent_config.diff": { state: "available" },
+        "agent_config.hooks_skills_write": { state: "unavailable", reason: "disabled" },
         "github.pr_merge": { state: "unavailable", reason: "not_built" },
         "bots.computer_control": { state: "available" },
         "qa.ios_simulator_input": { state: "available" },
@@ -58,6 +60,13 @@ describe("capability contract", () => {
       state: "unavailable",
       reason: "not_built",
     });
+    expect(capabilityState(parsed.capabilities, "agent_config.diff")).toEqual({
+      state: "available",
+    });
+    expect(capabilityState(parsed.capabilities, "agent_config.hooks_skills_write")).toEqual({
+      state: "unavailable",
+      reason: "disabled",
+    });
   });
 
   it("treats a missing id, a missing field and an unknown schema as unavailable", () => {
@@ -81,6 +90,7 @@ describe("capability contract", () => {
       "sessions.approved_recall",
       "lsp.manager",
       "lsp.bridge",
+      "agent_config.hooks_skills_write",
       "providers.anthropic_messages",
       "providers.openai_responses",
       "providers.google_generate_content",
