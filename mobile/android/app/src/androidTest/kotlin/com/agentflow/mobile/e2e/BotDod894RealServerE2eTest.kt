@@ -389,19 +389,26 @@ class BotDod894RealServerE2eTest {
             """{"allowLoopback":true,"scope":"$scope"}""",
         )
         require(pairResponse.status in 200..201) { "Pair code issue failed: ${pairResponse.status}" }
-        val code = json.parseToJsonElement(pairResponse.body).jsonObject.getValue("code").jsonPrimitive.content
+        val pairRoot = json.parseToJsonElement(pairResponse.body).jsonObject
+        val code = pairRoot.getValue("code").jsonPrimitive.content
+        val envInfo = rawCall(args.serverUrl, null, "GET", "/.well-known/afdesk/environment")
+        val envId = if (envInfo.status == 200) {
+            runCatching {
+                json.parseToJsonElement(envInfo.body).jsonObject["environmentId"]?.jsonPrimitive?.contentOrNull
+            }.getOrNull()
+        } else {
+            null
+        } ?: pairRoot["environmentId"]?.jsonPrimitive?.contentOrNull
+            ?: pairRoot["envId"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val exchange = rawCall(
             args.serverUrl,
             null,
             "POST",
-            "/api/network/mobile-pair/exchange",
-            """{"code":"$code","deviceName":"readonly-stop-check"}""",
+            "/api/auth/pair/exchange",
+            """{"code":"$code","deviceLabel":"readonly-stop-check","env":"$envId"}""",
         )
-        require(exchange.status in 200..201) { "Pair exchange failed: ${exchange.status} ${exchange.body}" }
-        val root = json.parseToJsonElement(exchange.body).jsonObject
-        return root["token"]?.jsonPrimitive?.contentOrNull
-            ?: root["sessionToken"]?.jsonPrimitive?.contentOrNull
-            ?: error("Missing mobile session token in exchange response")
+        require(exchange.status == 200) { "Pair exchange failed: ${exchange.status} ${exchange.body}" }
+        return json.parseToJsonElement(exchange.body).jsonObject.getValue("sessionToken").jsonPrimitive.content
     }
 
     private fun createBot(args: ServerArgs, displayName: String): String {
