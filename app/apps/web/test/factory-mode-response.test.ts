@@ -19,6 +19,30 @@ function save(response: Response) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("project mode acknowledgement", () => {
+  it("sends the server limits without dropping token caps or other controls", async () => {
+    const send = vi.fn().mockResolvedValue(Response.json(saved));
+    vi.stubGlobal("fetch", send);
+    const limits = {
+      dailyBudget: { usd: 10, tokens: 125 },
+      itemBudget: { usd: 2 },
+      maxConcurrentSessions: 1,
+      pauseAfterConsecutiveFailures: 4,
+      protectedPaths: ["private/**"],
+      autoMerge: false,
+    };
+    await api.setMode("p1", { mode: "manual", limits });
+    expect(JSON.parse(send.mock.calls[0]?.[1].body)).toEqual({
+      mode: "manual",
+      limits: {
+        ...limits,
+        dailyBudgetUsd: 10,
+        itemBudgetUsd: 2,
+        maxConcurrentBuilds: 1,
+        consecutiveFailureLimit: 4,
+      },
+    });
+  });
+
   it("accepts a switch before limits have been set", async () => {
     await expect(save(Response.json(saved))).resolves.toMatchObject({
       projectId: "p1",

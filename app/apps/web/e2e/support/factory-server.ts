@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { appendFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page } from "@playwright/test";
@@ -15,8 +16,15 @@ export async function startFactoryServer() {
   });
 }
 
-export async function openFactoryProject(server: E2eServer, page: Page) {
+export async function openFactoryProject(server: E2eServer, page: Page, github = false) {
   const headers = { authorization: `Bearer ${server.token}` };
+  if (github) {
+    execFileSync(
+      "git",
+      ["remote", "add", "origin", "https://github.com/codeden-e2e/factory-demo.git"],
+      { cwd: server.repo },
+    );
+  }
   const setup = await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
   expect(setup.ok(), await setup.text()).toBe(true);
   const settings = await page.request.patch(`${server.url}/api/settings`, {
@@ -33,7 +41,7 @@ export async function openFactoryProject(server: E2eServer, page: Page) {
     project: { id: string; path: string; kind: string };
   };
   expect(project.path).toBe(server.repo);
-  expect(project.kind).toBe("local");
+  expect(project.kind).toBe(github ? "github" : "local");
   const board = {
     schema: "af-board/1",
     host,

@@ -1,53 +1,22 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
+import { openFactoryProject, startFactoryServer } from "./support/factory-server";
+import type { E2eServer } from "./support/server";
 
-const env = (name: string) => {
-  const value = process.env[name];
-  if (!value) throw new Error(`global setup did not set ${name}`);
-  return value;
-};
+let server: E2eServer;
 
-async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
-    method,
-    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
-    data: body,
-  });
-  const json = (await res.json().catch(() => null)) as T;
-  expect(res.status(), `${method} ${path}: ${JSON.stringify(json)}`).toBeLessThan(300);
-  return json;
-}
+test.beforeAll(async () => {
+  server = await startFactoryServer();
+});
 
-/** A committed repo whose origin is on GitHub (never contacted for this test's assertions). */
-function githubRepo(): string {
-  const repo = join(mkdtempSync(join(tmpdir(), "codeden-e2e-factory-")), "factory-demo");
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
-  execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore" });
-  git("config", "user.email", "e2e@codeden.test");
-  git("config", "user.name", "CodeDen E2E");
-  writeFileSync(join(repo, "README.md"), "# Factory demo\n");
-  git("add", ".");
-  git("commit", "-q", "-m", "init");
-  git("remote", "add", "origin", "https://github.com/codeden-e2e/factory-demo.git");
-  return repo;
-}
+test.afterAll(async () => {
+  await server?.stop();
+});
 
 test("switch a GitHub project to the software factory with a vision and limits; the pipelines show", async ({
   page,
-}) => {
-  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-  await api(page, "POST", "/setup/complete", {});
-  const { project } = await api<{ project: { id: string; kind: string } }>(
-    page,
-    "POST",
-    "/projects",
-    { source: { type: "local", path: githubRepo() } },
-  );
-  expect(project.kind).toBe("github");
-  const base = env("CODEDEN_E2E_URL");
+}, info) => {
+  const project = await openFactoryProject(server, page, true);
+  const base = server.url;
   await page.goto(`${base}/projects/${project.id}`);
 
   await test.step("the software factory is experimental and lists what is missing", async () => {
@@ -63,15 +32,47 @@ test("switch a GitHub project to the software factory with a vision and limits; 
     await dialog.getByRole("link", { name: "Write the vision →" }).click();
   });
 
-  await test.step("the vision editor starts from the template and previews protected areas", async () => {
+  await test.step("the vision editor previews protected areas entered into an empty file", async () => {
     await expect(page).toHaveURL(/\/vision$/);
     await expect(page.getByText("No vision file yet")).toBeVisible();
+    const create = page.getByRole("button", { name: "Create vision file" });
+    await expect(create).toBeDisabled();
+    await expect(page.getByTestId("protected-globs")).toContainText("No paths");
+    await expect(page.getByTestId("protected-topics")).toHaveCount(0);
+    const editor = page.getByTestId("vision-editor").getByRole("textbox");
+    await expect(editor).toBeEditable();
+    await editor.click();
+    const lines = [
+      "## Goals",
+      "- Improve tests",
+      "## Protected areas",
+      "- **/auth/**",
+      "- payments",
+    ];
+    await page.keyboard.insertText(lines.join("\n"));
     await expect(page.getByTestId("protected-globs")).toContainText("**/auth/**");
     await expect(page.getByTestId("protected-topics")).toContainText("payments");
-    await page.getByRole("button", { name: "Create vision file" }).click();
+    await expect(create).toBeEnabled();
+    await create.click();
     await page.getByRole("button", { name: "Save to file" }).click();
     await expect(page.getByText("Vision saved")).toBeVisible();
     await expect(page.getByText("No vision file yet")).toHaveCount(0);
+    for (const theme of ["light", "dark"]) {
+      const settings = await page.request.patch(`${base}/api/settings`, {
+        headers: { authorization: `Bearer ${server.token}` },
+        data: { appearance: { theme } },
+      });
+      expect(settings.status()).toBe(200);
+      await page.reload();
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
+        .toBe(theme === "dark");
+      await expect.poll(() => editor.locator(".cm-line").allTextContents()).toEqual(lines);
+      await page.screenshot({ path: info.outputPath(`vision-${theme}.png`) });
+    }
+    await expect.poll(() => editor.locator(".cm-line").allTextContents()).toEqual(lines);
+    await expect(page.getByTestId("protected-globs")).toContainText("**/auth/**");
+    await expect(page.getByTestId("protected-topics")).toContainText("payments");
   });
 
   await test.step("with a daily budget the switch goes through", async () => {
@@ -84,11 +85,27 @@ test("switch a GitHub project to the software factory with a vision and limits; 
     await expect(dialog.getByTestId("mode-requirements").locator("li[data-ok=false]")).toHaveCount(
       0,
     );
+    const saved = page.waitForResponse(
+      (res) =>
+        res.url() === `${base}/api/projects/${project.id}/autonomy` &&
+        res.request().method() === "PUT",
+    );
     await dialog.getByRole("button", { name: "Switch to Software factory" }).click();
+    const response = await saved;
+    expect(response.request().postDataJSON().limits).toMatchObject({
+      dailyBudgetUsd: 5,
+      maxConcurrentBuilds: 2,
+    });
+    expect(response.status(), await response.text()).toBe(200);
+    expect(await response.json()).toMatchObject({
+      projectId: project.id,
+      mode: "software_factory",
+    });
     await expect(page.getByText("is now in Software factory mode")).toBeVisible();
   });
 
   await test.step("the factory panel shows the pipelines, the loop, its limits and controls", async () => {
+    await page.goto(`${base}/projects/${project.id}?tab=work`);
     const panel = page.getByTestId("factory-panel");
     await expect(panel).toBeVisible();
     await expect(panel.getByTestId("factory-loop-state")).toHaveText(
@@ -117,5 +134,9 @@ test("switch a GitHub project to the software factory with a vision and limits; 
     await expect(panel.getByRole("button", { name: "Kill switch" })).toBeVisible();
   });
 
-  await api(page, "PUT", `/projects/${project.id}/autonomy`, { mode: "assisted" });
+  const reset = await page.request.put(`${base}/api/projects/${project.id}/autonomy`, {
+    headers: { authorization: `Bearer ${server.token}` },
+    data: { mode: "assisted" },
+  });
+  expect(reset.ok(), await reset.text()).toBe(true);
 });
