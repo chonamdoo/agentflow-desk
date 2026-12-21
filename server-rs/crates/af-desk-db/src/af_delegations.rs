@@ -7,7 +7,7 @@ use crate::bot_workflows::{
     WorkflowDelegationAdvance, complete_workflow_delegation_step_on_conn,
     ensure_workflow_run_ready_for_delegation_completion_on_conn, fail_workflow_delegation_on_conn,
     has_workflow_af_delegation_link_on_conn, load_workflow_af_delegation_link_on_conn,
-    propagate_workflow_delegation_status_on_conn,
+    propagate_workflow_delegation_status_on_conn, touch_workflow_af_delegation_updated_at_on_conn,
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::types::BotMessagePhase;
@@ -967,6 +967,85 @@ impl DeskDb {
         })
     }
 
+    pub fn claim_workflow_af_delegation_first_submit(
+        &self,
+        delegation_id: &str,
+    ) -> Result<AfDelegationSubmitState, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let now = now_millis();
+                let before = load_submit_state(tx, delegation_id)?;
+                let Some(link) = load_workflow_af_delegation_link_on_conn(tx, delegation_id)?
+                else {
+                    return Err(DbError::Conflict {
+                        code: "workflow_delegation_link_missing",
+                        message: format!(
+                            "Af delegation {delegation_id} is not linked to a workflow run"
+                        ),
+                    });
+                };
+                let active: bool = tx.query_row(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM workflow_runs AS r \
+                        JOIN workflow_handoffs AS h \
+                          ON h.handoff_id = ?2 \
+                         AND h.workflow_run_id = r.workflow_run_id \
+                         AND h.step_index = ?3 \
+                         AND h.generation = ?4 \
+                        JOIN af_delegations AS d \
+                          ON d.delegation_id = ?6 \
+                         AND d.bot_id = r.bot_id \
+                        WHERE r.workflow_run_id = ?1 \
+                          AND r.status = 'RUNNING' \
+                          AND r.current_step_index = ?3 \
+                          AND r.definition_sha256 = ?5 \
+                          AND h.kind = 'delegate_af' \
+                          AND h.state = 'consumed' \
+                          AND NOT EXISTS ( \
+                              SELECT 1 FROM workflow_handoffs AS newer \
+                              WHERE newer.workflow_run_id = r.workflow_run_id \
+                                AND newer.step_index = ?3 \
+                                AND newer.generation > ?4 \
+                          ) \
+                    )",
+                    params![
+                        link.workflow_run_id,
+                        link.handoff_id,
+                        link.step_index,
+                        link.generation,
+                        link.definition_sha256,
+                        delegation_id,
+                    ],
+                    |r| r.get(0),
+                )?;
+                if !active {
+                    return Err(DbError::Conflict {
+                        code: "workflow_delegation_not_active",
+                        message: format!(
+                            "Workflow run {} for delegation {delegation_id} is not active",
+                            link.workflow_run_id
+                        ),
+                    });
+                }
+                let changed = tx.execute(
+                    "UPDATE af_delegations SET start_attempted = 1 \
+                     WHERE delegation_id = ?1 AND status = 'PENDING' AND start_attempted = 0",
+                    [delegation_id],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "af_delegation_already_claimed",
+                        message: format!(
+                            "Af delegation {delegation_id} is already claimed or not pending"
+                        ),
+                    });
+                }
+                touch_workflow_af_delegation_updated_at_on_conn(tx, delegation_id, now)?;
+                Ok(before)
+            })
+        })
+    }
+
     pub fn update_af_delegation_status(
         &self,
         input: &UpdateAfDelegationStatusInput,
@@ -983,8 +1062,13 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let (record, transitioned) = apply_status_update_on_tx(tx, &normalized)?;
                 if transitioned {
-                    let _ =
-                        propagate_workflow_delegation_status_on_conn(tx, &record, now_millis())?;
+                    let now = now_millis();
+                    touch_workflow_af_delegation_updated_at_on_conn(
+                        tx,
+                        &record.delegation_id,
+                        now,
+                    )?;
+                    let _ = propagate_workflow_delegation_status_on_conn(tx, &record, now)?;
                 }
                 Ok((record, transitioned))
             })

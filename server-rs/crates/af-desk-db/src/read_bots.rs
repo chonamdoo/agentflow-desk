@@ -1565,7 +1565,7 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
 
     let mut active_by_run = std::collections::HashMap::<String, WorkflowDelegationProgress>::new();
     let mut active_stmt = conn.prepare(&format!(
-        "SELECT l.workflow_run_id, l.step_index, l.generation, d.status, d.af_run_id, d.receipt_json \
+        "SELECT l.workflow_run_id, l.step_index, l.generation, d.status, d.af_run_id, d.receipt_json, l.updated_at \
          FROM workflow_af_delegations AS l \
          JOIN workflow_runs AS r ON r.workflow_run_id = l.workflow_run_id \
          JOIN af_delegations AS d ON d.delegation_id = l.delegation_id \
@@ -1576,7 +1576,8 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
                WHERE newer.workflow_run_id = l.workflow_run_id \
                  AND newer.step_index = l.step_index \
                  AND newer.generation > l.generation \
-           )"
+           ) \
+         ORDER BY l.updated_at DESC, l.delegation_id DESC"
     ))?;
     for row in active_stmt.query_map(sql_params.clone(), |r| {
         Ok((
@@ -1586,9 +1587,10 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
             r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
+            r.get::<_, i64>(6)?,
         ))
     })? {
-        let (wf_run_id, step_index, generation, status, af_run_id, receipt_raw) = row?;
+        let (wf_run_id, step_index, generation, status, af_run_id, receipt_raw, _updated_at) = row?;
         let receipt_val = receipt_raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
