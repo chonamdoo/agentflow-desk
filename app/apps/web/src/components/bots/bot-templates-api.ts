@@ -15,11 +15,13 @@ import {
 
 export type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"];
 
-import type {
-  ImportBundleFile,
-  InstallIntentPreview,
-  McpSlotMapping,
-  PackInstallPreview,
+import {
+  type ImportBundleFile,
+  type InstallIntentPreview,
+  type McpSlotMapping,
+  type PackInstallPreview,
+  WorkflowPredicateSchema,
+  type WorkflowStepSpec,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
@@ -531,18 +533,18 @@ export interface WorkflowTriggerWeb {
   readonly event?: string;
 }
 
-export interface WorkflowStepWeb {
-  readonly kind:
-    | "check"
-    | "file"
-    | "tabular_query"
-    | "connector_read"
-    | "decide_rule"
-    | "code"
-    | "ai"
-    | "review"
-    | "ask_owner"
-    | "delegate_af";
+type PredicateStepWeb = Extract<WorkflowStepSpec, { kind: "check" | "decide_rule" }>;
+
+type OtherWorkflowStepWeb = {
+  readonly kind: Exclude<WorkflowStepSpec["kind"], "check" | "decide_rule">;
+  readonly stepName: string;
+  readonly [key: string]: unknown;
+};
+
+export type WorkflowStepWeb = PredicateStepWeb | OtherWorkflowStepWeb;
+
+export interface StoredWorkflowStepWeb {
+  readonly kind: WorkflowStepSpec["kind"];
   readonly stepName: string;
   readonly [key: string]: unknown;
 }
@@ -561,7 +563,7 @@ export interface WorkflowDefinitionRecordWeb {
     readonly workflowId: string;
     readonly version: number;
     readonly botId: string;
-    readonly steps: readonly WorkflowStepWeb[];
+    readonly steps: readonly StoredWorkflowStepWeb[];
   };
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -582,6 +584,14 @@ export interface WorkflowRunRecordWeb {
   readonly updatedAt: number;
 }
 
+export interface WorkflowStepExecutionOutputWeb {
+  readonly errorCode?: string;
+  readonly message?: string;
+  readonly stateKey?: string;
+  readonly op?: string;
+  readonly [key: string]: unknown;
+}
+
 export interface WorkflowStepExecutionWeb {
   readonly stepIndex: number;
   readonly attempt: number;
@@ -589,6 +599,7 @@ export interface WorkflowStepExecutionWeb {
   readonly status: string;
   readonly llmCalls: number;
   readonly outputJson: string;
+  readonly output?: WorkflowStepExecutionOutputWeb;
   readonly startedAt: number;
   readonly endedAt: number;
 }
@@ -617,6 +628,18 @@ export async function listBotWorkflowDefinitions(
   return Array.isArray(payload?.workflows) ? payload.workflows : [];
 }
 
+function serializeWorkflowSteps(steps: readonly WorkflowStepWeb[]): WorkflowStepWeb[] {
+  return steps.map((step) => {
+    if (step.kind !== "check" && step.kind !== "decide_rule") {
+      return step;
+    }
+    return {
+      ...step,
+      predicate: WorkflowPredicateSchema.parse(step.predicate),
+    };
+  });
+}
+
 export async function createBotWorkflowDefinition(
   botId: string,
   input: {
@@ -633,7 +656,10 @@ export async function createBotWorkflowDefinition(
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(input),
+    body: JSON.stringify({
+      ...input,
+      steps: serializeWorkflowSteps(input.steps),
+    }),
   });
   const payload = await readJsonPayload<{ readonly workflow: WorkflowDefinitionRecordWeb }>(res);
   return payload.workflow;
@@ -657,7 +683,14 @@ export async function patchBotWorkflowDefinition(
       method: "PATCH",
       credentials: "include",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(patch),
+      body: JSON.stringify(
+        patch.steps === undefined
+          ? patch
+          : {
+              ...patch,
+              steps: serializeWorkflowSteps(patch.steps),
+            },
+      ),
     },
   );
   const payload = await readJsonPayload<{ readonly workflow: WorkflowDefinitionRecordWeb }>(res);
@@ -700,6 +733,8 @@ export async function runBotWorkflowDefinition(
   | {
       readonly workflowRun: WorkflowRunRecordWeb;
       readonly outcome?: {
+        readonly failureCode?: string;
+        readonly totalLlmCalls?: number;
         readonly pendingHandoff?: {
           readonly handoffId: string;
           readonly kind: string;

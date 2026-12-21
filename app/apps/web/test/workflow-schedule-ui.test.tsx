@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutineEditor } from "@/components/bots/routine-editor";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
@@ -604,7 +604,16 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
           version: 1,
           trigger: { type: "manual" },
           skillIds: [],
-          definition: { steps: [{ kind: "check", stepName: "c", outputKey: "c" }] },
+          definition: {
+            steps: [
+              {
+                kind: "check",
+                stepName: "c",
+                predicate: { stateKey: "ready", op: "equals", expected: true },
+                outputKey: "c",
+              },
+            ],
+          },
         };
         return Promise.resolve(
           Response.json({ workflows: pathname === "/api/bots/workflows" ? [] : [workflow] }),
@@ -656,7 +665,16 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
                 version: 1,
                 trigger: { type: "manual" },
                 skillIds: [],
-                definition: { steps: [{ kind: "check", stepName: "c", outputKey: "c" }] },
+                definition: {
+                  steps: [
+                    {
+                      kind: "check",
+                      stepName: "c",
+                      predicate: { stateKey: "ready", op: "equals", expected: true },
+                      outputKey: "c",
+                    },
+                  ],
+                },
               },
             ],
           }),
@@ -678,5 +696,425 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     expect(titleBlock?.className.split(/\s+/)).toContain("max-w-full");
     expect(titleBlock?.className.split(/\s+/)).toContain("flex-1");
     expect(titleBlock?.className.split(/\s+/)).not.toContain("min-w-0");
+  });
+
+  it("distinguishes explicit null from string 'null', preserves falsy/container values, and strips expected on unary ops (#2335)", async () => {
+    const savedBodies: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const stored: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/bots/bot-1/workflows" && method === "GET") {
+        return Response.json({ workflows: stored });
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return Response.json({ workflows: [] });
+      }
+      if (url.pathname === "/api/bots/bot-1/workflows" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        savedBodies.push({ method, body });
+        const created = {
+          workflowId: "wf_pred_1",
+          botId: "bot-1",
+          version: 1,
+          definitionSha256: "b".repeat(64),
+          name: body.name,
+          description: "",
+          enabled: false,
+          trigger: { type: "manual" },
+          skillIds: [],
+          definition: {
+            workflowId: "wf_pred_1",
+            version: 1,
+            botId: "bot-1",
+            steps: body.steps,
+          },
+          createdAt: 1,
+          updatedAt: 1,
+        };
+        stored.splice(0, stored.length, created);
+        return Response.json({ workflow: created }, { status: 201 });
+      }
+      if (url.pathname === "/api/bots/bot-1/workflows/wf_pred_1" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        savedBodies.push({ method, body });
+        const updated = {
+          ...stored[0],
+          version: Number(stored[0]?.version ?? 1) + 1,
+          name: body.name ?? stored[0]?.name,
+          definition: {
+            ...(stored[0]?.definition as Record<string, unknown>),
+            steps:
+              body.steps ??
+              (stored[0]?.definition as { steps?: unknown[] } | undefined)?.steps ??
+              [],
+          },
+        };
+        stored.splice(0, stored.length, updated);
+        return Response.json({ workflow: updated }, { status: 200 });
+      }
+      return Response.json({});
+    });
+
+    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
+    fireEvent.click(screen.getByTestId("workflow-create-btn"));
+    fireEvent.change(screen.getByTestId("workflow-name-input"), {
+      target: { value: "Null Predicate Flow" },
+    });
+
+    const step0 = screen.getByTestId("workflow-step-0");
+    fireEvent.change(within(step0).getByTestId("workflow-predicate-op"), {
+      target: { value: "not_equals" },
+    });
+    fireEvent.change(within(step0).getByTestId("workflow-predicate-type"), {
+      target: { value: "null" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+
+    await screen.findByTestId("workflow-card-wf_pred_1");
+    const firstPred = (
+      savedBodies[0]?.body.steps as Array<{ predicate: Record<string, unknown> }> | undefined
+    )?.[0]?.predicate;
+    expect(firstPred && Object.hasOwn(firstPred, "expected")).toBe(true);
+    expect(firstPred).toEqual({
+      stateKey: "ready",
+      op: "not_equals",
+      expected: null,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "편집" }));
+    const reopenStep0 = screen.getByTestId("workflow-step-0");
+    expect(
+      (within(reopenStep0).getByTestId("workflow-predicate-type") as HTMLSelectElement).value,
+    ).toBe("null");
+
+    fireEvent.change(within(reopenStep0).getByTestId("workflow-predicate-type"), {
+      target: { value: "string" },
+    });
+    fireEvent.change(within(reopenStep0).getByTestId("workflow-predicate-value"), {
+      target: { value: "null" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(savedBodies).toHaveLength(2));
+    const secondPred = (
+      savedBodies[1]?.body.steps as Array<{ predicate: Record<string, unknown> }> | undefined
+    )?.[0]?.predicate;
+    expect(secondPred?.expected).toBe("null");
+
+    fireEvent.click(screen.getByRole("button", { name: "편집" }));
+    const unaryStep0 = screen.getByTestId("workflow-step-0");
+    fireEvent.change(within(unaryStep0).getByTestId("workflow-predicate-op"), {
+      target: { value: "exists" },
+    });
+    expect(within(unaryStep0).queryByTestId("workflow-predicate-type")).toBeNull();
+    expect(within(unaryStep0).queryByTestId("workflow-predicate-value")).toBeNull();
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(savedBodies).toHaveLength(3));
+    const thirdPred = (
+      savedBodies[2]?.body.steps as Array<{ predicate: Record<string, unknown> }> | undefined
+    )?.[0]?.predicate;
+    expect(thirdPred && Object.hasOwn(thirdPred, "expected")).toBe(false);
+    expect(thirdPred).toEqual({ stateKey: "ready", op: "exists" });
+
+    fireEvent.click(screen.getByRole("button", { name: "편집" }));
+    const backStep0 = screen.getByTestId("workflow-step-0");
+    fireEvent.change(within(backStep0).getByTestId("workflow-predicate-op"), {
+      target: { value: "not_equals" },
+    });
+    expect(
+      (within(backStep0).getByTestId("workflow-predicate-type") as HTMLSelectElement).value,
+    ).toBe("missing");
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    expect(within(backStep0).getByTestId("workflow-predicate-error")).toBeTruthy();
+    expect(savedBodies).toHaveLength(3);
+  });
+
+  it("blocks invalid numeric/JSON inputs, preserves drafts across step reorder, refuses legacy auto-null, and surfaces runtime predicate errors (#2335)", async () => {
+    useLocaleStore.getState().setLanguage("en");
+    let writeRequests = 0;
+    const legacyDef = {
+      workflowId: "wf_legacy",
+      botId: "bot-1",
+      version: 1,
+      definitionSha256: "c".repeat(64),
+      name: "Legacy Flow",
+      description: "",
+      enabled: false,
+      trigger: { type: "manual" },
+      skillIds: [],
+      definition: {
+        workflowId: "wf_legacy",
+        version: 1,
+        botId: "bot-1",
+        steps: [
+          {
+            kind: "check",
+            stepName: "legacy_check",
+            predicate: { stateKey: "flag", op: "not_equals" },
+            outputKey: "out_1",
+          },
+        ],
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/bots/bot-1/workflows" && method === "GET") {
+        return Response.json({ workflows: [legacyDef] });
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return Response.json({
+          workflows: [
+            {
+              workflowRunId: "run_fail_1",
+              workflowId: "wf_legacy",
+              definitionVersion: 1,
+              botId: "bot-1",
+              status: "FAILED",
+              stepCount: 1,
+              completedSteps: 0,
+              currentStepIndex: 0,
+              updatedAt: 1,
+            },
+          ],
+        });
+      }
+      if (url.pathname === "/api/bots/workflows/run_fail_1/steps" && method === "GET") {
+        return Response.json({
+          workflowRun: {
+            workflowRunId: "run_fail_1",
+            workflowId: "wf_legacy",
+            definitionVersion: 1,
+            botId: "bot-1",
+            status: "FAILED",
+            stepCount: 1,
+            completedSteps: 0,
+            currentStepIndex: 0,
+            updatedAt: 1,
+          },
+          steps: [
+            {
+              stepIndex: 0,
+              attempt: 1,
+              kind: "check",
+              status: "failed",
+              llmCalls: 0,
+              outputJson: JSON.stringify({
+                errorCode: "E_WORKFLOW_PREDICATE_STATE_MISSING",
+                stateKey: "flag",
+                op: "not_equals",
+              }),
+              output: {
+                errorCode: "E_WORKFLOW_PREDICATE_STATE_MISSING",
+                stateKey: "flag",
+                op: "not_equals",
+              },
+              startedAt: 1,
+              endedAt: 2,
+            },
+          ],
+          handoffs: [],
+        });
+      }
+      if (method === "POST" || method === "PATCH") {
+        writeRequests += 1;
+        return Response.json({ workflow: legacyDef }, { status: 200 });
+      }
+      return Response.json({});
+    });
+
+    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
+    await screen.findByTestId("workflow-card-wf_legacy");
+
+    fireEvent.click(screen.getByRole("button", { name: "단계 보기" }));
+    const failureBox = await screen.findByTestId("workflow-step-failure");
+    expect(failureBox.textContent).toContain("E_WORKFLOW_PREDICATE_STATE_MISSING");
+    expect(failureBox.textContent).toContain("Required workflow state key is missing.");
+
+    fireEvent.click(screen.getByRole("button", { name: "편집" }));
+    const step0 = screen.getByTestId("workflow-step-0");
+    expect(within(step0).getByTestId("workflow-predicate-error")).toBeTruthy();
+    expect((within(step0).getByTestId("workflow-predicate-type") as HTMLSelectElement).value).toBe(
+      "missing",
+    );
+
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    expect(writeRequests).toBe(0);
+
+    fireEvent.change(within(step0).getByTestId("workflow-predicate-op"), {
+      target: { value: "gte" },
+    });
+    for (const badNum of ["", "   ", "NaN", "Infinity", "1e999"]) {
+      fireEvent.change(within(step0).getByTestId("workflow-predicate-value"), {
+        target: { value: badNum },
+      });
+      fireEvent.click(screen.getByTestId("workflow-save-btn"));
+      expect(within(step0).getByTestId("workflow-predicate-error")).toBeTruthy();
+      expect(writeRequests).toBe(0);
+    }
+
+    fireEvent.change(within(step0).getByTestId("workflow-predicate-op"), {
+      target: { value: "equals" },
+    });
+    fireEvent.change(within(step0).getByTestId("workflow-predicate-type"), {
+      target: { value: "json" },
+    });
+    fireEvent.change(within(step0).getByTestId("workflow-predicate-value"), {
+      target: { value: "not-json" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    expect(within(step0).getByTestId("workflow-predicate-error")).toBeTruthy();
+    expect(writeRequests).toBe(0);
+
+    fireEvent.change(within(step0).getByTestId("workflow-predicate-value"), {
+      target: { value: '{"ok":true}' },
+    });
+    fireEvent.change(screen.getByTestId("workflow-add-step-kind"), {
+      target: { value: "ask_owner" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-add-step-btn"));
+    fireEvent.click(
+      within(screen.getByTestId("workflow-step-1")).getByRole("button", { name: "위" }),
+    );
+    const movedStep1 = screen.getByTestId("workflow-step-1");
+    expect(
+      (within(movedStep1).getByTestId("workflow-predicate-value") as HTMLInputElement).value,
+    ).toBe('{"ok":true}');
+
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(writeRequests).toBe(1));
+  });
+
+  it("remaps decide_rule branch targets by step id on reorder and requires explicit re-selection on delete, invalid move, or out-of-range targets (#2335)", async () => {
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const storedDef = {
+      workflowId: "wf_branch_recover",
+      botId: "bot-1",
+      version: 1,
+      definitionSha256: "d".repeat(64),
+      name: "Branch Recover",
+      description: "",
+      enabled: false,
+      trigger: { type: "manual" },
+      skillIds: [],
+      definition: {
+        workflowId: "wf_branch_recover",
+        version: 1,
+        botId: "bot-1",
+        steps: [
+          {
+            kind: "decide_rule",
+            stepName: "gate_1",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            thenNextIndex: 0,
+            elseNextIndex: 2,
+          },
+          {
+            kind: "ask_owner",
+            stepName: "step_b",
+            question: "Step B?",
+            inputStateKeys: [],
+            outputKey: "ans_b",
+          },
+          {
+            kind: "ask_owner",
+            stepName: "step_c",
+            question: "Step C?",
+            inputStateKeys: [],
+            outputKey: "ans_c",
+          },
+        ],
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/bots/bot-1/workflows" && method === "GET") {
+        return Response.json({ workflows: [storedDef] });
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return Response.json({ workflows: [] });
+      }
+      if (method === "PATCH") {
+        savedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ workflow: storedDef }, { status: 200 });
+      }
+      return Response.json({});
+    });
+
+    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
+    await screen.findByTestId("workflow-card-wf_branch_recover");
+    fireEvent.click(screen.getByRole("button", { name: "편집" }));
+
+    const step0 = screen.getByTestId("workflow-step-0");
+    expect((within(step0).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe("");
+    expect((within(step0).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe("2");
+
+    fireEvent.click(
+      within(screen.getByTestId("workflow-step-2")).getByRole("button", { name: "위" }),
+    );
+    expect((within(step0).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe("");
+    expect((within(step0).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe("1");
+
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    expect(within(step0).getByTestId("workflow-predicate-error")).toBeTruthy();
+    expect(savedBodies).toHaveLength(0);
+
+    fireEvent.change(within(step0).getByTestId("workflow-then-next"), {
+      target: { value: "2" },
+    });
+
+    fireEvent.click(
+      within(screen.getByTestId("workflow-step-1")).getByRole("button", { name: "제거" }),
+    );
+    expect((within(step0).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe("1");
+    expect((within(step0).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe("");
+
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    expect(within(step0).getByTestId("workflow-predicate-error")).toBeTruthy();
+    expect(savedBodies).toHaveLength(0);
+
+    fireEvent.click(within(step0).getByRole("button", { name: "아래" }));
+    const movedGate = screen.getByTestId("workflow-step-1");
+    expect((within(movedGate).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe(
+      "",
+    );
+    expect((within(movedGate).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe(
+      "",
+    );
+
+    fireEvent.change(within(movedGate).getByTestId("workflow-then-next"), {
+      target: { value: "2" },
+    });
+    fireEvent.change(within(movedGate).getByTestId("workflow-else-next"), {
+      target: { value: "2" },
+    });
+
+    fireEvent.change(screen.getByTestId("workflow-add-step-kind"), {
+      target: { value: "ask_owner" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-add-step-btn"));
+    expect((within(movedGate).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe(
+      "3",
+    );
+    expect((within(movedGate).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe(
+      "3",
+    );
+
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(savedBodies).toHaveLength(1));
+    const savedSteps = savedBodies[0]?.steps as Array<{
+      thenNextIndex?: number;
+      elseNextIndex?: number;
+    }>;
+    expect(savedSteps[1]?.thenNextIndex).toBe(3);
+    expect(savedSteps[1]?.elseNextIndex).toBe(3);
   });
 });

@@ -5,6 +5,7 @@ import {
   P45ActionClassSchema,
   Sha256HexSchema,
 } from "./bots/schemas";
+import { JsonValue } from "./common";
 
 export { P45_CANONICAL_ACTION_CLASSES, type P45ActionClass, P45ActionClassSchema, Sha256HexSchema };
 
@@ -231,6 +232,16 @@ export const HandoffStateSchema = z.enum([
 
 export type HandoffState = z.infer<typeof HandoffStateSchema>;
 
+export const WORKFLOW_PREDICATE_ERROR_CODES = [
+  "E_WORKFLOW_PREDICATE_INVALID",
+  "E_WORKFLOW_PREDICATE_STATE_MISSING",
+  "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER",
+] as const;
+
+export const WorkflowPredicateErrorCodeSchema = z.enum(WORKFLOW_PREDICATE_ERROR_CODES);
+
+export type WorkflowPredicateErrorCode = z.infer<typeof WorkflowPredicateErrorCodeSchema>;
+
 export const PredicateOperatorSchema = z.enum([
   "equals",
   "not_equals",
@@ -242,11 +253,55 @@ export const PredicateOperatorSchema = z.enum([
   "non_empty",
 ]);
 
-export const WorkflowPredicateSchema = z.strictObject({
-  stateKey: z.string().min(1).max(128),
-  op: PredicateOperatorSchema,
-  expected: z.unknown().optional(),
+export type PredicateOperator = z.infer<typeof PredicateOperatorSchema>;
+
+const PredicateStateKeySchema = z.string().refine((value) => {
+  const length = Array.from(value.trim()).length;
+  return length >= 1 && length <= 128;
 });
+
+const PredicateNumberSchema = z.number().finite();
+
+export const WorkflowPredicateSchema = z.discriminatedUnion("op", [
+  z.strictObject({
+    stateKey: PredicateStateKeySchema,
+    op: z.literal("equals"),
+    expected: JsonValue,
+  }),
+  z.strictObject({
+    stateKey: PredicateStateKeySchema,
+    op: z.literal("not_equals"),
+    expected: JsonValue,
+  }),
+  z.strictObject({
+    stateKey: PredicateStateKeySchema,
+    op: z.literal("gt"),
+    expected: PredicateNumberSchema,
+  }),
+  z.strictObject({
+    stateKey: PredicateStateKeySchema,
+    op: z.literal("gte"),
+    expected: PredicateNumberSchema,
+  }),
+  z.strictObject({
+    stateKey: PredicateStateKeySchema,
+    op: z.literal("lt"),
+    expected: PredicateNumberSchema,
+  }),
+  z.strictObject({
+    stateKey: PredicateStateKeySchema,
+    op: z.literal("lte"),
+    expected: PredicateNumberSchema,
+  }),
+  z.strictObject({
+    stateKey: PredicateStateKeySchema,
+    op: z.literal("exists"),
+  }),
+  z.strictObject({
+    stateKey: PredicateStateKeySchema,
+    op: z.literal("non_empty"),
+  }),
+]);
 
 export type WorkflowPredicate = z.infer<typeof WorkflowPredicateSchema>;
 

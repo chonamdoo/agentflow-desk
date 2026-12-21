@@ -1,4 +1,4 @@
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -375,6 +375,368 @@ test("run status reaches its end on screen without polling or reopening", async 
     await expect(page.getByTestId("workflow-card-flow_linked")).toBeAttached();
     await expect(panel).toContainText(/flow_linked \(1\/1\)SUCCEEDED/);
     await expect(panel.getByRole("alert")).toHaveText(LOAD_FAILED);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("M15 predicate authoring: explicit null, string 'null', value matrix, numeric validation, and unary switch (#2335)", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const { api, headers, ids } = await openPage(page, server, ["workflow-m15-author"]);
+    const botId = ids[0];
+    const toggle = page.getByTestId("toggle-inspector-btn");
+    const panel = page.getByTestId("inspector-disclosure-workflows");
+    const openPanel = async () => {
+      await toggle.click();
+      await panel.locator("summary").click();
+    };
+    const fetchWorkflows = async () => {
+      const res = await page.request.get(`${api}/bots/${botId}/workflows`, { headers });
+      expect(res.ok()).toBe(true);
+      return (await res.json()).workflows as Array<{
+        workflowId: string;
+        name: string;
+        definition: { steps: Array<{ predicate?: Record<string, unknown> }> };
+      }>;
+    };
+
+    const writeBodies: Array<{ method: string; body: Record<string, unknown> }> = [];
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (
+        (req.method() === "POST" || req.method() === "PATCH") &&
+        url.pathname.startsWith(`/api/bots/${botId}/workflows`)
+      ) {
+        const raw = req.postData();
+        if (raw) {
+          writeBodies.push({ method: req.method(), body: JSON.parse(raw) });
+        }
+      }
+    });
+
+    await openPanel();
+
+    await page.getByTestId("workflow-create-btn").click();
+    await page.getByTestId("workflow-name-input").fill("Null Roundtrip");
+    const step0 = page.getByTestId("workflow-step-0");
+    await step0.getByTestId("workflow-predicate-op").selectOption("not_equals");
+    await step0.getByTestId("workflow-predicate-type").selectOption("null");
+    await page.getByTestId("workflow-save-btn").click();
+    await expect(panel).toContainText("Null Roundtrip");
+
+    const postPred = (
+      writeBodies[0]?.body.steps as Array<{ predicate: Record<string, unknown> }> | undefined
+    )?.[0]?.predicate;
+    expect(postPred && Object.hasOwn(postPred, "expected")).toBe(true);
+    expect(postPred?.expected).toBeNull();
+
+    const afterCreate = await fetchWorkflows();
+    const createdPred = afterCreate[0]?.definition.steps[0]?.predicate;
+    expect(createdPred && Object.hasOwn(createdPred, "expected")).toBe(true);
+    expect(createdPred?.expected).toBeNull();
+
+    await page.reload();
+    await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    await openPanel();
+    await panel.getByRole("button", { name: "편집", exact: true }).click();
+    await expect(
+      page.getByTestId("workflow-step-0").getByTestId("workflow-predicate-type"),
+    ).toHaveValue("null");
+    await page.getByTestId("workflow-name-input").fill("Null Renamed");
+    await page.getByTestId("workflow-save-btn").click();
+    await expect(panel).toContainText("Null Renamed");
+
+    const afterPatch = await fetchWorkflows();
+    const patchedPred = afterPatch[0]?.definition.steps[0]?.predicate;
+    expect(patchedPred && Object.hasOwn(patchedPred, "expected")).toBe(true);
+    expect(patchedPred?.expected).toBeNull();
+
+    await panel.getByRole("button", { name: "편집", exact: true }).click();
+    await page
+      .getByTestId("workflow-step-0")
+      .getByTestId("workflow-predicate-type")
+      .selectOption("string");
+    await page.getByTestId("workflow-step-0").getByTestId("workflow-predicate-value").fill("null");
+    await page.getByTestId("workflow-save-btn").click();
+    await expect(page.getByTestId("workflow-editor-panel")).toHaveCount(0);
+    const stringNullPred = (await fetchWorkflows())[0]?.definition.steps[0]?.predicate;
+    expect(stringNullPred?.expected).toBe("null");
+    await panel.getByRole("button", { name: "편집", exact: true }).click();
+    await expect(
+      page.getByTestId("workflow-step-0").getByTestId("workflow-predicate-type"),
+    ).toHaveValue("string");
+    await expect(
+      page.getByTestId("workflow-step-0").getByTestId("workflow-predicate-value"),
+    ).toHaveValue("null");
+
+    const matrixCases: ReadonlyArray<{
+      readonly type: string;
+      readonly input?: string;
+      readonly expected: unknown;
+    }> = [
+      { type: "boolean", input: "false", expected: false },
+      { type: "number", input: "0", expected: 0 },
+      { type: "string", input: "", expected: "" },
+      { type: "json", input: "[]", expected: [] },
+      { type: "json", input: "{}", expected: {} },
+      { type: "null", expected: null },
+    ];
+    for (const c of matrixCases) {
+      const s0 = page.getByTestId("workflow-step-0");
+      await s0.getByTestId("workflow-predicate-type").selectOption(c.type);
+      if (c.type === "boolean") {
+        await s0.getByTestId("workflow-predicate-boolean").selectOption(c.input ?? "false");
+      } else if (c.input !== undefined) {
+        await s0.getByTestId("workflow-predicate-value").fill(c.input);
+      }
+      await page.getByTestId("workflow-save-btn").click();
+      await expect(page.getByTestId("workflow-editor-panel")).toHaveCount(0);
+      const savedPred = (await fetchWorkflows())[0]?.definition.steps[0]?.predicate;
+      expect(savedPred && Object.hasOwn(savedPred, "expected")).toBe(true);
+      expect(savedPred?.expected).toEqual(c.expected);
+      await panel.getByRole("button", { name: "편집", exact: true }).click();
+      await expect(
+        page.getByTestId("workflow-step-0").getByTestId("workflow-predicate-type"),
+      ).toHaveValue(c.type);
+    }
+
+    const s0Num = page.getByTestId("workflow-step-0");
+    await s0Num.getByTestId("workflow-predicate-op").selectOption("gte");
+    const beforeInvalidWrites = writeBodies.length;
+    for (const bad of ["", "   ", "NaN", "Infinity", "1e999"]) {
+      await s0Num.getByTestId("workflow-predicate-value").fill(bad);
+      await page.getByTestId("workflow-save-btn").click();
+      await expect(s0Num.getByTestId("workflow-predicate-error")).toBeVisible();
+      expect(writeBodies.length).toBe(beforeInvalidWrites);
+    }
+    for (const good of [
+      { text: "0", value: 0 },
+      { text: "-1.5", value: -1.5 },
+    ]) {
+      await s0Num.getByTestId("workflow-predicate-value").fill(good.text);
+      await page.getByTestId("workflow-save-btn").click();
+      await expect(page.getByTestId("workflow-editor-panel")).toHaveCount(0);
+      const savedNumPred = (await fetchWorkflows())[0]?.definition.steps[0]?.predicate;
+      expect(savedNumPred?.expected).toBe(good.value);
+      await panel.getByRole("button", { name: "편집", exact: true }).click();
+    }
+
+    for (const unaryOp of ["exists", "non_empty"] as const) {
+      const s0Unary = page.getByTestId("workflow-step-0");
+      await s0Unary.getByTestId("workflow-predicate-op").selectOption(unaryOp);
+      await expect(s0Unary.getByTestId("workflow-predicate-type")).toHaveCount(0);
+      await expect(s0Unary.getByTestId("workflow-predicate-value")).toHaveCount(0);
+      await page.getByTestId("workflow-save-btn").click();
+      await expect(page.getByTestId("workflow-editor-panel")).toHaveCount(0);
+      const savedUnaryPred = (await fetchWorkflows())[0]?.definition.steps[0]?.predicate;
+      expect(savedUnaryPred && Object.hasOwn(savedUnaryPred, "expected")).toBe(false);
+      await panel.getByRole("button", { name: "편집", exact: true }).click();
+    }
+
+    const s0Back = page.getByTestId("workflow-step-0");
+    await s0Back.getByTestId("workflow-predicate-op").selectOption("not_equals");
+    await expect(s0Back.getByTestId("workflow-predicate-type")).toHaveValue("missing");
+    const writesBeforeMissing = writeBodies.length;
+    await page.getByTestId("workflow-save-btn").click();
+    await expect(s0Back.getByTestId("workflow-predicate-error")).toBeVisible();
+    expect(writeBodies.length).toBe(writesBeforeMissing);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("M15 predicate runtime: input errors block branch/file effects, fail post-handoff step, and server rejects direct invalid requests (#2335)", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const { api, headers, ids } = await openPage(page, server, ["workflow-m15-runtime"]);
+    const botId = ids[0];
+    const botApi = `${api}/bots/${botId}`;
+
+    const createFlow = async (workflowId: string, name: string, steps: unknown[]) => {
+      const res = await page.request.post(`${botApi}/workflows`, {
+        headers,
+        data: { workflowId, name, steps },
+      });
+      expect(res.status()).toBe(201);
+    };
+
+    await createFlow("wf_err_branch", "Error Branch", [
+      {
+        kind: "decide_rule",
+        stepName: "gate",
+        predicate: { stateKey: "missing_key", op: "not_equals", expected: null },
+        thenNextIndex: 2,
+        elseNextIndex: 1,
+      },
+      {
+        kind: "file",
+        stepName: "write_should_not_run",
+        relPath: "m15-err-branch.txt",
+        mode: "write",
+        contentFromStateKey: "ready",
+        outputKey: "written",
+      },
+      {
+        kind: "ask_owner",
+        stepName: "ask_should_not_run",
+        question: "Proceed?",
+        inputStateKeys: [],
+        outputKey: "ans",
+      },
+    ]);
+
+    await createFlow("wf_false_branch", "False Branch", [
+      {
+        kind: "decide_rule",
+        stepName: "gate_false",
+        predicate: { stateKey: "ready", op: "equals", expected: false },
+        thenNextIndex: 2,
+        elseNextIndex: 1,
+      },
+      {
+        kind: "file",
+        stepName: "write_else_runs",
+        relPath: "m15-false-branch.txt",
+        mode: "write",
+        contentFromStateKey: "ready",
+        outputKey: "written",
+      },
+      {
+        kind: "ask_owner",
+        stepName: "ask_after_file",
+        question: "Proceed?",
+        inputStateKeys: [],
+        outputKey: "ans",
+      },
+    ]);
+
+    await createFlow("wf_post_handoff", "Post Handoff", [
+      {
+        kind: "ask_owner",
+        stepName: "first_ask",
+        question: "Approve?",
+        inputStateKeys: [],
+        outputKey: "first_ans",
+      },
+      {
+        kind: "check",
+        stepName: "missing_check",
+        predicate: { stateKey: "missing_key", op: "equals", expected: null },
+        outputKey: "chk",
+      },
+      {
+        kind: "ask_owner",
+        stepName: "second_ask",
+        question: "Second?",
+        inputStateKeys: [],
+        outputKey: "second_ans",
+      },
+    ]);
+
+    const toggle = page.getByTestId("toggle-inspector-btn");
+    const panel = page.getByTestId("inspector-disclosure-workflows");
+    await toggle.click();
+    await panel.locator("summary").click();
+
+    await page.getByTestId("workflow-run-wf_err_branch").click();
+    await expect(panel).toContainText(/wf_err_branch \(0\/3\)FAILED/);
+    await expect(page.getByTestId("workflow-step-failure")).toContainText(
+      "E_WORKFLOW_PREDICATE_STATE_MISSING",
+    );
+
+    const errRunsRes = await page.request.get(`${api}/bots/workflows?botId=${botId}`, { headers });
+    const errRuns = (await errRunsRes.json()).workflows as Array<{
+      workflowRunId: string;
+      workflowId: string;
+      status: string;
+      completedSteps: number;
+      currentStepIndex: number;
+    }>;
+    const errRun = errRuns.find((r) => r.workflowId === "wf_err_branch");
+    expect(errRun?.status).toBe("FAILED");
+    expect(errRun?.completedSteps).toBe(0);
+    expect(errRun?.currentStepIndex).toBe(0);
+    const errStepsRes = await page.request.get(
+      `${api}/bots/workflows/${errRun?.workflowRunId}/steps`,
+      { headers },
+    );
+    const errDetails = (await errStepsRes.json()) as {
+      steps: Array<{ status: string }>;
+      handoffs: unknown[];
+    };
+    expect(errDetails.steps.filter((s) => s.status === "succeeded")).toHaveLength(0);
+    expect(errDetails.steps.filter((s) => s.status === "skipped")).toHaveLength(0);
+    expect(errDetails.handoffs).toHaveLength(0);
+    expect(existsSync(join(server.home, "m15-err-branch.txt"))).toBe(false);
+
+    await page.getByTestId("workflow-run-wf_false_branch").click();
+    await expect(panel).toContainText(/wf_false_branch \(2\/3\)WAITING_HANDOFF/);
+
+    await page.getByTestId("workflow-run-wf_post_handoff").click();
+    await expect(panel).toContainText(/wf_post_handoff \(0\/3\)WAITING_HANDOFF/);
+    await panel.getByRole("button", { name: "승인", exact: true }).click();
+    await expect(panel).toContainText(/wf_post_handoff \(1\/3\)FAILED/);
+    await expect(page.getByTestId("workflow-step-failure")).toContainText(
+      "E_WORKFLOW_PREDICATE_STATE_MISSING",
+    );
+
+    const postRunsRes = await page.request.get(`${api}/bots/workflows?botId=${botId}`, { headers });
+    const postRuns = (await postRunsRes.json()).workflows as Array<{
+      workflowRunId: string;
+      workflowId: string;
+      status: string;
+      completedSteps: number;
+    }>;
+    const postRun = postRuns.find((r) => r.workflowId === "wf_post_handoff");
+    expect(postRun?.status).toBe("FAILED");
+    expect(postRun?.completedSteps).toBe(1);
+    const postStepsRes = await page.request.get(
+      `${api}/bots/workflows/${postRun?.workflowRunId}/steps`,
+      { headers },
+    );
+    const postDetails = (await postStepsRes.json()) as {
+      steps: Array<{ stepIndex: number; status: string }>;
+      handoffs: Array<{ stepIndex: number }>;
+    };
+    expect(postDetails.steps.some((s) => s.stepIndex === 0 && s.status === "succeeded")).toBe(true);
+    expect(postDetails.steps.some((s) => s.stepIndex === 1 && s.status === "failed")).toBe(true);
+    expect(postDetails.handoffs.filter((h) => h.stepIndex === 2)).toHaveLength(0);
+
+    const invalidPredicates = [
+      { stateKey: "k", op: "equals" },
+      { stateKey: "k", op: "not_equals", expecetd: null },
+      { stateKey: "k", op: "gte", expected: null },
+      { stateKey: "k", op: "exists", expected: false },
+    ];
+    for (const badPred of invalidPredicates) {
+      const badPost = await page.request.post(`${botApi}/workflows`, {
+        headers,
+        data: {
+          name: "Bad Direct Post",
+          steps: [{ kind: "check", stepName: "bad", predicate: badPred }],
+        },
+      });
+      expect(badPost.status()).toBe(400);
+      expect((await badPost.json()).error?.code).toBe("invalid_workflow_definition");
+
+      const badPatch = await page.request.patch(`${botApi}/workflows/wf_err_branch`, {
+        headers,
+        data: {
+          steps: [{ kind: "check", stepName: "bad", predicate: badPred }],
+        },
+      });
+      expect(badPatch.status()).toBe(400);
+      expect((await badPatch.json()).error?.code).toBe("invalid_workflow_definition");
+    }
   } finally {
     await server.stop();
   }
