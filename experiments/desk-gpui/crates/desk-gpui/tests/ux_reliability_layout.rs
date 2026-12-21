@@ -954,24 +954,104 @@ fn measure_fixed_height_scroll_containers(
     );
 }
 
+fn bounds_contains(container: Bounds<Pixels>, inner: Bounds<Pixels>) -> bool {
+    px_f(inner.left()) >= px_f(container.left()) - EPS
+        && px_f(inner.right()) <= px_f(container.right()) + EPS
+        && px_f(inner.top()) >= px_f(container.top()) - EPS
+        && px_f(inner.bottom()) <= px_f(container.bottom()) + EPS
+}
+
+fn check_provider_accounts_sections(
+    label: &str,
+    children: &[Bounds<Pixels>],
+    collapsed: bool,
+    failures: &mut Vec<String>,
+) {
+    let expected_tabs = 1usize;
+    let expected_cards = if collapsed { 1usize } else { 2usize };
+    let expected_total = expected_tabs + expected_cards;
+    if children.len() != expected_total {
+        failures.push(format!(
+            "{label}: expected {expected_total} sections ({expected_tabs} tab bar + {expected_cards} cards), measured {}",
+            children.len()
+        ));
+    }
+    for (ix, pair) in children.windows(2).enumerate() {
+        if px_f(pair[1].top()) < px_f(pair[0].bottom()) - EPS {
+            failures.push(format!(
+                "{label}: stacked sections #{ix} and #{} overlap bottom={:.1} > next_top={:.1}",
+                ix + 1,
+                px_f(pair[0].bottom()),
+                px_f(pair[1].top())
+            ));
+        }
+    }
+}
+
 fn check_accounts_card(
     label: &str,
     cards: &[Bounds<Pixels>],
     map: &BTreeMap<&'static str, Bounds<Pixels>>,
     failures: &mut Vec<String>,
 ) {
-    let (Some(card), Some(first), Some(last)) = (
-        cards.first(),
-        map.get("accounts-card-first"),
-        map.get("accounts-card-last"),
+    let (Some(first), Some(last)) = (
+        map.get("accounts-card-first").copied(),
+        map.get("accounts-card-last").copied(),
     ) else {
         failures.push(format!("{label}: missing accounts card or its content"));
         return;
     };
+    if px_f(last.top()) < px_f(first.bottom()) - EPS {
+        failures.push(format!(
+            "{label}: accounts card children overlap first_bottom={:.1} > last_top={:.1}",
+            px_f(first.bottom()),
+            px_f(last.top())
+        ));
+    }
+    let matching: Vec<(usize, Bounds<Pixels>)> = cards
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, container)| {
+            bounds_contains(*container, first) && bounds_contains(*container, last)
+        })
+        .collect();
+    let &[(card_ix, card)] = matching.as_slice() else {
+        failures.push(format!(
+            "{label}: expected unique accounts card container for probes, matched {}",
+            matching.len()
+        ));
+        return;
+    };
+    if card_ix == 0 {
+        failures.push(format!(
+            "{label}: accounts card resolved to tab bar at index 0"
+        ));
+    } else if let Some(tab_bar) = cards.first()
+        && px_f(card.top()) < px_f(tab_bar.bottom()) - EPS
+    {
+        failures.push(format!(
+            "{label}: accounts card top {:.1} overlaps tab bar bottom {:.1}",
+            px_f(card.top()),
+            px_f(tab_bar.bottom())
+        ));
+    }
+    if card_ix + 1 >= cards.len() {
+        failures.push(format!(
+            "{label}: expected providers card after accounts card at index {card_ix} (total {})",
+            cards.len()
+        ));
+    } else if px_f(cards[card_ix + 1].top()) < px_f(card.bottom()) - EPS {
+        failures.push(format!(
+            "{label}: providers card top {:.1} overlaps accounts card bottom {:.1}",
+            px_f(cards[card_ix + 1].top()),
+            px_f(card.bottom())
+        ));
+    }
     let (top, bottom, delta) = check_symmetric_padding(
         &format!("{label}:accounts_card"),
-        *card,
-        &[*first, *last],
+        card,
+        &[first, last],
         failures,
     );
     println!(
@@ -1104,6 +1184,7 @@ fn measure_manual_refresh_account_card(
             let map = probe.lock().expect("probe").clone();
             let info = map.get("acct-row-0-info").copied().unwrap_or_default();
             let acts = map.get("acct-row-0-actions").copied().unwrap_or_default();
+            check_provider_accounts_sections(&tag, &children, false, failures);
             check_accounts_card(&tag, &children, &map, failures);
             let agy_label_w =
                 coretext_single_line_width("Antigravity (기본) 수동 새로고침 테스트", 12.5, window);
@@ -1275,15 +1356,11 @@ fn measure_provider_accounts_registry_variants(
                 let (top_p, bot_p, delta) =
                     check_symmetric_padding(&tag, outer, &children, failures);
                 let map = probe.lock().expect("probe").clone();
-                let expected_cards = if collapsed { 1 } else { 3 };
-                if children.len() != expected_cards {
-                    failures.push(format!(
-                        "{tag}: expected {expected_cards} cards, measured {}",
-                        children.len()
-                    ));
-                }
+                check_provider_accounts_sections(&tag, &children, collapsed, failures);
                 if collapsed {
-                    if map.contains_key("accounts-card-first") {
+                    if map.contains_key("accounts-card-first")
+                        || map.contains_key("accounts-card-last")
+                    {
                         failures.push(format!("{tag}: collapsed account details are visible"));
                     }
                 } else {
