@@ -1318,6 +1318,1095 @@ fn gate_mutations() -> [(
     ]
 }
 
+const MAX_EXECUTION_ATTEMPTS: i32 = 2;
+const MAX_TOTAL_EXECUTIONS: i32 = 12;
+const MAX_EXEC_SCOPE_CHANGES: i32 = 2;
+
+const EST_IDLE: i32 = 0;
+const EST_COLLECTING: i32 = 1;
+const EST_CHANGES: i32 = 2;
+const EST_APPROVED: i32 = 3;
+const EST_CONV_HOLD: i32 = 4;
+const EST_INFRA_HOLD: i32 = 5;
+
+const ES_EMPTY: i32 = 0;
+const ES_RESERVED: i32 = 1;
+const ES_RUNNING: i32 = 2;
+const ES_FAILED: i32 = 3;
+const ES_APPROVE: i32 = 4;
+const ES_CHANGES: i32 = 5;
+const ES_STALE: i32 = 6;
+const ES_CRASHED: i32 = 7;
+
+const E_STAGE: usize = 0;
+const E_ROUND: usize = 1;
+const E_COMPLETED: usize = 2;
+const E_OPENED: usize = 3;
+const E_SCOPE: usize = 4;
+const E_GEN: usize = 5;
+const E_ATT_A: usize = 6;
+const E_ATT_B: usize = 7;
+const E_STAT_A: usize = 8;
+const E_STAT_B: usize = 9;
+const E_BIND_A: usize = 10;
+const E_BIND_B: usize = 11;
+const E_CHANGES_SEEN: usize = 12;
+const E_DURABLE_TOTAL: usize = 13;
+const E_SPAWN_TOTAL: usize = 14;
+const E_SPAWN_A: usize = 15;
+const E_SPAWN_B: usize = 16;
+const E_REQ_CHANGES: usize = 17;
+const E_PRIOR_COMPLETED: usize = 18;
+const E_SCOPE_CHANGES: usize = 19;
+
+const F_EXEC: [&str; 20] = [
+    "stage",
+    "round",
+    "completed",
+    "opened",
+    "scope",
+    "generation",
+    "attempt_a",
+    "attempt_b",
+    "status_a",
+    "status_b",
+    "binding_a",
+    "binding_b",
+    "changes_seen",
+    "durable_total",
+    "spawn_total",
+    "spawn_a",
+    "spawn_b",
+    "required_changes",
+    "prior_completed",
+    "scope_changes",
+];
+
+type ExecutionState = [i32; 20];
+
+const INIT_EXEC: ExecutionState = [
+    EST_IDLE, 0, 0, 0, 0, 0, 0, 0, ES_EMPTY, ES_EMPTY, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[derive(Clone, Copy)]
+struct ExecutionCfg {
+    unlimited_execution_retry: bool,
+    failure_opens_round: bool,
+    persist_after_spawn: bool,
+    recover_restores_attempt: bool,
+    reset_budget_on_scope_change: bool,
+    reuse_stale_approval: bool,
+    drop_peer_changes: bool,
+    exhausted_produces_receipt: bool,
+    infra_triggers_convergence_hold: bool,
+    build_retry_consumes_attempt: bool,
+}
+
+impl Default for ExecutionCfg {
+    fn default() -> Self {
+        Self {
+            unlimited_execution_retry: false,
+            failure_opens_round: false,
+            persist_after_spawn: false,
+            recover_restores_attempt: false,
+            reset_budget_on_scope_change: false,
+            reuse_stale_approval: false,
+            drop_peer_changes: false,
+            exhausted_produces_receipt: false,
+            infra_triggers_convergence_hold: false,
+            build_retry_consumes_attempt: false,
+        }
+    }
+}
+
+fn slot_indices(slot: usize) -> (usize, usize, usize, usize, i32) {
+    if slot == 0 {
+        (E_ATT_A, E_STAT_A, E_BIND_A, E_SPAWN_A, 1)
+    } else {
+        (E_ATT_B, E_STAT_B, E_BIND_B, E_SPAWN_B, 2)
+    }
+}
+
+fn is_valid_current(s: &ExecutionState, slot: usize) -> bool {
+    let (_, st_i, bi_i, _, _) = slot_indices(slot);
+    (s[st_i] == ES_APPROVE || s[st_i] == ES_CHANGES) && s[bi_i] == s[E_GEN]
+}
+
+fn is_in_flight(status: i32) -> bool {
+    status == ES_RESERVED || status == ES_RUNNING || status == ES_CRASHED
+}
+
+fn is_exhausted(s: &ExecutionState, slot: usize) -> bool {
+    let (att_i, st_i, _, _, _) = slot_indices(slot);
+    !is_valid_current(s, slot)
+        && s[att_i] >= MAX_EXECUTION_ATTEMPTS
+        && (s[st_i] == ES_FAILED || s[st_i] == ES_STALE)
+}
+
+fn execution_violations(before: &ExecutionState, after: &ExecutionState) -> Vec<&'static str> {
+    let mut viols = Vec::new();
+
+    let bad_e1 = after[E_COMPLETED] < 0
+        || after[E_OPENED] < after[E_COMPLETED]
+        || after[E_OPENED] > MAX_REVIEW_ROUNDS
+        || after[E_ROUND] < 0
+        || after[E_ROUND] > MAX_REVIEW_ROUNDS
+        || after[E_ROUND] > after[E_OPENED]
+        || (after[E_OPENED] > before[E_OPENED]
+            && before[E_STAGE] != EST_IDLE
+            && before[E_STAGE] != EST_CHANGES)
+        || (after[E_STAGE] == EST_COLLECTING
+            && before[E_STAGE] != EST_COLLECTING
+            && (after[E_OPENED] != before[E_OPENED] + 1
+                || after[E_ROUND] != after[E_OPENED]
+                || after[E_COMPLETED] != before[E_COMPLETED]));
+    if bad_e1 {
+        viols.push("E1 리뷰 라운드 불변식 위반 또는 비적격 라운드 개설");
+    }
+
+    let bad_e2 = after[E_ATT_A] < 0
+        || after[E_ATT_B] < 0
+        || after[E_ATT_A] > MAX_EXECUTION_ATTEMPTS
+        || after[E_ATT_B] > MAX_EXECUTION_ATTEMPTS
+        || after[E_SPAWN_A] < 0
+        || after[E_SPAWN_B] < 0
+        || after[E_SPAWN_A] > MAX_EXECUTION_ATTEMPTS
+        || after[E_SPAWN_B] > MAX_EXECUTION_ATTEMPTS
+        || after[E_DURABLE_TOTAL] < 0
+        || after[E_DURABLE_TOTAL] > MAX_TOTAL_EXECUTIONS
+        || after[E_SPAWN_TOTAL] < 0
+        || after[E_SPAWN_TOTAL] > MAX_TOTAL_EXECUTIONS;
+    if bad_e2 {
+        viols.push("E2 리뷰어별 실행 시도(2회) 또는 전체 실행 상한(12회) 초과");
+    }
+
+    let same_round = before[E_STAGE] == EST_COLLECTING && after[E_STAGE] == EST_COLLECTING;
+    let bad_e3 = after[E_SPAWN_A] > after[E_ATT_A]
+        || after[E_SPAWN_B] > after[E_ATT_B]
+        || after[E_SPAWN_TOTAL] > after[E_DURABLE_TOTAL]
+        || after[E_DURABLE_TOTAL] < before[E_DURABLE_TOTAL]
+        || after[E_SPAWN_TOTAL] < before[E_SPAWN_TOTAL]
+        || (same_round
+            && (after[E_ATT_A] < before[E_ATT_A]
+                || after[E_ATT_B] < before[E_ATT_B]
+                || after[E_SPAWN_A] < before[E_SPAWN_A]
+                || after[E_SPAWN_B] < before[E_SPAWN_B]));
+    if bad_e3 {
+        viols.push("E3 실행 시작 전 영속 예약 누락 또는 재시작 후 예약 카운터 감소");
+    }
+
+    if same_round
+        && (after[E_ROUND] != before[E_ROUND]
+            || after[E_OPENED] != before[E_OPENED]
+            || after[E_COMPLETED] != before[E_COMPLETED])
+    {
+        viols.push("E4 실행 실패·재시도·재시작·대상 변경 중 round/opened/completed 변조");
+    }
+
+    let is_join = before[E_STAGE] == EST_COLLECTING
+        && matches!(after[E_STAGE], EST_CHANGES | EST_APPROVED | EST_CONV_HOLD)
+        && after[E_COMPLETED] > before[E_COMPLETED];
+    if after[E_STAGE] == EST_APPROVED {
+        let valid_pair = after[E_STAT_A] == ES_APPROVE
+            && after[E_STAT_B] == ES_APPROVE
+            && after[E_BIND_A] == after[E_GEN]
+            && after[E_BIND_B] == after[E_GEN]
+            && after[E_CHANGES_SEEN] == 0
+            && after[E_REQ_CHANGES] == 0
+            && after[E_COMPLETED] >= 1
+            && after[E_COMPLETED] <= after[E_OPENED];
+        if !valid_pair {
+            viols.push("E5 유효한 현 세대 양측 승인 없이 또는 미해결 수정 요청 잔존 상태에서 승인");
+        }
+    }
+
+    let new_round = (before[E_STAGE] == EST_IDLE || before[E_STAGE] == EST_CHANGES)
+        && after[E_STAGE] == EST_COLLECTING;
+    if !new_round {
+        let missing_req = (after[E_REQ_CHANGES] & before[E_REQ_CHANGES]) != before[E_REQ_CHANGES];
+        let missing_seen = (after[E_CHANGES_SEEN] & after[E_REQ_CHANGES]) != after[E_REQ_CHANGES];
+        let scope_changed = after[E_GEN] > before[E_GEN];
+        let cleared_a = !scope_changed
+            && (before[E_REQ_CHANGES] & 1) != 0
+            && before[E_STAT_A] == ES_CHANGES
+            && after[E_STAT_A] != ES_CHANGES;
+        let cleared_b = !scope_changed
+            && (before[E_REQ_CHANGES] & 2) != 0
+            && before[E_STAT_B] == ES_CHANGES
+            && after[E_STAT_B] != ES_CHANGES;
+        if missing_req || missing_seen || cleared_a || cleared_b {
+            viols
+                .push("E6 수락된 request_changes 증거가 상대 실패·재시도·중단·대상 변경 중 유실됨");
+        }
+    }
+
+    let scope_changed =
+        after[E_GEN] > before[E_GEN] || after[E_SCOPE_CHANGES] > before[E_SCOPE_CHANGES];
+    let bad_e7_mono = scope_changed
+        && (after[E_ROUND] < before[E_ROUND]
+            || after[E_OPENED] < before[E_OPENED]
+            || after[E_COMPLETED] < before[E_COMPLETED]
+            || after[E_ATT_A] < before[E_ATT_A]
+            || after[E_ATT_B] < before[E_ATT_B]
+            || after[E_DURABLE_TOTAL] < before[E_DURABLE_TOTAL]
+            || after[E_SPAWN_TOTAL] < before[E_SPAWN_TOTAL]
+            || after[E_SPAWN_A] < before[E_SPAWN_A]
+            || after[E_SPAWN_B] < before[E_SPAWN_B]
+            || (after[E_CHANGES_SEEN] & before[E_REQ_CHANGES]) != before[E_REQ_CHANGES]);
+    let bad_e7_stale_join = is_join
+        && (!is_valid_current(after, 0)
+            || !is_valid_current(after, 1)
+            || after[E_COMPLETED] != after[E_PRIOR_COMPLETED] + 1);
+    if bad_e7_mono || bad_e7_stale_join {
+        viols.push("E7 대상 변경 시 예산 초기화 또는 낡은 승인 재사용으로 쌍 완료");
+    }
+
+    if before[E_STAGE] == EST_COLLECTING {
+        let other_in_flight_a = is_in_flight(before[E_STAT_B]);
+        let other_in_flight_b = is_in_flight(before[E_STAT_A]);
+        let exh_a = is_exhausted(before, 0);
+        let exh_b = is_exhausted(before, 1);
+        let advanced_exh_a = exh_a && !matches!(after[E_STAT_A], ES_FAILED | ES_STALE);
+        let advanced_exh_b = exh_b && !matches!(after[E_STAT_B], ES_FAILED | ES_STALE);
+        let wrong_exit = ((exh_a && !other_in_flight_a) || (exh_b && !other_in_flight_b))
+            && matches!(after[E_STAGE], EST_APPROVED | EST_CHANGES | EST_CONV_HOLD);
+        let reserved_after_exhaustion =
+            (exh_a || exh_b) && after[E_DURABLE_TOTAL] > before[E_DURABLE_TOTAL];
+        let spawned_after_exhaustion = ((exh_a && !other_in_flight_a)
+            || (exh_b && !other_in_flight_b))
+            && after[E_SPAWN_TOTAL] > before[E_SPAWN_TOTAL];
+        if advanced_exh_a
+            || advanced_exh_b
+            || wrong_exit
+            || reserved_after_exhaustion
+            || spawned_after_exhaustion
+        {
+            viols.push(
+                "E8 실행 한도를 소진한 필수 리뷰어가 사람 보류 없이 자동 진행 또는 결과 생성",
+            );
+        }
+    }
+
+    if after[E_STAGE] == EST_CONV_HOLD
+        && (after[E_COMPLETED] != MAX_REVIEW_ROUNDS || after[E_CHANGES_SEEN] == 0)
+    {
+        viols.push("E9 완료된 3라운드 미수렴 없이 수렴 보류(human_review_required) 진입");
+    }
+    if after[E_STAGE] == EST_INFRA_HOLD && !is_exhausted(after, 0) && !is_exhausted(after, 1) {
+        viols.push("E9 실행 한도 소진 근거 없이 인프라 보류(infra_human_review_required) 진입");
+    }
+
+    if before[E_STAGE] == EST_APPROVED
+        && after[E_STAGE] == EST_APPROVED
+        && (after[E_ROUND] != before[E_ROUND]
+            || after[E_OPENED] != before[E_OPENED]
+            || after[E_COMPLETED] != before[E_COMPLETED]
+            || after[E_ATT_A] != before[E_ATT_A]
+            || after[E_ATT_B] != before[E_ATT_B]
+            || after[E_DURABLE_TOTAL] != before[E_DURABLE_TOTAL]
+            || after[E_SPAWN_TOTAL] != before[E_SPAWN_TOTAL]
+            || after[E_SPAWN_A] != before[E_SPAWN_A]
+            || after[E_SPAWN_B] != before[E_SPAWN_B])
+    {
+        viols.push("E10 동일 승인 대상 회귀 재시도가 리뷰 라운드 또는 실행 시도를 소모함");
+    }
+
+    if (before[E_STAGE] == EST_CONV_HOLD || before[E_STAGE] == EST_INFRA_HOLD) && after != before {
+        viols.push("E11 사람 보류 상태에서 자동 재시도·승인·라운드 개설 등 상태 변경 발생");
+    }
+
+    viols
+}
+
+fn push_exec_step(
+    out: &mut Vec<Step<ExecutionState>>,
+    before: &ExecutionState,
+    after: ExecutionState,
+    label: String,
+    kind: StepKind,
+) {
+    let viols = execution_violations(before, &after);
+    if !viols.is_empty() {
+        for msg in viols {
+            out.push(Step {
+                label: label.clone(),
+                kind,
+                target: Outcome::Viol(msg),
+            });
+        }
+        return;
+    }
+    out.push(Step {
+        label,
+        kind,
+        target: Outcome::State(after),
+    });
+}
+
+fn trans_execution(s: &ExecutionState, c: &ExecutionCfg) -> Vec<Step<ExecutionState>> {
+    let mut out = Vec::new();
+    let stage = s[E_STAGE];
+
+    if stage == EST_CONV_HOLD || stage == EST_INFRA_HOLD {
+        return out;
+    }
+
+    if stage == EST_APPROVED {
+        let mut nx = *s;
+        if c.build_retry_consumes_attempt {
+            nx[E_ATT_A] += 1;
+            nx[E_DURABLE_TOTAL] += 1;
+        }
+        push_exec_step(
+            &mut out,
+            s,
+            nx,
+            "env:BuildRetry(동일 승인 대상 회귀 재시도)".to_string(),
+            StepKind::Env,
+        );
+        return out;
+    }
+
+    if stage == EST_IDLE || (stage == EST_CHANGES && s[E_OPENED] < MAX_REVIEW_ROUNDS) {
+        let mut nx = *s;
+        nx[E_STAGE] = EST_COLLECTING;
+        nx[E_OPENED] = s[E_OPENED] + 1;
+        nx[E_ROUND] = nx[E_OPENED];
+        nx[E_PRIOR_COMPLETED] = s[E_COMPLETED];
+        nx[E_GEN] = 0;
+        nx[E_ATT_A] = 0;
+        nx[E_ATT_B] = 0;
+        nx[E_STAT_A] = ES_EMPTY;
+        nx[E_STAT_B] = ES_EMPTY;
+        nx[E_BIND_A] = -1;
+        nx[E_BIND_B] = -1;
+        nx[E_CHANGES_SEEN] = 0;
+        nx[E_REQ_CHANGES] = 0;
+        nx[E_SPAWN_A] = 0;
+        nx[E_SPAWN_B] = 0;
+        push_exec_step(
+            &mut out,
+            s,
+            nx,
+            format!("prog:Open(round={})", nx[E_ROUND]),
+            StepKind::Prog,
+        );
+        return out;
+    }
+
+    if stage != EST_COLLECTING {
+        return out;
+    }
+
+    let crashed_any = s[E_STAT_A] == ES_CRASHED || s[E_STAT_B] == ES_CRASHED;
+    if crashed_any {
+        let mut nx = *s;
+        for slot in [0usize, 1usize] {
+            let (att_i, st_i, _, _, _) = slot_indices(slot);
+            if nx[st_i] == ES_CRASHED {
+                nx[st_i] = ES_FAILED;
+                if c.recover_restores_attempt && nx[att_i] > 0 {
+                    nx[att_i] -= 1;
+                    nx[E_DURABLE_TOTAL] -= 1;
+                }
+            }
+        }
+        push_exec_step(
+            &mut out,
+            s,
+            nx,
+            "prog:Recover(중단 예약 failed 전환)".to_string(),
+            StepKind::Prog,
+        );
+        return out;
+    }
+
+    if s[E_SCOPE_CHANGES] < MAX_EXEC_SCOPE_CHANGES {
+        for (kind, next_scope) in [
+            ("HEAD", if s[E_SCOPE] == 0 { 1 } else { 0 }),
+            ("mergeBase", 2),
+            ("manifest", 2),
+        ] {
+            let mut nx = *s;
+            nx[E_SCOPE] = next_scope;
+            nx[E_GEN] = s[E_GEN] + 1;
+            nx[E_SCOPE_CHANGES] = s[E_SCOPE_CHANGES] + 1;
+            if c.reset_budget_on_scope_change {
+                nx[E_ATT_A] = 0;
+                nx[E_ATT_B] = 0;
+            }
+            for slot in [0usize, 1usize] {
+                let (_, st_i, _, _, _) = slot_indices(slot);
+                match nx[st_i] {
+                    ES_RESERVED => nx[st_i] = ES_STALE,
+                    ES_APPROVE | ES_CHANGES => {
+                        if !c.reuse_stale_approval {
+                            nx[st_i] = ES_STALE;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            push_exec_step(
+                &mut out,
+                s,
+                nx,
+                format!("env:ScopeChange({kind}->H{next_scope})"),
+                StepKind::Env,
+            );
+        }
+    }
+
+    let in_flight_any = s[E_STAT_A] == ES_RESERVED
+        || s[E_STAT_A] == ES_RUNNING
+        || s[E_STAT_B] == ES_RESERVED
+        || s[E_STAT_B] == ES_RUNNING;
+    if in_flight_any {
+        let mut nx = *s;
+        for slot in [0usize, 1usize] {
+            let (_, st_i, _, _, _) = slot_indices(slot);
+            if nx[st_i] == ES_RESERVED || nx[st_i] == ES_RUNNING {
+                nx[st_i] = ES_CRASHED;
+            }
+        }
+        push_exec_step(
+            &mut out,
+            s,
+            nx,
+            "env:Crash(미완료 슬롯 중단)".to_string(),
+            StepKind::Env,
+        );
+    }
+
+    let exhausted_any = is_exhausted(s, 0) || is_exhausted(s, 1);
+    if exhausted_any && !in_flight_any {
+        let mut nx = *s;
+        if c.infra_triggers_convergence_hold {
+            nx[E_STAGE] = EST_CONV_HOLD;
+            push_exec_step(
+                &mut out,
+                s,
+                nx,
+                "prog:InfraHold->ConvHold(변이)".to_string(),
+                StepKind::Prog,
+            );
+        } else {
+            nx[E_STAGE] = EST_INFRA_HOLD;
+            push_exec_step(
+                &mut out,
+                s,
+                nx,
+                "prog:InfraHold(infra_human_review_required)".to_string(),
+                StepKind::Prog,
+            );
+        }
+    }
+
+    let pair_ready = if c.reuse_stale_approval {
+        matches!(s[E_STAT_A], ES_APPROVE | ES_CHANGES)
+            && matches!(s[E_STAT_B], ES_APPROVE | ES_CHANGES)
+    } else {
+        is_valid_current(s, 0) && is_valid_current(s, 1)
+    };
+    if pair_ready {
+        let mut nx = *s;
+        nx[E_COMPLETED] = s[E_COMPLETED] + 1;
+        let has_changes =
+            s[E_CHANGES_SEEN] != 0 || s[E_STAT_A] == ES_CHANGES || s[E_STAT_B] == ES_CHANGES;
+        nx[E_STAGE] = if has_changes {
+            if nx[E_COMPLETED] >= MAX_REVIEW_ROUNDS {
+                EST_CONV_HOLD
+            } else {
+                EST_CHANGES
+            }
+        } else {
+            EST_APPROVED
+        };
+        let label = match nx[E_STAGE] {
+            EST_CONV_HOLD => "prog:ConvergenceHold(human_review_required)".to_string(),
+            EST_CHANGES => "prog:Join(changes_requested)".to_string(),
+            _ => "prog:Join(approved)".to_string(),
+        };
+        push_exec_step(&mut out, s, nx, label, StepKind::Prog);
+        return out;
+    }
+
+    for slot in [0usize, 1usize] {
+        let (att_i, st_i, bi_i, sp_i, bit) = slot_indices(slot);
+        let peer = 1 - slot;
+        let (_, p_st_i, p_bi_i, _, p_bit) = slot_indices(peer);
+        let name = if slot == 0 { "A" } else { "B" };
+        let status = s[st_i];
+
+        if status == ES_EMPTY
+            && ((!exhausted_any && s[att_i] < MAX_EXECUTION_ATTEMPTS)
+                || c.unlimited_execution_retry)
+        {
+            let mut nx = *s;
+            if !c.persist_after_spawn {
+                nx[att_i] = s[att_i] + 1;
+                nx[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+            }
+            nx[st_i] = ES_RESERVED;
+            nx[bi_i] = s[E_GEN];
+            push_exec_step(
+                &mut out,
+                s,
+                nx,
+                format!("prog:Reserve({name})"),
+                StepKind::Prog,
+            );
+        } else if (status == ES_FAILED || status == ES_STALE)
+            && ((s[att_i] < MAX_EXECUTION_ATTEMPTS && !exhausted_any)
+                || (c.unlimited_execution_retry && status == ES_FAILED))
+        {
+            let mut nx = *s;
+            if !c.persist_after_spawn {
+                nx[att_i] = s[att_i] + 1;
+                nx[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+            }
+            nx[st_i] = ES_RESERVED;
+            nx[bi_i] = s[E_GEN];
+            push_exec_step(
+                &mut out,
+                s,
+                nx,
+                format!("prog:Retry({name})"),
+                StepKind::Prog,
+            );
+        } else if status == ES_FAILED
+            && c.exhausted_produces_receipt
+            && s[att_i] >= MAX_EXECUTION_ATTEMPTS
+        {
+            let mut nx = *s;
+            nx[st_i] = ES_APPROVE;
+            nx[bi_i] = s[E_GEN];
+            push_exec_step(
+                &mut out,
+                s,
+                nx,
+                format!("prog:ExhaustedReceipt({name})"),
+                StepKind::Prog,
+            );
+        } else if status == ES_RESERVED {
+            let mut nx_spawn = *s;
+            nx_spawn[st_i] = ES_RUNNING;
+            nx_spawn[sp_i] = s[sp_i] + 1;
+            nx_spawn[E_SPAWN_TOTAL] = s[E_SPAWN_TOTAL] + 1;
+            push_exec_step(
+                &mut out,
+                s,
+                nx_spawn,
+                format!("prog:Spawn({name})"),
+                StepKind::Prog,
+            );
+
+            let mut nx_fail = *s;
+            nx_fail[st_i] = ES_FAILED;
+            if c.persist_after_spawn {
+                nx_fail[att_i] = s[att_i] + 1;
+                nx_fail[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+            }
+            if c.failure_opens_round {
+                nx_fail[E_OPENED] = s[E_OPENED] + 1;
+                nx_fail[E_ROUND] = s[E_ROUND] + 1;
+            }
+            if c.drop_peer_changes && nx_fail[p_st_i] == ES_CHANGES {
+                nx_fail[p_st_i] = ES_EMPTY;
+                nx_fail[p_bi_i] = -1;
+                nx_fail[E_CHANGES_SEEN] &= !p_bit;
+            }
+            push_exec_step(
+                &mut out,
+                s,
+                nx_fail,
+                format!("prog:SpawnFailure({name})"),
+                StepKind::Prog,
+            );
+        } else if status == ES_RUNNING {
+            let mut nx_fail = *s;
+            nx_fail[st_i] = ES_FAILED;
+            if c.persist_after_spawn {
+                nx_fail[att_i] = s[att_i] + 1;
+                nx_fail[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+            }
+            if c.failure_opens_round {
+                nx_fail[E_OPENED] = s[E_OPENED] + 1;
+                nx_fail[E_ROUND] = s[E_ROUND] + 1;
+            }
+            if c.drop_peer_changes && nx_fail[p_st_i] == ES_CHANGES {
+                nx_fail[p_st_i] = ES_EMPTY;
+                nx_fail[p_bi_i] = -1;
+                nx_fail[E_CHANGES_SEEN] &= !p_bit;
+            }
+            push_exec_step(
+                &mut out,
+                s,
+                nx_fail,
+                format!("prog:ExecutionFailure({name})"),
+                StepKind::Prog,
+            );
+
+            let exact_binding = s[bi_i] == s[E_GEN];
+            if exact_binding {
+                let mut nx_app = *s;
+                nx_app[st_i] = ES_APPROVE;
+                if c.persist_after_spawn {
+                    nx_app[att_i] = s[att_i] + 1;
+                    nx_app[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+                }
+                push_exec_step(
+                    &mut out,
+                    s,
+                    nx_app,
+                    format!("prog:Approve({name})"),
+                    StepKind::Prog,
+                );
+
+                let mut nx_chg = *s;
+                nx_chg[st_i] = ES_CHANGES;
+                if c.persist_after_spawn {
+                    nx_chg[att_i] = s[att_i] + 1;
+                    nx_chg[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+                }
+                nx_chg[E_CHANGES_SEEN] |= bit;
+                nx_chg[E_REQ_CHANGES] |= bit;
+                push_exec_step(
+                    &mut out,
+                    s,
+                    nx_chg,
+                    format!("prog:RequestChanges({name})"),
+                    StepKind::Prog,
+                );
+            } else {
+                let mut nx_stale = *s;
+                nx_stale[st_i] = ES_STALE;
+                if c.persist_after_spawn {
+                    nx_stale[att_i] = s[att_i] + 1;
+                    nx_stale[E_DURABLE_TOTAL] = s[E_DURABLE_TOTAL] + 1;
+                }
+                push_exec_step(
+                    &mut out,
+                    s,
+                    nx_stale,
+                    format!("prog:StaleResponse({name})"),
+                    StepKind::Prog,
+                );
+            }
+        }
+    }
+
+    out
+}
+
+fn sinks_execution(s: &ExecutionState) -> Vec<&'static str> {
+    match s[E_STAGE] {
+        EST_CHANGES | EST_APPROVED | EST_CONV_HOLD | EST_INFRA_HOLD => Vec::new(),
+        _ => vec!["E12"],
+    }
+}
+
+fn execution_mutations() -> [(
+    ExecutionCfg,
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+); 9] {
+    [
+        (
+            ExecutionCfg {
+                unlimited_execution_retry: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut1_unlimited_retry 실행 시도 상한 제거",
+            &["E2"],
+            &["E12"],
+        ),
+        (
+            ExecutionCfg {
+                failure_opens_round: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut2_failure_opens_round 실패를 새 라운드로 집계",
+            &["E1", "E4"],
+            &["E12"],
+        ),
+        (
+            ExecutionCfg {
+                persist_after_spawn: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut3_persist_after_spawn 실행 전 예약 영속 누락",
+            &["E3"],
+            &["E1", "E2", "E4", "E5", "E6", "E7", "E9"],
+        ),
+        (
+            ExecutionCfg {
+                reset_budget_on_scope_change: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut4_reset_budget_on_scope 대상 변경 시 예산 초기화",
+            &["E7"],
+            &["E12"],
+        ),
+        (
+            ExecutionCfg {
+                reuse_stale_approval: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut5_reuse_stale_approval 낡은 승인 재사용",
+            &["E5", "E7"],
+            &["E1", "E2", "E3", "E4", "E6", "E8", "E9"],
+        ),
+        (
+            ExecutionCfg {
+                drop_peer_changes: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut6_drop_peer_changes 상대 실패 시 수정 요청 유실",
+            &["E6"],
+            &["E12"],
+        ),
+        (
+            ExecutionCfg {
+                exhausted_produces_receipt: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut7_exhausted_receipt 한도 소진 리뷰어 결과 생성",
+            &["E8"],
+            &["E12"],
+        ),
+        (
+            ExecutionCfg {
+                infra_triggers_convergence_hold: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut8_infra_conv_hold 인프라 소진의 수렴 보류 오분류",
+            &["E8", "E9"],
+            &["E1", "E2", "E3", "E4", "E5", "E6", "E7"],
+        ),
+        (
+            ExecutionCfg {
+                recover_restores_attempt: true,
+                ..ExecutionCfg::default()
+            },
+            "m18_mut9_recover_restores_attempt 재시작 시 예약 예산 복원",
+            &["E3"],
+            &["E1", "E2", "E4", "E5", "E6", "E7", "E8", "E9"],
+        ),
+    ]
+}
+
+fn replay_execution(labels: &[&str]) -> Result<ExecutionState, String> {
+    let cfg = ExecutionCfg::default();
+    let mut state = INIT_EXEC;
+    for &want in labels {
+        let steps = trans_execution(&state, &cfg);
+        let found_step = steps.into_iter().find(|st| st.label == want);
+        match found_step {
+            Some(Step {
+                target: Outcome::State(next),
+                ..
+            }) => state = next,
+            Some(Step {
+                target: Outcome::Viol(msg),
+                ..
+            }) => return Err(format!("step {want} violated: {msg}")),
+            Some(Step {
+                target: Outcome::ViolOwned(msg),
+                ..
+            }) => return Err(format!("step {want} violated: {msg}")),
+            None => return Err(format!("step {want} not enabled in state {state:?}")),
+        }
+    }
+    Ok(state)
+}
+
+fn check_execution_reachability() -> bool {
+    let scenarios: [(&str, &[&str], fn(&ExecutionState) -> bool); 9] = [
+        (
+            "A_fail_retry_approve_B_approve",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:ExecutionFailure(A)",
+                "prog:Retry(A)",
+                "prog:Spawn(A)",
+                "prog:Approve(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:Approve(B)",
+                "prog:Join(approved)",
+            ],
+            |s| {
+                s[E_ROUND] == 1
+                    && s[E_COMPLETED] == 1
+                    && s[E_ATT_A] == 2
+                    && s[E_ATT_B] == 1
+                    && s[E_STAGE] == EST_APPROVED
+            },
+        ),
+        (
+            "A_fails_twice_infra_hold",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:ExecutionFailure(A)",
+                "prog:Retry(A)",
+                "prog:Spawn(A)",
+                "prog:ExecutionFailure(A)",
+                "prog:InfraHold(infra_human_review_required)",
+            ],
+            |s| {
+                s[E_ROUND] == 1
+                    && s[E_COMPLETED] == 0
+                    && s[E_ATT_A] == 2
+                    && s[E_STAGE] == EST_INFRA_HOLD
+            },
+        ),
+        (
+            "A_changes_B_fail_retry_approve_preserves_changes",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:RequestChanges(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:ExecutionFailure(B)",
+                "prog:Retry(B)",
+                "prog:Spawn(B)",
+                "prog:Approve(B)",
+                "prog:Join(changes_requested)",
+            ],
+            |s| {
+                s[E_ROUND] == 1
+                    && s[E_COMPLETED] == 1
+                    && s[E_ATT_A] == 1
+                    && s[E_ATT_B] == 2
+                    && s[E_STAGE] == EST_CHANGES
+                    && (s[E_CHANGES_SEEN] & 1) != 0
+            },
+        ),
+        (
+            "A_approve_B_fail_HEAD_changes_and_returns",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:Approve(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:ExecutionFailure(B)",
+                "env:ScopeChange(HEAD->H1)",
+                "env:ScopeChange(HEAD->H0)",
+            ],
+            |s| {
+                s[E_SCOPE] == 0
+                    && s[E_GEN] == 2
+                    && s[E_STAT_A] == ES_STALE
+                    && s[E_BIND_A] == 0
+                    && !is_valid_current(s, 0)
+            },
+        ),
+        (
+            "crash_after_reserve_before_spawn",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "env:Crash(미완료 슬롯 중단)",
+                "prog:Recover(중단 예약 failed 전환)",
+            ],
+            |s| {
+                s[E_ATT_A] == 1
+                    && s[E_SPAWN_A] == 0
+                    && s[E_DURABLE_TOTAL] == 1
+                    && s[E_STAT_A] == ES_FAILED
+            },
+        ),
+        (
+            "crash_after_spawn_attempt2_blocks_third",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:ExecutionFailure(A)",
+                "prog:Retry(A)",
+                "prog:Spawn(A)",
+                "env:Crash(미완료 슬롯 중단)",
+                "prog:Recover(중단 예약 failed 전환)",
+                "prog:InfraHold(infra_human_review_required)",
+            ],
+            |s| {
+                s[E_ATT_A] == 2
+                    && s[E_SPAWN_A] == 2
+                    && s[E_STAGE] == EST_INFRA_HOLD
+                    && s[E_STAT_A] == ES_FAILED
+            },
+        ),
+        (
+            "three_real_pairs_request_changes_conv_hold",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:RequestChanges(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:RequestChanges(B)",
+                "prog:Join(changes_requested)",
+                "prog:Open(round=2)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:RequestChanges(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:RequestChanges(B)",
+                "prog:Join(changes_requested)",
+                "prog:Open(round=3)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:RequestChanges(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:RequestChanges(B)",
+                "prog:ConvergenceHold(human_review_required)",
+            ],
+            |s| s[E_COMPLETED] == 3 && s[E_OPENED] == 3 && s[E_STAGE] == EST_CONV_HOLD,
+        ),
+        (
+            "twelve_executions_reachable",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:ExecutionFailure(A)",
+                "prog:Retry(A)",
+                "prog:Spawn(A)",
+                "prog:RequestChanges(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:ExecutionFailure(B)",
+                "prog:Retry(B)",
+                "prog:Spawn(B)",
+                "prog:Approve(B)",
+                "prog:Join(changes_requested)",
+                "prog:Open(round=2)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:ExecutionFailure(A)",
+                "prog:Retry(A)",
+                "prog:Spawn(A)",
+                "prog:RequestChanges(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:ExecutionFailure(B)",
+                "prog:Retry(B)",
+                "prog:Spawn(B)",
+                "prog:Approve(B)",
+                "prog:Join(changes_requested)",
+                "prog:Open(round=3)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:ExecutionFailure(A)",
+                "prog:Retry(A)",
+                "prog:Spawn(A)",
+                "prog:Approve(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:ExecutionFailure(B)",
+                "prog:Retry(B)",
+                "prog:Spawn(B)",
+                "prog:Approve(B)",
+                "prog:Join(approved)",
+            ],
+            |s| {
+                s[E_SPAWN_TOTAL] == MAX_TOTAL_EXECUTIONS
+                    && s[E_DURABLE_TOTAL] == MAX_TOTAL_EXECUTIONS
+                    && s[E_COMPLETED] == 3
+                    && s[E_STAGE] == EST_APPROVED
+            },
+        ),
+        (
+            "round3_approve_build_retry_reuses_round3",
+            &[
+                "prog:Open(round=1)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:RequestChanges(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:Approve(B)",
+                "prog:Join(changes_requested)",
+                "prog:Open(round=2)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:RequestChanges(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:Approve(B)",
+                "prog:Join(changes_requested)",
+                "prog:Open(round=3)",
+                "prog:Reserve(A)",
+                "prog:Spawn(A)",
+                "prog:Approve(A)",
+                "prog:Reserve(B)",
+                "prog:Spawn(B)",
+                "prog:Approve(B)",
+                "prog:Join(approved)",
+                "env:BuildRetry(동일 승인 대상 회귀 재시도)",
+            ],
+            |s| {
+                s[E_ROUND] == 3
+                    && s[E_OPENED] == 3
+                    && s[E_COMPLETED] == 3
+                    && s[E_STAGE] == EST_APPROVED
+                    && s[E_DURABLE_TOTAL] == 6
+                    && s[E_SPAWN_TOTAL] == 6
+            },
+        ),
+    ];
+
+    let mut passed = 0usize;
+    for (name, labels, pred) in scenarios.iter() {
+        match replay_execution(labels) {
+            Ok(final_state) if pred(&final_state) => {
+                passed += 1;
+            }
+            Ok(final_state) => {
+                println!("    !! 도달 시나리오 {name} 조건 불일치: {final_state:?}");
+            }
+            Err(err) => {
+                println!("    !! 도달 시나리오 {name} 재생 실패: {err}");
+            }
+        }
+    }
+    println!("M18 도달 가능성 확인: {passed} / {}", scenarios.len());
+    passed == scenarios.len()
+}
+
+fn check_execution(
+    name: &str,
+    cfg: &ExecutionCfg,
+    must: &[&str],
+    never: &[&str],
+    show: bool,
+) -> bool {
+    let res = explore(
+        INIT_EXEC,
+        cfg,
+        show,
+        trans_execution,
+        sinks_execution,
+        None::<fn(&ExecutionState) -> &'static str>,
+        None::<fn(&ExecutionState) -> bool>,
+    );
+    let ok = report(name, &res, &F_EXEC, must.is_empty(), None, show);
+    verify_expected(&res, must, never) && ok
+}
+
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
@@ -1408,6 +2497,27 @@ fn main() -> ExitCode {
         &[],
         show,
     );
+
+    println!();
+    println!("== 모델 3: M18 로컬 리뷰어 실행 시도 예산 분리 (불변식 E1~E12, 변이 9개) ==");
+    ok &= check_execution(
+        "m18_design (3라운드, 리뷰어별 2회, 총 12회 상한)",
+        &ExecutionCfg::default(),
+        &[],
+        &[],
+        show,
+    );
+    ok &= check_execution_reachability();
+    let m18_muts = execution_mutations();
+    let mut m18_detected = 0usize;
+    for (cfg, name, must, never) in m18_muts {
+        let good = check_execution(name, &cfg, must, never, show);
+        if good {
+            m18_detected += 1;
+        }
+        ok &= good;
+    }
+    println!("M18 변이 검출: {m18_detected} / {}", m18_muts.len());
 
     println!(
         "결과: {}",
@@ -1629,5 +2739,176 @@ mod tests {
                 found(&fixed)
             );
         }
+    }
+
+    fn run_exec(cfg: &ExecutionCfg) -> ExploreResult<ExecutionState> {
+        explore(
+            INIT_EXEC,
+            cfg,
+            false,
+            trans_execution,
+            sinks_execution,
+            None::<fn(&ExecutionState) -> &'static str>,
+            None::<fn(&ExecutionState) -> bool>,
+        )
+    }
+
+    #[test]
+    fn m18_clean_execution_model_has_zero_counterexamples_and_reaches_all_scenarios() {
+        let res = run_exec(&ExecutionCfg::default());
+        assert!(
+            found(&res).is_empty(),
+            "M18 clean model must have 0 counterexamples, got {:?}",
+            found(&res)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[E_SPAWN_TOTAL] == MAX_TOTAL_EXECUTIONS
+                    && s[E_DURABLE_TOTAL] == MAX_TOTAL_EXECUTIONS)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[E_STAGE] == EST_CONV_HOLD && s[E_COMPLETED] == MAX_REVIEW_ROUNDS)
+        );
+        assert!(res.state_table.iter().any(|s| s[E_STAGE] == EST_INFRA_HOLD));
+        assert!(check_execution_reachability());
+    }
+
+    #[test]
+    fn m18_all_nine_inverse_mutations_fail_expected_invariants() {
+        let expected_viol: [(&str, &[&str]); 9] = [
+            ("m18_mut1_unlimited_retry", &["E2", "E8"]),
+            ("m18_mut2_failure_opens_round", &["E1", "E4"]),
+            ("m18_mut3_persist_after_spawn", &["E3", "E8"]),
+            ("m18_mut4_reset_budget_on_scope", &["E3", "E7"]),
+            ("m18_mut5_reuse_stale_approval", &["E5", "E7"]),
+            ("m18_mut6_drop_peer_changes", &["E6"]),
+            ("m18_mut7_exhausted_receipt", &["E8"]),
+            ("m18_mut8_infra_conv_hold", &["E8", "E9"]),
+            ("m18_mut9_recover_restores_attempt", &["E3"]),
+        ];
+        for (idx, (cfg, name, must, never)) in execution_mutations().into_iter().enumerate() {
+            let res = run_exec(&cfg);
+            let got = found_set(&res);
+            for prop in must {
+                assert!(
+                    got.contains(*prop),
+                    "{name}: expected {prop} counterexample, got {got:?}"
+                );
+            }
+            for prop in never {
+                assert!(
+                    !got.contains(*prop),
+                    "{name}: unexpected {prop} counterexample in {got:?}"
+                );
+            }
+            let (prefix, exact) = expected_viol[idx];
+            assert!(name.starts_with(prefix));
+            let viol_keys: BTreeSet<&str> = res.viol.keys().map(String::as_str).collect();
+            let want_keys: BTreeSet<&str> = exact.iter().copied().collect();
+            assert_eq!(
+                viol_keys, want_keys,
+                "{name}: expected exact viol set {want_keys:?}, got {viol_keys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn m18_exhausted_reviewer_blocks_peer_reservation_and_e8_catches_it() {
+        let exh: ExecutionState = [
+            EST_COLLECTING,
+            1,
+            0,
+            1,
+            0,
+            0,
+            2,
+            0,
+            ES_FAILED,
+            ES_EMPTY,
+            0,
+            -1,
+            0,
+            2,
+            2,
+            2,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let steps = trans_execution(&exh, &ExecutionCfg::default());
+        assert!(
+            !steps.iter().any(|st| st.label == "prog:Reserve(B)"),
+            "clean model must not reserve peer B after A is exhausted"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|st| st.label == "prog:InfraHold(infra_human_review_required)"),
+            "clean model must emit InfraHold when A is exhausted and B is empty"
+        );
+        let mut bad_peer_reserve = exh;
+        bad_peer_reserve[E_STAT_B] = ES_RESERVED;
+        bad_peer_reserve[E_ATT_B] = 1;
+        bad_peer_reserve[E_BIND_B] = 0;
+        bad_peer_reserve[E_DURABLE_TOTAL] = 3;
+        assert!(
+            execution_violations(&exh, &bad_peer_reserve)
+                .iter()
+                .any(|m| m.starts_with("E8 ")),
+            "reserving peer B after A is exhausted must violate E8"
+        );
+    }
+
+    #[test]
+    fn m18_build_retry_and_hold_exit_invariants_are_not_dead() {
+        let retry_res = run_exec(&ExecutionCfg {
+            build_retry_consumes_attempt: true,
+            ..ExecutionCfg::default()
+        });
+        assert!(
+            found_set(&retry_res).contains("E10"),
+            "BuildRetry consuming attempt must violate E10"
+        );
+        let held: ExecutionState = [
+            EST_INFRA_HOLD,
+            1,
+            0,
+            1,
+            0,
+            0,
+            2,
+            0,
+            ES_FAILED,
+            ES_EMPTY,
+            0,
+            -1,
+            0,
+            2,
+            2,
+            2,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut moved = held;
+        moved[E_STAGE] = EST_APPROVED;
+        assert!(
+            execution_violations(&held, &moved)
+                .iter()
+                .any(|m| m.starts_with("E11 ")),
+            "leaving infra hold must violate E11"
+        );
+        assert_eq!(sinks_execution(&INIT_EXEC), vec!["E12"]);
+        let mut collecting = held;
+        collecting[E_STAGE] = EST_COLLECTING;
+        assert_eq!(sinks_execution(&collecting), vec!["E12"]);
+        let mut conv = held;
+        conv[E_STAGE] = EST_CONV_HOLD;
+        assert!(sinks_execution(&conv).is_empty());
     }
 }

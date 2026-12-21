@@ -8,6 +8,17 @@ Based on Anthropic's ["How the Claude Code team does code review"](https://claud
 - **Never run round 4+.**
 - If **round 3** still has `BLOCKING` or `MAJOR` issues, **stop** requesting incremental patch loops. Instruct the author to **step back and reconsider the approach** and escalate to a human decision.
 
+### Local reviewer execution budget
+
+- Keep `MAX_REVIEW_ROUNDS = 3` and `MAX_FACTORY_FIX_ATTEMPTS = 2`. A completed review round requires valid responses from both reviewers.
+- Each reviewer may execute at most twice per round, including the initial execution. Two reviewers across three rounds permit at most 12 executions per PR.
+- Persist and sign each execution reservation before starting its process. A restart, interruption or target change never restores spent attempts.
+- Retry only a reviewer whose current response is missing or invalid. Preserve valid requests for changes and findings from the other reviewer.
+- A change to HEAD, merge base or manifest invalidates partial approvals. Keep the existing round and execution counts.
+- Any accepted `request_changes` before a target change remains unresolved for that round. Even if both reviewers approve the new target, the round resolves as `changes_requested` (or `human_review_required` in round 3).
+- Exhausted execution capacity requires `infra_human_review_required`. Three completed rounds without convergence require `human_review_required`. Stop automatic progress in either case.
+- These limits govern local verification. The `af` core contracts in §15.2 and §16.3.1 remain unchanged.
+
 ## 2. Diff-Only Re-Reviews (Round 2+)
 
 - After round 1, inspect **only the new commits/diff** since the last reviewed head to verify requested fixes and check for new regressions.

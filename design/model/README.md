@@ -6,7 +6,8 @@
 - `qa_output.txt`: `qa_lease_model`의 출력이다.
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
 - `custom_workflow_output.txt`: `custom_workflow_model`의 출력이다.
-- `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I9, 변이 9개)와 Q6 레거시 TS 공장 자동 재리뷰 전이 모델이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5).
+- `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I10, 변이 10개), Q6 레거시 TS 공장 자동 재리뷰 전이 모델, M18 로컬 리뷰어 실행 시도 예산 분리 모델(E1–E12, 변이 9개, 도달 가능성 9/9)이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5, #2341).
+- `review_gate_output.txt`: `review_gate_model`의 출력이다.
 - `src/bin/factory_loop_model.rs`: 다크 팩토리 루프 항목 상태 기계(I1–I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES, EVIDENCE, 변이 37개)다(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3).
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
 - `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 상태 기계(`F1`–`F8`, 구독 자동 전환 금지 `#2063`, 변이 12개)다(`SPEC/CONTRACTS.md` §26.7·§30.4, `ADR-0028`, `ADR-0035`, #322, #668, #2063).
@@ -126,7 +127,7 @@ diff /tmp/gates.txt design/model/gates_output.txt && echo SAME
 | 10 | **이전 감독자와 같은 이름의 잎에 붙은 새 워커** | 12 | I7 C | 1 / 1 (겹침 2) |
 | 11 | **범위 안의 호출자와 다음 run 의 pin 입력** (`DC-1a` 동사 게이트 / M7 `DC-1b`·`G7` 직접 쓰기 전제) | 15 | N1 N1a N2 C | 5 / 5 (겹침 1) |
 
-일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(일곱 바이너리를 합쳐 193개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 17 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 37 + `delegation_model` 23). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
+일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(일곱 바이너리를 합쳐 203개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 17 + `custom_workflow_model` 15 + `review_gate_model` 19(I1–I10 10 + M18 9) + `factory_loop_model` 37 + `delegation_model` 23). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
 
 ## QA 임대 모델 (`src/bin/qa_lease_model.rs`, #135)
 
@@ -168,17 +169,20 @@ diff /tmp/cw.txt design/model/custom_workflow_output.txt && echo SAME
 
 ## 리뷰 게이트 모델 (`src/bin/review_gate_model.rs`)
 
-Rust 코드 리뷰 게이트의 라운드 상한·head 고정·반려 한도·커버리지·사람 자리·회로 차단기·지적 닫힘 규칙(I1–I9)과 레거시 TS 공장의 자동 재리뷰 전이(Q6)를 검증한다(`SPEC/notes/review-gate-rust-fable52.md` §4.4–§4.7, §6.5, 부록 C).
+Rust 코드 리뷰 게이트의 라운드 상한·head 고정·반려 한도·커버리지·사람 자리·회로 차단기·지적 닫힘·교차 프로바이더 규칙(I1–I10), 레거시 TS 공장의 자동 재리뷰 전이(Q6), M18 로컬 리뷰어 실행 시도 예산 분리 모델(E1–E12)을 검증한다(`SPEC/notes/review-gate-rust-fable52.md` §4.4–§4.7, §6.5, 부록 C, #2341).
+
+M18은 로컬 검증기의 리뷰 라운드와 검토자별 실행 시도를 분리한다. 리뷰는 최대 3라운드다. 각 라운드에서 검토자 2명이 각각 최대 2회 실행할 수 있다. 전체 실행 상한은 12회다. 실행 전에 서명 이력에 시도를 기록한다. 재시작과 검토 대상 변경은 사용한 예산을 복원하지 않는다. 한쪽의 수정 요청은 다른 쪽의 실행 실패로 사라지지 않는다. 실행 한도 소진과 세 번째 검토의 미수렴은 서로 다른 사람 검토 사유로 구분한다.
 
 ```sh
-cargo run --release --manifest-path design/model/Cargo.toml --bin review_gate_model
-cargo test --manifest-path design/model/Cargo.toml --bin review_gate_model
+cargo run --release --manifest-path design/model/Cargo.toml --bin review_gate_model | diff -u - design/model/review_gate_output.txt && echo SAME
+cargo test --release --manifest-path design/model/Cargo.toml --bin review_gate_model
 ```
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 1 | Rust 리뷰 게이트(라운드·반려·head·커버리지·위험 단계·사람 자리·차단기·지적 닫힘) | 4,890 | 17,803 | I1 I2 I3 I4 I5 I6 I7 I8 I9 (반례 0, 순환 0) | 9 / 9 |
+| 1 | Rust 리뷰 게이트(라운드·반려·head·커버리지·위험 단계·사람 자리·차단기·지적 닫힘·교차 프로바이더) | 4,890 | 21,751 | I1 I2 I3 I4 I5 I6 I7 I8 I9 I10 (반례 0, 순환 0) | 10 / 10 |
 | 2 | Q6 레거시 TS 자동 재리뷰 전이(`rereview.ts`/`owned.ts`/`failures.ts`, CI green 전제; `recover`/`recheck`/`restart` 제외) | 14 | 17 | I1 | TS 현행 반례 확인, Q6(가) 반례 0 |
+| 3 | M18 로컬 리뷰어 실행 시도 예산 분리(3라운드·리뷰어별 2회·전체 12회·실행 전 예약 영속·재시작·대상 변경·부분 응답·사람 검토 사유 분리) | 502,359 | 1,067,276 | E1–E12 (반례 0, 순환 0, 도달 가능성 9/9) | 9 / 9 |
 
 ## 공장 루프 모델 (`src/bin/factory_loop_model.rs`, `df-h2h3`)
 
@@ -453,7 +457,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `gates_model` | `a209a7c74` | #2017 `boot_hold.rs`의 차단 시작 경로 목록에 `/personal-connections/host/schedules/run`을 추가했다. 부팅 보류 차단 불변식은 유지한다. |
 | `qa_lease_model` | `bfa3a9b51` | #1435 만료 경계의 원자적 회복과 취소 예외를 기존 Q6에 대조 |
 | `custom_workflow_model` | `ec4316cf0` | 동기화됨 |
-| `review_gate_model` | `bfa3a9b51` | 검토 시험만 변경. 상태 전이 유지 |
+| `review_gate_model` | `bfa3a9b51` | #2341 M18 로컬 리뷰어 실행 시도 예산 분리 모델 추가(`coverage.tsv:6`은 신규 `drift` 방지를 위해 기존 `bfa3a9b51` 게이트 범위 유지; `#2342`/`#2343` 병합 시 신규 파일·심볼 추가와 `sync_commit` 상향 예정. `review_gate_output.txt`: M18 502,359상태·1,067,276전이·반례 0·도달 가능성 9/9·변이 9/9, 게이트 4,890상태·21,751전이·I1–I10·변이 10/10, 슬롯 변이 9/9) |
 | `factory_loop_model` | `9241c59e9` | #1702 `loop_task.rs`의 검증 경로 존재 판정을 `matches!`로 바꿨다. `NotFound`만 비활성인 판정은 같다. CI 전이와 중단 순서는 유지한다. |
 | `failover_model` | `a209a7c74` | #2063 구독 자동 전환 금지(`ban_subscription_auto_failover`)를 모델·출력·서버에 반영했다(317상태·594전이·변이 12/12). #2063 이후 커버 파일 변경 없음. |
 | `resume_reseed_model` | `a209a7c74` | #1781·#1786 무상태 `visual_decision` 턴의 비재개·`through_seq` 결합 재시드 경로를 모델 2(81상태·117전이·변이 5/5)로 추가해 대조했고, #1827·#1951·#1953·#1956·#1958·#2035·#2072·#2107 변경이 모델 1(`V1`–`V7`)을 유지함을 확인했다. |
