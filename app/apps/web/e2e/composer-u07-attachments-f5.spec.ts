@@ -1,10 +1,23 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Locator, test } from "@playwright/test";
+import { enPages } from "../src/lib/i18n/messages/en-pages";
+import { koPages } from "../src/lib/i18n/messages/ko-pages";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
 const SCOPED_DRAFT_KEY = "agentflow.session-drafts";
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const exactLocalizedPattern = (...labels: string[]) =>
+  new RegExp(`^(?:${labels.map(escapeRegExp).join("|")})$`);
+const ATTACH_FILE_NAME = exactLocalizedPattern(
+  enPages["composer.attachAria"],
+  koPages["composer.attachAria"],
+);
+const INPUT_TOOLS_NAME = exactLocalizedPattern(
+  enPages["composer.inputTools"],
+  koPages["composer.inputTools"],
+);
 
 test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, and F5 recovery", () => {
   test.setTimeout(120_000);
@@ -43,13 +56,51 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
 
     const headers = { authorization: `Bearer ${server.token}` };
     const textarea = page.locator("fieldset textarea").first();
-    const mention = async (file: string, suffix: string) => {
-      await textarea.click();
+    const newSessionSurface = (projectId: string) =>
+      page.locator(`main [data-testid="new-session"][data-project-id="${projectId}"]`);
+    const activeSessionSurface = () => page.locator('main [data-composer-surface="session"]');
+    const attachInComposer = async (surface: Locator, filePath: string, fileName: string) => {
+      await expect(surface).toBeVisible();
+      const composer = surface.locator("fieldset.message-box");
+      await expect(composer).toHaveCount(1);
+      await expect(composer).toBeVisible();
+      await expect(composer).toBeEnabled();
+      const composerTextarea = composer.locator("textarea");
+      await expect(composerTextarea).toBeEnabled();
+      const attachTrigger = composer.locator("button.message-attach");
+      await expect(attachTrigger).toHaveCount(1);
+      await expect(attachTrigger).toBeVisible();
+      await expect(attachTrigger).toBeEnabled();
+      if ((await attachTrigger.getAttribute("aria-haspopup")) === "menu") {
+        await expect(attachTrigger).toHaveAccessibleName(INPUT_TOOLS_NAME);
+        await attachTrigger.click();
+        const menuItem = page.getByRole("menuitem", { name: ATTACH_FILE_NAME });
+        await expect(menuItem).toBeVisible();
+        await expect(menuItem).toBeEnabled();
+        await expect(menuItem).toHaveAccessibleName(ATTACH_FILE_NAME);
+        const [chooser] = await Promise.all([
+          page.waitForEvent("filechooser", { timeout: 5_000 }),
+          menuItem.click(),
+        ]);
+        await chooser.setFiles(filePath);
+      } else {
+        await expect(attachTrigger).toHaveAccessibleName(ATTACH_FILE_NAME);
+        const [chooser] = await Promise.all([
+          page.waitForEvent("filechooser", { timeout: 5_000 }),
+          attachTrigger.click(),
+        ]);
+        await chooser.setFiles(filePath);
+      }
+      await expect(composer.locator(".composer-files")).toContainText(fileName);
+      return { composer, textarea: composerTextarea };
+    };
+    const mention = async (targetTextarea: Locator, file: string, suffix: string) => {
+      await targetTextarea.click();
       await page.keyboard.type("@");
       await page.getByRole("listbox").getByRole("option").filter({ hasText: file }).first().click();
-      await expect(textarea).toHaveValue(`@${file} `);
+      await expect(targetTextarea).toHaveValue(`@${file} `);
       await page.keyboard.type(suffix, { delay: 0 });
-      await expect(textarea).toHaveValue(`@${file} ${suffix}`);
+      await expect(targetTextarea).toHaveValue(`@${file} ${suffix}`);
     };
     const persistedInputs = async (sessionId: string) => {
       const detail = await page.request.get(`${server.url}/api/sessions/${sessionId}`, { headers });
@@ -112,12 +163,6 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
 
     const newSuffix = "U07 new conversation F5 recovery";
     const newDraftText = `@README.md ${newSuffix}`;
-    await page.goto(`${server.url}/projects/${projectA.id}/new`);
-    await page.waitForLoadState("networkidle");
-    await page.locator('input[type="file"]').first().setInputFiles(newAttachPath);
-    await mention("README.md", newSuffix);
-    await expect(page.locator("main")).toContainText("u07-new-session.txt");
-
     let createSessionPosts = 0;
     const onCreateReq = (req: { method(): string; url(): string }) => {
       if (req.method() === "POST" && new URL(req.url()).pathname === "/api/sessions") {
@@ -125,6 +170,20 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       }
     };
     page.on("request", onCreateReq);
+    await page.goto(`${server.url}/projects/${projectA.id}/new`);
+    await page.waitForLoadState("networkidle");
+    const newComposer = await attachInComposer(
+      newSessionSurface(projectA.id),
+      newAttachPath,
+      "u07-new-session.txt",
+    );
+    await mention(newComposer.textarea, "README.md", newSuffix);
+    await expect(newComposer.composer.locator(".composer-files")).toContainText(
+      "u07-new-session.txt",
+    );
+    await expect(page.locator("main")).toContainText("u07-new-session.txt");
+    expect(createSessionPosts).toBe(0);
+
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.locator("main")).toContainText("u07-new-session.txt");
     await expect(textarea).toHaveValue(newDraftText);
@@ -144,9 +203,30 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
 
     const sessionSuffix = "U07 existing session goBack & F5";
     const sessionDraftText = `@package.json ${sessionSuffix}`;
-    await page.locator('input[type="file"]').first().setInputFiles(sessionAttachPath);
-    await mention("package.json", sessionSuffix);
+    let sendMsgPosts = 0;
+    const onMsgReq = (req: { method(): string; url(): string }) => {
+      const pathname = new URL(req.url()).pathname;
+      if (
+        req.method() === "POST" &&
+        (pathname === `/api/sessions/${sessionId}/messages` ||
+          pathname === `/api/orchestration/projects/${projectA.id}/pm/messages`)
+      ) {
+        sendMsgPosts += 1;
+      }
+    };
+    page.on("request", onMsgReq);
+    await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+    const sessionComposer = await attachInComposer(
+      activeSessionSurface(),
+      sessionAttachPath,
+      "u07-existing-session.txt",
+    );
+    await mention(sessionComposer.textarea, "package.json", sessionSuffix);
+    await expect(sessionComposer.composer.locator(".composer-files")).toContainText(
+      "u07-existing-session.txt",
+    );
     await expect(page.locator("main")).toContainText("u07-existing-session.txt");
+    expect(sendMsgPosts).toBe(0);
 
     await page.goto(`${server.url}/inbox`);
     await expect(page).toHaveURL(/\/inbox$/);
@@ -162,18 +242,6 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     await expect(secondTab.locator("main")).not.toContainText("u07-existing-session.txt");
     await secondTab.close();
 
-    let sendMsgPosts = 0;
-    const onMsgReq = (req: { method(): string; url(): string }) => {
-      const pathname = new URL(req.url()).pathname;
-      if (
-        req.method() === "POST" &&
-        (pathname === `/api/sessions/${sessionId}/messages` ||
-          pathname === `/api/orchestration/projects/${projectA.id}/pm/messages`)
-      ) {
-        sendMsgPosts += 1;
-      }
-    };
-    page.on("request", onMsgReq);
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.locator("main")).toContainText("u07-existing-session.txt");
     await expect(textarea).toHaveValue(sessionDraftText);
@@ -203,11 +271,27 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     page.off("request", onMsgReq);
     expect(sendMsgPosts).toBe(1);
 
+    let pre401Posts = 0;
+    const onPre401Req = (req: { method(): string; url(): string }) => {
+      if (req.method() === "POST" && new URL(req.url()).pathname === "/api/sessions") {
+        pre401Posts += 1;
+      }
+    };
+    page.on("request", onPre401Req);
     await page.goto(`${server.url}/projects/${projectB.id}/new`);
     await page.waitForLoadState("networkidle");
-    await page.locator('input[type="file"]').first().setInputFiles(newAttachPath);
-    await page.locator("fieldset textarea").first().fill("@README.md before 401 purge");
+    const pre401Composer = await attachInComposer(
+      newSessionSurface(projectB.id),
+      newAttachPath,
+      "u07-new-session.txt",
+    );
+    await pre401Composer.textarea.fill("@README.md before 401 purge");
+    await expect(pre401Composer.composer.locator(".composer-files")).toContainText(
+      "u07-new-session.txt",
+    );
     await expect(page.locator("main")).toContainText("u07-new-session.txt");
+    page.off("request", onPre401Req);
+    expect(pre401Posts).toBe(0);
     const pre401Snapshot = await page.evaluate((k) => {
       const raw = sessionStorage.getItem(k);
       return {
@@ -316,10 +400,6 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     await expect(page.locator("fieldset textarea").first()).toHaveValue("");
 
     const manualRetryText = "@README.md U08 manual retry after re-auth";
-    await page.locator('input[type="file"]').first().setInputFiles(newAttachPath);
-    await page.locator("fieldset textarea").first().fill(manualRetryText);
-    await expect(page.locator("main")).toContainText("u07-new-session.txt");
-
     let manualRetryPosts = 0;
     const onManualRetryPost = (req: { method(): string; url(): string }) => {
       if (req.method() === "POST" && new URL(req.url()).pathname === "/api/sessions") {
@@ -327,7 +407,19 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       }
     };
     page.on("request", onManualRetryPost);
-    await page.locator("fieldset textarea").first().focus();
+    const retryComposer = await attachInComposer(
+      newSessionSurface(projectB.id),
+      newAttachPath,
+      "u07-new-session.txt",
+    );
+    await retryComposer.textarea.fill(manualRetryText);
+    await expect(retryComposer.composer.locator(".composer-files")).toContainText(
+      "u07-new-session.txt",
+    );
+    await expect(page.locator("main")).toContainText("u07-new-session.txt");
+    expect(manualRetryPosts).toBe(0);
+
+    await retryComposer.textarea.focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("Enter");
     await page.waitForURL(/\/sessions\/[^/?#]+/, { timeout: 20_000 });
@@ -354,15 +446,6 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       };
     }, SCOPED_DRAFT_KEY);
 
-    const quotaText = "@README.md quota overflow safe send";
-    await page.locator('input[type="file"]').first().setInputFiles(quotaAttachPath);
-    await page.locator("fieldset textarea").first().fill(quotaText);
-    const warning = page.getByTestId("composer-draft-storage-warning");
-    await expect(warning).toBeVisible();
-    await expect(warning).toHaveAttribute("data-warning-kind", "quota_exceeded");
-    await expect(page.locator("main")).toContainText("u07-quota-guard.txt");
-    await expect(page.locator("fieldset textarea").first()).toHaveValue(quotaText);
-
     let quotaCreatePosts = 0;
     const onQuotaCreate = (req: { method(): string; url(): string }) => {
       if (req.method() === "POST" && new URL(req.url()).pathname === "/api/sessions") {
@@ -370,7 +453,24 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       }
     };
     page.on("request", onQuotaCreate);
-    await page.locator("fieldset textarea").first().focus();
+    const quotaText = "@README.md quota overflow safe send";
+    const quotaComposer = await attachInComposer(
+      newSessionSurface(projectB.id),
+      quotaAttachPath,
+      "u07-quota-guard.txt",
+    );
+    await quotaComposer.textarea.fill(quotaText);
+    const warning = page.getByTestId("composer-draft-storage-warning");
+    await expect(warning).toBeVisible();
+    await expect(warning).toHaveAttribute("data-warning-kind", "quota_exceeded");
+    await expect(quotaComposer.composer.locator(".composer-files")).toContainText(
+      "u07-quota-guard.txt",
+    );
+    await expect(page.locator("main")).toContainText("u07-quota-guard.txt");
+    await expect(page.locator("fieldset textarea").first()).toHaveValue(quotaText);
+    expect(quotaCreatePosts).toBe(0);
+
+    await quotaComposer.textarea.focus();
     await page.keyboard.press("Enter");
     await page.waitForURL(/\/sessions\/[^/?#]+/, { timeout: 20_000 });
     await page.waitForLoadState("networkidle");

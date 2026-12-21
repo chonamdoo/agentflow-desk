@@ -1,5 +1,9 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Locator, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
+
+function disclosurePanel(button: Locator) {
+  return button.locator("xpath=following-sibling::div[1]");
+}
 
 function readings(expired = false) {
   const observedAt = new Date().toISOString();
@@ -16,6 +20,7 @@ function readings(expired = false) {
     observedAt,
     resetsAt,
     windowId: "5h",
+    validity: "fresh",
   });
   const period = (accountId: string, usedPercent: number | null, windowId = "5h") => ({
     provider: "codex",
@@ -31,13 +36,34 @@ function readings(expired = false) {
   });
   return {
     warnPercent: 85,
-    billing: { codex: "subscription", claude: "subscription" },
+    billing: { codex: "subscription", claude: "subscription", agy: "subscription" },
     summary: {
       refreshAfterSeconds: 60,
       entries: [
-        { ...entry("codex", "first", "개인 계정"), resetsAt: firstReset },
-        entry("codex", "second", "업무 계정"),
-        { ...entry("claude", "outside", "다른 서비스"), state: "unknown" },
+        { ...entry("codex", "first", "개인 계정"), remainingPercent: 75, resetsAt: firstReset },
+        { ...entry("codex", "second", "업무 계정"), remainingPercent: 12 },
+        {
+          ...entry("claude", "outside", "다른 서비스"),
+          state: "unknown",
+          resetsAt: null,
+          windowId: null,
+          validity: "unavailable",
+        },
+        {
+          provider: "agy",
+          accountId: "host:agy",
+          accountLabel: null,
+          displayName: "Antigravity (agy)",
+          source: "host",
+          state: "manual_only",
+          remainingPercent: null,
+          observedAt,
+          resetsAt: null,
+          windowId: null,
+          validity: "unavailable",
+          unavailableReason: "manual_only",
+          manualRefreshAllowed: true,
+        },
       ],
     },
     windows: [
@@ -92,8 +118,12 @@ test("settings expand remaining limits by service and account without changing r
     await rail.getByTestId("settings-nav-usage").click();
     await expect(page).toHaveURL(`${server.url}/settings/usage`);
     const body = page.getByTestId("settings-usage");
-    await expect(body.getByRole("button", { name: "격리 계정" })).toBeVisible();
-    await expect(body).toContainText("한도 정보 미제공");
+    const isolatedAccount = body.getByRole("button", { name: "격리 계정", exact: true });
+    await expect(isolatedAccount).toBeVisible();
+    await expect(isolatedAccount).toHaveAttribute("aria-expanded", "true");
+    const isolatedPanel = disclosurePanel(isolatedAccount);
+    await expect(isolatedPanel).toContainText("한도 미확인");
+    await expect(isolatedPanel).not.toContainText("한도 정보 미제공");
     await expect(body.getByRole("progressbar")).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("server-unknown.png") });
     let expired = false;
@@ -118,7 +148,7 @@ test("settings expand remaining limits by service and account without changing r
         await expect(page.locator("html")).toHaveClass(
           theme === "dark" ? /\bdark\b/ : /^(?!.*\bdark\b)/,
         );
-        const service = body.getByRole("button", { name: /codex/i });
+        const service = body.getByRole("button", { name: "Codex 계정 2개", exact: true });
         await expect(service).toHaveAttribute("aria-expanded", "true");
         const before = calls;
         const meters = body.getByRole("progressbar");
@@ -143,16 +173,48 @@ test("settings expand remaining limits by service and account without changing r
         await expect(meters).toHaveCount(0);
         await service.press("Space");
         await expect(meters).toHaveCount(2);
-        await body.getByRole("button", { name: "개인 계정" }).click();
-        await body.getByRole("button", { name: "업무 계정" }).click();
+        const codexPanel = disclosurePanel(service);
+        const firstAccount = codexPanel.getByRole("button", { name: "개인 계정", exact: true });
+        const secondAccount = codexPanel.getByRole("button", { name: "업무 계정", exact: true });
+        const secondPanel = disclosurePanel(secondAccount);
+        await firstAccount.click();
+        await secondAccount.click();
         await expect(meters).toHaveCount(1);
         await expect(meters.first()).toHaveAttribute("aria-valuenow", "12");
         await expect(
-          body.getByText("한도 정보 미제공", { exact: true }).filter({ visible: true }),
+          secondPanel.getByText("한도 정보 미제공", { exact: true }).filter({ visible: true }),
         ).toBeVisible();
-        await expect(body.getByText("초기화 시각 미제공", { exact: true })).toBeVisible();
-        await body.getByRole("button", { name: /claude/i }).click();
-        await expect(body.getByRole("button", { name: "다른 서비스" })).toBeVisible();
+        await expect(secondPanel.getByText("초기화 시각 미제공", { exact: true })).toBeVisible();
+        await expect(secondPanel).not.toContainText("한도 미확인");
+        const claudeService = body.getByRole("button", { name: "Claude 계정 1개", exact: true });
+        await claudeService.click();
+        const claudePanel = disclosurePanel(claudeService);
+        const claudeAccount = claudePanel.getByRole("button", {
+          name: "다른 서비스",
+          exact: true,
+        });
+        await expect(claudeAccount).toBeVisible();
+        const claudeAccountPanel = disclosurePanel(claudeAccount);
+        await expect(claudeAccountPanel).toContainText("한도 미확인");
+        await expect(claudeAccountPanel).not.toContainText("한도 정보 미제공");
+        await expect(claudeAccountPanel.getByRole("progressbar")).toHaveCount(0);
+        await expect(
+          body.getByRole("button", {
+            name: "Antigravity (agy) 기본 연결 한도 새로고침",
+            exact: true,
+          }),
+        ).toBeVisible();
+        const agyService = body.getByRole("button", {
+          name: "Antigravity (agy) 계정 1개",
+          exact: true,
+        });
+        await agyService.click();
+        const agyPanel = disclosurePanel(agyService);
+        const agyAccount = agyPanel.getByRole("button", { name: "기본 연결", exact: true });
+        await expect(agyAccount).toBeVisible();
+        const agyAccountPanel = disclosurePanel(agyAccount);
+        await expect(agyAccountPanel).toContainText("수동 새로고침 필요");
+        await expect(agyAccountPanel.getByRole("progressbar")).toHaveCount(0);
         await expect(meters).toHaveCount(1);
         expect(calls).toBe(before);
       }
@@ -197,10 +259,9 @@ test("settings expand remaining limits by service and account without changing r
     await page.goto(`${server.url}/sessions/${sessionId}`);
     await page.getByTestId("sidebar-settings-link").click();
     await rail.getByTestId("settings-nav-usage").click();
-    await expect(body.getByRole("button", { name: /업무 계정.*대화 중/ })).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
+    await expect(
+      body.getByRole("button", { name: "업무 계정 대화 중", exact: true }),
+    ).toHaveAttribute("aria-expanded", "true");
     await expect(body.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "12");
     await page.screenshot({ path: info.outputPath("session-account.png") });
     failure = true;

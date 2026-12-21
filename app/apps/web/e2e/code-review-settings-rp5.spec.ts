@@ -15,8 +15,29 @@ function writeKitJson(repoPath: string, capabilities: string[], pinned: string[]
   );
 }
 
-function writeFakeProviderClis(binDir: string): string {
+function writeFakeProviderClis(binDir: string): { claudePath: string; codexPath: string } {
   mkdirSync(binDir, { recursive: true });
+  const claudeDiscoveryResponse = JSON.stringify({
+    type: "control_response",
+    response: {
+      subtype: "success",
+      request_id: "req_1",
+      response: {
+        models: [
+          {
+            value: "claude-opus-4-6",
+            displayName: "Claude Opus 4.6",
+            supportedEffortLevels: ["low", "medium", "high"],
+          },
+          {
+            value: "claude-sonnet-4-6",
+            displayName: "Claude Sonnet 4.6",
+            supportedEffortLevels: ["low", "medium", "high"],
+          },
+        ],
+      },
+    },
+  });
   const claudePath = join(binDir, "claude");
   writeFileSync(
     claudePath,
@@ -30,32 +51,103 @@ function writeFakeProviderClis(binDir: string): string {
       `  echo '{"loggedIn":true,"authMethod":"oauth","email":"rp5-stub@example.invalid"}'`,
       "  exit 0",
       "fi",
+      "read -r _line || true",
+      `printf '%s\\n' '${claudeDiscoveryResponse}'`,
       "exit 0",
       "",
     ].join("\n"),
     { mode: 0o755 },
   );
 
-  const codexPath = join(binDir, "codex");
+  const codexModels = [
+    {
+      model: "gpt-5.4",
+      displayName: "GPT-5.4",
+      isDefault: true,
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "low" },
+        { reasoningEffort: "medium" },
+        { reasoningEffort: "high" },
+      ],
+    },
+  ];
+  const codexScriptPath = join(binDir, "codex.mjs");
   writeFileSync(
-    codexPath,
+    codexScriptPath,
     [
-      "#!/bin/sh",
-      'if [ "$1" = "--version" ]; then',
-      "  echo 'codex-cli 0.160.0'",
-      "  exit 0",
-      "fi",
-      'if [ "$1" = "login" ] && [ "$2" = "status" ]; then',
-      "  echo 'Logged in using ChatGPT'",
-      "  exit 0",
-      "fi",
-      "exit 0",
+      'import { createInterface } from "node:readline";',
+      "const args = process.argv.slice(2);",
+      'if (args[0] === "--version") {',
+      '  console.log("codex-cli 0.160.0");',
+      "  process.exit(0);",
+      "}",
+      'if (args[0] === "login" && args[1] === "status") {',
+      '  console.log("Logged in using ChatGPT");',
+      "  process.exit(0);",
+      "}",
+      'if (args[0] !== "app-server") {',
+      "  process.exit(0);",
+      "}",
+      `const models = ${JSON.stringify(codexModels)};`,
+      "const out = (value) => console.log(JSON.stringify(value));",
+      "for await (const rawLine of createInterface({ input: process.stdin })) {",
+      "  const line = rawLine.trim();",
+      "  if (!line) continue;",
+      "  let msg;",
+      "  try {",
+      "    msg = JSON.parse(line);",
+      "  } catch {",
+      "    continue;",
+      "  }",
+      '  if (!msg || typeof msg !== "object" || Array.isArray(msg)) continue;',
+      '  const method = typeof msg.method === "string" ? msg.method : "";',
+      "  const id = msg.id;",
+      '  const hasId = (typeof id === "number" && Number.isFinite(id)) || typeof id === "string";',
+      '  if (!hasId || method === "initialized" || method.startsWith("notifications/")) continue;',
+      '  if (method === "initialize") {',
+      "    out({ id, result: {} });",
+      '  } else if (method === "account/read") {',
+      '    out({ id, result: { account: { type: "chatgpt", planType: "plus" } } });',
+      '  } else if (method === "model/list") {',
+      "    out({ id, result: { data: models } });",
+      "    break;",
+      "  } else if (method) {",
+      "    out({ id, result: {} });",
+      "  }",
+      "}",
       "",
     ].join("\n"),
-    { mode: 0o755 },
+    "utf8",
   );
+  const codexPath = join(binDir, "codex");
+  const codexCmd = [process.execPath, codexScriptPath]
+    .map((arg) => `'${arg.replaceAll("'", "'\\''")}'`)
+    .join(" ");
+  writeFileSync(codexPath, `#!/bin/sh\nexec ${codexCmd} "$@"\n`, { mode: 0o755 });
 
-  return claudePath;
+  return { claudePath, codexPath };
+}
+
+function isolatedReviewProviderEnv(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const fakeBin = join(base, "fake-bin");
+  const { claudePath, codexPath } = writeFakeProviderClis(fakeBin);
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === "path" || key === "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY") {
+      continue;
+    }
+    out[key] = value;
+  }
+  return {
+    ...out,
+    PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
+    AFDESK_ISOLATED_BIN_DIR: fakeBin,
+    AFDESK_TEST_PROVIDER_BIN: claudePath,
+    AFDESK_TEST_DISCOVERY_BIN_CLAUDE: claudePath,
+    AFDESK_TEST_DISCOVERY_BIN_CODEX: codexPath,
+    AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent"),
+  };
 }
 
 function makeSecondRepo(parentDir: string, name: string): string {
@@ -81,20 +173,7 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
   }) => {
     const server = await startE2eServer({
       pinPath: true,
-      env: (base, env) => {
-        const fakeBin = join(base, "fake-bin");
-        const claudeBin = writeFakeProviderClis(fakeBin);
-        const out: NodeJS.ProcessEnv = {};
-        for (const [key, value] of Object.entries(env)) {
-          if (key.toLowerCase() !== "path") out[key] = value;
-        }
-        return {
-          ...out,
-          PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
-          AFDESK_ISOLATED_BIN_DIR: fakeBin,
-          AFDESK_TEST_PROVIDER_BIN: claudeBin,
-        };
-      },
+      env: isolatedReviewProviderEnv,
     });
     const reviewRequests: string[] = [];
     page.on("request", (req) => {
@@ -133,20 +212,7 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
   }) => {
     const server = await startE2eServer({
       pinPath: true,
-      env: (base, env) => {
-        const fakeBin = join(base, "fake-bin");
-        const claudeBin = writeFakeProviderClis(fakeBin);
-        const out: NodeJS.ProcessEnv = {};
-        for (const [key, value] of Object.entries(env)) {
-          if (key.toLowerCase() !== "path") out[key] = value;
-        }
-        return {
-          ...out,
-          PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
-          AFDESK_ISOLATED_BIN_DIR: fakeBin,
-          AFDESK_TEST_PROVIDER_BIN: claudeBin,
-        };
-      },
+      env: isolatedReviewProviderEnv,
     });
     const outDir = process.env.RP5_E2E_OUT_DIR;
     let proxy: LoopbackProxy | undefined;

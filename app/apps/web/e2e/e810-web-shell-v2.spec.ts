@@ -233,6 +233,12 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
   });
 });
 
+async function expectNoShortcutButtons(box: Locator): Promise<void> {
+  await expect(box.locator(".message-shortcuts")).toHaveCount(0);
+  await expect(box.getByRole("button", { name: /^@(\s|$)/ })).toHaveCount(0);
+  await expect(box.getByRole("button", { name: /^\/(\s|$)/ })).toHaveCount(0);
+}
+
 const touchTest = test.extend({ hasTouch: true });
 
 touchTest(
@@ -265,6 +271,7 @@ touchTest(
     });
     await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
     await expect(submit).toBeEnabled();
+    await expectNoShortcutButtons(box);
     await input.focus();
     await input.press("End");
     await input.press("Space");
@@ -275,9 +282,11 @@ touchTest(
       if (shortcut === "/") await input.press("Home");
       for (let attempt = 0; attempt < 2; attempt++) {
         await input.pressSequentially(shortcut);
+        await expect(input).toBeFocused();
         await expect(input).toHaveAttribute("aria-expanded", "true");
         await expect(input).toHaveValue(expected);
         await input.press("Escape");
+        await expect(input).toBeFocused();
         await expect(input).toHaveAttribute("aria-expanded", "false");
         if (attempt === 0) await input.press("Backspace");
       }
@@ -288,18 +297,10 @@ touchTest(
     const strip = await requireBox(footer, "workspace");
     expect(strip.y).toBeCloseTo(outer.y + outer.height, 1);
     expect(strip.width).toBeCloseTo(outer.width, 1);
-    for (const name of [/^@ /, /^\/ /]) {
-      const invoke = box.getByRole("button", { name });
-      for (let i = 0; i < 2; i++) {
-        await invoke.click();
-        await expect(input).toBeFocused();
-        await expect(input).toHaveAttribute("aria-expanded", "true");
-        await expect(input).toHaveValue("/초안 그대로 @");
-        await input.press("Escape");
-      }
-    }
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect(input).toBeFocused();
     await expect(input).toHaveValue("/초안 그대로 @");
+    await expectNoShortcutButtons(box);
     await expect(submit).toHaveCSS("width", "44px");
     await expect(submit).toHaveCSS("height", "44px");
     for (const width of [360, 390]) {
