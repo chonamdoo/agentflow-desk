@@ -2601,6 +2601,7 @@ impl DeskDb {
     }
 
     /// Creates an `action_proposal` owner card directly on a room and returns its serialized JSON.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_p4_room_action_proposal_card(
         &self,
         room_id: &str,
@@ -3389,6 +3390,7 @@ impl DeskDb {
     }
 
     /// Appends a message to a room with `turn_seq` CAS check, `sendMode` interruption handling, follow-up round reactivation, and optional handoff routing.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn send_p4_room_message(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
         self.send_p4_room_message_inner(room_id, body, None, None, None, None)
     }

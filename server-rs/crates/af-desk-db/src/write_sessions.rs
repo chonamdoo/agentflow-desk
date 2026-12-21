@@ -2316,6 +2316,7 @@ pub(crate) fn has_open_pull_request(raw: Option<&str>) -> bool {
         })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn mark_session_worktree_removed_on_conn(
     tx: &Connection,
     session_id: &str,
@@ -2963,6 +2964,7 @@ impl DeskDb {
     }
 
     /// Marks a session's linked worktree as removed on disk.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mark_session_worktree_removed(&self, id: &str) -> Result<SessionRecord, DbError> {
         let now = now_iso();
         self.with_write_tx(|tx| mark_session_worktree_removed_on_conn(tx, id, &now))
@@ -3976,6 +3978,7 @@ impl DeskDb {
     }
 
     /// Returns the oldest `'queued'` turn `(thread_id, turn_id, prompt_text)` for `session_id`, if any.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn next_queued_session_turn(
         &self,
         session_id: &str,
@@ -4103,6 +4106,7 @@ impl DeskDb {
     }
 
     /// Persists an `assistant_message` item, marks the turn `'completed'`, saves `resume_token`, and returns the session to `'idle'`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn complete_session_turn(
         &self,
         session_id: &str,
@@ -4767,6 +4771,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn clear_session_account_reseed(&self, session_id: &str) -> Result<(), DbError> {
         let key = format!("session_account_reseed:{session_id}");
         self.with_conn(|conn| {

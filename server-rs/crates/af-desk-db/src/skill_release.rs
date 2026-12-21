@@ -72,11 +72,13 @@ pub fn lookup_reserved_host_tool(tool_name: &str) -> Option<ReservedHostTool> {
 }
 
 /// Returns true for host-only capabilities that must never surface as MCP tool filters on non-skill turns.
+#[cfg(any(test, feature = "test-support"))]
 pub fn is_host_only_capability(capability: &str) -> bool {
     capability == "qa.read"
 }
 
 /// Filters pinned skill tool scopes and capability names for non-skill turns without leaking host-reserved tools.
+#[cfg(any(test, feature = "test-support"))]
 pub fn filter_mcp_allowed_tools_for_non_skill_turn(
     pin_tool_lists: &[Vec<String>],
     bot_capabilities: &[String],
@@ -156,6 +158,7 @@ pub fn verify_desk_release_binding_files_with(
 }
 
 /// Runs the 5-point release binding verification for a single-file resolved pinned bot skill.
+#[cfg(any(test, feature = "test-support"))]
 pub fn verify_desk_release_binding_with(
     skill_id: &str,
     catalog_version: Option<&str>,
@@ -190,23 +193,6 @@ pub fn verify_desk_release_binding_files(
         catalog_allowed_tools,
         disk_files,
         releases,
-    )
-}
-
-/// Verifies a pinned bot skill against the embedded reviewed release registry.
-pub fn verify_desk_release_binding(
-    skill_id: &str,
-    catalog_version: Option<&str>,
-    pinned_tree_sha256: &str,
-    catalog_allowed_tools: &[String],
-    disk_raw_bytes: &[u8],
-) -> Option<SkillReleaseBinding> {
-    verify_desk_release_binding_files(
-        skill_id,
-        catalog_version,
-        pinned_tree_sha256,
-        catalog_allowed_tools,
-        &[(SKILL_MD, disk_raw_bytes)],
     )
 }
 

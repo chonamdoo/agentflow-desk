@@ -35,6 +35,35 @@ fn parse_json_str(raw: &str, fallback: Value) -> Value {
     serde_json::from_str(raw).unwrap_or(fallback)
 }
 
+fn merge_qa_evidence_row(
+    record_json: &str,
+    host_cli: String,
+    external_manual_handoff: i64,
+    submitted_by: String,
+    submitted_at: String,
+    verdict_status: Option<String>,
+) -> Value {
+    let mut value = parse_json_str(record_json, json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("hostCli".to_string(), Value::String(host_cli));
+        obj.insert(
+            "externalManualHandoff".to_string(),
+            Value::Bool(external_manual_handoff != 0),
+        );
+        obj.insert("submittedBy".to_string(), Value::String(submitted_by));
+        obj.insert("submittedAt".to_string(), Value::String(submitted_at));
+        if let Some(status) = verdict_status {
+            let verdict = obj
+                .entry("verdict".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(verdict_obj) = verdict.as_object_mut() {
+                verdict_obj.insert("status".to_string(), Value::String(status));
+            }
+        }
+    }
+    value
+}
+
 fn row_to_bot_page_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let allowed_raw: String = r.get(8)?;
     Ok(json!({
@@ -977,15 +1006,18 @@ impl DeskDb {
 
     /// Returns whether the bot uses subscription login or lacks verified non-subscription auth,
     /// requiring owner-only channel chat enforcement.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn bot_requires_owner_only_chat(&self, bot_id: &str) -> Result<bool, DbError> {
         let data_dir = self.data_dir();
         self.with_conn(|conn| bot_requires_owner_only_chat_on_conn(conn, data_dir, bot_id))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn get_bot_instructions_md(&self, bot_id: &str) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| bot_flag_on_conn(conn, "bot_soul", bot_id))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn get_bot_execution_mode(&self, bot_id: &str) -> Result<String, DbError> {
         self.with_conn(|conn| {
             let mode = bot_flag_on_conn(conn, "bot_exec_mode", bot_id)?;
@@ -1479,6 +1511,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_bot_chat_messages(
         &self,
         bot_id: &str,
@@ -1829,10 +1862,6 @@ impl DeskDb {
         })
     }
 
-    pub fn list_p4_rooms(&self) -> Result<Vec<Value>, DbError> {
-        self.list_p4_rooms_filtered(None, false)
-    }
-
     pub fn list_exec_hosts(&self) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -2157,7 +2186,9 @@ impl DeskDb {
         let lyr = layer.map(ToString::to_string);
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT record_json FROM qa_evidence_records \
+                "SELECT record_json, host_cli, external_manual_handoff, \
+                 submitted_by, submitted_at, verdict_status \
+                 FROM qa_evidence_records \
                  WHERE (?1 IS NULL OR project_id = ?1) \
                  AND (?2 IS NULL OR run_id = ?2) \
                  AND (?3 IS NULL OR layer = ?3) \
@@ -2167,8 +2198,14 @@ impl DeskDb {
                 .query_map(
                     params![pid.as_deref(), rid.as_deref(), lyr.as_deref()],
                     |r| {
-                        let raw: String = r.get(0)?;
-                        Ok(parse_json_str(&raw, json!({})))
+                        Ok(merge_qa_evidence_row(
+                            &r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
                     },
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2178,20 +2215,46 @@ impl DeskDb {
 
     pub fn get_qa_evidence(&self, evidence_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
-            let raw: Option<String> = conn
+            let row = conn
                 .query_row(
-                    "SELECT record_json FROM qa_evidence_records WHERE evidence_id = ?1 LIMIT 1",
+                    "SELECT record_json, host_cli, external_manual_handoff, \
+                     submitted_by, submitted_at, verdict_status \
+                     FROM qa_evidence_records WHERE evidence_id = ?1 LIMIT 1",
                     [evidence_id],
-                    |r| r.get(0),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let Some(raw) = raw else {
+            let Some((
+                raw,
+                host_cli,
+                external_manual_handoff,
+                submitted_by,
+                submitted_at,
+                verdict_status,
+            )) = row
+            else {
                 return Err(DbError::NotFound {
                     code: "evidence_not_found",
                     message: format!("QA evidence not found: {evidence_id}"),
                 });
             };
-            Ok(parse_json_str(&raw, json!({})))
+            Ok(merge_qa_evidence_row(
+                &raw,
+                host_cli,
+                external_manual_handoff,
+                submitted_by,
+                submitted_at,
+                verdict_status,
+            ))
         })
     }
 
@@ -2575,6 +2638,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_bot_skill_promotion_sources(
         &self,
         staging_id: &str,

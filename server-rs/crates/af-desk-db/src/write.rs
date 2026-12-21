@@ -2142,10 +2142,6 @@ impl DeskDb {
         })
     }
 
-    pub fn prune_orphaned_queued_turn_provenance(&self) -> Result<usize, DbError> {
-        self.with_conn(prune_orphaned_queued_turn_provenance_on_conn)
-    }
-
     pub fn prune_orphaned_home_bound_turns(&self) -> Result<usize, DbError> {
         self.with_conn(prune_orphaned_home_bound_turns_on_conn)
     }
@@ -3620,6 +3616,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_qa_attempt_state(
         &self,
         request_id: &str,
@@ -3635,6 +3632,7 @@ impl DeskDb {
         self.get_qa_request(request_id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn update_qa_attempt_state_inner(
         &self,
         request_id: &str,
@@ -3671,6 +3669,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_qa_artifact(&self, input: QaArtifactInput<'_>) -> Result<Value, DbError> {
         let now = now_iso();
         let rid = input.request_id.to_string();

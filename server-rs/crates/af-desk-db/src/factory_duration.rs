@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 
-use af_factory_core::{
-    ItemEvent, ItemStage, ItemState, StageData, next as next_factory_item_state,
-};
+use af_factory_core::{ItemEvent, ItemState, StageData, next as next_factory_item_state};
 use chrono::DateTime;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const CANONICAL_STAGE_ORDER: &[&str] = &[
     "candidate",
@@ -396,34 +394,6 @@ pub fn compute_scorecard_stage_durations(
         .collect();
     out.sort_by_key(|entry| stage_sort_rank(&entry.stage));
     out
-}
-
-pub fn stage_durations_from_event_records(
-    item_id: &str,
-    current_stage: &str,
-    item_json: &Value,
-    raw_events: &[(i64, Value, String)],
-    created_at: &str,
-    updated_at: &str,
-    now_ms: i64,
-) -> Value {
-    let report = compute_item_stage_durations(
-        item_id,
-        current_stage,
-        item_json,
-        raw_events,
-        created_at,
-        updated_at,
-        now_ms,
-    );
-    json!({
-        "stageDurations": report.stage_durations,
-        "totalDurationMs": report.total_duration_ms,
-    })
-}
-
-pub fn canonical_item_stage_name(stage: ItemStage) -> &'static str {
-    stage.as_str()
 }
 
 #[cfg(test)]

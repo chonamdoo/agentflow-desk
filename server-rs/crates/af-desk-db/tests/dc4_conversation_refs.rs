@@ -939,15 +939,22 @@ fn decision_metrics_summary_aggregates_filters_and_rejects_bad_input() {
 
     let all = db.decision_metrics_summary(None, None).expect("all");
     assert_eq!(all.card_count, 3);
+    assert_eq!(all.option_count_total, 6);
     assert_eq!(all.claims_total, 9);
     assert_eq!(all.claims_grounded, 6);
     assert_eq!(all.unverified_count, 3);
+    assert_eq!(all.unverified_overflow_total, 0);
     assert_eq!(all.evidence_dropped, 3);
+    assert_eq!(all.grounding_skipped_count, 0);
+    assert_eq!(all.recommendation_kept_count, 2);
+    assert_eq!(all.recommendation_removed_count, 0);
     assert_eq!(all.codes.get("quote_not_found"), Some(&3));
     assert_eq!(all.codes.get("no_evidence"), Some(&2));
     assert_eq!(all.kinds.get("conversation_ref"), Some(&6));
     assert_eq!(all.kinds.get("file_line"), Some(&3));
     assert_eq!(all.selected_count, 3);
+    assert_eq!(all.selected_index_counts.get(&0), Some(&1));
+    assert_eq!(all.selected_index_counts.get(&1), Some(&1));
     assert_eq!(all.recommended_selected_count, 2);
     assert_eq!(all.recommended_match_count, 1);
 

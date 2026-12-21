@@ -1,4 +1,6 @@
-use rusqlite::{Connection, OptionalExtension, Params, params};
+#[cfg(any(test, feature = "test-support"))]
+use rusqlite::OptionalExtension;
+use rusqlite::{Connection, Params, params};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::get_bot_on_conn;
@@ -143,6 +145,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn session_item_before(
         &self,
         session_id: &str,

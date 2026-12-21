@@ -1111,6 +1111,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_turn_usage(&self, input: RecordTurnUsageInput) -> Result<(), DbError> {
         self.with_conn(|conn| with_write_tx(conn, |tx| record_turn_usage_on_conn(tx, &input)))
     }
@@ -1312,6 +1313,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_turn_usage_and_limits(
         &self,
         usage: Option<RecordTurnUsageInput>,

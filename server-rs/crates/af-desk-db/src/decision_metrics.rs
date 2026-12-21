@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, params, params_from_iter, types::Value as SqlValue};
+use rusqlite::{Connection, params};
 
 use crate::migrate::{DbError, DeskDb};
 
@@ -44,13 +44,19 @@ pub struct DecisionCardMetricsRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecisionMetricsSummary {
     pub card_count: i64,
+    pub option_count_total: i64,
     pub claims_total: i64,
     pub claims_grounded: i64,
     pub unverified_count: i64,
+    pub unverified_overflow_total: i64,
     pub evidence_dropped: i64,
+    pub grounding_skipped_count: i64,
+    pub recommendation_kept_count: i64,
+    pub recommendation_removed_count: i64,
     pub codes: BTreeMap<String, i64>,
     pub kinds: BTreeMap<String, i64>,
     pub selected_count: i64,
+    pub selected_index_counts: BTreeMap<i64, i64>,
     pub recommended_selected_count: i64,
     pub recommended_match_count: i64,
 }
@@ -122,22 +128,62 @@ fn validate_row(row: &DecisionCardMetricsRow) -> Result<(), DbError> {
     Ok(())
 }
 
-fn sum_json_map(
+fn sum_codes_json(
     conn: &Connection,
-    column: &str,
-    where_sql: &str,
-    args: &[SqlValue],
+    since_ms: Option<i64>,
+    surface: Option<&str>,
 ) -> Result<BTreeMap<String, i64>, DbError> {
-    let sql = format!(
+    let mut stmt = conn.prepare(
         "SELECT j.key, COALESCE(SUM(j.value), 0)
-         FROM decision_card_metrics m, json_each(m.{column}) j
-         WHERE {where_sql}
-         GROUP BY j.key"
-    );
-    let mut stmt = conn.prepare(&sql)?;
+         FROM decision_card_metrics m, json_each(m.codes_json) j
+         WHERE (?1 IS NULL OR m.created_at >= ?1)
+           AND (?2 IS NULL OR m.surface = ?2)
+         GROUP BY j.key",
+    )?;
     let rows = stmt
-        .query_map(params_from_iter(args.iter()), |r| {
+        .query_map(params![since_ms, surface], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    Ok(rows)
+}
+
+fn sum_kinds_json(
+    conn: &Connection,
+    since_ms: Option<i64>,
+    surface: Option<&str>,
+) -> Result<BTreeMap<String, i64>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT j.key, COALESCE(SUM(j.value), 0)
+         FROM decision_card_metrics m, json_each(m.kinds_json) j
+         WHERE (?1 IS NULL OR m.created_at >= ?1)
+           AND (?2 IS NULL OR m.surface = ?2)
+         GROUP BY j.key",
+    )?;
+    let rows = stmt
+        .query_map(params![since_ms, surface], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    Ok(rows)
+}
+
+fn count_selected_indices(
+    conn: &Connection,
+    since_ms: Option<i64>,
+    surface: Option<&str>,
+) -> Result<BTreeMap<i64, i64>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.selected_index, COUNT(*)
+         FROM decision_card_metrics m
+         WHERE m.selected_index IS NOT NULL
+           AND (?1 IS NULL OR m.created_at >= ?1)
+           AND (?2 IS NULL OR m.surface = ?2)
+         GROUP BY m.selected_index",
+    )?;
+    let rows = stmt
+        .query_map(params![since_ms, surface], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     Ok(rows)
@@ -227,44 +273,47 @@ impl DeskDb {
                 format!("Unsupported decision metric surface: {s}"),
             ));
         }
-        let mut args: Vec<SqlValue> = Vec::new();
-        let mut where_sql = String::from("1 = 1");
-        if let Some(since) = since_ms {
-            args.push(SqlValue::Integer(since));
-            where_sql.push_str(&format!(" AND m.created_at >= ?{}", args.len()));
-        }
-        if let Some(s) = surface {
-            args.push(SqlValue::Text(s.to_string()));
-            where_sql.push_str(&format!(" AND m.surface = ?{}", args.len()));
-        }
         self.with_conn(|conn| {
-            let sql = format!(
+            let mut summary = conn.query_row(
                 "SELECT COUNT(*),
+                        COALESCE(SUM(m.option_count), 0),
                         COALESCE(SUM(m.claims_total), 0),
                         COALESCE(SUM(m.claims_grounded), 0),
                         COALESCE(SUM(m.unverified_count), 0),
+                        COALESCE(SUM(m.unverified_overflow), 0),
                         COALESCE(SUM(m.evidence_dropped), 0),
+                        COALESCE(SUM(m.grounding_skipped), 0),
+                        COALESCE(SUM(m.recommendation_state = 'kept'), 0),
+                        COALESCE(SUM(m.recommendation_state = 'removed'), 0),
                         COALESCE(SUM(m.selected_at IS NOT NULL), 0),
                         COALESCE(SUM(m.selected_is_recommended IS NOT NULL), 0),
                         COALESCE(SUM(m.selected_is_recommended = 1), 0)
                  FROM decision_card_metrics m
-                 WHERE {where_sql}"
-            );
-            let mut summary = conn.query_row(&sql, params_from_iter(args.iter()), |r| {
-                Ok(DecisionMetricsSummary {
-                    card_count: r.get(0)?,
-                    claims_total: r.get(1)?,
-                    claims_grounded: r.get(2)?,
-                    unverified_count: r.get(3)?,
-                    evidence_dropped: r.get(4)?,
-                    selected_count: r.get(5)?,
-                    recommended_selected_count: r.get(6)?,
-                    recommended_match_count: r.get(7)?,
-                    ..DecisionMetricsSummary::default()
-                })
-            })?;
-            summary.codes = sum_json_map(conn, "codes_json", &where_sql, &args)?;
-            summary.kinds = sum_json_map(conn, "kinds_json", &where_sql, &args)?;
+                 WHERE (?1 IS NULL OR m.created_at >= ?1)
+                   AND (?2 IS NULL OR m.surface = ?2)",
+                params![since_ms, surface],
+                |r| {
+                    Ok(DecisionMetricsSummary {
+                        card_count: r.get(0)?,
+                        option_count_total: r.get(1)?,
+                        claims_total: r.get(2)?,
+                        claims_grounded: r.get(3)?,
+                        unverified_count: r.get(4)?,
+                        unverified_overflow_total: r.get(5)?,
+                        evidence_dropped: r.get(6)?,
+                        grounding_skipped_count: r.get(7)?,
+                        recommendation_kept_count: r.get(8)?,
+                        recommendation_removed_count: r.get(9)?,
+                        selected_count: r.get(10)?,
+                        recommended_selected_count: r.get(11)?,
+                        recommended_match_count: r.get(12)?,
+                        ..DecisionMetricsSummary::default()
+                    })
+                },
+            )?;
+            summary.codes = sum_codes_json(conn, since_ms, surface)?;
+            summary.kinds = sum_kinds_json(conn, since_ms, surface)?;
+            summary.selected_index_counts = count_selected_indices(conn, since_ms, surface)?;
             Ok(summary)
         })
     }
