@@ -1,0 +1,28 @@
+  arith MutDoubleCeiling -> A2_single_ceiling_violation
+  arith MutFloorRounding -> A2_single_ceiling_violation
+  arith MutAllowNegativeTokens -> A3_negative_input_accepted
+정수 금액 반올림 검증: 반례 0  변이 검출: 3 / 3
+직접 API 호출 계약 #2418  상태 684  전이 1700  반례 0
+  MutAllowConcurrentOverCap -> B1_budget_over_cap
+  MutAutoRetryAfterUnknown -> B2_duplicate_send
+  MutAllowDuplicateSettle -> B3_duplicate_settle
+  MutReleaseAfterDispatch -> B4_released_after_dispatch
+  MutExcludeUnknownFromBudget -> B1_budget_over_cap
+  MutReleaseOnRestart -> B4_released_after_dispatch
+  MutTruncateActualToReserved -> B10_overrun_truncated
+  MutKeyGenInPrimaryKey -> B2_duplicate_send
+  MutFollowRedirect -> B9_redirect_followed
+  MutSkipFollowupReeval -> B7_dispatched_while_revoked
+  MutSkipOwnerRecheck -> B7_dispatched_while_revoked
+  MutSkipHostRecheck -> B7_dispatched_while_revoked
+  MutSkipAccountRecheck -> B7_dispatched_while_revoked
+  MutSkipKeyGenRecheck -> B7_dispatched_while_revoked
+  MutSkipBindingGenRecheck -> B7_dispatched_while_revoked
+  MutSkipPolicyEpochRecheck -> B7_dispatched_while_revoked
+  MutSkipEstopRecheck -> B7_dispatched_while_revoked
+  MutOpenCapOnRegister -> B8_cap_opened_on_registration
+  MutAllowQueryKeyAuth -> B11_query_key_auth_used
+  MutAllowSeamInProd -> B12_seam_enabled_in_prod
+  MutAllowNonLoopbackSeam -> B12_non_loopback_seam_used
+상태 기계 변이 검출: 21 / 21
+결과: 기대대로
