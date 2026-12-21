@@ -444,6 +444,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `room_delivery_model` | `a209a7c74` | #1744 [원문과 수신자별 답장](room_delivery.md). `migration.sql`·`room_reply.rs`·`room_summary.rs`·`rooms.rs`·`room_runner.rs`·`bots_platform.rs`를 `coverage.tsv`에 등록했다. 서버 `progress`는 미연결 요청 잔존 시 `None`으로 숨겨 모델보다 보수적으로 실패-닫힘을 적용한다. |
 | `room_sender_model` | `a209a7c74` | #1743 [방 발신자](room_sender.md). §39.6 확정 구현(`room_sender.rs`·`room_summary.rs`·`bots_platform.rs`)에 맞춰 `Normalize` 보정 소유자 보류(`held=96`)·명시 재개(`owner_branches=72`, 변이 21/21)를 모델에 반영했다. |
 | `personal_access_model` | `a209a7c74` | #1999·#2006·#2009·#2010·#2011 `bot_workflows/personal.rs`·`connectors.rs`·`personal_connections/*`·`personal_oauth.rs`·`browser_live/{mod.rs,handoff.rs,handoff_state.rs}`·`routes_batch3/personal_management.rs`를 `coverage.tsv`에 등록하고 대조했다. |
+| `worktree_retirement_model` | `1ac441649` | #2324 (#2323) 기존 결함 재현 기준선(구현은 #2325·#2326 예정). `worktree_retirement_output.txt`: `provenance` 24상태·40전이, `retirement` 19,969상태·49,972전이, `ttl_order` 33상태·32전이, 반례 0, 도달 가능성 4/4, 변이 27/27, 성질 19/19(`P1`–`P2`, `A1`–`A2`, `F1`, `T1`–`T2`, `M1`, `S1`–`S6`, `R1`–`R2`, `L1`–`L3`). #2325·#2326 병합 후 일치 검증 SHA와 신규 심볼로 `sync_commit`을 갱신한다. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
