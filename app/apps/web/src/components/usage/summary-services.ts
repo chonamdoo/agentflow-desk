@@ -33,6 +33,9 @@ export function accountStatusKey(account: Account): MessageKey {
   ) {
     return "subscriptions.stale";
   }
+  if (entry?.state === "limited" || entry?.state === "restricted") {
+    return "subscriptions.limited";
+  }
   if (entry?.state === "manual_only" || entry?.unavailableReason === "manual_only") {
     return "subscriptions.manualOnly";
   }
@@ -69,7 +72,18 @@ export function summaryServices(
     const { provider, accountId, displayName } = entry;
     const service: Service = services.get(provider) ?? { provider, displayName, accounts: [] };
     const signedOut = entry.state === "needs_login" || entry.unavailableReason === "auth_failed";
-    const resetExpired = entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now);
+    const hasPairedLimiting =
+      entry.limitingWindowId !== undefined ||
+      entry.limitingRemainingPercent !== undefined ||
+      entry.limitingResetsAt !== undefined;
+    const effectiveWindowId = hasPairedLimiting ? (entry.limitingWindowId ?? null) : entry.windowId;
+    const effectiveResetsAt = hasPairedLimiting ? (entry.limitingResetsAt ?? null) : entry.resetsAt;
+    const effectiveRemaining = hasPairedLimiting
+      ? entry.limitingRemainingPercent !== undefined && entry.limitingRemainingPercent !== null
+        ? Math.max(0, Math.min(100, Math.round(entry.limitingRemainingPercent)))
+        : null
+      : entry.remainingPercent;
+    const resetExpired = effectiveResetsAt !== null && !(Date.parse(effectiveResetsAt) > now);
     const validityExpired = entry.validity === "expired" || entry.validity === "stale";
     const validityUnavailable = entry.validity === "unavailable";
     const expired = resetExpired || validityExpired;
@@ -83,21 +97,57 @@ export function summaryServices(
             (w) =>
               w.provider === provider &&
               w.accountId === accountId &&
-              (!resetExpired || w.windowId !== entry.windowId) &&
+              (!resetExpired || w.windowId !== effectiveWindowId) &&
               currentLimit(w, now),
           )
         : [];
     const normalizedEntry: Entry = signedOut
-      ? { ...entry, remainingPercent: null }
+      ? {
+          ...entry,
+          remainingPercent: null,
+          ...(hasPairedLimiting
+            ? {
+                limitingWindowId: null,
+                limitingRemainingPercent: null,
+                limitingResetsAt: null,
+                limitingUsedPercentAt: null,
+              }
+            : {}),
+        }
       : expired
         ? {
             ...entry,
             state: entry.validity === "stale" || entry.state === "stale" ? "stale" : "expired",
             remainingPercent: null,
+            ...(hasPairedLimiting
+              ? {
+                  limitingWindowId: null,
+                  limitingRemainingPercent: null,
+                  limitingResetsAt: null,
+                }
+              : {}),
           }
         : validityUnavailable && entry.state === "available"
-          ? { ...entry, state: "unknown", remainingPercent: null }
-          : entry;
+          ? {
+              ...entry,
+              state: "unknown",
+              remainingPercent: null,
+              ...(hasPairedLimiting
+                ? {
+                    limitingWindowId: null,
+                    limitingRemainingPercent: null,
+                    limitingResetsAt: null,
+                  }
+                : {}),
+            }
+          : hasPairedLimiting
+            ? {
+                ...entry,
+                windowId: effectiveWindowId,
+                resetsAt: effectiveResetsAt,
+                remainingPercent: effectiveRemaining,
+              }
+            : entry;
     const row: Account = {
       id: accountId,
       label: entry.accountLabel ?? (entry.source === "host" ? hostLabel : displayName),

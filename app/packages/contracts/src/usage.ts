@@ -758,7 +758,7 @@ export const RateLimitWindow = z.object({
   /** Window id from the provider: `5h`, `weekly`, `weekly-opus`, ... */
   windowId: z.string(),
   label: z.string(),
-  status: z.enum(["ok", "warning", "limited"]),
+  status: RateLimitWindowStatus,
   /**
    * The share used, from the latest reading that had one; null when none has been read in the
    * current window. Claude often reports only the status, so this can be older than the status.

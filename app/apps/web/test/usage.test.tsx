@@ -15,6 +15,7 @@ import {
   money,
   nullableCostText,
   percent,
+  remainingLimit,
   subagentCostLines,
   subagentCostText,
   tokens,
@@ -502,20 +503,44 @@ describe("usage components", () => {
     };
 
     const parsed = RateLimitsResponse.parse(normalizeRateLimitsResponse(raw));
-    expect(parsed.windows[0]?.status).toBe("ok");
+    expect(parsed.windows[0]?.status).toBe("expired");
     expect(parsed.windows[0]?.stale).toBe(true);
     expect(parsed.windows[0]?.accountId).toBeUndefined();
-    expect(parsed.windows[1]?.status).toBe("limited");
+    expect(parsed.windows[1]?.status).toBe("restricted");
     expect(parsed.windows[1]?.accountId).toBeUndefined();
-    expect(parsed.windows[2]?.status).toBe("ok");
+    expect(parsed.windows[2]?.status).toBe("stale");
     expect(parsed.windows[2]?.stale).toBe(true);
     expect(parsed.windows[2]?.accountId).toBe("acct-stale");
-    expect(parsed.windows[3]?.status).toBe("ok");
+    expect(parsed.windows[3]?.status).toBe("unknown");
     expect(parsed.windows[3]?.stale).toBe(false);
 
     renderWithClient(<RateLimitMeters data={parsed} />);
     expect(screen.getAllByTestId("limit-window")).toHaveLength(4);
-    expect(screen.getByText(/Limit reached/)).toBeTruthy();
+    expect(screen.getByText("Expired")).toBeTruthy();
+    expect(screen.getByText("Restricted")).toBeTruthy();
+    expect(screen.getByText("reset since")).toBeTruthy();
+  });
+
+  it("distinguishes measured 0% from unmeasured limited, restricted, stale, and expired windows", () => {
+    const now = new Date().toISOString();
+    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    const base: RateLimitWindow = {
+      provider: "codex",
+      windowId: "weekly",
+      label: "Weekly",
+      status: "ok",
+      usedPercent: 100,
+      usedPercentAt: now,
+      resetsAt,
+      observedAt: now,
+      stale: false,
+    };
+    expect(remainingLimit(base)).toBe(0);
+    expect(remainingLimit({ ...base, status: "limited", usedPercent: null })).toBeNull();
+    expect(remainingLimit({ ...base, status: "restricted", usedPercent: null })).toBeNull();
+    expect(remainingLimit({ ...base, status: "stale", usedPercent: 25 })).toBeNull();
+    expect(remainingLimit({ ...base, status: "expired", usedPercent: 25 })).toBeNull();
+    expect(remainingLimit({ ...base, status: "unknown", usedPercent: null })).toBeNull();
   });
 
   it("renders per-run and per-task token usage with unpriced null cost instead of $0.00", () => {

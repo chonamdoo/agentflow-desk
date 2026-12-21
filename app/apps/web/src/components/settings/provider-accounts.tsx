@@ -47,6 +47,7 @@ import {
   isFiveHourWindow,
   PROVIDER_NAMES,
   quotaPeriod,
+  quotaWindowPeriod,
   remainingLimit,
 } from "@/components/usage/format";
 import { ApiRequestError, useClient } from "@/lib/api";
@@ -1061,18 +1062,20 @@ export function ProviderAccountsSettings({
                             {group.map((item) => {
                               const { account, status } = item;
                               const displayName = effectiveAccountDisplayName(item, group);
-                              const quota = isBOff
-                                ? { remainingPercent: null, isLimited: false }
-                                : accountQuotaSummary(item, windows);
+                              const quota = isBOff ? null : accountQuotaSummary(item, windows);
                               const recovery = classifyAccountRecovery(
                                 item,
                                 providerLabel(providerId),
                                 group,
                               );
                               const isDefault = isProjectDefault(item);
-                              const checkedTime = formatClockTime(
-                                status.usage?.fetchedAt ?? status.lastCheckedAt,
-                              );
+                              const measuredTime = formatClockTime(quota?.limitingUsedPercentAt);
+                              const fetchedTime = formatClockTime(status.usage?.fetchedAt);
+                              const identityCheckedTime = formatClockTime(status.lastCheckedAt);
+                              const resetTime = formatClockTime(quota?.limitingResetsAt);
+                              const periodLabel = quota?.limitingWindowId
+                                ? quotaWindowPeriod(quota.limitingWindowId, "ko")
+                                : null;
                               return (
                                 <li
                                   key={account.id}
@@ -1115,18 +1118,49 @@ export function ProviderAccountsSettings({
                                           <span className="text-[var(--needs)]">
                                             {recovery.title}
                                           </span>
-                                        ) : !isBOff && quota.isLimited ? (
-                                          <span className="text-[var(--failed)]">
-                                            한도 도달 (0%)
+                                        ) : quota?.isStaleOrExpired ? (
+                                          <span>
+                                            사용량 정보가 오래되었습니다
+                                            {measuredTime ? ` · 마지막 측정 ${measuredTime}` : ""}
                                           </span>
-                                        ) : !isBOff && quota.remainingPercent !== null ? (
+                                        ) : quota?.isLimited ? (
+                                          <span className="text-[var(--failed)]">
+                                            {quota.remainingPercent !== null
+                                              ? `한도 도달 (${quota.remainingPercent}%)`
+                                              : "사용 제한 중 · 남은 사용량 미확인"}
+                                          </span>
+                                        ) : quota && quota.remainingPercent !== null ? (
                                           <span className="tabular-nums">
-                                            잔여 {quota.remainingPercent}%
+                                            남은 사용량 {quota.remainingPercent}%
                                           </span>
                                         ) : (
                                           <span>정보 미제공</span>
                                         )}
-                                        {checkedTime && <span>{checkedTime} 확인</span>}
+                                        {account.authMode !== "api_key" &&
+                                          !recovery &&
+                                          quota?.hasPairedLimitingSummary &&
+                                          !quota.isStaleOrExpired &&
+                                          (quota.remainingPercent !== null || quota.isLimited) && (
+                                            <span>
+                                              {[
+                                                periodLabel ? `${periodLabel} 한도` : null,
+                                                resetTime
+                                                  ? `${resetTime} 초기화`
+                                                  : "초기화 시각 미제공",
+                                              ]
+                                                .filter(Boolean)
+                                                .join(" · ")}
+                                            </span>
+                                          )}
+                                        {measuredTime ? (
+                                          !quota?.isStaleOrExpired && (
+                                            <span>{measuredTime} 측정</span>
+                                          )
+                                        ) : fetchedTime ? (
+                                          <span>{fetchedTime} 조회</span>
+                                        ) : identityCheckedTime ? (
+                                          <span>{identityCheckedTime} 신원 확인</span>
+                                        ) : null}
                                       </div>
                                     </div>
                                     <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
@@ -1251,14 +1285,17 @@ export function ProviderAccountsSettings({
                 })()}
 
                 <div className="space-y-[var(--s2u)] rounded-md border border-border p-[var(--s3u)]">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-[var(--s1u)]">
                     <strong className="text-foreground">구독 사용량 및 초기화 시각</strong>
                     <span className="text-muted-foreground">
-                      {formatClockTime(
-                        detailAccount.status.usage?.fetchedAt ?? detailAccount.status.lastCheckedAt,
-                      )
-                        ? `${formatClockTime(detailAccount.status.usage?.fetchedAt ?? detailAccount.status.lastCheckedAt)} 확인`
-                        : "확인 시각 미제공"}
+                      {(() => {
+                        const detailQuota = accountQuotaSummary(detailAccount, windows);
+                        const measured = formatClockTime(detailQuota.limitingUsedPercentAt);
+                        const fetched = formatClockTime(detailAccount.status.usage?.fetchedAt);
+                        if (measured) return `${measured} 측정`;
+                        if (fetched) return `${fetched} 조회`;
+                        return "측정 시각 미제공";
+                      })()}
                     </span>
                   </div>
                   {detailAccount.account.authMode === "api_key" ? (
@@ -1267,8 +1304,21 @@ export function ProviderAccountsSettings({
                     </p>
                   ) : (
                     (() => {
+                      const detailQuota = accountQuotaSummary(detailAccount, windows);
                       const acctWindows = accountWindows(detailAccount, windows);
                       if (acctWindows.length === 0) {
+                        if (detailQuota.isStaleOrExpired) {
+                          const measured = formatClockTime(detailQuota.limitingUsedPercentAt);
+                          return (
+                            <p
+                              className="text-muted-foreground"
+                              data-testid="account-quota-unavailable"
+                            >
+                              사용량 정보가 오래되었습니다
+                              {measured ? ` · 마지막 측정 ${measured}` : ""}
+                            </p>
+                          );
+                        }
                         return (
                           <p
                             className="text-muted-foreground"
@@ -1283,12 +1333,22 @@ export function ProviderAccountsSettings({
                           {acctWindows.map((w) => {
                             const left = remainingLimit(w);
                             const resetLabel = formatClockTime(w.resetsAt);
+                            const isWindowStale =
+                              w.stale || w.status === "stale" || w.status === "expired";
+                            const isWindowRestricted =
+                              w.status === "limited" || w.status === "restricted";
                             return (
                               <div key={w.windowId} className="space-y-[var(--s1u)]">
-                                <div className="flex items-center justify-between">
+                                <div className="flex flex-wrap items-center justify-between gap-[var(--s1u)]">
                                   <span className="font-medium text-foreground">
                                     {quotaPeriod(w, "ko")} ·{" "}
-                                    {left !== null ? `${left}% 남음` : "정보 미제공"}
+                                    {isWindowStale
+                                      ? "사용량 정보가 오래되었습니다"
+                                      : left !== null
+                                        ? `${left}% 남음`
+                                        : isWindowRestricted
+                                          ? "사용 제한 중 · 남은 사용량 미확인"
+                                          : "정보 미제공"}
                                   </span>
                                   <span className="text-muted-foreground">
                                     {resetLabel ? `${resetLabel} 초기화` : "초기화 시각 미제공"}

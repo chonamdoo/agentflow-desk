@@ -737,4 +737,30 @@ describe("usage contracts", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("accepts all 7 RateLimitWindowStatus values on RateLimitWindow and rejects unknown values", () => {
+    const base = {
+      provider: "codex",
+      windowId: "weekly",
+      label: "Weekly",
+      usedPercent: null,
+      usedPercentAt: null,
+      resetsAt: "2026-12-25T09:00:00.000Z",
+      observedAt: "2026-12-22T10:00:00.000Z",
+      stale: false,
+    };
+    for (const status of [
+      "ok",
+      "warning",
+      "limited",
+      "restricted",
+      "stale",
+      "expired",
+      "unknown",
+    ] as const) {
+      expect(RateLimitWindow.parse({ ...base, status }).status).toBe(status);
+    }
+    expect(RateLimitWindow.safeParse({ ...base, status: "error" }).success).toBe(false);
+    expect(RateLimitWindow.safeParse({ ...base, status: "bogus" }).success).toBe(false);
+  });
 });
