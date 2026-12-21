@@ -34,9 +34,21 @@ test("project settings → code review shows a disconnected project without mode
   });
   const response = page.waitForResponse(`${url}/api${path}/review-outcomes`);
   await page.getByRole("link", { name: "코드 리뷰 평가" }).click();
-  expect((await response).status()).toBe(404);
-  const waiting = page.getByRole("heading", { name: "조회 연결 대기" });
+  const first = await response;
+  expect(first.status()).toBe(404);
+  expect(await first.text()).toContain("review_not_connected");
+  const waiting = page.getByRole("heading", { name: "연결된 평가 결과 없음" });
   await expect(waiting).toBeVisible();
+  await expect(page.getByRole("heading", { name: "조회 연결 대기" })).toHaveCount(0);
+  const expectReadOnly = async () => {
+    for (const name of ["판정 저장", "응답 채점", "예약 설정", "평가 세트 생성"]) {
+      await expect(page.getByRole("button", { name })).toHaveCount(0);
+      await expect(page.getByText(name, { exact: true })).toHaveCount(0);
+    }
+    await expect(page.getByText("연결 대기", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("radio")).toHaveCount(0);
+  };
+  await expectReadOnly();
   await page.screenshot({ path: info.outputPath("review-desktop.png") });
   await page.setViewportSize({ width: 375, height: 812 });
   const menu = page.getByRole("combobox", { name: "코드 리뷰 메뉴" });
@@ -52,16 +64,28 @@ test("project settings → code review shows a disconnected project without mode
       expect(box.x + box.width).toBeLessThanOrEqual(width);
     }
   }
+  for (const view of ["candidates", "editor", "models"]) {
+    await menu.selectOption(view);
+    await expect(waiting).toBeVisible();
+    await expectReadOnly();
+  }
   await menu.selectOption("daily");
-  await expect(page.getByRole("button", { name: "응답 채점" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "예약 설정" })).toBeDisabled();
-  expect(
-    await page
-      .getByRole("button", { name: "응답 채점" })
-      .evaluate((button) => button.getBoundingClientRect().height),
-  ).toBeGreaterThanOrEqual(44);
+  await expect(page.getByRole("heading", { level: 1, name: "일일 집계" })).toBeVisible();
+  await expectReadOnly();
   const back = page.getByRole("button", { name: "평가로" });
   await expect(back).toBeEnabled();
+  for (const width of [320, 375]) {
+    await page.setViewportSize({ width, height: 812 });
+    for (const control of [menu, back]) {
+      const box = await control.boundingBox();
+      if (!box) throw new Error("Missing project review control");
+      expect(box.height).toBeGreaterThanOrEqual(44);
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+    }
+    const height = await back.evaluate((button) => button.getBoundingClientRect().height);
+    expect(height).toBeGreaterThanOrEqual(44);
+  }
   await back.evaluate(async (button) => {
     await Promise.allSettled(button.getAnimations().map((a) => a.finished));
   });
@@ -71,5 +95,6 @@ test("project settings → code review shows a disconnected project without mode
   await page.getByRole("button", { name: "다시 조회" }).click();
   expect((await retry).status()).toBe(404);
   await expect(waiting).toBeVisible();
+  await expectReadOnly();
   expect(calls).toEqual(["GET", "GET"]);
 });
