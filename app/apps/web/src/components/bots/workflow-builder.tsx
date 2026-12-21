@@ -206,11 +206,8 @@ function resolveRunStatusBadge(
   inspectedStepsForRun: readonly WorkflowStepExecutionWeb[] | null,
 ): { readonly tone: ToneKey; readonly label: string } {
   if (run.status === "SUCCEEDED") {
-    if (inspectedStepsForRun && inspectedStepsForRun.length > 0) {
-      if (inspectedStepsForRun.some((step) => step.kind === "delegate_af")) {
-        return { tone: "needs", label: "기록상 완료 · 코딩 검증 미확인" };
-      }
-      return { tone: "done", label: "SUCCEEDED" };
+    if (inspectedStepsForRun?.some((step) => step.kind === "delegate_af")) {
+      return { tone: "needs", label: "기록상 완료 · 코딩 검증 미확인" };
     }
     const matchedDef = findMatchingDefinition(run, definitions);
     if (matchedDef) {
@@ -321,6 +318,7 @@ function SingleBotWorkflowBuilder({
     : (visibleStepKindOptions[0]?.kind ?? "check");
   const [dryRunSummary, setDryRunSummary] = useState<string | null>(null);
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
+  const [inspectedRunStatus, setInspectedRunStatus] = useState<string | null>(null);
   const [inspectedSteps, setInspectedSteps] = useState<readonly WorkflowStepExecutionWeb[]>([]);
   const [inspectedHandoffs, setInspectedHandoffs] = useState<readonly WorkflowHandoffWeb[]>([]);
   const [busy, setBusy] = useState(false);
@@ -443,7 +441,7 @@ function SingleBotWorkflowBuilder({
       setEditingId(null);
       await reloadOpenPanels(botId);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "워크플로우 저장에 실패했습니다.");
+      setErrorMsg(formatWorkflowError(err, "워크플로우 저장에 실패했습니다."));
     } finally {
       setBusy(false);
     }
@@ -456,7 +454,7 @@ function SingleBotWorkflowBuilder({
       await deleteBotWorkflowDefinition(botId, workflowId);
       await reloadOpenPanels(botId);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "워크플로우 삭제에 실패했습니다.");
+      setErrorMsg(formatWorkflowError(err, "워크플로우 삭제에 실패했습니다."));
     } finally {
       setBusy(false);
     }
@@ -474,7 +472,7 @@ function SingleBotWorkflowBuilder({
         );
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "안전 테스트 실행에 실패했습니다.");
+      setErrorMsg(formatWorkflowError(err, "안전 테스트 실행에 실패했습니다."));
     } finally {
       setBusy(false);
     }
@@ -504,14 +502,17 @@ function SingleBotWorkflowBuilder({
     }
   };
 
-  const inspectRun = async (runId: string) => {
+  const inspectRun = async (runId: string, opts?: { readonly preserveError?: boolean }) => {
     try {
       const details = await getBotWorkflowRunSteps(runId);
       setInspectedRunId(runId);
+      setInspectedRunStatus(details.workflowRun?.status ?? null);
       setInspectedSteps(details.steps);
       setInspectedHandoffs(details.handoffs);
     } catch (err) {
-      setErrorMsg(formatWorkflowError(err, "단계 기록을 불러오지 못했습니다."));
+      if (!opts?.preserveError) {
+        setErrorMsg(formatWorkflowError(err, "단계 기록을 불러오지 못했습니다."));
+      }
     }
   };
 
@@ -538,12 +539,7 @@ function SingleBotWorkflowBuilder({
     } catch (err) {
       setErrorMsg(formatWorkflowError(err, "승인 처리에 실패했습니다."));
       await reloadOpenPanels(botId);
-      try {
-        const details = await getBotWorkflowRunSteps(runId);
-        setInspectedRunId(runId);
-        setInspectedSteps(details.steps);
-        setInspectedHandoffs(details.handoffs);
-      } catch {}
+      await inspectRun(runId, { preserveError: true });
     } finally {
       setBusy(false);
     }
@@ -951,7 +947,9 @@ function SingleBotWorkflowBuilder({
             const badge = resolveRunStatusBadge(
               run,
               definitions,
-              inspectedRunId === run.workflowRunId ? inspectedSteps : null,
+              inspectedRunId === run.workflowRunId && inspectedRunStatus === run.status
+                ? inspectedSteps
+                : null,
             );
             return (
               <div

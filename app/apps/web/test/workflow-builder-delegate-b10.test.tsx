@@ -1,9 +1,18 @@
 import type { CapabilityId, CapabilityState } from "@codeden/contracts";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
+
+const liveListeners = vi.hoisted(() => new Set<(event: unknown) => void>());
+vi.mock("@/lib/realtime", async (original) => ({
+  ...(await original<typeof import("@/lib/realtime")>()),
+  onLiveEvent: (listener: (event: unknown) => void) => {
+    liveListeners.add(listener);
+    return () => liveListeners.delete(listener);
+  },
+}));
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -478,6 +487,7 @@ describe("WorkflowBuilder Phase B B10 delegate_af cleanup", () => {
     },
   ])("surfaces mapped server refusal message for $name", async ({ status, error, expected }) => {
     const sha = "f".repeat(64);
+    let stepsFetchCount = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -529,6 +539,7 @@ describe("WorkflowBuilder Phase B B10 delegate_af cleanup", () => {
           });
         }
         if (method === "GET" && pathname === "/api/bots/workflows/run-err/steps") {
+          stepsFetchCount += 1;
           return jsonResponse({
             workflowRun: {
               workflowRunId: "run-err",
@@ -572,9 +583,283 @@ describe("WorkflowBuilder Phase B B10 delegate_af cleanup", () => {
     const row = await screen.findByTestId("workflow-run-row-run-err");
     fireEvent.click(row.querySelector("button") as HTMLButtonElement);
     const approveBtn = await screen.findByTestId("handoff-approve-h-err");
+    expect(stepsFetchCount).toBe(1);
     fireEvent.click(approveBtn);
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe(expected);
+    await waitFor(() => {
+      expect(stepsFetchCount).toBe(2);
+    });
+  });
+
+  it("never upgrades a delegate_af SUCCEEDED run to done when inspected steps are stale from waiting ask_owner", async () => {
+    const sha = "1".repeat(64);
+    let currentRunStatus = "WAITING_HANDOFF";
+    let completedSteps = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const { pathname } = new URL(String(input), "http://localhost");
+        if (pathname === "/api/bots/bot-1/workflows") {
+          return jsonResponse({
+            workflows: [
+              {
+                workflowId: "wf-mixed",
+                botId: "bot-1",
+                version: 1,
+                definitionSha256: sha,
+                name: "승인 후 위임",
+                description: "",
+                enabled: true,
+                trigger: { type: "manual" },
+                skillIds: [],
+                definition: {
+                  workflowId: "wf-mixed",
+                  version: 1,
+                  botId: "bot-1",
+                  steps: [
+                    { kind: "ask_owner", stepName: "ask_1", question: "진행?", outputKey: "a" },
+                    {
+                      kind: "delegate_af",
+                      stepName: "del_2",
+                      repoId: "repo-1",
+                      taskSummary: "수정",
+                      inputStateKeys: [],
+                      outputKey: "af_2",
+                    },
+                  ],
+                },
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ],
+          });
+        }
+        if (pathname === "/api/bots/workflows") {
+          return jsonResponse({
+            workflows: [
+              {
+                workflowRunId: "run-mixed",
+                workflowId: "wf-mixed",
+                definitionVersion: 1,
+                definitionSha256: sha,
+                botId: "bot-1",
+                status: currentRunStatus,
+                stepCount: 2,
+                completedSteps,
+                currentStepIndex: completedSteps,
+                updatedAt: 20,
+              },
+            ],
+          });
+        }
+        if (pathname === "/api/bots/workflows/run-mixed/steps") {
+          return jsonResponse({
+            workflowRun: {
+              workflowRunId: "run-mixed",
+              workflowId: "wf-mixed",
+              definitionVersion: 1,
+              definitionSha256: sha,
+              botId: "bot-1",
+              status: "WAITING_HANDOFF",
+              stepCount: 2,
+              completedSteps: 0,
+              currentStepIndex: 0,
+              updatedAt: 20,
+            },
+            steps: [
+              {
+                stepIndex: 0,
+                attempt: 1,
+                kind: "ask_owner",
+                status: "waiting_handoff",
+                llmCalls: 0,
+                outputJson: "{}",
+                startedAt: 1,
+                endedAt: 2,
+              },
+            ],
+            handoffs: [],
+          });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const { client, waitLoaded } = makeClientWithHandoffCapability(true);
+    renderWithClient(<WorkflowBuilder botId="bot-1" />, client);
+    await waitLoaded();
+
+    const row = await screen.findByTestId("workflow-run-row-run-mixed");
+    fireEvent.click(row.querySelector("button") as HTMLButtonElement);
+    await screen.findByTestId("workflow-step-badge-0-1");
+
+    currentRunStatus = "SUCCEEDED";
+    completedSteps = 2;
+    await act(async () => {
+      for (const listener of liveListeners) {
+        listener({
+          type: "schedule.updated",
+          payload: { botId: "bot-1", runId: "run-mixed" },
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    await waitFor(() => {
+      const badge = screen.getByTestId("workflow-run-badge-run-mixed");
+      expect(badge.textContent).toBe("기록상 완료 · 코딩 검증 미확인");
+      expect(badge.getAttribute("data-tone")).toBe("needs");
+    });
+  });
+
+  it("keeps ask_owner approve enabled when handoff capability is disabled and preserves routine-linked SUCCEEDED as done", async () => {
+    const linkedSha = "2".repeat(64);
+    const askSha = "3".repeat(64);
+    const postedBodies: unknown[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        if (method === "POST" && init?.body) {
+          postedBodies.push(JSON.parse(String(init.body)));
+        }
+        if (method === "GET" && pathname === "/api/bots/bot-1/workflows") {
+          return jsonResponse({
+            workflows: [
+              {
+                workflowId: "wf-ask-only",
+                botId: "bot-1",
+                version: 1,
+                definitionSha256: askSha,
+                name: "사람 확인 흐름",
+                description: "",
+                enabled: true,
+                trigger: { type: "manual" },
+                skillIds: [],
+                definition: {
+                  workflowId: "wf-ask-only",
+                  version: 1,
+                  botId: "bot-1",
+                  steps: [
+                    { kind: "ask_owner", stepName: "ask_1", question: "계속?", outputKey: "a" },
+                  ],
+                },
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ],
+          });
+        }
+        if (method === "GET" && pathname === "/api/bots/workflows") {
+          return jsonResponse({
+            workflows: [
+              {
+                workflowRunId: "run-linked-ok",
+                workflowId: "wf-routine-linked",
+                definitionVersion: 1,
+                definitionSha256: linkedSha,
+                botId: "bot-1",
+                status: "SUCCEEDED",
+                stepCount: 1,
+                completedSteps: 1,
+                currentStepIndex: 1,
+                stateJson: JSON.stringify({
+                  botRunId: "bot-run-42",
+                  routineId: "rt-1",
+                  workflowId: "wf-routine-linked",
+                }),
+                stateSha256: linkedSha,
+                updatedAt: 30,
+              },
+              {
+                workflowRunId: "run-ask-wait",
+                workflowId: "wf-ask-only",
+                definitionVersion: 1,
+                definitionSha256: askSha,
+                botId: "bot-1",
+                status: "WAITING_HANDOFF",
+                stepCount: 1,
+                completedSteps: 0,
+                currentStepIndex: 0,
+                updatedAt: 25,
+              },
+            ],
+          });
+        }
+        if (method === "GET" && pathname === "/api/bots/workflows/run-ask-wait/steps") {
+          return jsonResponse({
+            workflowRun: {
+              workflowRunId: "run-ask-wait",
+              workflowId: "wf-ask-only",
+              definitionVersion: 1,
+              definitionSha256: askSha,
+              botId: "bot-1",
+              status: "WAITING_HANDOFF",
+              stepCount: 1,
+              completedSteps: 0,
+              currentStepIndex: 0,
+              updatedAt: 25,
+            },
+            steps: [],
+            handoffs: [
+              {
+                handoffId: "h-ask-1",
+                workflowRunId: "run-ask-wait",
+                stepIndex: 0,
+                generation: 3,
+                kind: "ask_owner",
+                goalJson: "{}",
+                deadlineAt: 9999999999,
+                state: "dispatched",
+                resultJson: null,
+              },
+            ],
+          });
+        }
+        if (
+          method === "POST" &&
+          pathname === "/api/bots/workflows/run-ask-wait/handoffs/h-ask-1/complete"
+        ) {
+          return jsonResponse({
+            workflowRun: {
+              workflowRunId: "run-ask-wait",
+              workflowId: "wf-ask-only",
+              definitionVersion: 1,
+              definitionSha256: askSha,
+              botId: "bot-1",
+              status: "SUCCEEDED",
+              stepCount: 1,
+              completedSteps: 1,
+              currentStepIndex: 1,
+              updatedAt: 31,
+            },
+          });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const { client, waitLoaded } = makeClientWithHandoffCapability(false);
+    renderWithClient(<WorkflowBuilder botId="bot-1" />, client);
+    await waitLoaded();
+
+    const linkedBadge = await screen.findByTestId("workflow-run-badge-run-linked-ok");
+    expect(linkedBadge.textContent).toBe("SUCCEEDED");
+    expect(linkedBadge.getAttribute("data-tone")).toBe("done");
+
+    const askRow = screen.getByTestId("workflow-run-row-run-ask-wait");
+    fireEvent.click(askRow.querySelector("button") as HTMLButtonElement);
+    const approveBtn = (await screen.findByTestId("handoff-approve-h-ask-1")) as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(false);
+    fireEvent.click(approveBtn);
+
+    await waitFor(() => {
+      expect(postedBodies).toContainEqual({ output: { approved: true, generation: 3 } });
+    });
   });
 });
