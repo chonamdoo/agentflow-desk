@@ -12,20 +12,31 @@ import java.util.Locale
 
 object ChannelPairingsMapper {
     private const val MAX_DISPLAY_LABEL_CODE_POINTS = 48
+    private const val CONFIRM_CODE_SYMBOL_CLASS = "[A-HJ-NP-Z2-9]"
+    private const val PHONE_PUNCT_CHARS = "\\-\\u2010-\\u2015\\u2212\\uFF0D\\u00B7\\u318D\\u30FB."
+    private const val SENSITIVE_CONTEXT_LOOKBACK_CHARS = 16
     private val whitespaceRegex = Regex("[\\s\\p{Z}]+")
     private val asciiAlnumRunRegex = Regex("[A-Za-z0-9]+")
+    private val digitRunRegex = Regex("\\d+")
+    private val confirmCodeGrammarRegex = Regex("^$CONFIRM_CODE_SYMBOL_CLASS{8}$")
     private val embeddedUuidRegex = Regex(
         "(?<![A-Za-z0-9])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![A-Za-z0-9])",
     )
     private val embeddedHexHashRegex = Regex("(?<![A-Za-z0-9])[0-9a-fA-F]{16,}(?![A-Za-z0-9])")
-    private val embeddedConfirmCodeRegex = Regex("(?<![A-Za-z0-9])[A-HJ-NP-Z2-9]{8}(?![A-Za-z0-9])")
+    private val embeddedConfirmCodeRegex = Regex("(?<![A-Za-z0-9])$CONFIRM_CODE_SYMBOL_CLASS{8}(?![A-Za-z0-9])")
     private val embeddedSlackIdRegex = Regex("(?<![A-Za-z0-9])[UWCDG][A-Z0-9]{7,}(?![A-Za-z0-9])")
     private val embeddedMatrixIdRegex = Regex(
         "(?<![A-Za-z0-9._-])@[A-Za-z0-9._=+/-]+:[A-Za-z0-9][A-Za-z0-9.-]{2,}(?::\\d+)?(?![A-Za-z0-9.-])",
     )
     private val embeddedBotTokenRegex = Regex("(?<![A-Za-z0-9])\\d{6,}:[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")
-    private val embeddedNumericRegex = Regex(
-        "(?<![A-Za-z0-9])(?:\\+?\\d|\\(\\d{2,4}\\))(?:[\\d \\t\\-\\u2010-\\u2015\\u2212\\uFF0D\\u00B7\\u318D\\u30FB()]{3,}\\d)(?![A-Za-z0-9])",
+    private val embeddedContiguousNumericRegex = Regex(
+        "(?<![A-Za-z0-9])(?:\\+?\\d{8,}(?![A-Za-z0-9])|\\+?\\d{6,}(?![\\p{L}\\p{N}]))",
+    )
+    private val embeddedPunctuatedNumericRegex = Regex(
+        "(?<![A-Za-z0-9])(?:\\+\\d{1,3}[ \\t$PHONE_PUNCT_CHARS]*)?(?:\\(\\d{2,4}\\)[ \\t$PHONE_PUNCT_CHARS]*)?\\d{2,5}(?:[ \\t]*[$PHONE_PUNCT_CHARS][ \\t]*\\d{2,5}){1,3}(?![A-Za-z0-9])",
+    )
+    private val embeddedSpacedPhoneRegex = Regex(
+        "(?<![A-Za-z0-9])(?:(?:\\+\\d{1,3}(?:[ \\t]+\\(\\d{2,4}\\))?|\\(\\d{2,4}\\))(?:[ \\t]+\\d{2,4}){1,3}|\\d{2,4}(?:[ \\t]+\\d{2,4}){2,3})(?![\\p{L}\\p{N}])",
     )
     private val embeddedUpperIdCodeRegex = Regex("(?<![A-Za-z0-9])[A-Z0-9][A-Z0-9_-]{4,30}[A-Z0-9](?![A-Za-z0-9])")
     private val embeddedOpaqueTokenRegex = Regex(
@@ -53,36 +64,13 @@ object ChannelPairingsMapper {
         RegexOption.IGNORE_CASE,
     )
     private val urlSchemeRegex = Regex("(?<![A-Za-z0-9])https?://", RegexOption.IGNORE_CASE)
-    private val bracketPairSepRegex = Regex(
-        "^[\\])}>」』】〉》〕）］｝][ \\t]*[-\\u2010-\\u2015\\u2212\\uFF0D]?[ \\t]*[\\[({<「『【〈《〔（［｛]$",
+    private val explicitConfirmCodeContextRegex = Regex(
+        "(?:(?:확인|인증|페어링|보안)[ \\t_\\-]*(?:코드|번호)|(?<![A-Za-z0-9])(?:confirm(?:ation)?|verif(?:y|ication)|pairing|security|auth(?:entication)?|one[ \\t_\\-]*time)[ \\t_\\-]*(?:code|pin|passcode)(?![A-Za-z0-9]))",
+        RegexOption.IGNORE_CASE,
     )
-    private val dashChars = setOf(
-        '-',
-        '\u2010',
-        '\u2011',
-        '\u2012',
-        '\u2013',
-        '\u2014',
-        '\u2015',
-        '\u2212',
-        '\uFF0D',
-    )
-    private val splitPunctChars = dashChars + setOf(
-        '_',
-        '/',
-        '\u00B7',
-        '\u318D',
-        '\u30FB',
-        '\u2022',
-        '\u2027',
-        '.',
-        ',',
-        '\u3001',
-        ';',
-        ':',
-        '|',
-        '~',
-        '\u301C',
+    private val sensitiveCodeContextRegex = Regex(
+        "(?:코드|번호|인증|확인|페어링|보안|토큰|비밀|키|(?<![A-Za-z0-9])(?:code|pin|otp|passcode|token|secret|key|confirm(?:ation)?|verif(?:y|ication)?|pairing|auth)(?![A-Za-z0-9]))",
+        RegexOption.IGNORE_CASE,
     )
 
     fun map(dto: ChannelPairingsResponseDto): ChannelPairingsOverview {
@@ -224,6 +212,7 @@ object ChannelPairingsMapper {
     }
 
     private fun looksUnsafeText(text: String): Boolean {
+        if (explicitConfirmCodeContextRegex.containsMatchIn(text)) return true
         if (secretPrefixRegex.containsMatchIn(text)) return true
         if (jwtRegex.containsMatchIn(text) || lowerJwtRegex.containsMatchIn(text)) return true
         if (bearerAuthRegex.containsMatchIn(text) || hasBasicAuthCredential(text)) return true
@@ -232,11 +221,35 @@ object ChannelPairingsMapper {
         if (embeddedConfirmCodeRegex.containsMatchIn(text)) return true
         if (embeddedSlackIdRegex.containsMatchIn(text) || embeddedMatrixIdRegex.containsMatchIn(text)) return true
         if (embeddedBotTokenRegex.containsMatchIn(text)) return true
-        if (embeddedNumericRegex.findAll(text).any { it.value.count { ch -> ch in '0'..'9' } >= 5 }) return true
+        if (hasPhoneOrNumericSecret(text)) return true
         if (embeddedUpperIdCodeRegex.findAll(text).any { hasDigit(it.value) && hasLetter(it.value) }) return true
         if (embeddedOpaqueTokenRegex.findAll(text).any { hasDigit(it.value) && hasLetter(it.value) }) return true
-        if (hasEmbeddedSplitCode(text)) return true
+        if (hasEmbeddedSplitConfirmCode(text)) return true
         return false
+    }
+
+    private fun hasPhoneOrNumericSecret(text: String): Boolean {
+        if (embeddedContiguousNumericRegex.containsMatchIn(text)) return true
+        if (embeddedPunctuatedNumericRegex.findAll(text).any { match ->
+                val digitCount = match.value.count { it in '0'..'9' }
+                if (digitCount < 6) return@any false
+                val afterChar = text.getOrNull(match.range.last + 1)
+                if (afterChar != null && afterChar.isLetter()) {
+                    val hasPhonePrefix = match.value.startsWith("+") || match.value.contains('(')
+                    val groupCount = digitRunRegex.findAll(match.value).count()
+                    digitCount >= 8 && (groupCount >= 3 || hasPhonePrefix)
+                } else {
+                    true
+                }
+            }
+        ) {
+            return true
+        }
+        return embeddedSpacedPhoneRegex.findAll(text).any { match ->
+            val digitCount = match.value.count { it in '0'..'9' }
+            val hasPhonePrefix = match.value.startsWith("+") || match.value.startsWith("(")
+            (hasPhonePrefix && digitCount >= 7) || digitCount >= 9
+        }
     }
 
     private fun hasBasicAuthCredential(text: String): Boolean =
@@ -262,56 +275,52 @@ object ChannelPairingsMapper {
         return (upperCount >= 3 && hasLower) || upperCount == value.length
     }
 
-    private fun hasEmbeddedSplitCode(text: String): Boolean {
+    private fun hasEmbeddedSplitConfirmCode(text: String): Boolean {
         val runs = asciiAlnumRunRegex.findAll(text).toList()
         if (runs.size < 2) return false
 
-        for (i in 0 until runs.size - 1) {
-            val left = runs[i]
-            val right = runs[i + 1]
-            val sep = text.substring(left.range.last + 1, right.range.first)
-            val a = left.value
-            val b = right.value
+        for (start in 0 until runs.size - 1) {
+            val firstRun = runs[start]
+            if (firstRun.value.length >= 8) continue
 
-            if (a.length == 4 && b.length == 4 && isUpperAlnum(a) && isUpperAlnum(b)) {
-                if (isDashSeparator(sep)) return true
-                if (isSplitSeparator(sep) && (hasDigit(a) || hasDigit(b))) return true
-                if (isBracketPairSeparator(sep) && (hasDigit(a) || hasDigit(b))) return true
-            }
+            var totalLen = firstRun.value.length
+            var end = start
+            var hasPunctSep = false
 
-            if (a.length == 3 && b.length == 3 && isUpperAlnum(a) && isUpperAlnum(b) && isSplitSeparator(sep)) {
-                if ((hasLetter(a) && hasDigit(a)) || (hasLetter(b) && hasDigit(b))) return true
-                if (isDashSeparator(sep) && (hasDigit(a) || hasDigit(b))) return true
-            }
-
-            if (a.length == b.length && a.length in 3..4 && isLowerAlnum(a) && isLowerAlnum(b) && isSplitSeparator(sep)) {
-                if (hasLetter(a) && hasDigit(a) && hasLetter(b) && hasDigit(b)) return true
-            }
-        }
-
-        for (i in 0 until runs.size - 2) {
-            val groupLen = runs[i].value.length
-            if (groupLen !in 1..4) continue
-            if (!isUpperAlnum(runs[i].value)) continue
-
-            var end = i
-            var hasNonSpaceSep = false
-            while (end + 1 < runs.size) {
-                val next = runs[end + 1]
-                if (next.value.length != groupLen || !isUpperAlnum(next.value)) break
-                val sep = text.substring(runs[end].range.last + 1, next.range.first)
-                if (!isMultiGroupSplitSeparator(sep)) break
-                if (sep.any { it in splitPunctChars }) hasNonSpaceSep = true
+            while (end + 1 < runs.size && totalLen < 8) {
+                val nextRun = runs[end + 1]
+                val sep = text.substring(runs[end].range.last + 1, nextRun.range.first)
+                if (!isCodeSplitSeparator(sep)) break
+                if (sep.any { !it.isWhitespace() }) hasPunctSep = true
+                totalLen += nextRun.value.length
                 end++
             }
 
-            val count = end - i + 1
-            val digitGroups = (i..end).count { hasDigit(runs[it].value) }
-            if (digitGroups == 0) continue
+            if (totalLen != 8 || end == start) continue
 
-            if (groupLen == 1 && count >= 6) return true
-            if (groupLen >= 2 && count >= 3) {
-                if (groupLen >= 3 || count >= 4 || hasNonSpaceSep || digitGroups >= 2) {
+            val groupRuns = runs.subList(start, end + 1)
+            val joined = buildString(8) {
+                groupRuns.forEach { append(it.value) }
+            }
+            val upperJoined = joined.uppercase(Locale.ROOT)
+            if (!confirmCodeGrammarRegex.matches(upperJoined)) continue
+
+            val allUpper = groupRuns.all { isUpperAlnum(it.value) }
+            val allLower = groupRuns.all { isLowerAlnum(it.value) }
+            if (!allUpper && !allLower) continue
+
+            val uniformShape = groupRuns.all { it.value.length == firstRun.value.length }
+            val sensitiveContext = hasSensitiveCodeContext(text, firstRun.range.first)
+
+            if (allUpper) {
+                if (sensitiveContext) return true
+                if (uniformShape) {
+                    if (hasDigit(joined) || groupRuns.size >= 4) return true
+                    if (hasPunctSep && isStandaloneCodeSpan(text, runs, start, end)) return true
+                }
+            } else {
+                if (sensitiveContext && hasDigit(joined)) return true
+                if (uniformShape && hasPunctSep && groupRuns.all { hasLetter(it.value) && hasDigit(it.value) }) {
                     return true
                 }
             }
@@ -320,24 +329,38 @@ object ChannelPairingsMapper {
         return false
     }
 
-    private fun isDashSeparator(sep: String): Boolean {
-        val trimmed = sep.trim(' ', '\t')
-        return trimmed.length == 1 && trimmed[0] in dashChars
+    private fun isCodeSplitSeparator(sep: String): Boolean {
+        if (sep.isEmpty() || sep.length > 5) return false
+        var nonSpaceCount = 0
+        for (ch in sep) {
+            if (ch.isLetterOrDigit()) return false
+            if (!ch.isWhitespace()) {
+                nonSpaceCount++
+                if (nonSpaceCount > 3) return false
+            }
+        }
+        return true
     }
 
-    private fun isSplitSeparator(sep: String): Boolean {
-        if (sep.isNotEmpty() && sep.all { it == ' ' || it == '\t' }) return true
-        val trimmed = sep.trim(' ', '\t')
-        return trimmed.length == 1 && trimmed[0] in splitPunctChars
+    private fun isStandaloneCodeSpan(text: String, runs: List<MatchResult>, start: Int, end: Int): Boolean {
+        if (start > 0) {
+            val prevSep = text.substring(runs[start - 1].range.last + 1, runs[start].range.first)
+            if (isCodeSplitSeparator(prevSep) && prevSep.any { !it.isWhitespace() }) return false
+        }
+        if (end + 1 < runs.size) {
+            val nextSep = text.substring(runs[end].range.last + 1, runs[end + 1].range.first)
+            if (isCodeSplitSeparator(nextSep) && nextSep.any { !it.isWhitespace() }) return false
+        }
+        return true
     }
 
-    private fun isMultiGroupSplitSeparator(sep: String): Boolean {
-        if (sep.isNotEmpty() && sep.all { it == ' ' || it == '\t' }) return true
-        val trimmed = sep.trim(' ', '\t')
-        return trimmed.length == 1 && trimmed[0] in splitPunctChars && trimmed[0] != ':'
+    private fun hasSensitiveCodeContext(text: String, beforeIndex: Int): Boolean {
+        if (beforeIndex <= 0) return false
+        val minEnd = beforeIndex - SENSITIVE_CONTEXT_LOOKBACK_CHARS
+        return sensitiveCodeContextRegex.findAll(text).any { match ->
+            match.range.last < beforeIndex && match.range.last >= minEnd
+        }
     }
-
-    private fun isBracketPairSeparator(sep: String): Boolean = bracketPairSepRegex.matches(sep)
 
     private fun isUpperAlnum(value: String): Boolean = value.all { it in 'A'..'Z' || it in '0'..'9' }
 

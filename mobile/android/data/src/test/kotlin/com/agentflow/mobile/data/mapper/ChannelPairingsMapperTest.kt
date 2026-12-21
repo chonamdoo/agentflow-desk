@@ -431,4 +431,112 @@ class ChannelPairingsMapperTest {
         assertEquals("task-force", mapped.pending.single().displayLabel)
         assertEquals(0, mapped.connected.size)
     }
+
+    @Test
+    fun blocksAllLetterAndArbitraryPunctuationSplitConfirmationCodesAndSensitiveContext() {
+        val blockedInputs = listOf(
+            "확인 코드:ABCD EFGH",
+            "확인 코드:ABCD/EFGH",
+            "확인 코드:K7M9#P2Q4",
+            "확인 코드:K7M9(P2Q4",
+            "확인 코드:K7M9(P2Q4)",
+            "확인 코드:ABCD#EFGH",
+            "확인 코드:K7M9!P2Q4",
+            "확인 코드 안내",
+            "Confirmation Code: ABCD EFGH",
+            "pairing code: K7M9#P2Q4",
+            "코드:ABCD EFGH",
+            "ABCD/EFGH",
+            "K7M9#P2Q4",
+            "K7M9(P2Q4",
+            "연락처:010 1234 5678",
+            "연락처:+82 10 1234 5678",
+            "연락처:(010) 1234 5678",
+            "연락처:+1 (415) 555-0199",
+        )
+
+        val dto = ChannelPairingsResponseDto(
+            pending = blockedInputs.mapIndexed { idx, rawName ->
+                PendingChannelPairingDto(
+                    id = "r2-p-$idx",
+                    pairingId = "r2-pair-$idx",
+                    status = "pending",
+                    provider = "telegram",
+                    senderId = "r2-sender-$idx",
+                    displayName = rawName,
+                    requestedScopes = listOf("board:read"),
+                )
+            },
+            pairings = blockedInputs.mapIndexed { idx, rawName ->
+                PairedChannelDto(
+                    id = "r2-c-$idx",
+                    provider = "slack",
+                    senderId = "r2-sender-$idx",
+                    displayName = rawName,
+                    scopes = listOf("board:read"),
+                )
+            },
+        )
+
+        val mapped = ChannelPairingsMapper.map(dto)
+
+        assertEquals(blockedInputs.size, mapped.pending.size)
+        mapped.pending.forEachIndexed { idx, item ->
+            assertEquals("pending leaked input[$idx]: ${blockedInputs[idx]}", "Telegram 페어링 요청", item.displayLabel)
+        }
+
+        assertEquals(blockedInputs.size, mapped.connected.size)
+        mapped.connected.forEachIndexed { idx, item ->
+            assertEquals("connected leaked input[$idx]: ${blockedInputs[idx]}", "Slack 연결", item.displayLabel)
+        }
+
+        val serialized = mapped.toString()
+        listOf("ABCD", "EFGH", "K7M9", "P2Q4", "확인 코드", "010 1234 5678", "555-0199").forEach { forbidden ->
+            assertFalse("forbidden leak: $forbidden", serialized.contains(forbidden))
+        }
+    }
+
+    @Test
+    fun preservesScheduleAcronymAndOpsLabelsWithoutFalsePositives() {
+        val safeLabels = listOf(
+            "2026 12월 배포",
+            "2026 1분기 회고",
+            "AWS EC2 알림",
+            "K8S OPS",
+            "AWS EC2 RDS",
+            "desk-ops",
+            "2026 12 배포",
+            "2026 12 21 배포",
+            "AWS EC2 V2",
+            "코드 리뷰 채널",
+        )
+
+        val dto = ChannelPairingsResponseDto(
+            pending = safeLabels.mapIndexed { idx, label ->
+                PendingChannelPairingDto(
+                    id = "r2-safe-p-$idx",
+                    pairingId = "r2-safe-pair-$idx",
+                    status = "pending",
+                    provider = "telegram",
+                    senderId = "r2-safe-sender-$idx",
+                    displayName = label,
+                    requestedScopes = listOf("board:read"),
+                )
+            },
+            pairings = safeLabels.mapIndexed { idx, label ->
+                PairedChannelDto(
+                    id = "r2-safe-c-$idx",
+                    provider = "slack",
+                    senderId = "r2-safe-sender-$idx",
+                    displayName = label,
+                    scopes = listOf("board:read"),
+                )
+            },
+        )
+
+        val mapped = ChannelPairingsMapper.map(dto)
+
+        assertEquals(safeLabels, mapped.pending.map { it.displayLabel })
+        assertEquals(safeLabels, mapped.connected.map { it.displayLabel })
+    }
 }
