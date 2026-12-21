@@ -3,10 +3,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
-use desk_protocol::DeskError;
+use desk_protocol::{DeskError, SetupCompleteResponse};
 use serde::{Deserialize, Serialize};
 
 pub const RECOVERED: &str = "이전 설정을 저장하지 못했습니다. 여기서 이어가세요.";
+pub const BUSY: &str = "다른 창에서 설정 저장 기록을 변경하고 있습니다. 잠시 후 다시 시도하세요.";
+pub const RECORD_ERROR: &str =
+    "설정 저장 기록을 갱신하지 못했습니다. 저장 공간과 폴더 권한을 확인하세요.";
 pub const REJECTED: &str = "설정을 저장하지 못했습니다. 설정 저장만 다시 시도하세요.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,9 +54,25 @@ fn private_file(path: &Path, new: bool) -> Result<File> {
     Ok(options.open(path)?)
 }
 
+fn wait_for_lock(file: &File, mut pause: impl FnMut()) -> Result<()> {
+    for _ in 0..5 {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => pause(),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    file.try_lock()?;
+    Ok(())
+}
+
 impl Store {
     pub fn resolve(registry: Option<&Path>, scope: Option<&str>) -> Option<Self> {
-        let scope = scope.filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))?;
+        let scope = scope.filter(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        })?;
         let path = registry?
             .parent()?
             .join("setup-recovery")
@@ -79,7 +98,9 @@ impl Store {
         builder.recursive(true).create(dir)?;
         ensure!(dir.symlink_metadata()?.is_dir());
         let file = private_file(&self.path.with_extension("lock"), false)?;
-        file.try_lock()?;
+        wait_for_lock(&file, || {
+            std::thread::sleep(std::time::Duration::from_millis(2))
+        })?;
         Ok(file)
     }
 
@@ -145,6 +166,52 @@ impl Store {
     }
 }
 
+pub fn reserve(store: Option<&Store>, start: bool) -> Result<Option<Attempt>, &'static str> {
+    store
+        .map(|store| store.begin(start))
+        .transpose()
+        .map_err(|err| {
+            if matches!(
+                err.downcast_ref::<std::fs::TryLockError>(),
+                Some(std::fs::TryLockError::WouldBlock)
+            ) {
+                BUSY
+            } else {
+                RECORD_ERROR
+            }
+        })
+}
+
+pub fn settle(
+    attempt: Option<&Attempt>,
+    current: Option<&Store>,
+    result: Result<SetupCompleteResponse, DeskError>,
+) -> Option<Result<SetupCompleteResponse, String>> {
+    if let Some(attempt) = attempt {
+        let recorded = attempt.finish(result.as_ref().err());
+        if current.is_some() && !attempt.matches(current) {
+            return None;
+        }
+        if !result
+            .as_ref()
+            .is_ok_and(SetupCompleteResponse::is_completed)
+        {
+            match recorded {
+                Ok(true) if attempt.matches(current) => {}
+                Ok(_) => return None,
+                Err(_) => return Some(Err(RECORD_ERROR.to_owned())),
+            }
+        }
+    }
+    Some(result.map_err(|err| {
+        if attempt.is_some_and(|attempt| attempt.is_refusal(&err)) {
+            REJECTED.to_owned()
+        } else {
+            err.to_string()
+        }
+    }))
+}
+
 impl Attempt {
     pub fn matches(&self, current: Option<&Store>) -> bool {
         Some(&self.store) == current
@@ -187,21 +254,33 @@ mod tests {
     use crate::{reconcile_setup_entry, setup_view::SetupViewState};
     use desk_protocol::{ProviderRegistry, SetupStatusResponse};
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture(PathBuf);
 
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "af-setup-recovery-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir(&root).unwrap();
-            Self(root)
+            static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            Self::create_in(&base, pid, nanos, &NEXT_FIXTURE_ID)
+        }
+
+        fn create_in(base: &Path, pid: u32, nanos: u128, next_id: &AtomicU64) -> Self {
+            for _ in 0..1024 {
+                let seq = next_id.fetch_add(1, Ordering::Relaxed);
+                let root = base.join(format!("af-setup-recovery-{pid}-{nanos}-{seq}"));
+                match fs::create_dir(&root) {
+                    Ok(()) => return Self(root),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("failed to create {}: {err}", root.display()),
+                }
+            }
+            panic!("failed to create fixture dir in {}", base.display());
         }
 
         fn open(&self, id: &str) -> Store {
@@ -317,5 +396,139 @@ mod tests {
         fs::write(&a.path, "{").unwrap();
         assert!(a.reconcile(false).is_err());
         assert!(!fixture.0.join("cloud-hosts.json").exists());
+    }
+
+    #[test]
+    fn setup_recovery_storage_conflict_is_not_a_connection_failure_or_a_stale_result() {
+        let fixture = Fixture::new();
+        let store = fixture.open("a");
+        let attempt = store.begin(true).unwrap();
+        let mut owner = Some(store.lock().unwrap());
+        let file = private_file(&store.path.with_extension("lock"), false).unwrap();
+        let mut retries = 0;
+        wait_for_lock(&file, || {
+            retries += 1;
+            drop(owner.take());
+        })
+        .unwrap();
+        assert_eq!(retries, 1);
+        assert!(matches!(reserve(Some(&store), false), Err(BUSY)));
+        let response = settle(Some(&attempt), Some(&store), Err(refused(store.scope())));
+        assert_eq!(response, Some(Err(RECORD_ERROR.to_owned())));
+        drop(file);
+        assert!(!store.reconcile(false).unwrap());
+        assert_eq!(
+            settle(Some(&attempt), Some(&store), Err(refused(store.scope()))),
+            Some(Err(REJECTED.to_owned()))
+        );
+        assert!(store.reconcile(false).unwrap());
+        let conflict = store
+            .path
+            .with_extension(format!("{}.2.tmp", std::process::id()));
+        fs::write(&conflict, "kept").unwrap();
+        assert!(matches!(reserve(Some(&store), false), Err(RECORD_ERROR)));
+        assert_eq!(fs::read_to_string(conflict).unwrap(), "kept");
+        assert!(store.reconcile(false).unwrap());
+        assert!(reserve(None, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn setup_recovery_scope_loss_does_not_erase_a_confirmed_rejection_or_apply_it_elsewhere() {
+        let fixture = Fixture::new();
+        let store = fixture.open("a");
+        let other = fixture.open("b");
+        for current in [None, Some(&other)] {
+            let attempt = store.begin(true).unwrap();
+            assert!(settle(Some(&attempt), current, Err(refused(store.scope()))).is_none());
+            assert!(store.reconcile(false).unwrap());
+            assert!(!other.reconcile(false).unwrap());
+        }
+        let stale = store.begin(true).unwrap();
+        let fresh = store.begin(false).unwrap();
+        assert!(settle(Some(&stale), Some(&store), Err(refused(store.scope()))).is_none());
+        assert!(fresh.finish(None).unwrap());
+        assert!(!store.reconcile(false).unwrap());
+    }
+
+    #[test]
+    fn setup_recovery_confirmed_success_survives_a_new_sequence_completion_or_missing_scope() {
+        let fixture = Fixture::new();
+        let store = fixture.open("a");
+        let done = SetupCompleteResponse {
+            setup_completed: Some(true),
+            ..Default::default()
+        };
+        for start in [true, false] {
+            let first = store.begin(start).unwrap();
+            let last = store.begin(true).unwrap();
+            assert_eq!(
+                settle(Some(&first), Some(&store), Ok(done.clone())),
+                Some(Ok(done.clone()))
+            );
+            assert!(last.finish(Some(&refused(store.scope()))).unwrap());
+            assert!(store.reconcile(false).unwrap());
+            let attempt = store.begin(start).unwrap();
+            assert!(!store.reconcile(true).unwrap());
+            assert_eq!(
+                settle(Some(&attempt), Some(&store), Ok(done.clone())),
+                Some(Ok(done.clone()))
+            );
+            let next = store.begin(start).unwrap();
+            assert_eq!(
+                settle(Some(&next), None, Ok(done.clone())),
+                Some(Ok(done.clone()))
+            );
+        }
+    }
+
+    #[test]
+    fn setup_recovery_refresh_does_not_turn_a_current_refusal_into_an_old_one() {
+        let fixture = Fixture::new();
+        let store = fixture.open("a");
+        let status = SetupStatusResponse {
+            ready: true,
+            ..Default::default()
+        };
+        let mut state = SetupViewState::default();
+        let refresh = |state: &mut SetupViewState| {
+            reconcile_setup_entry(
+                state,
+                &status,
+                &ProviderRegistry::default(),
+                Some(store.clone()),
+                false,
+            )
+        };
+        assert!(!refresh(&mut state));
+        let attempt = store.begin(true).unwrap();
+        state.error_message = settle(Some(&attempt), Some(&store), Err(refused(store.scope())))
+            .unwrap()
+            .err();
+        assert!(!refresh(&mut state));
+        assert_eq!(state.error_message.as_deref(), Some(REJECTED));
+        state.error_message = None;
+        assert!(!refresh(&mut state));
+        assert!(state.error_message.is_none());
+        state.reset_for_new_connection();
+        assert!(refresh(&mut state));
+        assert_eq!(state.error_message.as_deref(), Some(RECOVERED));
+    }
+
+    #[test]
+    fn setup_recovery_fixture_creates_unique_dirs_and_skips_existing() {
+        let parent = Fixture::new();
+        let next_id = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = 42;
+        let name = format!("af-setup-recovery-{pid}-{nanos}-0");
+        let existing = parent.0.join(name);
+        fs::create_dir(&existing).unwrap();
+        let first = Fixture::create_in(&parent.0, pid, nanos, &next_id);
+        let second = Fixture::create_in(&parent.0, pid, nanos, &next_id);
+        assert_ne!(first.0, existing);
+        assert_ne!(first.0, second.0);
+        assert!(existing.is_dir());
+        assert!(first.0.is_dir());
+        assert!(second.0.is_dir());
     }
 }

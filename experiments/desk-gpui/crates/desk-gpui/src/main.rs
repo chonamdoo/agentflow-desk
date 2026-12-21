@@ -12859,24 +12859,15 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SetupCompleted(_, _, attempt, res) => {
-                if let Some(attempt) = &attempt
-                    && (!attempt.matches(self.setup_state.recovery.as_ref())
-                        || matches!(attempt.finish(res.as_ref().err()), Ok(false)))
-                {
+                let Some(res) = setup_recovery::settle(
+                    attempt.as_ref(),
+                    self.setup_state.recovery.as_ref(),
+                    res,
+                ) else {
                     self.setup_state.completing = false;
                     cx.notify();
                     return;
-                }
-                let res = res.map_err(|err| {
-                    if attempt
-                        .as_ref()
-                        .is_some_and(|attempt| attempt.is_refusal(&err))
-                    {
-                        setup_recovery::REJECTED.to_owned()
-                    } else {
-                        err.to_string()
-                    }
-                });
+                };
                 if apply_setup_completed(
                     &mut self.setup_state,
                     &mut self.center_mode,
@@ -12973,15 +12964,15 @@ impl DeskApp {
                     }
                     SetupAction::Complete | SetupAction::Skip => {
                         if !self.setup_state.completing {
-                            if self.backend.complete_setup(
+                            match self.backend.complete_setup(
                                 generation,
                                 self.setup_state.recovery.as_ref(),
                                 action == SetupAction::Complete,
                             ) {
-                                begin_setup_completion(&mut self.setup_state);
-                            } else {
-                                self.setup_state.error_message =
-                                    Some("연결을 확인한 뒤 다시 시도하세요.".to_owned());
+                                Ok(()) => begin_setup_completion(&mut self.setup_state),
+                                Err(message) => {
+                                    self.setup_state.error_message = Some(message.to_owned())
+                                }
                             }
                         }
                     }
@@ -22894,13 +22885,25 @@ fn reconcile_setup_entry(
     user_navigated_away: bool,
 ) -> bool {
     let complete = state.settings_setup_completed || status.is_completed();
+    let same_scope = state.recovery == store;
     state.recovery = store;
-    let recovered = state
+    let rejected = state
         .recovery
         .as_ref()
         .is_some_and(|store| store.reconcile(complete).unwrap_or(false));
-    state.error_message = recovered.then(|| setup_recovery::RECOVERED.to_owned());
-    let enter = (recovered && !state.auto_entry_evaluated && !user_navigated_away)
+    let recover_now = rejected && !state.auto_entry_evaluated && !user_navigated_away;
+    if recover_now {
+        state.error_message = Some(setup_recovery::RECOVERED.to_owned());
+    } else if !(rejected
+        && same_scope
+        && matches!(
+            state.error_message.as_deref(),
+            Some(setup_recovery::RECOVERED | setup_recovery::REJECTED)
+        ))
+    {
+        state.error_message = None;
+    }
+    let enter = recover_now
         || should_auto_enter_setup(
             status,
             registry,

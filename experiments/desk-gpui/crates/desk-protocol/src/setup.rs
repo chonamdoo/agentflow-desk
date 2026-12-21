@@ -294,7 +294,8 @@ impl DeskClient {
                 scoped
                     && raw["setupCompleted"].is_boolean()
                     && s.len() == 64
-                    && s.bytes().all(|c| c.is_ascii_hexdigit())
+                    && s.bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
             })
             .map(str::to_owned);
         Ok((serde_json::from_value(raw)?, scope))
@@ -381,9 +382,10 @@ mod tests {
             ),
             (json!({"ready":true,"setupCompleted":false}), None),
             (
-                json!({"ready":true,"setupRecoveryScope":"../invalid"}),
+                json!({"ready":true,"setupCompleted":false,"setupRecoveryScope":scope.to_ascii_uppercase()}),
                 None,
             ),
+            (json!({"ready":true,"setupRecoveryScope":scope}), None),
             (
                 json!({"setupCompleted":false,"setupRecoveryScope":"../invalid"}),
                 None,
@@ -397,6 +399,20 @@ mod tests {
             handle.await.unwrap();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn setup_recovery_rejects_non_boolean_completion_with_valid_scope() {
+        let payload =
+            json!({"ready":true,"setupCompleted":"false","setupRecoveryScope":"a".repeat(64)});
+        let (base_url, handle) =
+            spawn_mock_server("GET", "/api/setup/status?recovery=1", payload.to_string()).await;
+        let client = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        assert!(matches!(
+            client.get_scoped_setup_status(false).await,
+            Err(DeskError::Decode(_))
+        ));
+        handle.await.unwrap();
     }
 
     #[test]

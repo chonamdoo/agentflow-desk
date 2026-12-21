@@ -4399,18 +4399,14 @@ impl BackendController {
         generation: u64,
         recovery: Option<&crate::setup_recovery::Store>,
         start: bool,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let Some((request, client)) =
             self.quota_request(generation, &self.quota_requests.setup_save)
         else {
-            return false;
+            return Err("연결을 확인한 뒤 다시 시도하세요.");
         };
         let tx = self.ui_tx.clone();
-        let attempt = match recovery.map(|store| store.begin(start)).transpose() {
-            Ok(attempt) => attempt,
-            Err(err) if err.is::<std::fs::TryLockError>() => return false,
-            Err(_) => None,
-        };
+        let attempt = crate::setup_recovery::reserve(recovery, start)?;
         let scope = recovery.map(|store| store.scope().to_owned());
         self.runtime.spawn(async move {
             let res = client.complete_scoped_setup(scope.as_deref()).await;
@@ -4420,7 +4416,7 @@ impl BackendController {
                 ))
                 .await;
         });
-        true
+        Ok(())
     }
 
     pub fn fetch_setup_login_command(

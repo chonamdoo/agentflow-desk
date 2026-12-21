@@ -1,12 +1,22 @@
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::{self, Write};
 use std::path::Path;
 
+#[cfg(unix)]
 use af_desk_db::write::sha256_lower_hex;
+#[cfg(unix)]
 use uuid::Uuid;
 
 const OWNER: &str = "desktop_owner:local-human";
 
+#[cfg(not(unix))]
+pub(crate) fn initialize(_: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 pub(crate) fn initialize(data_dir: &Path) -> Option<String> {
     let path = data_dir.join("setup-installation-id");
     let marker = match fs::File::create_new(&path) {
@@ -33,10 +43,7 @@ pub(crate) fn initialize(data_dir: &Path) -> Option<String> {
     if !db.is_file() {
         return None;
     }
-    #[cfg(unix)]
     let owner = std::os::unix::fs::MetadataExt::uid(&db);
-    #[cfg(not(unix))]
-    let owner = 0u32;
     let created = db
         .created()
         .ok()?
@@ -56,6 +63,13 @@ pub(crate) fn for_actor<'a>(scope: Option<&'a str>, actor: &str) -> Option<&'a s
 mod tests {
     use super::*;
 
+    #[cfg(not(unix))]
+    #[test]
+    fn setup_recovery_omits_scope_when_the_owner_is_unknown() {
+        assert!(initialize(Path::new(".")).is_none());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn setup_recovery_only_follows_the_same_owner_and_installation() {
         let root = std::env::temp_dir().join(format!("af-setup-scope-{}", Uuid::new_v4()));
