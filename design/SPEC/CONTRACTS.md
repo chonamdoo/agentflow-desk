@@ -1986,11 +1986,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   - **캘린더 조회 허용(#2059).** PA07부터 §26.10의 유효한 비공개 대화 `calendar.availability` 허용도 단독으로 `personal_assist.connector_read`를 연다. 이 작업의 허용과 실행은 같은 연결 종류와 동의를 확인한다. 마지막 유효한 허용이 사라지면 닫는다.
   - **비공개 대화 조회 허용(#2051).** PA06부터 §26.10의 유효한 워크플로 허용 또는 비공개 대화의 유효한 목록 허용이 있으면 `personal_assist.connector_read`를 연다. 마지막 허용이 사라지면 닫는다. 각각의 실행은 해당 범위의 권한만 사용한다. `PUT /api/personal-connections/chat-permission`은 인증·경로·소유자·소유 관계·입력을 검사한다. 첫 허용도 가능하도록 이 관리 경로는 `personal_assist.connector_read`와 기존 조회 허용 검사만 면제한다. 상위 기동 제한·긴급 중단·소유자 검사를 유지한다. 허용을 추가할 때 서버가 확인한 연결 버전과 활성 상태를 쓰기 트랜잭션 안에서 대조한다. 이미 철회됐거나 정리 대기 중인 연결에는 권한을 부여하지 않는다. 허용 변경과 버전 증가는 원자적으로 확정한다. 직접 조회와 일반 메시지 전송의 기존 규칙은 유지한다.
   - **Slack 허용 채널 조회(#2007, PA09).** PA09부터 로컬 설치 소유자는 `POST /api/personal-connections/slack-link`로 기존 Slack 봇 커넥터를 `auth.test`의 워크스페이스·봇 식별자와 대조해 개인 연결로 묶고, 비공개 대화의 `channel.history` 허용을 부여할 수 있다. 유효한 `channel.history` 허용도 단독으로 `personal_assist.connector_read`를 열며 마지막 유효한 허용이 사라지면 닫는다. `POST /api/personal-connections/slack-link`는 조회 기능 표지와 기존 조회 허용 검사만 제외하고 기동 제한·긴급 중단·로컬 소유자·소유 관계·입력을 유지한다. 봇 토큰 접근은 `authMode: "bot_token"`으로 구분하며 사용자 개인 로그인으로 표시하지 않는다. 관리 응답에는 워크스페이스·봇 식별 원문을 노출하지 않으며, 허용 목록 외 채널과 개인 메시지(`im`/`mpim`)는 차단한다.
-  - **기기 일회 조회 허용(#2014).** PA16부터 `personal_assist.device_query`(`CapabilityId::PersonalDeviceQuery`)를 등록하고 `POST /api/personal-connections/device/query`, `GET /api/personal-connections/device/pending`, `POST /api/personal-connections/device/respond`를 닫는다. 기본 상태는 `disabled`이며, 살아 있는 `mobile:standard` 기기 세션에 유효한 비공개 대화 조회 허용이 하나 이상 있을 때만 연다. 마지막 유효 허용이 사라지거나 기기 세션이 해제·만료되거나 긴급 중단되면 닫는다. 첫 허용과 기기 상태 보고를 위해 `PUT /api/personal-connections/device-permission`과 `PUT /api/personal-connections/device-presence`는 `personal_assist.device_query` 기능 표지 검사만 면제하며, 인증·경로·주체(`mobile:readonly` 차단)·소유자·기기 세션 검증은 유지한다.
+  - **기기 일회 조회 허용(#2014).** PA16부터 `personal_assist.device_query`(`CapabilityId::PersonalDeviceQuery`)를 등록하고 `POST /api/personal-connections/device/query`, `GET /api/personal-connections/device/pending`, `POST /api/personal-connections/device/respond`, `POST /api/personal-connections/device/discovery`(§50.4)를 닫는다. 기본 상태는 `disabled`이며, 살아 있는 `mobile:standard` 기기 세션에 유효한 비공개 대화 조회 허용이 하나 이상 있을 때만 연다. 마지막 유효 허용이 사라지거나 기기 세션이 해제·만료되거나 긴급 중단되면 닫는다. 첫 허용과 기기 상태 보고를 위해 `PUT /api/personal-connections/device-permission`과 `PUT /api/personal-connections/device-presence`는 `personal_assist.device_query` 기능 표지 검사만 면제하며, 인증·경로·주체(`mobile:readonly` 차단)·소유자·기기 세션 검증은 유지한다.
 - **다중 구독 로그인 및 선택형 CLI 자동 업데이트 표지 (`#1981`, `#1982`, §26.7·§32, `NotBuilt == 0` 래칫 준수).** 아래 두 표지를 `CapabilityId`에 등록한다. 기본 상태는 둘 다 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 `#1982` 계약 개정에서는 제품 실행을 켜지 않는다:
   - `providers.multi_account_login` (§26.7): 안전한 서버 계정 고정·신원 검증·수동 전환 구현(`#1983`, `#1985`–`#1987`)과 관리 UI(`#1989`) 검증이 완료된 뒤에만 `available`로 연다. 꺼진 동안 기존 단일 로그인과 수동 단일 계정 경로는 유지하며 다중 프로필 추가·전환 UI는 숨긴다.
   - `providers.cli_auto_update` (§32): 기존 수동 갱신 표지 `providers.cli_update`와 분리한다. 공식 최신 버전 조회·설치 결과 판정(`#1984`), 유휴 자동 설치 스케줄러(`#1988`), 동의·복구 UI(`#1990`) 검증이 완료된 뒤에만 `available`로 연다. 표지가 `available`이 되어도 CLI별 소유자 동의 기본값은 항상 `false`다. `items`에 이 id가 없으면 클라이언트는 자동 업데이트 토글을 노출하지 않는다.
 - **에이전트 설정 hooks·skills 읽기 전용 표지.** `GET /api/agent-config/hooks`와 `GET /api/agent-config/skills`는 읽기 전용 목록이다. 스냅숏 전용 표지 `agent_config.hooks_skills_write`는 `unavailable`(`disabled`)다. 인증된 `POST /api/agent-config/hooks`, `POST /api/agent-config/hooks/diff`, `POST /api/agent-config/skills`, `POST /api/agent-config/skills/diff`는 `501 read_only_config`를 반환한다. `agent_config.diff`는 `GET /api/agent-config/diff`를 뜻하며 hooks·skills 편집을 뜻하지 않는다.
+- **옵트인 설정 우선순위와 읽기 전용 사전 탐색 (`#2371`, `ADR-0037`).** `capabilities.schema`는 `1`을 유지하고 새 표지 ID나 `available` 항목 내부 메타데이터를 추가하지 않는다. 설정 우선순위, `GET /api/settings/feature-status`, `GET /api/lsp/status` 확장 필드(`R-06`), `POST /api/personal-connections/device/discovery`(`R-07`)는 §50을 따른다.
 
 ---
 
@@ -3262,7 +3263,172 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 50. 옵트인 기능 설정 우선순위와 읽기 전용 사전 탐색 계약 (`#2371`, `ADR-0037`)
+
+이 절은 `#2371`(`O-01`–`O-09`, `R-06`, `R-07`)의 소유자 설정 키, 쓰기 주체·거절 규칙, 우선순위, 읽기 전용 운영 상태 및 사전 탐색 와이어 계약을 정의한다. 기존 `capabilities.schema`(`1`)와 닫힌 사유 집합(`§28`)은 바꾸지 않는다.
+
+### 50.1 설정 키, 쓰기 주체, 거절 규칙 및 우선순위
+
+`PATCH /api/settings`로 갱신하는 옵트인 설정 키는 아래와 같다.
+
+| JSON 경로 | 저장 타입 | 쓰기 주체 | 미기재(`null`/부재) 시 동작 | 거절 규칙 |
+|---|---|---|---|---|
+| `lsp.enabled` | `boolean` | `desktop_owner:`·`Local` 전용 | 레거시 `AFDESK_LSP_ENABLED` 폴백, 없으면 `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
+| `lsp.bridgeEnabled` | `boolean` | `desktop_owner:`·`Local` 전용 | 매니저 실효 상태 상속 | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
+| `lsp.directDownload` | `boolean` | `desktop_owner:`·`Local` 전용 | 레거시 `AFDESK_LSP_DIRECT_DOWNLOAD` 폴백, 없으면 `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
+| `sessions.conversationQuote` | `boolean` | `is_owner_approval_actor` | `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
+| `sessions.approvedRecall` | `boolean` | `is_owner_approval_actor` | `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch`, 선행 조건 미충족 시 `true` 쓰기 `409 release_prerequisite_unmet` |
+| `bots.memoryRestoreReview` | `boolean` | `desktop_owner:`·`Local` 전용 | `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
+| `providers.multiAccountLogin` | `boolean` | `is_owner_approval_actor` | 출시 조건 충족 시 `AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE` 폴백, 미충족 시 `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch`, 선행 조건 미충족 시 `true` 쓰기 `409 release_prerequisite_unmet` |
+| `providers.agyReadOnlySandbox` | `boolean \| null` | `is_owner_approval_actor` | 레거시 `AFDESK_AGY_PM_SANDBOX` 폴백 | 비소유자 `403 owner_required`, `boolean`/`null` 외 `400 invalid_settings_patch` |
+| `providers.claudeForceLivePreflight` | `boolean` | `is_owner_approval_actor` | 레거시 `AFDESK_CLAUDE_LIVE_PREFLIGHT` 폴백, 없으면 `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
+
+- **부모 객체 우회 차단:** `lsp`, `sessions`, `bots`, `providers` 부모 키를 `null`이나 비객체로 보내 보호된 하위 키를 통째로 지우는 요청도 비소유자에게 `403 owner_required`, 소유자에게 `400 invalid_settings_patch`로 거절한다.
+- **음성 사례:** `mobile:standard`·`mobile:readonly`가 어느 옵트인 키를 쓰거나 `ssh_attach:`가 `desktop_owner:`·`Local` 전용 키(`lsp.*`, `bots.memoryRestoreReview`)를 쓰면 `403 owner_required`로 거절하고 실효 변경은 `0`건이다. (현행 `PATCH /api/settings`는 `server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:463-496`·`server-rs/crates/af-desk-server/src/auth.rs:1129-1150`에서 `lsp.*`·`sessions.*`·`bots.*`를 아직 막지 않으며, 후속 PR 12에서 이 표대로 닫는다.)
+- **우선순위:** (1) 전역 안전·Class B 끄기 스위치(`AFDESK_B_OFF=1` 등) → (2) 필수 플랫폼·의존성·보안 검사 및 출시 선행 조건 게이트 → (3) 저장된 소유자 설정값 → (4) 레거시 환경변수 폴백(부재 시에만) → (5) 기본 꺼짐.
+- **명시적 `false` 우선 및 업그레이드 안내:** 저장된 `false`는 긍정 레거시 환경변수보다 항상 우선한다. 환경변수 폴백이 있는 키는 부재 상태와 명시적 `false`를 구분하며, 폴백 해석 전에 기본 `false`를 디스크에 채우지 않는다. 기존 `lsp_opt_in_enabled`(`server-rs/crates/af-desk-server/src/capability/misc.rs:69-76`)는 `AFDESK_LSP_ENABLED=1`이 저장된 `false`를 이겼고 `agy_pm_sandbox_support_for_opt_in`(`server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:309-316`)도 `Some(false)`에서 환경변수로 내려갔다. 이 변경으로 의도적으로 우선순위가 역전되므로, 디스크에 `lsp.enabled: false`가 있는 채로 `AFDESK_LSP_ENABLED=1`을 쓰던 설치는 업그레이드 후 실효값이 `false`가 되며 `GET /api/settings/feature-status`·`GET /api/lsp/status`·변경 기록으로 드러난다.
+- **`lsp.bridgeEnabled` 상속 식:** `lsp_bridge_effective = lsp_manager_effective && (lsp.bridgeEnabled ?? lsp_manager_effective)`. 매니저 실효 상태가 `false`이면 브리지 설정값과 무관하게 `false`다.
+- **`O-09` 필수 검증과 강제 재검사 분리:** 필수 구독 신원·과금 검증은 일반 비테스트 실행에서 항상 동작하며 설정으로 끌 수 없다. `providers.claudeForceLivePreflight: true`의 추가 실효 효과는 `CANARY_CACHE_TTL`(60초, `server-rs/crates/af-desk-server/src/providers/claude_auth.rs:30`, `server-rs/crates/af-desk-server/src/providers/claude_auth.rs:1019`) 캐시를 우회해 즉시 새 라이브 사전 검사를 수행하고, 테스트·격리 환경(`AFDESK_TEST=1` 또는 격리 bin dir)에서도 사전 검사를 강제하는 것이다.
+- **출시 선행 조건(우선순위 2 서버 강제):** `sessions.approved_recall`(§28·§34의 `#816`·`#817`)과 `providers.multi_account_login`(§26.7·§28의 `#1983`, `#1985`–`#1987`, `#1989`)은 서버 판 상수 또는 검증된 출시 증거로 강제한다. 미충족 시 디스크에 `true`가 남아 있어도 실효값은 `false`이며, `true` 쓰기 요청은 `409 release_prerequisite_unmet`으로 거절한다(§47 선례, `false` 쓰기는 항상 허용). `bots.memory_restore_review`(§26.4·§28), `providers.agy_read_only`(실행 가능한 `/usr/bin/sandbox-exec`), `personal_assist.device_query`(§26.10)의 기존 조건도 유지한다. `[미확인]` 과거 선행 이슈의 종결·병합 증빙은 별도 출시 검증에서 확인한다.
+
+### 50.2 소유자 전용 운영 상태 (`GET /api/settings/feature-status`)
+
+`GET /api/settings/feature-status`는 로컬 소유자(`desktop_owner:`·`Local`) 전용 읽기 경로다. `server-rs/crates/af-desk-server/src/auth.rs:1129-1150`이 `mobile:*` GET의 `/api/settings` 접두사를 통과시키므로 핸들러가 직접 주체를 검사한다. 응답에는 `Cache-Control: no-store` 헤더를 붙인다.
+
+```json
+{
+  "schema": 1,
+  "lspDirectDownload": {
+    "requested": false,
+    "effective": false,
+    "source": "default",
+    "reason": "disabled"
+  },
+  "claudeForceLivePreflight": {
+    "requested": false,
+    "effective": false,
+    "source": "default",
+    "reason": null
+  },
+  "claudeSubscriptionVerificationRequired": true
+}
+```
+
+- `source` 닫힌 집합: `"default"` | `"settings"` | `"environment"`.
+- `reason` 닫힌 집합: `null` | `"disabled"` | `"class_b_off"` | `"lsp_off"` | `"missing_runtime"` | `"unsupported_platform"` | `"release_prerequisite_unmet"`. `§28`의 닫힌 `Reason` 집합을 바꾸지 않는다. 클라이언트는 알 수 없는 `reason`을 사용 불가로 닫는다.
+- `claudeSubscriptionVerificationRequired` 계산 식: `!is_test_or_isolated_env || has_stored_auth_record || claude_force_live_preflight_effective`(`server-rs/crates/af-desk-server/src/providers/claude_auth.rs:2058-2073` 일치; 일반 비테스트 실행에서는 항상 `true`).
+- 이 요청은 `auth status` 실행, 자격 증명 읽기, 언어 서버 기동, 원격 통신, 설치 제안 생성을 모두 금지한다(부작용 0건).
+
+| 조건 | HTTP | 오류 코드 |
+|---|---:|---|
+| 미인증 | 401 | `unauthorized` |
+| `mobile:standard`, `mobile:readonly`, `ssh_attach:` | 403 | `owner_required` |
+| 로컬 소유자 정상 조회 | 200 | — (`Cache-Control: no-store`) |
+
+### 50.3 LSP 플랫폼·설치 가능 사전 탐색 (`R-06`, `GET /api/lsp/status`)
+
+기존 `GET /api/lsp/status`의 언어별 상태에 아래 필드를 추가(additive)한다. 기존 `directInstallSupported`는 호스트 수준의 기술적 지원 여부로 그대로 유지한다.
+
+| 추가 필드 | 타입 | 의미 |
+|---|---|---|
+| `platformSupported` | `boolean` | 이 운영체제에서 해당 언어 서버를 지원하는지 여부 |
+| `queryAvailable` | `boolean` | 매니저·호스트·런타임·설치·호환성 조건을 모두 통과해 질의가 가능한지 여부 |
+| `directDownloadEnabled` | `boolean` | 소유자 동의와 다운로드 정책이 직접 전송을 허용하는지 여부 |
+| `installMode` | `"direct" \| "manual" \| "unsupported" \| "disabled"` | 현재 사용 가능한 설치 경로 |
+| `unavailableCode` | 닫힌 열거형 \| `null` | 현재 동작을 쓸 수 없을 때의 안정 사유 코드 |
+
+- `unavailableCode` 닫힌 집합: `null` | `"unsupported_platform"` | `"disabled"` | `"class_b_off"` | `"lsp_off"` | `"missing_runtime"` | `"not_installed"` | `"incompatible"` | `"network_download_not_configured"`. 클라이언트는 알 수 없는 값을 사용 불가로 처리한다.
+- **`installMode` 결정 우선순위(위에서부터 적용):**
+
+| 순위 | 조건 | `installMode` | 기본 `unavailableCode` |
+|---:|---|---|---|
+| 1 | `!platformSupported` | `"unsupported"` | `"unsupported_platform"` |
+| 2 | 매니저 비활성 / `AFDESK_B_OFF=1` / `AFDESK_LSP_OFF=1` | `"disabled"` | `"class_b_off"` \| `"lsp_off"` \| `"disabled"` |
+| 3 | 필수 런타임 누락 | `"manual"` | `"missing_runtime"` |
+| 4 | `directInstallSupported && directDownloadEnabled` | `"direct"` | 설치 완료 시 `null`, 미설치 시 `"not_installed"` |
+| 5 | 그 밖의 경우 | `"manual"` | 직접 설치는 지원하나 다운로드 미동의 시 `"network_download_not_configured"`, 설치 완료·호환 시 `null`, 미설치 시 `"not_installed"` |
+
+- 비-macOS `sourcekit-lsp` 설치 미리보기의 `501 unsupported_platform` 거절(`server-rs/crates/af-desk-server/src/lsp_manager/install.rs:1939-1945`)은 그대로 유지한다.
+- 후속 서버 구현에서는 `server-rs/crates/af-desk-server/src/lsp_manager/install.rs:698-726`의 `override_binary` 검사보다 플랫폼 검사를 먼저 수행하도록 정합화한다.
+
+### 50.4 기기별 조회 지원·허용 사전 탐색 (`R-07`, `POST /api/personal-connections/device/discovery`)
+
+소유자가 조회 실행 전에 페어링 기기의 지원 종류와 허용 종류 교집합을 확인할 수 있도록 읽기 전용 경로 `POST /api/personal-connections/device/discovery`를 추가한다. 이 경로는 `§28`에 따라 `personal_assist.device_query` 표지로 닫히며, 표지가 열린 동안 로컬 소유자(`desktop_owner:`·`Local`)만 호출할 수 있다. 비공개 식별자(`deviceId`, `botId`, `conversationId`)가 URL 쿼리 로그에 남지 않도록 `POST`를 사용한다. 모든 응답에 `Cache-Control: no-store`를 붙인다.
+
+요청:
+
+```json
+{
+  "deviceId": "paired-device-id",
+  "botId": "bot-id",
+  "conversationId": "private-conversation-id"
+}
+```
+
+온라인 응답:
+
+```json
+{
+  "schema": 1,
+  "deviceId": "paired-device-id",
+  "online": true,
+  "supportedKinds": [
+    "calendar_busy",
+    "contact_selected"
+  ],
+  "allowedKinds": [
+    "calendar_busy"
+  ],
+  "availableKinds": [
+    "calendar_busy"
+  ],
+  "presenceExpiresInMs": 42000
+}
+```
+
+오프라인 응답:
+
+```json
+{
+  "schema": 1,
+  "deviceId": "paired-device-id",
+  "online": false,
+  "supportedKinds": [],
+  "allowedKinds": [
+    "calendar_busy"
+  ],
+  "availableKinds": [],
+  "presenceExpiresInMs": 0
+}
+```
+
+| 조건 | HTTP | 응답 / 오류 코드 |
+|---|---:|---|
+| 전역 `personal_assist.device_query` 비활성 | 503 | `capability_unavailable` (`capability: "personal_assist.device_query"`, `reason: "disabled"`) |
+| 미인증 | 401 | `unauthorized` |
+| 비로컬 호출자(`mobile:standard`, `mobile:readonly`, `ssh_attach:`) | 403 | `owner_required` |
+| 페어링 기기 없음 또는 다른 소유자 | 404 | `device_not_found` |
+| 읽기 전용 기기(`mobile:readonly`) | 403 | `readonly_device_forbidden` |
+| 잘못된 식별자 또는 알 수 없는 필드(`allow`, `scope`, `requestId`, `queryKind` 등) | 422 | `invalid_input` |
+| 해당 범위의 유효 허용이 `0`건 | 403 | `personal_device_query_denied` (`200` + `allowedKinds: []`를 반환하지 않음) |
+| 조회 중 권한 버전 변경 | 409 | `permission_changed` |
+| 기기 오프라인(유효 허용 ≥1건) | 200 | `online: false`, `supportedKinds: []`, `allowedKinds: [...]`, `availableKinds: []`, `presenceExpiresInMs: 0` |
+| 기기 온라인(유효 허용 ≥1건) | 200 | `availableKinds = supportedKinds ∩ allowedKinds` |
+| 직접 미지원 기기 조회(`POST /api/personal-connections/device/query`) | 501 | `unsupported_device` 유지 |
+| 직접 오프라인 기기 조회(`POST /api/personal-connections/device/query`) | 503 | `source_unavailable` 유지 |
+
+- `availableKinds = supportedKinds ∩ allowedKinds` 불변식을 항상 지킨다.
+- 기기 지원 기능은 기기가 보고한 현재 presence 상태만 사용하고 서버 운영체제에서 추론하지 않는다.
+- 이 경로는 권한 생성·변경, `requestId` 발급, 대기 요청 큐잉, 실제 일정·연락처 조회를 수행하지 않는다.
+- `personal_access_model` 확인 결과(기준 `origin/main@17bf20bd0`, `design/model/personal_access_output.txt` diff 0) 읽기 전용 탐색은 새 권한 전이를 만들지 않으므로 모델 변경이 불필요하다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-22 · #2371 옵트인 기능 7묶음 설정 우선순위 및 읽기 전용 사전 탐색 계약 (`ADR-0037`)
+
+`O-01`–`O-08`의 명시적 옵트인 유지, `O-09` 필수 구독 검증 보존(`CANARY_CACHE_TTL` 60초 우회 강제 검사 분리), `R-06`·`R-07` 읽기 전용 사전 탐색(`R-07`은 `§28` `personal_assist.device_query` 게이트 하에 개방)을 위해 `§28` 참조·경로 목록과 `§50`을 추가했다. `capabilities.schema`(`1`), 닫힌 사유 집합, `available` 항목 단일 필드 불변식은 바꾸지 않는다. 키별 쓰기 주체(`desktop_owner:`·`Local` vs `is_owner_approval_actor`)·거절 규칙·부모 객체 우회 차단·출시 선행 조건 강제 게이트(`409 release_prerequisite_unmet`)·우선순위(전역 끄기 → 필수 검사/출시 게이트 → 저장 설정 → 부재 시 환경변수 폴백 → 기본 꺼짐, 기존 `server-rs/crates/af-desk-server/src/capability/misc.rs:69-76`·`server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:309-316` 역전 정렬), `GET /api/settings/feature-status`(주체·`no-store`·닫힌 `reason`), `GET /api/lsp/status` 확장 필드 5종(닫힌 `unavailableCode`·`installMode` 우선순위), `POST /api/personal-connections/device/discovery`(주체·`no-store`·상태/오류 표·`availableKinds = supportedKinds ∩ allowedKinds`)를 정의했다. 형식 모델 3종 회귀 확인(`origin/main@17bf20bd0`): `abort_model`(`개별 자식 멈춤 변이 검출: 30 / 30`, 반례 0, `결과: 기대대로`), `gates_model`(`N1=0 N1a=0 N2=0 C=0 순환=0`, `변이 검출: 5 / 5`, `결과: 기대대로`), `personal_access_model`(`design/model/personal_access_output.txt` diff 0). 새 권한 전이가 없으므로 모델 파일은 수정하지 않았다. 영향 범위는 후속 구현 PR(`af-protocol`, `af-desk-tools`, `@codeden/contracts`, `af-desk-db`, `af-desk-server`, `@codeden/web`)이다.
 
 ### 2026-12-22 · #2408 (#2407) 구독 사용량 제한 창 결합과 교차 제공자 새 작업 추천 경계
 
