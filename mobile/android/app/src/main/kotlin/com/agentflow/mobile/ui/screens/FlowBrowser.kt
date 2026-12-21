@@ -37,6 +37,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.WorkflowStepKindRecord
 import com.agentflow.mobile.domain.repository.BotFlow
 import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -44,6 +45,7 @@ import kotlinx.serialization.json.JsonPrimitive
 
 internal fun workflowRunProgressLabel(
     run: WorkflowRunSummary,
+    steps: List<WorkflowStepKindRecord>? = null,
 ): String {
     val activeDelegation = run.delegation?.takeIf { it.stepIndex == run.currentStepIndex }
     return when (run.status) {
@@ -64,13 +66,30 @@ internal fun workflowRunProgressLabel(
         WorkflowRunStatus.SUCCEEDED -> {
             val verified = run.verifiedStepIndexes
             val delegation = run.delegation
-            when {
-                verified == null -> run.status.labelKo
-                verified.isEmpty() -> "기록상 완료 · 코딩 검증 미확인"
-                run.stepCount > 0 && verified.all { it in 0 until run.stepCount } &&
-                    (delegation == null || delegation.stepIndex in verified) ->
+            if (verified == null) {
+                run.status.labelKo
+            } else if (verified.isEmpty() || run.stepCount <= 0 || verified.any { it !in 0 until run.stepCount }) {
+                "기록상 완료 · 코딩 검증 미확인"
+            } else {
+                val verifiedSet = verified.toSet()
+                val delegationVerified = delegation == null || delegation.stepIndex in verifiedSet
+                if (!delegationVerified) {
+                    "기록상 완료 · 코딩 검증 미확인"
+                } else if (steps != null) {
+                    val delegateSteps = steps.filter {
+                        it.kind.equals("delegate_af", ignoreCase = true) &&
+                            it.status.equals("succeeded", ignoreCase = true)
+                    }
+                    if (delegateSteps.isNotEmpty() && delegateSteps.all { it.stepIndex in verifiedSet }) {
+                        "코딩 검증 완료"
+                    } else {
+                        "기록상 완료 · 코딩 검증 미확인"
+                    }
+                } else if (verifiedSet.size == run.stepCount) {
                     "코딩 검증 완료"
-                else -> "기록상 완료 · 코딩 검증 미확인"
+                } else {
+                    "기록상 완료 · 코딩 검증 미확인"
+                }
             }
         }
         WorkflowRunStatus.PENDING -> run.status.labelKo

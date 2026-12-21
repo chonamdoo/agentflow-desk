@@ -376,6 +376,13 @@ data class WorkflowDelegationProgress(
 )
 
 @Immutable
+data class WorkflowStepKindRecord(
+    val stepIndex: Int,
+    val kind: String,
+    val status: String = "succeeded",
+)
+
+@Immutable
 data class WorkflowRunSummary(
     val workflowRunId: String,
     val workflowId: String,

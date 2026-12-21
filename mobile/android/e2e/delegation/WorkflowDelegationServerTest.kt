@@ -168,15 +168,16 @@ class WorkflowDelegationServerTest {
 
     @Test
     fun realServerDelegateAfApprovalTransitionsFromWaitingHandoffToRunningDelegationAndRendersUi() {
-        val binPath = System.getenv("AF_DESK_SERVER_BIN")?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: "/tmp/af-2323-shared/af-desk-server-d2"
+        val binPath = requireNotNull(System.getenv("AF_DESK_SERVER_BIN")?.trim()?.takeIf { it.isNotEmpty() }) {
+            "Missing required env var: AF_DESK_SERVER_BIN"
+        }
         val bin = File(binPath)
         require(bin.isFile && bin.canExecute()) { "Executable af-desk-server not found at $binPath" }
 
         val root = Files.createTempDirectory("af-2339-android-server-").toFile()
         val lock = File(root, "lock").apply { mkdirs() }
         val data = File(root, "data").apply { mkdirs() }
+        val stderrFile = File(root, "server.stderr.log")
         val repo = initTempGitRepo(root)
         val fakeAf = createFakeAfCli(root, repo.absolutePath)
         val installToken = "af2339_android_live_token_0123456789abcdef0123456789"
@@ -190,6 +191,7 @@ class WorkflowDelegationServerTest {
             "--data-dir", data.absolutePath,
             "--migrations-dir", migrationsDir().absolutePath,
         ).apply {
+            redirectError(stderrFile)
             environment()["AFDESK_TOKEN"] = installToken
             environment()["AFDESK_HOME"] = root.absolutePath
             environment()["AFDESK_LOCK_HOME"] = lock.absolutePath
@@ -199,7 +201,7 @@ class WorkflowDelegationServerTest {
         val admin = OkHttpClient()
         try {
             val readyLine = process.inputStream.bufferedReader().readLine()
-                ?: error("af-desk-server exited early: ${process.errorStream.bufferedReader().readText()}")
+                ?: error("af-desk-server exited early: ${stderrFile.takeIf { it.isFile }?.readText().orEmpty()}")
             val ready = json.parseToJsonElement(readyLine).jsonObject
             val baseUrl = ready["url"]?.jsonPrimitive?.content ?: error("missing url: $ready")
 

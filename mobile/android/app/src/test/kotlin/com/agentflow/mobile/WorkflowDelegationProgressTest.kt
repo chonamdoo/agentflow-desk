@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.screens
 import com.agentflow.mobile.core.model.WorkflowDelegationProgress
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.WorkflowStepKindRecord
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.WorkflowRunDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto
@@ -198,24 +199,58 @@ class WorkflowDelegationProgressTest {
 
     @Test
     fun verifiedIndexesSurviveMapping() {
-        val raw = """
+        val singleStepRaw = """
             {
-              "workflowRunId": "wfr_verified",
+              "workflowRunId": "wfr_verified_single",
               "workflowId": "wf_1",
               "botId": "bot_1",
               "status": "SUCCEEDED",
-              "stepCount": 3,
-              "completedSteps": 3,
-              "currentStepIndex": 3,
-              "verifiedStepIndexes": [0, 2]
+              "stepCount": 1,
+              "completedSteps": 1,
+              "currentStepIndex": 1,
+              "verifiedStepIndexes": [0]
+            }
+        """.trimIndent()
+        val partialRaw = """
+            {
+              "workflowRunId": "wfr_verified_partial",
+              "workflowId": "wf_1",
+              "botId": "bot_1",
+              "status": "SUCCEEDED",
+              "stepCount": 2,
+              "completedSteps": 2,
+              "currentStepIndex": 2,
+              "verifiedStepIndexes": [0]
             }
         """.trimIndent()
 
-        val run = DeskMappers.mapWorkflowRun(json.decodeFromString<WorkflowRunDto>(raw))
+        val singleRun = DeskMappers.mapWorkflowRun(json.decodeFromString<WorkflowRunDto>(singleStepRaw))
+        val partialRun = DeskMappers.mapWorkflowRun(json.decodeFromString<WorkflowRunDto>(partialRaw))
 
-        assertEquals(WorkflowRunStatus.SUCCEEDED, run.status)
-        assertEquals(listOf(0, 2), run.verifiedStepIndexes)
-        assertEquals("코딩 검증 완료", workflowRunProgressLabel(run))
+        assertEquals(WorkflowRunStatus.SUCCEEDED, singleRun.status)
+        assertEquals(listOf(0), singleRun.verifiedStepIndexes)
+        assertEquals("코딩 검증 완료", workflowRunProgressLabel(singleRun))
+        assertEquals("기록상 완료 · 코딩 검증 미확인", workflowRunProgressLabel(partialRun))
+        assertEquals(
+            "코딩 검증 완료",
+            workflowRunProgressLabel(
+                partialRun,
+                steps = listOf(
+                    WorkflowStepKindRecord(stepIndex = 0, kind = "delegate_af"),
+                    WorkflowStepKindRecord(stepIndex = 1, kind = "ask_owner"),
+                ),
+            ),
+        )
+        assertEquals(
+            "기록상 완료 · 코딩 검증 미확인",
+            workflowRunProgressLabel(
+                partialRun,
+                steps = listOf(
+                    WorkflowStepKindRecord(stepIndex = 0, kind = "delegate_af"),
+                    WorkflowStepKindRecord(stepIndex = 1, kind = "delegate_af"),
+                ),
+            ),
+        )
     }
 
     @Test
