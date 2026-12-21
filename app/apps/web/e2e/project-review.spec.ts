@@ -34,34 +34,78 @@ test("project settings → code review shows a disconnected project without mode
   });
   const response = page.waitForResponse(`${url}/api${path}/review-outcomes`);
   await page.getByRole("link", { name: "코드 리뷰 평가" }).click();
-  expect((await response).status()).toBe(404);
-  const waiting = page.getByRole("heading", { name: "조회 연결 대기" });
+  const first = await response;
+  expect(first.status()).toBe(404);
+  expect(await first.text()).toContain("review_not_connected");
+  const waiting = page.getByRole("heading", { name: "연결된 평가 결과 없음" });
   await expect(waiting).toBeVisible();
+  await expect(page.getByRole("heading", { name: "조회 연결 대기" })).toHaveCount(0);
+  const expectReadOnly = async () => {
+    for (const name of ["판정 저장", "응답 채점", "예약 설정", "평가 세트 생성"]) {
+      await expect(page.getByRole("button", { name })).toHaveCount(0);
+      await expect(page.getByText(name, { exact: true })).toHaveCount(0);
+    }
+    await expect(page.getByText("연결 대기", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("radio")).toHaveCount(0);
+  };
+  await expectReadOnly();
   await page.screenshot({ path: info.outputPath("review-desktop.png") });
-  await page.setViewportSize({ width: 375, height: 812 });
+  const resize = async (width: number) => {
+    await page.setViewportSize({ width, height: 812 });
+    const innerWidth = await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
+      return window.innerWidth;
+    });
+    expect(innerWidth).toBe(width);
+    return innerWidth;
+  };
+  await resize(375);
   const menu = page.getByRole("combobox", { name: "코드 리뷰 메뉴" });
   await expect(menu).toBeVisible();
-  for (const width of [320, 375]) {
-    await page.setViewportSize({ width, height: 812 });
+  for (const [step, width] of [320, 375, 320, 375].entries()) {
+    const innerWidth = await resize(width);
     const projectMenu = page.getByRole("combobox", { name: "프로젝트 전환" });
+    const measured: { innerWidth: number; left: number; right: number; height: number }[] = [];
     for (const control of [menu, projectMenu, page.getByRole("button", { name: "다시 조회" })]) {
+      const box = await control.boundingBox();
+      if (!box) throw new Error("Missing project review control");
+      measured.push({ innerWidth, left: box.x, right: box.x + box.width, height: box.height });
+    }
+    await info.attach(`review-layout-${step + 1}-${width}.json`, {
+      body: JSON.stringify(measured),
+      contentType: "application/json",
+    });
+    for (const { left, right, height } of measured) {
+      expect(height).toBeGreaterThanOrEqual(44);
+      expect(left).toBeGreaterThanOrEqual(0);
+      expect(right).toBeLessThanOrEqual(width);
+    }
+  }
+  for (const view of ["candidates", "editor", "models"]) {
+    await menu.selectOption(view);
+    await expect(waiting).toBeVisible();
+    await expectReadOnly();
+  }
+  await menu.selectOption("daily");
+  await expect(page.getByRole("heading", { level: 1, name: "일일 집계" })).toBeVisible();
+  await expectReadOnly();
+  const back = page.getByRole("button", { name: "평가로" });
+  await expect(back).toBeEnabled();
+  for (const width of [320, 375]) {
+    await resize(width);
+    for (const control of [menu, back]) {
       const box = await control.boundingBox();
       if (!box) throw new Error("Missing project review control");
       expect(box.height).toBeGreaterThanOrEqual(44);
       expect(box.x).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width).toBeLessThanOrEqual(width);
     }
+    const height = await back.evaluate((button) => button.getBoundingClientRect().height);
+    expect(height).toBeGreaterThanOrEqual(44);
   }
-  await menu.selectOption("daily");
-  await expect(page.getByRole("button", { name: "응답 채점" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "예약 설정" })).toBeDisabled();
-  expect(
-    await page
-      .getByRole("button", { name: "응답 채점" })
-      .evaluate((button) => button.getBoundingClientRect().height),
-  ).toBeGreaterThanOrEqual(44);
-  const back = page.getByRole("button", { name: "평가로" });
-  await expect(back).toBeEnabled();
   await back.evaluate(async (button) => {
     await Promise.allSettled(button.getAnimations().map((a) => a.finished));
   });
@@ -71,5 +115,6 @@ test("project settings → code review shows a disconnected project without mode
   await page.getByRole("button", { name: "다시 조회" }).click();
   expect((await retry).status()).toBe(404);
   await expect(waiting).toBeVisible();
+  await expectReadOnly();
   expect(calls).toEqual(["GET", "GET"]);
 });

@@ -8,7 +8,6 @@ import {
   GitBranch,
   Info,
 } from "lucide-react";
-import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -24,20 +23,8 @@ const verdicts = {
   unclear: "판단 보류",
 } satisfies Record<NonNullable<Candidate["owner_verdict"]>, string>;
 
-export function PendingAction({ children }: { children: string }) {
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Button
-        variant="outline"
-        size="lg"
-        className="min-w-20 rounded-[var(--s2_5u)] px-3 disabled:border-transparent disabled:bg-[var(--shell-disabled-fill)] disabled:text-[color:var(--shell-disabled-ink)] disabled:shadow-none disabled:opacity-100 @2xl/review:h-[calc(var(--sz-control-lg)_-_var(--s1u))]"
-        disabled
-      >
-        {children}
-      </Button>
-      <Badge tone="needs">연결 대기</Badge>
-    </div>
-  );
+function verdictLabel(verdict: Candidate["owner_verdict"]) {
+  return verdict ? verdicts[verdict] : "판정 전";
 }
 
 function needsVerdict(candidate: Candidate) {
@@ -149,9 +136,7 @@ export function CandidateList({
                 <Badge tone={c.via_inner_merge ? "idle" : "running"}>
                   {c.via_inner_merge ? "병합 내부" : "직접 연결"}
                 </Badge>
-                <span className="text-ui text-fg2">
-                  {c.owner_verdict ? verdicts[c.owner_verdict] : "판정 전"}
-                </span>
+                <span className="text-ui text-fg2">{verdictLabel(c.owner_verdict)}</span>
               </span>
             </span>
             <ChevronRight aria-hidden className="size-4 shrink-0 text-fg3" />
@@ -169,10 +154,9 @@ export function CandidateList({
 }
 
 export function CandidateDetail({ candidate }: { candidate: Candidate }) {
-  const [draft, setDraft] = useState<string | null>(candidate.owner_verdict);
   return (
     <div className="grid gap-4">
-      <p>후속 수정만으로 결함을 확정할 수 없습니다. 두 변경을 비교해 판정하세요.</p>
+      <p>후속 수정만으로 결함을 확정할 수 없습니다. 두 커밋을 함께 비교해 확인하세요.</p>
       <div className="grid gap-4 @2xl/review:grid-cols-2">
         {[
           ["원인 커밋", candidate.origin],
@@ -184,33 +168,11 @@ export function CandidateDetail({ candidate }: { candidate: Candidate }) {
           </Card>
         ))}
       </div>
-      <Card
-        flat
-        className="space-y-[var(--s3_5u)] border border-line p-4 @2xl/review:p-[var(--lh-body)]"
-      >
-        <fieldset>
-          <legend className="mb-3 text-title font-semibold">사용자 판정</legend>
-          <div className="grid gap-4 @2xl/review:grid-cols-2">
-            {Object.entries(verdicts).map(([value, label]) => (
-              <label
-                key={value}
-                className="flex min-h-[calc(var(--sz-control-lg)_+_var(--s0_5u))] cursor-pointer items-center gap-2.5 rounded-[var(--s2_5u)] border border-line px-[var(--s3_5u)] py-2 has-checked:border-running has-checked:bg-running/10"
-              >
-                <input
-                  className="size-[var(--lh-ui)] shrink-0 accent-action"
-                  name="verdict"
-                  type="radio"
-                  value={value}
-                  checked={draft === value}
-                  onChange={() => setDraft(value)}
-                />
-                {label}
-              </label>
-            ))}
-          </div>
-        </fieldset>
-        <p className="text-ui text-fg2">이 화면을 벗어나면 선택한 내용이 사라집니다.</p>
-        <PendingAction>판정 저장</PendingAction>
+      <Card flat className="space-y-2 border border-line p-4 @2xl/review:p-[var(--lh-body)]">
+        <h2 className="text-title font-semibold">사용자 판정</h2>
+        <p className={candidate.owner_verdict ? "text-fg" : "text-fg2"}>
+          {verdictLabel(candidate.owner_verdict)}
+        </p>
       </Card>
     </div>
   );
@@ -320,32 +282,27 @@ export function ModelComparison({
         정상 사례 오탐은 낮을수록 좋습니다. 분모가 0이면 미측정으로 표시합니다.
       </p>
       {expanded && (
-        <>
-          <details className="space-y-2 rounded-xl border border-line bg-s1 p-4">
-            <summary className="cursor-pointer font-semibold">별도 재생 결과</summary>
-            <p className="text-ui text-fg2">공통 비교에 포함되지 않습니다.</p>
-            {data.review_score ? (
-              <dl>
-                {columns.map(([key, label]) => {
-                  const value = data.review_score?.[key];
-                  return (
-                    <div key={key} className="flex flex-wrap justify-between gap-2">
-                      <dt>{label}</dt>
-                      <dd>
-                        {value?.denominator
-                          ? `${value.numerator} / ${value.denominator}`
-                          : "미측정"}
-                      </dd>
-                    </div>
-                  );
-                })}
-              </dl>
-            ) : (
-              "재생 기록 없음"
-            )}
-          </details>
-          <PendingAction>응답 채점</PendingAction>
-        </>
+        <details className="space-y-2 rounded-xl border border-line bg-s1 p-4">
+          <summary className="cursor-pointer font-semibold">별도 재생 결과</summary>
+          <p className="text-ui text-fg2">공통 비교에 포함되지 않습니다.</p>
+          {data.review_score ? (
+            <dl>
+              {columns.map(([key, label]) => {
+                const value = data.review_score?.[key];
+                return (
+                  <div key={key} className="flex flex-wrap justify-between gap-2">
+                    <dt>{label}</dt>
+                    <dd>
+                      {value?.denominator ? `${value.numerator} / ${value.denominator}` : "미측정"}
+                    </dd>
+                  </div>
+                );
+              })}
+            </dl>
+          ) : (
+            "재생 기록 없음"
+          )}
+        </details>
       )}
     </section>
   );

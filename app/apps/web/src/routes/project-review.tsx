@@ -23,7 +23,6 @@ import {
   CandidateDetail,
   CandidateList,
   ModelComparison,
-  PendingAction,
   ReviewStats,
 } from "@/components/project/review-results";
 import { Badge } from "@/components/ui/badge";
@@ -151,15 +150,77 @@ function DailyReview() {
         <p>
           프로젝트의 커밋과 후속 수정 내역만 집계합니다. 코드 전송과 모델 호출은 포함하지 않습니다.
         </p>
-        <PendingAction>예약 설정</PendingAction>
       </Card>
       <Card flat className="space-y-3 border border-line p-5">
         <h2 className="text-h2 font-semibold">유료 모델 호출</h2>
         <p>자동 수집과 별도로 관리합니다. 이 화면에서 모델을 호출하지 않습니다.</p>
-        <PendingAction>응답 채점</PendingAction>
       </Card>
     </div>
   );
+}
+
+function describeState(busy: boolean, error: unknown) {
+  if (busy)
+    return {
+      title: "불러오는 중",
+      description: "저장된 평가 결과를 확인하고 있습니다.",
+      Icon: RefreshCw,
+    };
+  if (!error)
+    return {
+      title: "평가 데이터가 없습니다",
+      description: "저장된 평가 보고서가 아직 없습니다.",
+      Icon: Layers,
+    };
+  const status = error instanceof ApiRequestError ? error.status : undefined;
+  const code = error instanceof ApiRequestError ? error.code : undefined;
+  if (status === 404 && code === "review_not_connected")
+    return {
+      title: "연결된 평가 결과 없음",
+      description: "이 프로젝트에 저장된 코드 리뷰 평가 보고서가 없습니다.",
+      Icon: Layers,
+    };
+  if (status === 404 && code === "not_connected")
+    return {
+      title: "평가 조회 불가",
+      description: "이 연결에서는 코드 리뷰 평가를 조회할 수 없습니다.",
+      Icon: AlertTriangle,
+    };
+  if (status === 401)
+    return {
+      title: "다시 연결 필요",
+      description: "평가 결과를 보려면 다시 연결하세요.",
+      Icon: AlertTriangle,
+    };
+  if (status === 403)
+    return {
+      title: "조회 권한 없음",
+      description: "이 프로젝트의 코드 리뷰 평가를 읽을 권한이 필요합니다.",
+      Icon: AlertTriangle,
+    };
+  if (status === 404)
+    return {
+      title: "찾을 수 없음",
+      description: "프로젝트 또는 평가 조회 경로를 찾을 수 없습니다.",
+      Icon: AlertTriangle,
+    };
+  if (status === 503)
+    return {
+      title: "최신 집계 없음",
+      description: "최근 36시간 안에 완료된 집계를 확인할 수 없습니다.",
+      Icon: Clock3,
+    };
+  if (status === 0)
+    return {
+      title: "서버 연결 실패",
+      description: "서버에 연결할 수 없습니다. 연결 상태를 확인한 뒤 다시 시도하세요.",
+      Icon: AlertTriangle,
+    };
+  return {
+    title: "조회 실패",
+    description: "평가 결과를 불러오지 못했습니다. 잠시 후 다시 시도하세요.",
+    Icon: AlertTriangle,
+  };
 }
 
 function ReviewState({
@@ -171,20 +232,7 @@ function ReviewState({
   error: unknown;
   refresh: () => void;
 }) {
-  const status = error instanceof ApiRequestError ? error.status : undefined;
-  const waiting = status === 404;
-  const [title, description] = busy
-    ? ["집계 중", "커밋과 후속 수정 내역을 확인하고 있습니다."]
-    : waiting
-      ? ["조회 연결 대기", "읽기 전용 평가 도구가 연결되면 실제 결과를 볼 수 있습니다."]
-      : status === 403
-        ? ["조회 권한 없음", "이 프로젝트의 코드 리뷰 평가를 읽을 권한이 필요합니다."]
-        : status === 503
-          ? ["최신 집계 없음", "최근 36시간 안에 완료된 집계를 확인할 수 없습니다."]
-          : error
-            ? ["조회 실패", "프로젝트 연결과 읽기 권한을 확인한 뒤 다시 시도하세요."]
-            : ["평가 데이터가 없습니다", "이 프로젝트의 첫 집계가 끝나면 결과가 표시됩니다."];
-  const Icon = busy ? RefreshCw : waiting ? Clock3 : error ? AlertTriangle : Layers;
+  const { title, description, Icon } = describeState(busy, error);
   return (
     <Card
       flat
@@ -266,7 +314,7 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
     queryKey: ["project-review-outcomes", scope],
     queryFn: ({ signal }) => {
       if (!client.getProjectReviewOutcomes)
-        throw new ApiRequestError(404, "not_connected", "조회 연결 대기");
+        throw new ApiRequestError(404, "not_connected", "평가 조회 불가");
       return client.getProjectReviewOutcomes(projectId, signal).then((report) => report ?? null);
     },
     retry: false,
@@ -382,7 +430,6 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
                     <p className="text-ui text-fg2">
                       확인한 연결 {data.links_checked}건 · 사례 추가 필요 {data.needs_case}건
                     </p>
-                    <PendingAction>평가 세트 생성</PendingAction>
                   </Card>
                 )}
               </>
