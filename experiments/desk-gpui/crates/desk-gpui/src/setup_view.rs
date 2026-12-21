@@ -17,6 +17,7 @@ use gpui::{
 
 use crate::bots_pane::LayoutProbe;
 use crate::icons::{IconName, icon_svg};
+use crate::model_picker::ResolvedModelSelection;
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, card_surface, danger_pill_colors,
     primary_action_style, radius, space, status_pill, type_scale, well_surface,
@@ -33,6 +34,16 @@ pub struct SetupToolSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupRoleModelPreview {
+    pub role_key: &'static str,
+    pub role_label: &'static str,
+    pub resolved: ResolvedModelSelection,
+    pub value_summary: String,
+    pub source_summary: String,
+    pub clamp_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupAction {
     Refresh,
     CopyCommand {
@@ -45,6 +56,8 @@ pub enum SetupAction {
         use_login_api: bool,
     },
     ToggleDetails(String),
+    ToggleModelPreview,
+    OpenModelSettings,
     Complete,
     Skip,
 }
@@ -62,6 +75,9 @@ pub struct SetupViewState {
     pub auto_entry_evaluated: bool,
     pub settings_setup_completed: bool,
     pub recovery: Option<crate::setup_recovery::Store>,
+    pub ready_provider_names: Vec<String>,
+    pub role_model_previews: Vec<SetupRoleModelPreview>,
+    pub model_preview_collapsed: bool,
 }
 
 impl SetupViewState {
@@ -77,6 +93,13 @@ impl SetupViewState {
         self.auto_entry_evaluated = false;
         self.settings_setup_completed = false;
         self.recovery = None;
+        self.ready_provider_names.clear();
+        self.role_model_previews.clear();
+        self.model_preview_collapsed = false;
+    }
+
+    pub fn toggle_model_preview(&mut self) {
+        self.model_preview_collapsed = !self.model_preview_collapsed;
     }
 
     pub fn toggle_details(&mut self, tool_id: &str) {
@@ -1157,6 +1180,218 @@ pub fn render_setup_body_observed(
         }
     }
     card = card.child(list);
+
+    let toggle_preview_cb = on_action.clone();
+    let open_settings_cb = on_action.clone();
+    let active_ready_count = if state.status.is_some() {
+        state.ready_provider_names.len()
+    } else {
+        0
+    };
+    let ready_summary = if active_ready_count == 0 {
+        "준비된 프로바이더 0개".to_string()
+    } else {
+        format!(
+            "준비된 프로바이더 {}개 ({})",
+            active_ready_count,
+            state.ready_provider_names.join(", ")
+        )
+    };
+    let mut preview_box = div()
+        .id("setup-model-preview-section")
+        .w_full()
+        .p(px(space::S3U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .min_w(px(dim::legacy::D180))
+                        .flex_1()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::LH_UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text_primary))
+                                .child("역할별 적용 예상 모델"),
+                        )
+                        .child(status_pill(
+                            palette,
+                            "•",
+                            ready_summary,
+                            if active_ready_count > 0 {
+                                StatusTone::Done
+                            } else {
+                                StatusTone::Idle
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .id("setup-model-preview-toggle")
+                                .tab_index(0)
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.surface_elevated))
+                                .hover(|s| s.bg(rgb(palette.surface_popover)))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.text_secondary))
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    toggle_preview_cb(SetupAction::ToggleModelPreview);
+                                })
+                                .child(if state.model_preview_collapsed {
+                                    "미리보기 열기"
+                                } else {
+                                    "미리보기 닫기"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("setup-open-model-settings-btn")
+                                .tab_index(0)
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.surface_elevated))
+                                .hover(|s| s.bg(rgb(palette.surface_popover)))
+                                .border_1()
+                                .border_color(rgba(palette.border_strong))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_primary))
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    open_settings_cb(SetupAction::OpenModelSettings);
+                                })
+                                .child("모델 설정에서 변경"),
+                        ),
+                ),
+        );
+
+    if !state.model_preview_collapsed {
+        if active_ready_count == 0 {
+            preview_box = preview_box.child(
+                div()
+                    .id("setup-model-preview-empty")
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(
+                        "활성 프로바이더가 없습니다. 위에서 CLI에 로그인하면 역할별 기본 모델이 적용됩니다.",
+                    ),
+            );
+        } else if state.role_model_previews.is_empty() {
+            preview_box = preview_box.child(
+                div()
+                    .id("setup-model-preview-pending")
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child("기본값 사용 · 모델 목록 확인 필요"),
+            );
+        } else {
+            let mut roles_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
+            for (ridx, item) in state.role_model_previews.iter().enumerate() {
+                roles_col = roles_col.child(
+                    div()
+                        .id(("setup-role-preview-row", ridx))
+                        .tab_index(0)
+                        .w_full()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.surface_elevated))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S0_5U))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(space::S2U))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.text_primary))
+                                        .child(item.role_label),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(dim::legacy::D140))
+                                        .flex_1()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.text_secondary))
+                                        .child(item.value_summary.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(if item
+                                    .resolved
+                                    .availability
+                                    .is_unverified_or_blocked()
+                                {
+                                    palette.needs
+                                } else {
+                                    palette.text_tertiary
+                                }))
+                                .child(format!("출처: {}", item.source_summary)),
+                        )
+                        .when_some(item.clamp_note.clone(), |row, note| {
+                            row.child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.needs))
+                                    .child(note),
+                            )
+                        }),
+                );
+            }
+            preview_box = preview_box.child(roles_col);
+        }
+    }
+
+    card = card.child(preview_box);
 
     let skip_cb = on_action.clone();
     let complete_cb = on_action;

@@ -47,6 +47,203 @@ pub struct ModelSelection {
     pub effort: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSelectionSource {
+    Session,
+    SavedDraft,
+    ProjectDefault,
+    RoleDefault,
+    ProviderDefault,
+    WorkflowDefault,
+    WorkflowStepOverride,
+    RunManualOverride,
+}
+
+impl ModelSelectionSource {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Session => "현재 대화 설정",
+            Self::SavedDraft => "저장된 초안",
+            Self::ProjectDefault => "프로젝트 기본값",
+            Self::RoleDefault => "역할 기본값",
+            Self::ProviderDefault => "프로바이더 기본값",
+            Self::WorkflowDefault => "흐름 기본값",
+            Self::WorkflowStepOverride => "단계 예외",
+            Self::RunManualOverride => "이번 실행에서 변경",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelApplyScope {
+    CurrentSession,
+    ProjectDraft,
+    HomeRoleDefault,
+    RoleDefault(&'static str),
+    ThisRun,
+    WorkflowDefault,
+    WorkflowStep,
+}
+
+impl ModelApplyScope {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::CurrentSession => "현재 대화",
+            Self::ProjectDraft => "이 프로젝트 새 대화",
+            Self::HomeRoleDefault => "홈 기본 역할",
+            Self::RoleDefault("pm") => "프로젝트 PM 역할",
+            Self::RoleDefault("agent") => "코딩 에이전트 역할",
+            Self::RoleDefault(_) => "홈 기본 역할",
+            Self::ThisRun => "이번 실행",
+            Self::WorkflowDefault => "흐름 기본값",
+            Self::WorkflowStep => "단계 예외",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffortClampReason {
+    Exact,
+    ProviderUnsupported { requested: String },
+    ModelUnsupported { requested: String },
+    UnsupportedTierClamped { requested: String, resolved: String },
+    DefaultUsed,
+}
+
+impl EffortClampReason {
+    pub fn summary_ko(&self) -> Option<String> {
+        match self {
+            Self::Exact | Self::DefaultUsed => None,
+            Self::ProviderUnsupported { requested } => Some(format!(
+                "요청 강도 {} 미지원으로 생략됨",
+                effort_label_ko(requested)
+            )),
+            Self::ModelUnsupported { requested } => Some(format!(
+                "모델이 강도 {} 미지원으로 생략됨",
+                effort_label_ko(requested)
+            )),
+            Self::UnsupportedTierClamped {
+                requested,
+                resolved,
+            } => Some(format!(
+                "요청 강도 {} 미지원 → {}으로 보정됨",
+                effort_label_ko(requested),
+                effort_label_ko(resolved)
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEffort {
+    pub value: Option<String>,
+    pub reason: EffortClampReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelAvailabilityStatus {
+    Ready,
+    UseProviderDefault,
+    ExplicitModelNotApplied,
+    ProviderDisabled,
+    ProviderNotReady,
+    UnsupportedModel { requested: String },
+    DiscoveryFailed { error: Option<String> },
+    DiscoveryPending,
+}
+
+impl ModelAvailabilityStatus {
+    pub fn is_unverified_or_blocked(&self) -> bool {
+        !matches!(self, Self::Ready | Self::UseProviderDefault)
+    }
+
+    pub fn label_ko(&self) -> String {
+        match self {
+            Self::Ready => "적용 준비됨".to_string(),
+            Self::UseProviderDefault => "기본값 사용".to_string(),
+            Self::ExplicitModelNotApplied => "명시 모델 미적용 · 기본값 사용".to_string(),
+            Self::ProviderDisabled => "프로바이더 비활성화 · 확인 필요".to_string(),
+            Self::ProviderNotReady => "프로바이더 미준비 · 확인 필요".to_string(),
+            Self::UnsupportedModel { requested } => {
+                format!("지원하지 않는 모델({requested}) · 확인 필요")
+            }
+            Self::DiscoveryFailed { error } => match error {
+                Some(err) if !err.trim().is_empty() => {
+                    format!("목록 조회 실패 · 확인 필요 ({err})")
+                }
+                _ => "목록 조회 실패 · 확인 필요".to_string(),
+            },
+            Self::DiscoveryPending => "목록 확인 중".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModelSelection {
+    pub selection: Option<ModelSelection>,
+    pub apply_scope: ModelApplyScope,
+    pub provider_source: Option<ModelSelectionSource>,
+    pub model_source: Option<ModelSelectionSource>,
+    pub effort_source: Option<ModelSelectionSource>,
+    pub effort_clamp: Option<EffortClampReason>,
+    pub availability: ModelAvailabilityStatus,
+    pub observed_model: Option<String>,
+}
+
+impl ResolvedModelSelection {
+    pub fn can_reset_to_default(&self) -> bool {
+        matches!(
+            self.provider_source,
+            Some(ModelSelectionSource::SavedDraft | ModelSelectionSource::RunManualOverride)
+        ) || matches!(
+            self.model_source,
+            Some(ModelSelectionSource::SavedDraft | ModelSelectionSource::RunManualOverride)
+        ) || matches!(
+            self.effort_source,
+            Some(ModelSelectionSource::SavedDraft | ModelSelectionSource::RunManualOverride)
+        )
+    }
+
+    pub fn source_summary_ko(&self) -> String {
+        if self.availability.is_unverified_or_blocked() {
+            return self.availability.label_ko();
+        }
+        match (self.model_source, self.effort_source) {
+            (Some(ms), Some(es)) if ms != es => {
+                format!("모델: {} · 강도: {}", ms.label_ko(), es.label_ko())
+            }
+            (Some(ms), _) => ms.label_ko().to_string(),
+            (None, Some(es)) => format!("모델: 기본값 사용 · 강도: {}", es.label_ko()),
+            (None, None) => self
+                .provider_source
+                .map(|ps| format!("{} · 기본값 사용", ps.label_ko()))
+                .unwrap_or_else(|| self.availability.label_ko()),
+        }
+    }
+
+    pub fn scope_and_source_tooltip_ko(&self, base_label: &str) -> String {
+        let mut parts = vec![
+            base_label.to_string(),
+            format!("적용 범위: {}", self.apply_scope.label_ko()),
+            format!("출처: {}", self.source_summary_ko()),
+        ];
+        if !self.availability.is_unverified_or_blocked()
+            && let Some(clamp) = self.effort_clamp.as_ref().and_then(|c| c.summary_ko())
+        {
+            parts.push(clamp);
+        }
+        if let Some(obs) = self
+            .observed_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("실행 후 관측 모델: {obs}"));
+        }
+        parts.join(" | ")
+    }
+}
+
 pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider> {
     providers
         .iter()
@@ -316,32 +513,84 @@ pub fn resolve_selected_model<'a>(
         .or_else(|| provider.models.first())
 }
 
+pub fn clamp_effort_for_model_with_reason(
+    provider: &PickerProvider,
+    model_id: Option<&str>,
+    requested: Option<&str>,
+) -> ResolvedEffort {
+    let req_trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
+    if !provider.supports_effort {
+        return ResolvedEffort {
+            value: None,
+            reason: match req_trimmed {
+                Some(req) => EffortClampReason::ProviderUnsupported {
+                    requested: req.to_string(),
+                },
+                None => EffortClampReason::DefaultUsed,
+            },
+        };
+    }
+    let Some(model) = resolve_selected_model(provider, model_id) else {
+        return ResolvedEffort {
+            value: None,
+            reason: match req_trimmed {
+                Some(req) => EffortClampReason::ModelUnsupported {
+                    requested: req.to_string(),
+                },
+                None => EffortClampReason::DefaultUsed,
+            },
+        };
+    };
+    if model.efforts.is_empty() {
+        return ResolvedEffort {
+            value: None,
+            reason: match req_trimmed {
+                Some(req) => EffortClampReason::ModelUnsupported {
+                    requested: req.to_string(),
+                },
+                None => EffortClampReason::DefaultUsed,
+            },
+        };
+    }
+    if let Some(req) = req_trimmed
+        && model.efforts.iter().any(|e| e == req)
+    {
+        return ResolvedEffort {
+            value: Some(req.to_string()),
+            reason: EffortClampReason::Exact,
+        };
+    }
+    let fallback = if let Some(default_effort) = model.default_effort.as_deref()
+        && model.efforts.iter().any(|e| e == default_effort)
+    {
+        Some(default_effort.to_string())
+    } else if model.efforts.iter().any(|e| e == "medium") {
+        Some("medium".to_string())
+    } else {
+        model.efforts.first().cloned()
+    };
+    let reason = match (req_trimmed, fallback.as_ref()) {
+        (Some(req), Some(resolved)) => EffortClampReason::UnsupportedTierClamped {
+            requested: req.to_string(),
+            resolved: resolved.clone(),
+        },
+        (Some(req), None) => EffortClampReason::ModelUnsupported {
+            requested: req.to_string(),
+        },
+        (None, _) => EffortClampReason::DefaultUsed,
+    };
+    ResolvedEffort {
+        value: fallback,
+        reason,
+    }
+}
+
 pub fn clamp_effort_for_model(
     provider: &PickerProvider,
     model_id: Option<&str>,
     requested: Option<&str>,
 ) -> Option<String> {
-    if !provider.supports_effort {
-        return None;
-    }
-    let model = resolve_selected_model(provider, model_id)?;
-    if model.efforts.is_empty() {
-        return None;
-    }
-    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && model.efforts.iter().any(|e| e == req)
-    {
-        return Some(req.to_string());
-    }
-    if let Some(default_effort) = model.default_effort.as_deref()
-        && model.efforts.iter().any(|e| e == default_effort)
-    {
-        return Some(default_effort.to_string());
-    }
-    if model.efforts.iter().any(|e| e == "medium") {
-        return Some("medium".to_string());
-    }
-    model.efforts.first().cloned()
+    clamp_effort_for_model_with_reason(provider, model_id, requested).value
 }
 
 pub fn normalize_selection(
@@ -454,10 +703,34 @@ pub(crate) fn render_sized_model_picker_trigger(
         impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     ),
 ) -> Div {
+    render_sized_model_picker_trigger_with_hint(
+        id,
+        (label, None),
+        open,
+        disabled,
+        palette,
+        trigger_bounds,
+        (layout, on_click),
+    )
+}
+
+pub(crate) fn render_sized_model_picker_trigger_with_hint(
+    id: impl Into<SharedString>,
+    (label, tooltip_override): (String, Option<String>),
+    open: bool,
+    disabled: bool,
+    palette: &'static ThemePalette,
+    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    (layout, on_click): (
+        Option<crate::composer::ComposerLayout>,
+        impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ),
+) -> Div {
     let id_shared: SharedString = id.into();
     let tb_canvas = trigger_bounds;
     let compact = layout.is_some_and(|l| !l.full);
     let icon_only = layout.is_some_and(|l| !l.model);
+    let tooltip_text = tooltip_override.unwrap_or_else(|| label.clone());
     div().min_w_0().max_w_full().child(
         div()
             .id(id_shared)
@@ -496,7 +769,7 @@ pub(crate) fn render_sized_model_picker_trigger(
                 })
                 .border_0()
                 .tooltip(crate::bots_pane::build_room_hint_tooltip(
-                    label.clone(),
+                    tooltip_text,
                     palette,
                 ))
             })
@@ -667,6 +940,13 @@ pub struct ModelPickerHandlers {
 }
 
 pub fn render_model_picker_popover(
+    popover: ModelPickerPopover<'_>,
+    handlers: ModelPickerHandlers,
+) -> AnyElement {
+    render_model_picker_popover_with_meta(popover, handlers, None, None)
+}
+
+pub fn render_model_picker_popover_with_meta(
     ModelPickerPopover {
         id_prefix,
         providers,
@@ -685,6 +965,8 @@ pub fn render_model_picker_popover(
         on_refresh,
         on_connect,
     }: ModelPickerHandlers,
+    resolved_meta: Option<&ResolvedModelSelection>,
+    on_reset_default: Option<ModelPickerCloseHandler>,
 ) -> AnyElement {
     let active_provider = resolve_active_popover_provider(
         providers,
@@ -1222,6 +1504,100 @@ pub fn render_model_picker_popover(
             ));
         }
         card = card.child(empty_card);
+    }
+
+    if let Some(meta) = resolved_meta {
+        let clamp_note = (!meta.availability.is_unverified_or_blocked())
+            .then(|| meta.effort_clamp.as_ref().and_then(|c| c.summary_ko()))
+            .flatten();
+        let observed = meta
+            .observed_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let can_reset = meta.can_reset_to_default() && on_reset_default.is_some();
+        let mut meta_box = div()
+            .id((id_prefix, 500usize))
+            .tab_index(0)
+            .w_full()
+            .pt(px(space::S1_5U))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .min_w(px(dim::legacy::D140))
+                            .flex_1()
+                            .text_size(px(type_scale::legacy::T10_5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .child(format!("적용 범위: {}", meta.apply_scope.label_ko())),
+                    )
+                    .when(can_reset, |row| {
+                        let reset_cb = on_reset_default.clone().expect("reset callback");
+                        row.child(
+                            div()
+                                .id((id_prefix, 501usize))
+                                .tab_index(0)
+                                .flex_shrink_0()
+                                .px(px(space::S1_5U))
+                                .py(px(space::legacy::PX1_5))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg2))
+                                .cursor_pointer()
+                                .on_click(move |_, win, app| {
+                                    reset_cb(win, app);
+                                })
+                                .child("기본값으로 복귀"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_color(rgb(if meta.availability.is_unverified_or_blocked() {
+                        palette.needs
+                    } else {
+                        palette.fg3
+                    }))
+                    .child(format!("출처: {}", meta.source_summary_ko())),
+            );
+        if let Some(note) = clamp_note {
+            meta_box = meta_box.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_color(rgb(palette.needs))
+                    .child(note),
+            );
+        }
+        if let Some(obs) = observed {
+            meta_box = meta_box.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("실행 후 관측 모델: {obs}")),
+            );
+        }
+        card = card.child(meta_box);
     }
 
     card.into_any_element()

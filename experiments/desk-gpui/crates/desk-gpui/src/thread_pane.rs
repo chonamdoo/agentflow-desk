@@ -63,9 +63,9 @@ use crate::media_preview::{
 };
 use crate::model_picker::{
     ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider,
-    format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover,
-    render_sized_model_picker_trigger,
+    ResolvedModelSelection, format_picker_trigger_label, normalize_selection,
+    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
+    render_model_picker_popover_with_meta, render_sized_model_picker_trigger_with_hint,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
@@ -1481,6 +1481,7 @@ struct ThreadModelPickerController {
     picker_providers: Vec<PickerProvider>,
     auth_needed_providers: HashSet<String>,
     model_selection: Option<ModelSelection>,
+    resolved_model: Option<ResolvedModelSelection>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
     lock_provider_for_session: bool,
@@ -1651,6 +1652,14 @@ impl ThreadModelPickerController {
 pub(crate) struct InspectWorkflow(pub Option<String>);
 
 impl gpui::EventEmitter<InspectWorkflow> for ThreadPane {}
+
+pub(crate) struct ModelPickerSelectionUpdated;
+
+impl gpui::EventEmitter<ModelPickerSelectionUpdated> for ThreadPane {}
+
+pub(crate) struct ModelPickerResetToDefault;
+
+impl gpui::EventEmitter<ModelPickerResetToDefault> for ThreadPane {}
 
 fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
@@ -1953,6 +1962,7 @@ pub struct ThreadPane {
     active_account_label: Option<String>,
     can_switch_account_new_session: bool,
     model_picker: ThreadModelPickerController,
+    model_picker_focus: FocusHandle,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) home_mode_active: Arc<AtomicBool>,
     mention_candidates: Vec<BotMentionCandidate>,
@@ -2155,6 +2165,7 @@ impl ThreadPane {
             active_account_label: None,
             can_switch_account_new_session: false,
             model_picker: ThreadModelPickerController::default(),
+            model_picker_focus: cx.focus_handle().tab_stop(true),
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             home_mode_active: Arc::default(),
             mention_candidates: Vec::new(),
@@ -3617,6 +3628,42 @@ impl ThreadPane {
         }
     }
 
+    pub fn set_model_picker_resolved(
+        &mut self,
+        resolved: Option<ResolvedModelSelection>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_picker.resolved_model != resolved {
+            self.model_picker.resolved_model = resolved;
+            cx.notify();
+        }
+    }
+
+    pub fn effective_resolved_model(&self) -> Option<ResolvedModelSelection> {
+        let mut resolved = self.model_picker.resolved_model.clone()?;
+        if self.session_id.is_some()
+            && resolved.observed_model.is_none()
+            && let Some(usage) = self.session_context_usage.as_ref()
+            && usage.usage_status == "observed"
+            && let Some(model) = usage
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            resolved.observed_model = Some(model.to_string());
+        }
+        Some(resolved)
+    }
+
+    pub fn is_model_picker_open(&self) -> bool {
+        self.model_picker.model_picker_open
+    }
+
+    pub fn model_picker_focus_handle(&self) -> &FocusHandle {
+        &self.model_picker_focus
+    }
+
     pub fn set_auth_needed_providers(
         &mut self,
         providers: HashSet<String>,
@@ -3643,7 +3690,7 @@ impl ThreadPane {
         }
     }
 
-    fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
         self.composer_tools_open = false;
         self.context_panel_expanded = false;
         self.model_picker.toggle();
@@ -3662,9 +3709,16 @@ impl ThreadPane {
         }
     }
 
-    fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
+    pub fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
         self.model_picker
             .select_option(self.session_id.clone(), next);
+        cx.emit(ModelPickerSelectionUpdated);
+        cx.notify();
+    }
+
+    pub fn reset_model_to_default(&mut self, cx: &mut Context<Self>) {
+        self.model_picker.close();
+        cx.emit(ModelPickerResetToDefault);
         cx.notify();
     }
 
@@ -3676,7 +3730,9 @@ impl ThreadPane {
         let pane_for_close = cx.entity().clone();
         let pane_for_tab = cx.entity().clone();
         let pane_for_sel = cx.entity().clone();
+        let pane_for_reset = cx.entity().clone();
         let scope = self.model_picker.scope.clone();
+        let resolved = self.effective_resolved_model();
         let on_refresh = self.on_refresh_models.clone().map(|cb| {
             let handler: crate::model_picker::ModelTabSwitchHandler =
                 Arc::new(move |pid, _, _| cb(pid));
@@ -3687,7 +3743,19 @@ impl ThreadPane {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover(
+        let on_reset: Option<crate::model_picker::ModelPickerCloseHandler> = resolved
+            .as_ref()
+            .filter(|r| r.can_reset_to_default())
+            .map(|_| {
+                let handler: crate::model_picker::ModelPickerCloseHandler =
+                    Arc::new(move |_, app| {
+                        pane_for_reset.update(app, |this, cx| {
+                            this.reset_model_to_default(cx);
+                        });
+                    });
+                handler
+            });
+        render_model_picker_popover_with_meta(
             ModelPickerPopover {
                 id_prefix: "thread-model-popover",
                 providers: &self.model_picker.picker_providers,
@@ -3720,6 +3788,8 @@ impl ThreadPane {
                 on_refresh,
                 on_connect,
             },
+            resolved.as_ref(),
+            on_reset,
         )
     }
 
@@ -8082,14 +8152,32 @@ impl Render for ThreadPane {
                                         self.model_picker.model_selection.as_ref(),
                                         true,
                                     );
+                                    let resolved_hint = self
+                                        .effective_resolved_model()
+                                        .map(|r| r.scope_and_source_tooltip_ko(&label));
                                     let pane_for_picker = cx.entity().clone();
                                     let trigger_bounds = self.model_picker_trigger_bounds.clone();
                                     d.child(
                                         div()
+                                            .id("thread-model-picker-wrap")
                                             .relative()
-                                            .child(render_sized_model_picker_trigger(
+                                            .track_focus(&self.model_picker_focus)
+                                            .tab_index(0)
+                                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                                let key = ev.keystroke.key.as_str();
+                                                if matches!(key, "enter" | "space") {
+                                                    this.toggle_model_picker(cx);
+                                                    cx.stop_propagation();
+                                                } else if key == "escape"
+                                                    && this.model_picker.model_picker_open
+                                                {
+                                                    this.close_model_picker(cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            }))
+                                            .child(render_sized_model_picker_trigger_with_hint(
                                                 "thread-model-picker-btn",
-                                                label,
+                                                (label, resolved_hint),
                                                 self.model_picker.model_picker_open,
                                                 false,
                                                 palette,
