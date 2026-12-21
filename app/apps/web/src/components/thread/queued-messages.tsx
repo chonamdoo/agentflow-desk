@@ -135,9 +135,10 @@ function QueuedRow({
     [message.input.attachments, client],
   );
   const busy = edit.isPending || remove.isPending || sendNow.isPending;
+  const canEdit = message.editable !== false;
   const from = senderLabel(message.from);
   const save = () => {
-    if (draft === null || busy || actionInFlightRef.current) return;
+    if (!canEdit || draft === null || busy || actionInFlightRef.current) return;
     if (draft.trim() === message.input.text.trim()) {
       setDraft(null);
       return;
@@ -249,16 +250,18 @@ function QueuedRow({
               <SendHorizontal />
             </Button>
           )}
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            aria-label="Edit"
-            title="Edit"
-            disabled={busy}
-            onClick={() => setDraft(message.input.text)}
-          >
-            <Pencil />
-          </Button>
+          {canEdit && (
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label="Edit"
+              title="Edit"
+              disabled={busy}
+              onClick={() => setDraft(message.input.text)}
+            >
+              <Pencil />
+            </Button>
+          )}
           <Button
             size="icon-xs"
             variant="ghost"

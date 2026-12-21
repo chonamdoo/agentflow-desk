@@ -99,7 +99,11 @@ describe("workbench contracts", () => {
       createdAt: ts,
     };
     roundTrip(QueuedMessageList, {
-      messages: [message, { ...message, id: "n", from: "orchestrator" }],
+      messages: [
+        message,
+        { ...message, id: "n", from: "orchestrator" },
+        { ...message, id: "b", editable: false },
+      ],
     });
     roundTrip(EditQueuedMessageRequest, { text: "hello instead" });
     roundTrip(SendQueuedNowResponse, { status: "steered" });
