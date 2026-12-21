@@ -6,8 +6,10 @@ use crate::bot_approvals::{DeniedApproval, deny_bot_approval_on_tx};
 use crate::bot_workflows::{
     WorkflowDelegationAdvance, complete_workflow_delegation_step_on_conn,
     ensure_workflow_run_ready_for_delegation_completion_on_conn, fail_workflow_delegation_on_conn,
-    has_workflow_af_delegation_link_on_conn, load_workflow_af_delegation_link_on_conn,
-    propagate_workflow_delegation_status_on_conn, touch_workflow_af_delegation_updated_at_on_conn,
+    has_workflow_af_delegation_link_on_conn,
+    is_workflow_run_intact_for_delegation_recovery_on_conn,
+    load_workflow_af_delegation_link_on_conn, propagate_workflow_delegation_status_on_conn,
+    touch_workflow_af_delegation_updated_at_on_conn,
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::types::BotMessagePhase;
@@ -155,6 +157,10 @@ fn push_json_str(out: &mut String, text: &str) {
     out.push('"');
 }
 
+fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
 fn verify_canonical_tamper_verdict(
     raw: &str,
     expected_head_commit: &str,
@@ -207,10 +213,15 @@ fn verify_canonical_tamper_verdict(
     canonical.push_str(",\"headCommit\":");
     push_json_str(&mut canonical, head_commit);
     canonical.push_str(",\"passed\":true,\"inspectedFiles\":[");
+    let mut prev_file: Option<&str> = None;
     for (idx, item) in inspected.iter().enumerate() {
         let Some(file) = item.as_str() else {
             return Err("invalid_tamper_verdict_schema");
         };
+        if prev_file.is_some_and(|p| cmp_utf16(p, file) == std::cmp::Ordering::Greater) {
+            return Err("tamper_verdict_not_canonical");
+        }
+        prev_file = Some(file);
         if idx > 0 {
             canonical.push(',');
         }
@@ -220,6 +231,7 @@ fn verify_canonical_tamper_verdict(
     let Some(violations) = obj.get("violations").and_then(Value::as_array) else {
         return Err("invalid_tamper_verdict_schema");
     };
+    let mut prev_violation: Option<(&str, f64, &str, &str)> = None;
     for (idx, item) in violations.iter().enumerate() {
         let Some(vobj) = item.as_object() else {
             return Err("invalid_tamper_verdict_schema");
@@ -238,9 +250,22 @@ fn verify_canonical_tamper_verdict(
         let Some(line) = vobj.get("line").filter(|v| v.is_number()) else {
             return Err("invalid_tamper_verdict_schema");
         };
+        let Some(line_num) = line.as_f64().filter(|n| n.is_finite()) else {
+            return Err("invalid_tamper_verdict_schema");
+        };
         let Some(message) = vobj.get("message").and_then(Value::as_str) else {
             return Err("invalid_tamper_verdict_schema");
         };
+        if let Some((pf, pl, pr, pm)) = prev_violation {
+            let ord = cmp_utf16(pf, file)
+                .then_with(|| pl.total_cmp(&line_num))
+                .then_with(|| cmp_utf16(pr, rule_id))
+                .then_with(|| cmp_utf16(pm, message));
+            if ord == std::cmp::Ordering::Greater {
+                return Err("tamper_verdict_not_canonical");
+            }
+        }
+        prev_violation = Some((file, line_num, rule_id, message));
         if idx > 0 {
             canonical.push(',');
         }
@@ -342,21 +367,21 @@ fn verify_workflow_completion_evidence(
     let Some(done_obj) = done_val.as_object() else {
         return Err("invalid_run_done_line");
     };
-    let event_name = done_obj
-        .get("name")
-        .and_then(Value::as_str)
-        .or_else(|| done_obj.get("type").and_then(Value::as_str));
-    if event_name != Some("run.done") {
+    if done_obj.get("schema").and_then(Value::as_str) != Some("af-events/1") {
         return Err("invalid_run_done_line");
     }
-    let done_run_id = done_obj
+    if done_obj.get("name").and_then(Value::as_str) != Some("run.done") {
+        return Err("invalid_run_done_line");
+    }
+    let Some(done_run_id) = done_obj
         .get("attributes")
         .and_then(Value::as_object)
         .and_then(|a| a.get("agent_flow.run_id"))
         .and_then(Value::as_str)
-        .or_else(|| done_obj.get("run").and_then(Value::as_str))
-        .or_else(|| done_obj.get("runId").and_then(Value::as_str));
-    if done_run_id.is_some_and(|rid| rid != seal.af_run_id) {
+    else {
+        return Err("run_done_run_mismatch");
+    };
+    if done_run_id != seal.af_run_id {
         return Err("run_done_run_mismatch");
     }
     if sha256_lower_hex(raw_done.as_bytes()) != seal.run_done_event_sha256 {
@@ -950,6 +975,13 @@ impl DeskDb {
     ) -> Result<AfDelegationSubmitState, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if has_workflow_af_delegation_link_on_conn(tx, delegation_id)? {
+                    return Err(DbError::Conflict {
+                        code: "workflow_delegation_requires_claim",
+                        message: "Workflow-linked delegations must use claim_workflow_af_delegation_first_submit"
+                            .to_string(),
+                    });
+                }
                 let before = load_submit_state(tx, delegation_id)?;
                 let changed = tx.execute(
                     "UPDATE af_delegations SET start_attempted = 1 \
@@ -1209,7 +1241,7 @@ impl DeskDb {
                 let Some((wf_status, wf_cur_idx, wf_def_sha, wf_bot_id, wf_seq)) = wf_row else {
                     return Ok((existing, WorkflowDelegationAdvance::Ignored));
                 };
-                if wf_status != "RUNNING"
+                if !matches!(wf_status.as_str(), "RUNNING" | "NEEDS_YOU")
                     || wf_cur_idx != link.step_index
                     || wf_bot_id != existing.bot_id
                 {
@@ -1258,24 +1290,32 @@ impl DeskDb {
                     return Ok((existing, WorkflowDelegationAdvance::Ignored));
                 }
                 if wf_def_sha != link.definition_sha256 {
-                    let changed = tx.execute(
-                        "UPDATE workflow_runs SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?3 \
-                         WHERE workflow_run_id = ?1 AND status = 'RUNNING' AND state_seq = ?2",
-                        params![link.workflow_run_id, wf_seq, now],
-                    )?;
-                    if changed == 1 {
-                        append_event_on_conn(
-                            tx,
-                            None,
-                            "workflow.run.needs_you",
-                            &json!({
-                                "workflowRunId": link.workflow_run_id,
-                                "delegationId": existing.delegation_id,
-                                "reason": "definition_changed",
-                            }),
+                    if wf_status == "RUNNING" {
+                        let changed = tx.execute(
+                            "UPDATE workflow_runs SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?3 \
+                             WHERE workflow_run_id = ?1 AND status = 'RUNNING' AND state_seq = ?2",
+                            params![link.workflow_run_id, wf_seq, now],
                         )?;
+                        if changed == 1 {
+                            touch_workflow_af_delegation_updated_at_on_conn(
+                                tx,
+                                &existing.delegation_id,
+                                now,
+                            )?;
+                            append_event_on_conn(
+                                tx,
+                                None,
+                                "workflow.run.needs_you",
+                                &json!({
+                                    "workflowRunId": link.workflow_run_id,
+                                    "delegationId": existing.delegation_id,
+                                    "reason": "definition_changed",
+                                }),
+                            )?;
+                        }
+                        return Ok((existing, WorkflowDelegationAdvance::NeedsYou));
                     }
-                    return Ok((existing, WorkflowDelegationAdvance::NeedsYou));
+                    return Ok((existing, WorkflowDelegationAdvance::Ignored));
                 }
                 if let Some(advance) = ensure_workflow_run_ready_for_delegation_completion_on_conn(
                     tx,
@@ -1425,7 +1465,8 @@ impl DeskDb {
                         d.step_id, d.repo_id, d.task_sha256,
                         d.repeat_failed_task_key, d.taint, d.af_run_id,
                         d.status, d.observed_at, d.run_done_event_sha256,
-                        d.tamper_verdict_sha256, d.receipt_json
+                        d.tamper_verdict_sha256, d.receipt_json,
+                        l.workflow_run_id, l.handoff_id, l.step_index, l.generation, r.status
                  FROM workflow_af_delegations AS l
                  JOIN workflow_runs AS r
                    ON r.workflow_run_id = l.workflow_run_id
@@ -1437,7 +1478,7 @@ impl DeskDb {
                  JOIN af_delegations AS d
                    ON d.delegation_id = l.delegation_id
                   AND d.bot_id = r.bot_id
-                 WHERE r.status = 'RUNNING'
+                 WHERE r.status IN ('RUNNING', 'NEEDS_YOU')
                    AND r.current_step_index = l.step_index
                    AND r.definition_sha256 = l.definition_sha256
                    AND h.kind = 'delegate_af'
@@ -1451,10 +1492,35 @@ impl DeskDb {
                    )
                  ORDER BY l.created_at ASC, l.delegation_id ASC",
             )?;
-            let rows = stmt
-                .query_map([], map_af_delegation_row)?
+            let candidates = stmt
+                .query_map([], |r| {
+                    Ok((
+                        map_af_delegation_row(r)?,
+                        r.get::<_, String>(15)?,
+                        r.get::<_, String>(16)?,
+                        r.get::<_, i64>(17)?,
+                        r.get::<_, i64>(18)?,
+                        r.get::<_, String>(19)?,
+                    ))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+            let mut out = Vec::with_capacity(candidates.len());
+            for (record, wf_run_id, handoff_id, step_index, generation, wf_status) in candidates {
+                if wf_status == "NEEDS_YOU"
+                    && !is_workflow_run_intact_for_delegation_recovery_on_conn(
+                        conn,
+                        &wf_run_id,
+                        &handoff_id,
+                        step_index,
+                        generation,
+                        &record.repo_id,
+                    )?
+                {
+                    continue;
+                }
+                out.push(record);
+            }
+            Ok(out)
         })
     }
 
@@ -1468,6 +1534,10 @@ impl DeskDb {
                         observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
                  FROM af_delegations
                  WHERE status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM workflow_af_delegations AS l
+                       WHERE l.delegation_id = af_delegations.delegation_id
+                   )
                  ORDER BY COALESCE(observed_at, 0) ASC, delegation_id ASC",
             )?;
             let rows = stmt

@@ -1516,6 +1516,7 @@ pub struct WorkflowDelegationProgress {
     pub verification_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    pub updated_at: i64,
 }
 
 fn sanitize_delegation_reason(raw: Option<&str>) -> Option<String> {
@@ -1577,7 +1578,7 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
                  AND newer.step_index = l.step_index \
                  AND newer.generation > l.generation \
            ) \
-         ORDER BY l.updated_at DESC, l.delegation_id DESC"
+         ORDER BY l.updated_at ASC, l.delegation_id ASC"
     ))?;
     for row in active_stmt.query_map(sql_params.clone(), |r| {
         Ok((
@@ -1590,7 +1591,7 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
             r.get::<_, i64>(6)?,
         ))
     })? {
-        let (wf_run_id, step_index, generation, status, af_run_id, receipt_raw, _updated_at) = row?;
+        let (wf_run_id, step_index, generation, status, af_run_id, receipt_raw, updated_at) = row?;
         let receipt_val = receipt_raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
@@ -1616,6 +1617,7 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
                 af_run_id: af_run_id.filter(|s| !s.trim().is_empty()),
                 verification_pending,
                 reason,
+                updated_at,
             },
         );
     }
