@@ -313,8 +313,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("workflow-add-step-kind");
       const values = Array.from(select.options).map((o) => o.value);
-      expect(values).toContain("ai");
-      expect(values).toContain("review");
+      expect(values).not.toContain("ai");
+      expect(values).not.toContain("review");
       expect(values).toContain("delegate_af");
     });
     expect(screen.getByTestId("workflow-trigger-section")).toBeTruthy();

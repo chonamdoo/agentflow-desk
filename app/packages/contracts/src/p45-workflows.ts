@@ -491,6 +491,29 @@ export const WorkflowHandoffRecordSchema = z.strictObject({
 
 export type WorkflowHandoffRecord = z.infer<typeof WorkflowHandoffRecordSchema>;
 
+export const WorkflowDelegationStatusSchema = z.enum([
+  "PENDING",
+  "SUBMITTED",
+  "RUNNING",
+  "NEEDS_YOU",
+  "DONE_VERIFIED",
+  "FAILED",
+  "CANCELLED",
+]);
+
+export type WorkflowDelegationStatus = z.infer<typeof WorkflowDelegationStatusSchema>;
+
+export const WorkflowDelegationProgressSchema = z.strictObject({
+  stepIndex: z.number().int().min(0),
+  generation: z.number().int().min(1),
+  delegationStatus: WorkflowDelegationStatusSchema,
+  afRunId: NonEmptyIdSchema.optional(),
+  verificationPending: z.boolean(),
+  reason: z.string().max(256).optional(),
+});
+
+export type WorkflowDelegationProgress = z.infer<typeof WorkflowDelegationProgressSchema>;
+
 export const WorkflowRunRecordSchema = z.strictObject({
   workflowRunId: NonEmptyIdSchema,
   workflowId: NonEmptyIdSchema,
@@ -509,6 +532,8 @@ export const WorkflowRunRecordSchema = z.strictObject({
   policyEpoch: z.number().int().min(1),
   createdAt: z.number().int().min(0),
   updatedAt: z.number().int().min(0),
+  delegation: WorkflowDelegationProgressSchema.optional(),
+  verifiedStepIndexes: z.array(z.number().int().min(0)).optional(),
 });
 
 export type WorkflowRunRecord = z.infer<typeof WorkflowRunRecordSchema>;

@@ -20,7 +20,9 @@ import {
   type InstallIntentPreview,
   type McpSlotMapping,
   type PackInstallPreview,
+  type WorkflowDelegationProgress,
   WorkflowPredicateSchema,
+  type WorkflowRunStatus,
   type WorkflowStepSpec,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
@@ -575,13 +577,15 @@ export interface WorkflowRunRecordWeb {
   readonly definitionVersion: number;
   readonly definitionSha256?: string;
   readonly botId: string;
-  readonly status: string;
+  readonly status: WorkflowRunStatus | (string & {});
   readonly stepCount: number;
   readonly completedSteps: number;
   readonly currentStepIndex: number;
   readonly stateJson?: string;
   readonly stateSha256?: string;
   readonly updatedAt: number;
+  readonly delegation?: WorkflowDelegationProgress;
+  readonly verifiedStepIndexes?: readonly number[];
 }
 
 export interface WorkflowStepExecutionOutputWeb {
@@ -743,7 +747,7 @@ export async function runBotWorkflowDefinition(
     }
 > {
   const res = await fetch(
-    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows/${encodeURIComponent(workflowId)}/run`,
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows/${encodeURIComponent(workflowId)}/run?includeDelegation=1`,
     {
       method: "POST",
       credentials: "include",
@@ -755,8 +759,9 @@ export async function runBotWorkflowDefinition(
 }
 
 export async function listBotWorkflowRuns(botId?: string): Promise<WorkflowRunRecordWeb[]> {
-  const qs = botId ? `?botId=${encodeURIComponent(botId)}` : "";
-  const res = await fetch(`${serverOrigin}/api/bots/workflows${qs}`, {
+  const params = new URLSearchParams({ includeDelegation: "1" });
+  if (botId) params.set("botId", botId);
+  const res = await fetch(`${serverOrigin}/api/bots/workflows?${params.toString()}`, {
     credentials: "include",
   });
   const payload = await readJsonPayload<{ readonly workflows?: WorkflowRunRecordWeb[] }>(res);
@@ -768,9 +773,12 @@ export async function getBotWorkflowRunSteps(runId: string): Promise<{
   readonly steps: readonly WorkflowStepExecutionWeb[];
   readonly handoffs: readonly WorkflowHandoffWeb[];
 }> {
-  const res = await fetch(`${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/steps`, {
-    credentials: "include",
-  });
+  const res = await fetch(
+    `${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/steps?includeDelegation=1`,
+    {
+      credentials: "include",
+    },
+  );
   return readJsonPayload(res);
 }
 
@@ -778,7 +786,7 @@ export async function cancelBotWorkflowRun(
   runId: string,
 ): Promise<{ readonly workflowRun: WorkflowRunRecordWeb }> {
   const res = await fetch(
-    `${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/cancel`,
+    `${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/cancel?includeDelegation=1`,
     {
       method: "POST",
       credentials: "include",
@@ -790,15 +798,19 @@ export async function cancelBotWorkflowRun(
 export async function completeBotWorkflowHandoff(
   runId: string,
   handoffId: string,
-  output: unknown,
+  output: { readonly approved: boolean; readonly generation?: number },
 ): Promise<{ readonly workflowRun: WorkflowRunRecordWeb }> {
+  const sanitizedOutput =
+    output.generation !== undefined
+      ? { approved: output.approved, generation: output.generation }
+      : { approved: output.approved };
   const res = await fetch(
-    `${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/handoffs/${encodeURIComponent(handoffId)}/complete`,
+    `${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/handoffs/${encodeURIComponent(handoffId)}/complete?includeDelegation=1`,
     {
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ output }),
+      body: JSON.stringify({ output: sanitizedOutput }),
     },
   );
   return readJsonPayload(res);

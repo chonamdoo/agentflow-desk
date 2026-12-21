@@ -542,11 +542,62 @@ if (command === "review") {
   output({ format: "af-cost/1", by: "run", groups: [], summary });
 } else if (command === "host" && args[0] === "id") {
   process.stdout.write(`${hostId}\n`);
+} else if (
+  command === "status" &&
+  args.includes("--watch") &&
+  args.includes("--events") &&
+  flag("--run")
+) {
+  const project = targetProject(readBoard());
+  const run = targetRun(project);
+  if (run.desired === "done") {
+    output({
+      schema: "af-events/1",
+      trace_id: "0192f3a45b6c70008000000000000001",
+      span_id: "bf31c492df405b0c",
+      parent_span_id: null,
+      name: "run.done",
+      time: "2026-12-22T00:00:06Z",
+      attributes: {
+        "agent_flow.run_id": run.run,
+        "agent_flow.seq": 6,
+        "agent_flow.record.hash":
+          "ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b",
+        "agent_flow.actor.kind": "controller",
+        "agent_flow.span.kind": "run",
+      },
+    });
+  }
+} else if (command === "status" && args.includes("--summary") && flag("--run")) {
+  const holdVerifyFile = join(stateRoot, "hold-verify");
+  while (existsSync(holdVerifyFile)) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  const project = targetProject(readBoard());
+  const run = targetRun(project);
+  output({
+    project: { id: project.id, path: project.path },
+    run: run.run,
+    summary: {
+      run: run.run,
+      sha: run.summary_sha ?? null,
+      base_oid: run.summary_base_oid ?? null,
+      verify: run.summary_verify ?? [],
+    },
+  });
 } else if (command === "status" && args.includes("--watch")) {
   watchBoard();
 } else if (command === "status" && args.includes("--board") && flag("--project")) {
   const project = targetProject(readBoard());
-  output({ schema: "af-board/1", prs: [], requests: [], ...project.board });
+  const runId = flag("--run");
+  output({
+    schema: "af-board/1",
+    project: { id: project.id, path: project.path },
+    prs: [],
+    requests: [],
+    ...project.board,
+    ...(runId ? { runs: project.board.runs.filter((row) => row.run === runId) } : {}),
+  });
 } else if (command === "status") {
   if (existsSync(boardFile)) output(readBoard());
   else process.exitCode = 1;

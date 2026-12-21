@@ -1,8 +1,9 @@
 import type { CapabilityId, CapabilityState } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
 import { createMockClient } from "@/lib/api/mock";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const liveListeners = vi.hoisted(() => new Set<(event: unknown) => void>());
@@ -49,10 +50,15 @@ function makeClientWithHandoffCapability(enabled: boolean) {
   };
 }
 
+beforeEach(() => {
+  useLocaleStore.getState().setLanguage("ko");
+});
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  useLocaleStore.getState().setLanguage("en");
 });
 
 describe("WorkflowBuilder Phase B B10 delegate_af cleanup", () => {

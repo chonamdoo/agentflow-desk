@@ -1,3 +1,4 @@
+import type { Project } from "@codeden/contracts";
 import {
   PredicateOperatorSchema,
   WORKFLOW_PREDICATE_ERROR_CODES,
@@ -9,7 +10,8 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
-import { onLiveEvent } from "@/lib/realtime";
+import { onLiveEvent, onWorkflowLifecycleEvent } from "@/lib/realtime";
+import { useConnectionStore } from "@/stores/connection";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -64,11 +66,171 @@ const STEP_KIND_OPTIONS: ReadonlyArray<{
   { kind: "delegate_af", label: "코드 작업 맡기기 (delegate_af)" },
 ];
 
-const HANDOFF_STEP_KINDS: ReadonlySet<WorkflowStepWeb["kind"]> = new Set([
-  "ai",
-  "review",
-  "delegate_af",
-]);
+const UNSUPPORTED_STEP_KINDS: ReadonlySet<WorkflowStepWeb["kind"]> = new Set(["ai", "review"]);
+
+const EMPTY_PROJECTS: readonly Project[] = [];
+
+interface WorkflowRunDisplay {
+  readonly tone: ToneKey;
+  readonly label: string;
+  readonly afRunId?: string;
+  readonly reason?: string;
+}
+
+function hasUnsupportedWorkflowStep(
+  def: WorkflowDefinitionRecordWeb,
+  handoffStepsAvailable: boolean,
+): boolean {
+  return def.definition.steps.some((step) => {
+    if (UNSUPPORTED_STEP_KINDS.has(step.kind as WorkflowStepWeb["kind"])) return true;
+    if (step.kind === "delegate_af" && !handoffStepsAvailable) return true;
+    return false;
+  });
+}
+
+function resolveWorkflowRunDisplay(
+  run: WorkflowRunRecordWeb,
+  definitions: readonly WorkflowDefinitionRecordWeb[],
+  inspectedStepsForRun: readonly WorkflowStepExecutionWeb[] | null,
+  t: (key: MessageKey) => string,
+): WorkflowRunDisplay {
+  const activeDelegation =
+    run.delegation && run.delegation.stepIndex === run.currentStepIndex
+      ? run.delegation
+      : undefined;
+  switch (run.status) {
+    case "CANCELLED":
+      return { tone: "refusal", label: `CANCELLED · ${t("bots.workflows.status.cancelled")}` };
+    case "FAILED":
+      if (activeDelegation) {
+        return {
+          tone: "failed",
+          label: `FAILED · ${t("bots.workflows.status.delegationFailed")}`,
+          afRunId: activeDelegation.afRunId,
+          reason: activeDelegation.reason,
+        };
+      }
+      return { tone: "failed", label: "FAILED" };
+    case "NEEDS_YOU":
+      return {
+        tone: "needs",
+        label: `NEEDS_YOU · ${t("bots.workflows.status.needsYou")}`,
+        afRunId: activeDelegation?.afRunId,
+        reason: activeDelegation?.reason,
+      };
+    case "WAITING_HANDOFF":
+      return {
+        tone: "needs",
+        label: `WAITING_HANDOFF · ${t("bots.workflows.status.waitingHandoff")}`,
+      };
+    case "PENDING":
+      return { tone: "running", label: `PENDING · ${t("bots.workflows.status.pending")}` };
+    case "RUNNING": {
+      if (!activeDelegation) {
+        return { tone: "running", label: `RUNNING · ${t("bots.workflows.status.running")}` };
+      }
+      if (activeDelegation.verificationPending) {
+        return {
+          tone: "needs",
+          label: `RUNNING · ${t("bots.workflows.status.verificationPending")}`,
+          afRunId: activeDelegation.afRunId,
+          reason: activeDelegation.reason,
+        };
+      }
+      if (activeDelegation.delegationStatus === "PENDING") {
+        return {
+          tone: "running",
+          label: `RUNNING · ${t("bots.workflows.status.delegationPending")}`,
+          afRunId: activeDelegation.afRunId,
+        };
+      }
+      if (
+        activeDelegation.delegationStatus === "SUBMITTED" ||
+        activeDelegation.delegationStatus === "RUNNING"
+      ) {
+        return {
+          tone: "running",
+          label: `RUNNING · ${t("bots.workflows.status.delegationRunning")}`,
+          afRunId: activeDelegation.afRunId,
+        };
+      }
+      if (activeDelegation.delegationStatus === "NEEDS_YOU") {
+        return {
+          tone: "needs",
+          label: `RUNNING · ${t("bots.workflows.status.needsYou")}`,
+          afRunId: activeDelegation.afRunId,
+          reason: activeDelegation.reason,
+        };
+      }
+      if (activeDelegation.delegationStatus === "FAILED") {
+        return {
+          tone: "failed",
+          label: `RUNNING · ${t("bots.workflows.status.delegationFailed")}`,
+          afRunId: activeDelegation.afRunId,
+          reason: activeDelegation.reason,
+        };
+      }
+      if (activeDelegation.delegationStatus === "CANCELLED") {
+        return {
+          tone: "refusal",
+          label: `RUNNING · ${t("bots.workflows.status.cancelled")}`,
+          afRunId: activeDelegation.afRunId,
+        };
+      }
+      return {
+        tone: "running",
+        label: `RUNNING · ${t("bots.workflows.status.running")}`,
+        afRunId: activeDelegation.afRunId,
+      };
+    }
+    case "SUCCEEDED": {
+      const verifiedSet = new Set(run.verifiedStepIndexes ?? []);
+      if (inspectedStepsForRun !== null) {
+        const delegateStepIndexes = [
+          ...new Set(
+            inspectedStepsForRun.filter((s) => s.kind === "delegate_af").map((s) => s.stepIndex),
+          ),
+        ];
+        if (delegateStepIndexes.length > 0) {
+          const allVerified = delegateStepIndexes.every((idx) => verifiedSet.has(idx));
+          return allVerified
+            ? { tone: "done", label: `SUCCEEDED · ${t("bots.workflows.status.verifiedSucceeded")}` }
+            : { tone: "needs", label: t("bots.workflows.status.legacyUnverifiedSucceeded") };
+        }
+      }
+      const matchedDef = findMatchingDefinition(run, definitions);
+      if (matchedDef) {
+        if (hasDelegateAfStep(matchedDef)) {
+          const defDelegateIndexes = matchedDef.definition.steps
+            .map((step, idx) => (step.kind === "delegate_af" ? idx : -1))
+            .filter((idx) => idx >= 0);
+          const allVerified =
+            run.verifiedStepIndexes !== undefined &&
+            defDelegateIndexes.every((idx) => verifiedSet.has(idx));
+          return allVerified
+            ? { tone: "done", label: `SUCCEEDED · ${t("bots.workflows.status.verifiedSucceeded")}` }
+            : { tone: "needs", label: t("bots.workflows.status.legacyUnverifiedSucceeded") };
+        }
+        return { tone: "done", label: "SUCCEEDED" };
+      }
+      if (isRoutineLinkedWorkflowRun(run)) {
+        return { tone: "done", label: "SUCCEEDED" };
+      }
+      if (
+        run.verifiedStepIndexes !== undefined &&
+        run.verifiedStepIndexes.length >= run.stepCount
+      ) {
+        return {
+          tone: "done",
+          label: `SUCCEEDED · ${t("bots.workflows.status.verifiedSucceeded")}`,
+        };
+      }
+      return { tone: "needs", label: "기록상 완료 · 검증 정보 없음" };
+    }
+    default:
+      return { tone: "running", label: run.status };
+  }
+}
 
 type PredicateOp = WorkflowPredicate["op"];
 
@@ -377,7 +539,11 @@ function readStepExecutionOutput(
   return null;
 }
 
-function createDefaultStep(kind: WorkflowStepWeb["kind"], index: number): WorkflowStepWeb {
+function createDefaultStep(
+  kind: WorkflowStepWeb["kind"],
+  index: number,
+  defaultRepoId?: string,
+): WorkflowStepWeb {
   const stepName = `${kind}_${index + 1}`;
   switch (kind) {
     case "check":
@@ -460,7 +626,7 @@ function createDefaultStep(kind: WorkflowStepWeb["kind"], index: number): Workfl
       return {
         kind: "delegate_af",
         stepName,
-        repoId: "default-repo",
+        repoId: defaultRepoId && defaultRepoId.length > 0 ? defaultRepoId : "default-repo",
         taskSummary: "코딩 작업 내용을 입력해 주세요.",
         inputStateKeys: [],
         outputKey: `af_${index + 1}`,
@@ -517,42 +683,24 @@ function isRoutineLinkedWorkflowRun(run: WorkflowRunRecordWeb): boolean {
   }
 }
 
-function resolveRunStatusBadge(
-  run: WorkflowRunRecordWeb,
-  definitions: readonly WorkflowDefinitionRecordWeb[],
-  inspectedStepsForRun: readonly WorkflowStepExecutionWeb[] | null,
-): { readonly tone: ToneKey; readonly label: string } {
-  if (run.status === "SUCCEEDED") {
-    if (inspectedStepsForRun?.some((step) => step.kind === "delegate_af")) {
-      return { tone: "needs", label: "기록상 완료 · 코딩 검증 미확인" };
-    }
-    const matchedDef = findMatchingDefinition(run, definitions);
-    if (matchedDef) {
-      if (hasDelegateAfStep(matchedDef)) {
-        return { tone: "needs", label: "기록상 완료 · 코딩 검증 미확인" };
-      }
-      return { tone: "done", label: "SUCCEEDED" };
-    }
-    if (isRoutineLinkedWorkflowRun(run)) {
-      return { tone: "done", label: "SUCCEEDED" };
-    }
-    return { tone: "needs", label: "기록상 완료 · 검증 정보 없음" };
-  }
-  if (run.status === "WAITING_HANDOFF" || run.status === "NEEDS_YOU") {
-    return { tone: "needs", label: run.status };
-  }
-  if (run.status === "FAILED") {
-    return { tone: "failed", label: run.status };
-  }
-  return { tone: "running", label: run.status };
-}
-
-function resolveStepStatusBadge(step: WorkflowStepExecutionWeb): {
+function resolveStepStatusBadge(
+  step: WorkflowStepExecutionWeb,
+  verifiedSet: ReadonlySet<number>,
+  t: (key: MessageKey) => string,
+): {
   readonly tone: ToneKey;
   readonly label: string;
+  readonly verified?: boolean;
 } {
   if (step.kind === "delegate_af" && step.status === "succeeded") {
-    return { tone: "needs", label: "승인 기록 · 코딩 검증 미확인" };
+    if (verifiedSet.has(step.stepIndex)) {
+      return {
+        tone: "done",
+        label: `${step.status} · ${t("bots.workflows.delegation.stepVerified")}`,
+        verified: true,
+      };
+    }
+    return { tone: "needs", label: "승인 기록 · 코딩 검증 미확인", verified: false };
   }
   if (step.status === "succeeded") {
     return { tone: "done", label: step.status };
@@ -589,8 +737,12 @@ function formatWorkflowError(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
-function createDefaultStepDraft(kind: WorkflowStepWeb["kind"], index: number): WorkflowStepDraft {
-  const step = createDefaultStep(kind, index);
+function createDefaultStepDraft(
+  kind: WorkflowStepWeb["kind"],
+  index: number,
+  defaultRepoId?: string,
+): WorkflowStepDraft {
+  const step = createDefaultStep(kind, index, defaultRepoId);
   if (step.kind === "check" || step.kind === "decide_rule") {
     return {
       id: nextDraftId(),
@@ -619,14 +771,17 @@ function SingleBotWorkflowBuilder({
 }: WorkflowBuilderProps) {
   const { t } = useI18n();
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const projects = useOptionalSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const handoffStepsAvailable = isCapabilityAvailable(capabilities, "bots.workflow_handoff_steps");
   const triggersSkillsAvailable = isCapabilityAvailable(
     capabilities,
     "bots.workflow_triggers_skills",
   );
-  const visibleStepKindOptions = handoffStepsAvailable
-    ? STEP_KIND_OPTIONS
-    : STEP_KIND_OPTIONS.filter((opt) => !HANDOFF_STEP_KINDS.has(opt.kind));
+  const visibleStepKindOptions = STEP_KIND_OPTIONS.filter((opt) => {
+    if (UNSUPPORTED_STEP_KINDS.has(opt.kind)) return false;
+    if (opt.kind === "delegate_af") return handoffStepsAvailable;
+    return true;
+  });
   const [definitions, setDefinitions] = useState<WorkflowDefinitionRecordWeb[]>([]);
   const [runs, setRuns] = useState<WorkflowRunRecordWeb[]>([]);
   const [creating, setCreating] = useState(false);
@@ -640,14 +795,13 @@ function SingleBotWorkflowBuilder({
     createDefaultStepDraft("check", 0),
     createDefaultStepDraft("ask_owner", 1),
   ]);
-  const [newStepKind, setNewStepKind] = useState<WorkflowStepWeb["kind"]>(
-    handoffStepsAvailable ? "ai" : "check",
-  );
+  const [newStepKind, setNewStepKind] = useState<WorkflowStepWeb["kind"]>("check");
   const activeStepKind = visibleStepKindOptions.some((opt) => opt.kind === newStepKind)
     ? newStepKind
     : (visibleStepKindOptions[0]?.kind ?? "check");
   const [dryRunSummary, setDryRunSummary] = useState<string | null>(null);
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
+  const [inspectedRun, setInspectedRun] = useState<WorkflowRunRecordWeb | null>(null);
   const [inspectedRunStatus, setInspectedRunStatus] = useState<string | null>(null);
   const [inspectedSteps, setInspectedSteps] = useState<readonly WorkflowStepExecutionWeb[]>([]);
   const [inspectedHandoffs, setInspectedHandoffs] = useState<readonly WorkflowHandoffWeb[]>([]);
@@ -659,9 +813,54 @@ function SingleBotWorkflowBuilder({
   const mounted = useRef(false);
   const startedLoad = useRef(0);
   const appliedLoad = useRef(0);
+  const startedRunsLoad = useRef(0);
+  const appliedRunsLoad = useRef(0);
+  const startedInspect = useRef(0);
+  const appliedInspect = useRef(0);
+  const inspectedRunIdRef = useRef<string | null>(null);
+  const knownRunIdsRef = useRef(new Set<string>());
+  knownRunIdsRef.current = new Set(runs.map((r) => r.workflowRunId));
+  const runsRefreshInFlight = useRef(false);
+  const runsRefreshPending = useRef(false);
+  const pendingRefreshRunIds = useRef(new Set<string>());
+  const pendingRefreshAll = useRef(false);
   const [loadFailed, setLoadFailed] = useState(false);
+
+  const inspectRun = async (runId: string, opts?: { readonly preserveError?: boolean }) => {
+    const seq = ++startedInspect.current;
+    const runsSnapshotAtStart = startedRunsLoad.current;
+    try {
+      const details = await getBotWorkflowRunSteps(runId);
+      if (!mounted.current || seq < appliedInspect.current) return;
+      appliedInspect.current = seq;
+      inspectedRunIdRef.current = runId;
+      setInspectedRunId(runId);
+      setInspectedRun(details.workflowRun ?? null);
+      setInspectedRunStatus(details.workflowRun?.status ?? null);
+      setInspectedSteps(details.steps);
+      setInspectedHandoffs(details.handoffs);
+      if (details.workflowRun && appliedRunsLoad.current <= runsSnapshotAtStart) {
+        setRuns((prev) =>
+          prev.some((r) => r.workflowRunId === details.workflowRun.workflowRunId)
+            ? prev.map((r) =>
+                r.workflowRunId === details.workflowRun.workflowRunId &&
+                details.workflowRun.updatedAt >= r.updatedAt
+                  ? details.workflowRun
+                  : r,
+              )
+            : prev,
+        );
+      }
+    } catch (err) {
+      if (seq === startedInspect.current && !opts?.preserveError) {
+        setErrorMsg(formatWorkflowError(err, "단계 기록을 불러오지 못했습니다."));
+      }
+    }
+  };
+
   const reload = async () => {
     const load = ++startedLoad.current;
+    const runsLoad = ++startedRunsLoad.current;
     try {
       const [defs, runList] = await Promise.all([
         listBotWorkflowDefinitions(botId),
@@ -672,18 +871,84 @@ function SingleBotWorkflowBuilder({
       const nextDefs = Array.isArray(defs) ? defs : [];
       const nextRuns = Array.isArray(runList) ? runList : [];
       setDefinitions(nextDefs);
-      setRuns(nextRuns);
+      if (runsLoad >= appliedRunsLoad.current) {
+        appliedRunsLoad.current = runsLoad;
+        setRuns(nextRuns);
+      }
       if (load === startedLoad.current) setLoadFailed(false);
       onDefinitionsChanged?.(nextDefs);
     } catch {
       if (load === startedLoad.current) setLoadFailed(true);
     }
   };
+
+  const flushRunsRefresh = async () => {
+    try {
+      while (mounted.current) {
+        runsRefreshPending.current = false;
+        const refreshAll = pendingRefreshAll.current;
+        pendingRefreshAll.current = false;
+        const batchRunIds = new Set(pendingRefreshRunIds.current);
+        pendingRefreshRunIds.current.clear();
+
+        const runsLoad = ++startedRunsLoad.current;
+        try {
+          const runList = await listBotWorkflowRuns(botId);
+          if (mounted.current && runsLoad >= appliedRunsLoad.current) {
+            appliedRunsLoad.current = runsLoad;
+            setRuns(Array.isArray(runList) ? runList : []);
+            if (runsLoad === startedRunsLoad.current) {
+              setLoadFailed(false);
+            }
+          }
+        } catch {
+          if (runsLoad === startedRunsLoad.current && mounted.current) {
+            setLoadFailed(true);
+          }
+        }
+
+        const currentInspected = inspectedRunIdRef.current;
+        if (
+          mounted.current &&
+          currentInspected &&
+          (refreshAll || batchRunIds.has(currentInspected))
+        ) {
+          await inspectRun(currentInspected);
+        }
+
+        if (!runsRefreshPending.current) break;
+      }
+    } finally {
+      runsRefreshInFlight.current = false;
+    }
+  };
+
+  const scheduleRunsRefresh = (runId?: string) => {
+    if (runId) {
+      pendingRefreshRunIds.current.add(runId);
+    } else {
+      pendingRefreshAll.current = true;
+    }
+    if (runsRefreshInFlight.current) {
+      runsRefreshPending.current = true;
+      return;
+    }
+    runsRefreshInFlight.current = true;
+    queueMicrotask(() => {
+      if (!mounted.current) {
+        runsRefreshInFlight.current = false;
+        return;
+      }
+      void flushRunsRefresh();
+    });
+  };
+
   const loadFirst = useEffectEvent(() => {
     onDefinitionsChanged?.([]);
     void reload();
   });
   const reloadHere = useEffectEvent(() => reload());
+  const scheduleRunsRefreshHere = useEffectEvent((runId?: string) => scheduleRunsRefresh(runId));
 
   useEffect(() => {
     mounted.current = true;
@@ -691,13 +956,43 @@ function SingleBotWorkflowBuilder({
     const panel = { botId, reload: () => reloadHere() };
     openPanels.add(panel);
     const stopListening = onLiveEvent((event) => {
-      if (event.type !== "schedule.updated") return;
-      if (event.payload.botId === botId && event.payload.runId) void reloadHere();
+      if (event.type === "schedule.updated") {
+        if (event.payload.botId === botId && event.payload.runId) void reloadHere();
+        return;
+      }
+      if (event.type === "bot.workflow_updated") {
+        if (event.payload.botId !== botId) return;
+        scheduleRunsRefreshHere(event.payload.runId ?? undefined);
+      }
+    });
+    const stopWorkflowLifecycle = onWorkflowLifecycleEvent((event) => {
+      if (
+        event.workflowRunId &&
+        !knownRunIdsRef.current.has(event.workflowRunId) &&
+        inspectedRunIdRef.current !== event.workflowRunId
+      ) {
+        return;
+      }
+      scheduleRunsRefreshHere(event.workflowRunId);
+    });
+    let lastConnectionPeriod = useConnectionStore.getState().connectionPeriod;
+    const stopConnection = useConnectionStore.subscribe((next, prev) => {
+      const socketRecovered =
+        next.socket === "open" &&
+        prev.socket !== "open" &&
+        next.connectionPeriod > lastConnectionPeriod;
+      const healthRecovered = prev.disconnected && !next.disconnected;
+      if (socketRecovered || healthRecovered) {
+        lastConnectionPeriod = next.connectionPeriod;
+        scheduleRunsRefreshHere(undefined);
+      }
     });
     return () => {
       mounted.current = false;
       openPanels.delete(panel);
       stopListening();
+      stopWorkflowLifecycle();
+      stopConnection();
     };
   }, [botId]);
   const shownError =
@@ -894,20 +1189,6 @@ function SingleBotWorkflowBuilder({
     }
   };
 
-  const inspectRun = async (runId: string, opts?: { readonly preserveError?: boolean }) => {
-    try {
-      const details = await getBotWorkflowRunSteps(runId);
-      setInspectedRunId(runId);
-      setInspectedRunStatus(details.workflowRun?.status ?? null);
-      setInspectedSteps(details.steps);
-      setInspectedHandoffs(details.handoffs);
-    } catch (err) {
-      if (!opts?.preserveError) {
-        setErrorMsg(formatWorkflowError(err, "단계 기록을 불러오지 못했습니다."));
-      }
-    }
-  };
-
   const handleHandoffDecision = async (
     runId: string,
     handoff: WorkflowHandoffWeb,
@@ -925,7 +1206,17 @@ function SingleBotWorkflowBuilder({
         ? { approved, generation: handoff.generation }
         : { approved };
     try {
-      await completeBotWorkflowHandoff(runId, handoff.handoffId, payload);
+      const res = await completeBotWorkflowHandoff(runId, handoff.handoffId, payload);
+      if (res?.workflowRun) {
+        setInspectedRun(res.workflowRun);
+        setRuns((prev) =>
+          prev.some((r) => r.workflowRunId === res.workflowRun.workflowRunId)
+            ? prev.map((r) =>
+                r.workflowRunId === res.workflowRun.workflowRunId ? res.workflowRun : r,
+              )
+            : [res.workflowRun, ...prev],
+        );
+      }
       await reloadOpenPanels(botId);
       await inspectRun(runId);
     } catch (err) {
@@ -1462,12 +1753,46 @@ function SingleBotWorkflowBuilder({
                       className={AF_INPUT_CLASS}
                     />
                   ) : step.kind === "delegate_af" ? (
-                    <div className="flex flex-col gap-1">
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                          {t("bots.workflows.delegation.repoLabel")}
+                        </span>
+                        {projects.length > 0 ? (
+                          <select
+                            aria-label={t("bots.workflows.delegation.repoLabel")}
+                            data-testid="workflow-delegate-repo-select"
+                            value={String(step.repoId ?? "")}
+                            onChange={(e) => updateStepField(idx, "repoId", e.target.value)}
+                            className={`${AF_INPUT_CLASS} font-mono`}
+                          >
+                            {step.repoId && !projects.some((p) => p.id === step.repoId) ? (
+                              <option value={String(step.repoId)}>{String(step.repoId)}</option>
+                            ) : null}
+                            {projects.map((project) => (
+                              <option key={project.id} value={project.id}>
+                                {project.name} ({project.id})
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            aria-label={t("bots.workflows.delegation.repoLabel")}
+                            data-testid="workflow-delegate-repo-input"
+                            value={String(step.repoId ?? "")}
+                            onChange={(e) => updateStepField(idx, "repoId", e.target.value)}
+                            placeholder="repoId"
+                            className={`${AF_INPUT_CLASS} font-mono`}
+                          />
+                        )}
+                      </div>
                       <input
                         type="text"
+                        data-testid="workflow-delegate-task-input"
                         value={String(step.taskSummary ?? "")}
                         onChange={(e) => updateStepField(idx, "taskSummary", e.target.value)}
-                        placeholder="코딩 작업 요약"
+                        placeholder={t("bots.workflows.delegation.taskPlaceholder")}
                         className={AF_INPUT_CLASS}
                       />
                       {!handoffStepsAvailable ? (
@@ -1504,11 +1829,11 @@ function SingleBotWorkflowBuilder({
                   setStepsDraft((prev) =>
                     reconcileDecideRuleTargets(prev, [
                       ...prev,
-                      createDefaultStepDraft(activeStepKind, prev.length),
+                      createDefaultStepDraft(activeStepKind, prev.length, projects[0]?.id),
                     ]),
                   )
                 }
-                className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+                className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
               >
                 단계 추가
               </button>
@@ -1591,7 +1916,17 @@ function SingleBotWorkflowBuilder({
                   <button
                     type="button"
                     data-testid={`workflow-run-${def.workflowId}`}
-                    disabled={busy || blockedByGuard || delegateRunBlocked}
+                    disabled={
+                      busy ||
+                      blockedByGuard ||
+                      delegateRunBlocked ||
+                      hasUnsupportedWorkflowStep(def, handoffStepsAvailable)
+                    }
+                    title={
+                      hasUnsupportedWorkflowStep(def, handoffStepsAvailable)
+                        ? t("bots.workflows.delegation.unsupportedStepBlocked")
+                        : undefined
+                    }
                     onClick={() => void handleRun(def.workflowId)}
                     className={`${AF_BTN_ACTION} px-2 py-1 text-[length:var(--t-2xs)]`}
                   >
@@ -1620,15 +1955,18 @@ function SingleBotWorkflowBuilder({
       )}
 
       {runs.length > 0 ? (
-        <div className="flex flex-col gap-1.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5">
-          <div className="text-[11px] font-semibold text-muted-foreground">최근 실행</div>
+        <div className="flex flex-col gap-1.5 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5">
+          <div className="text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
+            최근 실행
+          </div>
           {runs.slice(0, 5).map((run) => {
-            const badge = resolveRunStatusBadge(
+            const display = resolveWorkflowRunDisplay(
               run,
               definitions,
               inspectedRunId === run.workflowRunId && inspectedRunStatus === run.status
                 ? inspectedSteps
                 : null,
+              t,
             );
             return (
               <div
@@ -1641,11 +1979,11 @@ function SingleBotWorkflowBuilder({
                 </span>
                 <div className="flex items-center gap-1.5">
                   <ToneBadge
-                    tone={badge.tone}
+                    tone={display.tone}
                     testId={`workflow-run-badge-${run.workflowRunId}`}
-                    dataAttr={{ "data-tone": badge.tone }}
+                    dataAttr={{ "data-tone": display.tone, "data-status": run.status }}
                   >
-                    {badge.label}
+                    {display.label}
                   </ToneBadge>
                   <button
                     type="button"
@@ -1664,113 +2002,163 @@ function SingleBotWorkflowBuilder({
       {inspectedRunId ? (
         <div
           data-testid="workflow-run-inspector"
-          className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2.5 text-[11px]"
+          className="flex flex-col gap-2 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2.5 text-[length:var(--t-2xs)]"
         >
-          <div className="flex items-center justify-between">
-            <span className="font-mono font-semibold text-foreground">{inspectedRunId}</span>
-            <button
-              type="button"
-              onClick={() =>
-                void cancelBotWorkflowRun(inspectedRunId).then(() => reloadOpenPanels(botId))
-              }
-              className={`${AF_BTN_DANGER} px-2 py-0.5 text-[10px]`}
-            >
-              실행 중단
-            </button>
-          </div>
-          {inspectedSteps.map((s) => {
-            const stepBadge = resolveStepStatusBadge(s);
-            const output = readStepExecutionOutput(s);
-            const errorCode =
-              s.status === "failed" && typeof output?.errorCode === "string"
-                ? output.errorCode
-                : null;
-            const i18nErrorKey = errorCode ? PREDICATE_ERROR_I18N_KEYS.get(errorCode) : undefined;
-            const failureMessage = i18nErrorKey
-              ? t(i18nErrorKey)
-              : typeof output?.message === "string"
-                ? output.message
-                : null;
-            const failureMeta =
-              typeof output?.stateKey === "string" && typeof output?.op === "string"
-                ? `${output.stateKey} ${output.op}`
-                : null;
+          {(() => {
+            const currentRun = runs.find((r) => r.workflowRunId === inspectedRunId) ?? inspectedRun;
+            const verifiedSet = new Set(currentRun?.verifiedStepIndexes ?? []);
+            const currentDisplay = currentRun
+              ? resolveWorkflowRunDisplay(
+                  currentRun,
+                  definitions,
+                  inspectedRunStatus === currentRun.status ? inspectedSteps : null,
+                  t,
+                )
+              : null;
             return (
-              <div
-                key={`${s.stepIndex}-${s.attempt}`}
-                data-testid={`workflow-inspected-step-${s.stepIndex}-${s.attempt}`}
-                className="flex flex-col gap-1 border-t border-[var(--line,var(--border))] pt-1"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono">
-                    #{s.stepIndex + 1} {s.kind}
-                  </span>
-                  <ToneBadge
-                    tone={stepBadge.tone}
-                    testId={`workflow-step-badge-${s.stepIndex}-${s.attempt}`}
-                    dataAttr={{ "data-tone": stepBadge.tone }}
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="font-mono font-semibold text-foreground">{inspectedRunId}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void cancelBotWorkflowRun(inspectedRunId).then(() => reloadOpenPanels(botId))
+                    }
+                    className={`${AF_BTN_DANGER} px-2 py-0.5 text-[length:var(--t-3xs)]`}
                   >
-                    {stepBadge.label}
-                  </ToneBadge>
+                    실행 중단
+                  </button>
                 </div>
-                {errorCode ? (
+                {currentRun &&
+                currentDisplay &&
+                (currentRun.delegation ||
+                  currentRun.status === "NEEDS_YOU" ||
+                  (currentRun.status === "SUCCEEDED" &&
+                    inspectedSteps.some((s) => s.kind === "delegate_af"))) ? (
                   <div
-                    data-testid="workflow-step-failure"
-                    style={toneSurfaceStyle("failed")}
-                    className="flex flex-col gap-0.5 rounded-[var(--r-md)] px-2 py-1 text-[length:var(--t-3xs)] text-[var(--failed,var(--status-failed))]"
+                    data-testid="workflow-delegation-status"
+                    data-tone={currentDisplay.tone}
+                    style={toneSurfaceStyle(currentDisplay.tone)}
+                    className="flex flex-col gap-0.5 rounded-[var(--r-md)] px-2 py-1.5 text-[length:var(--t-3xs)]"
                   >
-                    <span className="font-mono font-semibold">{errorCode}</span>
-                    {failureMessage && failureMessage !== errorCode ? (
-                      <span>{failureMessage}</span>
-                    ) : null}
-                    {failureMeta ? (
-                      <span className="font-mono text-[length:var(--t-3xs)] opacity-80">
-                        {failureMeta}
+                    <span className="font-semibold text-foreground">{currentDisplay.label}</span>
+                    {currentDisplay.afRunId ? (
+                      <span className="font-mono text-muted-foreground">
+                        {currentDisplay.afRunId}
                       </span>
+                    ) : null}
+                    {currentDisplay.reason ? (
+                      <span className="text-muted-foreground">{currentDisplay.reason}</span>
                     ) : null}
                   </div>
                 ) : null}
-              </div>
-            );
-          })}
-          {inspectedHandoffs
-            .filter((h) => h.state === "dispatched" || h.state === "queued")
-            .map((h) => {
-              const delegateBlocked = !handoffStepsAvailable && h.kind === "delegate_af";
-              return (
-                <div
-                  key={h.handoffId}
-                  data-testid={`workflow-handoff-row-${h.handoffId}`}
-                  className="flex items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--sunk,var(--panel))] p-2"
-                >
-                  <span>
-                    {delegateBlocked ? DELEGATE_UNAVAILABLE_MESSAGE : `확인 대기 (${h.kind})`}
-                  </span>
-                  <div className="flex gap-1.5">
-                    {!delegateBlocked ? (
-                      <button
-                        type="button"
-                        data-testid={`handoff-approve-${h.handoffId}`}
-                        disabled={busy || blockedByGuard}
-                        onClick={() => void handleHandoffDecision(inspectedRunId, h, true)}
-                        className={`${AF_BTN_ACTION} px-2 py-0.5 text-[length:var(--t-2xs)]`}
-                      >
-                        승인
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      data-testid={`handoff-reject-${h.handoffId}`}
-                      disabled={busy || blockedByGuard}
-                      onClick={() => void handleHandoffDecision(inspectedRunId, h, false)}
-                      className={`${AF_BTN_DANGER} px-2 py-0.5 text-[length:var(--t-2xs)]`}
+                {inspectedSteps.map((s) => {
+                  const stepBadge = resolveStepStatusBadge(s, verifiedSet, t);
+                  const output = readStepExecutionOutput(s);
+                  const errorCode =
+                    s.status === "failed" && typeof output?.errorCode === "string"
+                      ? output.errorCode
+                      : null;
+                  const i18nErrorKey = errorCode
+                    ? PREDICATE_ERROR_I18N_KEYS.get(errorCode)
+                    : undefined;
+                  const failureMessage = i18nErrorKey
+                    ? t(i18nErrorKey)
+                    : typeof output?.message === "string"
+                      ? output.message
+                      : null;
+                  const failureMeta =
+                    typeof output?.stateKey === "string" && typeof output?.op === "string"
+                      ? `${output.stateKey} ${output.op}`
+                      : null;
+                  return (
+                    <div
+                      key={`${s.stepIndex}-${s.attempt}`}
+                      data-testid={`workflow-inspected-step-${s.stepIndex}-${s.attempt}`}
+                      className="flex flex-col gap-1 border-t border-[var(--line,var(--border))] pt-1"
                     >
-                      거절
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono">
+                          #{s.stepIndex + 1} {s.kind}
+                        </span>
+                        <ToneBadge
+                          tone={stepBadge.tone}
+                          testId={`workflow-step-badge-${s.stepIndex}-${s.attempt}`}
+                          dataAttr={{
+                            "data-tone": stepBadge.tone,
+                            ...(stepBadge.verified !== undefined
+                              ? { "data-verified": String(stepBadge.verified) }
+                              : {}),
+                          }}
+                        >
+                          {stepBadge.label}
+                        </ToneBadge>
+                      </div>
+                      {errorCode ? (
+                        <div
+                          data-testid="workflow-step-failure"
+                          style={toneSurfaceStyle("failed")}
+                          className="flex flex-col gap-0.5 rounded-[var(--r-md)] px-2 py-1 text-[length:var(--t-3xs)] text-[var(--failed,var(--status-failed))]"
+                        >
+                          <span className="font-mono font-semibold">{errorCode}</span>
+                          {failureMessage && failureMessage !== errorCode ? (
+                            <span>{failureMessage}</span>
+                          ) : null}
+                          {failureMeta ? (
+                            <span className="font-mono text-[length:var(--t-3xs)] opacity-80">
+                              {failureMeta}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+                {inspectedHandoffs
+                  .filter((h) => h.state === "dispatched" || h.state === "queued")
+                  .map((h) => {
+                    const delegateBlocked = !handoffStepsAvailable && h.kind === "delegate_af";
+                    return (
+                      <div
+                        key={h.handoffId}
+                        data-testid={`workflow-handoff-row-${h.handoffId}`}
+                        className="flex items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--sunk,var(--panel))] p-2"
+                      >
+                        <span>
+                          {delegateBlocked
+                            ? DELEGATE_UNAVAILABLE_MESSAGE
+                            : h.kind === "delegate_af"
+                              ? t("bots.workflows.delegation.handoffPrompt")
+                              : `확인 대기 (${h.kind})`}
+                        </span>
+                        <div className="flex gap-1.5">
+                          {!delegateBlocked ? (
+                            <button
+                              type="button"
+                              disabled={busy || blockedByGuard}
+                              data-testid={`handoff-approve-${h.handoffId}`}
+                              onClick={() => void handleHandoffDecision(inspectedRunId, h, true)}
+                              className={`${AF_BTN_ACTION} px-2 py-0.5 text-[length:var(--t-2xs)]`}
+                            >
+                              승인
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            disabled={busy || blockedByGuard}
+                            data-testid={`handoff-reject-${h.handoffId}`}
+                            onClick={() => void handleHandoffDecision(inspectedRunId, h, false)}
+                            className={`${AF_BTN_DANGER} px-2 py-0.5 text-[length:var(--t-2xs)]`}
+                          >
+                            거절
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </>
+            );
+          })()}
         </div>
       ) : null}
     </div>
