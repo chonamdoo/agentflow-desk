@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
-use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension};
 use af_desk_server::mcp_contract::validate_codemode_tool_descriptor;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -491,45 +491,6 @@ impl Fx {
         conn.execute_batch("PRAGMA query_only = ON;")
             .expect("readonly query_only");
         conn
-    }
-
-    fn set_estop_direct(&self, enabled: bool) {
-        let mut conn = Connection::open_with_flags(
-            self.sub("data").join("agentflow.db"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .expect("rw db");
-        conn.busy_timeout(Duration::from_millis(5000))
-            .expect("rw busy_timeout");
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .expect("estop tx");
-        let current_epoch = tx
-            .query_row(
-                "SELECT value FROM desk_flags WHERE key = 'estop_epoch' LIMIT 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .expect("read estop_epoch")
-            .and_then(|raw| raw.trim().parse::<i64>().ok())
-            .unwrap_or(0);
-        let next_epoch = current_epoch + 1;
-        let now = chrono::Utc::now().timestamp_millis();
-        let val = if enabled { "true" } else { "false" };
-        tx.execute(
-            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', ?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![val, now],
-        )
-        .expect("write estop");
-        tx.execute(
-            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', ?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![next_epoch.to_string(), now],
-        )
-        .expect("write estop_epoch");
-        tx.commit().expect("commit estop");
     }
 
     async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
@@ -1335,6 +1296,7 @@ async fn agy_coding_worker_is_refused_without_calling_af() {
 #[tokio::test]
 async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
     let fx = Fx::start("estop", &[]).await;
+    let db = fx.db();
     let seeded = fx.seed().await;
     fx.set_scenario("estop");
     fx.clear_records();
@@ -1355,7 +1317,7 @@ async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
         &fx.sub("logs").join("ready"),
     )
     .await;
-    fx.set_estop_direct(true);
+    db.set_estop(true).expect("estop");
     fs::write(fx.sub("logs").join("go"), "1").expect("go");
     let record = fx
         .wait_record(
@@ -1373,8 +1335,7 @@ async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
         "{code}"
     );
     assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
-    let slices = fx
-        .db()
+    let slices = db
         .list_pm_swarm_slices(&seeded.project_id)
         .expect("slices");
     assert!(slices.iter().all(|s| s.af_run_id.is_none()), "{slices:?}");
@@ -1436,6 +1397,7 @@ async fn user_message_queued_behind_a_running_pm_turn_keeps_afdesk_pm_after_the_
 #[tokio::test]
 async fn estop_set_after_start_preparation_still_means_zero_af_starts() {
     let fx = Fx::start("estop-late", &[]).await;
+    let db = fx.db();
     let seeded = fx.seed().await;
     fx.set_scenario("estop_late");
     fx.clear_records();
@@ -1456,7 +1418,7 @@ async fn estop_set_after_start_preparation_still_means_zero_af_starts() {
         &fx.sub("logs").join("host-ready"),
     )
     .await;
-    fx.set_estop_direct(true);
+    db.set_estop(true).expect("estop");
     fs::write(fx.sub("logs").join("host-go"), "1").expect("go");
     let record = fx
         .wait_record(
@@ -1474,8 +1436,7 @@ async fn estop_set_after_start_preparation_still_means_zero_af_starts() {
         "{code}"
     );
     assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
-    let slices = fx
-        .db()
+    let slices = db
         .list_pm_swarm_slices(&seeded.project_id)
         .expect("slices");
     assert!(slices.iter().all(|s| s.af_run_id.is_none()), "{slices:?}");
@@ -1541,7 +1502,7 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
     assert!(joined.contains("mcp__afdesk_ro__"), "{joined}");
     assert!(!joined.contains("afdesk_pm"), "{joined}");
 
-    fx.set_estop_direct(true);
+    fx.db().set_estop(true).expect("estop");
     fx.clear_records();
     let (st, refused) = fx
         .api(
@@ -2019,10 +1980,16 @@ async fn claude_auth_status_probe_distinguishes_logged_in_logged_out_and_malform
             .as_array()
             .and_then(|turns| turns.iter().find(|t| t["id"] == turn_id))
             .expect("failed turn");
+        assert_eq!(failed_turn["status"], "failed");
+        assert_eq!(failed_turn["error"]["code"], expected_code);
+        assert!(
+            failed_turn["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
+            "missing failed turn error message"
+        );
         let turn_error = failed_turn["error"].to_string();
-        let stderr = fs::read_to_string(fx.sub("server.stderr")).unwrap_or_default();
-        let redacted_detail = redact_api_payload(&settled);
-        let redacted_out = redact_api_payload(&out);
+        let stderr = fs::read_to_string(fx.sub("server.stderr")).expect("server.stderr");
         for forbidden in [
             TEST_TOKEN,
             "acct-pm-e2e-synthetic",
@@ -2032,8 +1999,6 @@ async fn claude_auth_status_probe_distinguishes_logged_in_logged_out_and_malform
             assert!(!err.contains(forbidden));
             assert!(!turn_error.contains(forbidden));
             assert!(!stderr.contains(forbidden));
-            assert!(!redacted_detail.contains(forbidden));
-            assert!(!redacted_out.contains(forbidden));
         }
         let probes = fx.auth_probes();
         assert!(
