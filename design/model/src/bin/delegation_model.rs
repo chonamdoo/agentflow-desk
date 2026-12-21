@@ -1077,8 +1077,10 @@ const W_DEF_USED: usize = 26;
 const W_POL_REJ: usize = 27;
 const W_OBS_LOST: usize = 28;
 const W_FORGED_JSON: usize = 29;
+const W_BOOT_PHASE: usize = 30;
+const W_OBS_RESUMABLE: usize = 31;
 
-const WN: usize = 30;
+const WN: usize = 32;
 
 const PH_B: i32 = 0;
 const PH_D: i32 = 1;
@@ -1179,6 +1181,8 @@ const F_WF: [&str; WN] = [
     "pol_rej",
     "obs_lost",
     "forged_json",
+    "boot_phase",
+    "obs_resumable",
 ];
 
 type WState = [i32; WN];
@@ -1201,6 +1205,8 @@ const INIT_WF: WState = [
     EV_NONE,
     VER_NONE,
     SL_NONE,
+    0,
+    0,
     0,
     0,
     0,
@@ -1239,9 +1245,12 @@ struct WCfg {
     allow_state_hash_mismatch: bool,
     allow_late_complete_after_cancel: bool,
     allow_late_complete_after_fail: bool,
-    allow_phase_b_submit: bool,
+    allow_late_complete_in_needs_you: bool,
+    allow_phase_b_preexec_submit: bool,
+    allow_phase_b_wait_submit: bool,
     allow_double_approve: bool,
     allow_reapply_complete: bool,
+    resubmit_on_boot: bool,
 }
 
 fn is_w_terminal(st: i32) -> bool {
@@ -1277,6 +1286,10 @@ fn evidence_accepted(c: &WCfg, ev: i32, ver: i32, sl: i32) -> bool {
     ev_ok && ver_ok && sl_ok
 }
 
+fn is_foreign_or_stale_ev(ev: i32) -> bool {
+    ev == EV_OTHER_RUN || ev == EV_OTHER_REPO || ev == EV_OTHER_STEP || ev == EV_OTHER_GEN
+}
+
 fn workflow_invariants(s: &WState) -> Vec<&'static str> {
     let mut out = Vec::new();
     if s[W_SRC] == SRC_DELEGATE
@@ -1293,13 +1306,17 @@ fn workflow_invariants(s: &WState) -> Vec<&'static str> {
     let delegate_done = s[W_SRC] == SRC_DELEGATE
         && (s[W_STEP_STATUS] == ST_SUCCEEDED || s[W_STATUS] == WS_SUCCEEDED);
     if delegate_done
-        && (s[W_LINK] != WL_BOUND
+        && (s[W_APP] != WA_CONSUMED
+            || s[W_APP_CNT] < 1
+            || s[W_LINK] != WL_BOUND
             || s[W_LINK_SRC] != LS_SERVER
             || s[W_EV] != EV_SAME
             || s[W_VER] != VER_PASS
             || s[W_SEAL] != SL_VALID)
     {
-        out.push("W2 위임 완료에 동일 연결·서버 출처·실행 증거·검증 통과·유효 봉인이 빠졌다");
+        out.push(
+            "W2 위임 완료에 승인 소비·동일 연결·서버 출처·실행 증거·검증 통과·유효 봉인이 빠졌다",
+        );
     }
     if s[W_DEF_USED] != 0 {
         out.push("W3 정의 버전·해시·단계·삭제·재등록 불일치 상태에서 기존 승인이 사용되었다");
@@ -1348,7 +1365,7 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
             t[W_TERM_KIND] = t[W_STATUS];
             t[W_TERM_COMP] = t[W_COMPLETED];
         }
-        if s[W_PHASE] == PH_B && t[W_SUB_CNT] > s[W_SUB_CNT] {
+        if t[W_PHASE] == PH_B && t[W_SUB_CNT] > s[W_SUB_CNT] {
             t[W_PH_B_SUB] = 1;
         }
         if s[W_DEF] != DEF_MATCH
@@ -1424,7 +1441,7 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
         t[W_POS] = POS_LAST;
         t[W_STATUS] = WS_PRE;
         t[W_POL_REJ] = 2;
-        if c.allow_phase_b_submit {
+        if c.allow_phase_b_preexec_submit {
             t[W_STATUS] = WS_RUNNING;
             t[W_LINK] = WL_SUBMITTED;
             t[W_LINK_SRC] = LS_SERVER;
@@ -1442,11 +1459,31 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
     }
 
     if s[W_REC] == 0
-        && (s[W_STATUS] == WS_WAITING || s[W_STATUS] == WS_RUNNING || is_w_terminal(s[W_STATUS]))
+        && (s[W_STATUS] == WS_WAITING
+            || (s[W_STATUS] == WS_RUNNING && s[W_SRC] == SRC_DELEGATE && s[W_CUR_IDX] == 0))
     {
         let mut t = *s;
         t[W_REC] = 1;
-        push("E:서버 재시작 후 복구", StepKind::Env, t);
+        t[W_BOOT_PHASE] = 1;
+        push("E:서버 재시작 후 복구 대기", StepKind::Env, t);
+    }
+
+    if s[W_BOOT_PHASE] == 1 {
+        if s[W_STATUS] == WS_RUNNING
+            && (s[W_LINK] == WL_SUBMITTED || s[W_LINK] == WL_BOUND)
+            && c.resubmit_on_boot
+        {
+            let mut t = *s;
+            t[W_BOOT_PHASE] = 2;
+            t[W_LINK] = WL_SUBMITTED;
+            t[W_SUB_CNT] = s[W_SUB_CNT] + 1;
+            push("P:재시작 부팅 복구 중복 재제출", StepKind::Prog, t);
+            return o;
+        }
+        let mut t = *s;
+        t[W_BOOT_PHASE] = 2;
+        push("P:부팅 복구 — 영속 상태 재확인 후 재개", StepKind::Prog, t);
+        return o;
     }
 
     if s[W_SRC] == SRC_BOT_LINKED {
@@ -1494,7 +1531,7 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
     }
 
     if s[W_STATUS] == WS_WAITING && s[W_APP] == WA_PENDING {
-        if s[W_DEF] == DEF_MATCH && s[W_STATE] == SD_OK && s[W_PHASE] == PH_D && s[W_REC] == 0 {
+        if s[W_DEF] == DEF_MATCH && s[W_STATE] == SD_OK && s[W_PHASE] == PH_D {
             for d in [DEF_VER, DEF_HASH, DEF_DEL, DEF_RECREATE, DEF_SWAP] {
                 let mut t = *s;
                 t[W_DEF] = d;
@@ -1514,7 +1551,7 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
         push("E:위임 승인 거절", StepKind::Env, deny);
 
         if s[W_PHASE] == PH_B {
-            if c.allow_phase_b_submit {
+            if c.allow_phase_b_wait_submit {
                 let mut t = *s;
                 t[W_STATUS] = WS_RUNNING;
                 t[W_STEP_STATUS] = ST_RUNNING;
@@ -1609,13 +1646,14 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
                 && s[W_EV] == EV_SAME
                 && s[W_VER] == VER_PASS
                 && s[W_SEAL] == SL_VALID
-                && s[W_REC] == 0
                 && s[W_OBS_LOST] == 0
                 && s[W_FORGED_JSON] == 0
             {
                 let mut t = *s;
                 t[W_APP_CNT] = s[W_APP_CNT] + 1;
-                push("P:중복 승인 소비 허용", StepKind::Prog, t);
+                t[W_SUB_CNT] = s[W_SUB_CNT] + 1;
+                t[W_LINK] = WL_SUBMITTED;
+                push("P:중복 승인 소비·재제출 허용", StepKind::Prog, t);
             }
 
             if s[W_DEF] == DEF_MATCH
@@ -1624,7 +1662,6 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
                 && s[W_EV] == EV_SAME
                 && s[W_VER] == VER_PASS
                 && s[W_SEAL] == SL_VALID
-                && s[W_REC] == 0
                 && s[W_OBS_LOST] == 0
                 && s[W_FORGED_JSON] == 0
             {
@@ -1703,6 +1740,15 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
                 return o;
             }
 
+            if is_foreign_or_stale_ev(s[W_EV])
+                && !evidence_accepted(c, s[W_EV], s[W_VER], s[W_SEAL])
+            {
+                let mut t = *s;
+                t[W_EV] = EV_SAME;
+                push("P:타 실행·저장소·단계·구세대 증거 무시", StepKind::Prog, t);
+                return o;
+            }
+
             if evidence_accepted(c, s[W_EV], s[W_VER], s[W_SEAL]) {
                 let mut t = *s;
                 if s[W_STATE] != SD_OK && state_bad_ignored(c, s[W_STATE]) {
@@ -1730,16 +1776,44 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
         if s[W_CUR_IDX] == 1 && c.allow_reapply_complete && s[W_COMP_CNT] == 1 {
             let mut t = *s;
             t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
-            push("P:중간 단계 완료 재적용", StepKind::Prog, t);
+            t[W_COMPLETED] = s[W_COMPLETED] + 1;
+            t[W_CUR_IDX] = 2;
+            push("P:중간 단계 완료 재적용·이중 전진", StepKind::Prog, t);
         }
         return o;
     }
 
-    if s[W_STATUS] == WS_NEEDS_YOU && s[W_OBS_LOST] == 1 {
-        let mut t = *s;
-        t[W_STATUS] = WS_RUNNING;
-        t[W_OBS_LOST] = 2;
-        push("P:재개 조건 충족으로 RUNNING", StepKind::Prog, t);
+    if s[W_STATUS] == WS_NEEDS_YOU {
+        let mut cancel = *s;
+        cancel[W_STATUS] = WS_CANCELLED;
+        cancel[W_STEP_STATUS] = ST_CANCELLED;
+        push("E:NEEDS_YOU 소유자 취소", StepKind::Env, cancel);
+
+        if s[W_OBS_LOST] == 1 && s[W_DEF] == DEF_MATCH && s[W_STATE] == SD_OK {
+            if s[W_OBS_RESUMABLE] == 0 {
+                let mut ready = *s;
+                ready[W_OBS_RESUMABLE] = 1;
+                push("E:관측 재개 조건 충족", StepKind::Env, ready);
+            } else {
+                let mut t = *s;
+                t[W_STATUS] = WS_RUNNING;
+                t[W_OBS_LOST] = 2;
+                push("P:재개 조건 충족으로 RUNNING", StepKind::Prog, t);
+            }
+            return o;
+        }
+
+        if s[W_LINK] == WL_BOUND
+            && (s[W_APP] == WA_INVALID || s[W_STATE] != SD_OK)
+            && c.allow_late_complete_in_needs_you
+        {
+            let mut t = *s;
+            t[W_STATUS] = WS_SUCCEEDED;
+            t[W_STEP_STATUS] = ST_SUCCEEDED;
+            t[W_COMPLETED] = 1;
+            t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
+            push("P:무효 NEEDS_YOU에서 늦은 완료 수락", StepKind::Prog, t);
+        }
         return o;
     }
 
@@ -1768,7 +1842,8 @@ fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
     {
         let mut t = *s;
         t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
-        push("P:종결 후 완료 재적용", StepKind::Prog, t);
+        t[W_COMPLETED] = s[W_COMPLETED] + 1;
+        push("P:종결 후 완료 재적용·완료 수 증가", StepKind::Prog, t);
     }
 
     o
@@ -1863,6 +1938,7 @@ fn check_workflow(
                         && s[W_STEP_STATUS] == ST_SUCCEEDED
                         && s[W_COMPLETED] == 1
                         && s[W_REC] == 1
+                        && s[W_BOOT_PHASE] == 2
                 }),
             ),
             (
@@ -1885,6 +1961,7 @@ fn check_workflow(
                         && s[W_CUR_IDX] == 1
                         && s[W_COMPLETED] == 1
                         && s[W_REC] == 1
+                        && s[W_BOOT_PHASE] == 2
                 }),
             ),
             (
@@ -1896,27 +1973,28 @@ fn check_workflow(
                 }),
             ),
             (
-                "phase_b_rej",
+                "phase_b_wait_denied",
                 res.state_table.iter().any(|s| {
                     s[W_PHASE] == PH_B
-                        && s[W_STATUS] == WS_PRE
-                        && s[W_POL_REJ] == 2
-                        && s[W_SUB_CNT] == 0
-                }),
-            ),
-            (
-                "phase_b_wait_blocked",
-                res.state_table.iter().any(|s| {
-                    s[W_PHASE] == PH_B
-                        && s[W_STATUS] == WS_WAITING
+                        && s[W_STATUS] == WS_CANCELLED
+                        && s[W_APP] == WA_DENIED
                         && s[W_SUB_CNT] == 0
                         && s[W_COMP_CNT] == 0
                 }),
             ),
             (
+                "needs_you_cancelled",
+                res.state_table.iter().any(|s| {
+                    s[W_APP] == WA_INVALID && s[W_STATUS] == WS_CANCELLED && s[W_COMP_CNT] == 0
+                }),
+            ),
+            (
                 "obs_resumed_ok",
                 res.state_table.iter().any(|s| {
-                    s[W_OBS_LOST] == 2 && s[W_STATUS] == WS_SUCCEEDED && s[W_COMPLETED] == 1
+                    s[W_OBS_LOST] == 2
+                        && s[W_OBS_RESUMABLE] == 1
+                        && s[W_STATUS] == WS_SUCCEEDED
+                        && s[W_COMPLETED] == 1
                 }),
             ),
             (
@@ -1968,7 +2046,7 @@ fn run_workflow_checks(show: bool) -> bool {
     .0;
     let mut killed: BTreeSet<String> = BTreeSet::new();
     println!("-- 워크플로 변이: 지정한 성질의 반례가 나와야 한다");
-    let wmuts: [(WCfg, &str, &[&str], &[&str]); 24] = [
+    let wmuts: [(WCfg, &str, &[&str], &[&str]); 27] = [
         (
             WCfg {
                 approve_immediate_succeed: true,
@@ -2160,19 +2238,37 @@ fn run_workflow_checks(show: bool) -> bool {
         ),
         (
             WCfg {
-                allow_phase_b_submit: true,
+                allow_late_complete_in_needs_you: true,
                 ..w()
             },
-            "allow_phase_b_submit 기능 비활성 위임 제출 허용",
-            &["W7"],
+            "allow_late_complete_in_needs_you 무효 NEEDS_YOU 늦은 완료 수락",
+            &["W3", "W5"],
             &[],
+        ),
+        (
+            WCfg {
+                allow_phase_b_preexec_submit: true,
+                ..w()
+            },
+            "allow_phase_b_preexec_submit 기능 비활성 사전 거절 우회 제출",
+            &["W7", "W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_phase_b_wait_submit: true,
+                ..w()
+            },
+            "allow_phase_b_wait_submit 기능 비활성 기존 대기 행 제출 허용",
+            &["W7"],
+            &["W2"],
         ),
         (
             WCfg {
                 allow_double_approve: true,
                 ..w()
             },
-            "allow_double_approve 중복 승인 소비 허용",
+            "allow_double_approve 중복 승인 소비·재제출 허용",
             &["W7"],
             &[],
         ),
@@ -2181,7 +2277,16 @@ fn run_workflow_checks(show: bool) -> bool {
                 allow_reapply_complete: true,
                 ..w()
             },
-            "allow_reapply_complete 완료 재적용 허용",
+            "allow_reapply_complete 완료 재적용·이중 전진 허용",
+            &["W7", "W6"],
+            &[],
+        ),
+        (
+            WCfg {
+                resubmit_on_boot: true,
+                ..w()
+            },
+            "resubmit_on_boot 재시작 복구 중복 재제출 허용",
             &["W7"],
             &[],
         ),
