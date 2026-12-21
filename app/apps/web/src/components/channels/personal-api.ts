@@ -1,4 +1,5 @@
 import {
+  type Capabilities,
   PersonalAliasSchema,
   PersonalAnswerSchema,
   PersonalBotListSchema,
@@ -16,6 +17,7 @@ import {
 } from "@codeden/contracts";
 import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 
 export type Service = PersonalManagement["services"][number];
 export type Scope = {
@@ -27,6 +29,9 @@ const root = "/personal-connections/";
 const path = (account: PersonalConnection, action: string) =>
   `/connectors/${encodeURIComponent(account.connectorId)}/oauth/${action}`;
 const bot = (id: string) => `/bots/${encodeURIComponent(id)}`;
+
+export const canRead = (capabilities: Capabilities | undefined) =>
+  isCapabilityAvailable(capabilities, "personal_assist.connector_read");
 
 export class PersonalFailure extends Error {}
 async function call<T>(

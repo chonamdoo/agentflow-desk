@@ -3,10 +3,15 @@ import type {
   PersonalConnection,
   PersonalManagement,
   PersonalTarget,
+  Snapshot,
 } from "@codeden/contracts";
-import { useCallback, useRef, useState } from "react";
+import { hashKey, QueryClientContext } from "@tanstack/react-query";
+import { useCallback, useContext, useReducer, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useOptionalClient } from "@/lib/api";
+import { useOptionalSnapshotData } from "@/lib/queries";
+import { snapshotKey, snapshotQueryOptions } from "@/lib/snapshot-inbox";
 import * as api from "./personal-api";
 
 const names = { gmail: "Gmail", google_calendar: "Google 캘린더" };
@@ -37,12 +42,15 @@ const reasons: Record<string, string> = {
   personal_read_denied: "이 대화의 작업 허용을 확인하세요.",
   revocation_unconfirmed: "해제 결과를 확인할 수 없습니다. 목록을 다시 확인하세요.",
   source_unavailable: "서비스에 연결하지 못했습니다. 잠시 뒤 다시 시도하세요.",
+  connector_read_unavailable:
+    "지금은 개인 데이터를 조회할 수 없습니다. 허용 설정은 그대로 관리할 수 있습니다.",
 };
 const control = "min-w-0 w-full rounded-md border border-line bg-sunk p-2 text-sm";
 const card = "flex min-w-0 flex-col gap-3 rounded-lg border border-line bg-s1 p-4";
 type Action = (signal: AbortSignal, reqSeq: number) => Promise<string | undefined>;
 type Preview = Awaited<ReturnType<typeof api.preview>>;
 type Grant = PersonalConnection["grants"][number];
+type Expected = Pick<Grant, "botId" | "contextKind" | "contextId" | "operation">;
 
 export function PersonalManager({ blocked }: { blocked: boolean }) {
   if (blocked)
@@ -65,6 +73,32 @@ function AccountPanel() {
   const seq = useRef(0);
   const [epoch, advance] = useState(0);
   const isCurrentSeq = useCallback((reqSeq: number) => seq.current === reqSeq, []);
+  const queryClient = useContext(QueryClientContext);
+  const client = useOptionalClient();
+  useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  const gate = useRef({ reads: false, round: 0 });
+  const shift = useCallback((reads: boolean) => {
+    if (gate.current.reads !== reads) gate.current = { reads, round: gate.current.round + 1 };
+  }, []);
+  const readRound = useCallback(() => {
+    const state = queryClient?.getQueryState<Snapshot>(snapshotKey);
+    const reads = state?.status === "success" && api.canRead(state.data?.capabilities);
+    shift(reads);
+    return reads ? gate.current.round : -1;
+  }, [queryClient, shift]);
+  const verifyReads = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!queryClient || !client) return false;
+      const snap = await queryClient.fetchQuery({
+        ...snapshotQueryOptions(client, queryClient),
+        staleTime: 0,
+      });
+      signal?.throwIfAborted();
+      return api.canRead(snap.capabilities);
+    },
+    [queryClient, client],
+  );
   const cancel = useCallback(() => {
     seq.current += 1;
     ticket.current?.abort();
@@ -110,12 +144,28 @@ function AccountPanel() {
     (node: HTMLElement | null) => {
       if (!node) return;
       void sync();
+      const hash = hashKey(snapshotKey);
+      const off = queryClient?.getQueryCache().subscribe((event) => {
+        if (event.query.queryHash !== hash) return;
+        const before = gate.current.round;
+        if (event.type === "updated") {
+          const { action } = event;
+          if (action.type === "error") shift(false);
+          else if (action.type === "success") shift(api.canRead(action.data?.capabilities));
+          else if (action.type !== "setState") return;
+        } else if (event.type !== "added" && event.type !== "removed") return;
+        readRound();
+        if (gate.current.round === before) return;
+        if (event.type === "added") queueMicrotask(rerender);
+        else rerender();
+      });
       return () => {
+        off?.();
         seq.current += 1;
         ticket.current?.abort();
       };
     },
-    [sync],
+    [sync, queryClient, readRound, shift],
   );
   const selected = page?.connections.find((a) => a.connectionId === id);
   const observe = useCallback(
@@ -139,6 +189,7 @@ function AccountPanel() {
             advance((v) => v + 1);
             setPage(fresh);
             setNotice("연결 상태가 바뀌었습니다. 다시 확인하세요.");
+            void verifyReads(next.signal).catch(() => undefined);
           }
         } catch {
           if (active && !next.signal.aborted && seq.current === mySeq) {
@@ -158,7 +209,7 @@ function AccountPanel() {
         window.removeEventListener("focus", refresh);
       };
     },
-    [page],
+    [page, verifyReads],
   );
   return (
     <section ref={mount} className={card} data-testid="personal-manager" aria-label="개인 계정">
@@ -171,6 +222,7 @@ function AccountPanel() {
           onClick={() => {
             cancel();
             void sync();
+            void verifyReads().catch(() => undefined);
           }}
         >
           새로고침
@@ -313,6 +365,9 @@ function AccountPanel() {
           page={page}
           busy={busy}
           isCurrentSeq={isCurrentSeq}
+          round={readRound()}
+          readRound={readRound}
+          verifyReads={verifyReads}
           sync={sync}
           replace={() => {
             setId("");
@@ -329,22 +384,37 @@ type Props = {
   page: PersonalManagement;
   busy: boolean;
   isCurrentSeq: (reqSeq: number) => boolean;
+  round: number;
+  readRound: () => number;
+  verifyReads: (signal: AbortSignal) => Promise<boolean>;
   sync: (action: Action) => Promise<void>;
   replace: () => void;
 };
 
-function Account({ account: a, page, busy, isCurrentSeq, sync, replace }: Props) {
+function Account({
+  account: a,
+  page,
+  busy,
+  isCurrentSeq,
+  round,
+  readRound,
+  verifyReads,
+  sync,
+  replace,
+}: Props) {
   const [bots, setBots] = useState<Awaited<ReturnType<typeof api.loadBots>>>([]);
   const [scope, setScope] = useState<api.Scope>();
   const [answer, setAnswer] = useState<{
     data: PersonalAnswer;
     operation: Grant["operation"];
     version: number;
+    round: number;
   }>();
   const [workflowSummary, setWorkflowSummary] = useState<{
     text: string;
     grant: Grant;
     version: number;
+    round: number;
   }>();
   const [preview, setPreview] = useState<Preview>();
   const [confirm, setConfirm] = useState(false);
@@ -366,7 +436,11 @@ function Account({ account: a, page, busy, isCurrentSeq, sync, replace }: Props)
   const toggle = (g: Grant, allow: boolean) =>
     change(async (signal) => {
       await api.setGrant(signal, a, g, allow);
-      return allow ? "조회 허용을 저장했습니다." : "조회 허용을 해제했습니다.";
+      void verifyReads(signal).catch(() => undefined);
+      if (!allow) return "조회 허용을 해제했습니다.";
+      return readRound() >= 0
+        ? "조회 허용을 저장했습니다."
+        : "조회 허용을 저장했습니다. 개인 데이터 조회는 서버가 허용할 때 사용할 수 있습니다.";
     });
   const botName = (id: string) => bots.find((b) => b.botId === id)?.displayName ?? id;
   const allowed = (g: Grant) =>
@@ -387,34 +461,55 @@ function Account({ account: a, page, busy, isCurrentSeq, sync, replace }: Props)
   });
   const ready =
     (a.status === "readable" || a.status === "connected") && a.providerStatus !== "reauth_required";
-  const check = async (
-    signal: AbortSignal,
-    reqSeq: number,
-    expected?: Pick<Grant, "botId" | "contextKind" | "contextId" | "operation">,
-  ) => {
+  const check = async (signal: AbortSignal, reqSeq: number, expected?: Expected) => {
     if (signal.aborted || !isCurrentSeq(reqSeq)) return false;
     const fresh = await api.loadAccounts(signal);
     if (signal.aborted || !isCurrentSeq(reqSeq)) return false;
     if (!api.current(fresh, a, expected)) throw new api.PersonalFailure("permission_changed");
     return true;
   };
+  const guard = (
+    expected: Expected,
+    send: (signal: AbortSignal) => Promise<(round: number) => void>,
+  ) =>
+    change(async (signal, reqSeq) => {
+      const start = readRound();
+      if (start < 0) return reasons.connector_read_unavailable;
+      const [usable, current] = await Promise.all([
+        verifyReads(signal).catch(() => false),
+        check(signal, reqSeq, expected),
+      ]);
+      if (!current) return undefined;
+      if (!usable || readRound() !== start) return reasons.connector_read_unavailable;
+      const show = await send(signal);
+      const [still, latest] = await Promise.all([
+        verifyReads(signal).catch(() => false),
+        check(signal, reqSeq, expected),
+      ]);
+      if (!latest) return undefined;
+      if (!still || readRound() !== start) return reasons.connector_read_unavailable;
+      show(start);
+      return undefined;
+    });
   const read = (args: Record<string, unknown>, message?: PersonalTarget) => {
     if (!scope) return;
     const operation: Grant["operation"] =
       a.kind === "google_calendar" ? "calendar.availability" : message ? "mail.read" : "mail.list";
-    const expected = {
-      botId: scope.botId,
-      contextKind: "direct" as const,
-      contextId: scope.conversationId,
-      operation,
-    };
-    change(async (signal, reqSeq) => {
-      const result = await api.ask(signal, a, scope, args, message);
-      if (!(await check(signal, reqSeq, expected))) return undefined;
-      setQuery(args);
-      setAnswer({ data: result, operation, version: a.version });
-      return undefined;
-    });
+    guard(
+      {
+        botId: scope.botId,
+        contextKind: "direct",
+        contextId: scope.conversationId,
+        operation,
+      },
+      async (signal) => {
+        const result = await api.ask(signal, a, scope, args, message);
+        return (start) => {
+          setQuery(args);
+          setAnswer({ data: result, operation, version: a.version, round: start });
+        };
+      },
+    );
   };
   const affectedBots = new Set(a.grants.map((g) => g.botId)).size;
   const affectedWorkflows = new Set(
@@ -560,38 +655,40 @@ function Account({ account: a, page, busy, isCurrentSeq, sync, replace }: Props)
                   <div key={w.workflowId} className="flex flex-wrap items-center gap-2 break-all">
                     워크플로 · {w.name}
                     {allowed(grant) ? (
-                      <Button
-                        size="sm"
-                        disabled={busy}
-                        onClick={() =>
-                          change(async (signal, reqSeq) => {
-                            const { outcome } = await api.runWorkflow(
-                              signal,
-                              scope.botId,
-                              w.workflowId,
-                            );
-                            if (!(await check(signal, reqSeq, grant))) return undefined;
-                            setWorkflowSummary({
-                              grant,
-                              version: a.version,
-                              text:
-                                names[a.kind] +
-                                " #" +
-                                a.number +
-                                " · " +
-                                w.definition.steps[0]?.args?.timeZone +
-                                " · 조회 " +
-                                outcome.readCount +
-                                "건 · 필터 통과 " +
-                                outcome.filteredCount +
-                                "건",
-                            });
-                            return undefined;
-                          })
-                        }
-                      >
-                        새로 조회
-                      </Button>
+                      round >= 0 && (
+                        <Button
+                          size="sm"
+                          disabled={busy}
+                          onClick={() =>
+                            guard(grant, async (signal) => {
+                              const { outcome } = await api.runWorkflow(
+                                signal,
+                                scope.botId,
+                                w.workflowId,
+                              );
+                              return (start) =>
+                                setWorkflowSummary({
+                                  grant,
+                                  version: a.version,
+                                  round: start,
+                                  text:
+                                    names[a.kind] +
+                                    " #" +
+                                    a.number +
+                                    " · " +
+                                    w.definition.steps[0]?.args?.timeZone +
+                                    " · 조회 " +
+                                    outcome.readCount +
+                                    "건 · 필터 통과 " +
+                                    outcome.filteredCount +
+                                    "건",
+                                });
+                            })
+                          }
+                        >
+                          새로 조회
+                        </Button>
+                      )
                     ) : (
                       <Button size="sm" disabled={busy} onClick={() => toggle(grant, true)}>
                         워크플로 허용
@@ -600,15 +697,23 @@ function Account({ account: a, page, busy, isCurrentSeq, sync, replace }: Props)
                   </div>
                 );
               })}
-              {allowed(chat(a.kind === "gmail" ? "mail.list" : "calendar.availability")) && (
-                <Question account={a} busy={busy} read={read} clear={clear} />
+              {round < 0 && (
+                <p className="text-sm text-muted-foreground">
+                  서버가 개인 데이터 조회를 허용할 때 조회할 수 있습니다. 허용 설정은 계속 관리할 수
+                  있습니다.
+                </p>
               )}
+              {round >= 0 &&
+                allowed(chat(a.kind === "gmail" ? "mail.list" : "calendar.availability")) && (
+                  <Question account={a} busy={busy} read={read} clear={clear} />
+                )}
             </>
           )}
         </>
       )}
       {workflowSummary &&
         workflowSummary.version === a.version &&
+        workflowSummary.round === round &&
         ready &&
         allowed(workflowSummary.grant) && (
           <section className={card} aria-label="워크플로 조회 결과">
@@ -620,6 +725,7 @@ function Account({ account: a, page, busy, isCurrentSeq, sync, replace }: Props)
         )}
       {answer &&
         answer.version === a.version &&
+        answer.round === round &&
         query &&
         ready &&
         scope &&

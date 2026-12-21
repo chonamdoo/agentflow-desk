@@ -48,6 +48,29 @@ test("personal management uses a local owner and rechecks authorizations", async
     const post = (path: string, data: unknown) =>
       page.request.post(`${url}/api/${path}`, { headers, data });
     expect((await post("setup/complete", {})).ok()).toBe(true);
+    const readState = async () => {
+      const response = await page.request.get(`${url}/api/snapshot`, { headers });
+      expect(response.status()).toBe(200);
+      const { capabilities } = await response.json();
+      expect(capabilities.schema).toBe(1);
+      return {
+        read: capabilities.items["personal_assist.connector_read"]?.state,
+        style: capabilities.items["personal_assist.reply_style"]?.state,
+      };
+    };
+    const initial = await readState();
+    expect(initial.read).toBe("unavailable");
+    const closed = { read: "unavailable", style: initial.style };
+    const opened = { read: "available", style: initial.style };
+    let readsOpen = false;
+    const openReads: string[] = [];
+    const closedReads: string[] = [];
+    const guardedRead = /^\/api\/bots\/[^/]+\/(messages|workflows\/[^/]+\/run)$/;
+    page.on("request", (request) => {
+      if (request.method() !== "POST") return;
+      const { pathname } = new URL(request.url());
+      if (guardedRead.test(pathname)) (readsOpen ? openReads : closedReads).push(pathname);
+    });
     const bot = await post("bots", {
       slug: "personal-reader",
       displayName: "Personal reader",
@@ -114,8 +137,15 @@ test("personal management uses a local owner and rechecks authorizations", async
     await panel.getByRole("button", { name: /Gmail #1/ }).click();
     await button("봇 목록 불러오기").click();
     await panel.getByRole("combobox").selectOption(botId);
+    await expect(button("메일 목록 허용")).toBeVisible();
+    await expect(button("메일 목록 조회")).toHaveCount(0);
+    expect(await readState()).toEqual(closed);
     await button("메일 목록 허용").focus();
     await page.keyboard.press("Enter");
+    await expect(button("메일 목록 조회")).toBeVisible();
+    expect(await readState()).toEqual(opened);
+    expect(closedReads).toEqual([]);
+    readsOpen = true;
     const search = panel.getByLabel("받은편지함 검색어");
     await panel.getByLabel("조회 날짜 · 서울").fill("2025-01-01");
     const ask = async (term: string, status: number) => {
@@ -141,6 +171,11 @@ test("personal management uses a local owner and rechecks authorizations", async
     const firstConn = mgmtBeforeRevoke.connections.find((c: { number?: number }) => c.number === 1);
     const firstGrant = firstConn.grants[0];
     expect(
+      mgmtBeforeRevoke.connections.flatMap((c: { grants?: unknown[] }) => c.grants ?? []),
+    ).toHaveLength(1);
+    expect(openReads).toHaveLength(3);
+    readsOpen = false;
+    expect(
       (
         await page.request.put(`${url}/api/personal-connections/chat-permission`, {
           headers,
@@ -154,13 +189,23 @@ test("personal management uses a local owner and rechecks authorizations", async
         })
       ).status(),
     ).toBe(200);
+    expect(await readState()).toEqual(closed);
     await button("새로고침").click();
     await expect(panel.getByLabel("조회 결과")).toHaveCount(0);
     await expect(panel.getByText("Selected", { exact: true })).toHaveCount(0);
+    await expect(button("메일 목록 조회")).toHaveCount(0);
 
     await button("봇 목록 불러오기").click();
     await panel.getByRole("combobox").selectOption(botId);
+    await expect(button("메일 목록 허용")).toBeVisible();
+    await expect(button("메일 목록 조회")).toHaveCount(0);
+    expect(await readState()).toEqual(closed);
     await button("메일 목록 허용").click();
+    await expect(button("메일 목록 조회")).toBeVisible();
+    await expect(panel.getByText("Selected", { exact: true })).toHaveCount(0);
+    expect(await readState()).toEqual(opened);
+    expect(closedReads).toEqual([]);
+    readsOpen = true;
     await panel.getByLabel("조회 날짜 · 서울").fill("2025-01-01");
 
     const paused = waitPaused();
