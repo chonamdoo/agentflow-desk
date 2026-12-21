@@ -10,7 +10,7 @@ const NON_REMOVABLE_PRESERVATION_REASONS = new Set<WorktreePreservationReason>([
   "identity_unavailable",
 ]);
 
-export const PRESERVATION_REASON_KEY: Record<WorktreePreservationReason, MessageKey> = {
+const PRESERVATION_REASON_KEY: Record<WorktreePreservationReason, MessageKey> = {
   external_origin: "worktree.removal.external",
   unknown_origin: "worktree.removal.unknown",
   unapproved_repository: "worktree.removal.preservedSafe",

@@ -50,7 +50,7 @@ const ERROR_CODE_KEY: Record<string, MessageKey> = {
   worktree_removal_failed: "worktree.removal.failed",
 };
 
-export function describeWorktreeRemovalError(
+function describeWorktreeRemovalError(
   error: unknown,
   translateFn: (key: MessageKey) => string,
 ): string {
