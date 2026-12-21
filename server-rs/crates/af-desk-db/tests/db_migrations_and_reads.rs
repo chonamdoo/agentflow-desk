@@ -283,7 +283,6 @@ fn rate_limit_window_auth_scope_migration_preserves_legacy_rows_and_epochs() {
 
     let db_path = temp.join("agentflow.db");
     let backup_path = temp.join("agentflow.backup.db");
-    let pre_count: i64;
     {
         let pre_db = DeskDb::open(&db_path, Some(&pre_mig_dir)).expect("open pre-migration db");
         pre_db
@@ -312,14 +311,17 @@ fn rate_limit_window_auth_scope_migration_preserves_legacy_rows_and_epochs() {
                 Ok(())
             })
             .expect("seed legacy rows");
-        pre_count = pre_db
+        let pre_target_count: i64 = pre_db
             .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
-                    r.get(0)
-                })
+                conn.query_row(
+                    "SELECT COUNT(*) FROM __drizzle_migrations WHERE name = ?1",
+                    [target_mig],
+                    |r| r.get(0),
+                )
                 .map_err(Into::into)
             })
-            .expect("pre count");
+            .expect("pre target count");
+        assert_eq!(pre_target_count, 0);
         pre_db
             .with_conn(|conn| {
                 conn.execute(
@@ -333,7 +335,6 @@ fn rate_limit_window_auth_scope_migration_preserves_legacy_rows_and_epochs() {
         pre_db.close().expect("close pre db");
     }
 
-    let post_count: i64;
     {
         let upgraded = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("upgrade db");
         assert!(upgraded.usage_limits().expect("limits").windows.is_empty());
@@ -391,29 +392,33 @@ fn rate_limit_window_auth_scope_migration_preserves_legacy_rows_and_epochs() {
                 Ok(())
             })
             .expect("verify upgraded state");
-        post_count = upgraded
+        let post_target_count: i64 = upgraded
             .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
-                    r.get(0)
-                })
+                conn.query_row(
+                    "SELECT COUNT(*) FROM __drizzle_migrations WHERE name = ?1",
+                    [target_mig],
+                    |r| r.get(0),
+                )
                 .map_err(Into::into)
             })
-            .expect("post count");
-        assert_eq!(post_count, pre_count + 1);
+            .expect("post target count");
+        assert_eq!(post_target_count, 1);
         upgraded.close().expect("close upgraded");
     }
 
     {
         let reopened = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("reopen upgraded db");
-        let reopened_count: i64 = reopened
+        let reopened_target_count: i64 = reopened
             .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
-                    r.get(0)
-                })
+                conn.query_row(
+                    "SELECT COUNT(*) FROM __drizzle_migrations WHERE name = ?1",
+                    [target_mig],
+                    |r| r.get(0),
+                )
                 .map_err(Into::into)
             })
-            .expect("reopened count");
-        assert_eq!(reopened_count, post_count);
+            .expect("reopened target count");
+        assert_eq!(reopened_target_count, 1);
         reopened.close().expect("close reopened");
     }
 

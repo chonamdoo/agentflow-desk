@@ -742,7 +742,7 @@ fn resolve_legacy_auth_generation_on_conn(
         )
         .optional()?;
     let Some((stored_kind, stored_gen, archived_at)) = row else {
-        return Ok(Some(0));
+        return Ok((account_id == format!("default:{provider}")).then_some(0));
     };
     if archived_at.is_some() || normalize_ledger_provider(&stored_kind) != provider {
         return Ok(None);
@@ -768,7 +768,6 @@ fn upsert_rate_limit_window_on_conn(
     input: &RecordRateLimitWindowInput,
     auth_generation: i64,
     source: ObservationSource,
-    allow_equal_ts: bool,
 ) -> Result<(), DbError> {
     let provider = normalize_ledger_provider(&input.provider);
     let account_id =
@@ -811,7 +810,7 @@ fn upsert_rate_limit_window_on_conn(
     if let Some(prev_obs_ms) = prev
         .as_ref()
         .and_then(|old| parse_rfc3339_millis(&old.observed_at))
-        && (obs_ms < prev_obs_ms || (!allow_equal_ts && obs_ms == prev_obs_ms))
+        && obs_ms <= prev_obs_ms
     {
         return Ok(());
     }
@@ -830,37 +829,20 @@ fn upsert_rate_limit_window_on_conn(
         (Some(stored), Some(next)) if same_reset(stored, next) => Some(stored.to_string()),
         _ => next_resets_at,
     };
-    let upsert_sql = if allow_equal_ts {
-        "INSERT INTO rate_limit_windows (
-            account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at,
-            resets_at, observed_at, session_id, observation_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-        ON CONFLICT(provider, account_id, auth_generation, window_id) DO UPDATE SET
-            status = excluded.status,
-            used_percent = excluded.used_percent,
-            used_percent_at = excluded.used_percent_at,
-            resets_at = excluded.resets_at,
-            observed_at = excluded.observed_at,
-            session_id = COALESCE(excluded.session_id, rate_limit_windows.session_id),
-            observation_source = excluded.observation_source
-        WHERE julianday(excluded.observed_at) >= julianday(rate_limit_windows.observed_at)"
-    } else {
-        "INSERT INTO rate_limit_windows (
-            account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at,
-            resets_at, observed_at, session_id, observation_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-        ON CONFLICT(provider, account_id, auth_generation, window_id) DO UPDATE SET
-            status = excluded.status,
-            used_percent = excluded.used_percent,
-            used_percent_at = excluded.used_percent_at,
-            resets_at = excluded.resets_at,
-            observed_at = excluded.observed_at,
-            session_id = COALESCE(excluded.session_id, rate_limit_windows.session_id),
-            observation_source = excluded.observation_source
-        WHERE julianday(excluded.observed_at) > julianday(rate_limit_windows.observed_at)"
-    };
     conn.execute(
-        upsert_sql,
+        "INSERT INTO rate_limit_windows (
+            account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at,
+            resets_at, observed_at, session_id, observation_source
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(provider, account_id, auth_generation, window_id) DO UPDATE SET
+            status = excluded.status,
+            used_percent = excluded.used_percent,
+            used_percent_at = excluded.used_percent_at,
+            resets_at = excluded.resets_at,
+            observed_at = excluded.observed_at,
+            session_id = COALESCE(excluded.session_id, rate_limit_windows.session_id),
+            observation_source = excluded.observation_source
+        WHERE julianday(excluded.observed_at) > julianday(rate_limit_windows.observed_at)",
         params![
             account_id,
             provider,
@@ -1001,6 +983,51 @@ fn record_turn_usage_with_delta_on_conn(
     Ok(())
 }
 
+fn mark_omitted_codex_windows_stale(
+    tx: &Connection,
+    account_id: &str,
+    auth_generation: i64,
+    started: &str,
+    limits: &[RecordRateLimitWindowInput],
+) -> Result<(), DbError> {
+    let mut reported: Vec<String> = Vec::new();
+    for input in limits {
+        if let Some(wid) = non_empty_trimmed(Some(&input.window_id))
+            && wid != "account"
+            && !reported.contains(&wid)
+        {
+            reported.push(wid);
+        }
+    }
+    if reported.is_empty() {
+        tx.execute(
+            "UPDATE rate_limit_windows SET status = 'stale'
+             WHERE provider = 'codex' AND account_id = ?1 AND auth_generation = ?2
+               AND window_id != 'account' AND julianday(observed_at) <= julianday(?3)",
+            params![account_id, auth_generation, started],
+        )?;
+        return Ok(());
+    }
+    let placeholders = std::iter::repeat_n("?", reported.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "UPDATE rate_limit_windows SET status = 'stale'
+         WHERE provider = 'codex' AND account_id = ? AND auth_generation = ?
+           AND window_id != 'account' AND julianday(observed_at) <= julianday(?)
+           AND window_id NOT IN ({placeholders})"
+    );
+    let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + reported.len());
+    args.push(account_id.to_string().into());
+    args.push(auth_generation.into());
+    args.push(started.to_string().into());
+    for wid in reported {
+        args.push(wid.into());
+    }
+    tx.execute(&sql, rusqlite::params_from_iter(args))?;
+    Ok(())
+}
+
 impl DeskDb {
     pub fn session_usage_attribution(
         &self,
@@ -1107,7 +1134,6 @@ impl DeskDb {
                     &input,
                     auth_generation,
                     ObservationSource::LegacyUnverified,
-                    false,
                 )
             })
         })
@@ -1130,7 +1156,6 @@ impl DeskDb {
                     &normalized_input,
                     normalized_scope.auth_generation,
                     ObservationSource::RateLimitHeader,
-                    false,
                 )?;
                 Ok(true)
             })
@@ -1185,12 +1210,7 @@ impl DeskDb {
             if !current {
                 return Ok(false);
             }
-            tx.execute(
-                "UPDATE rate_limit_windows SET status = 'stale'
-                 WHERE provider = 'codex' AND account_id = ?1 AND auth_generation = ?2
-                   AND window_id != 'account' AND julianday(observed_at) <= julianday(?3)",
-                params![account, auth_generation, started],
-            )?;
+            mark_omitted_codex_windows_stale(tx, account, auth_generation, started, &limits)?;
             for input in &limits {
                 let newer: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM rate_limit_windows
@@ -1205,7 +1225,6 @@ impl DeskDb {
                         input,
                         auth_generation,
                         ObservationSource::OfficialCli,
-                        true,
                     )?;
                 }
             }
@@ -1260,15 +1279,12 @@ impl DeskDb {
             if !current {
                 return Ok(false);
             }
-            tx.execute(
-                "UPDATE rate_limit_windows SET status = 'stale'
-                 WHERE provider = 'codex' AND account_id = ?1 AND auth_generation = ?2
-                   AND window_id != 'account' AND julianday(observed_at) <= julianday(?3)",
-                params![
-                    normalized_scope.account_id,
-                    normalized_scope.auth_generation,
-                    started
-                ],
+            mark_omitted_codex_windows_stale(
+                tx,
+                &normalized_scope.account_id,
+                normalized_scope.auth_generation,
+                started,
+                &normalized_limits,
             )?;
             for input in &normalized_limits {
                 let newer: bool = tx.query_row(
@@ -1289,7 +1305,6 @@ impl DeskDb {
                         input,
                         normalized_scope.auth_generation,
                         ObservationSource::OfficialCli,
-                        true,
                     )?;
                 }
             }
@@ -1331,7 +1346,6 @@ pub fn record_turn_usage_and_limits_on_conn(
             window,
             auth_generation,
             ObservationSource::LegacyUnverified,
-            false,
         )?;
     }
     Ok(())
@@ -1362,7 +1376,6 @@ pub fn record_turn_usage_and_limits_scoped_on_conn(
                 window,
                 normalized_scope.auth_generation,
                 ObservationSource::RateLimitHeader,
-                false,
             )?;
         }
     }
@@ -1517,6 +1530,7 @@ mod tests {
     fn older_quota_probe_cannot_resurrect_an_omitted_window() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let id = "subscribed";
+        insert_test_provider_account(&db, id, "codex", 1, None);
         let observed = "2026-12-01T00:00:00Z";
         let older = db.begin_codex_quota_probe(id).unwrap();
         let newer = db.begin_codex_quota_probe(id).unwrap();
@@ -3333,7 +3347,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_probe_same_timestamp_keeps_ok_and_validates_observed_at_pre_tx() {
+    fn codex_probe_strict_monotonic_excludes_reported_windows_from_stale_and_validates_observed_at()
+    {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
         insert_test_provider_account(&db, "codex-eq", "codex", 1, None);
         let scope = RateLimitWriteScope {
@@ -3343,6 +3358,8 @@ mod tests {
         };
         let ts = "2026-12-22T10:00:00Z";
         let older_ts = "2026-12-22T09:59:00Z";
+        let newer_ts = "2026-12-22T10:05:00Z";
+        let omit_ts = "2026-12-22T10:10:00Z";
         let probe_1 = db.begin_codex_quota_probe("codex-eq").expect("probe 1");
         assert!(
             db.apply_codex_quota_probe_scoped(
@@ -3366,7 +3383,7 @@ mod tests {
         let after_eq = db.usage_limits().expect("limits after same-ts probe");
         assert_eq!(after_eq.windows.len(), 1);
         assert_eq!(after_eq.windows[0].status, "ok");
-        assert_eq!(after_eq.windows[0].used_percent, Some(35.0));
+        assert_eq!(after_eq.windows[0].used_percent, Some(20.0));
 
         let probe_3 = db.begin_codex_quota_probe("codex-eq").expect("probe 3");
         let err = db
@@ -3386,7 +3403,7 @@ mod tests {
         ));
         let after_invalid = db.usage_limits().expect("limits unchanged after bad ts");
         assert_eq!(after_invalid.windows[0].status, "ok");
-        assert_eq!(after_invalid.windows[0].used_percent, Some(35.0));
+        assert_eq!(after_invalid.windows[0].used_percent, Some(20.0));
 
         let probe_4 = db.begin_codex_quota_probe("codex-eq").expect("probe 4");
         assert!(
@@ -3398,17 +3415,92 @@ mod tests {
             )
             .expect("strictly older probe window ignored")
         );
-        let after_older: Option<f64> = db
+        let after_older = db
+            .usage_limits()
+            .expect("limits after older reported window");
+        assert_eq!(after_older.windows[0].status, "ok");
+        assert_eq!(after_older.windows[0].used_percent, Some(20.0));
+
+        let probe_5 = db.begin_codex_quota_probe("codex-eq").expect("probe 5");
+        assert!(
+            db.apply_codex_quota_probe_scoped(
+                &scope,
+                probe_5,
+                newer_ts,
+                vec![sample_window("codex", "codex-eq", "weekly", 35.0, newer_ts)],
+            )
+            .expect("strictly newer probe updates")
+        );
+        let after_newer = db.usage_limits().expect("limits after newer probe");
+        assert_eq!(after_newer.windows[0].status, "ok");
+        assert_eq!(after_newer.windows[0].used_percent, Some(35.0));
+
+        let probe_6 = db.begin_codex_quota_probe("codex-eq").expect("probe 6");
+        assert!(
+            db.apply_codex_quota_probe_scoped(&scope, probe_6, omit_ts, vec![])
+                .expect("omitted window marked stale")
+        );
+        let after_omit = db.usage_limits().expect("limits after omission");
+        assert_eq!(after_omit.windows[0].status, "stale");
+        assert_eq!(after_omit.windows[0].used_percent, Some(35.0));
+    }
+
+    #[test]
+    fn legacy_missing_non_default_account_creates_zero_orphan_rows_and_host_alias_is_aligned() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        db.upsert_rate_limit_window(sample_window(
+            "codex",
+            "deleted-legacy-acc",
+            "weekly",
+            44.0,
+            "2026-12-22T10:00:00Z",
+        ))
+        .expect("unknown legacy account ignored");
+        db.upsert_rate_limit_window(sample_window(
+            "codex",
+            "host:codex",
+            "weekly",
+            45.0,
+            "2026-12-22T10:00:00Z",
+        ))
+        .expect("host prefix alias ignored");
+        let orphan_count: i64 = db
             .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT used_percent FROM rate_limit_windows
-                     WHERE provider = 'codex' AND account_id = 'codex-eq' AND auth_generation = 1 AND window_id = 'weekly'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(Into::into)
+                conn.query_row("SELECT COUNT(*) FROM rate_limit_windows", [], |r| r.get(0))
+                    .map_err(Into::into)
             })
-            .expect("stored percent preserved");
-        assert_eq!(after_older, Some(35.0));
+            .expect("count rows");
+        assert_eq!(orphan_count, 0);
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO rate_limit_windows (
+                    account_id, provider, auth_generation, window_id, status,
+                    used_percent, observed_at, observation_source
+                ) VALUES ('host:codex', 'codex', 0, '5h', 'ok', 10.0, '2026-12-22T10:00:00Z', 'legacy_unverified')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed host:codex row");
+        assert!(
+            db.usage_limits()
+                .expect("limits ignore host:codex")
+                .windows
+                .is_empty()
+        );
+
+        db.upsert_rate_limit_window(sample_window(
+            "codex",
+            "default:codex",
+            "5h",
+            12.0,
+            "2026-12-22T10:01:00Z",
+        ))
+        .expect("default:codex allowed at gen 0");
+        let limits = db.usage_limits().expect("limits include default:codex");
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].account_id, "default:codex");
+        assert_eq!(limits.windows[0].used_percent, Some(12.0));
     }
 }

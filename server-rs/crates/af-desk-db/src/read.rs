@@ -3281,8 +3281,7 @@ impl DeskDb {
                     }
                     None => {
                         auth_generation == 0
-                            && (record.account_id == format!("default:{norm_provider}")
-                                || record.account_id == format!("host:{norm_provider}"))
+                            && record.account_id == format!("default:{norm_provider}")
                     }
                 };
                 if !active_for_scope {
