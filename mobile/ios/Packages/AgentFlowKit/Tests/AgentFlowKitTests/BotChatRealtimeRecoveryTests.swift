@@ -1337,7 +1337,51 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         state = failedStop.state
         XCTAssertEqual(state.conversationStops[stopKey2]?.phase, .unconfirmed("응답 지연"))
         XCTAssertTrue(failedStop.effects.isEmpty)
+
+        let retriedStop = reducer.reduce(state: state, intent: .stopBotConversation(targetA2))
+        state = retriedStop.state
+        guard retriedStop.effects.count == 1,
+              case .postBotConversationStop(let retryKey, let retryRequestId) = retriedStop.effects[0] else {
+            return XCTFail("Expected retry stop effect from unconfirmed state, got \(retriedStop.effects)")
+        }
+        XCTAssertEqual(retryKey, stopKey2)
+        XCTAssertNotEqual(retryRequestId, requestId2)
+        XCTAssertEqual(state.conversationStops[stopKey2]?.phase, .inFlight)
         XCTAssertTrue(reducer.reduce(state: state, intent: .stopBotConversation(targetA2)).effects.isEmpty)
+        state = reducer.reduce(
+            state: state,
+            intent: .botConversationStopFailed(key: stopKey2, requestId: retryRequestId, message: "응답 지연")
+        ).state
+        XCTAssertEqual(state.conversationStops[stopKey2]?.phase, .unconfirmed("응답 지연"))
+
+        let unknownPhaseMsg = BotChatMessage(
+            messageId: "m-u1",
+            conversationId: "conv-a",
+            botId: "bot-a",
+            seq: 5,
+            role: .assistant,
+            content: "미확인 상태",
+            contentRevision: 0,
+            phase: .unknown,
+            isFinal: false
+        )
+        state = reducer.reduce(
+            state: state,
+            intent: .botMessagesLoaded(
+                botId: "bot-a",
+                requestedConversationId: "conv-a",
+                generation: state.chatLoadGenerationByBotId["bot-a"],
+                thread: BotChatThread(conversationId: "conv-a", messages: [unknownPhaseMsg])
+            )
+        ).state
+        XCTAssertTrue(
+            reducer.reduce(
+                state: state,
+                intent: .stopBotConversation(
+                    BotStopTarget(botId: "bot-a", conversationId: "conv-a", messageId: "m-u1")
+                )
+            ).effects.isEmpty
+        )
 
         let siblingMessage = BotChatMessage(
             messageId: "m-b1",
@@ -1379,6 +1423,130 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
             intent: .botConversationStopFailed(key: stopKey2, requestId: requestId2, message: "늦은 오류")
         )
         XCTAssertTrue(staleFailed.state.conversationStops.isEmpty)
+
+        let streamingState = AgUiSessionState(
+            isRunning: true,
+            liveProgressLabel: "작업 중…",
+            activeConversationId: "conv-a",
+            activeStreamMessageId: "m-a1",
+            activeStreamConversationId: "conv-a"
+        )
+        XCTAssertEqual(
+            BotLiveRunView.resolveStopTarget(
+                botId: "bot-a",
+                activeConversationId: "conv-a",
+                sessionState: streamingState,
+                chatMessages: []
+            ),
+            BotStopTarget(botId: "bot-a", conversationId: "conv-a", messageId: "m-a1")
+        )
+        XCTAssertNil(
+            BotLiveRunView.resolveStopTarget(
+                botId: "bot-a",
+                activeConversationId: "conv-b",
+                sessionState: streamingState,
+                chatMessages: []
+            )
+        )
+        XCTAssertFalse(
+            BotLiveRunView.resolveHasActiveConversationTurn(
+                activeStopTarget: nil,
+                activeConversationId: "conv-b",
+                sessionState: streamingState
+            )
+        )
+        let pendingB = BotChatMessage(
+            messageId: "m-b1",
+            conversationId: "conv-b",
+            botId: "bot-a",
+            seq: 2,
+            role: .assistant,
+            content: "B 응답 중",
+            contentRevision: 0,
+            phase: .pending,
+            isFinal: false
+        )
+        XCTAssertEqual(
+            BotLiveRunView.resolveStopTarget(
+                botId: "bot-a",
+                activeConversationId: "conv-b",
+                sessionState: streamingState,
+                chatMessages: [pendingB]
+            ),
+            BotStopTarget(botId: "bot-a", conversationId: "conv-b", messageId: "m-b1")
+        )
+    }
+
+    @MainActor
+    func testUpdateActiveConversationIdClearsStreamIdentityOnSwitch() async throws {
+        let tokenStore = BotChatTestTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "cds_tok")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let sseClient = ControlledAgUiStreamClient()
+        let wsClient = ControlledDeskProgressClient()
+        let vm = BotLiveStreamViewModel(
+            client: sseClient,
+            progressClient: wsClient,
+            profileStore: profileStore
+        )
+        let pendingA1 = BotChatMessage(
+            messageId: "m-a1",
+            conversationId: "conv-a",
+            botId: "bot-a",
+            seq: 2,
+            role: .assistant,
+            content: "응답 중…",
+            contentRevision: 0,
+            phase: .pending,
+            isFinal: false
+        )
+        vm.updateActiveConversationId("conv-a")
+        vm.reconcileStream(with: [pendingA1], conversationId: "conv-a")
+        vm.connect(botId: "bot-a", runId: nil)
+        try await waitUntil { sseClient.isSubscribed }
+
+        sseClient.emit(
+            .event(
+                .botChatProgress(
+                    BotChatProgressEvent(
+                        botId: "bot-a",
+                        conversationId: "conv-a",
+                        messageId: "m-a1",
+                        phase: "pass1",
+                        label: "작업 중…",
+                        heartbeat: true,
+                        hasOutput: false
+                    ),
+                    timestamp: 1000
+                )
+            )
+        )
+        try await waitUntil { vm.sessionState.activeStreamMessageId == "m-a1" }
+        XCTAssertEqual(vm.sessionState.activeStreamConversationId, "conv-a")
+
+        vm.updateActiveConversationId("conv-a")
+        XCTAssertEqual(vm.sessionState.activeStreamMessageId, "m-a1")
+        XCTAssertEqual(vm.sessionState.activeStreamConversationId, "conv-a")
+
+        vm.updateActiveConversationId("conv-b")
+        XCTAssertEqual(vm.sessionState.activeConversationId, "conv-b")
+        XCTAssertNil(vm.sessionState.activeStreamMessageId)
+        XCTAssertNil(vm.sessionState.activeStreamConversationId)
+        XCTAssertNil(vm.sessionState.liveProgressLabel)
+        XCTAssertNil(vm.sessionState.liveProgressPhase)
+        XCTAssertTrue(vm.sessionState.activeChatMessageIds.isEmpty)
+        XCTAssertNil(vm.sessionState.lastTerminalBotChatMessage)
+
+        vm.disconnect()
+        sseClient.finish()
+        wsClient.finish()
     }
 
     @MainActor
@@ -1501,5 +1669,65 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         )
         XCTAssertEqual(called.count, 1)
         XCTAssertEqual(okDispatched, [.botConversationStopAccepted(key: key, requestId: 9)])
+
+        let throwingRepo = RecordingBotRepo(
+            result: .failure(DomainError.unauthorized)
+        ) { botId, convId in
+            called.append(botId, convId)
+        }
+        var unauthorizedCount = 0
+        var errDispatched: [BotsIntent] = []
+        await AppStores.handlePostBotConversationStopEffect(
+            key: key,
+            requestId: 10,
+            scope: .standard,
+            botRepo: throwingRepo,
+            notifyIfUnauthorized: { _ in unauthorizedCount += 1 },
+            dispatch: { errDispatched.append($0) }
+        )
+        XCTAssertEqual(unauthorizedCount, 1)
+        guard errDispatched.count == 1,
+              case .botConversationStopFailed(let errKey, let errReqId, _) = errDispatched[0] else {
+            return XCTFail("Expected stop failed after repo throw, got \(errDispatched)")
+        }
+        XCTAssertEqual(errKey, key)
+        XCTAssertEqual(errReqId, 10)
+
+        let stopGate = CallLog()
+        let flipStopRepo = RecordingBotRepo(result: .success(())) { botId, convId in
+            stopGate.append(botId, convId)
+        }
+        var stopChecks = 0
+        var midFlightStopDispatched: [BotsIntent] = []
+        await AppStores.handlePostBotConversationStopEffect(
+            key: key,
+            requestId: 11,
+            scope: .standard,
+            botRepo: flipStopRepo,
+            isCurrent: {
+                stopChecks += 1
+                return stopChecks == 1
+            },
+            notifyIfUnauthorized: { _ in },
+            dispatch: { midFlightStopDispatched.append($0) }
+        )
+        XCTAssertEqual(stopGate.count, 1)
+        XCTAssertTrue(midFlightStopDispatched.isEmpty)
+
+        var fetchChecks = 0
+        var midFlightFetchDispatched: [BotsIntent] = []
+        await AppStores.handleFetchBotMessagesEffect(
+            botId: "bot-a",
+            conversationId: "conv-a",
+            generation: 1,
+            botRepo: flipStopRepo,
+            isCurrent: {
+                fetchChecks += 1
+                return fetchChecks == 1
+            },
+            notifyIfUnauthorized: { _ in },
+            dispatch: { midFlightFetchDispatched.append($0) }
+        )
+        XCTAssertTrue(midFlightFetchDispatched.isEmpty)
     }
 }

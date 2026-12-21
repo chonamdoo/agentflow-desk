@@ -182,6 +182,7 @@ public struct AgUiSessionState: Sendable, Equatable {
 
     public var activeConversationId: String?
     public var activeStreamMessageId: String?
+    public var activeStreamConversationId: String?
     public var activeChatMessageIds: Set<String>
     public var lastTerminalBotChatMessage: BotChatMessageEvent?
 
@@ -210,6 +211,7 @@ public struct AgUiSessionState: Sendable, Equatable {
         botChatRevision: Int = 0,
         activeConversationId: String? = nil,
         activeStreamMessageId: String? = nil,
+        activeStreamConversationId: String? = nil,
         activeChatMessageIds: Set<String> = [],
         lastTerminalBotChatMessage: BotChatMessageEvent? = nil
     ) {
@@ -237,6 +239,7 @@ public struct AgUiSessionState: Sendable, Equatable {
         self.botChatRevision = botChatRevision
         self.activeConversationId = activeConversationId
         self.activeStreamMessageId = activeStreamMessageId
+        self.activeStreamConversationId = activeStreamConversationId
         self.activeChatMessageIds = activeChatMessageIds
         self.lastTerminalBotChatMessage = lastTerminalBotChatMessage
     }
@@ -263,6 +266,7 @@ public enum AgUiStateReducer {
             next.liveProgressLabel = nil
             next.liveProgressPhase = nil
             next.activeStreamMessageId = nil
+            next.activeStreamConversationId = nil
             next.lastTerminalBotChatMessage = nil
             next.lastProgressTimestampMs = timestamp
             next.lastHeartbeatSequence += 1
@@ -274,6 +278,7 @@ public enum AgUiStateReducer {
             next.liveProgressLabel = nil
             next.liveProgressPhase = nil
             next.activeStreamMessageId = nil
+            next.activeStreamConversationId = nil
             next.progressGuard.markRunTerminal(runId)
             if outcome == .interrupt {
                 next.activeInterrupt = interrupt
@@ -290,6 +295,7 @@ public enum AgUiStateReducer {
             next.liveProgressLabel = nil
             next.liveProgressPhase = nil
             next.activeStreamMessageId = nil
+            next.activeStreamConversationId = nil
             next.progressGuard.markRunTerminal(runId)
             next.lastRunError = code.map { "[\($0)] \(message)" } ?? message
 
@@ -312,6 +318,7 @@ public enum AgUiStateReducer {
             guard !state.progressGuard.isMessageTerminal(messageId) else { return state }
             if role == .assistant, let normalizedId = BotMessageMergePolicy.normalizedId(messageId) {
                 next.activeStreamMessageId = normalizedId
+                next.activeStreamConversationId = BotMessageMergePolicy.normalizedId(next.activeConversationId)
             }
             if let index = next.messages.firstIndex(where: { $0.id == messageId }) {
                 guard !next.messages[index].isFinished else { return state }
@@ -351,6 +358,7 @@ public enum AgUiStateReducer {
             }
             if next.activeStreamMessageId == messageId {
                 next.activeStreamMessageId = nil
+                next.activeStreamConversationId = nil
             }
             next.progressGuard.markMessageTerminal(messageId)
 
@@ -577,6 +585,7 @@ public enum AgUiStateReducer {
             next.liveProgressLabel = nil
             next.liveProgressPhase = nil
             next.activeStreamMessageId = nil
+            next.activeStreamConversationId = nil
             if let index = next.messages.firstIndex(where: { $0.id == streamMessageId }) {
                 next.messages[index].isFinished = true
             }
@@ -632,6 +641,8 @@ public enum AgUiStateReducer {
         }
         if let messageId = BotMessageMergePolicy.normalizedId(progress.messageId) {
             state.activeStreamMessageId = messageId
+            state.activeStreamConversationId = BotMessageMergePolicy.normalizedId(progress.conversationId)
+                ?? BotMessageMergePolicy.normalizedId(state.activeConversationId)
         }
         let cleaned = progress.label.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleaned.isEmpty {
@@ -667,6 +678,7 @@ public enum AgUiStateReducer {
             state.liveProgressLabel = nil
             state.liveProgressPhase = nil
             state.activeStreamMessageId = nil
+            state.activeStreamConversationId = nil
         }
         if let index = state.messages.firstIndex(where: { $0.id == messageId }) {
             state.messages[index].isFinished = true

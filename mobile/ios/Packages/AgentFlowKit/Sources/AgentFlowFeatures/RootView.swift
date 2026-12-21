@@ -379,6 +379,9 @@ public struct RootView: View {
             stores.resetRoomConnection()
             stores.resetBotConnection()
             stores.syncConnectionBoundary()
+            if stores.connection.state.activeProfile != nil {
+                stores.bots.send(.load)
+            }
         }
         .onChange(of: stores.connection.state.activeProfile) { old, new in
             stores.syncConnectionBoundary()

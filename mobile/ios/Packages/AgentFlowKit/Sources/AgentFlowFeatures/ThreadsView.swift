@@ -1133,7 +1133,8 @@ public struct BotLiveRunView: View {
                             botName: botName,
                             botIdentity: botSummary?.visualIdentity,
                             elapsedSeconds: elapsed,
-                            silenceSeconds: silence
+                            silenceSeconds: silence,
+                            userStopped: currentTurnWasStopped
                         ) {
                             WorkingCardView(
                                 model: workingModel,
@@ -1147,7 +1148,8 @@ public struct BotLiveRunView: View {
                     botName: botName,
                     botIdentity: botSummary?.visualIdentity,
                     elapsedSeconds: finishedElapsedSeconds,
-                    silenceSeconds: 0
+                    silenceSeconds: 0,
+                    userStopped: currentTurnWasStopped
                 ) {
                     WorkingCardView(
                         model: workingModel,
@@ -1428,7 +1430,7 @@ public struct BotLiveRunView: View {
                     canSend: canSend,
                     isInputDisabled: !canCompose,
                     isRunning: hasActiveConversationTurn,
-                    isStopping: currentStopRecord != nil,
+                    isStopping: isConversationStopInProgress,
                     onStop: stopActionIfAllowed,
                     isFocused: $composerFocused,
                     directoryTarget: .bot(botId),
@@ -1837,11 +1839,15 @@ public struct BotLiveRunView: View {
         }
     }
 
-    private var activeStopTarget: BotStopTarget? {
+    nonisolated static func resolveStopTarget(
+        botId: String,
+        activeConversationId: String?,
+        sessionState: AgUiSessionState,
+        chatMessages: [BotChatMessage]
+    ) -> BotStopTarget? {
         guard let normalizedBotId = BotMessageMergePolicy.normalizedId(botId) else {
             return nil
         }
-        let sessionState = viewModel.sessionState
         let resolvedConversationId = BotMessageMergePolicy.normalizedId(activeConversationId)
             ?? BotMessageMergePolicy.normalizedId(sessionState.activeConversationId)
         guard let conversationId = resolvedConversationId else {
@@ -1850,7 +1856,11 @@ public struct BotLiveRunView: View {
         let matchingMessages = chatMessages.filter {
             $0.conversationId.utf8.elementsEqual(conversationId.utf8)
         }
-        if let streamMessageId = BotMessageMergePolicy.normalizedId(sessionState.activeStreamMessageId) {
+        let streamOwnsConversation = BotMessageMergePolicy.normalizedId(sessionState.activeStreamConversationId).map {
+            $0.utf8.elementsEqual(conversationId.utf8)
+        } ?? false
+        if streamOwnsConversation,
+           let streamMessageId = BotMessageMergePolicy.normalizedId(sessionState.activeStreamMessageId) {
             let isAlreadyTerminal = matchingMessages.contains {
                 $0.messageId.utf8.elementsEqual(streamMessageId.utf8)
                     && BotMessageMergePolicy.isTerminalMessage($0)
@@ -1876,6 +1886,34 @@ public struct BotLiveRunView: View {
         )
     }
 
+    nonisolated static func resolveHasActiveConversationTurn(
+        activeStopTarget: BotStopTarget?,
+        activeConversationId: String?,
+        sessionState: AgUiSessionState
+    ) -> Bool {
+        if activeStopTarget != nil {
+            return true
+        }
+        guard sessionState.isRunning else {
+            return false
+        }
+        guard let streamConversationId = BotMessageMergePolicy.normalizedId(sessionState.activeStreamConversationId),
+              let resolvedConversationId = BotMessageMergePolicy.normalizedId(activeConversationId)
+                  ?? BotMessageMergePolicy.normalizedId(sessionState.activeConversationId) else {
+            return true
+        }
+        return streamConversationId.utf8.elementsEqual(resolvedConversationId.utf8)
+    }
+
+    private var activeStopTarget: BotStopTarget? {
+        Self.resolveStopTarget(
+            botId: botId,
+            activeConversationId: activeConversationId,
+            sessionState: viewModel.sessionState,
+            chatMessages: chatMessages
+        )
+    }
+
     private var currentStopRecord: BotStopRecord? {
         guard let target = activeStopTarget else {
             return nil
@@ -1883,14 +1921,40 @@ public struct BotLiveRunView: View {
         return conversationStops[BotStopKey(generation: botStopGeneration, target: target)]
     }
 
+    private var isConversationStopInProgress: Bool {
+        currentStopRecord?.phase.isInProgress == true
+    }
+
     private var hasActiveConversationTurn: Bool {
-        viewModel.sessionState.isRunning || activeStopTarget != nil
+        Self.resolveHasActiveConversationTurn(
+            activeStopTarget: activeStopTarget,
+            activeConversationId: activeConversationId,
+            sessionState: viewModel.sessionState
+        )
+    }
+
+    private var currentTurnWasStopped: Bool {
+        guard !viewModel.sessionState.isRunning else {
+            return false
+        }
+        let resolvedConversationId = BotMessageMergePolicy.normalizedId(activeConversationId)
+            ?? BotMessageMergePolicy.normalizedId(viewModel.sessionState.activeConversationId)
+        guard let conversationId = resolvedConversationId,
+              let lastAssistant = chatMessages.last(where: {
+                  $0.conversationId.utf8.elementsEqual(conversationId.utf8) && $0.role == .assistant
+              }),
+              BotMessageMergePolicy.isTerminalMessage(lastAssistant) else {
+            return false
+        }
+        return lastAssistant.reasonCode == "turn_cancelled"
+            || lastAssistant.reasonCode == "cancelled"
+            || lastAssistant.statusCode == "cancelled"
     }
 
     private var stopActionIfAllowed: (() -> Void)? {
         guard let onStopConversation,
               let target = activeStopTarget,
-              currentStopRecord == nil,
+              !isConversationStopInProgress,
               canCompose else {
             return nil
         }

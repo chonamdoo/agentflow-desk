@@ -27,6 +27,7 @@ struct BotConnectionScope: Equatable {
     let id: String?
     let environmentId: String?
     let baseURL: URL?
+    let scope: MobileScope?
     let pairedGeneration: UInt64
     let generation: Int
 
@@ -34,6 +35,7 @@ struct BotConnectionScope: Equatable {
         self.id = profile?.id
         self.environmentId = profile?.environmentId
         self.baseURL = profile?.baseURL
+        self.scope = profile?.scope
         self.pairedGeneration = pairedGeneration
         self.generation = generation
     }
@@ -175,6 +177,7 @@ public final class AppStores {
     private let qaRepo: any QaRepository
     private let clearRealtimeConnectionId: @Sendable () -> Void
     private var connectionBoundary = ConnectionBoundaryTracker()
+    private var lastBotScope: MobileScope?
     private var inboxBoundary: InboxBoundaryTracker
     #if canImport(UserNotifications)
     private var alertDelegate: ForegroundAlertDelegate?
@@ -259,16 +262,26 @@ public final class AppStores {
 
     static func handlePostResumeRecoveryEffect(
         sessionId: String,
+        scope: MobileScope? = .standard,
         botRepo: any BotRepository,
         isCurrent: @escaping @MainActor () -> Bool = { true },
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void,
         dispatch: @escaping @MainActor (BotsIntent) -> Void
     ) async {
         guard isCurrent() else { return }
+        guard scope == .standard else {
+            dispatch(
+                .sessionRecoveryFailed(
+                    sessionId: sessionId,
+                    message: "보기 전용으로 연결된 기기에서는 세션을 재개할 수 없습니다."
+                )
+            )
+            return
+        }
         do {
             let outcome = try await botRepo.resumeSessionRecovery(sessionId: sessionId)
             guard isCurrent() else { return }
-            guard outcome.ok, outcome.sessionId == sessionId else {
+            guard outcome.ok, outcome.sessionId.utf8.elementsEqual(sessionId.utf8) else {
                 dispatch(.sessionRecoveryFailed(sessionId: sessionId, message: "세션 재개 요청을 확인하지 못했습니다."))
                 return
             }
@@ -707,6 +720,7 @@ public final class AppStores {
                 case .postResumeRecovery(let sessionId):
                     await Self.handlePostResumeRecoveryEffect(
                         sessionId: sessionId,
+                        scope: connection.state.activeProfile?.scope,
                         botRepo: botRepo,
                         isCurrent: botConnectionIsCurrent,
                         notifyIfUnauthorized: notifyIfUnauthorized,
@@ -1616,6 +1630,10 @@ public final class AppStores {
     public func syncSessionScope() {
         syncInboxBoundary()
         let scope = connection.state.activeProfile?.scope
+        if lastBotScope == .standard && scope != .standard {
+            checklistConnection.current += 1
+        }
+        lastBotScope = scope
         if scope != .standard {
             clearRealtimeConnectionId()
             projectSession.send(.clearSubagentControls)

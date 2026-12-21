@@ -255,6 +255,42 @@ final class MobileWaveBTests: XCTestCase {
             okDispatched,
             [.sessionRecoveryResumed(ResumeRecoveryOutcome(ok: true, sessionId: "sess-1", alreadyQueued: true, turnId: nil))]
         )
+
+        var readonlyDispatched: [BotsIntent] = []
+        WaveBMockURLProtocol.configure { _ in throw URLError(.badURL) }
+        await AppStores.handlePostResumeRecoveryEffect(
+            sessionId: "sess-1",
+            scope: .readonly,
+            botRepo: botRepo,
+            notifyIfUnauthorized: { _ in },
+            dispatch: { readonlyDispatched.append($0) }
+        )
+        XCTAssertTrue(WaveBMockURLProtocol.requests().isEmpty)
+        guard readonlyDispatched.count == 1,
+              case .sessionRecoveryFailed(let roSessionId, _) = readonlyDispatched[0] else {
+            return XCTFail("Expected sessionRecoveryFailed for readonly scope, got \(readonlyDispatched)")
+        }
+        XCTAssertEqual(roSessionId, "sess-1")
+
+        var recoveryChecks = 0
+        var midFlightDispatched: [BotsIntent] = []
+        WaveBMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"ok":true,"sessionId":"sess-1"}"#.utf8))
+        }
+        await AppStores.handlePostResumeRecoveryEffect(
+            sessionId: "sess-1",
+            scope: .standard,
+            botRepo: botRepo,
+            isCurrent: {
+                recoveryChecks += 1
+                return recoveryChecks == 1
+            },
+            notifyIfUnauthorized: { _ in },
+            dispatch: { midFlightDispatched.append($0) }
+        )
+        XCTAssertTrue(midFlightDispatched.isEmpty)
     }
 
     @MainActor

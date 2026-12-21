@@ -416,7 +416,25 @@ public final class BotLiveStreamViewModel {
     }
 
     public func updateActiveConversationId(_ conversationId: String?) {
-        sessionState.activeConversationId = BotMessageMergePolicy.normalizedId(conversationId)
+        let nextConversationId = BotMessageMergePolicy.normalizedId(conversationId)
+        let previousConversationId = BotMessageMergePolicy.normalizedId(sessionState.activeConversationId)
+        let changed: Bool
+        switch (previousConversationId, nextConversationId) {
+        case (nil, nil):
+            changed = false
+        case (let lhs?, let rhs?):
+            changed = !lhs.utf8.elementsEqual(rhs.utf8)
+        default:
+            changed = true
+        }
+        sessionState.activeConversationId = nextConversationId
+        guard changed else { return }
+        sessionState.activeStreamMessageId = nil
+        sessionState.activeStreamConversationId = nil
+        sessionState.liveProgressLabel = nil
+        sessionState.liveProgressPhase = nil
+        sessionState.activeChatMessageIds = []
+        sessionState.lastTerminalBotChatMessage = nil
     }
 
     public func reconcileStream(with messages: [BotChatMessage], conversationId: String?) {

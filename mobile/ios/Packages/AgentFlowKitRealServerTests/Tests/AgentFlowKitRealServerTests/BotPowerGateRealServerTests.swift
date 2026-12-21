@@ -1117,5 +1117,139 @@ final class BotPowerGateRealServerTests: XCTestCase {
             throw caughtError
         }
     }
+
+    @MainActor
+    func testConversationStopDoesNotPauseBotOrSiblingConversation() async throws {
+        guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawServerBin.isEmpty,
+              FileManager.default.isExecutableFile(atPath: rawServerBin) else {
+            return XCTFail("AFDESK_SERVER_BIN must point to an executable af-desk-server binary")
+        }
+        let migrationsDir = repoRootFromTestFile().appendingPathComponent("server-rs/crates/af-desk-db/migrations")
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: rawServerBin,
+            migrationsDir: migrationsDir
+        )
+        let profileStore = RemoteProfileStore(tokenStore: RealServerTokenStore())
+        let profile = RemoteHostProfile(
+            id: "real-stop-test-\(UUID().uuidString)",
+            label: "RealStop",
+            baseURL: server.baseURL,
+            scope: .standard
+        )
+        var caughtError: Error?
+        do {
+            try await profileStore.saveProfile(profile, bearerToken: server.token)
+            _ = try await profileStore.selectProfile(id: profile.id)
+            let repo = LiveAgentFlowRepository(
+                apiClient: AgentFlowAPIClient(),
+                profileStore: profileStore,
+                signer: RealServerStubSigner()
+            )
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/setup/complete"),
+                token: server.token,
+                body: [:]
+            )
+            let botId = "stop-bot-\(UUID().uuidString.prefix(8).lowercased())"
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots"),
+                token: server.token,
+                body: [
+                    "botId": botId,
+                    "displayName": "StopBot",
+                    "role": "assistant",
+                    "kind": "assistant",
+                    "autonomyLevel": 1
+                ]
+            )
+
+            let convA = "conv-a"
+            let convB = "conv-b"
+            let held = try await repo.sendBotChatMessage(
+                botId: botId,
+                prompt: "HOLD_TURN_MARKER conv-a",
+                conversationId: convA,
+                model: nil,
+                attachments: [],
+                deepDrill: nil,
+                materialRef: nil
+            )
+            let heldAssistantId = try XCTUnwrap(held.assistantMessage?.messageId)
+
+            try await waitUntil(timeout: 20, description: "provider entered hold for conv-a") {
+                FileManager.default.fileExists(atPath: server.holdingFile.path)
+            }
+            let threadBefore = try await repo.fetchBotMessages(botId: botId, conversationId: convA)
+            let beforeMsg = try XCTUnwrap(threadBefore.messages.first(where: { $0.messageId == heldAssistantId }))
+            XCTAssertFalse(BotMessageMergePolicy.isTerminalMessage(beforeMsg))
+
+            try await repo.stopBotConversation(botId: botId, conversationId: convA)
+
+            var stoppedMsg: BotChatMessage?
+            try await waitUntil(timeout: 20, description: "stopped conv-a message reached terminal state") {
+                let thread = try await repo.fetchBotMessages(botId: botId, conversationId: convA)
+                guard let msg = thread.messages.first(where: { $0.messageId == heldAssistantId }),
+                      BotMessageMergePolicy.isTerminalMessage(msg) else {
+                    return false
+                }
+                stoppedMsg = msg
+                return true
+            }
+            XCTAssertNotEqual(stoppedMsg?.content, "HOLD_COMPLETED")
+            try Data().write(to: server.releaseFile)
+
+            let bots = try await repo.fetchBots()
+            let updatedBot = try XCTUnwrap(bots.first(where: { $0.id == botId }))
+            XCTAssertNotEqual(updatedBot.state, .paused)
+
+            let sibling = try await repo.sendBotChatMessage(
+                botId: botId,
+                prompt: "sibling normal turn",
+                conversationId: convB,
+                model: nil,
+                attachments: [],
+                deepDrill: nil,
+                materialRef: nil
+            )
+            let siblingAssistantId = try XCTUnwrap(sibling.assistantMessage?.messageId)
+            try await waitUntil(timeout: 20, description: "sibling conv-b completed") {
+                let thread = try await repo.fetchBotMessages(botId: botId, conversationId: convB)
+                guard let msg = thread.messages.first(where: { $0.messageId == siblingAssistantId }) else {
+                    return false
+                }
+                return msg.phase == .done
+            }
+
+            let followUp = try await repo.sendBotChatMessage(
+                botId: botId,
+                prompt: "follow-up after stop",
+                conversationId: convA,
+                model: nil,
+                attachments: [],
+                deepDrill: nil,
+                materialRef: nil
+            )
+            let followUpAssistantId = try XCTUnwrap(followUp.assistantMessage?.messageId)
+            try await waitUntil(timeout: 20, description: "follow-up in conv-a completed") {
+                let thread = try await repo.fetchBotMessages(botId: botId, conversationId: convA)
+                guard let msg = thread.messages.first(where: { $0.messageId == followUpAssistantId }) else {
+                    return false
+                }
+                return msg.phase == .done
+            }
+
+            try await repo.stopBotConversation(botId: botId, conversationId: convA)
+        } catch {
+            caughtError = error
+        }
+
+        await server.stop()
+        try? await profileStore.deleteProfile(id: profile.id)
+        if let caughtError {
+            throw caughtError
+        }
+    }
 }
 #endif

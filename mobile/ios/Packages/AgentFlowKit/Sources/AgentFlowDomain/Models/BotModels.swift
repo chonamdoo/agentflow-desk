@@ -295,6 +295,15 @@ public enum BotStopPhase: Equatable, Sendable {
     case inFlight
     case requested
     case unconfirmed(String)
+
+    public var isInProgress: Bool {
+        switch self {
+        case .inFlight, .requested:
+            return true
+        case .unconfirmed:
+            return false
+        }
+    }
 }
 
 public struct BotStopRecord: Equatable, Sendable {

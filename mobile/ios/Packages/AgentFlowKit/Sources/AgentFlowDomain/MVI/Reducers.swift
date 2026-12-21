@@ -1541,13 +1541,13 @@ public struct BotsReducer: MviReducer {
                 && matchesIdentifier($0.messageId, normalizedTarget.messageId)
         } ?? false
         let hasActiveMessage = existingMessage.map {
-            $0.role == .assistant && !BotMessageMergePolicy.isTerminalMessage($0)
+            $0.role == .assistant && $0.phase.isInProgress && !BotMessageMergePolicy.isTerminalMessage($0)
         } ?? false
         guard matchesLiveTarget || hasActiveMessage else {
             return []
         }
         let key = BotStopKey(generation: next.botStopGeneration, target: normalizedTarget)
-        guard next.conversationStops[key] == nil else {
+        if let existing = next.conversationStops[key], existing.phase.isInProgress {
             return []
         }
         next.nextBotStopRequestId &+= 1
