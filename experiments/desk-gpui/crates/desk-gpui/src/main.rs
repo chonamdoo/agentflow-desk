@@ -7528,7 +7528,7 @@ impl DeskApp {
                 .provider_registry_slot
                 .lock()
                 .expect("provider_registry") = Default::default();
-            self.setup_state.registry = Default::default();
+            self.setup_state.reset_for_new_connection();
             self.provider_accounts_state = Default::default();
             self.open_subscription = None;
             self.pending_auth_expired_sessions.clear();
@@ -7584,6 +7584,9 @@ impl DeskApp {
         if msg.is_from_previous_quota_connection(generation)
             || self.backend.superseded_quota_request(&msg)
         {
+            if let BackendMsg::SetupCompleted(_, _, dispatch, res) = &msg {
+                dispatch.finish_record(res.as_ref().err());
+            }
             return;
         }
         match msg {
@@ -12852,12 +12855,10 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::SetupCompleted(_, _, attempt, res) => {
-                let Some(res) = setup_recovery::settle(
-                    attempt.as_ref(),
-                    self.setup_state.recovery.as_ref(),
-                    res,
-                ) else {
+            BackendMsg::SetupCompleted(_, _, dispatch, res) => {
+                let Some(res) =
+                    setup_recovery::settle(&dispatch, self.setup_state.recovery.as_ref(), res)
+                else {
                     self.setup_state.completing = false;
                     cx.notify();
                     return;

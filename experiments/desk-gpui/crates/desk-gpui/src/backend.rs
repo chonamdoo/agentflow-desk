@@ -790,7 +790,7 @@ pub enum BackendMsg {
     SetupCompleted(
         u64,
         u64,
-        Option<crate::setup_recovery::Attempt>,
+        crate::setup_recovery::Dispatch,
         Result<SetupCompleteResponse, desk_protocol::DeskError>,
     ),
     SetupLoginCommandLoaded {
@@ -2353,19 +2353,20 @@ impl BackendController {
         Some((epoch.fetch_add(1, Ordering::AcqRel) + 1, client.clone()))
     }
 
-    fn quota_request_with<T>(
+    fn quota_request_with<T, E>(
         &self,
         connection: u64,
         epoch: &AtomicU64,
-        commit: impl FnOnce() -> T,
-    ) -> Option<(u64, DeskClient, T)> {
+        disconnected: E,
+        commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(u64, DeskClient, T), E> {
         let slot = self.client_slot.lock().expect("client slot");
         if self.connection_generation() != connection {
-            return None;
+            return Err(disconnected);
         }
-        let client = slot.as_ref()?.clone();
-        let committed = commit();
-        Some((epoch.fetch_add(1, Ordering::AcqRel) + 1, client, committed))
+        let client = slot.as_ref().ok_or(disconnected)?.clone();
+        let committed = commit()?;
+        Ok((epoch.fetch_add(1, Ordering::AcqRel) + 1, client, committed))
     }
 
     pub(crate) fn superseded_quota_request(&self, message: &BackendMsg) -> bool {
@@ -4437,30 +4438,37 @@ impl BackendController {
             recovery,
             start,
             crate::setup_recovery::BUSY,
+            crate::setup_recovery::RECORD_ERROR,
             pause,
             |pending| {
                 let epoch = &self.quota_requests.setup_save;
-                self.quota_request_with(generation, epoch, || pending.commit())
-                    .ok_or("연결을 확인한 뒤 다시 시도하세요.")
+                self.quota_request_with(
+                    generation,
+                    epoch,
+                    "연결을 확인한 뒤 다시 시도하세요.",
+                    || pending.commit(),
+                )
             },
         );
         let (request, client, attempt) = match reserved {
             Ok(reserved) => reserved,
             Err(err) => {
-                if err == crate::setup_recovery::BUSY && self.client_for_view(generation).is_none()
+                if (err == crate::setup_recovery::BUSY
+                    || err == crate::setup_recovery::RECORD_ERROR)
+                    && self.client_for_view(generation).is_none()
                 {
                     return Err("연결을 확인한 뒤 다시 시도하세요.");
                 }
                 return Err(err);
             }
         };
+        let dispatch = crate::setup_recovery::Dispatch::new(recovery, attempt);
         let tx = self.ui_tx.clone();
-        let scope = recovery.map(|store| store.scope().to_owned());
         self.runtime.spawn(async move {
-            let res = client.complete_scoped_setup(scope.as_deref()).await;
+            let res = client.complete_scoped_setup(dispatch.scope()).await;
             let _ = tx
                 .send(BackendMsg::SetupCompleted(
-                    generation, request, attempt, res,
+                    generation, request, dispatch, res,
                 ))
                 .await;
         });
