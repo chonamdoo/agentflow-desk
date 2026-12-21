@@ -241,66 +241,268 @@ fn is_valid_wrapped_start(
     }
 }
 
-fn valid_wrapped_resolution_kind(value: Option<&Value>) -> Option<&'static str> {
-    let obj = value?.as_object()?;
-    match obj.get("resolution")?.as_str()? {
-        "skip" => Some("skip"),
-        "wait" => match obj.get("behindId") {
-            None | Some(Value::Null) => Some("wait"),
-            Some(Value::String(id)) if is_valid_id(id) => Some("wait"),
-            Some(_) => None,
-        },
-        "join" => obj
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .is_some_and(is_valid_id)
-            .then_some("join"),
-        "force" => obj
-            .get("reason")
-            .and_then(Value::as_str)
-            .is_some_and(|r| !r.trim().is_empty())
-            .then_some("force"),
+struct QueuedOutcome {
+    session_id: String,
+    behind: Vec<String>,
+}
+
+struct StartedOutcome {
+    session_id: String,
+    automation_run_id: Option<String>,
+}
+
+enum ResolvedConflictPair {
+    Skip {
+        skipped: bool,
+    },
+    Wait {
+        behind_id: Option<String>,
+        queued: Option<QueuedOutcome>,
+    },
+    Join {
+        session_id: String,
+        joined: bool,
+    },
+    Force {
+        reason: String,
+        started: Option<StartedOutcome>,
+    },
+}
+
+enum ConflictResolutionState {
+    Open,
+    Dismissed,
+    Resolved(ResolvedConflictPair),
+}
+
+impl ConflictResolutionState {
+    fn to_legacy_json(self) -> (Value, Value) {
+        match self {
+            Self::Open | Self::Dismissed => (Value::Null, Value::Null),
+            Self::Resolved(pair) => pair.to_legacy_json(),
+        }
+    }
+}
+
+impl ResolvedConflictPair {
+    fn to_legacy_json(self) -> (Value, Value) {
+        match self {
+            Self::Skip { skipped } => {
+                let outcome = if skipped {
+                    json!({ "status": "skipped" })
+                } else {
+                    Value::Null
+                };
+                (json!({ "resolution": "skip" }), outcome)
+            }
+            Self::Wait { behind_id, queued } => {
+                let resolution = match behind_id {
+                    Some(id) => json!({ "resolution": "wait", "behindId": id }),
+                    None => json!({ "resolution": "wait" }),
+                };
+                let outcome = match queued {
+                    Some(q) => json!({
+                        "status": "queued",
+                        "sessionId": q.session_id,
+                        "behind": q.behind,
+                    }),
+                    None => Value::Null,
+                };
+                (resolution, outcome)
+            }
+            Self::Join { session_id, joined } => {
+                let resolution = json!({ "resolution": "join", "sessionId": session_id });
+                let outcome = if joined {
+                    json!({ "status": "joined", "sessionId": session_id })
+                } else {
+                    Value::Null
+                };
+                (resolution, outcome)
+            }
+            Self::Force { reason, started } => {
+                let resolution = json!({
+                    "resolution": "force",
+                    "reason": sanitize_summary_text(reason.trim()),
+                });
+                let outcome = match started {
+                    Some(StartedOutcome {
+                        session_id,
+                        automation_run_id: Some(run_id),
+                    }) => json!({
+                        "status": "started",
+                        "sessionId": session_id,
+                        "automationRunId": run_id,
+                    }),
+                    Some(StartedOutcome {
+                        session_id,
+                        automation_run_id: None,
+                    }) => json!({
+                        "status": "started",
+                        "sessionId": session_id,
+                    }),
+                    None => Value::Null,
+                };
+                (resolution, outcome)
+            }
+        }
+    }
+}
+
+fn parse_valid_id(value: Option<&Value>) -> Option<&str> {
+    let id = value?.as_str()?;
+    is_valid_id(id).then_some(id)
+}
+
+fn existing_contains_id(existing: &[Value], candidate: &str) -> bool {
+    existing.iter().any(|item| {
+        item.get("id").and_then(Value::as_str) == Some(candidate)
+            || item.get("sessionId").and_then(Value::as_str) == Some(candidate)
+    })
+}
+
+fn parse_outcome_object(value: Option<&Value>) -> Option<Option<&Map<String, Value>>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Object(obj)) => Some(Some(obj)),
+        Some(_) => None,
+    }
+}
+
+fn parse_skip_pair(outcome_obj: Option<&Map<String, Value>>) -> Option<ResolvedConflictPair> {
+    let skipped = match outcome_obj {
+        None => false,
+        Some(out) if out.get("status").and_then(Value::as_str) == Some("skipped") => true,
+        Some(_) => return None,
+    };
+    Some(ResolvedConflictPair::Skip { skipped })
+}
+
+fn parse_resolved_pair(
+    resolution: Option<&Value>,
+    outcome: Option<&Value>,
+    existing: &[Value],
+    allow_legacy_skip_string: bool,
+) -> Option<ResolvedConflictPair> {
+    let outcome_obj = parse_outcome_object(outcome)?;
+    if allow_legacy_skip_string && resolution.and_then(Value::as_str) == Some("skip") {
+        return parse_skip_pair(outcome_obj);
+    }
+    let res_obj = resolution?.as_object()?;
+    match res_obj.get("resolution")?.as_str()? {
+        "skip" => parse_skip_pair(outcome_obj),
+        "wait" => {
+            let behind_id = match res_obj.get("behindId") {
+                None => None,
+                Some(v) => parse_nullable_id(v)?.map(str::to_owned),
+            };
+            let queued = match outcome_obj {
+                None => None,
+                Some(out) if out.get("status").and_then(Value::as_str) == Some("queued") => {
+                    let sid = parse_valid_id(out.get("sessionId"))?;
+                    if existing_contains_id(existing, sid) {
+                        return None;
+                    }
+                    let behind_raw = out.get("behind")?.as_array()?;
+                    if behind_raw.is_empty() {
+                        return None;
+                    }
+                    let mut behind = Vec::with_capacity(behind_raw.len());
+                    for item in behind_raw {
+                        let id = parse_valid_id(Some(item))?;
+                        if id == sid {
+                            return None;
+                        }
+                        behind.push(id.to_owned());
+                    }
+                    if let Some(target) = behind_id.as_deref()
+                        && !behind.iter().any(|id| id == target)
+                    {
+                        return None;
+                    }
+                    Some(QueuedOutcome {
+                        session_id: sid.to_owned(),
+                        behind,
+                    })
+                }
+                Some(_) => return None,
+            };
+            Some(ResolvedConflictPair::Wait { behind_id, queued })
+        }
+        "join" => {
+            let target_sid = parse_valid_id(res_obj.get("sessionId"))?;
+            let joined = match outcome_obj {
+                None => false,
+                Some(out) if out.get("status").and_then(Value::as_str) == Some("joined") => {
+                    let out_sid = parse_valid_id(out.get("sessionId"))?;
+                    if out_sid != target_sid {
+                        return None;
+                    }
+                    true
+                }
+                Some(_) => return None,
+            };
+            Some(ResolvedConflictPair::Join {
+                session_id: target_sid.to_owned(),
+                joined,
+            })
+        }
+        "force" => {
+            let reason = res_obj.get("reason")?.as_str()?;
+            if reason.trim().is_empty() {
+                return None;
+            }
+            let started = match outcome_obj {
+                None => None,
+                Some(out) if out.get("status").and_then(Value::as_str) == Some("started") => {
+                    let sid = parse_valid_id(out.get("sessionId"))?;
+                    if existing_contains_id(existing, sid) {
+                        return None;
+                    }
+                    let automation_run_id = match out.get("automationRunId") {
+                        None => None,
+                        Some(v) => match parse_nullable_id(v)? {
+                            None => None,
+                            Some(id) => {
+                                if existing_contains_id(existing, id) {
+                                    return None;
+                                }
+                                Some(id.to_owned())
+                            }
+                        },
+                    };
+                    Some(StartedOutcome {
+                        session_id: sid.to_owned(),
+                        automation_run_id,
+                    })
+                }
+                Some(_) => return None,
+            };
+            Some(ResolvedConflictPair::Force {
+                reason: reason.to_owned(),
+                started,
+            })
+        }
         _ => None,
     }
 }
 
-fn is_valid_wrapped_outcome(resolution_kind: &str, value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(obj)) => {
-            let status = obj.get("status").and_then(Value::as_str);
-            match (resolution_kind, status) {
-                ("skip", Some("skipped")) => true,
-                ("force", Some("started")) => {
-                    obj.get("sessionId")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_valid_id)
-                        && match obj.get("automationRunId") {
-                            None | Some(Value::Null) => true,
-                            Some(Value::String(id)) => is_valid_id(id),
-                            Some(_) => false,
-                        }
-                }
-                ("join", Some("joined")) => obj
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_valid_id),
-                ("wait", Some("queued")) => {
-                    obj.get("sessionId")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_valid_id)
-                        && obj
-                            .get("behind")
-                            .and_then(Value::as_array)
-                            .is_some_and(|arr| {
-                                arr.iter()
-                                    .all(|item| item.as_str().is_some_and(is_valid_id))
-                            })
-                }
-                _ => false,
-            }
+fn parse_conflict_resolution_state(
+    status: &str,
+    resolution: Option<&Value>,
+    outcome: Option<&Value>,
+    existing: &[Value],
+    allow_legacy_skip_string: bool,
+) -> Option<ConflictResolutionState> {
+    let no_pair = resolution.is_none_or(Value::is_null) && outcome.is_none_or(Value::is_null);
+    match status {
+        "open" => no_pair.then_some(ConflictResolutionState::Open),
+        "dismissed" => no_pair.then_some(ConflictResolutionState::Dismissed),
+        "resolved" => {
+            let pair =
+                parse_resolved_pair(resolution, outcome, existing, allow_legacy_skip_string)?;
+            Some(ConflictResolutionState::Resolved(pair))
         }
-        Some(_) => false,
+        _ => None,
     }
 }
 
@@ -372,19 +574,14 @@ fn validate_wrapped_conflict(
     if !is_valid_wrapped_start(obj.get("start"), row_project_id, work_key, force_allowed) {
         return false;
     }
-    match status {
-        "open" | "dismissed" => {
-            obj.get("resolution").is_none_or(Value::is_null)
-                && obj.get("outcome").is_none_or(Value::is_null)
-        }
-        "resolved" => {
-            let Some(resolution_kind) = valid_wrapped_resolution_kind(obj.get("resolution")) else {
-                return false;
-            };
-            is_valid_wrapped_outcome(resolution_kind, obj.get("outcome"))
-        }
-        _ => false,
-    }
+    parse_conflict_resolution_state(
+        status,
+        obj.get("resolution"),
+        obj.get("outcome"),
+        existing,
+        false,
+    )
+    .is_some()
 }
 
 fn sanitize_summary_text(value: &str) -> String {
@@ -460,84 +657,6 @@ fn sanitize_legacy_work_summary(item: &Value) -> Option<Value> {
     }))
 }
 
-fn sanitize_legacy_resolution(value: Option<&Value>) -> Option<Value> {
-    match value {
-        None | Some(Value::Null) => Some(Value::Null),
-        Some(Value::String(s)) if s == "skip" => Some(json!({ "resolution": "skip" })),
-        Some(Value::Object(obj)) => match obj.get("resolution")?.as_str()? {
-            "skip" => Some(json!({ "resolution": "skip" })),
-            "wait" => match obj.get("behindId") {
-                None | Some(Value::Null) => Some(json!({ "resolution": "wait" })),
-                Some(Value::String(id)) if is_valid_id(id) => {
-                    Some(json!({ "resolution": "wait", "behindId": id }))
-                }
-                Some(_) => None,
-            },
-            "join" => {
-                let sid = obj.get("sessionId")?.as_str()?;
-                is_valid_id(sid).then(|| json!({ "resolution": "join", "sessionId": sid }))
-            }
-            "force" => {
-                let reason = obj.get("reason")?.as_str()?.trim();
-                (!reason.is_empty()).then(|| {
-                    json!({
-                        "resolution": "force",
-                        "reason": sanitize_summary_text(reason),
-                    })
-                })
-            }
-            _ => None,
-        },
-        Some(_) => None,
-    }
-}
-
-fn sanitize_legacy_outcome(resolution: &Value, value: Option<&Value>) -> Option<Value> {
-    if resolution.get("resolution").and_then(Value::as_str) == Some("skip") {
-        return match value {
-            None | Some(Value::Null) => Some(json!({ "status": "skipped" })),
-            Some(Value::Object(obj))
-                if obj.get("status").and_then(Value::as_str) == Some("skipped") =>
-            {
-                Some(json!({ "status": "skipped" }))
-            }
-            Some(_) => None,
-        };
-    }
-    match value {
-        None | Some(Value::Null) => Some(Value::Null),
-        Some(Value::Object(obj)) => match obj.get("status").and_then(Value::as_str) {
-            Some("skipped") => Some(json!({ "status": "skipped" })),
-            Some(status @ ("started" | "joined")) => {
-                let sid = obj.get("sessionId")?.as_str()?;
-                is_valid_id(sid).then(|| json!({ "status": status, "sessionId": sid }))
-            }
-            Some("queued") => {
-                let sid = obj.get("sessionId")?.as_str()?;
-                if !is_valid_id(sid) {
-                    return None;
-                }
-                let behind_raw = obj.get("behind")?.as_array()?;
-                let mut behind = Vec::with_capacity(behind_raw.len());
-                for item in behind_raw {
-                    let id = item.as_str()?;
-                    if !is_valid_id(id) {
-                        return None;
-                    }
-                    behind.push(Value::String(id.to_owned()));
-                }
-                Some(json!({
-                    "status": "queued",
-                    "sessionId": sid,
-                    "behind": behind,
-                }))
-            }
-            _ => Some(Value::Null),
-        },
-        Some(_) => Some(Value::Null),
-    }
-}
-
 fn project_legacy_conflict(
     row_id: &str,
     row_project_id: Option<&str>,
@@ -595,18 +714,14 @@ fn project_legacy_conflict(
     for item in existing_raw {
         existing.push(sanitize_legacy_work_summary(item)?);
     }
-    let (resolution, outcome) = if status == "open" {
-        if map.get("resolution").is_some_and(|v| !v.is_null())
-            || map.get("outcome").is_some_and(|v| !v.is_null())
-        {
-            return None;
-        }
-        (Value::Null, Value::Null)
-    } else {
-        let res = sanitize_legacy_resolution(map.get("resolution"))?;
-        let out = sanitize_legacy_outcome(&res, map.get("outcome"))?;
-        (res, out)
-    };
+    let (resolution, outcome) = parse_conflict_resolution_state(
+        status,
+        map.get("resolution"),
+        map.get("outcome"),
+        &existing,
+        true,
+    )?
+    .to_legacy_json();
     Some(json!({
         "id": row_id,
         "projectId": project_id,
@@ -2662,5 +2777,537 @@ mod tests {
             .skip_session_conflict("wrapped-skip-only", actor)
             .expect("skip skip-only wrapped");
         assert_eq!(skipped_only["status"], "resolved");
+    }
+
+    #[test]
+    fn typed_pair_accepts_valid_resolved_and_optional_histories_for_scoped_and_legacy() {
+        let db = open_test_db();
+        let (project_id, session_id) = seed_project_and_active_session(&db, "issue:2222");
+        let actor = "ssh_attach:typed-valid";
+        let other_actor = "ssh_attach:typed-other";
+        let ts = "2026-11-07T10:25:00.000Z";
+        let resolved_ts = "2026-11-07T10:26:00.000Z";
+
+        let make_scoped = |id: &str, status: &str, resolution: Value, outcome: Value| {
+            let mut rec =
+                valid_wrapped_record_json(actor, id, &project_id, &session_id, "issue:2222");
+            rec["conflict"]["status"] = json!(status);
+            rec["conflict"]["resolvedAt"] = json!(resolved_ts);
+            rec["conflict"]["resolution"] = resolution;
+            rec["conflict"]["outcome"] = outcome;
+            (id.to_owned(), rec.to_string())
+        };
+        let make_legacy = |id: &str, status: &str, resolution: Value, outcome: Value| {
+            let mut rec = legacy_record_json(id, &project_id, &session_id, "issue:2222");
+            rec["status"] = json!(status);
+            rec["resolvedAt"] = json!(resolved_ts);
+            rec["resolution"] = resolution;
+            rec["outcome"] = outcome;
+            (id.to_owned(), rec.to_string())
+        };
+
+        let scoped_rows = [
+            make_scoped(
+                "scoped-skip-done",
+                "resolved",
+                json!({ "resolution": "skip" }),
+                json!({ "status": "skipped" }),
+            ),
+            make_scoped(
+                "scoped-skip-opt",
+                "resolved",
+                json!({ "resolution": "skip" }),
+                Value::Null,
+            ),
+            make_scoped(
+                "scoped-force-done",
+                "resolved",
+                json!({ "resolution": "force", "reason": "urgent" }),
+                json!({
+                    "status": "started",
+                    "sessionId": "forced-s1",
+                    "automationRunId": "run-new-1"
+                }),
+            ),
+            make_scoped(
+                "scoped-force-opt",
+                "resolved",
+                json!({ "resolution": "force", "reason": "urgent" }),
+                Value::Null,
+            ),
+            make_scoped(
+                "scoped-join-done",
+                "resolved",
+                json!({ "resolution": "join", "sessionId": session_id }),
+                json!({ "status": "joined", "sessionId": session_id }),
+            ),
+            make_scoped(
+                "scoped-join-opt",
+                "resolved",
+                json!({ "resolution": "join", "sessionId": session_id }),
+                Value::Null,
+            ),
+            make_scoped(
+                "scoped-wait-target",
+                "resolved",
+                json!({ "resolution": "wait", "behindId": session_id }),
+                json!({
+                    "status": "queued",
+                    "sessionId": "queued-s1",
+                    "behind": [session_id, "other-active"]
+                }),
+            ),
+            make_scoped(
+                "scoped-wait-notarget",
+                "resolved",
+                json!({ "resolution": "wait" }),
+                json!({
+                    "status": "queued",
+                    "sessionId": "queued-s2",
+                    "behind": [session_id]
+                }),
+            ),
+            make_scoped(
+                "scoped-wait-opt",
+                "resolved",
+                json!({ "resolution": "wait" }),
+                Value::Null,
+            ),
+            make_scoped("scoped-dismissed", "dismissed", Value::Null, Value::Null),
+        ];
+
+        let legacy_rows = [
+            make_legacy("legacy-skip-str", "resolved", json!("skip"), Value::Null),
+            make_legacy(
+                "legacy-skip-done",
+                "resolved",
+                json!({ "resolution": "skip" }),
+                json!({ "status": "skipped" }),
+            ),
+            make_legacy(
+                "legacy-force-done",
+                "resolved",
+                json!({ "resolution": "force", "reason": "  hotfix\nSECRET_REASON_LINE" }),
+                json!({
+                    "status": "started",
+                    "sessionId": "legacy-forced-1",
+                    "automationRunId": "legacy-run-1"
+                }),
+            ),
+            make_legacy(
+                "legacy-join-done",
+                "resolved",
+                json!({ "resolution": "join", "sessionId": session_id }),
+                json!({ "status": "joined", "sessionId": session_id }),
+            ),
+            make_legacy(
+                "legacy-wait-done",
+                "resolved",
+                json!({ "resolution": "wait", "behindId": session_id }),
+                json!({
+                    "status": "queued",
+                    "sessionId": "legacy-queued-1",
+                    "behind": [session_id]
+                }),
+            ),
+            make_legacy(
+                "legacy-wait-opt",
+                "resolved",
+                json!({ "resolution": "wait" }),
+                Value::Null,
+            ),
+            make_legacy("legacy-dismissed", "dismissed", Value::Null, Value::Null),
+        ];
+
+        db.with_conn(|conn| {
+            for (id, raw) in scoped_rows.iter().chain(legacy_rows.iter()) {
+                conn.execute(
+                    "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, project_id, raw, ts],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed valid typed histories");
+
+        assert_eq!(
+            db.list_session_conflicts(Some(&project_id), actor, "resolved")
+                .expect("scoped resolved")
+                .len(),
+            9
+        );
+        assert_eq!(
+            db.list_session_conflicts(Some(&project_id), actor, "dismissed")
+                .expect("scoped dismissed")
+                .len(),
+            1
+        );
+        assert!(
+            db.list_session_conflicts(Some(&project_id), other_actor, "resolved")
+                .expect("other resolved")
+                .is_empty()
+        );
+        assert!(
+            db.list_session_conflicts(Some(&project_id), other_actor, "dismissed")
+                .expect("other dismissed")
+                .is_empty()
+        );
+
+        assert_eq!(
+            db.list_session_conflicts(Some(&project_id), DESKTOP_LOCAL_OWNER_ACTOR, "resolved")
+                .expect("legacy resolved")
+                .len(),
+            6
+        );
+        assert_eq!(
+            db.list_session_conflicts(Some(&project_id), DESKTOP_LOCAL_OWNER_ACTOR, "dismissed")
+                .expect("legacy dismissed")
+                .len(),
+            1
+        );
+
+        let legacy_skip = db
+            .session_conflict("legacy-skip-str", DESKTOP_LOCAL_OWNER_ACTOR)
+            .expect("legacy skip str");
+        assert_eq!(legacy_skip["resolution"], json!({ "resolution": "skip" }));
+        assert!(legacy_skip["outcome"].is_null());
+
+        let legacy_force = db
+            .session_conflict("legacy-force-done", DESKTOP_LOCAL_OWNER_ACTOR)
+            .expect("legacy force");
+        assert_eq!(
+            legacy_force["resolution"],
+            json!({ "resolution": "force", "reason": "hotfix" })
+        );
+        assert_eq!(
+            legacy_force["outcome"],
+            json!({
+                "status": "started",
+                "sessionId": "legacy-forced-1",
+                "automationRunId": "legacy-run-1"
+            })
+        );
+        assert!(legacy_force["start"].is_null());
+        let force_serialized = serde_json::to_string(&legacy_force).expect("serialize");
+        assert!(!force_serialized.contains("SECRET_REASON_LINE"));
+        assert!(!force_serialized.contains("SECRET_LEGACY_START_PROMPT"));
+
+        assert!(db.session_conflict("legacy-force-done", actor).is_err());
+        assert!(
+            db.session_conflict("legacy-force-done", "desktop_owner:other-human")
+                .is_err()
+        );
+        assert!(
+            db.session_conflict("scoped-join-done", DESKTOP_LOCAL_OWNER_ACTOR)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn typed_pair_rejects_swapped_ids_mismatched_outcomes_and_preserves_unrelated_inbox() {
+        let db = open_test_db();
+        let (project_id, session_id) = seed_project_and_active_session(&db, "issue:2222");
+        let actor = "ssh_attach:typed-bad";
+        let ts = "2026-11-07T10:25:00.000Z";
+        let resolved_ts = "2026-11-07T10:26:00.000Z";
+
+        let bad_pairs = [
+            (
+                "join-swapped-target",
+                "resolved",
+                json!({ "resolution": "join", "sessionId": session_id }),
+                json!({ "status": "joined", "sessionId": "session-other" }),
+            ),
+            (
+                "wait-wrong-behind",
+                "resolved",
+                json!({ "resolution": "wait", "behindId": session_id }),
+                json!({
+                    "status": "queued",
+                    "sessionId": "queued-1",
+                    "behind": ["session-other"]
+                }),
+            ),
+            (
+                "wait-swapped-ids",
+                "resolved",
+                json!({ "resolution": "wait", "behindId": session_id }),
+                json!({
+                    "status": "queued",
+                    "sessionId": session_id,
+                    "behind": ["queued-1"]
+                }),
+            ),
+            (
+                "wait-notarget-swapped",
+                "resolved",
+                json!({ "resolution": "wait" }),
+                json!({
+                    "status": "queued",
+                    "sessionId": session_id,
+                    "behind": ["queued-1"]
+                }),
+            ),
+            (
+                "wait-self-behind",
+                "resolved",
+                json!({ "resolution": "wait" }),
+                json!({
+                    "status": "queued",
+                    "sessionId": "queued-1",
+                    "behind": ["queued-1"]
+                }),
+            ),
+            (
+                "wait-empty-behind",
+                "resolved",
+                json!({ "resolution": "wait" }),
+                json!({
+                    "status": "queued",
+                    "sessionId": "queued-1",
+                    "behind": []
+                }),
+            ),
+            (
+                "force-reused-existing",
+                "resolved",
+                json!({ "resolution": "force", "reason": "override" }),
+                json!({ "status": "started", "sessionId": session_id }),
+            ),
+            (
+                "force-reused-run",
+                "resolved",
+                json!({ "resolution": "force", "reason": "override" }),
+                json!({
+                    "status": "started",
+                    "sessionId": "new-s1",
+                    "automationRunId": session_id
+                }),
+            ),
+            (
+                "force-bad-run-type",
+                "resolved",
+                json!({ "resolution": "force", "reason": "override" }),
+                json!({
+                    "status": "started",
+                    "sessionId": "new-s1",
+                    "automationRunId": 123
+                }),
+            ),
+            (
+                "skip-mismatched-started",
+                "resolved",
+                json!({ "resolution": "skip" }),
+                json!({ "status": "started", "sessionId": "new-s1" }),
+            ),
+            (
+                "force-mismatched-skipped",
+                "resolved",
+                json!({ "resolution": "force", "reason": "override" }),
+                json!({ "status": "skipped" }),
+            ),
+            (
+                "force-nonobj-outcome",
+                "resolved",
+                json!({ "resolution": "force", "reason": "override" }),
+                json!("garbage"),
+            ),
+            (
+                "force-unknown-outcome",
+                "resolved",
+                json!({ "resolution": "force", "reason": "override" }),
+                json!({ "status": "unknown" }),
+            ),
+            (
+                "join-mismatched-started",
+                "resolved",
+                json!({ "resolution": "join", "sessionId": session_id }),
+                json!({ "status": "started", "sessionId": "new-s1" }),
+            ),
+            (
+                "wait-mismatched-joined",
+                "resolved",
+                json!({ "resolution": "wait", "behindId": session_id }),
+                json!({ "status": "joined", "sessionId": session_id }),
+            ),
+            (
+                "resolved-null-res",
+                "resolved",
+                Value::Null,
+                json!({ "status": "skipped" }),
+            ),
+            (
+                "dismissed-with-res",
+                "dismissed",
+                json!({ "resolution": "skip" }),
+                Value::Null,
+            ),
+            (
+                "dismissed-with-out",
+                "dismissed",
+                Value::Null,
+                json!({ "status": "skipped" }),
+            ),
+        ];
+
+        let mut cases: Vec<(String, &str, String)> = Vec::new();
+        for (suffix, status, resolution, outcome) in &bad_pairs {
+            let scoped_id = format!("scoped-bad-{suffix}");
+            let mut scoped = valid_wrapped_record_json(
+                actor,
+                &scoped_id,
+                &project_id,
+                &session_id,
+                "issue:2222",
+            );
+            scoped["conflict"]["status"] = json!(status);
+            scoped["conflict"]["resolvedAt"] = json!(resolved_ts);
+            scoped["conflict"]["resolution"] = resolution.clone();
+            scoped["conflict"]["outcome"] = outcome.clone();
+            cases.push((scoped_id, actor, scoped.to_string()));
+
+            let lid = format!("legacy-bad-{suffix}");
+            let mut legacy = legacy_record_json(&lid, &project_id, &session_id, "issue:2222");
+            legacy["status"] = json!(status);
+            legacy["resolvedAt"] = json!(resolved_ts);
+            legacy["resolution"] = resolution.clone();
+            legacy["outcome"] = outcome.clone();
+            cases.push((lid, DESKTOP_LOCAL_OWNER_ACTOR, legacy.to_string()));
+        }
+
+        let mut scoped_bare_skip = valid_wrapped_record_json(
+            actor,
+            "scoped-bad-bare-skip",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        scoped_bare_skip["conflict"]["status"] = json!("resolved");
+        scoped_bare_skip["conflict"]["resolvedAt"] = json!(resolved_ts);
+        scoped_bare_skip["conflict"]["resolution"] = json!("skip");
+        let bare_skip_raw = scoped_bare_skip.to_string();
+        cases.push(("scoped-bad-bare-skip".to_owned(), actor, bare_skip_raw));
+
+        let mut legacy_bare_skip_bad = legacy_record_json(
+            "legacy-bad-bare-skip-out",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        legacy_bare_skip_bad["status"] = json!("resolved");
+        legacy_bare_skip_bad["resolvedAt"] = json!(resolved_ts);
+        legacy_bare_skip_bad["resolution"] = json!("skip");
+        legacy_bare_skip_bad["outcome"] = json!({ "status": "started", "sessionId": "new-s1" });
+        cases.push((
+            "legacy-bad-bare-skip-out".to_owned(),
+            DESKTOP_LOCAL_OWNER_ACTOR,
+            legacy_bare_skip_bad.to_string(),
+        ));
+
+        db.with_conn(|conn| {
+            for (id, _, raw) in &cases {
+                conn.execute(
+                    "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, project_id, raw, ts],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed bad typed pair rows");
+
+        for (idx, (id, _, _)) in cases.iter().enumerate() {
+            let inbox_kind = if idx.is_multiple_of(2) {
+                "approval"
+            } else {
+                "conflict"
+            };
+            seed_inbox_item(&db, id, inbox_kind, &project_id, ts);
+        }
+
+        for check_actor in [actor, DESKTOP_LOCAL_OWNER_ACTOR] {
+            for status in ["open", "resolved", "dismissed"] {
+                assert!(
+                    db.list_session_conflicts(Some(&project_id), check_actor, status)
+                        .expect("list")
+                        .is_empty(),
+                    "actor={check_actor} status={status}"
+                );
+            }
+        }
+
+        let start = json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": "/tmp/conflict-proj",
+            "workKey": "issue:2222"
+        });
+        for (id, row_actor, raw_before) in &cases {
+            assert!(
+                matches!(
+                    db.session_conflict(id, row_actor),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "get id={id}"
+            );
+            assert!(
+                matches!(
+                    db.skip_session_conflict(id, row_actor),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "skip id={id}"
+            );
+            let force = Force {
+                id: id.clone(),
+                actor: (*row_actor).to_owned(),
+                reason: "bypass malformed typed pair".to_owned(),
+                start: start.clone(),
+            };
+            assert!(
+                matches!(
+                    db.create_checked_session(
+                        &start,
+                        UsageInitiatorKind::Unknown,
+                        &start,
+                        Some(row_actor),
+                        Some(&force),
+                        false,
+                    ),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "force id={id}"
+            );
+            let raw_after: String = db
+                .with_conn(|conn| {
+                    conn.query_row("SELECT record FROM conflicts WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .map_err(DbError::from)
+                })
+                .expect("read raw");
+            assert_eq!(raw_after, *raw_before, "mutated id={id}");
+            assert_eq!(
+                inbox_row_state(&db, id),
+                ("open".to_owned(), None, ts.to_owned()),
+                "inbox mutated id={id}"
+            );
+        }
+
+        assert_eq!(conflict_resolved_event_count(&db), 0);
+        assert_eq!(
+            db.list_sessions(Some(&project_id), None, None, true)
+                .expect("sessions")
+                .len(),
+            1
+        );
     }
 }
