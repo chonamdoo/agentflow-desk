@@ -480,6 +480,7 @@ impl ProjectWorkerHandle {
 
 pub struct FactorySupervisor {
     evidence_root: Option<PathBuf>,
+    history_root: Option<PathBuf>,
     db: Arc<DeskDb>,
     data_dir: PathBuf,
     host_mode: HostModeHandle,
@@ -515,6 +516,7 @@ impl FactorySupervisor {
             config,
             evidence_root: std::env::var_os(af_review_gate::readiness::DIRECTORY_ENV)
                 .map(PathBuf::from),
+            history_root: None,
             attach_supervisor: Mutex::new(None),
             global_kill_switch: AtomicBool::new(false),
             viewer_login_cache: Mutex::new(None),
@@ -2814,6 +2816,10 @@ impl FactorySupervisor {
                             pr: pr_number,
                             base: pr_snap.base.clone(),
                             now: ctx.now,
+                            history_dir: super::signed_readiness::resolve_project_history_dir(
+                                ctx.project_id,
+                                self.history_root.as_deref(),
+                            ),
                         }),
                     )
                     .await
@@ -2865,11 +2871,15 @@ impl FactorySupervisor {
         ctx: &mut PassWorkCtx<'_>,
         row: &mut FactoryItemStateRow,
     ) -> Result<Option<PassReport>, String> {
-        let StageData::Ready { pr, head_sha, .. } = &row.state.data else {
+        let StageData::Ready {
+            run, pr, head_sha, ..
+        } = &row.state.data
+        else {
             return Ok(None);
         };
         let pr_number = pr.number;
         let current_head = head_sha.clone();
+        let run_id = run.clone();
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(Some(report));
         }
@@ -2881,6 +2891,66 @@ impl FactorySupervisor {
                 .await?
         {
             ctx.progress.head_moves = ctx.progress.head_moves.saturating_add(1);
+            return Ok(None);
+        }
+
+        let Some(pr_snap) = ctx.observed_prs.get(&pr_number) else {
+            return Ok(None);
+        };
+        if pr_snap.state != PrState::Open {
+            return Ok(None);
+        }
+        let scoped = self
+            .data_dir
+            .join("verified-projects")
+            .join(af_review_gate::sha256_hex(ctx.project_id.as_bytes()));
+        let enabled = !matches!(
+            scoped.symlink_metadata(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if enabled {
+            let check = match af_review_gate::readiness::Target::new(
+                ctx.project_id,
+                &run_id,
+                &current_head,
+            ) {
+                Ok(target) if pr_snap.head_sha == current_head => {
+                    Self::check_readiness(
+                        scoped,
+                        ctx.project_ref.repo_path.clone(),
+                        target,
+                        Some(super::signed_readiness::Observation {
+                            repo: match ctx.gh_repo {
+                                GhRepoState::Ready(repo) => repo.to_string(),
+                                _ => String::new(),
+                            },
+                            pr: pr_number,
+                            base: pr_snap.base.clone(),
+                            now: ctx.now,
+                            history_dir: super::signed_readiness::resolve_project_history_dir(
+                                ctx.project_id,
+                                self.history_root.as_deref(),
+                            ),
+                        }),
+                    )
+                    .await
+                }
+                _ => Err("invalid_target"),
+            };
+            if let Err(reason) = check {
+                record_error(
+                    ctx.last_error,
+                    format!("factory_readiness: PR {pr_number} {reason}"),
+                );
+                self.apply_row_event(
+                    ctx,
+                    row,
+                    ItemEvent::Rereview {
+                        board_check: af_factory_core::BoardRunCheck::Unchecked,
+                    },
+                )
+                .await?;
+            }
         }
         Ok(None)
     }
@@ -6842,6 +6912,459 @@ mod tests {
     async fn evidence_for_current_run_required_on_green_and_after_grace() {
         exercise_ready_transition(true, false).await;
         exercise_ready_transition(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn signed_readiness_blocks_incomplete_exhausted_stale_and_allows_current() {
+        exercise_signed_ready_transition(false).await;
+        exercise_signed_ready_transition(true).await;
+    }
+
+    async fn exercise_signed_ready_transition(green: bool) {
+        use super::super::signed_readiness::test_support::{
+            ProofSpec, TestSigner, failed_attempt, make_private_dir, make_v2_round, ok_attempt,
+            write_policy_and_proof, write_v2_history_and_checkpoint,
+        };
+        use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, TrustKind};
+
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "signed-readiness-gate",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sup_db = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            shutdown_rx,
+        );
+        let manual_dir = h.root.join("manual-evidence");
+        make_private_dir(&manual_dir);
+        let history_root = h.root.join("history-root");
+        make_private_dir(&history_root);
+        let project_hash = af_review_gate::sha256_hex(h.project_id.as_bytes());
+        let signed_dir = h.data_dir.join("verified-projects").join(&project_hash);
+        let history_dir = history_root.join(&project_hash);
+        make_private_dir(&signed_dir);
+        make_private_dir(&history_dir);
+        Arc::get_mut(&mut sup_db).unwrap().evidence_root = Some(manual_dir.clone());
+        Arc::get_mut(&mut sup_db).unwrap().history_root = Some(history_root);
+
+        let sha_head = "a".repeat(40);
+        let sha_base = "f".repeat(40);
+        let manifest_sha = "b".repeat(64);
+        let issue_snap = sample_issue(701, "maintainer", "Signed #701", base_ts);
+        let pr = PrRef {
+            number: 701,
+            url: "https://github.com/acme/demo/pull/701".to_string(),
+            head_sha: sha_head.clone(),
+        };
+        let report = GateReport {
+            passed: true,
+            head_sha: sha_head.clone(),
+            reviewable_lines: 2,
+            reviewable_files: 1,
+            protected_paths: vec![],
+            diff_integrity: DiffIntegrity::Complete,
+            failure_reason: None,
+            comment_policy_violations: 0,
+            comment_policy_summary: Vec::new(),
+        };
+        let item = ItemState {
+            id: "signed-701".to_string(),
+            issue: issue_snap.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-701".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            spec_approval: None,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                run: "run-701".to_string(),
+                done_sha: sha_head.clone(),
+                pr: Some(pr),
+                gates: Some(report),
+                ci_wait_since: Some(base_ts),
+            },
+        };
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-701".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .unwrap();
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), sha_base.clone())),
+                number: 701,
+                url: "https://github.com/acme/demo/pull/701".to_string(),
+                state: PrState::Open,
+                head_sha: sha_head.clone(),
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: if green {
+                    CiSnapshot {
+                        checks: vec![CiCheckRun {
+                            name: "unit".into(),
+                            conclusion: CiCheckConclusion::Success,
+                        }],
+                    }
+                } else {
+                    CiSnapshot::default()
+                },
+            },
+        );
+        let grace_secs =
+            i64::try_from(FactoryLimits::default().ci_grace_seconds).expect("ci_grace_seconds");
+        h.clock.advance(grace_secs + 5);
+
+        let target =
+            af_review_gate::readiness::Target::new(&h.project_id, "run-701", &sha_head).unwrap();
+        let manual_manifest = af_review_gate::manifest::build_manifest(
+            &af_review_gate::manifest::ManifestBuildInput {
+                base_sha: &sha_base,
+                range_base_sha: &sha_base,
+                head_sha: &sha_head,
+                round: 1,
+                diff_text: "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-old\n+new\n",
+                expected_paths: None,
+                diff_truncated: false,
+                policy: &Default::default(),
+                policy_sha256: None,
+            },
+        );
+        let review = |id: &str| {
+            serde_json::json!({"reviewer":{"provider":id,"model":id,"session":id},"head_sha":sha_head,"manifest_sha256":manual_manifest.canonical_sha256(),"round":1,"verdict":"approve","coverage":[{"path":"x.rs","state":{"status":"reviewed"}}]}).to_string()
+        };
+        let manual_receipt = af_review_gate::readiness::review_pair(
+            &manual_manifest,
+            [&review("alpha"), &review("beta")],
+        )
+        .unwrap()
+        .receipt(
+            af_review_gate::readiness::Target::new(&h.project_id, "run-701", &sha_head).unwrap(),
+            1,
+            b"execution",
+        )
+        .unwrap();
+        fs::write(target.path(&manual_dir), manual_receipt).unwrap();
+
+        let signer = TestSigner::generate();
+        let now = h.clock.now();
+        let repo_slug = format!("{}/{}", h.repo_ref.owner, h.repo_ref.name);
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &signed_dir,
+            &history_dir,
+            ProofSpec {
+                repo: &repo_slug,
+                branch: "main",
+                pr: 701,
+                base: &sha_base,
+                project: &h.project_id,
+                run: "run-701",
+                head: &sha_head,
+                issued: now - 10,
+                round: 1,
+                manifest: &manifest_sha,
+            },
+        );
+
+        let incomplete = make_v2_round(
+            1,
+            &sha_head,
+            &sha_base,
+            &manifest_sha,
+            "incomplete",
+            None,
+            None,
+            vec![ok_attempt(
+                1,
+                "s1",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "approve",
+            )],
+            vec![failed_attempt(
+                1,
+                "s2",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "timeout",
+            )],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &signed_dir,
+            &history_dir,
+            &h.project_id,
+            &repo_slug,
+            "main",
+            701,
+            2,
+            vec![incomplete],
+            true,
+        );
+        let mut exhausted = make_v2_round(
+            1,
+            &sha_head,
+            &sha_base,
+            &manifest_sha,
+            "infra_human_review_required",
+            None,
+            None,
+            vec![ok_attempt(
+                1,
+                "s1",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "approve",
+            )],
+            vec![
+                failed_attempt(1, "s2", &sha_head, &sha_base, &manifest_sha, "timeout"),
+                failed_attempt(2, "s3", &sha_head, &sha_base, &manifest_sha, "nonzero_exit"),
+            ],
+        );
+        exhausted["infraHold"] =
+            serde_json::json!({"slot": 1, "attempt": 2, "reason": "nonzero_exit"});
+        let stale = make_v2_round(
+            1,
+            &sha_head,
+            &sha_base,
+            &"9".repeat(64),
+            "passed",
+            Some(&sha_base),
+            Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): &rid })),
+            vec![ok_attempt(
+                1,
+                "s1",
+                &sha_head,
+                &sha_base,
+                &"9".repeat(64),
+                "approve",
+            )],
+            vec![ok_attempt(
+                1,
+                "s2",
+                &sha_head,
+                &sha_base,
+                &"9".repeat(64),
+                "approve",
+            )],
+        );
+
+        let repo_dir = PathBuf::from(h.db.get_project(&h.project_id).unwrap().path);
+        for (rev, round, expected_err) in [
+            (
+                3,
+                make_v2_round(
+                    1,
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "incomplete",
+                    None,
+                    None,
+                    vec![ok_attempt(
+                        1,
+                        "s1",
+                        &sha_head,
+                        &sha_base,
+                        &manifest_sha,
+                        "approve",
+                    )],
+                    vec![failed_attempt(
+                        1,
+                        "s2",
+                        &sha_head,
+                        &sha_base,
+                        &manifest_sha,
+                        "timeout",
+                    )],
+                ),
+                "incomplete_round",
+            ),
+            (4, exhausted, "infra_human_review_required"),
+            (5, stale, "stale_history_authorization"),
+        ] {
+            write_v2_history_and_checkpoint(
+                &signer,
+                &signed_dir,
+                &history_dir,
+                &h.project_id,
+                &repo_slug,
+                "main",
+                701,
+                rev,
+                vec![round],
+                true,
+            );
+            let obs = super::super::signed_readiness::Observation {
+                repo: repo_slug.clone(),
+                pr: 701,
+                base: Some(("main".to_string(), sha_base.clone())),
+                now: h.clock.now(),
+                history_dir: Some(history_dir.clone()),
+            };
+            assert_eq!(
+                obs.check(&signed_dir, &repo_dir, &target),
+                Err(expected_err)
+            );
+            let blocked = sup_db
+                .run_pass(&h.project_id, PassTrigger::Tick)
+                .await
+                .unwrap();
+            assert_eq!(blocked.ready_items, 0);
+            assert_eq!(
+                h.db.get_factory_item_state(&h.project_id, "signed-701")
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    .stage(),
+                ItemStage::Verifying
+            );
+            assert_eq!(
+                h.db.get_open_factory_inbox_kind(&h.project_id, "signed-701")
+                    .unwrap(),
+                None
+            );
+        }
+
+        let current = make_v2_round(
+            1,
+            &sha_head,
+            &sha_base,
+            &manifest_sha,
+            "passed",
+            Some(&sha_base),
+            Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): rid })),
+            vec![ok_attempt(
+                1,
+                "s1",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "approve",
+            )],
+            vec![ok_attempt(
+                1,
+                "s2",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "approve",
+            )],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &signed_dir,
+            &history_dir,
+            &h.project_id,
+            &repo_slug,
+            "main",
+            701,
+            6,
+            vec![current],
+            true,
+        );
+        let ready = sup_db
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(ready.ready_items, 1);
+        assert_eq!(
+            h.db.get_factory_item_state(&h.project_id, "signed-701")
+                .unwrap()
+                .unwrap()
+                .state
+                .stage(),
+            ItemStage::Ready
+        );
+        assert_eq!(
+            h.db.get_open_factory_inbox_kind(&h.project_id, "signed-701")
+                .unwrap(),
+            Some(InboxKind::ReadyToMerge)
+        );
+        let revoked = make_v2_round(
+            1,
+            &sha_head,
+            &sha_base,
+            &manifest_sha,
+            "verification_failed",
+            None,
+            None,
+            vec![ok_attempt(
+                1,
+                "s1",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "approve",
+            )],
+            vec![ok_attempt(
+                1,
+                "s2",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "approve",
+            )],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &signed_dir,
+            &history_dir,
+            &h.project_id,
+            &repo_slug,
+            "main",
+            701,
+            7,
+            vec![revoked],
+            true,
+        );
+        let reverted = sup_db
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(reverted.ready_items, 0);
+        assert_eq!(
+            h.db.get_factory_item_state(&h.project_id, "signed-701")
+                .unwrap()
+                .unwrap()
+                .state
+                .stage(),
+            ItemStage::Verifying
+        );
+        assert_eq!(
+            h.db.get_open_factory_inbox_kind(&h.project_id, "signed-701")
+                .unwrap(),
+            None
+        );
     }
 
     async fn exercise_ready_transition(enforce: bool, green: bool) {
