@@ -136,6 +136,7 @@ function makeClientWithQa(
   return {
     ...base,
     qa: {
+      ...base.qa,
       listNodes: vi.fn(async () => structuredClone(makeNodeListResponse(nodes))),
       listRequests: vi.fn(async () => ({ requests: structuredClone(current) })),
       getRequest: vi.fn(async (id: string) => {

@@ -27,6 +27,7 @@ import { CustomModelSettings } from "./custom-models";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
 import { ModelVisibilitySettings } from "./model-visibility";
 import { ProviderAccountsSettings, type ProviderSettingsTab } from "./provider-accounts";
+import { ProviderDiagnosticsSection } from "./provider-diagnostics";
 import { ProviderHistorySettings } from "./provider-history";
 import { ResponseStyleSettingsSection } from "./response-style";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
@@ -476,6 +477,7 @@ export function ProviderSettings({
       <HttpEndpointHostsSettings />
       <ProviderSecretKeysSettings />
       <ProviderHistorySettings />
+      <ProviderDiagnosticsSection />
     </>
   );
 }

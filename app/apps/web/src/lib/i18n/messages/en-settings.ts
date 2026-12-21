@@ -606,4 +606,33 @@ export const enSettings = {
     "You have {count} completed drafts in the last {days} days. Save your writing style?",
   "settings.personalSuggestions.feedbackFailed": "Couldn't save your choice",
   "settings.personalSuggestions.optInFailed": "Couldn't enable suggestions",
+  "settings.diagnostics.activeEnv": "Active environment",
+  "settings.diagnostics.activeEnvDesc":
+    "Checks whether the selected provider resolves an isolated account environment without showing raw paths or secret values.",
+  "settings.diagnostics.contracts": "Provider capabilities",
+  "settings.diagnostics.contractsDesc":
+    "Server-enforced capability contracts and skill delivery transport for each provider.",
+  "settings.diagnostics.runners": "Runner status",
+  "settings.diagnostics.runnersDesc":
+    "Registered runner records from /runner/status alongside the live runner connection.",
+  "settings.diagnostics.wsCheck": "Test realtime connection",
+  "settings.diagnostics.wsCheckDesc":
+    "Verifies one-time WebSocket ticket issuance and handshake without changing the local owner session.",
+  "settings.diagnostics.wsRun": "Run check",
+  "settings.diagnostics.wsRunning": "Checking…",
+  "settings.diagnostics.wsPass": "Ticket handshake succeeded ({latencyMs}ms · TTL {ttl}s)",
+  "settings.diagnostics.wsAuthCookie": "Session cookie (local owner / desktop attach preserved)",
+  "settings.diagnostics.wsAuthTicket": "One-time WebSocket ticket (remote session)",
+  "settings.diagnostics.redacted": "Sensitive values are hidden",
+  "settings.diagnostics.refresh": "Refresh",
+  "settings.diagnostics.loading": "Loading diagnostics…",
+  "settings.diagnostics.error": "Could not load diagnostics",
+  "settings.diagnostics.emptyRunners": "No registered runners reported.",
+  "settings.diagnostics.accountMatched": "Account matched",
+  "settings.diagnostics.isolatedHome": "Isolated home configured",
+  "settings.diagnostics.envEntries": "Environment entries",
+  "settings.diagnostics.legacyFallback": "Legacy fallback",
+  "settings.diagnostics.yes": "Yes",
+  "settings.diagnostics.no": "No",
+  "settings.diagnostics.defaultTransport": "Default skill transport",
 } as const;

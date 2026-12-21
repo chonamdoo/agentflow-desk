@@ -1073,6 +1073,7 @@ export function ProjectPage({
                   prs={afProject?.prs}
                   disconnected={disconnected}
                   readOnly={readOnly}
+                  sessionScope={disconnected || readOnly ? "unauthorized" : "local_owner"}
                   retrying={detailRetrying}
                   retryError={detailRetryError}
                   onRetry={() => void handleRetryDetail()}

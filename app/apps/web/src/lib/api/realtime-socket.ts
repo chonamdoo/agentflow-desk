@@ -1,6 +1,6 @@
 import { type UiClientMessage, UiServerMessage } from "@codeden/contracts";
 import { dispatchSwarmBatchFrame, parseSwarmBatchFrame } from "@/lib/swarm-batch-events";
-import { normalizeConnectionId } from "./http";
+import { ApiRequestError, normalizeConnectionId } from "./http";
 
 export type ConnectionState = "connecting" | "open" | "closed";
 
@@ -30,6 +30,8 @@ function normalizeServerMessage(raw: unknown): unknown {
 export interface RealtimeSocketOptions {
   readonly onAuthRevoked?: (reason: string) => void;
   readonly checkRevoked?: () => Promise<boolean>;
+  readonly resolveUrl?: (signal: AbortSignal) => Promise<string>;
+  readonly createSocket?: (url: string) => WebSocket;
 }
 
 interface Subscription {
@@ -47,6 +49,8 @@ export class RealtimeSocket {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private onlineCleanup: (() => void) | undefined;
   private checkingRevoked = false;
+  private connectGen = 0;
+  private resolveAbort: AbortController | undefined;
 
   constructor(
     private readonly url: string,
@@ -88,25 +92,71 @@ export class RealtimeSocket {
   }
 
   private ensureOpen(): void {
-    if (this.ws || this.timer) return;
+    if (this.ws || this.timer || this.resolveAbort) return;
     this.connect();
   }
 
   private connect(): void {
     this.timer = undefined;
     this.connectionId = null;
+    this.resolveAbort?.abort();
+    this.resolveAbort = undefined;
+    const gen = ++this.connectGen;
     this.setState("connecting");
-    const ws = new WebSocket(this.url);
+    if (this.options.resolveUrl) {
+      const controller = new AbortController();
+      this.resolveAbort = controller;
+      void this.options
+        .resolveUrl(controller.signal)
+        .then((resolvedUrl) => {
+          if (this.resolveAbort === controller) {
+            this.resolveAbort = undefined;
+          }
+          if (gen !== this.connectGen || !this.subscription || controller.signal.aborted) {
+            return;
+          }
+          this.openSocket(resolvedUrl, gen);
+        })
+        .catch((err: unknown) => {
+          if (this.resolveAbort === controller) {
+            this.resolveAbort = undefined;
+          }
+          if (gen !== this.connectGen || !this.subscription || controller.signal.aborted) {
+            return;
+          }
+          this.setState("closed");
+          if (err instanceof ApiRequestError && (err.status === 401 || err.status === 403)) {
+            this.options.onAuthRevoked?.(err.code || "unauthorized");
+            return;
+          }
+          void this.stopIfRevoked();
+          this.timer = setTimeout(() => this.connect(), this.delay);
+          this.delay = Math.min(this.delay * 2, 10_000);
+        });
+      return;
+    }
+    this.openSocket(this.url, gen);
+  }
+
+  private openSocket(targetUrl: string, gen: number): void {
+    if (gen !== this.connectGen || !this.subscription) return;
+    const ws = this.options.createSocket
+      ? this.options.createSocket(targetUrl)
+      : new WebSocket(targetUrl);
     this.ws = ws;
     let opened = false;
     ws.onopen = () => {
+      if (this.ws !== ws || gen !== this.connectGen) return;
       opened = true;
       this.delay = 500;
       this.sendSubscribe();
     };
-    ws.onmessage = (event) => this.onMessage(event.data);
+    ws.onmessage = (event) => {
+      if (this.ws !== ws || gen !== this.connectGen) return;
+      this.onMessage(event.data);
+    };
     ws.onclose = (event) => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || gen !== this.connectGen) return;
       this.ws = undefined;
       this.connectionId = null;
       this.setState("closed");
@@ -186,7 +236,7 @@ export class RealtimeSocket {
   private ensureOnlineListener(): void {
     if (this.onlineCleanup || typeof window === "undefined") return;
     const onOnline = () => {
-      if (!this.subscription || this.ws || !this.timer) return;
+      if (!this.subscription || this.ws || this.resolveAbort || !this.timer) return;
       clearTimeout(this.timer);
       this.timer = undefined;
       this.delay = 500;
@@ -206,6 +256,9 @@ export class RealtimeSocket {
   }
 
   private disconnect(): void {
+    this.connectGen += 1;
+    this.resolveAbort?.abort();
+    this.resolveAbort = undefined;
     const ws = this.ws;
     this.ws = undefined;
     this.connectionId = null;
