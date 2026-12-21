@@ -574,13 +574,14 @@ export function useStartDraft(
         setRecallBlocked({ reason: recallBlock, options: submitted.options });
         throw new Error(getRecallCopy(language).reasons[recallBlock]);
       }
+      const linkedMaterial = submitted.options.materialRef ?? null;
       request = buildStartRequest(
         projectId,
         draftInput(submitted.draft),
         resolved,
         record.request.workKey,
         verifiedIssue,
-        null,
+        linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
       );
     }
