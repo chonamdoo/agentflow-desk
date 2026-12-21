@@ -105,24 +105,27 @@ async function requestWithQaNodeTimeout<T>(
   querySignal: AbortSignal,
   request: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
+  const abortReason = () => querySignal.reason ?? new DOMException("Aborted", "AbortError");
+  if (querySignal.aborted) throw abortReason();
   const controller = new AbortController();
-  const abortRequest = () => controller.abort();
+  let abortRequest = () => {};
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_resolve, reject) => {
+  const interruption = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       const timeoutError = new Error("QA 노드 응답이 8초 안에 오지 않았습니다");
       timeoutError.name = "TimeoutError";
       reject(timeoutError);
       controller.abort();
     }, QA_NODE_REQUEST_TIMEOUT_MS);
+    abortRequest = () => {
+      const reason = abortReason();
+      reject(reason);
+      controller.abort(reason);
+    };
   });
-  if (querySignal.aborted) {
-    controller.abort();
-  } else {
-    querySignal.addEventListener("abort", abortRequest, { once: true });
-  }
+  querySignal.addEventListener("abort", abortRequest, { once: true });
   try {
-    return await Promise.race([request(controller.signal), timeout]);
+    return await Promise.race([request(controller.signal), interruption]);
   } finally {
     clearTimeout(timer);
     querySignal.removeEventListener("abort", abortRequest);
