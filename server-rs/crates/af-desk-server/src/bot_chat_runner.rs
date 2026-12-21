@@ -4809,6 +4809,7 @@ struct SubagentPoolResolution {
     class_b_disabled: bool,
     account_auth_modes: BTreeMap<String, String>,
     account_labels: BTreeMap<String, String>,
+    account_auth_generations: BTreeMap<String, i64>,
     max_concurrency: u8,
     failover_on_limit: bool,
     primary_limited: bool,
@@ -4857,6 +4858,21 @@ impl SubagentPoolResolution {
         account_id
             .and_then(|id| self.account_auth_modes.get(id))
             .map(String::as_str)
+    }
+
+    fn resolve_failed_auth_generation(
+        &self,
+        effective_account_id: Option<&str>,
+        explicit_account_id: Option<&str>,
+        captured_auth_generation: Option<i64>,
+    ) -> Option<i64> {
+        if effective_account_id == explicit_account_id {
+            captured_auth_generation
+        } else if captured_auth_generation.is_some() {
+            effective_account_id.and_then(|id| self.account_auth_generations.get(id).copied())
+        } else {
+            None
+        }
     }
 
     fn begin_failover(
@@ -5316,6 +5332,7 @@ fn resolve_subagent_pool_on_db(
     let mut default_account_by_provider: BTreeMap<String, String> = BTreeMap::new();
     let mut account_auth_modes: BTreeMap<String, String> = BTreeMap::new();
     let mut account_labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut account_auth_generations: BTreeMap<String, i64> = BTreeMap::new();
     for acc in &accounts {
         if acc.get("enabled").and_then(Value::as_bool) != Some(true)
             || acc.get("archivedAt").is_some_and(|v| !v.is_null())
@@ -5341,6 +5358,12 @@ fn resolve_subagent_pool_on_db(
         {
             account_labels.insert(id.to_string(), label.to_string());
         }
+        let auth_gen = acc
+            .get("authGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1);
+        account_auth_generations.insert(id.to_string(), auth_gen);
         let Some(kind) = acc.get("providerKind").and_then(Value::as_str) else {
             continue;
         };
@@ -5491,6 +5514,7 @@ fn resolve_subagent_pool_on_db(
         class_b_disabled,
         account_auth_modes,
         account_labels,
+        account_auth_generations,
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
         primary_limited,
@@ -6322,12 +6346,11 @@ async fn run_pass_with_failover_and_evidence(
         first_err.resets_at.as_deref(),
         &first_err.message,
     );
-    let failed_auth_generation =
-        if effective_failed_account.as_deref() == primary_cli.account_id.as_deref() {
-            primary_cli.auth_generation
-        } else {
-            None
-        };
+    let failed_auth_generation = pool.resolve_failed_auth_generation(
+        effective_failed_account.as_deref(),
+        primary_cli.account_id.as_deref(),
+        primary_cli.auth_generation,
+    );
     set_bot_account_rate_limit(
         &runtime.db,
         &primary_cli.provider,
@@ -6738,11 +6761,11 @@ async fn run_single_subagent_task(
                 let eff = pool
                     .effective_account_id(&used_provider, used_account.as_deref())
                     .map(str::to_string);
-                let eff_auth_gen = if eff.as_deref() == used_account.as_deref() {
-                    used_auth_generation
-                } else {
-                    None
-                };
+                let eff_auth_gen = pool.resolve_failed_auth_generation(
+                    eff.as_deref(),
+                    used_account.as_deref(),
+                    used_auth_generation,
+                );
                 set_bot_account_rate_limit(
                     &runtime.db,
                     &used_provider,
@@ -9710,6 +9733,75 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 )
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn implicit_primary_bot_rate_limit_uses_pool_generation_and_rejects_stale() {
+        let dir = std::env::temp_dir().join(format!("bot-imp-gen-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        db.create_bot(&json!({
+            "botId": "imp-bot",
+            "slug": "imp-bot",
+            "agentHarness": "codex",
+            "subagentConfig": {
+                "mode": "auto",
+                "maxConcurrency": 2,
+                "failoverOnLimit": true,
+                "subAgents": []
+            }
+        }))
+        .expect("bot");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-imp",
+            "providerKind": "codex",
+            "label": "Codex Imp",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/codex-imp",
+            "enabled": true
+        }))
+        .expect("account");
+
+        let pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+            .expect("initial pool");
+        let eff = pool.effective_account_id("codex", None);
+        assert_eq!(eff, Some("acc-codex-imp"));
+        assert_eq!(
+            pool.account_auth_generations.get("acc-codex-imp").copied(),
+            Some(1)
+        );
+        assert_eq!(
+            pool.resolve_failed_auth_generation(eff, None, Some(0)),
+            Some(1)
+        );
+        assert_eq!(pool.resolve_failed_auth_generation(eff, None, None), None);
+
+        let stale_gen = pool.resolve_failed_auth_generation(eff, None, Some(0));
+        let bumped = db
+            .bump_provider_account_auth_generation("acc-codex-imp")
+            .expect("bump gen");
+        assert_eq!(bumped, 2);
+        let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        set_bot_account_rate_limit(&db, "codex", eff, stale_gen, Some(&future), true).await;
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+
+        let fresh_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+            .expect("fresh pool");
+        let fresh_gen = fresh_pool.resolve_failed_auth_generation(eff, None, Some(0));
+        assert_eq!(fresh_gen, Some(bumped));
+        set_bot_account_rate_limit(&db, "codex", eff, fresh_gen, Some(&future), true).await;
+        let limited_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+            .expect("limited pool");
+        assert!(limited_pool.primary_limited);
+
+        set_bot_account_rate_limit(&db, "codex", eff, fresh_gen, None, false).await;
+        let cleared_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+            .expect("cleared pool");
+        assert!(!cleared_pool.primary_limited);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
