@@ -38,6 +38,47 @@ function runCli(args) {
   });
 }
 
+const PREVIEW_SPEC = "../../../../../design/tokens/preview.json";
+const WEB_SHELL_SPEC = "../../../../../design/tokens/web-shell.json";
+const NAMES_SPEC = "../../../../../design/ui/agentflow/assets/profiles/names.json";
+
+const SSOT_CONSUMER_SOURCES = {
+  "apps/web/src/lib/shell-metrics.ts": [
+    `import palette from "${PREVIEW_SPEC}";`,
+    `import shellMetrics from "${WEB_SHELL_SPEC}";`,
+    "export const metrics = [palette, shellMetrics];",
+  ].join("\n"),
+  "apps/web/src/lib/bot-profiles.ts": [
+    `import names from "${NAMES_SPEC}";`,
+    "export const botProfiles = names;",
+  ].join("\n"),
+};
+
+const SSOT_DATA_FILES = {
+  "design/tokens/preview.json": '{ "light": {}, "dark": {} }\n',
+  "design/tokens/web-shell.json": '{ "glassDialog": {} }\n',
+  "design/ui/agentflow/assets/profiles/names.json": '["circle"]\n',
+};
+
+function withPrefix(prefix, files) {
+  return Object.fromEntries(
+    Object.entries(files).map(([rel, content]) => [`${prefix}${rel}`, content]),
+  );
+}
+
+function violationSummary(violations) {
+  return violations.map((v) => ({
+    ruleId: v.ruleId,
+    file: v.file,
+    line: v.line,
+    specifier: v.specifier,
+  }));
+}
+
+function serverOrRunner(file, line, specifier) {
+  return { ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_SERVER_OR_RUNNER, file, line, specifier };
+}
+
 describe("lint-electron-boundaries static AST analyzer", () => {
   it("allows clean browser renderer imports and skips legacy desktop/preload/main paths", () => {
     const root = createTempTree({
@@ -266,6 +307,150 @@ describe("lint-electron-boundaries static AST analyzer", () => {
     const cliBadRef = runCli(["--root", appDir, "--diff", "--exec=evil"]);
     expect(cliBadRef.status).toBe(2);
     expect(cliBadRef.stderr).toContain("Invalid --diff base ref");
+  });
+
+  it("#2474: permits the three canonical SSOT JSON data imports only after a real file identity check", () => {
+    const root = createTempTree({
+      ...withPrefix("app/", SSOT_CONSUMER_SOURCES),
+      ...SSOT_DATA_FILES,
+    });
+
+    const report = scanElectronBoundaries({ rootDir: join(root, "app") });
+    expect(report.ok).toBe(true);
+    expect(report.scannedFiles).toBe(2);
+    expect(report.violations).toEqual([]);
+
+    const unverified = Object.entries(SSOT_CONSUMER_SOURCES).flatMap(([rel, source]) =>
+      scanSourceForElectronBoundaries(source, rel),
+    );
+    expect(violationSummary(unverified)).toEqual([
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 1, PREVIEW_SPEC),
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 2, WEB_SHELL_SPEC),
+      serverOrRunner("apps/web/src/lib/bot-profiles.ts", 1, NAMES_SPEC),
+    ]);
+  });
+
+  it("#2474: still flags query, fragment, wrong target, extra traversal, backslash, re-export, dynamic, unsupported attribute, and server references", () => {
+    const backslashSpec = String.raw`..\..\..\..\..\design\tokens\preview.json`;
+    const negatives = [
+      `import a from "${PREVIEW_SPEC}?raw";`,
+      `import b from "${WEB_SHELL_SPEC}#frag";`,
+      'import c from "../../../../../design/tokens/other.json";',
+      'import d from "../../../../../design/tokens/preview.js";',
+      'import e from "../../../../../design/tokens/../tokens/preview.json";',
+      'import f from "./../../../../../design/tokens/preview.json";',
+      'import g from "../../lib/../../../../design/tokens/preview.json";',
+      String.raw`import h from "..\\..\\..\\..\\..\\design\\tokens\\preview.json";`,
+      'import k from "../../../server/src/config.json";',
+      'import { startServer } from "@codeden/server";',
+      `export { default as i } from "${WEB_SHELL_SPEC}";`,
+      `export const j = import("${NAMES_SPEC}");`,
+      `import l from "${PREVIEW_SPEC}" with { type: "text" };`,
+      "export const used = [a, b, c, d, e, f, g, h, k, l, startServer];",
+    ].join("\n");
+    const root = createTempTree({
+      ...withPrefix("app/", SSOT_CONSUMER_SOURCES),
+      "app/apps/web/src/lib/negatives.ts": negatives,
+      "app/apps/server/src/config.json": '{ "secret": "x" }\n',
+      ...SSOT_DATA_FILES,
+      "design/tokens/other.json": "{}\n",
+      "design/tokens/preview.js": "export default {};\n",
+    });
+
+    const report = scanElectronBoundaries({ rootDir: join(root, "app") });
+    const file = "apps/web/src/lib/negatives.ts";
+    expect(report.ok).toBe(false);
+    expect(report.scannedFiles).toBe(3);
+    expect(violationSummary(report.violations)).toEqual([
+      serverOrRunner(file, 1, `${PREVIEW_SPEC}?raw`),
+      serverOrRunner(file, 2, `${WEB_SHELL_SPEC}#frag`),
+      serverOrRunner(file, 3, "../../../../../design/tokens/other.json"),
+      serverOrRunner(file, 4, "../../../../../design/tokens/preview.js"),
+      serverOrRunner(file, 5, "../../../../../design/tokens/../tokens/preview.json"),
+      serverOrRunner(file, 6, "./../../../../../design/tokens/preview.json"),
+      serverOrRunner(file, 7, "../../lib/../../../../design/tokens/preview.json"),
+      serverOrRunner(file, 8, backslashSpec),
+      serverOrRunner(file, 9, "../../../server/src/config.json"),
+      serverOrRunner(file, 10, "@codeden/server"),
+      serverOrRunner(file, 11, WEB_SHELL_SPEC),
+      serverOrRunner(file, 12, NAMES_SPEC),
+      serverOrRunner(file, 13, PREVIEW_SPEC),
+    ]);
+  });
+
+  it("#2474: fails closed when a canonical data file is missing or is not plain JSON", () => {
+    const root = createTempTree({
+      ...withPrefix("app/", SSOT_CONSUMER_SOURCES),
+      "design/tokens/preview.json": "export default { light: {}, dark: {} };\n",
+      "design/ui/agentflow/assets/profiles/names.json":
+        SSOT_DATA_FILES["design/ui/agentflow/assets/profiles/names.json"],
+    });
+
+    const report = scanElectronBoundaries({ rootDir: join(root, "app") });
+    expect(report.ok).toBe(false);
+    expect(violationSummary(report.violations)).toEqual([
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 1, PREVIEW_SPEC),
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 2, WEB_SHELL_SPEC),
+    ]);
+  });
+
+  it("#2474: refuses canonical data paths that escape through a symlinked file or symlinked parent", () => {
+    const fileLinkRoot = createTempTree({
+      ...withPrefix("app/", SSOT_CONSUMER_SOURCES),
+      "outside/preview.json": SSOT_DATA_FILES["design/tokens/preview.json"],
+      "design/tokens/web-shell.json": SSOT_DATA_FILES["design/tokens/web-shell.json"],
+      "design/ui/agentflow/assets/profiles/names.json":
+        SSOT_DATA_FILES["design/ui/agentflow/assets/profiles/names.json"],
+    });
+    symlinkSync(
+      join(fileLinkRoot, "outside/preview.json"),
+      join(fileLinkRoot, "design/tokens/preview.json"),
+    );
+    const fileLinkReport = scanElectronBoundaries({ rootDir: join(fileLinkRoot, "app") });
+    expect(violationSummary(fileLinkReport.violations)).toEqual([
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 1, PREVIEW_SPEC),
+    ]);
+
+    const parentLinkRoot = createTempTree({
+      ...withPrefix("app/", SSOT_CONSUMER_SOURCES),
+      "outside/tokens/preview.json": SSOT_DATA_FILES["design/tokens/preview.json"],
+      "outside/tokens/web-shell.json": SSOT_DATA_FILES["design/tokens/web-shell.json"],
+      "design/ui/agentflow/assets/profiles/names.json":
+        SSOT_DATA_FILES["design/ui/agentflow/assets/profiles/names.json"],
+    });
+    symlinkSync(join(parentLinkRoot, "outside/tokens"), join(parentLinkRoot, "design/tokens"));
+    const parentLinkReport = scanElectronBoundaries({ rootDir: join(parentLinkRoot, "app") });
+    expect(violationSummary(parentLinkReport.violations)).toEqual([
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 1, PREVIEW_SPEC),
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 2, WEB_SHELL_SPEC),
+    ]);
+  });
+
+  it("#2474: resolves data files against the real --root directory, not a symlinked alias", () => {
+    const root = createTempTree({
+      ...withPrefix("real/app/", SSOT_CONSUMER_SOURCES),
+      ...withPrefix("alias/", SSOT_DATA_FILES),
+    });
+    const aliasApp = join(root, "alias/app");
+    symlinkSync(join(root, "real/app"), aliasApp);
+
+    const aliasRes = runCli(["--root", aliasApp, "--json"]);
+    expect(aliasRes.status).toBe(1);
+    expect(violationSummary(JSON.parse(aliasRes.stdout).violations)).toEqual([
+      serverOrRunner("apps/web/src/lib/bot-profiles.ts", 1, NAMES_SPEC),
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 1, PREVIEW_SPEC),
+      serverOrRunner("apps/web/src/lib/shell-metrics.ts", 2, WEB_SHELL_SPEC),
+    ]);
+
+    for (const [rel, content] of Object.entries(withPrefix("real/", SSOT_DATA_FILES))) {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), content, "utf8");
+    }
+    const realRes = runCli(["--root", aliasApp, "--json"]);
+    expect(realRes.status).toBe(0);
+    const realJson = JSON.parse(realRes.stdout);
+    expect(realJson.ok).toBe(true);
+    expect(realJson.scannedFiles).toBe(2);
   });
 
   it("audits the real repo: 0 boundary violations across apps/web/src when apps/desktop is absent", () => {
