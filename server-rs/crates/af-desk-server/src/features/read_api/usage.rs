@@ -212,16 +212,34 @@ pub async fn handle(
         let data_dir_db = data_dir.clone();
         let res = run_db(ctx.db, move |db| {
             let (mut limits, accounts) = db.usage_limits_with_accounts()?;
+            let (mut window_meta, account_generations) =
+                crate::quota_summary::load_active_window_meta_and_generations(db)?;
             if let Some(observation) =
                 crate::providers::agy_usage_probe::host_usage_for_limits(&data_dir_db, &setup)
             {
-                crate::providers::agy_usage_probe::append_host_usage(&mut limits, db, observation);
+                let obs_at = observation.observed_at.clone();
+                let appended = crate::providers::agy_usage_probe::append_host_usage(
+                    &mut limits,
+                    db,
+                    observation,
+                );
+                for window_id in appended {
+                    window_meta.insert(
+                        ("agy".to_string(), "default:agy".to_string(), window_id),
+                        crate::quota_summary::WindowScopeMeta {
+                            auth_generation: 0,
+                            observation_source:
+                                af_protocol::RateLimitObservationSource::OfficialCli,
+                            observed_at: obs_at.clone(),
+                        },
+                    );
+                }
             }
-            Ok((limits, accounts))
+            Ok((limits, accounts, window_meta, account_generations))
         })
         .await;
         return Some(match res {
-            Ok((limits, accounts)) => {
+            Ok((limits, accounts, window_meta, account_generations)) => {
                 if let Some(cache) = ctx.model_discovery {
                     cache.trigger_host_quota_probe_if_needed(
                         ctx.db,
@@ -231,8 +249,15 @@ pub async fn handle(
                         &host_providers,
                     );
                 }
-                let payload =
-                    super::usage_summary::response(limits, accounts, &data_dir, &host_providers);
+                let payload = super::usage_summary::response_with_cache(
+                    limits,
+                    accounts,
+                    &data_dir,
+                    &host_providers,
+                    ctx.usage_cache.map(std::sync::Arc::as_ref),
+                    &window_meta,
+                    &account_generations,
+                );
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, ctx),

@@ -2882,6 +2882,9 @@ struct AccountStatusContext {
     direct_ready: HashSet<String>,
     probes_map: BTreeMap<String, AccountProbeSnapshot>,
     windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>>,
+    window_meta: HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>,
+    usage_snapshots: HashMap<String, crate::account_auth_runtime::UsagePolicySnapshot>,
+    account_generations: HashMap<String, (String, i64)>,
 }
 
 impl AccountStatusContext {
@@ -2891,6 +2894,9 @@ impl AccountStatusContext {
             direct_ready: HashSet::new(),
             probes_map: read_probes_map(data_dir),
             windows_by_account: HashMap::new(),
+            window_meta: HashMap::new(),
+            usage_snapshots: HashMap::new(),
+            account_generations: HashMap::new(),
         }
     }
 }
@@ -2921,16 +2927,48 @@ async fn build_account_status_context(
     direct_ready: Option<HashSet<String>>,
 ) -> AccountStatusContext {
     let probes_map = read_probes_map(ctx.data_dir);
-    let windows = run_db(ctx.db, |db| db.usage_limits())
-        .await
-        .map(|resp| resp.windows)
-        .unwrap_or_default();
+    let (windows, window_meta, account_generations) = run_db(ctx.db, |db| {
+        let windows = db.usage_limits()?.windows;
+        let (meta, gens) = crate::quota_summary::load_active_window_meta_and_generations(db)?;
+        Ok((windows, meta, gens))
+    })
+    .await
+    .unwrap_or_default();
     let mut windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>> = HashMap::new();
     for win in windows {
         windows_by_account
             .entry(win.account_id.clone())
             .or_default()
             .push(win);
+    }
+    let mut usage_snapshots = HashMap::new();
+    for (account_id, (provider, auth_gen)) in &account_generations {
+        if let Some(snap) = crate::quota_summary::peek_usage_snapshot(
+            &ctx.state.usage_cache,
+            ctx.data_dir,
+            provider,
+            account_id,
+            *auth_gen,
+        ) {
+            usage_snapshots.insert(account_id.clone(), snap);
+        }
+    }
+    for (account_id, ws) in &windows_by_account {
+        if usage_snapshots.contains_key(account_id) {
+            continue;
+        }
+        if let Some(first) = ws.first()
+            && (account_id.starts_with("default:") || account_id.starts_with("host:"))
+            && let Some(snap) = crate::quota_summary::peek_usage_snapshot(
+                &ctx.state.usage_cache,
+                ctx.data_dir,
+                &first.provider,
+                account_id,
+                0,
+            )
+        {
+            usage_snapshots.insert(account_id.clone(), snap);
+        }
     }
     let direct_ready = match direct_ready {
         Some(ready) => ready,
@@ -2941,6 +2979,9 @@ async fn build_account_status_context(
         direct_ready,
         probes_map,
         windows_by_account,
+        window_meta,
+        usage_snapshots,
+        account_generations,
     }
 }
 
@@ -3612,67 +3653,82 @@ fn infer_account_auth_state(account: &Value, status_ctx: &AccountStatusContext) 
     "ready"
 }
 
-fn build_account_quota_snapshot(
+#[cfg(test)]
+fn build_account_quota_snapshot_at(
     windows: Option<&Vec<RateLimitWindowRecord>>,
     fallback_status: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Value {
+    let (snapshot, _) =
+        build_account_quota_snapshot_detailed(windows, None, fallback_status, None, now);
+    snapshot
+}
+
+fn build_account_quota_snapshot_detailed(
+    windows: Option<&Vec<RateLimitWindowRecord>>,
+    window_meta: Option<&HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>>,
+    fallback_status: Option<&str>,
+    auth_generation: Option<i64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Value, crate::quota_summary::DetailedQuotaSummary) {
     let Some(list) = windows.filter(|w| !w.is_empty()) else {
-        return json!({
+        let status = crate::quota_summary::normalize_fallback_status(fallback_status);
+        let empty = crate::quota_summary::DetailedQuotaSummary {
+            limiting: af_protocol::LimitingWindowSummary {
+                auth_generation,
+                ..af_protocol::LimitingWindowSummary::default()
+            },
+            status,
+            state: "unknown",
+            validity: "unavailable",
+            observed_at: None,
+            unavailable_reason: None,
+            has_active_window: false,
+            has_unmeasured_active_limit: false,
+            primary_data_source: None,
+        };
+        let snapshot = json!({
             "windows": [],
             "worstRemainingPercent": Value::Null,
             "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(None),
-            "status": fallback_status.unwrap_or("unknown"),
+            "status": empty.status,
             "resetsAt": Value::Null,
+            "limitingWindowId": Value::Null,
+            "limitingRemainingPercent": Value::Null,
+            "limitingResetsAt": Value::Null,
+            "limitingUsedPercentAt": Value::Null,
+            "earliestResetsAt": Value::Null,
+            "authGeneration": auth_generation,
         });
+        return (snapshot, empty);
     };
-    let mut worst_remaining: Option<f64> = None;
-    let mut resets_at: Option<String> = None;
-    let mut has_limited = false;
-    let mut has_restricted = false;
-    let mut has_warning = false;
-    let mut all_stale = true;
-    for w in list {
-        let is_stale = w.stale
-            || w.status.eq_ignore_ascii_case("stale")
-            || w.status.eq_ignore_ascii_case("expired");
-        if !is_stale {
-            all_stale = false;
-            if let Some(used) = w.used_percent
-                && used.is_finite()
-            {
-                let rem = (100.0 - used).clamp(0.0, 100.0);
-                worst_remaining = Some(worst_remaining.map_or(rem, |cur| cur.min(rem)));
-            }
-            if w.status.eq_ignore_ascii_case("limited") {
-                has_limited = true;
-            } else if w.status.eq_ignore_ascii_case("restricted") {
-                has_restricted = true;
-            } else if w.status.eq_ignore_ascii_case("warning") {
-                has_warning = true;
-            }
-            if resets_at.is_none() {
-                resets_at = w.resets_at.clone();
-            }
-        }
-    }
-    let status = if all_stale {
-        "stale"
-    } else if has_limited {
-        "limited"
-    } else if has_restricted {
-        "restricted"
-    } else if has_warning {
-        "warning"
-    } else {
-        "ok"
+    let summary = crate::quota_summary::summarize_windows_with_optional_meta(
+        list,
+        window_meta,
+        now,
+        auth_generation,
+        fallback_status,
+    );
+    let enriched = match window_meta {
+        Some(meta) => crate::quota_summary::enrich_windows(list.clone(), meta),
+        None => crate::quota_summary::enrich_windows(list.clone(), &HashMap::new()),
     };
-    json!({
-        "windows": list,
-        "worstRemainingPercent": worst_remaining,
-        "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(worst_remaining),
-        "status": status,
-        "resetsAt": resets_at,
-    })
+    let snapshot = json!({
+        "windows": enriched,
+        "worstRemainingPercent": summary.limiting.limiting_remaining_percent,
+        "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(
+            summary.limiting.limiting_remaining_percent
+        ),
+        "status": summary.status,
+        "resetsAt": summary.limiting.limiting_resets_at,
+        "limitingWindowId": summary.limiting.limiting_window_id,
+        "limitingRemainingPercent": summary.limiting.limiting_remaining_percent,
+        "limitingResetsAt": summary.limiting.limiting_resets_at,
+        "limitingUsedPercentAt": summary.limiting.limiting_used_percent_at,
+        "earliestResetsAt": summary.limiting.earliest_resets_at,
+        "authGeneration": summary.limiting.auth_generation,
+    });
+    (snapshot, summary)
 }
 
 fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusContext) -> Value {
@@ -3713,19 +3769,38 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
             None => (baseline_auth, None, None, now_iso(), None, None),
         };
     let host_compat = infer_account_host_compatibility(&account);
-    let quota_snapshot =
-        build_account_quota_snapshot(status_ctx.windows_by_account.get(&account_id), quota_status);
     let provider_kind = account
         .get("providerKind")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let db_auth_gen = account
-        .get("authGeneration")
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
+    let norm_provider = af_protocol::normalize_provider_key(provider_kind);
+    let db_auth_gen = status_ctx
+        .account_generations
+        .get(&account_id)
+        .filter(|(p, _)| *p == norm_provider)
+        .map(|(_, g)| *g)
+        .unwrap_or_else(|| {
+            if account_id.starts_with("default:") || account_id.starts_with("host:") {
+                0
+            } else {
+                account
+                    .get("authGeneration")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1)
+                    .max(0)
+            }
+        });
     let auth_generation = stored
         .and_then(|s| s.auth_generation)
         .map_or(db_auth_gen, |sg| db_auth_gen.max(sg));
+    let account_windows = status_ctx.windows_by_account.get(&account_id);
+    let (quota_snapshot, quota_summary) = build_account_quota_snapshot_detailed(
+        account_windows,
+        Some(&status_ctx.window_meta),
+        quota_status,
+        Some(db_auth_gen),
+        chrono::Utc::now(),
+    );
     let verification_state = stored
         .map(AccountProbeSnapshot::effective_verification_state)
         .unwrap_or_else(|| {
@@ -3766,44 +3841,78 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
             provider_kind,
             crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         );
-    let (usage_source, usage_validity, usage_unavailable_reason) =
+    let peeked_usage = status_ctx.usage_snapshots.get(&account_id);
+    let (usage_source, usage_validity, usage_unavailable_reason, usage_limiting) =
         if auth_mode != "subscription_cli" {
-            ("local_ledger", "unavailable", Some("not_supported"))
+            (
+                "local_ledger".to_string(),
+                "unavailable",
+                Some("not_supported"),
+                af_protocol::LimitingWindowSummary {
+                    auth_generation: Some(db_auth_gen),
+                    ..af_protocol::LimitingWindowSummary::default()
+                },
+            )
         } else if verification_state == "needs_login" {
-            ("unavailable", "unavailable", Some("auth_failed"))
-        } else if let Some(windows) = status_ctx.windows_by_account.get(&account_id)
-            && !windows.is_empty()
+            (
+                "unavailable".to_string(),
+                "unavailable",
+                Some("auth_failed"),
+                af_protocol::LimitingWindowSummary {
+                    auth_generation: Some(db_auth_gen),
+                    ..af_protocol::LimitingWindowSummary::default()
+                },
+            )
+        } else if account_windows.is_some_and(|w| !w.is_empty())
+            && (quota_summary.primary_data_source.is_some()
+                || quota_summary.has_active_window
+                || matches!(quota_summary.state, "expired" | "stale"))
         {
-            let has_fresh = windows.iter().any(|w| !w.stale && w.status != "expired");
-            let has_expired = windows.iter().any(|w| w.status == "expired");
-            if has_fresh {
-                ("official_cli", "fresh", None)
-            } else if has_expired {
-                ("official_cli", "expired", None)
-            } else {
-                ("official_cli", "stale", None)
-            }
+            let source = quota_summary
+                .primary_data_source
+                .map(ToString::to_string)
+                .or_else(|| {
+                    peeked_usage
+                        .filter(|s| s.data_source != "unavailable")
+                        .map(|s| s.data_source.clone())
+                })
+                .unwrap_or_else(|| "unavailable".to_string());
+            (
+                source,
+                quota_summary.validity,
+                quota_summary.unavailable_reason,
+                quota_summary.limiting.clone(),
+            )
         } else if SupportedProvider::from_id(provider_kind)
             .is_ok_and(|p| p.descriptor().quota_refresh == QuotaRefreshPolicy::ManualOnly)
         {
-            ("unavailable", "unavailable", Some("manual_only"))
+            (
+                peeked_usage
+                    .filter(|s| s.data_source != "unavailable")
+                    .map_or_else(|| "unavailable".to_string(), |s| s.data_source.clone()),
+                "unavailable",
+                Some("manual_only"),
+                af_protocol::LimitingWindowSummary {
+                    auth_generation: Some(db_auth_gen),
+                    ..af_protocol::LimitingWindowSummary::default()
+                },
+            )
         } else {
-            ("unavailable", "unavailable", Some("not_supported"))
+            (
+                peeked_usage
+                    .filter(|s| s.data_source != "unavailable")
+                    .map_or_else(|| "unavailable".to_string(), |s| s.data_source.clone()),
+                "unavailable",
+                Some("not_supported"),
+                af_protocol::LimitingWindowSummary {
+                    auth_generation: Some(db_auth_gen),
+                    ..af_protocol::LimitingWindowSummary::default()
+                },
+            )
         };
-    let usage_fetched_at = status_ctx
-        .windows_by_account
-        .get(&account_id)
-        .and_then(|ws| ws.iter().map(|w| w.observed_at.as_str()).max())
-        .map(ToString::to_string);
-    let usage_next_allowed = usage_fetched_at.as_deref().and_then(|raw| {
-        chrono::DateTime::parse_from_rfc3339(raw)
-            .ok()
-            .map(|dt| (dt + chrono::TimeDelta::seconds(min_interval_seconds as i64)).to_rfc3339())
-    });
-    let usage_resets_at = quota_snapshot
-        .get("resetsAt")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let usage_fetched_at = peeked_usage.and_then(|s| s.fetched_at.clone());
+    let usage_next_allowed = peeked_usage.and_then(|s| s.next_fetch_allowed_at.clone());
+    let usage_resets_at = usage_limiting.limiting_resets_at.clone();
     json!({
         "id": account_id,
         "account": account,
@@ -3829,6 +3938,12 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
                 "validity": usage_validity,
                 "unavailableReason": usage_unavailable_reason,
                 "minIntervalSeconds": min_interval_seconds,
+                "limitingWindowId": usage_limiting.limiting_window_id,
+                "limitingRemainingPercent": usage_limiting.limiting_remaining_percent,
+                "limitingResetsAt": usage_limiting.limiting_resets_at,
+                "limitingUsedPercentAt": usage_limiting.limiting_used_percent_at,
+                "earliestResetsAt": usage_limiting.earliest_resets_at,
+                "authGeneration": usage_limiting.auth_generation,
             },
             "cooldownUntil": Value::Null,
             "lastCheckedAt": checked_at,
@@ -4197,9 +4312,11 @@ async fn probe_account_quota(
                 .probe_account_quota(provider, ctx.data_dir, account)
                 .await;
             let fresh = observed.is_some();
-            let first_reset = observed
-                .as_ref()
-                .and_then(|v| v.iter().filter_map(|w| w.resets_at.clone()).min());
+            let first_reset = observed.as_ref().and_then(|v| {
+                crate::quota_summary::earliest_reset_iso(
+                    v.iter().filter_map(|w| w.resets_at.as_deref()),
+                )
+            });
             let windows = observed
                 .unwrap_or_default()
                 .into_iter()
@@ -4312,6 +4429,7 @@ fn build_default_legacy_probe_account(id: &str, legacy_provider: SupportedProvid
         "id": id,
         "providerKind": legacy_provider.id(),
         "label": format!("{} Default", desc.display_name),
+        "authGeneration": 0_i64,
         "authMode": "subscription_cli",
         "profileIsolation": "host_default",
         "profileDir": Value::Null,
@@ -5990,6 +6108,9 @@ exit 1
             }
         };
 
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
         let mixed = vec![
             mk_window(
                 "5h",
@@ -6007,10 +6128,14 @@ exit 1
             ),
             mk_window("7d", "ok", false, Some(25.0), Some("2026-12-10T00:00:00Z")),
         ];
-        let snap = super::build_account_quota_snapshot(Some(&mixed), None);
+        let snap = super::build_account_quota_snapshot_at(Some(&mixed), None, now);
         assert_eq!(snap["status"], "ok");
         assert_eq!(snap["worstRemainingPercent"], 75.0);
         assert_eq!(snap["resetsAt"], "2026-12-10T00:00:00Z");
+        assert_eq!(snap["limitingWindowId"], "7d");
+        assert_eq!(snap["limitingRemainingPercent"], 75.0);
+        assert_eq!(snap["limitingResetsAt"], "2026-12-10T00:00:00Z");
+        assert_eq!(snap["earliestResetsAt"], "2026-12-10T00:00:00Z");
 
         let only_expired = vec![mk_window(
             "5h",
@@ -6019,10 +6144,80 @@ exit 1
             Some(100.0),
             Some("2026-12-06T00:00:00Z"),
         )];
-        let stale_snap = super::build_account_quota_snapshot(Some(&only_expired), None);
-        assert_eq!(stale_snap["status"], "stale");
+        let stale_snap = super::build_account_quota_snapshot_at(Some(&only_expired), None, now);
+        assert_eq!(stale_snap["status"], "expired");
         assert!(stale_snap["worstRemainingPercent"].is_null());
         assert!(stale_snap["resetsAt"].is_null());
+        assert!(stale_snap["limitingWindowId"].is_null());
+        assert!(stale_snap["limitingRemainingPercent"].is_null());
+        assert!(stale_snap["limitingResetsAt"].is_null());
+        assert!(stale_snap["earliestResetsAt"].is_null());
+    }
+
+    #[test]
+    fn legacy_default_agy_probe_account_preserves_generation_zero_windows() {
+        let now = chrono::Utc::now();
+        let reset = (now + chrono::TimeDelta::hours(4)).to_rfc3339();
+        let observed = (now - chrono::TimeDelta::minutes(1)).to_rfc3339();
+        let legacy = super::build_default_legacy_probe_account(
+            "default:agy",
+            crate::providers::SupportedProvider::Agy,
+        );
+        assert_eq!(legacy["authGeneration"], 0);
+        let mut status_ctx = super::AccountStatusContext {
+            secrets_map: std::collections::BTreeMap::new(),
+            direct_ready: std::collections::HashSet::new(),
+            probes_map: std::collections::BTreeMap::new(),
+            windows_by_account: std::collections::HashMap::new(),
+            window_meta: std::collections::HashMap::new(),
+            usage_snapshots: std::collections::HashMap::new(),
+            account_generations: std::collections::HashMap::new(),
+        };
+        status_ctx.windows_by_account.insert(
+            "default:agy".to_string(),
+            vec![af_desk_db::RateLimitWindowRecord {
+                account_id: "default:agy".to_string(),
+                account_label: None,
+                provider: "agy".to_string(),
+                window_id: "weekly".to_string(),
+                label: "Weekly".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(38.0),
+                used_percent_at: Some(observed.clone()),
+                resets_at: Some(reset.clone()),
+                observed_at: observed.clone(),
+                stale: false,
+                session_id: None,
+            }],
+        );
+        status_ctx.window_meta.insert(
+            (
+                "agy".to_string(),
+                "default:agy".to_string(),
+                "weekly".to_string(),
+            ),
+            crate::quota_summary::WindowScopeMeta {
+                auth_generation: 0,
+                observation_source: af_protocol::RateLimitObservationSource::OfficialCli,
+                observed_at: observed,
+            },
+        );
+        let wrapped = super::wrap_provider_account_with_status(legacy, &status_ctx);
+        assert_eq!(wrapped["status"]["authGeneration"], 0);
+        assert_eq!(wrapped["status"]["quotaSnapshot"]["authGeneration"], 0);
+        assert_eq!(
+            wrapped["status"]["quotaSnapshot"]["limitingWindowId"],
+            "weekly"
+        );
+        assert_eq!(
+            wrapped["status"]["quotaSnapshot"]["limitingRemainingPercent"],
+            62.0
+        );
+        assert_eq!(wrapped["status"]["quotaSnapshot"]["resetsAt"], reset);
+        assert_eq!(wrapped["status"]["usage"]["authGeneration"], 0);
+        assert_eq!(wrapped["status"]["usage"]["dataSource"], "official_cli");
+        assert_eq!(wrapped["status"]["usage"]["validity"], "fresh");
+        assert_eq!(wrapped["status"]["usage"]["limitingRemainingPercent"], 62.0);
     }
 
     #[test]

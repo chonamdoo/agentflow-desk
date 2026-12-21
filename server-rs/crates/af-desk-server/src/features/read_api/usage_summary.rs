@@ -1,20 +1,28 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use af_desk_db::read::UsageAccount;
 use af_desk_db::{
     RateLimitWindowRecord, RateLimitsResponse, is_provider_disabled, read_disabled_providers,
 };
+use af_protocol::normalize_provider_key;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::account_auth_runtime::UsageQueryCache;
 use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map};
 use crate::providers::{QuotaRefreshPolicy, SupportedProvider};
+use crate::quota_summary::{
+    EnrichedRateLimitWindow, WindowScopeMeta, enrich_windows, peek_usage_snapshot,
+    summarize_windows_with_optional_meta,
+};
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Response {
-    #[serde(flatten)]
-    limits: RateLimitsResponse,
+    windows: Vec<EnrichedRateLimitWindow>,
+    warn_percent: i64,
+    billing: BTreeMap<String, String>,
     summary: Summary,
 }
 
@@ -38,13 +46,19 @@ struct Entry {
     observed_at: Option<String>,
     resets_at: Option<String>,
     window_id: Option<String>,
-    data_source: &'static str,
+    data_source: String,
     fetched_at: Option<String>,
     next_fetch_allowed_at: Option<String>,
     validity: &'static str,
     unavailable_reason: Option<&'static str>,
     manual_refresh_allowed: bool,
     min_interval_seconds: u64,
+    limiting_window_id: Option<String>,
+    limiting_remaining_percent: Option<f64>,
+    limiting_resets_at: Option<String>,
+    limiting_used_percent_at: Option<String>,
+    earliest_resets_at: Option<String>,
+    auth_generation: Option<i64>,
 }
 
 fn entry(provider: &str, id: &str, label: Option<String>, source: &'static str) -> Entry {
@@ -67,13 +81,19 @@ fn entry(provider: &str, id: &str, label: Option<String>, source: &'static str) 
         observed_at: None,
         resets_at: None,
         window_id: None,
-        data_source: "unavailable",
+        data_source: "unavailable".to_owned(),
         fetched_at: None,
         next_fetch_allowed_at: None,
         validity: "unavailable",
         unavailable_reason: Some("not_supported"),
         manual_refresh_allowed: false,
         min_interval_seconds,
+        limiting_window_id: None,
+        limiting_remaining_percent: None,
+        limiting_resets_at: None,
+        limiting_used_percent_at: None,
+        earliest_resets_at: None,
+        auth_generation: None,
     }
 }
 
@@ -82,11 +102,13 @@ fn passed(raw: &str, now: DateTime<Utc>) -> bool {
 }
 
 fn snapshot_signed_out(snapshot: &AccountProbeSnapshot, now: DateTime<Utc>) -> bool {
-    matches!(snapshot.auth_state.as_str(), "needs_login" | "not_connected")
-        || snapshot
-            .login_expires_at
-            .as_deref()
-            .is_some_and(|v| passed(v, now))
+    matches!(
+        snapshot.auth_state.as_str(),
+        "needs_login" | "not_connected"
+    ) || snapshot
+        .login_expires_at
+        .as_deref()
+        .is_some_and(|v| passed(v, now))
 }
 
 fn probe_signed_out(
@@ -193,65 +215,95 @@ fn subscription_unavailable_reason(
     }
 }
 
-fn apply(row: &mut Entry, w: &RateLimitWindowRecord, now: DateTime<Utc>) {
-    let expired = w.status == "expired" || w.resets_at.as_deref().is_some_and(|v| passed(v, now));
-    let old =
-        w.stale || w.status == "stale" || DateTime::parse_from_rfc3339(&w.observed_at).is_err();
-    let remaining = match w.status.as_str() {
-        "limited" | "restricted" => Some(0),
-        "warning" | "ok" => w
-            .used_percent
-            .filter(|v| v.is_finite())
-            .map(|v| 100 - v.clamp(0., 100.).round() as u8),
-        _ => None,
-    };
-    if expired || old || remaining.is_none() {
-        if row.window_id.is_some() {
-            return;
-        }
-        row.state = if expired {
-            "expired"
-        } else if old {
-            "stale"
-        } else {
-            "unknown"
-        };
-    } else {
-        if row
-            .remaining_percent
-            .is_some_and(|pct| Some(pct) <= remaining)
-        {
-            return;
-        }
-        row.state = "available";
-        row.remaining_percent = remaining;
+fn apply_summary(
+    row: &mut Entry,
+    windows: &[RateLimitWindowRecord],
+    window_meta: Option<&HashMap<(String, String, String), WindowScopeMeta>>,
+    now: DateTime<Utc>,
+    expected_auth_generation: Option<i64>,
+) {
+    let summary = summarize_windows_with_optional_meta(
+        windows,
+        window_meta,
+        now,
+        expected_auth_generation,
+        None,
+    );
+    row.state = summary.state;
+    row.remaining_percent = summary
+        .limiting
+        .limiting_remaining_percent
+        .map(|v| v.round().clamp(0.0, 100.0) as u8);
+    row.observed_at = summary.observed_at;
+    row.resets_at = summary.limiting.limiting_resets_at.clone();
+    row.window_id = summary.limiting.limiting_window_id.clone();
+    if let Some(src) = summary.primary_data_source {
+        row.data_source = src.to_owned();
     }
-    row.observed_at = Some(w.observed_at.clone());
-    row.fetched_at = Some(w.observed_at.clone());
-    row.next_fetch_allowed_at = DateTime::parse_from_rfc3339(&w.observed_at)
-        .ok()
-        .map(|dt| (dt + chrono::TimeDelta::seconds(row.min_interval_seconds as i64)).to_rfc3339());
-    row.data_source = "official_cli";
-    row.validity = match row.state {
-        "available" => "fresh",
-        "expired" => "expired",
-        "stale" => "stale",
-        _ => "unavailable",
-    };
-    row.unavailable_reason = if row.validity == "unavailable" {
-        Some("fetch_failed")
-    } else {
-        None
-    };
-    row.resets_at = w.resets_at.clone();
-    row.window_id = Some(w.window_id.clone());
+    row.validity = summary.validity;
+    if summary.unavailable_reason.is_some()
+        || (summary.has_active_window && summary.validity != "unavailable")
+        || matches!(summary.state, "expired" | "stale")
+    {
+        row.unavailable_reason = summary.unavailable_reason;
+    }
+    row.limiting_window_id = summary.limiting.limiting_window_id;
+    row.limiting_remaining_percent = summary.limiting.limiting_remaining_percent;
+    row.limiting_resets_at = summary.limiting.limiting_resets_at;
+    row.limiting_used_percent_at = summary.limiting.limiting_used_percent_at;
+    row.earliest_resets_at = summary.limiting.earliest_resets_at;
+    if summary.limiting.auth_generation.is_some() {
+        row.auth_generation = summary.limiting.auth_generation;
+    }
 }
 
+#[cfg(test)]
 pub(super) fn response(
     limits: RateLimitsResponse,
     accounts: Vec<UsageAccount>,
     dir: &Path,
     host_providers: &[SupportedProvider],
+) -> Response {
+    let account_generations = HashMap::new();
+    response_inner(
+        limits,
+        accounts,
+        dir,
+        host_providers,
+        None,
+        None,
+        &account_generations,
+    )
+}
+
+pub(super) fn response_with_cache(
+    limits: RateLimitsResponse,
+    accounts: Vec<UsageAccount>,
+    dir: &Path,
+    host_providers: &[SupportedProvider],
+    usage_cache: Option<&UsageQueryCache>,
+    window_meta: &HashMap<(String, String, String), WindowScopeMeta>,
+    account_generations: &HashMap<String, (String, i64)>,
+) -> Response {
+    response_inner(
+        limits,
+        accounts,
+        dir,
+        host_providers,
+        usage_cache,
+        Some(window_meta),
+        account_generations,
+    )
+}
+
+fn response_inner(
+    limits: RateLimitsResponse,
+    accounts: Vec<UsageAccount>,
+    dir: &Path,
+    host_providers: &[SupportedProvider],
+    usage_cache: Option<&UsageQueryCache>,
+    window_meta: Option<&HashMap<(String, String, String), WindowScopeMeta>>,
+    account_generations: &HashMap<String, (String, i64)>,
 ) -> Response {
     let disabled = read_disabled_providers(dir);
     let probes = read_probes_map(dir);
@@ -269,10 +321,14 @@ pub(super) fn response(
         }
         let label = (!account.label.is_empty()).then(|| account.label.clone());
         let mut row = entry(provider, id, label, "account");
+        row.auth_generation = account_generations
+            .get(id)
+            .filter(|(p, _)| p == &normalize_provider_key(provider))
+            .map(|(_, g)| *g);
         match account.auth_mode.as_str() {
             "local_none" => {
                 row.state = "unmetered";
-                row.data_source = "local_ledger";
+                row.data_source = "local_ledger".to_owned();
                 row.unavailable_reason = Some("not_supported");
             }
             "subscription_cli" => {
@@ -292,6 +348,8 @@ pub(super) fn response(
         }
         entries.push(row);
     }
+
+    let mut windows_by_entry: BTreeMap<usize, Vec<RateLimitWindowRecord>> = BTreeMap::new();
     for w in &limits.windows {
         let provider = w.provider.as_str();
         let id = w.account_id.as_str();
@@ -303,6 +361,7 @@ pub(super) fn response(
         {
             index.entry(key).or_insert_with(|| {
                 let mut row = entry(provider, id, None, "host");
+                row.auth_generation = Some(0);
                 row.manual_refresh_allowed = host_manual_refresh_allowed(
                     &probes,
                     SupportedProvider::from_id(provider).ok(),
@@ -313,9 +372,15 @@ pub(super) fn response(
             });
         }
         if let Some(&i) = index.get(&key) {
-            apply(&mut entries[i], w, now);
+            windows_by_entry.entry(i).or_default().push(w.clone());
         }
     }
+
+    for (i, group) in windows_by_entry {
+        let expected_gen = entries[i].auth_generation;
+        apply_summary(&mut entries[i], &group, window_meta, now, expected_gen);
+    }
+
     for &provider in host_providers {
         let provider_id = provider.id();
         if is_provider_disabled(provider_id, &disabled) || account_providers.contains(&provider) {
@@ -331,13 +396,36 @@ pub(super) fn response(
             continue;
         }
         let mut row = entry(provider_id, &default_id, None, "host");
+        row.auth_generation = Some(0);
         let signed_out = host_probe_signed_out(&probes, provider, &default_id, &host_id, now);
         row.unavailable_reason = subscription_unavailable_reason(Some(provider), signed_out);
         row.manual_refresh_allowed = !signed_out && is_manual_only(Some(provider));
         entries.push(row);
     }
+
+    if let Some(cache) = usage_cache {
+        for row in &mut entries {
+            if let Some(auth_gen) = row.auth_generation
+                && let Some(snap) =
+                    peek_usage_snapshot(cache, dir, &row.provider, &row.account_id, auth_gen)
+            {
+                row.fetched_at = snap.fetched_at;
+                row.next_fetch_allowed_at = snap.next_fetch_allowed_at;
+                if row.data_source == "unavailable" && snap.data_source != "unavailable" {
+                    row.data_source = snap.data_source;
+                }
+            }
+        }
+    }
+
+    let enriched_windows = match window_meta {
+        Some(meta) => enrich_windows(limits.windows, meta),
+        None => enrich_windows(limits.windows, &HashMap::new()),
+    };
     Response {
-        limits,
+        windows: enriched_windows,
+        warn_percent: limits.warn_percent,
+        billing: limits.billing,
         summary: Summary {
             refresh_after_seconds: 60,
             entries,
@@ -547,7 +635,11 @@ mod tests {
             SupportedProvider::Codex,
             SupportedProvider::Agy,
         ];
-        let window = |provider: &str, account_id: &str, status: &str, used_percent: Option<f64>, stale: bool| {
+        let window = |provider: &str,
+                      account_id: &str,
+                      status: &str,
+                      used_percent: Option<f64>,
+                      stale: bool| {
             RateLimitWindowRecord {
                 account_id: account_id.to_string(),
                 account_label: None,
@@ -871,7 +963,11 @@ mod tests {
         );
         probes.insert(
             "default:agy".to_string(),
-            snap("ready", "2026-12-21T01:00:00Z", Some("2020-01-01T00:00:00Z")),
+            snap(
+                "ready",
+                "2026-12-21T01:00:00Z",
+                Some("2020-01-01T00:00:00Z"),
+            ),
         );
         let expired_newest = eval(probes, Vec::new());
         let agy = find_entry(&expired_newest, "default:agy");
@@ -881,11 +977,19 @@ mod tests {
         let mut probes = BTreeMap::new();
         probes.insert(
             "legacy:agy".to_string(),
-            snap("ready", "2026-12-21T00:00:00Z", Some("2020-01-01T00:00:00Z")),
+            snap(
+                "ready",
+                "2026-12-21T00:00:00Z",
+                Some("2020-01-01T00:00:00Z"),
+            ),
         );
         probes.insert(
             "default:agy".to_string(),
-            snap("ready", "2026-12-21T01:00:00Z", Some("2099-01-01T00:00:00Z")),
+            snap(
+                "ready",
+                "2026-12-21T01:00:00Z",
+                Some("2099-01-01T00:00:00Z"),
+            ),
         );
         let refreshed_expiry = eval(probes, Vec::new());
         let agy = find_entry(&refreshed_expiry, "default:agy");
@@ -928,10 +1032,7 @@ mod tests {
         }
 
         let mut probes = BTreeMap::new();
-        probes.insert(
-            "default:agy".to_string(),
-            snap("ready", "corrupt", None),
-        );
+        probes.insert("default:agy".to_string(), snap("ready", "corrupt", None));
         probes.insert(
             "legacy:agy".to_string(),
             snap("ready", "2026-12-21T01:00:00Z", None),
@@ -947,6 +1048,82 @@ mod tests {
         let claude = find_entry(&malformed_both_ready, "default:claude");
         assert_eq!(claude.unavailable_reason, None);
         assert!(!claude.manual_refresh_allowed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_distinguishes_observed_measured_and_fetched_timestamps_and_fractional_limits() {
+        let dir =
+            std::env::temp_dir().join(format!("af-usage-summary-paired-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let now = Utc::now();
+        let reset_5h = (now + chrono::TimeDelta::hours(4)).to_rfc3339();
+        let reset_weekly = (now + chrono::TimeDelta::hours(12)).to_rfc3339();
+        let observed = (now - chrono::TimeDelta::minutes(1)).to_rfc3339();
+        let measured = (now - chrono::TimeDelta::minutes(7)).to_rfc3339();
+        let limits = RateLimitsResponse {
+            windows: vec![
+                RateLimitWindowRecord {
+                    account_id: "acc-codex-1".to_string(),
+                    account_label: None,
+                    provider: "codex".to_string(),
+                    window_id: "5h".to_string(),
+                    label: "5h".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(20.0),
+                    used_percent_at: Some(measured.clone()),
+                    resets_at: Some(reset_5h.clone()),
+                    observed_at: observed.clone(),
+                    stale: false,
+                    session_id: None,
+                },
+                RateLimitWindowRecord {
+                    account_id: "acc-codex-1".to_string(),
+                    account_label: None,
+                    provider: "codex".to_string(),
+                    window_id: "weekly".to_string(),
+                    label: "weekly".to_string(),
+                    status: "warning".to_string(),
+                    used_percent: Some(85.6),
+                    used_percent_at: Some(measured.clone()),
+                    resets_at: Some(reset_weekly.clone()),
+                    observed_at: observed.clone(),
+                    stale: false,
+                    session_id: None,
+                },
+            ],
+            warn_percent: 85,
+            billing: BTreeMap::new(),
+        };
+        let accounts = vec![UsageAccount {
+            id: "acc-codex-1".to_string(),
+            provider: "codex".to_string(),
+            label: "Work".to_string(),
+            auth_mode: "subscription_cli".to_string(),
+            active: true,
+        }];
+        let res = response(limits, accounts, &dir, &[]);
+        let row = find_entry(&res, "acc-codex-1");
+        assert_eq!(row.state, "available");
+        assert_eq!(row.validity, "fresh");
+        assert_eq!(row.window_id.as_deref(), Some("weekly"));
+        assert_eq!(row.limiting_window_id.as_deref(), Some("weekly"));
+        assert_eq!(row.remaining_percent, Some(14));
+        assert!((row.limiting_remaining_percent.unwrap() - 14.4).abs() < 1e-9);
+        assert_eq!(row.resets_at.as_deref(), Some(reset_weekly.as_str()));
+        assert_eq!(
+            row.limiting_resets_at.as_deref(),
+            Some(reset_weekly.as_str())
+        );
+        assert_eq!(row.earliest_resets_at.as_deref(), Some(reset_5h.as_str()));
+        assert_eq!(row.observed_at.as_deref(), Some(observed.as_str()));
+        assert_eq!(
+            row.limiting_used_percent_at.as_deref(),
+            Some(measured.as_str())
+        );
+        assert_eq!(row.fetched_at, None);
+        assert_eq!(row.next_fetch_allowed_at, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

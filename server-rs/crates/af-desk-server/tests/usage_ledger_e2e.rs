@@ -1063,3 +1063,274 @@ async fn agy_thinking_tokens_are_recorded_and_priced_end_to_end() {
 
     fx.finish().await;
 }
+
+fn paired_sql_opt_str(v: Option<&str>) -> String {
+    match v {
+        Some(s) => format!("'{}'", s.replace('\'', "''")),
+        None => "NULL".to_string(),
+    }
+}
+
+fn paired_sql_opt_f64(v: Option<f64>) -> String {
+    match v {
+        Some(n) => format!("{n}"),
+        None => "NULL".to_string(),
+    }
+}
+
+fn paired_find_summary_entry<'a>(limits: &'a Value, account_id: &str) -> &'a Value {
+    limits["summary"]["entries"]
+        .as_array()
+        .expect("summary entries")
+        .iter()
+        .find(|e| e["accountId"] == account_id)
+        .unwrap_or_else(|| panic!("missing summary entry {account_id}: {limits}"))
+}
+
+fn paired_find_account<'a>(accounts: &'a Value, account_id: &str) -> &'a Value {
+    accounts["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|a| a["id"] == account_id)
+        .unwrap_or_else(|| panic!("missing account {account_id}: {accounts}"))
+}
+
+#[tokio::test]
+async fn paired_quota_summary_matches_across_limits_and_provider_accounts_endpoints() {
+    let now = Utc::now();
+    let ts =
+        |delta: chrono::Duration| (now + delta).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset_extra = ts(chrono::Duration::hours(4));
+    let reset_5h = ts(chrono::Duration::hours(6));
+    let reset_weekly = ts(chrono::Duration::hours(11));
+    let obs_ts = ts(-chrono::Duration::minutes(1));
+    let measured_ts = ts(-chrono::Duration::minutes(6));
+    let fx = Fixture::start(&reset_weekly).await;
+
+    let state = fx.server.state();
+    let db = state.db.as_ref().expect("db");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, profile_dir, enabled, priority, auth_generation, created_at, updated_at)
+             VALUES
+               ('acc-codex-a', 'codex', 'Codex A', 'subscription_cli', 'isolated_dir', 'profiles/a', 1, 0, 2, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+               ('acc-codex-b', 'codex', 'Codex B', 'subscription_cli', 'isolated_dir', 'profiles/b', 1, 1, 1, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+               ('acc-claude-u', 'claude', 'Claude U', 'subscription_cli', 'isolated_dir', 'profiles/u', 1, 0, 1, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+               ('acc-claude-z', 'claude', 'Claude Z', 'subscription_cli', 'isolated_dir', 'profiles/z', 1, 1, 1, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');",
+        )?;
+        for (acc, prov, auth_gen, win, status, used, used_at, reset, obs, src) in [
+            ("acc-codex-a", "codex", 1, "weekly", "ok", Some(99.0), Some(measured_ts.as_str()), Some(reset_weekly.as_str()), obs_ts.as_str(), "official_cli"),
+            ("acc-codex-a", "codex", 2, "extra", "ok", Some(30.0), Some(measured_ts.as_str()), Some(reset_extra.as_str()), obs_ts.as_str(), "official_cli"),
+            ("acc-codex-a", "codex", 2, "5h", "ok", Some(20.0), Some(measured_ts.as_str()), Some(reset_5h.as_str()), obs_ts.as_str(), "official_cli"),
+            ("acc-codex-a", "codex", 2, "weekly", "warning", Some(90.0), Some(measured_ts.as_str()), Some(reset_weekly.as_str()), obs_ts.as_str(), "official_cli"),
+            ("acc-codex-b", "codex", 1, "5h", "ok", Some(15.4), Some(measured_ts.as_str()), Some(reset_5h.as_str()), obs_ts.as_str(), "official_cli"),
+            ("acc-codex-b", "codex", 1, "weekly", "warning", Some(85.6), Some(measured_ts.as_str()), Some(reset_weekly.as_str()), obs_ts.as_str(), "official_cli"),
+            ("acc-codex-b", "codex", 1, "legacy", "ok", Some(99.5), Some(measured_ts.as_str()), Some(reset_extra.as_str()), obs_ts.as_str(), "legacy_unverified"),
+            ("acc-claude-u", "claude", 1, "5h", "ok", Some(20.0), Some(measured_ts.as_str()), Some(reset_5h.as_str()), obs_ts.as_str(), "official_cli"),
+            ("acc-claude-u", "claude", 1, "account", "limited", None, None, Some(reset_weekly.as_str()), obs_ts.as_str(), "synthetic"),
+            ("acc-claude-z", "claude", 1, "weekly", "limited", Some(100.0), Some(measured_ts.as_str()), Some(reset_weekly.as_str()), obs_ts.as_str(), "official_cli"),
+        ] {
+            let sql = format!(
+                "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id, observation_source)
+                 VALUES ('{acc}', '{prov}', {auth_gen}, '{win}', '{status}', {}, {}, {}, '{obs}', NULL, '{src}');",
+                paired_sql_opt_f64(used),
+                paired_sql_opt_str(used_at),
+                paired_sql_opt_str(reset),
+            );
+            conn.execute_batch(&sql)?;
+        }
+        Ok(())
+    })
+    .expect("seed");
+
+    let (st_limits, limits) = fx.request(Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st_limits, StatusCode::OK);
+    let (st_accounts, accounts) = fx
+        .request(Method::GET, "/api/provider-accounts", None)
+        .await;
+    assert_eq!(st_accounts, StatusCode::OK);
+
+    let a_lim = paired_find_summary_entry(&limits, "acc-codex-a");
+    let a_acc = paired_find_account(&accounts, "acc-codex-a");
+    let a_snap = &a_acc["status"]["quotaSnapshot"];
+    let a_usage = &a_acc["status"]["usage"];
+    for target in [a_lim, a_snap, a_usage] {
+        assert_eq!(target["limitingWindowId"], "weekly", "{target}");
+        assert_eq!(target["limitingRemainingPercent"], 10.0, "{target}");
+        assert_eq!(target["limitingResetsAt"], reset_weekly, "{target}");
+        assert_eq!(target["limitingUsedPercentAt"], measured_ts, "{target}");
+        assert_eq!(target["earliestResetsAt"], reset_extra, "{target}");
+        assert_eq!(target["authGeneration"], 2, "{target}");
+    }
+    assert_eq!(a_lim["resetsAt"], reset_weekly);
+    assert_eq!(a_lim["windowId"], "weekly");
+    assert_eq!(a_lim["remainingPercent"], 10);
+    assert_eq!(a_snap["resetsAt"], reset_weekly);
+    assert_eq!(a_snap["worstRemainingPercent"], 10.0);
+    assert_eq!(a_usage["resetsAt"], reset_weekly);
+    assert_eq!(a_lim["observedAt"], obs_ts);
+    assert!(a_lim["fetchedAt"].is_null());
+    assert!(a_usage["fetchedAt"].is_null());
+    assert!(a_lim["nextFetchAllowedAt"].is_null());
+    assert!(a_usage["nextFetchAllowedAt"].is_null());
+
+    let b_lim = paired_find_summary_entry(&limits, "acc-codex-b");
+    let b_snap = &paired_find_account(&accounts, "acc-codex-b")["status"]["quotaSnapshot"];
+    assert_eq!(b_lim["limitingWindowId"], "weekly");
+    assert_eq!(b_snap["limitingWindowId"], "weekly");
+    assert!((b_lim["limitingRemainingPercent"].as_f64().unwrap() - 14.4).abs() < 1e-9);
+    assert!((b_snap["limitingRemainingPercent"].as_f64().unwrap() - 14.4).abs() < 1e-9);
+    assert_eq!(b_lim["remainingPercent"], 14);
+    assert_eq!(b_lim["earliestResetsAt"], reset_5h);
+    assert_eq!(b_snap["earliestResetsAt"], reset_5h);
+
+    let u_lim = paired_find_summary_entry(&limits, "acc-claude-u");
+    let u_snap = &paired_find_account(&accounts, "acc-claude-u")["status"]["quotaSnapshot"];
+    assert_eq!(u_lim["state"], "limited");
+    assert_eq!(u_snap["status"], "limited");
+    assert!(u_lim["remainingPercent"].is_null());
+    assert!(u_lim["limitingRemainingPercent"].is_null());
+    assert!(u_lim["limitingWindowId"].is_null());
+    assert!(u_lim["limitingResetsAt"].is_null());
+    assert!(u_snap["worstRemainingPercent"].is_null());
+    assert!(u_snap["limitingWindowId"].is_null());
+    assert!(u_snap["resetsAt"].is_null());
+    assert_eq!(u_lim["earliestResetsAt"], reset_5h);
+    assert_eq!(u_snap["earliestResetsAt"], reset_5h);
+
+    let z_lim = paired_find_summary_entry(&limits, "acc-claude-z");
+    let z_snap = &paired_find_account(&accounts, "acc-claude-z")["status"]["quotaSnapshot"];
+    assert_eq!(z_lim["state"], "available");
+    assert_eq!(z_snap["status"], "limited");
+    assert_eq!(z_lim["remainingPercent"], 0);
+    assert_eq!(z_lim["limitingRemainingPercent"], 0.0);
+    assert_eq!(z_snap["worstRemainingPercent"], 0.0);
+    assert_eq!(z_lim["limitingWindowId"], "weekly");
+    assert_eq!(z_snap["limitingWindowId"], "weekly");
+    assert_eq!(z_lim["resetsAt"], reset_weekly);
+    assert_eq!(z_snap["resetsAt"], reset_weekly);
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn limits_fetched_at_comes_only_from_usage_query_cache_peek() {
+    let now = Utc::now();
+    let reset =
+        (now + chrono::Duration::hours(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let obs =
+        (now - chrono::Duration::minutes(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fx = Fixture::start(&reset).await;
+    let state = fx.server.state();
+    let db = state.db.as_ref().expect("db");
+    db.with_conn(|conn| {
+        conn.execute_batch(&format!(
+            "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, profile_dir, enabled, priority, auth_generation, created_at, updated_at)
+             VALUES ('acc-peek', 'codex', 'Peek', 'subscription_cli', 'isolated_dir', 'profiles/peek', 1, 0, 1, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');
+             INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id, observation_source)
+             VALUES ('acc-peek', 'codex', 1, '5h', 'ok', 40.0, '{obs}', '{reset}', '{obs}', NULL, 'official_cli');"
+        ))?;
+        Ok(())
+    })
+    .expect("seed");
+
+    let (st1, lim1) = fx.request(Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st1, StatusCode::OK);
+    let e1 = paired_find_summary_entry(&lim1, "acc-peek");
+    assert_eq!(e1["observedAt"], obs);
+    assert!(e1["fetchedAt"].is_null());
+    assert!(e1["nextFetchAllowedAt"].is_null());
+
+    let key = af_desk_server::account_auth_runtime::UsageCacheKey {
+        host_id: fx.root.join("data").display().to_string(),
+        provider: "codex".to_string(),
+        account_id: "acc-peek".to_string(),
+        auth_generation: 1,
+        window_scope: "default".to_string(),
+    };
+    let snap = state
+        .batch2_state
+        .usage_cache
+        .get_or_fetch(key, 60, false, || async {
+            af_desk_server::account_auth_runtime::UsageFetchOutcome {
+                data_source: "official_cli".to_string(),
+                resets_at: Some(reset.clone()),
+                unavailable_reason: None,
+                retry_after_secs: None,
+                succeeded: true,
+            }
+        })
+        .await;
+    assert!(snap.fetched_at.is_some());
+
+    let (st2, lim2) = fx.request(Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st2, StatusCode::OK);
+    let (st_acc, accs) = fx
+        .request(Method::GET, "/api/provider-accounts", None)
+        .await;
+    assert_eq!(st_acc, StatusCode::OK);
+    let e2 = paired_find_summary_entry(&lim2, "acc-peek");
+    let a2 = &paired_find_account(&accs, "acc-peek")["status"]["usage"];
+    assert_eq!(e2["fetchedAt"], json!(snap.fetched_at));
+    assert_eq!(a2["fetchedAt"], json!(snap.fetched_at));
+    assert_eq!(e2["nextFetchAllowedAt"], json!(snap.next_fetch_allowed_at));
+    assert_eq!(a2["nextFetchAllowedAt"], json!(snap.next_fetch_allowed_at));
+    assert_eq!(e2["observedAt"], obs);
+
+    fx.finish().await;
+}
+
+#[test]
+fn agy_usage_probe_report_separates_limiting_and_earliest_resets_and_keeps_identity_unverified() {
+    let now = Utc::now();
+    let reset_5h =
+        (now + chrono::Duration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset_weekly =
+        (now + chrono::Duration::hours(9)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let stdout = json!({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [{
+                    "name": "main",
+                    "buckets": [
+                        { "id": "5h", "remaining_percent": 80, "reset_at": reset_5h },
+                        { "id": "weekly", "remaining_percent": 12.5, "reset_at": reset_weekly }
+                    ]
+                }]
+            }
+        }
+    })
+    .to_string();
+    let report = af_desk_server::providers::agy_usage_probe::parse_agy_usage_probe_report(
+        &af_desk_server::providers::agy_usage_probe::AgyUsageProbeOutputInput {
+            account_id: "default:agy",
+            auth_generation: 0,
+            exit_code: Some(0),
+            timed_out: false,
+            spawn_error: None,
+            stdout: &stdout,
+            stderr: "",
+            min_interval: std::time::Duration::from_secs(300),
+        },
+    );
+    assert!(!report.identity_verified);
+    assert_eq!(report.limiting_window_id.as_deref(), Some("weekly"));
+    assert_eq!(report.limiting_remaining_percent, Some(12.5));
+    assert_eq!(
+        report
+            .resets_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+        chrono::DateTime::parse_from_rfc3339(&reset_weekly).ok()
+    );
+    assert_eq!(
+        report
+            .earliest_resets_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+        chrono::DateTime::parse_from_rfc3339(&reset_5h).ok()
+    );
+}

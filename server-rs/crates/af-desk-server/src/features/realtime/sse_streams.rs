@@ -425,6 +425,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 started_at: std::time::Instant::now(),
                 host_state: &dummy_host,
                 model_discovery: None,
+                usage_cache: None,
                 csp_host: ctx.csp_host,
                 skip_csp: ctx.skip_csp,
                 host_mode: HostMode::Normal,

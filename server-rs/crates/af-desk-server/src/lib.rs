@@ -64,6 +64,7 @@ pub mod pty_registry;
 pub mod publish_credential;
 mod qa_browser;
 pub mod qa_mcp;
+pub(crate) mod quota_summary;
 pub mod readonly_brief_mcp;
 pub mod room_runner;
 pub mod routes_batch1;

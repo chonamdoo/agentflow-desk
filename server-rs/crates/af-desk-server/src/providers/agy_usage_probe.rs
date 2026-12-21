@@ -743,14 +743,15 @@ pub(crate) fn append_host_usage(
     limits: &mut af_desk_db::RateLimitsResponse,
     db: &af_desk_db::DeskDb,
     observation: HostAgyObservation,
-) {
+) -> Vec<String> {
+    let mut appended = Vec::new();
     let HostAgyObservation {
         observed_at,
         outcome: AgyUsageProbeOutcome::LoggedIn { windows },
         ..
     } = observation
     else {
-        return;
+        return appended;
     };
     let provider = "agy";
     let id = "default:agy";
@@ -758,7 +759,7 @@ pub(crate) fn append_host_usage(
         db.get_provider_account(id),
         Err(af_desk_db::DbError::NotFound { .. })
     ) {
-        return;
+        return appended;
     }
     let now = Utc::now();
     let passed = |at: &str| !DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > now);
@@ -772,6 +773,10 @@ pub(crate) fn append_host_usage(
         {
             continue;
         }
+        let valid_used = window
+            .used_percent
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+        appended.push(window.window_id.clone());
         limits
             .windows
             .retain(|w| w.account_id != id || w.window_id != window.window_id);
@@ -782,8 +787,8 @@ pub(crate) fn append_host_usage(
             label: window.window_id.clone(),
             window_id: window.window_id,
             status: window.status,
-            used_percent: window.used_percent,
-            used_percent_at: window.used_percent.map(|_| observed_at.clone()),
+            used_percent: valid_used,
+            used_percent_at: valid_used.map(|_| observed_at.clone()),
             resets_at: window.resets_at,
             observed_at: observed_at.clone(),
             stale: false,
@@ -794,6 +799,7 @@ pub(crate) fn append_host_usage(
             .entry(provider.into())
             .or_insert_with(|| "subscription".into());
     }
+    appended
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -849,6 +855,10 @@ pub struct AgyUsageProbeReport {
     pub fetched_at: Option<String>,
     pub next_fetch_allowed_at: Option<String>,
     pub resets_at: Option<String>,
+    pub earliest_resets_at: Option<String>,
+    pub limiting_window_id: Option<String>,
+    pub limiting_remaining_percent: Option<f64>,
+    pub limiting_used_percent_at: Option<String>,
     pub retry_after_secs: Option<u64>,
     pub triggers_login_command: bool,
     pub preserves_prior_records: bool,
@@ -874,6 +884,10 @@ impl AgyUsageProbeReport {
             fetched_at: None,
             next_fetch_allowed_at: None,
             resets_at: None,
+            earliest_resets_at: None,
+            limiting_window_id: None,
+            limiting_remaining_percent: None,
+            limiting_used_percent_at: None,
             retry_after_secs: match failure_kind {
                 Some(AgyUsageFailureKind::RateLimited { retry_after_secs }) => retry_after_secs,
                 _ => None,
@@ -970,14 +984,35 @@ fn indicates_usage_rate_limited(text: &str) -> bool {
         || lower.contains("retry-after")
 }
 
-fn earliest_window_resets_at(windows: &[CliRateLimitWindow]) -> Option<String> {
-    windows
+fn summarize_agy_windows(
+    account_id: &str,
+    windows: &[CliRateLimitWindow],
+    observed_at: &str,
+    now: DateTime<Utc>,
+) -> af_protocol::LimitingWindowSummary {
+    let records: Vec<af_desk_db::RateLimitWindowRecord> = windows
         .iter()
-        .filter_map(|w| w.resets_at.as_deref())
-        .filter_map(|raw| DateTime::parse_from_rfc3339(raw).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .min()
-        .map(|dt| dt.to_rfc3339())
+        .map(|w| {
+            let valid_used = w
+                .used_percent
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+            af_desk_db::RateLimitWindowRecord {
+                account_id: account_id.to_string(),
+                account_label: None,
+                provider: "agy".to_string(),
+                window_id: w.window_id.clone(),
+                label: w.window_id.clone(),
+                status: w.status.clone(),
+                used_percent: valid_used,
+                used_percent_at: valid_used.map(|_| observed_at.to_string()),
+                resets_at: w.resets_at.clone(),
+                observed_at: observed_at.to_string(),
+                stale: false,
+                session_id: None,
+            }
+        })
+        .collect();
+    crate::quota_summary::summarize_rate_limit_windows(&records, now)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1083,7 +1118,8 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
 
     match parse_agy_usage_probe_output(exit_code, timed_out, spawn_error, stdout, stderr) {
         AgyUsageProbeOutcome::LoggedIn { windows } => {
-            let resets_at = earliest_window_resets_at(&windows);
+            let observed_at = now.to_rfc3339();
+            let summary = summarize_agy_windows(account_id, &windows, &observed_at, now);
             let has_windows = !windows.is_empty();
             AgyUsageProbeReport {
                 account_id: account_id.to_string(),
@@ -1105,7 +1141,11 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
                 windows,
                 fetched_at,
                 next_fetch_allowed_at: default_next(min_interval),
-                resets_at,
+                resets_at: summary.limiting_resets_at,
+                earliest_resets_at: summary.earliest_resets_at,
+                limiting_window_id: summary.limiting_window_id,
+                limiting_remaining_percent: summary.limiting_remaining_percent,
+                limiting_used_percent_at: summary.limiting_used_percent_at,
                 retry_after_secs: None,
                 triggers_login_command: false,
                 preserves_prior_records: true,
@@ -1286,7 +1326,11 @@ impl AgyProvenanceUsageCache {
         };
         let entry = guard.entries.get(&effective_key)?;
         if let (Some(resets_at), Some(fetched_at)) = (
-            entry.report.resets_at.as_deref(),
+            entry
+                .report
+                .earliest_resets_at
+                .as_deref()
+                .or(entry.report.resets_at.as_deref()),
             entry.report.fetched_at.as_deref(),
         ) && let (Ok(reset_dt), Ok(fetch_dt)) = (
             DateTime::parse_from_rfc3339(resets_at),
