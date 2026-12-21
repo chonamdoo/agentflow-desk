@@ -7,13 +7,10 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
 import { NextRuns } from "@/components/project/now-next";
-import {
-  pendingToolApprovalsKey,
-  SessionToolApprovalsList,
-  sessionToolApprovalsKey,
-} from "@/components/thread/session-tool-approvals";
+import { SessionToolApprovalsList } from "@/components/thread/session-tool-approvals";
 import { createMockClient } from "@/lib/api/mock";
 import { automationKeys } from "@/lib/automations";
+import { pendingToolApprovalsKey, sessionToolApprovalsKey } from "@/lib/tool-approvals";
 import { AutomationsPage } from "@/routes/automations";
 import { InboxPage } from "@/routes/inbox";
 import { useLocaleStore } from "@/stores/locale";

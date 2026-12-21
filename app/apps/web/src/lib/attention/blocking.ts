@@ -22,7 +22,56 @@ export type AttentionTarget =
   | { to: "/inbox" };
 
 export function attentionTarget(item: Pick<InboxItem, "sessionId">): AttentionTarget {
-  return item.sessionId
-    ? { to: "/sessions/$sessionId", params: { sessionId: item.sessionId } }
-    : { to: "/inbox" };
+  const sessionId = item.sessionId?.trim();
+  return sessionId ? { to: "/sessions/$sessionId", params: { sessionId } } : { to: "/inbox" };
+}
+
+export function toolApprovalInboxId(approvalId: string): string {
+  return `tool-approval:${approvalId}`;
+}
+
+export function mergeAttentionInboxItems(
+  inbox: readonly InboxItem[],
+  toolApprovals: readonly InboxItem[],
+): InboxItem[] {
+  const seen = new Map<string, InboxItem>();
+  const order: string[] = [];
+  for (const item of [...inbox, ...toolApprovals]) {
+    const key =
+      item.kind === "approval" && item.sessionId && item.requestId
+        ? `approval::${item.sessionId}::${item.requestId}`
+        : `id::${item.id}`;
+    const existing = seen.get(key);
+    if (!existing) {
+      seen.set(key, item);
+      order.push(key);
+      continue;
+    }
+    const existingOpen = existing.status === "open";
+    const incomingOpen = item.status === "open";
+    if (
+      (incomingOpen && !existingOpen) ||
+      (incomingOpen === existingOpen && item.updatedAt > existing.updatedAt)
+    ) {
+      seen.set(key, item);
+    }
+  }
+  return order.map((key) => seen.get(key)).filter((item): item is InboxItem => item !== undefined);
+}
+
+export function nativeNotificationContent(item: Pick<InboxItem, "kind" | "title">): {
+  title: string;
+  body: string;
+} {
+  if (item.kind === "question") {
+    return {
+      title: "Question from an agent",
+      body: "Waiting on your response",
+    };
+  }
+  const safeTitle = item.title.replace(/\s+/g, " ").trim();
+  return {
+    title: "Approval needed",
+    body: safeTitle.length > 0 ? safeTitle : "Tool approval needed",
+  };
 }
