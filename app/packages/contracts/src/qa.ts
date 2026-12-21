@@ -94,6 +94,7 @@ export const QaRequest = z.object({
   approvedBy: z.string().min(1).max(128).nullable(),
   approvedAt: Timestamp.nullable(),
   attempts: z.array(QaAttempt).default([]),
+  nodeOnline: z.boolean().optional(),
   isAfRunDone: z.literal(false),
 });
 export type QaRequest = z.infer<typeof QaRequest>;
@@ -138,6 +139,20 @@ export const QaNodeClaimRequest = z.object({
   projectIds: z.array(Id).optional(),
 });
 export type QaNodeClaimRequest = z.infer<typeof QaNodeClaimRequest>;
+
+export const QaNodeListResponse = z.object({
+  nodes: z.array(
+    z.object({
+      nodeId: z.string().min(1),
+      label: z.string().min(1),
+      platforms: z.array(QaPlatform),
+      projectIds: z.array(z.string().min(1)),
+      online: z.boolean(),
+    }),
+  ),
+  anyOnline: z.boolean(),
+});
+export type QaNodeListResponse = z.infer<typeof QaNodeListResponse>;
 
 export const QaNodeClaimedJob = z.object({
   requestId: Id,

@@ -15,6 +15,7 @@ import {
   QaNodeClaimResponse,
   QaNodeHeartbeatResponse,
   QaNodeLeaseRequest,
+  QaNodeListResponse,
   QaNodeReportRequest,
   QaPlatform,
   QaRequest,
@@ -220,6 +221,77 @@ describe("QA contracts", () => {
       resultSha256: SHA256_C,
       artifactIds: ["art-summary-json"],
     });
+  });
+
+  it("keeps QaRequest.nodeOnline optional with no default and boolean-only", () => {
+    expect(QaRequest.parse({ ...sampleRequest, nodeOnline: true }).nodeOnline).toBe(true);
+    expect(QaRequest.parse({ ...sampleRequest, nodeOnline: false }).nodeOnline).toBe(false);
+
+    const absent = QaRequest.parse(sampleRequest);
+    expect(absent.nodeOnline).toBeUndefined();
+    expect("nodeOnline" in absent).toBe(false);
+
+    expect(QaRequest.safeParse({ ...sampleRequest, nodeOnline: "true" }).success).toBe(false);
+    expect(QaRequest.safeParse({ ...sampleRequest, nodeOnline: null }).success).toBe(false);
+    expect(QaRequest.safeParse({ ...sampleRequest, nodeOnline: 1 }).success).toBe(false);
+  });
+
+  it("validates QaNodeListResponse nodes and strips unknown fields", () => {
+    const node: QaNodeListResponse["nodes"][number] = {
+      nodeId: "node-1",
+      label: "Mac mini QA",
+      platforms: ["android", "ios"],
+      projectIds: ["proj-1", "p".repeat(201)],
+      online: true,
+    };
+    const wildcard: QaNodeListResponse["nodes"][number] = {
+      nodeId: "n".repeat(201),
+      label: "L".repeat(201),
+      platforms: [],
+      projectIds: [],
+      online: false,
+    };
+
+    roundTrip(QaNodeListResponse, { nodes: [node, wildcard], anyOnline: true });
+    roundTrip(QaNodeListResponse, { nodes: [], anyOnline: false });
+
+    const stripped = QaNodeListResponse.parse({
+      nodes: [{ ...node, sessionId: "sess-secret", lastSeenAt: TS }],
+      anyOnline: true,
+      extra: "ignored",
+    });
+    expect(stripped).toEqual({ nodes: [node], anyOnline: true });
+
+    const { platforms: _p, ...missingPlatforms } = node;
+    const { projectIds: _i, ...missingProjectIds } = node;
+    const { online: _o, ...missingOnline } = node;
+    const { nodeId: _n, ...missingNodeId } = node;
+    const { label: _l, ...missingLabel } = node;
+    const invalidNodes: unknown[] = [
+      missingPlatforms,
+      missingProjectIds,
+      missingOnline,
+      missingNodeId,
+      missingLabel,
+      { ...node, nodeId: "" },
+      { ...node, label: "" },
+      { ...node, platforms: ["web"] },
+      { ...node, platforms: "android" },
+      { ...node, projectIds: [""] },
+      { ...node, projectIds: null },
+      { ...node, online: "true" },
+      { ...node, online: null },
+    ];
+    for (const invalid of invalidNodes) {
+      expect(QaNodeListResponse.safeParse({ nodes: [invalid], anyOnline: true }).success).toBe(
+        false,
+      );
+    }
+
+    expect(QaNodeListResponse.safeParse({ nodes: [node] }).success).toBe(false);
+    expect(QaNodeListResponse.safeParse({ nodes: [node], anyOnline: "yes" }).success).toBe(false);
+    expect(QaNodeListResponse.safeParse({ anyOnline: true }).success).toBe(false);
+    expect(QaNodeListResponse.safeParse({ nodes: node, anyOnline: true }).success).toBe(false);
   });
 
   it("parses qa.result through EventEnvelope", () => {
