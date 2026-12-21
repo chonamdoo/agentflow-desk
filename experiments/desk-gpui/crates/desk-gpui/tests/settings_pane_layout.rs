@@ -16,15 +16,17 @@ use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
 use crate::settings_pane::{
-    SettingsPane, SettingsPaneCallbacks, SettingsTab, measure_settings_pane_layout_in_window,
+    SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
+    measure_settings_pane_layout_in_window,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::factory_stop::{
     FactoryCommand, FactoryRequest, FactoryStopControl, StopState,
 };
 use desk_protocol::{
-    CreateProviderAccountRequest, DeskClient, DeskConfig, KillSwitchResponse,
-    ProviderAccountAuthMode, RawEventEnvelope, parse_provider_failover_event,
+    CapabilityId, CreateProviderAccountRequest, DeskClient, DeskConfig, KillSwitchResponse,
+    ProviderAccountAuthMode, RawEventEnvelope, Snapshot, is_capability_available,
+    parse_provider_failover_event,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
@@ -330,6 +332,21 @@ impl<'a> BackendPump<'a> {
         }
     }
 
+    fn sync_snapshot(&mut self, snap: &Snapshot, cx: &mut App) {
+        self.last_snapshot_settings = Some(snap.settings.clone());
+        self.pane.update(cx, |p, cx| {
+            p.sync_from_snapshot(
+                &snap.settings,
+                &snap.runner.providers,
+                &snap.projects,
+                snap.af.as_ref(),
+                &snap.server_version,
+                cx,
+            );
+        });
+        self.accounts_state.sync_from_snapshot(snap);
+    }
+
     fn apply_msg(&mut self, msg: BackendMsg, cx: &mut App) {
         match msg {
             BackendMsg::ConnectionSnapshotUpdated(_, state) => {
@@ -528,6 +545,196 @@ fn assert_ui_failover_disabled(
     Ok(())
 }
 
+fn assert_provider_actions_zero(phase: &str, counters: &BackendPumpCounters) -> Result<(), String> {
+    if counters.provider_actions_ok != 0 || counters.provider_actions_err != 0 {
+        return Err(format!(
+            "{phase}: expected 0 provider actions, got ok={} err={}",
+            counters.provider_actions_ok, counters.provider_actions_err
+        ));
+    }
+    Ok(())
+}
+
+fn fetch_fresh_snapshot(
+    runtime: &tokio::runtime::Runtime,
+    client: &DeskClient,
+    phase: &str,
+) -> Result<Snapshot, String> {
+    runtime
+        .block_on(client.get_snapshot())
+        .map_err(|err| format!("{phase}: fresh GET /api/snapshot failed: {err}"))
+}
+
+fn verify_fresh_post_write_and_reconcile_ui(
+    phase: &str,
+    runtime: &tokio::runtime::Runtime,
+    check_client: &DeskClient,
+    backend: &BackendController,
+    pump: &mut BackendPump<'_>,
+    cx: &mut App,
+) -> Result<Snapshot, String> {
+    pump.drain(phase, cx)?;
+    let fresh_snap = fetch_fresh_snapshot(runtime, check_client, phase)?;
+    assert_failover_json_disabled(phase, &fresh_snap.settings)?;
+
+    let expected_loads_ok = pump.counters.settings_loads_ok + 1;
+    let expected_loads_err = pump.counters.settings_loads_err;
+    backend.refresh_settings_document();
+    pump.wait_until(phase, cx, Duration::from_secs(10), |_, _, c| {
+        c.settings_loads_ok >= expected_loads_ok || c.settings_loads_err > expected_loads_err
+    })?;
+    if pump.counters.settings_loads_err != expected_loads_err {
+        return Err(format!(
+            "{phase}: post-write GET /api/settings returned error"
+        ));
+    }
+
+    pump.sync_snapshot(&fresh_snap, cx);
+    assert_ui_failover_disabled(phase, pump.pane, Some(&fresh_snap.settings), cx)?;
+    assert_provider_actions_zero(phase, &pump.counters)?;
+    Ok(fresh_snap)
+}
+
+fn is_forbidden_failover_probe_tag(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    lower.contains("failover")
+        || lower.contains("auto-switch")
+        || lower.contains("auto_switch")
+        || lower.contains("backup")
+}
+
+fn measure_rendered_live_settings_pane(
+    pane: &gpui::Entity<SettingsPane>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let prev_state = pane.read_with(cx, |p, _| (p.theme_mode, p.active_tab));
+    let expected_models_cards = pane.read_with(cx, |p, _| {
+        if is_capability_available(p.capabilities.as_ref(), CapabilityId::SettingsUtilityModel) {
+            5
+        } else {
+            4
+        }
+    });
+
+    let outcome = (|| -> Result<(), String> {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for tab in [SettingsTab::Models, SettingsTab::General] {
+                for width in [640.0_f32, 1020.0] {
+                    let probe_slot: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+                    let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> =
+                        Rc::new(RefCell::new(None));
+                    let outer_cap = Rc::clone(&outer_slot);
+
+                    let content = pane.update(cx, |p, cx| {
+                        p.theme_mode = mode;
+                        p.active_tab = tab;
+                        p.layout_probe = Some(Rc::clone(&probe_slot));
+                        p.render_pane_content(palette, true, true, cx)
+                    });
+                    let measured_content = div()
+                        .w_full()
+                        .max_w(px(crate::theme::settings_layout::CARD_MAX_WIDTH_PX))
+                        .min_w_0()
+                        .child(content);
+                    let mut root = div()
+                        .w(px(width))
+                        .px(px(crate::theme::space::S6U))
+                        .py(px(crate::theme::space::S6U))
+                        .flex()
+                        .justify_center()
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Some(first) = children.first().copied() {
+                                *outer_cap.borrow_mut() = Some(first);
+                            }
+                        })
+                        .child(measured_content)
+                        .into_any_element();
+                    root.prepaint_as_root(
+                        point(px(0.0), px(0.0)),
+                        size(
+                            AvailableSpace::Definite(px(width)),
+                            AvailableSpace::Definite(px(800.0)),
+                        ),
+                        window,
+                        cx,
+                    );
+                    pane.update(cx, |p, _| {
+                        p.layout_probe = None;
+                    });
+
+                    let outer = outer_slot.borrow().ok_or_else(|| {
+                        format!(
+                            "live settings pane missing root bounds {tab:?}/{mode:?}@{width}"
+                        )
+                    })?;
+                    let root_left = f32::from(outer.left());
+                    let root_right = f32::from(outer.right());
+                    if f32::from(outer.size.width) <= 0.0 || f32::from(outer.size.height) <= 0.0 {
+                        return Err(format!(
+                            "live settings pane collapsed bounds {tab:?}/{mode:?}@{width}: {outer:?}"
+                        ));
+                    }
+
+                    let probed = probe_slot.borrow();
+                    if !probed.iter().any(|(tag, _)| tag == "settings-header[0]") {
+                        return Err(format!(
+                            "live settings pane missing settings-header[0] on {tab:?}/{mode:?}@{width}"
+                        ));
+                    }
+                    let body_cards_count = probed
+                        .iter()
+                        .filter(|(tag, _)| tag.starts_with("settings-body["))
+                        .count();
+                    if tab == SettingsTab::Models && body_cards_count != expected_models_cards {
+                        return Err(format!(
+                            "live settings pane Models expected {expected_models_cards} body cards, got {body_cards_count} at {mode:?}@{width}"
+                        ));
+                    }
+                    if tab == SettingsTab::General && body_cards_count == 0 {
+                        return Err(format!(
+                            "live settings pane General missing body cards at {mode:?}@{width}"
+                        ));
+                    }
+                    if let Some((bad_tag, _)) = probed
+                        .iter()
+                        .find(|(tag, _)| is_forbidden_failover_probe_tag(tag))
+                    {
+                        return Err(format!(
+                            "live settings pane rendered forbidden failover probe '{bad_tag}' on {tab:?}/{mode:?}@{width}"
+                        ));
+                    }
+                    for (tag, pb) in probed.iter() {
+                        let pw = f32::from(pb.size.width);
+                        let ph = f32::from(pb.size.height);
+                        if pw <= 0.0 || ph <= 0.0 {
+                            return Err(format!(
+                                "live settings pane zero-size probe '{tag}' on {tab:?}/{mode:?}@{width}: {pw}x{ph}"
+                            ));
+                        }
+                        if f32::from(pb.left()) < root_left - 0.5
+                            || f32::from(pb.right()) > root_right + 0.5
+                        {
+                            return Err(format!(
+                                "live settings pane probe '{tag}' overflow on {tab:?}/{mode:?}@{width}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    pane.update(cx, |p, _| {
+        p.layout_probe = None;
+        p.theme_mode = prev_state.0;
+        p.active_tab = prev_state.1;
+    });
+    outcome
+}
+
 fn measure_rendered_accounts_and_toast(
     accounts_state: &ProviderAccountsViewState,
     window: &mut Window,
@@ -571,12 +778,18 @@ fn measure_rendered_accounts_and_toast(
             let probe = Arc::new(Mutex::new(BTreeMap::new()));
             let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
             let outer_cap = Rc::clone(&outer_slot);
+            let sections_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let sections_cap = Rc::clone(&sections_slot);
             let card = render_provider_accounts_settings_observed(
                 accounts_state,
                 palette,
                 |_| {},
                 Some(Arc::clone(&probe)),
-            );
+            )
+            .on_children_prepainted(move |children, _, _| {
+                *sections_cap.borrow_mut() = children;
+            });
             let mut root = div()
                 .w(px(width))
                 .on_children_prepainted(move |children, _, _| {
@@ -606,10 +819,47 @@ fn measure_rendered_accounts_and_toast(
                     "provider accounts bounds invalid at {mode:?}@{width}: {outer:?}"
                 ));
             }
+            let sections = sections_slot.borrow();
+            if sections.len() != 3 {
+                return Err(format!(
+                    "provider accounts expected 3 top-level sections at {mode:?}@{width}, got {}",
+                    sections.len()
+                ));
+            }
+            for (ix, sb) in sections.iter().enumerate() {
+                if f32::from(sb.size.width) <= 0.0
+                    || f32::from(sb.size.height) <= 0.0
+                    || f32::from(sb.right()) > f32::from(outer.right()) + 1.0
+                {
+                    return Err(format!(
+                        "provider accounts section #{ix} invalid at {mode:?}@{width}: {sb:?}"
+                    ));
+                }
+            }
             let probe_map = probe.lock().expect("provider accounts probe");
+            for required_key in [
+                "accounts-card-first",
+                "accounts-card-last",
+                "acct-row-0-info",
+                "acct-row-0-actions",
+            ] {
+                let pb = probe_map.get(required_key).copied().ok_or_else(|| {
+                    format!(
+                        "missing provider accounts probe key '{required_key}' at {mode:?}@{width}"
+                    )
+                })?;
+                if f32::from(pb.size.width) <= 0.0
+                    || f32::from(pb.size.height) <= 0.0
+                    || f32::from(pb.right()) > f32::from(outer.right()) + 1.0
+                {
+                    return Err(format!(
+                        "invalid provider accounts probe '{required_key}' at {mode:?}@{width}: {pb:?}"
+                    ));
+                }
+            }
             if probe_map
                 .keys()
-                .any(|k| k.contains("failover") || k.contains("auto-switch"))
+                .any(|k| is_forbidden_failover_probe_tag(k))
             {
                 return Err(format!(
                     "unexpected failover control probe key at {mode:?}@{width}: {:?}",
@@ -735,9 +985,27 @@ fn verify_account_failover_real_server_e2e(
         if legacy_resp["providers"]["autoSwitchOnLimit"] != Value::Bool(false) {
             return Err("legacy-global-patch: expected autoSwitchOnLimit=false in response".to_string());
         }
+        let legacy_snap = client
+            .get_snapshot()
+            .await
+            .map_err(|_| "legacy-global-patch: post-write GET /api/snapshot failed".to_string())?;
+        assert_failover_json_disabled("legacy-global-patch", &legacy_snap.settings)?;
+        let legacy_doc = client
+            .get_settings_document()
+            .await
+            .map_err(|_| "legacy-global-patch: post-write GET /api/settings failed".to_string())?;
+        if legacy_doc.providers.auto_switch_on_limit {
+            return Err(
+                "legacy-global-patch: GET /api/settings auto_switch_on_limit must be false"
+                    .to_string(),
+            );
+        }
 
         Ok::<_, String>((c1.account.id, c2.account.id, x1.account.id))
     })?;
+
+    let check_client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
+        .expect("DeskClient");
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
@@ -801,6 +1069,9 @@ fn verify_account_failover_real_server_e2e(
         pump.last_snapshot_settings.as_ref(),
         cx,
     )?;
+    assert_provider_actions_zero("initial-load", &pump.counters)?;
+    let initial_fresh_snap = fetch_fresh_snapshot(&runtime, &check_client, "initial-load")?;
+    assert_failover_json_disabled("initial-load", &initial_fresh_snap.settings)?;
 
     let conn_gen = backend.connection_generation();
     for (phase, provider, enable) in [
@@ -809,6 +1080,7 @@ fn verify_account_failover_real_server_e2e(
         ("agy-disable-patch", "agy", false),
     ] {
         pump.drain(phase, cx)?;
+        pump.last_snapshot_settings = None;
         let expected_ok = pump.counters.settings_patches_ok + 1;
         let expected_err = pump.counters.settings_patches_err;
         backend.patch_settings_document(conn_gen, legacy_failover_patch(provider, Some(enable), None));
@@ -818,11 +1090,16 @@ fn verify_account_failover_real_server_e2e(
         if pump.counters.settings_patches_err != expected_err {
             return Err(format!("{phase}: PATCH /api/settings returned error"));
         }
-        assert_ui_failover_disabled(phase, &pane, pump.last_snapshot_settings.as_ref(), cx)?;
+        verify_fresh_post_write_and_reconcile_ui(
+            phase,
+            &runtime,
+            &check_client,
+            &backend,
+            &mut pump,
+            cx,
+        )?;
     }
 
-    let check_client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
-        .expect("DeskClient");
     runtime.block_on(async {
         let cross_provider_err = check_client
             .patch_settings(&legacy_failover_patch(
@@ -839,8 +1116,17 @@ fn verify_account_failover_real_server_e2e(
         }
         Ok::<_, String>(())
     })?;
+    verify_fresh_post_write_and_reconcile_ui(
+        "cross-provider-backup-reject",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
 
     pump.drain("claude-add-first-backup", cx)?;
+    pump.last_snapshot_settings = None;
     let expected_ok = pump.counters.settings_patches_ok + 1;
     let expected_err = pump.counters.settings_patches_err;
     backend.patch_settings_document(
@@ -856,65 +1142,135 @@ fn verify_account_failover_real_server_e2e(
     if pump.counters.settings_patches_err != expected_err {
         return Err("claude-add-first-backup: PATCH /api/settings returned error".to_string());
     }
-    assert_ui_failover_disabled(
+    verify_fresh_post_write_and_reconcile_ui(
         "claude-add-first-backup",
-        &pane,
-        pump.last_snapshot_settings.as_ref(),
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
         cx,
     )?;
 
-    runtime.block_on(async {
-        for (phase, ids) in [
-            ("claude-add-second-backup", vec![c2_id.clone(), c1_id.clone()]),
-            ("claude-reorder-backup", vec![c1_id.clone(), c2_id.clone()]),
-            ("claude-remove-backup", vec![c1_id.clone()]),
-            ("claude-readd-backup", vec![c1_id.clone(), c2_id.clone()]),
-        ] {
-            let resp = check_client
-                .patch_settings(&legacy_failover_patch("claude", Some(true), Some(&ids)))
-                .await
-                .map_err(|_| format!("{phase}: PATCH /api/settings failed"))?;
-            assert_failover_json_disabled(phase, &resp)?;
-        }
+    for (phase, ids) in [
+        ("claude-add-second-backup", vec![c2_id.clone(), c1_id.clone()]),
+        ("claude-reorder-backup", vec![c1_id.clone(), c2_id.clone()]),
+        ("claude-remove-backup", vec![c1_id.clone()]),
+        ("claude-readd-backup", vec![c1_id.clone(), c2_id.clone()]),
+    ] {
+        let resp = runtime
+            .block_on(check_client.patch_settings(&legacy_failover_patch(
+                "claude",
+                Some(true),
+                Some(&ids),
+            )))
+            .map_err(|_| format!("{phase}: PATCH /api/settings failed"))?;
+        assert_failover_json_disabled(phase, &resp)?;
+        verify_fresh_post_write_and_reconcile_ui(
+            phase,
+            &runtime,
+            &check_client,
+            &backend,
+            &mut pump,
+            cx,
+        )?;
+    }
 
-        let combined_resp = check_client
-            .patch_settings(&json!({
-                "worktrees": { "afterDays": 14 },
-                "providers": {
-                    "autoSwitchOnLimit": true,
-                    "accountFailover": {
-                        "claude": {
-                            "autoSwitchOnLimit": true,
-                            "backupAccountIds": [c1_id.clone(), c2_id.clone()]
-                        },
-                        "codex": {
-                            "autoSwitchOnLimit": true,
-                            "backupAccountIds": [x1_id.clone()]
-                        }
+    let combined_resp = runtime
+        .block_on(check_client.patch_settings(&json!({
+            "worktrees": { "afterDays": 14 },
+            "providers": {
+                "autoSwitchOnLimit": true,
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": [c1_id.clone(), c2_id.clone()]
+                    },
+                    "codex": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": [x1_id.clone()]
                     }
                 }
-            }))
-            .await
-            .map_err(|_| "legacy-combined-with-unrelated: PATCH /api/settings failed".to_string())?;
-        assert_failover_json_disabled("legacy-combined-with-unrelated", &combined_resp)?;
-        if combined_resp["worktrees"]["afterDays"] != json!(14) {
+            }
+        })))
+        .map_err(|_| "legacy-combined-with-unrelated: PATCH /api/settings failed".to_string())?;
+    assert_failover_json_disabled("legacy-combined-with-unrelated", &combined_resp)?;
+    if combined_resp["worktrees"]["afterDays"] != json!(14) {
+        return Err(
+            "legacy-combined-with-unrelated: unrelated worktrees.afterDays not saved".to_string(),
+        );
+    }
+    let combined_snap = verify_fresh_post_write_and_reconcile_ui(
+        "legacy-combined-with-unrelated",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
+    if combined_snap.settings["worktrees"]["afterDays"] != json!(14) {
+        return Err(
+            "legacy-combined-with-unrelated: post-write GET missing worktrees.afterDays=14"
+                .to_string(),
+        );
+    }
+    pane.read_with(cx, |p, _| {
+        if p.settings.worktrees.after_days != 14 {
             return Err(
-                "legacy-combined-with-unrelated: unrelated worktrees.afterDays not saved"
+                "legacy-combined-with-unrelated: reconciled pane worktrees.after_days != 14"
                     .to_string(),
             );
         }
-
-        let reordered = check_client
-            .reorder_provider_accounts(&[c2_id.clone(), c1_id.clone(), x1_id.clone()])
-            .await
-            .map_err(|_| "manual-account-reorder: POST reorder failed".to_string())?;
-        if reordered.first().map(|a| a.account.id.as_str()) != Some(c2_id.as_str()) {
-            return Err("manual-account-reorder: expected c2 first after reorder".to_string());
-        }
-        Ok::<_, String>(())
+        Ok(())
     })?;
 
+    let reordered = runtime
+        .block_on(check_client.reorder_provider_accounts(&[
+            c2_id.clone(),
+            c1_id.clone(),
+            x1_id.clone(),
+        ]))
+        .map_err(|_| "manual-account-reorder: POST reorder failed".to_string())?;
+    if reordered.first().map(|a| a.account.id.as_str()) != Some(c2_id.as_str()) {
+        return Err("manual-account-reorder: expected c2 first after reorder".to_string());
+    }
+    pump.drain("manual-account-reorder", cx)?;
+    let expected_accounts_ok = pump.counters.provider_accounts_ok + 1;
+    let expected_accounts_err = pump.counters.provider_accounts_err;
+    backend.refresh_provider_accounts();
+    pump.wait_until(
+        "manual-account-reorder",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| {
+            c.provider_accounts_ok >= expected_accounts_ok
+                || c.provider_accounts_err > expected_accounts_err
+        },
+    )?;
+    if pump.counters.provider_accounts_err != expected_accounts_err {
+        return Err("manual-account-reorder: GET /api/provider-accounts failed".to_string());
+    }
+    if pump
+        .accounts_state
+        .accounts
+        .first()
+        .map(|a| a.account.id.as_str())
+        != Some(c2_id.as_str())
+    {
+        return Err(
+            "manual-account-reorder: reconciled accounts_state missing c2 first".to_string(),
+        );
+    }
+    verify_fresh_post_write_and_reconcile_ui(
+        "manual-account-reorder",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
+
     pump.drain("unrelated-mobile-setting-patch", cx)?;
+    pump.last_snapshot_settings = None;
     let expected_patch_ok = pump.counters.settings_patches_ok + 1;
     let expected_patch_err = pump.counters.settings_patches_err;
     backend.patch_settings_document(
@@ -932,6 +1288,25 @@ fn verify_account_failover_real_server_e2e(
     if pump.counters.settings_patches_err != expected_patch_err {
         return Err("unrelated-mobile-setting-patch: PATCH failed".to_string());
     }
+    let mobile_snap = verify_fresh_post_write_and_reconcile_ui(
+        "unrelated-mobile-setting-patch",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    )?;
+    if mobile_snap.settings["worktrees"]["afterDays"] != json!(14) {
+        return Err(
+            "unrelated-mobile-setting-patch: post-write GET worktrees.afterDays != 14".to_string(),
+        );
+    }
+    if mobile_snap.settings["mobile"]["allowConversationAccountSwitch"] != Value::Bool(true) {
+        return Err(
+            "unrelated-mobile-setting-patch: post-write GET mobile.allowConversationAccountSwitch != true"
+                .to_string(),
+        );
+    }
     pane.read_with(cx, |p, _| {
         if p.settings.worktrees.after_days != 14 {
             return Err("unrelated-mobile-setting-patch: worktrees.after_days != 14".to_string());
@@ -944,22 +1319,53 @@ fn verify_account_failover_real_server_e2e(
         }
         Ok(())
     })?;
-    assert_ui_failover_disabled(
-        "unrelated-mobile-setting-patch",
-        &pane,
-        pump.last_snapshot_settings.as_ref(),
-        cx,
-    )?;
 
     measure_rendered_accounts_and_toast(pump.accounts_state, window, cx)?;
+    measure_rendered_live_settings_pane(&pane, window, cx)?;
 
     pump.drain("offline-pre-shutdown-drain", cx)?;
+    let confirmed_compaction_before =
+        pane.read_with(cx, |p, _| p.confirmed_compaction_threshold());
+    let compaction_input_before =
+        pane.read_with(cx, |p, _| p.global_compaction_threshold_input.text().to_string());
+    let optimistic_compaction_pct = if confirmed_compaction_before == Some(75) {
+        40
+    } else {
+        75
+    };
     let ok_before_shutdown = pump.counters.settings_patches_ok;
     let err_before_shutdown = pump.counters.settings_patches_err;
     server_1.shutdown();
-    backend.patch_settings_document(conn_gen, json!({ "worktrees": { "afterDays": 21 } }));
+
+    pane.update(cx, |p, cx| {
+        p.apply_global_compaction_threshold(optimistic_compaction_pct, cx);
+    });
+    pane.read_with(cx, |p, _| {
+        if p.settings.effective_auto_compact_threshold_percent() != Some(optimistic_compaction_pct)
+        {
+            return Err(format!(
+                "offline-pane-rollback: expected optimistic compaction threshold {optimistic_compaction_pct}, got {:?}",
+                p.settings.effective_auto_compact_threshold_percent()
+            ));
+        }
+        if p.confirmed_compaction_threshold() != confirmed_compaction_before {
+            return Err(format!(
+                "offline-pane-rollback: confirmed compaction mutated before ack: {:?}",
+                p.confirmed_compaction_threshold()
+            ));
+        }
+        if p.global_compaction_threshold_input.text()
+            != optimistic_compaction_pct.to_string().as_str()
+        {
+            return Err(format!(
+                "offline-pane-rollback: expected optimistic compaction input {optimistic_compaction_pct}, got {}",
+                p.global_compaction_threshold_input.text()
+            ));
+        }
+        Ok(())
+    })?;
     pump.wait_until(
-        "offline-patch-error",
+        "offline-pane-rollback",
         cx,
         Duration::from_secs(10),
         |_, _, c| {
@@ -969,10 +1375,72 @@ fn verify_account_failover_real_server_e2e(
     )?;
     if pump.counters.settings_patches_ok != ok_before_shutdown {
         return Err(
-            "offline-patch-error: unexpected successful settings patch after shutdown".to_string(),
+            "offline-pane-rollback: unexpected successful settings patch after shutdown"
+                .to_string(),
         );
     }
     if pump.counters.settings_patches_err != err_before_shutdown + 1 {
+        return Err("offline-pane-rollback: missing expected patch error".to_string());
+    }
+    pane.read_with(cx, |p, _| {
+        if p.settings.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
+            return Err(format!(
+                "offline-pane-rollback: compaction threshold did not roll back to {:?}, got {:?}",
+                confirmed_compaction_before,
+                p.settings.effective_auto_compact_threshold_percent()
+            ));
+        }
+        if p.confirmed_compaction_threshold() != confirmed_compaction_before {
+            return Err(format!(
+                "offline-pane-rollback: confirmed compaction mutated on failure: {:?}",
+                p.confirmed_compaction_threshold()
+            ));
+        }
+        if p.global_compaction_threshold_input.text() != compaction_input_before.as_str() {
+            return Err(format!(
+                "offline-pane-rollback: compaction input did not roll back to '{compaction_input_before}', got '{}'",
+                p.global_compaction_threshold_input.text()
+            ));
+        }
+        if p.settings.worktrees.after_days != 14 {
+            return Err(
+                "offline-pane-rollback: worktrees.after_days mutated on failure".to_string(),
+            );
+        }
+        if !p.settings.mobile.allow_conversation_account_switch {
+            return Err("offline-pane-rollback: mobile switch mutated on failure".to_string());
+        }
+        if !p.notice.as_ref().is_some_and(|(_, is_err)| *is_err) {
+            return Err("offline-pane-rollback: expected error notice on pane".to_string());
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "offline-pane-rollback",
+        &pane,
+        pump.last_snapshot_settings.as_ref(),
+        cx,
+    )?;
+    assert_provider_actions_zero("offline-pane-rollback", &pump.counters)?;
+
+    let ok_before_direct_offline = pump.counters.settings_patches_ok;
+    let err_before_direct_offline = pump.counters.settings_patches_err;
+    backend.patch_settings_document(conn_gen, json!({ "worktrees": { "afterDays": 21 } }));
+    pump.wait_until(
+        "offline-patch-error",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| {
+            c.settings_patches_err > err_before_direct_offline
+                || c.settings_patches_ok > ok_before_direct_offline
+        },
+    )?;
+    if pump.counters.settings_patches_ok != ok_before_direct_offline {
+        return Err(
+            "offline-patch-error: unexpected successful settings patch after shutdown".to_string(),
+        );
+    }
+    if pump.counters.settings_patches_err != err_before_direct_offline + 1 {
         return Err("offline-patch-error: missing expected patch error".to_string());
     }
     pane.read_with(cx, |p, _| {
@@ -981,6 +1449,11 @@ fn verify_account_failover_real_server_e2e(
         }
         if !p.settings.mobile.allow_conversation_account_switch {
             return Err("offline-patch-error: mobile switch mutated on failure".to_string());
+        }
+        if p.settings.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
+            return Err(
+                "offline-patch-error: compaction threshold mutated on failure".to_string(),
+            );
         }
         if !p.notice.as_ref().is_some_and(|(_, is_err)| *is_err) {
             return Err("offline-patch-error: expected error notice on pane".to_string());
@@ -993,15 +1466,15 @@ fn verify_account_failover_real_server_e2e(
         pump.last_snapshot_settings.as_ref(),
         cx,
     )?;
+    assert_provider_actions_zero("offline-patch-error", &pump.counters)?;
 
     drop(backend);
 
     let (base_url_2, mut server_2) =
         start_isolated_desk_server(&root, &data_dir, &fake_host_home, token);
+    let client_2_check = DeskClient::new(DeskConfig::new(&base_url_2, token).expect("DeskConfig"))
+        .expect("DeskClient");
     runtime.block_on(async {
-        let client_2_check =
-            DeskClient::new(DeskConfig::new(&base_url_2, token).expect("DeskConfig"))
-                .expect("DeskClient");
         let snap_2 = client_2_check
             .get_snapshot()
             .await
@@ -1023,6 +1496,12 @@ fn verify_account_failover_real_server_e2e(
                     .to_string(),
             );
         }
+        if doc_2.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
+            return Err(format!(
+                "restart-api-check: offline compaction threshold unexpectedly persisted: {:?}",
+                doc_2.effective_auto_compact_threshold_percent()
+            ));
+        }
         let accounts_2 = client_2_check
             .list_provider_accounts()
             .await
@@ -1032,6 +1511,16 @@ fn verify_account_failover_real_server_e2e(
                 "restart-api-check: expected 3 accounts after restart, got {}",
                 accounts_2.accounts.len()
             ));
+        }
+        if accounts_2
+            .accounts
+            .first()
+            .map(|a| a.account.id.as_str())
+            != Some(c2_id.as_str())
+        {
+            return Err(
+                "restart-api-check: expected c2 first after restart".to_string(),
+            );
         }
         Ok::<_, String>(())
     })?;
@@ -1074,6 +1563,11 @@ fn verify_account_failover_real_server_e2e(
                     .to_string(),
             );
         }
+        if p.settings.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
+            return Err(
+                "restart-reload: pane_2 compaction threshold unexpectedly mutated".to_string(),
+            );
+        }
         Ok(())
     })?;
     assert_ui_failover_disabled(
@@ -1082,6 +1576,17 @@ fn verify_account_failover_real_server_e2e(
         pump_2.last_snapshot_settings.as_ref(),
         cx,
     )?;
+    assert_provider_actions_zero("restart-reload", &pump_2.counters)?;
+    verify_fresh_post_write_and_reconcile_ui(
+        "restart-reload",
+        &runtime,
+        &client_2_check,
+        &backend_2,
+        &mut pump_2,
+        cx,
+    )?;
+    measure_rendered_accounts_and_toast(pump_2.accounts_state, window, cx)?;
+    measure_rendered_live_settings_pane(&pane_2, window, cx)?;
 
     drop(backend_2);
     server_2.shutdown();
