@@ -44,12 +44,14 @@ const BASE_EPOCH: i64 = 1_766_100_000;
 
 struct MapCandidateSource {
     entries: Mutex<BTreeMap<SupportedProvider, AutoUpdateCandidateSnapshot>>,
+    supported_auto_update_providers: &'static [SupportedProvider],
 }
 
 impl MapCandidateSource {
-    fn new() -> Self {
+    fn new(supported_auto_update_providers: &'static [SupportedProvider]) -> Self {
         Self {
             entries: Mutex::new(BTreeMap::new()),
+            supported_auto_update_providers,
         }
     }
 
@@ -68,12 +70,16 @@ impl AutoUpdateCandidateSource for MapCandidateSource {
         _data_dir: &Path,
         _current_version: Option<&str>,
     ) -> AutoUpdateCandidateSnapshot {
-        self.entries
+        let mut snap = self
+            .entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&provider)
             .cloned()
-            .unwrap_or_else(AutoUpdateCandidateSnapshot::unavailable)
+            .unwrap_or_else(AutoUpdateCandidateSnapshot::unavailable);
+        snap.opt_in_auto_update_supported = snap.opt_in_auto_update_supported
+            && self.supported_auto_update_providers.contains(&provider);
+        snap
     }
 }
 
@@ -223,7 +229,7 @@ struct AutoUpdateFx {
     candidates: Arc<MapCandidateSource>,
     use_candidate_override: bool,
     probe_hook: Option<Arc<ControlledProbeHook>>,
-    simulate_provider_support: bool,
+    supported_auto_update_providers: &'static [SupportedProvider],
 }
 
 impl Drop for AutoUpdateFx {
@@ -233,16 +239,19 @@ impl Drop for AutoUpdateFx {
 }
 
 impl AutoUpdateFx {
-    async fn start(simulate_provider_support: bool) -> Self {
-        Self::start_with_options(simulate_provider_support, true, BASE_EPOCH).await
+    async fn start(supported_auto_update_providers: &'static [SupportedProvider]) -> Self {
+        Self::start_with_options(supported_auto_update_providers, true, BASE_EPOCH).await
     }
 
-    async fn start_real_lookup(simulate_provider_support: bool, initial_epoch: i64) -> Self {
-        Self::start_with_options(simulate_provider_support, false, initial_epoch).await
+    async fn start_real_lookup(
+        supported_auto_update_providers: &'static [SupportedProvider],
+        initial_epoch: i64,
+    ) -> Self {
+        Self::start_with_options(supported_auto_update_providers, false, initial_epoch).await
     }
 
     async fn start_with_options(
-        simulate_provider_support: bool,
+        supported_auto_update_providers: &'static [SupportedProvider],
         use_candidate_override: bool,
         initial_epoch: i64,
     ) -> Self {
@@ -263,10 +272,10 @@ impl AutoUpdateFx {
             home_dir,
             bin_dir,
             clock: Arc::new(SyntheticAutoUpdateClock::new(initial_epoch)),
-            candidates: Arc::new(MapCandidateSource::new()),
+            candidates: Arc::new(MapCandidateSource::new(supported_auto_update_providers)),
             use_candidate_override,
             probe_hook: None,
-            simulate_provider_support,
+            supported_auto_update_providers,
         };
         fx.boot_server(HostMode::Normal).await;
         fx
@@ -327,8 +336,11 @@ impl AutoUpdateFx {
         if let Some(hook) = &self.probe_hook {
             mgr.set_post_update_probe_hook(Arc::clone(hook) as Arc<_>);
         }
-        if self.simulate_provider_support {
-            mgr.set_opt_in_auto_update_override_for_test(SupportedProvider::Codex, Some(true));
+        for provider in SupportedProvider::ALL {
+            mgr.set_opt_in_auto_update_override_for_test(
+                provider,
+                Some(self.supported_auto_update_providers.contains(&provider)),
+            );
         }
         self.srv = Some(srv);
     }
@@ -533,7 +545,7 @@ fn stable_candidate(version: &str, published_secs: i64) -> AutoUpdateCandidateSn
 
 #[tokio::test]
 async fn default_off_capability_gate_validation_and_mobile_owner_enforcement() {
-    let fx = AutoUpdateFx::start(false).await;
+    let fx = AutoUpdateFx::start(&[]).await;
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
     let codex = fx.install_fake_cli("codex", "0.179.0", "0.180.0");
     let agy = fx.install_fake_cli("agy", "1.6.0", "1.6.1");
@@ -552,6 +564,10 @@ async fn default_off_capability_gate_validation_and_mobile_owner_enforcement() {
 
     let (snap_st, snap) = fx.req(Method::GET, "/api/snapshot", None).await;
     assert_eq!(snap_st, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["providers.cli_update"]["state"],
+        "available"
+    );
     assert_eq!(
         snap["capabilities"]["items"]["providers.cli_auto_update"]["state"],
         "unavailable"
@@ -723,9 +739,13 @@ async fn default_off_capability_gate_validation_and_mobile_owner_enforcement() {
 
 #[tokio::test]
 async fn synthetic_clock_24h_soak_clock_regression_and_mid_timer_consent_revocation() {
-    let fx = AutoUpdateFx::start(true).await;
+    let fx = AutoUpdateFx::start(&[SupportedProvider::Claude]).await;
     let (snap_st, snap) = fx.req(Method::GET, "/api/snapshot", None).await;
     assert_eq!(snap_st, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["providers.cli_update"]["state"],
+        "available"
+    );
     assert_eq!(
         snap["capabilities"]["items"]["providers.cli_auto_update"]["state"],
         "available"
@@ -841,7 +861,7 @@ async fn synthetic_clock_24h_soak_clock_regression_and_mid_timer_consent_revocat
 
 #[tokio::test]
 async fn transient_retry_cap_persists_across_restart_and_permanent_uncertain_never_retry() {
-    let mut fx = AutoUpdateFx::start(true).await;
+    let mut fx = AutoUpdateFx::start(&[SupportedProvider::Claude, SupportedProvider::Codex]).await;
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
     let codex = fx.install_fake_cli("codex", "2.0.0", "1.9.0");
 
@@ -967,7 +987,7 @@ async fn transient_retry_cap_persists_across_restart_and_permanent_uncertain_nev
 
 #[tokio::test]
 async fn idle_protection_concurrent_lock_and_interrupted_restart_recovery() {
-    let mut fx = AutoUpdateFx::start(true).await;
+    let mut fx = AutoUpdateFx::start(&[SupportedProvider::Claude]).await;
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
     let pub_secs = BASE_EPOCH - AUTO_UPDATE_SOAK_WINDOW_SECS - 60;
     fx.candidates.set(
@@ -1148,7 +1168,7 @@ async fn idle_protection_concurrent_lock_and_interrupted_restart_recovery() {
 
 #[tokio::test]
 async fn pre_post_verification_stale_probe_guard_and_partial_failure_pause_recovery() {
-    let mut fx = AutoUpdateFx::start(true).await;
+    let mut fx = AutoUpdateFx::start(&[SupportedProvider::Claude]).await;
     let hook = Arc::new(ControlledProbeHook::new());
     fx.probe_hook = Some(Arc::clone(&hook));
     fx.server()
@@ -1451,7 +1471,7 @@ async fn pre_post_verification_stale_probe_guard_and_partial_failure_pause_recov
 
 #[tokio::test]
 async fn http_login_routes_defer_updates_and_clear_on_lease_expiry_or_ready_probe() {
-    let fx = AutoUpdateFx::start(true).await;
+    let fx = AutoUpdateFx::start(&[SupportedProvider::Claude]).await;
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
     let pub_secs = BASE_EPOCH - AUTO_UPDATE_SOAK_WINDOW_SECS - 60;
     fx.candidates.set(
@@ -1565,7 +1585,7 @@ async fn http_login_routes_defer_updates_and_clear_on_lease_expiry_or_ready_prob
 
 #[tokio::test]
 async fn forward_clock_jump_restart_epoch_seeding_and_live_mcp_executable_check() {
-    let mut fx = AutoUpdateFx::start(true).await;
+    let mut fx = AutoUpdateFx::start(&[SupportedProvider::Claude]).await;
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
     let pub_secs = BASE_EPOCH;
     fx.candidates.set(
@@ -1724,7 +1744,7 @@ impl PostUpdateProbeHook for RevokeDuringPreUpdateHook {
 
 #[tokio::test]
 async fn pre_spawn_consent_revocation_aborts_cleanly_without_retry_or_uncertain_failure() {
-    let fx = AutoUpdateFx::start(true).await;
+    let fx = AutoUpdateFx::start(&[SupportedProvider::Claude]).await;
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
     let pub_secs = BASE_EPOCH - AUTO_UPDATE_SOAK_WINDOW_SECS - 60;
     fx.candidates.set(
@@ -1802,7 +1822,7 @@ async fn real_official_lookup_pipeline_drives_24h_soak_auto_update_and_mobile_su
         }
     });
 
-    let fx = AutoUpdateFx::start_real_lookup(true, pub_secs + 120).await;
+    let fx = AutoUpdateFx::start_real_lookup(&[], pub_secs + 120).await;
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
     set_test_provider_update_registry(
         fx.server(),
@@ -1839,6 +1859,46 @@ async fn real_official_lookup_pipeline_drives_24h_soak_auto_update_and_mobile_su
         "{closed_tick:?}"
     );
     assert_eq!(claude.update_count(), 0);
+
+    fx.server()
+        .provider_update_manager()
+        .set_opt_in_auto_update_override_for_test(SupportedProvider::Codex, Some(true));
+
+    let (snap_other_st, snap_other) = fx.req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_other_st, StatusCode::OK, "{snap_other}");
+    assert_eq!(
+        snap_other["capabilities"]["items"]["providers.cli_auto_update"]["state"],
+        "available"
+    );
+
+    let (st_other, status_other) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st_other, StatusCode::OK, "{status_other}");
+    assert_eq!(status_other["currentVersion"], "1.9.0");
+    assert_eq!(status_other["latestVersion"], "1.10.0");
+    assert_eq!(status_other["newVersionAvailable"], true);
+    assert_eq!(status_other["checkStatus"], "update_available");
+    assert_eq!(status_other["autoUpdate"]["enabled"], true);
+    assert_eq!(status_other["autoUpdate"]["effectiveEnabled"], false);
+    assert_eq!(status_other["autoUpdate"]["eligible"], false);
+
+    let other_provider_tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(
+            other_provider_tick,
+            AutoUpdateTickOutcome::Skipped { ref reason } if reason == "skip_auto_disabled"
+        ),
+        "{other_provider_tick:?}"
+    );
+    assert_eq!(claude.update_count(), 0);
+
+    fx.server()
+        .provider_update_manager()
+        .set_opt_in_auto_update_override_for_test(SupportedProvider::Codex, Some(false));
 
     fx.server()
         .provider_update_manager()
@@ -1909,7 +1969,7 @@ async fn real_official_lookup_pipeline_drives_24h_soak_auto_update_and_mobile_su
 #[tokio::test]
 async fn auto_unchanged_pauses_without_loop_isolated_claude_dir_verified_and_per_account_auth_leases()
  {
-    let fx = AutoUpdateFx::start(true).await;
+    let fx = AutoUpdateFx::start(&[SupportedProvider::Claude]).await;
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.9.0");
     let pub_secs = BASE_EPOCH - AUTO_UPDATE_SOAK_WINDOW_SECS - 60;
     fx.candidates.set(
@@ -2085,4 +2145,53 @@ exit 0
             .any(|v| v == &format!("account_unauthenticated:{acc_a_id}")),
         "{issues:?}"
     );
+}
+
+#[tokio::test]
+async fn unsupported_provider_stays_disabled_when_global_auto_capability_is_claude_only() {
+    let fx = AutoUpdateFx::start(&[SupportedProvider::Claude]).await;
+    let codex = fx.install_fake_cli("codex", "0.179.0", "0.180.0");
+
+    let pub_secs = BASE_EPOCH - AUTO_UPDATE_SOAK_WINDOW_SECS - 120;
+    fx.candidates.set(
+        SupportedProvider::Codex,
+        stable_candidate("0.180.0", pub_secs),
+    );
+
+    let (snap_st, snap) = fx.req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_st, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["providers.cli_auto_update"]["state"],
+        "available"
+    );
+
+    let (patch_st, patched) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "cliAutoUpdate": { "codex": { "enabled": true } } } })),
+        )
+        .await;
+    assert_eq!(patch_st, StatusCode::OK, "{patched}");
+
+    let (status_st, status) = fx
+        .req(Method::GET, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(status_st, StatusCode::OK, "{status}");
+    assert_eq!(status["autoUpdate"]["enabled"], true);
+    assert_eq!(status["autoUpdate"]["effectiveEnabled"], false);
+    assert_eq!(status["autoUpdate"]["eligible"], false);
+
+    let tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Codex)
+        .await;
+    assert!(
+        matches!(
+            tick,
+            AutoUpdateTickOutcome::Skipped { ref reason } if reason == "skip_auto_disabled"
+        ),
+        "{tick:?}"
+    );
+    assert_eq!(codex.update_count(), 0);
 }

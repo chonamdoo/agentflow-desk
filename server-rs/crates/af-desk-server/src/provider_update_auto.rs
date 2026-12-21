@@ -2484,16 +2484,55 @@ mod tests {
 
     #[test]
     fn capability_state_tracks_per_provider_opt_in_auto_update_support() {
-        let ctx = ProviderAutoUpdateContext::default();
-        assert_eq!(
-            ctx.capability_state(),
-            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
-        );
+        for provider in SupportedProvider::ALL {
+            let ctx = ProviderAutoUpdateContext::default();
+            assert_eq!(
+                ctx.capability_state(),
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            );
+            for peer in SupportedProvider::ALL {
+                assert!(!ctx.opt_in_auto_update_supported(peer));
+            }
 
-        ctx.set_opt_in_auto_update_override(SupportedProvider::Codex, Some(true));
+            ctx.set_opt_in_auto_update_override(provider, Some(true));
+            assert!(ctx.opt_in_auto_update_supported(provider));
+            for peer in SupportedProvider::ALL {
+                if peer != provider {
+                    assert!(!ctx.opt_in_auto_update_supported(peer));
+                }
+            }
+            assert_eq!(ctx.capability_state(), crate::capability::State::Available);
+
+            ctx.set_opt_in_auto_update_override(provider, None);
+            assert!(!ctx.opt_in_auto_update_supported(provider));
+            assert_eq!(
+                ctx.capability_state(),
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            );
+        }
+
+        let ctx = ProviderAutoUpdateContext::default();
+        let first = SupportedProvider::ALL[0];
+        let second = SupportedProvider::ALL[1];
+
+        ctx.set_opt_in_auto_update_override(first, Some(true));
+        ctx.set_opt_in_auto_update_override(second, Some(true));
+        assert!(ctx.opt_in_auto_update_supported(first));
+        assert!(ctx.opt_in_auto_update_supported(second));
+        for peer in SupportedProvider::ALL {
+            if peer != first && peer != second {
+                assert!(!ctx.opt_in_auto_update_supported(peer));
+            }
+        }
         assert_eq!(ctx.capability_state(), crate::capability::State::Available);
 
-        ctx.set_opt_in_auto_update_override(SupportedProvider::Codex, None);
+        ctx.set_opt_in_auto_update_override(first, None);
+        assert!(!ctx.opt_in_auto_update_supported(first));
+        assert!(ctx.opt_in_auto_update_supported(second));
+        assert_eq!(ctx.capability_state(), crate::capability::State::Available);
+
+        ctx.set_opt_in_auto_update_override(second, None);
+        assert!(!ctx.opt_in_auto_update_supported(second));
         assert_eq!(
             ctx.capability_state(),
             crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
