@@ -2353,6 +2353,21 @@ impl BackendController {
         Some((epoch.fetch_add(1, Ordering::AcqRel) + 1, client.clone()))
     }
 
+    fn quota_request_with<T>(
+        &self,
+        connection: u64,
+        epoch: &AtomicU64,
+        commit: impl FnOnce() -> T,
+    ) -> Option<(u64, DeskClient, T)> {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection {
+            return None;
+        }
+        let client = slot.as_ref()?.clone();
+        let committed = commit();
+        Some((epoch.fetch_add(1, Ordering::AcqRel) + 1, client, committed))
+    }
+
     pub(crate) fn superseded_quota_request(&self, message: &BackendMsg) -> bool {
         self.quota_requests.is_superseded(message)
     }
@@ -4400,14 +4415,44 @@ impl BackendController {
         recovery: Option<&crate::setup_recovery::Store>,
         start: bool,
     ) -> Result<(), &'static str> {
+        self.complete_setup_with_pause(
+            generation,
+            recovery,
+            start,
+            crate::setup_recovery::lock_pause,
+        )
+    }
+
+    pub(crate) fn complete_setup_with_pause(
+        &self,
+        generation: u64,
+        recovery: Option<&crate::setup_recovery::Store>,
+        start: bool,
+        pause: impl FnMut(),
+    ) -> Result<(), &'static str> {
         if self.client_for_view(generation).is_none() {
             return Err("연결을 확인한 뒤 다시 시도하세요.");
         }
-        let attempt = crate::setup_recovery::reserve(recovery, start)?;
-        let Some((request, client)) =
-            self.quota_request(generation, &self.quota_requests.setup_save)
-        else {
-            return Err("연결을 확인한 뒤 다시 시도하세요.");
+        let reserved = crate::setup_recovery::reserve_with(
+            recovery,
+            start,
+            crate::setup_recovery::BUSY,
+            pause,
+            |pending| {
+                let epoch = &self.quota_requests.setup_save;
+                self.quota_request_with(generation, epoch, || pending.commit())
+                    .ok_or("연결을 확인한 뒤 다시 시도하세요.")
+            },
+        );
+        let (request, client, attempt) = match reserved {
+            Ok(reserved) => reserved,
+            Err(err) => {
+                if err == crate::setup_recovery::BUSY && self.client_for_view(generation).is_none()
+                {
+                    return Err("연결을 확인한 뒤 다시 시도하세요.");
+                }
+                return Err(err);
+            }
         };
         let tx = self.ui_tx.clone();
         let scope = recovery.map(|store| store.scope().to_owned());

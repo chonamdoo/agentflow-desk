@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, bail, ensure};
 use desk_protocol::{DeskError, SetupCompleteResponse};
@@ -9,7 +10,9 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 const MAX_RECORD_BYTES: u64 = 512;
-static LAST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const MAX_SEQUENCE: u64 = (1u64 << 63) - 1;
+const MAX_CORRUPTION_STEP: u64 = 0xFFFF;
+const MAX_TRACKED_SCOPES: usize = 256;
 
 pub const RECOVERED: &str = "이전 설정을 저장하지 못했습니다. 여기서 이어가세요.";
 pub const BUSY: &str = "다른 창에서 설정 저장 기록을 변경하고 있습니다. 잠시 후 다시 시도하세요.";
@@ -156,7 +159,128 @@ fn read_raw_file(path: &Path) -> Result<RawFile> {
     Ok(RawFile::Bytes(bytes))
 }
 
-fn fresh_sequence_after_corruption(floor: u64) -> Result<u64> {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ScopeKey {
+    path: PathBuf,
+    scope: String,
+}
+
+struct ScopeEntry {
+    sequence: u64,
+    tick: u64,
+}
+
+struct SequenceTracker {
+    max_entries: usize,
+    tick: u64,
+    entries: HashMap<ScopeKey, ScopeEntry>,
+}
+
+impl SequenceTracker {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn last(&mut self, key: &ScopeKey) -> u64 {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.tick = self.tick.saturating_add(1);
+            entry.tick = self.tick;
+            entry.sequence
+        } else {
+            0
+        }
+    }
+
+    fn record(&mut self, key: ScopeKey, sequence: u64) {
+        if self.max_entries == 0 || sequence == 0 || sequence > MAX_SEQUENCE {
+            return;
+        }
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.sequence = entry.sequence.max(sequence);
+            entry.tick = tick;
+            return;
+        }
+        if self.entries.len() >= self.max_entries
+            && let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict);
+        }
+        self.entries.insert(key, ScopeEntry { sequence, tick });
+    }
+}
+
+static SCOPE_SEQUENCES: OnceLock<Mutex<SequenceTracker>> = OnceLock::new();
+
+fn scope_sequences() -> &'static Mutex<SequenceTracker> {
+    SCOPE_SEQUENCES.get_or_init(|| {
+        let tracker = SequenceTracker::with_capacity(MAX_TRACKED_SCOPES);
+        Mutex::new(tracker)
+    })
+}
+
+fn last_scope_sequence(key: &ScopeKey) -> u64 {
+    scope_sequences()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .last(key)
+}
+
+fn record_scope_sequence(key: ScopeKey, sequence: u64) {
+    scope_sequences()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .record(key, sequence);
+}
+
+struct Prepared<'a> {
+    store: &'a Store,
+    _lock: File,
+    sequence: u64,
+    phase: Phase,
+}
+
+impl Prepared<'_> {
+    fn commit(self) -> Result<Attempt> {
+        self.store.write(self.sequence, self.phase)?;
+        record_scope_sequence(self.store.scope_key(), self.sequence);
+        Ok(Attempt {
+            store: self.store.clone(),
+            sequence: self.sequence,
+        })
+    }
+}
+
+pub struct PendingCommit<'a>(Option<Prepared<'a>>);
+
+impl PendingCommit<'_> {
+    pub fn commit(self) -> Option<Attempt> {
+        self.0.and_then(|prepared| prepared.commit().ok())
+    }
+}
+
+pub fn lock_pause() {
+    std::thread::sleep(std::time::Duration::from_millis(2));
+}
+
+fn next_monotonic_sequence(anchor: u64) -> Result<u64> {
+    anchor
+        .checked_add(1)
+        .filter(|&next| next <= MAX_SEQUENCE)
+        .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))
+}
+
+fn fresh_sequence_after_corruption(anchor: u64) -> Result<u64> {
+    ensure!(anchor <= MAX_SEQUENCE - MAX_CORRUPTION_STEP);
     let mut bytes = [0u8; 8];
     let random = if SystemRandom::new().fill(&mut bytes).is_ok() {
         u64::from_le_bytes(bytes)
@@ -168,25 +292,14 @@ fn fresh_sequence_after_corruption(floor: u64) -> Result<u64> {
         nanos ^ (u64::from(std::process::id()) << 32)
     };
     let base = (1u64 << 61) | (random & ((1u64 << 61) - 1));
-    let step = (random & 0xFFFF).max(1);
-    let mut observed = LAST_SEQUENCE.load(Ordering::Acquire);
-    loop {
-        let anchor = floor.max(observed);
-        let min_next = anchor
-            .checked_add(step)
-            .or_else(|| anchor.checked_add(1))
-            .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))?;
-        let candidate = base.max(min_next);
-        match LAST_SEQUENCE.compare_exchange_weak(
-            observed,
-            candidate,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Ok(candidate),
-            Err(actual) => observed = actual,
-        }
-    }
+    let step = (random & MAX_CORRUPTION_STEP).max(1);
+    let min_next = anchor
+        .checked_add(step)
+        .filter(|&next| next <= MAX_SEQUENCE)
+        .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))?;
+    let candidate = base.max(min_next);
+    ensure!(candidate <= MAX_SEQUENCE);
+    Ok(candidate)
 }
 
 fn wait_for_lock(file: &File, mut pause: impl FnMut()) -> Result<()> {
@@ -222,7 +335,18 @@ impl Store {
         &self.scope
     }
 
+    fn scope_key(&self) -> ScopeKey {
+        ScopeKey {
+            path: self.path.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+
     fn lock(&self) -> Result<File> {
+        self.lock_with(lock_pause)
+    }
+
+    fn lock_with(&self, pause: impl FnMut()) -> Result<File> {
         let dir = self.path.parent().expect("recovery directory");
         match dir.symlink_metadata() {
             Ok(meta) => ensure!(meta.is_dir()),
@@ -239,21 +363,20 @@ impl Store {
             Err(err) => return Err(err.into()),
         }
         let file = private_file(&self.path.with_extension("lock"), false)?;
-        wait_for_lock(&file, || {
-            std::thread::sleep(std::time::Duration::from_millis(2))
-        })?;
+        wait_for_lock(&file, pause)?;
         Ok(file)
     }
 
     fn inspect(&self) -> Result<StoredRecord> {
         let bytes = match read_raw_file(&self.path)? {
             RawFile::Missing => return Ok(StoredRecord::Missing),
-            RawFile::Oversized => return Ok(StoredRecord::Malformed { floor_sequence: 0 }),
+            RawFile::Oversized => bail!("oversized setup recovery record"),
             RawFile::Bytes(bytes) => bytes,
         };
         if let Ok(record) = serde_json::from_slice::<Record>(&bytes)
             && record.scope == self.scope
             && record.sequence > 0
+            && record.sequence <= MAX_SEQUENCE
         {
             return Ok(StoredRecord::Valid(record));
         }
@@ -261,15 +384,17 @@ impl Store {
             Ok(value) => {
                 if value
                     .get("scope")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|scope| scope != self.scope)
+                    .is_some_and(|scope| scope.as_str() != Some(self.scope.as_str()))
                 {
                     bail!("foreign setup recovery scope");
                 }
-                value
-                    .get("sequence")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
+                match value.get("sequence") {
+                    None => 0,
+                    Some(seq) => match seq.as_u64() {
+                        Some(n) if n <= MAX_SEQUENCE => n,
+                        _ => bail!("invalid setup recovery sequence"),
+                    },
+                }
             }
             Err(_) => 0,
         };
@@ -307,24 +432,27 @@ impl Store {
         result.map_err(Into::into)
     }
 
-    pub fn begin(&self, start: bool) -> Result<Attempt> {
-        let _lock = self.lock()?;
+    fn prepare_with(&self, start: bool, pause: impl FnMut()) -> Result<Prepared<'_>> {
+        let lock = self.lock_with(pause)?;
+        let observed = last_scope_sequence(&self.scope_key());
         let sequence = match self.inspect()? {
-            StoredRecord::Missing => 1,
-            StoredRecord::Valid(record) => record
-                .sequence
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("setup sequence overflow"))?,
+            StoredRecord::Missing => next_monotonic_sequence(observed)?,
+            StoredRecord::Valid(r) => next_monotonic_sequence(r.sequence.max(observed))?,
             StoredRecord::Malformed { floor_sequence } => {
-                fresh_sequence_after_corruption(floor_sequence)?
+                fresh_sequence_after_corruption(floor_sequence.max(observed))?
             }
         };
-        self.write(sequence, if start { Phase::Start } else { Phase::Skip })?;
-        LAST_SEQUENCE.fetch_max(sequence, Ordering::AcqRel);
-        Ok(Attempt {
-            store: self.clone(),
+        Ok(Prepared {
+            store: self,
+            _lock: lock,
             sequence,
+            phase: if start { Phase::Start } else { Phase::Skip },
         })
+    }
+
+    #[cfg(test)]
+    pub fn begin(&self, start: bool) -> Result<Attempt> {
+        self.prepare_with(start, lock_pause)?.commit()
     }
 
     pub fn reconcile(&self, complete: bool) -> Result<bool> {
@@ -353,15 +481,27 @@ impl Store {
     }
 }
 
-pub fn reserve(store: Option<&Store>, start: bool) -> Result<Option<Attempt>, &'static str> {
-    let Some(store) = store else {
-        return Ok(None);
+pub fn reserve_with<T, E>(
+    store: Option<&Store>,
+    start: bool,
+    busy: E,
+    pause: impl FnMut(),
+    acquire: impl FnOnce(PendingCommit<'_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let prepared = match store {
+        Some(store) => match store.prepare_with(start, pause) {
+            Ok(prepared) => Some(prepared),
+            Err(err) if is_lock_contention(&err) => return Err(busy),
+            Err(_) => None,
+        },
+        None => None,
     };
-    match store.begin(start) {
-        Ok(attempt) => Ok(Some(attempt)),
-        Err(err) if is_lock_contention(&err) => Err(BUSY),
-        Err(_) => Ok(None),
-    }
+    acquire(PendingCommit(prepared))
+}
+
+#[cfg(test)]
+pub fn reserve(store: Option<&Store>, start: bool) -> Result<Option<Attempt>, &'static str> {
+    reserve_with(store, start, BUSY, lock_pause, |p| Ok(p.commit()))
 }
 
 pub fn settle(
@@ -476,6 +616,7 @@ mod tests {
     };
     use desk_protocol::{ProviderRegistry, SetupStatusResponse};
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture(PathBuf);
 
@@ -1175,20 +1316,21 @@ mod tests {
         assert!(state.error_message.is_none());
     }
 
+    fn padded_json(prefix: &str, suffix: &str, total: usize) -> String {
+        let pad_len = total - prefix.len() - suffix.len();
+        let out = format!("{prefix}{}{suffix}", "x".repeat(pad_len));
+        assert_eq!(out.len(), total);
+        out
+    }
+
     #[test]
-    fn setup_recovery_heals_damaged_oversized_and_unknown_records_without_reusing_old_sequences() {
+    fn setup_recovery_heals_damaged_and_unknown_records_without_reusing_old_sequences() {
         let fixture = Fixture::new();
         let store = fixture.open("a");
         let done = SetupCompleteResponse {
             setup_completed: Some(true),
             ..Default::default()
         };
-        let oversized_json = format!(
-            r#"{{"scope":"{}","sequence":1,"phase":"Start","pad":"{}"}}"#,
-            store.scope(),
-            "x".repeat(600)
-        );
-        let oversized_raw = "x".repeat(600);
         let future_fields = json!({
             "scope": store.scope(),
             "sequence": 7,
@@ -1196,14 +1338,21 @@ mod tests {
             "version": 2
         })
         .to_string();
+        let padded_self_512 = padded_json(
+            &format!(
+                r#"{{"scope":"{}","sequence":7,"phase":"Future","pad":""#,
+                store.scope()
+            ),
+            r#""}"#,
+            MAX_RECORD_BYTES as usize,
+        );
         let unknown_schema = json!({"version": 2, "state": "pending"}).to_string();
 
         for (payload, min_seq) in [
             ("{", 1u64),
             (r#"{"scope":"aaa"#, 1u64),
-            (oversized_json.as_str(), 1u64),
-            (oversized_raw.as_str(), 1u64),
             (future_fields.as_str(), 7u64),
+            (padded_self_512.as_str(), 7u64),
             (unknown_schema.as_str(), 1u64),
         ] {
             let stale = store.begin(true).unwrap();
@@ -1565,13 +1714,54 @@ mod tests {
 
                 let future_fixture = Fixture::new();
                 let future = future_fixture.open("a");
+                let foreign = future_fixture.open("b");
                 fs::create_dir_all(future.path.parent().unwrap()).unwrap();
-                fs::write(&future.path, "x".repeat(600)).unwrap();
+                let oversized_raw = "x".repeat(600);
+                fs::write(&future.path, &oversized_raw).unwrap();
                 let (attempt, res) = send_setup(&h, &future, true, "200 OK", &ok).await;
-                assert!(attempt.is_some());
+                assert!(attempt.is_none());
                 let settled = settle(attempt.as_ref(), Some(&future), res).unwrap();
                 assert!(settled.is_ok());
-                assert!(!future.reconcile(false).unwrap());
+                assert_eq!(fs::read_to_string(&future.path).unwrap(), oversized_raw);
+                assert!(future.reconcile(false).is_err());
+
+                let foreign_oversized = padded_json(
+                    r#"{"pad":""#,
+                    &format!(
+                        r#"","scope":"{}","sequence":1,"phase":"Start"}}"#,
+                        foreign.scope()
+                    ),
+                    (MAX_RECORD_BYTES + 1) as usize,
+                );
+                fs::write(&future.path, &foreign_oversized).unwrap();
+                let (attempt, res) = send_setup(&h, &future, true, "200 OK", &ok).await;
+                assert!(attempt.is_none());
+                let settled = settle(attempt.as_ref(), Some(&future), res).unwrap();
+                assert!(settled.is_ok());
+                assert_eq!(fs::read_to_string(&future.path).unwrap(), foreign_oversized);
+                assert!(future.reconcile(false).is_err());
+
+                let hostile_record = json!({
+                    "scope": future.scope(),
+                    "sequence": u64::MAX - 1,
+                    "phase": "Future"
+                })
+                .to_string();
+                fs::write(&future.path, &hostile_record).unwrap();
+                let (attempt, res) = send_setup(&h, &future, true, "200 OK", &ok).await;
+                assert!(attempt.is_none());
+                let settled = settle(attempt.as_ref(), Some(&future), res).unwrap();
+                assert!(settled.is_ok());
+                assert_eq!(fs::read_to_string(&future.path).unwrap(), hostile_record);
+
+                let (attempt, res) =
+                    send_setup(&h, &normal, true, "500 Internal Server Error", &refusal).await;
+                assert!(attempt.is_some());
+                assert_eq!(
+                    settle(attempt.as_ref(), Some(&normal), res),
+                    Some(Err(REJECTED.to_owned()))
+                );
+                assert!(normal.reconcile(false).unwrap());
 
                 fs::write(
                     &future.path,
@@ -1636,6 +1826,296 @@ mod tests {
                     fs::read_to_string(unwritable.path.parent().unwrap()).unwrap(),
                     "blocked"
                 );
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn setup_recovery_preserves_oversized_and_foreign_boundary_records() {
+        let fixture = Fixture::new();
+        let store = fixture.open("a");
+        let other = fixture.open("b");
+        fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+
+        let foreign_before_512 = padded_json(
+            r#"{"pad":""#,
+            &format!(
+                r#"","scope":"{}","sequence":1,"phase":"Start"}}"#,
+                other.scope()
+            ),
+            MAX_RECORD_BYTES as usize,
+        );
+        let foreign_after_512 = padded_json(
+            &format!(
+                r#"{{"scope":"{}","sequence":1,"phase":"Start","pad":""#,
+                other.scope()
+            ),
+            r#""}"#,
+            MAX_RECORD_BYTES as usize,
+        );
+        let foreign_before_513 = padded_json(
+            r#"{"pad":""#,
+            &format!(
+                r#"","scope":"{}","sequence":1,"phase":"Start"}}"#,
+                other.scope()
+            ),
+            (MAX_RECORD_BYTES + 1) as usize,
+        );
+        let foreign_after_513 = padded_json(
+            &format!(
+                r#"{{"scope":"{}","sequence":1,"phase":"Start","pad":""#,
+                other.scope()
+            ),
+            r#""}"#,
+            (MAX_RECORD_BYTES + 1) as usize,
+        );
+        let self_513 = padded_json(
+            &format!(
+                r#"{{"scope":"{}","sequence":1,"phase":"Start","pad":""#,
+                store.scope()
+            ),
+            r#""}"#,
+            (MAX_RECORD_BYTES + 1) as usize,
+        );
+        let oversized_raw = "x".repeat(600);
+
+        for json_payload in [
+            &foreign_before_512,
+            &foreign_after_512,
+            &foreign_before_513,
+            &foreign_after_513,
+            &self_513,
+        ] {
+            assert!(serde_json::from_str::<serde_json::Value>(json_payload).is_ok());
+        }
+
+        for payload in [
+            foreign_before_512.as_str(),
+            foreign_after_512.as_str(),
+            foreign_before_513.as_str(),
+            foreign_after_513.as_str(),
+            self_513.as_str(),
+            oversized_raw.as_str(),
+        ] {
+            fs::write(&store.path, payload).unwrap();
+            assert!(store.reconcile(false).is_err());
+            assert_eq!(store.reconcile_outcome(false), ReconcileOutcome::Error);
+            assert!(store.begin(true).is_err());
+            assert!(reserve(Some(&store), true).unwrap().is_none());
+            assert!(reserve(Some(&store), false).unwrap().is_none());
+            assert_eq!(fs::read_to_string(&store.path).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn setup_recovery_isolates_hostile_sequences_per_scope_with_bounded_tracking() {
+        let fixture = Fixture::new();
+        let a = fixture.open("a");
+        let b = fixture.open("b");
+        let c = fixture.open("c");
+        let d = fixture.open("d");
+        fs::create_dir_all(a.path.parent().unwrap()).unwrap();
+
+        let hostile_payloads = [
+            json!({"scope": a.scope(), "sequence": u64::MAX - 1, "phase": "Future"}).to_string(),
+            json!({"scope": a.scope(), "sequence": u64::MAX, "phase": "Future"}).to_string(),
+            json!({"scope": a.scope(), "sequence": u64::MAX - 1, "phase": "Start"}).to_string(),
+            json!({"scope": a.scope(), "sequence": u64::MAX, "phase": "Rejected"}).to_string(),
+            json!({"scope": a.scope(), "sequence": MAX_SEQUENCE, "phase": "Future"}).to_string(),
+            json!({
+                "scope": a.scope(),
+                "sequence": MAX_SEQUENCE - MAX_CORRUPTION_STEP + 1,
+                "phase": "Future"
+            })
+            .to_string(),
+            format!(
+                r#"{{"scope":"{}","sequence":18446744073709551616,"phase":"Future"}}"#,
+                a.scope()
+            ),
+            format!(
+                r#"{{"scope":"{}","sequence":-1,"phase":"Future"}}"#,
+                a.scope()
+            ),
+        ];
+
+        for payload in &hostile_payloads {
+            fs::write(&a.path, payload).unwrap();
+            assert!(a.reconcile(false).is_err());
+            assert_eq!(a.reconcile_outcome(false), ReconcileOutcome::Error);
+            assert!(a.begin(true).is_err());
+            assert!(reserve(Some(&a), true).unwrap().is_none());
+            assert_eq!(fs::read_to_string(&a.path).unwrap(), *payload);
+
+            fs::write(&b.path, "{").unwrap();
+            let healed_b = reserve(Some(&b), true).unwrap().unwrap();
+            assert!(healed_b.finish(Some(&refused(b.scope()))).unwrap());
+            assert!(b.reconcile(false).unwrap());
+            assert!(!b.reconcile(true).unwrap());
+        }
+
+        let at_valid_limit = json!({
+            "scope": a.scope(),
+            "sequence": MAX_SEQUENCE - 1,
+            "phase": "Cleared"
+        })
+        .to_string();
+        fs::write(&a.path, at_valid_limit).unwrap();
+        let max_attempt = a.begin(true).unwrap();
+        assert_eq!(max_attempt.sequence, MAX_SEQUENCE);
+        assert!(a.begin(true).is_err());
+        assert!(reserve(Some(&a), true).unwrap().is_none());
+        assert!(b.begin(true).unwrap().finish(None).unwrap());
+
+        let at_heal_limit = json!({
+            "scope": c.scope(),
+            "sequence": MAX_SEQUENCE - MAX_CORRUPTION_STEP,
+            "phase": "Future"
+        })
+        .to_string();
+        fs::write(&c.path, at_heal_limit).unwrap();
+        let healed_c = c.begin(true).unwrap();
+        assert!(healed_c.sequence > MAX_SEQUENCE - MAX_CORRUPTION_STEP);
+        assert!(healed_c.sequence <= MAX_SEQUENCE);
+        assert!(healed_c.finish(Some(&refused(c.scope()))).unwrap());
+        assert!(c.reconcile(false).unwrap());
+
+        let stale = d.begin(true).unwrap();
+        fs::remove_file(&d.path).unwrap();
+        let after_delete = d.begin(true).unwrap();
+        assert!(after_delete.sequence > stale.sequence);
+        assert!(!stale.finish(Some(&refused(d.scope()))).unwrap());
+
+        let reverted = json!({
+            "scope": d.scope(),
+            "sequence": stale.sequence,
+            "phase": "Start"
+        })
+        .to_string();
+        fs::write(&d.path, reverted).unwrap();
+        let after_revert = d.begin(true).unwrap();
+        assert!(after_revert.sequence > after_delete.sequence);
+        assert!(!after_delete.finish(Some(&refused(d.scope()))).unwrap());
+
+        fs::write(&d.path, "{").unwrap();
+        let healed_d = d.begin(true).unwrap();
+        assert!(healed_d.sequence > after_revert.sequence);
+
+        let mut tracker = SequenceTracker::with_capacity(3);
+        let key = |tag: &str| ScopeKey {
+            path: fixture.0.join(tag),
+            scope: tag.to_owned(),
+        };
+        let (k1, k2, k3, k4) = (key("1"), key("2"), key("3"), key("4"));
+        tracker.record(k1.clone(), 10);
+        tracker.record(k2.clone(), 20);
+        tracker.record(k3.clone(), 30);
+        assert_eq!(tracker.last(&k1), 10);
+        tracker.record(k4.clone(), 40);
+        assert_eq!(tracker.entries.len(), 3);
+        assert_eq!(tracker.last(&k1), 10);
+        assert_eq!(tracker.last(&k2), 0);
+        assert_eq!(tracker.last(&k3), 30);
+        assert_eq!(tracker.last(&k4), 40);
+        tracker.record(k1.clone(), u64::MAX);
+        assert_eq!(tracker.last(&k1), 10);
+    }
+
+    #[test]
+    fn setup_recovery_stale_connection_after_lock_wait_leaves_no_phantom_or_request() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use desk_protocol::{DeskClient, DeskConfig};
+        use tokio::net::TcpListener;
+
+        use crate::backend::{BackendController, BackendMsg};
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let client = DeskClient::new(
+                    DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).unwrap(),
+                )
+                .unwrap();
+                *backend.client_slot.lock().unwrap() = Some(client.clone());
+                let conn = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+
+                let fixture = Fixture::new();
+                let store = fixture.open("a");
+                let prev = store.begin(true).unwrap();
+
+                let mut held = Some(store.lock().unwrap());
+                let probe =
+                    BackendMsg::SetupCompleted(conn, 0, None, Ok(SetupCompleteResponse::default()));
+                let pause1 = || {
+                    let _slot = backend.client_slot.lock().unwrap();
+                    backend.realtime_gen.fetch_add(1, Ordering::AcqRel);
+                    drop(held.take());
+                };
+                let r1 = backend.complete_setup_with_pause(conn, Some(&store), false, pause1);
+                assert_eq!(r1, Err("연결을 확인한 뒤 다시 시도하세요."));
+                assert!(!backend.superseded_quota_request(&probe));
+                assert!(rx.try_recv().is_err());
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                        .await
+                        .is_err()
+                );
+                assert!(prev.finish(Some(&refused(store.scope()))).unwrap());
+                assert!(store.reconcile(false).unwrap());
+
+                let conn2 = backend.realtime_gen.load(Ordering::Acquire);
+                let mut held2 = Some(store.lock().unwrap());
+                let pause2 = || {
+                    let mut slot = backend.client_slot.lock().unwrap();
+                    *slot = Some(client.clone());
+                    backend.realtime_gen.fetch_add(1, Ordering::AcqRel);
+                    drop(held2.take());
+                };
+                let r2 = backend.complete_setup_with_pause(conn2, Some(&store), true, pause2);
+                assert_eq!(r2, Err("연결을 확인한 뒤 다시 시도하세요."));
+                assert!(!backend.superseded_quota_request(&probe));
+                assert!(rx.try_recv().is_err());
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                        .await
+                        .is_err()
+                );
+                assert!(store.reconcile(false).unwrap());
+
+                let conn3 = backend.realtime_gen.load(Ordering::Acquire);
+                let held3 = store.lock().unwrap();
+                let mut bumped = false;
+                let pause3 = || {
+                    if !bumped {
+                        bumped = true;
+                        let _slot = backend.client_slot.lock().unwrap();
+                        backend.realtime_gen.fetch_add(1, Ordering::AcqRel);
+                    }
+                };
+                let r3 = backend.complete_setup_with_pause(conn3, Some(&store), false, pause3);
+                drop(held3);
+                assert_eq!(r3, Err("연결을 확인한 뒤 다시 시도하세요."));
+                assert!(!backend.superseded_quota_request(&probe));
+                assert!(rx.try_recv().is_err());
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                        .await
+                        .is_err()
+                );
+                assert!(store.reconcile(false).unwrap());
             })
             .await
             .unwrap();
