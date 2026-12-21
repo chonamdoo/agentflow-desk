@@ -1050,7 +1050,7 @@ impl AfStartTaskModal {
         }
     }
 
-    fn request_selected_composition_detail(&mut self) {
+    pub(crate) fn request_selected_composition_detail(&mut self) {
         let (Some(cb), Some(flow)) = (
             self.on_load_composition_detail.as_ref(),
             self.state.selected_flow(),

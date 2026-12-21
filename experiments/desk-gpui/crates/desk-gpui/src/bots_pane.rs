@@ -6652,8 +6652,10 @@ impl BotsPane {
                         *slot = updated_card;
                     } else if let Some(tri) = payload.triangulation
                         && let Ok(tri_val) = serde_json::to_value(tri)
-                        && let Some(opts) = slot.options_json.as_mut()
                     {
+                        let opts = slot
+                            .options_json
+                            .get_or_insert_with(|| serde_json::json!({}));
                         if let Some(obj) = opts.as_object_mut() {
                             obj.insert("triangulation".to_string(), tri_val);
                         }

@@ -11019,6 +11019,7 @@ impl DeskApp {
                             .lock()
                             .expect("bench")
                             .mark_thread_loaded(payload.raw_item_count);
+                        self.backend.load_session_work_items(session_id.clone());
                     }
                     Err(err) => {
                         self.active_session_usage_sync.clear();
@@ -11514,8 +11515,7 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.add_bot_modal.update(cx, |modal, cx| {
-                        modal.state.import_state.committing = false;
-                        modal.state.import_state.error_message = Some(err);
+                        modal.state.import_state.apply_commit_error(err);
                         cx.notify();
                     });
                 }
@@ -13115,6 +13115,7 @@ impl DeskApp {
                         self.af_start_modal.update(cx, |modal, cx| {
                             if self.show_af_start_modal && modal.state.project_id == project_id {
                                 modal.state.apply_compositions(list_val);
+                                modal.request_selected_composition_detail();
                                 cx.notify();
                             }
                         });
@@ -15286,7 +15287,18 @@ impl DeskApp {
             BackendMsg::NetworkSettingsUpdated(res) => {
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
-                        Ok(net) => {
+                        Ok(mut net) => {
+                            if let Some(prev) = p.network_status.as_ref() {
+                                if net.bind_host.is_none() {
+                                    net.bind_host = prev.bind_host.clone();
+                                }
+                                if net.mode.is_none() {
+                                    net.mode = prev.mode.clone();
+                                }
+                                if net.tailscale.is_none() {
+                                    net.tailscale = prev.tailscale.clone();
+                                }
+                            }
                             p.network_status = Some(net);
                             p.notice = Some(("네트워크 설정이 저장되었습니다.".to_string(), false));
                         }

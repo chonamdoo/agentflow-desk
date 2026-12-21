@@ -149,6 +149,12 @@ impl GalleryImportState {
         self.pending_approval = None;
     }
 
+    pub fn apply_commit_error(&mut self, err: String) {
+        self.committing = false;
+        self.clear_pending_approval();
+        self.error_message = Some(err);
+    }
+
     pub fn has_matching_pending_approval(&self) -> bool {
         let (Some(preview), Some(pending)) = (&self.active_preview, &self.pending_approval) else {
             return false;
@@ -1156,5 +1162,26 @@ mod tests {
         );
         state.apply_preview_result(Err("preview invalidated".to_string()));
         assert!(!state.has_matching_pending_approval());
+
+        let mut retry_state = safe_preview(false, 0, vec![]);
+        retry_state.apply_approval_created(
+            "intent-gpui-1",
+            &sha,
+            3,
+            Ok(desk_protocol::InstallApprovalRecord {
+                approval_id: "apr-expired".to_string(),
+                intent_id: "intent-gpui-1".to_string(),
+                policy_epoch: 3,
+            }),
+        );
+        retry_state.committing = true;
+        assert!(retry_state.has_matching_pending_approval());
+        retry_state.apply_commit_error("409 approval_expired".to_string());
+        assert!(!retry_state.committing);
+        assert!(!retry_state.has_matching_pending_approval());
+        assert_eq!(
+            retry_state.error_message.as_deref(),
+            Some("409 approval_expired")
+        );
     }
 }

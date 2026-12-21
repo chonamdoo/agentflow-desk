@@ -7606,10 +7606,21 @@ impl AddBotModal {
             import_scroll_body,
         ));
 
-        let footer_hint = match active_tab {
-            AddBotTab::Import => "안전 미리보기 후 차단 항목이 없을 때만 승인할 수 있습니다",
-            AddBotTab::Gallery | AddBotTab::Create => {
-                "카드를 선택하면 읽기 전용 안전 요약이 표시됩니다 · Esc 돌아가기"
+        let footer_hint = if has_pending_approval
+            && let Some(pending) = &self.state.import_state.pending_approval
+        {
+            format!(
+                "승인 대기 ID: {} · 확인 후 '승인 및 설치'를 눌러 주세요",
+                pending.approval_id
+            )
+        } else {
+            match active_tab {
+                AddBotTab::Import => {
+                    "안전 미리보기 후 차단 항목이 없을 때만 승인할 수 있습니다".to_string()
+                }
+                AddBotTab::Gallery | AddBotTab::Create => {
+                    "카드를 선택하면 읽기 전용 안전 요약이 표시됩니다 · Esc 돌아가기".to_string()
+                }
             }
         };
 

@@ -584,6 +584,8 @@ impl AutomationsPane {
     }
 
     fn open_create_editor(&mut self, cx: &mut Context<Self>) {
+        self.edit_request_gen = self.edit_request_gen.wrapping_add(1);
+        self.edit_loading = false;
         self.editor_open = true;
         self.editing_id = None;
         self.draft_enabled = true;
@@ -681,7 +683,19 @@ impl AutomationsPane {
         cx.notify();
     }
 
+    fn close_editor(&mut self) {
+        self.edit_request_gen = self.edit_request_gen.wrapping_add(1);
+        self.edit_loading = false;
+        self.editor_open = false;
+        self.editing_id = None;
+    }
+
     fn save_editor(&mut self, cx: &mut Context<Self>) {
+        if self.edit_loading {
+            self.status_message = Some("최신 자동화 정의를 불러오는 중입니다.".to_string());
+            cx.notify();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
             cx.notify();
@@ -1617,6 +1631,15 @@ impl AutomationsPane {
                 .flex_wrap()
                 .justify_end()
                 .gap(px(space::S2U))
+                .when(self.edit_loading, |d| {
+                    d.child(
+                        div()
+                            .id("auto-editor-loading")
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("최신 자동화 정의를 불러오는 중…"),
+                    )
+                })
                 .child(
                     div()
                         .id("auto-editor-cancel")
@@ -1631,7 +1654,7 @@ impl AutomationsPane {
                         .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.editor_open = false;
+                            this.close_editor();
                             cx.notify();
                         }))
                         .child("취소"),
@@ -1647,9 +1670,15 @@ impl AutomationsPane {
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx)))
-                        .child("저장"),
+                        .when(!self.edit_loading, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx)))
+                        })
+                        .child(if self.edit_loading {
+                            "불러오는 중…"
+                        } else {
+                            "저장"
+                        }),
                 ),
         )
     }

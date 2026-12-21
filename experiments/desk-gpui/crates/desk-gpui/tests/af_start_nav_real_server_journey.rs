@@ -770,7 +770,10 @@ async fn verify_wave2_2368_live_server(client: &DeskClient, session_id: &str) {
         .list_upcoming_automations()
         .await
         .expect("list_upcoming_automations");
-    assert!(upcoming.is_array(), "upcoming must be JSON array: {upcoming}");
+    assert!(
+        upcoming.is_array(),
+        "upcoming must be JSON array: {upcoming}"
+    );
 
     let created = client
         .create_automation(&desk_protocol::CreateAutomationRequest {
@@ -823,7 +826,10 @@ async fn verify_wave2_2368_live_server(client: &DeskClient, session_id: &str) {
         .await
         .unwrap_err();
     assert!(
-        matches!(draft_err, desk_protocol::DeskError::HttpStatus { status: 404, .. }),
+        matches!(
+            draft_err,
+            desk_protocol::DeskError::HttpStatus { status: 404, .. }
+        ),
         "expected 404 draft_not_found, got {draft_err:?}"
     );
 
