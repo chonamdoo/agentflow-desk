@@ -5166,15 +5166,13 @@ fn prune_orphaned_queued_turn_flags_on_conn(
         let keys: Vec<String> = {
             let mut stmt = tx.prepare("SELECT key FROM desk_flags WHERE key >= ?1 AND key < ?2")?;
             let rows = stmt.query_map(params![prefix, upper], |r| r.get::<_, String>(0))?;
-            rows.flatten().collect()
+            rows.collect::<Result<Vec<_>, _>>()?
         };
         let mut removed = 0usize;
         for key in keys {
             let rest = key.strip_prefix(prefix).unwrap_or("");
-            let is_live = if let Some((sid, tid)) = rest.split_once(':') {
-                let live_count: i64 = tx
-                    .query_row(live_sql, params![sid, tid], |r| r.get(0))
-                    .unwrap_or(0);
+            let is_live = if let Some((sid, tid)) = rest.rsplit_once(':') {
+                let live_count: i64 = tx.query_row(live_sql, params![sid, tid], |r| r.get(0))?;
                 live_count > 0
             } else {
                 false

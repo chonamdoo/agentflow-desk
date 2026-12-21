@@ -1205,6 +1205,12 @@ fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbE
             clear_home_bound_turn_flag_on_tx(tx, sid, turn_id)?;
         }
     }
+    tx.execute(
+        "DELETE FROM desk_flags WHERE key IN (
+             SELECT 'home_bound_turn:' || session_id || ':' || id
+             FROM turns WHERE session_id = ?1 AND status = 'queued')",
+        [sid],
+    )?;
     Ok(())
 }
 
@@ -6358,6 +6364,125 @@ mod tests {
         assert!(!flag_exists(&running_turn_id));
         assert!(!flag_exists("missing-turn"));
         assert!(flag_exists(&q_archived_id));
+    }
+
+    #[test]
+    fn home_bound_turn_survives_archive_restart_unarchive_with_colon_session_id() {
+        use super::TurnEffortPatch;
+        use crate::DbError;
+
+        let db_path =
+            std::env::temp_dir().join(format!("af-colon-restart-{}.db", crate::write::new_uuid()));
+        let (sid, bound_turn_id, raw_text) = {
+            let db = DeskDb::open(&db_path, Some(&migrations_dir())).unwrap();
+            let (project, _) = db
+                .create_project(&json!({"name": "ColonProj", "path": "/tmp/colon-proj"}))
+                .unwrap();
+            let (pm, _) = db
+                .create_session(
+                    &json!({
+                        "id": "pm:alpha",
+                        "provider": "claude",
+                        "cwd": "/tmp/colon-proj",
+                        "role": "pm",
+                        "projectId": project.id
+                    }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            assert_eq!(pm.id, "pm:alpha");
+            let epoch = db.project_target_epoch(&project.id).unwrap().unwrap();
+            let direct_guard = crate::pm_swarm::RoleTurnGuard {
+                estop_epoch: 0,
+                binding: None,
+                home_relay: None,
+            };
+            let running = db
+                .append_session_turn_guarded(
+                    &pm.id,
+                    "messages",
+                    &json!({"text": "hold colon pm"}),
+                    (None, &TurnEffortPatch::Unchanged),
+                    Some(&direct_guard),
+                    TurnOrigin::Owner,
+                )
+                .unwrap();
+            assert_eq!(running["status"], "running");
+
+            let raw_text = "COLON_SESSION_BOUND_PROMPT";
+            let raw_sha256 = crate::write::sha256_lower_hex(raw_text.as_bytes());
+            let binding = db
+                .create_home_target_binding(crate::pm_swarm::NewHomeTargetBinding {
+                    home_message_id: "hm-colon".to_string(),
+                    request_id: "req-colon".to_string(),
+                    raw_sha256: raw_sha256.clone(),
+                    target: Some((project.id.clone(), epoch)),
+                    candidates: vec![project.id.clone()],
+                })
+                .unwrap();
+            let bound_guard = crate::pm_swarm::RoleTurnGuard {
+                estop_epoch: 0,
+                binding: Some((binding.binding_id, raw_sha256)),
+                home_relay: None,
+            };
+            let queued = db
+                .append_session_turn_guarded(
+                    &pm.id,
+                    "messages",
+                    &json!({"text": raw_text}),
+                    (None, &TurnEffortPatch::Unchanged),
+                    Some(&bound_guard),
+                    TurnOrigin::Owner,
+                )
+                .unwrap();
+            assert_eq!(queued["status"], "queued");
+            let bound_turn_id = queued["turnId"].as_str().unwrap().to_string();
+            db.set_session_archived(&pm.id, true).unwrap();
+            (pm.id, bound_turn_id, raw_text.to_string())
+        };
+
+        let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).unwrap();
+        reopened.set_session_archived(&sid, false).unwrap();
+
+        let listed = reopened.list_queued_messages(&sid).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].input["text"], raw_text);
+        assert_eq!(listed[0].editable, Some(false));
+
+        let err = reopened
+            .change_queued_owner_turn(&sid, &bound_turn_id, Some("tampered after restart"))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "bound_turn_immutable",
+                ..
+            }
+        ));
+        drop(reopened);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn home_bound_turn_prune_fails_closed_and_rolls_back_on_lookup_error() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE desk_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             INSERT INTO desk_flags (key, value, updated_at) VALUES
+               ('home_bound_turn:malformed_no_colon', 'h0', 1),
+               ('home_bound_turn:pm:alpha:turn-1', 'h1', 1);",
+        )
+        .unwrap();
+
+        let err = crate::write::prune_orphaned_home_bound_turns_on_conn(&conn).unwrap_err();
+        assert!(matches!(err, crate::DbError::Sqlite(_)));
+
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(1) FROM desk_flags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 2);
     }
 
     #[test]
