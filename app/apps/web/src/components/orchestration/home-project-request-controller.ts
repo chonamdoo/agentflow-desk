@@ -310,6 +310,9 @@ export function useHomeProjectRequestController(
   const queryClient = useQueryClient();
   const hostLocks = useHostControlLocks();
   const epoch = useComposerDraftAuthEpoch();
+  const authReset = useConnectionStore(
+    (s) => s.auth === "unauthorized" || (Boolean(client.draftIdentity) && s.auth !== "ok"),
+  );
   const authLocked = useConnectionStore(
     (s) => draftsLocked(s) || (Boolean(client.draftIdentity) && s.auth !== "ok"),
   );
@@ -317,7 +320,7 @@ export function useHomeProjectRequestController(
   const [readOnlyEpoch, setReadOnlyEpoch] = useState<number | null>(null);
   const readOnlyDenied = readOnlyEpoch === epoch;
   const isLocked = authLocked || readOnlyDenied || hostLocked || hostLocks.hostMode !== "normal";
-  const scope = useMemo(() => ({ draftKey, epoch, authLocked }), [draftKey, epoch, authLocked]);
+  const scope = useMemo(() => ({ draftKey, epoch, authReset }), [draftKey, epoch, authReset]);
   const activeScope = useRef<typeof scope | null>(null);
   const [selectedMaterial, setSelectedMaterialState] = useState<MaterialDraftRef | null>(null);
   const [materialBlocked, setMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
@@ -368,7 +371,8 @@ export function useHomeProjectRequestController(
         materialSeqRef.current !== capturedMaterialSeq ||
         materialRefreshSeqRef.current !== refreshSeq ||
         activeScope.current !== scope ||
-        scope.authLocked ||
+        scope.authReset ||
+        draftsLocked(useConnectionStore.getState()) ||
         scope.epoch !== getComposerDraftAuthEpoch()
       ) {
         return;
@@ -384,7 +388,8 @@ export function useHomeProjectRequestController(
         materialSeqRef.current !== capturedMaterialSeq ||
         materialRefreshSeqRef.current !== refreshSeq ||
         activeScope.current !== scope ||
-        scope.authLocked ||
+        scope.authReset ||
+        draftsLocked(useConnectionStore.getState()) ||
         scope.epoch !== getComposerDraftAuthEpoch()
       ) {
         return;
@@ -427,7 +432,7 @@ export function useHomeProjectRequestController(
     const connection = useConnectionStore.getState();
     return (
       activeScope.current === scope &&
-      !scope.authLocked &&
+      !scope.authReset &&
       scope.epoch === getComposerDraftAuthEpoch() &&
       !draftsLocked(connection) &&
       (!client.draftIdentity || connection.auth === "ok")
@@ -606,6 +611,7 @@ export function useHomeProjectRequestController(
           reason: result.reason,
           content,
           candidates: result.candidates,
+          ...(result.a2ui !== undefined ? { a2ui: result.a2ui } : {}),
           error: null,
           errorFailedAt: null,
         });

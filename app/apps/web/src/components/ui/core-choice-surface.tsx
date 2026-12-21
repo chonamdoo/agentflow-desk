@@ -1,11 +1,5 @@
-import {
-  type A2UiComponentNode,
-  normalizeA2UiComponentNode,
-  resolveBoundBoolean,
-  resolveBoundString,
-  setJsonPointer,
-} from "@codeden/contracts";
-import { useState } from "react";
+import { resolveBoundBoolean, resolveBoundString, setJsonPointer } from "@codeden/contracts";
+import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   type CardEvidence,
@@ -24,12 +18,16 @@ import {
   resolveGenUiChoiceDecision,
 } from "@/components/ui/decision-card";
 import { GenUiFrame } from "@/components/ui/genui";
+import {
+  CHOICE_SURFACE_SELECTED_PATH,
+  type IndexedChoiceSurface,
+  indexChoiceSurface,
+} from "@/lib/home-project-choice";
 import { cn } from "@/lib/utils";
 
 type Rec = Record<string, unknown>;
 
-const CORE_CATALOG_ID = "agentflow.a2ui.v1";
-const SELECTED_PATH = "/selectedChoice";
+const EMPTY_BLOCK: Rec = {};
 const CLAIM_FIELDS = [
   ["impact", "영향 범위"],
   ["pros", "장점"],
@@ -144,22 +142,14 @@ function viewFromBlock(block: Rec, decision: Decision, selected: string): Choice
   };
 }
 
-const TEMPLATE_IDS = ["root", "col", "title", "list", "unv_head", "unv_list", "rec", "confirm"];
-
 function viewFromSurface(
-  surface: Rec,
+  indexed: IndexedChoiceSurface,
   decision: Decision,
   selected: string,
+  strict: boolean,
 ): { readonly view: ChoiceView; readonly dataModel: Rec } | null {
-  if (surface.catalogId !== CORE_CATALOG_ID || !Array.isArray(surface.components)) return null;
-  const nodes = new Map<string, A2UiComponentNode>();
-  for (const raw of surface.components) {
-    const node = normalizeA2UiComponentNode(raw);
-    if (node) nodes.set(node.id, node);
-  }
-  if (!TEMPLATE_IDS.every((id) => nodes.has(id))) return null;
-  const base = isRec(surface.dataModel) ? surface.dataModel : {};
-  const dataModel = setJsonPointer(base, SELECTED_PATH, selected);
+  const { nodes } = indexed;
+  const dataModel = setJsonPointer(indexed.dataModel, CHOICE_SURFACE_SELECTED_PATH, selected);
   const read = (id: string): string => resolveBoundString(nodes.get(id)?.props.text, dataModel);
   const confirm = nodes.get("confirm");
   const list = nodes.get("list");
@@ -169,7 +159,7 @@ function viewFromSurface(
     const pick = nodes.get(`pick_${rowId}`);
     const column = nodes.get(`c_${rowId}`);
     const optionId = typeof pick?.props.optionId === "string" ? pick.props.optionId : "";
-    if (!row || !pick || !column || !optionId) return null;
+    if (!row || !pick || !column || !optionId || (strict && optionId !== rowId)) return null;
     const lines = (column.children ?? [])
       .filter((id) => id.startsWith(`cl_${rowId}_`))
       .map((id) => read(id))
@@ -197,26 +187,49 @@ function viewFromSurface(
   };
 }
 
-export function CoreChoiceSurface({
-  block,
-  surface,
-  selectable,
-  pending,
-  submitted,
-  error,
-  onConfirm,
-}: {
-  block: Rec;
-  surface?: Rec;
+interface CoreChoiceSurfaceBaseProps {
   selectable: boolean;
   pending: boolean;
   submitted: boolean;
   error: boolean;
-  onConfirm: (replyText: string) => void;
-}) {
+}
+
+export type CoreChoiceSurfaceProps = CoreChoiceSurfaceBaseProps &
+  (
+    | {
+        block: Rec;
+        surface?: Rec;
+        indexedSurface?: never;
+        onConfirm: (replyText: string) => void;
+        onConfirmOptionId?: never;
+        strictSurface?: never;
+      }
+    | {
+        block?: never;
+        surface?: never;
+        indexedSurface: IndexedChoiceSurface;
+        onConfirmOptionId: (optionId: string) => void;
+        strictSurface: true;
+        onConfirm?: never;
+      }
+  );
+
+export function CoreChoiceSurface(props: CoreChoiceSurfaceProps) {
+  const { selectable, pending, submitted, error } = props;
+  const strict = Boolean(props.strictSurface);
+  const block = props.strictSurface ? EMPTY_BLOCK : props.block;
+  const surface = props.strictSurface ? undefined : props.surface;
+  const indexedSurface = props.strictSurface ? props.indexedSurface : undefined;
   const [selected, setSelected] = useState("");
-  const decision = readDecision(block);
-  const fromSurface = surface ? viewFromSurface(surface, decision, selected) : null;
+  const decision = useMemo(() => readDecision(block), [block]);
+  const indexed = useMemo(
+    () => indexedSurface ?? (surface ? indexChoiceSurface(surface, false) : null),
+    [indexedSurface, surface],
+  );
+  const fromSurface = indexed ? viewFromSurface(indexed, decision, selected, strict) : null;
+  if (strict && (!fromSurface || fromSurface.view.options.length === 0)) {
+    return null;
+  }
   const view = fromSurface?.view ?? viewFromBlock(block, decision, selected);
   const evidence = decision.evidence;
   const headerEvidence: CardEvidence = {
@@ -321,7 +334,14 @@ export function CoreChoiceSurface({
               size="sm"
               data-slot="genui-choice-confirm"
               disabled={!view.confirmEnabled || !chosen || !canPick}
-              onClick={() => chosen && onConfirm(chosen.title)}
+              onClick={() => {
+                if (!chosen) return;
+                if (props.strictSurface) {
+                  props.onConfirmOptionId(chosen.id);
+                  return;
+                }
+                props.onConfirm(chosen.title);
+              }}
             >
               {view.confirmLabel}
             </Button>

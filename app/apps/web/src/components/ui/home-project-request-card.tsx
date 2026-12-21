@@ -1,8 +1,10 @@
 import { useRouter } from "@tanstack/react-router";
 import { AlertCircle, CheckCircle2, ExternalLink, Loader2, Send, X } from "lucide-react";
-import { type MouseEvent, useRef, useState } from "react";
+import { type MouseEvent, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import type { HomeProjectCandidate } from "@/lib/api/feature-apis";
+import { CoreChoiceSurface } from "@/components/ui/core-choice-surface";
+import type { HomeProjectCandidate, HomeProjectChoiceSurface } from "@/lib/api/feature-apis";
+import { resolveHomeProjectChoiceSurface } from "@/lib/home-project-choice";
 import { useI18n } from "@/lib/i18n";
 import {
   getComposerDraftAuthEpoch,
@@ -30,6 +32,7 @@ export type HomeProjectRequestUiState =
       reason: string;
       content: string;
       candidates: HomeProjectCandidate[];
+      a2ui?: HomeProjectChoiceSurface;
       error: string | null;
       errorFailedAt?: string | null;
     }
@@ -56,6 +59,11 @@ export type HomeProjectRequestUiState =
     };
 
 const DEFAULT_PROJECT_ROLE_LABEL = "프로젝트 담당자";
+
+interface ConfirmingSelection {
+  readonly bindingId: string;
+  readonly candidate: HomeProjectCandidate;
+}
 
 function formatHomeTargetLabel(label: string): string {
   const trimmed = label.trim();
@@ -243,8 +251,17 @@ export function HomeProjectRequestCard({
   const router = useRouter({ warn: false });
   const epoch = useComposerDraftAuthEpoch();
   const locked = useConnectionStore(draftsLocked);
-  const inFlightRef = useRef<HomeProjectCandidate | null>(null);
-  const [confirming, setConfirming] = useState<HomeProjectCandidate | null>(null);
+  const inFlightRef = useRef<ConfirmingSelection | null>(null);
+  const [confirming, setConfirming] = useState<ConfirmingSelection | null>(null);
+  const ambiguousA2Ui = state.phase === "ambiguous" ? state.a2ui : undefined;
+  const ambiguousCandidates = state.phase === "ambiguous" ? state.candidates : undefined;
+  const resolvedSurface = useMemo(
+    () =>
+      ambiguousA2Ui !== undefined && ambiguousCandidates
+        ? resolveHomeProjectChoiceSurface(ambiguousA2Ui, ambiguousCandidates)
+        : null,
+    [ambiguousA2Ui, ambiguousCandidates],
+  );
 
   if (locked || state.phase === "idle") return null;
 
@@ -274,21 +291,40 @@ export function HomeProjectRequestCard({
   }
 
   if (state.phase === "ambiguous") {
-    const busy = confirming !== null && state.candidates.includes(confirming);
+    const activeBindingId = state.bindingId;
+    const hasSurface = state.a2ui !== undefined;
+    const busy =
+      confirming !== null &&
+      confirming.bindingId === activeBindingId &&
+      state.candidates.some(
+        (c) =>
+          c.projectId === confirming.candidate.projectId &&
+          c.targetEpoch === confirming.candidate.targetEpoch,
+      );
     const handleCandidateClick = async (candidate: HomeProjectCandidate) => {
-      if (!canAct() || (inFlightRef.current && state.candidates.includes(inFlightRef.current))) {
+      if (
+        !canAct() ||
+        (inFlightRef.current !== null && inFlightRef.current.bindingId === activeBindingId)
+      ) {
         return;
       }
-      inFlightRef.current = candidate;
-      setConfirming(candidate);
+      const selection: ConfirmingSelection = { bindingId: activeBindingId, candidate };
+      inFlightRef.current = selection;
+      setConfirming(selection);
       try {
         await onConfirmCandidate(candidate);
       } finally {
-        if (inFlightRef.current === candidate) {
+        if (inFlightRef.current === selection) {
           inFlightRef.current = null;
           setConfirming(null);
         }
       }
+    };
+    const handleSurfaceOptionConfirm = (optionId: string) => {
+      if (!resolvedSurface) return;
+      const candidate = resolvedSurface.candidatesByOptionId.get(optionId);
+      if (!candidate) return;
+      void handleCandidateClick(candidate);
     };
     return (
       <section
@@ -314,9 +350,11 @@ export function HomeProjectRequestCard({
                   {state.content}
                 </span>
               </div>
-              <p className="text-xs leading-relaxed text-[var(--fg,var(--foreground))]">
-                {homeProjectAmbiguityMessage(state.reason)}
-              </p>
+              {!resolvedSurface ? (
+                <p className="text-xs leading-relaxed text-[var(--fg,var(--foreground))]">
+                  {homeProjectAmbiguityMessage(state.reason)}
+                </p>
+              ) : null}
             </div>
             <button
               type="button"
@@ -329,10 +367,37 @@ export function HomeProjectRequestCard({
             </button>
           </div>
 
-          {state.candidates.length > 0 ? (
+          {hasSurface ? (
+            resolvedSurface ? (
+              <div data-testid="home-project-ambiguity-surface">
+                <CoreChoiceSurface
+                  key={activeBindingId}
+                  indexedSurface={resolvedSurface.indexed}
+                  selectable={!busy}
+                  pending={busy}
+                  submitted={false}
+                  error={false}
+                  strictSurface
+                  onConfirmOptionId={handleSurfaceOptionConfirm}
+                />
+              </div>
+            ) : (
+              <div
+                role="alert"
+                data-testid="home-project-ambiguity-surface-error"
+                className="flex items-center gap-[var(--s2u)] text-2xs text-[var(--failed,var(--destructive))]"
+              >
+                <AlertCircle className="size-3.5 shrink-0" />
+                <span>프로젝트 선택 화면을 불러오지 못했어요. 요청을 다시 보내 주세요.</span>
+              </div>
+            )
+          ) : state.candidates.length > 0 ? (
             <div className="flex flex-wrap gap-2" data-testid="home-project-ambiguity-candidates">
               {state.candidates.map((candidate) => {
-                const isSelected = confirming === candidate;
+                const isSelected =
+                  busy &&
+                  confirming?.candidate.projectId === candidate.projectId &&
+                  confirming?.candidate.targetEpoch === candidate.targetEpoch;
                 return (
                   <Button
                     key={`${candidate.projectId}:${candidate.targetEpoch}`}

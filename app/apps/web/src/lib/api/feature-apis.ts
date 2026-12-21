@@ -218,6 +218,14 @@ export interface HomeProjectCandidate {
   targetEpoch: string;
 }
 
+export interface HomeProjectChoiceSurface {
+  catalogId: string;
+  root: string;
+  components: unknown[];
+  dataModel: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface HomeProjectDeliveredResult {
   kind: "delivered";
   bindingId: string;
@@ -235,6 +243,7 @@ export interface HomeProjectAmbiguousResult {
   reason: string;
   candidates: HomeProjectCandidate[];
   wakes: number;
+  a2ui?: HomeProjectChoiceSurface;
 }
 
 export type HomeProjectRequestResult = HomeProjectDeliveredResult | HomeProjectAmbiguousResult;

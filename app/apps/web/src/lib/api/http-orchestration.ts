@@ -22,11 +22,13 @@ import {
   SwarmBatchDecision,
 } from "@codeden/contracts";
 import { z } from "zod";
+import { resolveHomeProjectChoiceSurface } from "../home-project-choice";
 import type { CodeDenClient } from "./client";
 import type {
   ConfirmHomeProjectRequestInput,
   GithubApi,
   HomeProjectCandidate,
+  HomeProjectChoiceSurface,
   HomeProjectRequestInput,
   HomeProjectRequestResult,
   OrchestrationApi,
@@ -40,6 +42,7 @@ export type {
   ConfirmHomeProjectRequestInput,
   HomeProjectAmbiguousResult,
   HomeProjectCandidate,
+  HomeProjectChoiceSurface,
   HomeProjectDeliveredResult,
   HomeProjectRequestInput,
   HomeProjectRequestResult,
@@ -200,13 +203,24 @@ function parseHomeProjectRequestResult(raw: unknown): HomeProjectRequestResult {
     if (!bindingId || !Array.isArray(raw.candidates)) {
       throw new Error("Ambiguous home project response requires bindingId and candidates");
     }
+    const candidates = raw.candidates.map(parseHomeProjectCandidate);
+    const hasA2Ui = Object.prototype.hasOwnProperty.call(raw, "a2ui") && raw.a2ui !== undefined;
+    let a2ui: HomeProjectChoiceSurface | undefined;
+    if (hasA2Ui) {
+      const resolved = resolveHomeProjectChoiceSurface(raw.a2ui, candidates);
+      if (!resolved) {
+        throw new Error("Invalid home project choice surface payload");
+      }
+      a2ui = resolved.surface;
+    }
     return {
       kind: "ambiguous_project_target",
       bindingId,
       homeMessageId: typeof raw.homeMessageId === "string" ? raw.homeMessageId : "",
       reason: nonEmptyString(raw.reason) ?? "no_match",
-      candidates: raw.candidates.map(parseHomeProjectCandidate),
+      candidates,
       wakes: typeof raw.wakes === "number" ? raw.wakes : 0,
+      ...(a2ui ? { a2ui } : {}),
     };
   }
   if (kind === "delivered" || kind === "direct_routed" || kind === null) {

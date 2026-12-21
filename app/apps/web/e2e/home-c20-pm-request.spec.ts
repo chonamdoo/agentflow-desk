@@ -1,10 +1,10 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join, sep } from "node:path";
 import { SessionSnapshot } from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
-function installStubClaude(base: string, logFile: string): string {
+function installStubClaude(base: string, logFile: string): { binDir: string; wrapper: string } {
   const binDir = join(base, "stub-bin");
   mkdirSync(binDir, { recursive: true });
   const script = join(binDir, "claude-stub.mjs");
@@ -27,18 +27,23 @@ console.log(JSON.stringify({
   const wrapper = join(binDir, "claude");
   writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
   chmodSync(wrapper, 0o755);
-  return binDir;
+  return { binDir, wrapper };
 }
 
 function readStubInvocations(logFile: string): Array<{ argv: string[]; cwd: string }> {
+  let content: string;
   try {
-    return readFileSync(logFile, "utf8")
-      .split("\n")
-      .filter((line) => line.trim().length > 0)
-      .map((line) => JSON.parse(line) as { argv: string[]; cwd: string });
-  } catch {
-    return [];
+    content = readFileSync(logFile, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return [];
+    }
+    throw err;
   }
+  return content
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as { argv: string[]; cwd: string });
 }
 
 async function fetchSessionTurnTexts(server: E2eServer, sessionId: string): Promise<string[]> {
@@ -64,10 +69,11 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
       builtin: true,
       env: (base, env) => {
         stubLog = join(base, "claude-stub.jsonl");
-        const binDir = installStubClaude(base, stubLog);
+        const { binDir, wrapper } = installStubClaude(base, stubLog);
         return {
           ...env,
           PATH: `${binDir}:${env.PATH ?? ""}`,
+          AFDESK_TEST_PROVIDER_BIN: wrapper,
           AFDESK_DISABLE_LIVE_DISCOVERY: "1",
         };
       },
@@ -450,5 +456,373 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
     ]);
     expect(await fetchSessionTurnTexts(server, receiptB.sessionId)).toEqual([sameQuestion]);
     expect(pageErrors).toEqual([]);
+  });
+});
+
+function canonicalPath(target: string): string {
+  try {
+    return realpathSync.native(target);
+  } catch {
+    return target;
+  }
+}
+
+function isPathWithin(target: string, root: string): boolean {
+  const canonicalTarget = canonicalPath(target);
+  const canonicalRoot = canonicalPath(root);
+  return canonicalTarget === canonicalRoot || canonicalTarget.startsWith(`${canonicalRoot}${sep}`);
+}
+
+function readPmStubInvocations(
+  logFile: string,
+  exactPaths: readonly string[],
+  rootPaths: readonly string[] = [],
+): Array<{ argv: string[]; cwd: string }> {
+  const allowed = new Set(exactPaths.map(canonicalPath));
+  return readStubInvocations(logFile).filter((entry) => {
+    if (entry.argv.includes("--version")) {
+      return false;
+    }
+    const cwd = canonicalPath(entry.cwd);
+    return allowed.has(cwd) || rootPaths.some((root) => isPathWithin(cwd, root));
+  });
+}
+
+test.describe("Home ambiguous_project_target server A2UI choice_list E2E (#2244)", () => {
+  test.setTimeout(120_000);
+
+  test("resolves same-title ambiguity via server A2UI choice_list option ID, wakes PM once only after confirm, returns generic question to global, and cancels with zero writes", async ({
+    page,
+  }) => {
+    let stubLog = "";
+    const isolatedServer = await startE2eServer({
+      builtin: true,
+      env: (base, env) => {
+        stubLog = join(base, "claude-stub-2244.jsonl");
+        const { binDir, wrapper } = installStubClaude(base, stubLog);
+        return {
+          ...env,
+          PATH: `${binDir}:${env.PATH ?? ""}`,
+          AFDESK_TEST_PROVIDER_BIN: wrapper,
+          AFDESK_DISABLE_LIVE_DISCOVERY: "1",
+        };
+      },
+    });
+    try {
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      const headers = { authorization: `Bearer ${isolatedServer.token}` };
+      const repoBParent = join(isolatedServer.home, "repo-same-title-b");
+      mkdirSync(repoBParent, { recursive: true });
+      const repoB = makeTempRepo(repoBParent);
+
+      const createFirst = await page.request.post(`${isolatedServer.url}/api/projects`, {
+        headers,
+        data: { name: "SharedApp", path: isolatedServer.repo, defaultProvider: "claude" },
+      });
+      expect(createFirst.ok(), await createFirst.text()).toBe(true);
+      const { project: projectFirst } = (await createFirst.json()) as {
+        project: { id: string; name: string; path: string };
+      };
+
+      const createSecond = await page.request.post(`${isolatedServer.url}/api/projects`, {
+        headers,
+        data: { name: "SharedApp", path: repoB, defaultProvider: "claude" },
+      });
+      expect(createSecond.ok(), await createSecond.text()).toBe(true);
+      const { project: projectSecond } = (await createSecond.json()) as {
+        project: { id: string; name: string; path: string };
+      };
+      expect(projectFirst.id).not.toBe(projectSecond.id);
+
+      const settingsPatch = await page.request.patch(`${isolatedServer.url}/api/settings`, {
+        headers,
+        data: {
+          providers: {
+            disabled: [],
+            pm: { provider: "claude" },
+            orchestrator: { provider: "claude" },
+          },
+        },
+      });
+      expect(settingsPatch.ok(), await settingsPatch.text()).toBe(true);
+
+      const setupRes = await page.request.post(`${isolatedServer.url}/api/setup/complete`, {
+        headers,
+        data: {},
+      });
+      expect(setupRes.ok(), await setupRes.text()).toBe(true);
+
+      const confirmRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+      page.on("request", (req) => {
+        if (
+          req.method() === "POST" &&
+          req.url().includes("/api/orchestration/home/project-request/") &&
+          req.url().endsWith("/confirm")
+        ) {
+          confirmRequests.push({
+            url: req.url(),
+            body: (req.postDataJSON() ?? {}) as Record<string, unknown>,
+          });
+        }
+      });
+
+      await page.goto(isolatedServer.launchUrl, { waitUntil: "domcontentloaded" });
+      const box = page.locator("textarea").first();
+      await expect(box).toBeVisible();
+      await expect(box).toBeEnabled();
+      const targetPicker = page.getByTestId("home-project-target-picker");
+      await expect(targetPicker).toHaveCount(0);
+      await box.fill("/pm");
+      const targetSelect = page.getByTestId("home-project-target-select");
+      await expect(targetSelect).toBeVisible();
+      await expect(targetSelect).toBeEnabled();
+      await expect(targetPicker).toHaveAttribute("data-selected", "false");
+      await expect(targetSelect).toHaveValue("");
+      await box.fill("");
+      await expect(box).toHaveValue("");
+      await expect(targetPicker).toHaveCount(0);
+
+      const rawProjectPaths = [projectFirst.path, projectSecond.path];
+      const leaderWorkspacesRoot = join(`${isolatedServer.home}-workspaces`, "leaders");
+      const isolatedPathByProjectId = new Map<string, string>([
+        [projectFirst.id, join(leaderWorkspacesRoot, projectFirst.id)],
+        [projectSecond.id, join(leaderWorkspacesRoot, projectSecond.id)],
+      ]);
+      const trackedPmExactPaths = [...isolatedPathByProjectId.values(), ...rawProjectPaths];
+
+      const ambiguousQuestion = "동일 이름 프로젝트 확인 요청";
+      await box.fill(`/pm SharedApp ${ambiguousQuestion}`);
+
+      const [ambigRes] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.url().endsWith("/api/orchestration/home/project-request") &&
+            res.request().method() === "POST",
+        ),
+        box.press("Enter"),
+      ]);
+      expect(ambigRes.status(), await ambigRes.text()).toBe(200);
+      const ambigBody = (await ambigRes.json()) as {
+        kind: string;
+        bindingId: string;
+        reason: string;
+        wakes: number;
+        candidates: Array<{ projectId: string; name: string; targetEpoch: string }>;
+        a2ui?: {
+          catalogId?: string;
+          root?: string;
+          components?: Array<Record<string, unknown>>;
+        };
+      };
+      expect(ambigBody.kind).toBe("ambiguous_project_target");
+      expect(ambigBody.reason).toBe("multiple_matches");
+      expect(ambigBody.wakes).toBe(0);
+      expect(ambigBody.candidates).toHaveLength(2);
+      expect(ambigBody.candidates[0]?.name).toBe("SharedApp");
+      expect(ambigBody.candidates[1]?.name).toBe("SharedApp");
+      expect(ambigBody.a2ui?.catalogId).toBe("agentflow.a2ui.v1");
+      expect(ambigBody.a2ui?.root).toBe("root");
+      const surfaceComponents = ambigBody.a2ui?.components ?? [];
+      expect(surfaceComponents.find((node) => node.id === "pick_cand_0")?.optionId).toBe("cand_0");
+      expect(surfaceComponents.find((node) => node.id === "pick_cand_1")?.optionId).toBe("cand_1");
+      expect(
+        (
+          surfaceComponents.find((node) => node.id === "confirm")?.action as
+            | { event?: { name?: string } }
+            | undefined
+        )?.event?.name,
+      ).toBe("choice.submit");
+
+      const cand0 = ambigBody.candidates[0];
+      const cand1 = ambigBody.candidates[1];
+      if (!cand0 || !cand1) {
+        throw new Error("Expected two same-title candidates");
+      }
+
+      const card = page.getByTestId("home-project-ambiguity-card");
+      await expect(card).toBeVisible();
+      await expect(card.locator('[data-genui-kind="choice_list"]')).toBeVisible();
+      await expect(card.locator('[data-slot="genui-choice-list"]')).toBeVisible();
+
+      const opt0 = card.locator('[data-slot="genui-choice-item"][data-option-id="cand_0"] button');
+      const opt1 = card.locator('[data-slot="genui-choice-item"][data-option-id="cand_1"] button');
+      const confirmBtn = card.locator('[data-slot="genui-choice-confirm"]');
+      await expect(opt0).toContainText("SharedApp");
+      await expect(opt0).toContainText(cand0.projectId);
+      await expect(opt1).toContainText("SharedApp");
+      await expect(opt1).toContainText(cand1.projectId);
+      await expect(confirmBtn).toBeDisabled();
+
+      expect(confirmRequests).toHaveLength(0);
+      expect(
+        readPmStubInvocations(stubLog, trackedPmExactPaths, [leaderWorkspacesRoot]),
+      ).toHaveLength(0);
+
+      await opt1.click();
+      await expect(opt1).toHaveAttribute("aria-pressed", "true");
+      await expect(opt0).toHaveAttribute("aria-pressed", "false");
+      await expect(confirmBtn).toBeEnabled();
+
+      expect(confirmRequests).toHaveLength(0);
+      expect(
+        readPmStubInvocations(stubLog, trackedPmExactPaths, [leaderWorkspacesRoot]),
+      ).toHaveLength(0);
+      const snapBeforeConfirm = (await (
+        await page.request.get(`${isolatedServer.url}/api/snapshot`, { headers })
+      ).json()) as {
+        roleSessions?: { orchestrator?: string | null; pms?: Record<string, string> };
+      };
+      expect(Object.keys(snapBeforeConfirm.roleSessions?.pms ?? {})).toHaveLength(0);
+
+      const [confirmRes] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res
+              .url()
+              .endsWith(
+                `/api/orchestration/home/project-request/${encodeURIComponent(ambigBody.bindingId)}/confirm`,
+              ) && res.request().method() === "POST",
+        ),
+        confirmBtn.click(),
+      ]);
+      expect(confirmRes.status(), await confirmRes.text()).toBe(200);
+      expect(confirmRequests).toHaveLength(1);
+      expect(confirmRequests[0]?.body).toMatchObject({
+        content: ambiguousQuestion,
+        targetProjectId: cand1.projectId,
+        targetEpoch: cand1.targetEpoch,
+      });
+
+      const receipt = (await confirmRes.json()) as {
+        kind: string;
+        bindingId: string;
+        projectId: string;
+        sessionId: string;
+      };
+      expect(receipt.kind).toBe("delivered");
+      expect(receipt.bindingId).toBe(ambigBody.bindingId);
+      expect(receipt.projectId).toBe(cand1.projectId);
+
+      await expect(card).toBeHidden();
+      const delivered = page.getByTestId("home-project-request-delivered");
+      await expect(delivered).toBeVisible();
+      await expect(delivered).toHaveAttribute("data-project-id", cand1.projectId);
+      await expect(delivered).toHaveAttribute("data-binding-id", ambigBody.bindingId);
+
+      const chosenIsolatedPath = isolatedPathByProjectId.get(cand1.projectId);
+      const otherIsolatedPath = isolatedPathByProjectId.get(cand0.projectId);
+      if (!chosenIsolatedPath || !otherIsolatedPath) {
+        throw new Error("Expected isolated leader workspace paths for both candidates");
+      }
+      await expect
+        .poll(() => readPmStubInvocations(stubLog, [chosenIsolatedPath]).length, {
+          timeout: 15_000,
+        })
+        .toBe(1);
+      expect(readPmStubInvocations(stubLog, [otherIsolatedPath])).toHaveLength(0);
+      expect(readPmStubInvocations(stubLog, rawProjectPaths)).toHaveLength(0);
+      expect(
+        readPmStubInvocations(stubLog, trackedPmExactPaths, [leaderWorkspacesRoot]),
+      ).toHaveLength(1);
+
+      const snapAfterConfirm = (await (
+        await page.request.get(`${isolatedServer.url}/api/snapshot`, { headers })
+      ).json()) as {
+        roleSessions?: { orchestrator?: string | null; pms?: Record<string, string> };
+      };
+      expect(snapAfterConfirm.roleSessions?.pms?.[cand1.projectId]).toBe(receipt.sessionId);
+      expect(snapAfterConfirm.roleSessions?.pms?.[cand0.projectId]).toBeUndefined();
+      expect(snapAfterConfirm.roleSessions?.orchestrator).toBeNull();
+      expect(await fetchSessionTurnTexts(isolatedServer, receipt.sessionId)).toEqual([
+        ambiguousQuestion,
+      ]);
+
+      const genericQuestion = "전체 프로젝트 현황 요약해줘";
+      await box.fill(genericQuestion);
+      const [globalRes] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.url().endsWith("/api/orchestration/orchestrator/messages") &&
+            res.request().method() === "POST",
+        ),
+        box.press("Enter"),
+      ]);
+      expect(globalRes.status(), await globalRes.text()).toBe(200);
+
+      const snapAfterGlobal = (await (
+        await page.request.get(`${isolatedServer.url}/api/snapshot`, { headers })
+      ).json()) as {
+        roleSessions?: { orchestrator?: string | null; pms?: Record<string, string> };
+      };
+      expect(snapAfterGlobal.roleSessions?.orchestrator).toBeTruthy();
+      expect(
+        await fetchSessionTurnTexts(
+          isolatedServer,
+          snapAfterGlobal.roleSessions?.orchestrator as string,
+        ),
+      ).toContain(genericQuestion);
+      expect(readPmStubInvocations(stubLog, rawProjectPaths)).toHaveLength(0);
+      expect(
+        readPmStubInvocations(stubLog, trackedPmExactPaths, [leaderWorkspacesRoot]),
+      ).toHaveLength(1);
+      expect(await fetchSessionTurnTexts(isolatedServer, receipt.sessionId)).toEqual([
+        ambiguousQuestion,
+      ]);
+
+      const activeBox = page.locator("textarea").first();
+      await expect(activeBox).toBeVisible();
+      await activeBox.fill("/pm SharedApp 취소할 요청");
+      const [cancelAmbigRes] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.url().endsWith("/api/orchestration/home/project-request") &&
+            res.request().method() === "POST",
+        ),
+        activeBox.press("Enter"),
+      ]);
+      expect(cancelAmbigRes.status(), await cancelAmbigRes.text()).toBe(200);
+      const cancelAmbigBody = (await cancelAmbigRes.json()) as {
+        kind: string;
+        wakes: number;
+        a2ui?: { catalogId?: string };
+      };
+      expect(cancelAmbigBody.kind).toBe("ambiguous_project_target");
+      expect(cancelAmbigBody.wakes).toBe(0);
+      expect(cancelAmbigBody.a2ui?.catalogId).toBe("agentflow.a2ui.v1");
+
+      await expect(card).toBeVisible();
+      await expect(card.locator('[data-genui-kind="choice_list"]')).toBeVisible();
+
+      const writesAfterAmbigCard: Array<{ method: string; url: string }> = [];
+      page.on("request", (req) => {
+        const method = req.method();
+        const url = req.url();
+        if (!url.startsWith(isolatedServer.url)) return;
+        if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+          if (!url.includes("/api/policy/evaluate")) {
+            writesAfterAmbigCard.push({ method, url });
+          }
+        }
+      });
+
+      await card.locator('[data-slot="genui-choice-item"][data-option-id="cand_0"] button').click();
+      await card.getByRole("button", { name: "선택 취소" }).click();
+      await expect(card).toBeHidden();
+
+      expect(writesAfterAmbigCard).toHaveLength(0);
+      expect(confirmRequests).toHaveLength(1);
+      expect(readPmStubInvocations(stubLog, rawProjectPaths)).toHaveLength(0);
+      expect(
+        readPmStubInvocations(stubLog, trackedPmExactPaths, [leaderWorkspacesRoot]),
+      ).toHaveLength(1);
+      expect(await fetchSessionTurnTexts(isolatedServer, receipt.sessionId)).toEqual([
+        ambiguousQuestion,
+      ]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await isolatedServer.stop();
+    }
   });
 });
