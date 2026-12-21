@@ -13,7 +13,7 @@ import {
 } from "@codeden/contracts";
 import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { ChevronDown, Square } from "lucide-react";
+import { ChevronDown, Square, X } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -1705,6 +1705,7 @@ export function BotWorkspace({
     const el = runPromptRef.current;
     if (shouldFocus && el && document.activeElement !== el) {
       el.focus();
+      el.form?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       useBotDraftStore.getState().writeFocus(activeHandle, true);
       if (saved) {
         const pos = Math.min(Math.max(0, saved.caret), el.value.length);
@@ -4610,35 +4611,17 @@ export function BotWorkspace({
                   />
                 </div>
               )}
-              {runPrompt.length > 0 || estopActive || activeBot.status === "paused" ? (
-                <div
-                  className={`flex items-center gap-2 px-3.5 pt-3 pb-2 ${
-                    runPrompt.length > 0 ? "justify-between" : "justify-end"
-                  }`}
-                >
-                  {runPrompt.length > 0 ? (
-                    <button
-                      type="button"
-                      data-testid="bot-run-clear-btn"
-                      disabled={runPromptInputDisabled}
-                      onClick={() => {
-                        clearRunPromptInput();
-                        schedulePromptSelection("", 0);
-                      }}
-                      className="ds-press inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-transparent px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50"
-                    >
-                      {t("bots.workspace.clearPrompt")}
-                    </button>
-                  ) : null}
+              {estopActive || activeBot.status === "paused" ? (
+                <div className="flex items-center justify-end gap-2 px-3.5 pt-3 pb-2">
                   {estopActive ? (
                     <ToneBadge tone="failed" glyph="lock">
                       전체 봇 멈춤
                     </ToneBadge>
-                  ) : activeBot.status === "paused" ? (
+                  ) : (
                     <ToneBadge tone="refusal" glyph="paused">
                       멈춤
                     </ToneBadge>
-                  ) : null}
+                  )}
                 </div>
               ) : null}
               {pendingStarter && !promptLocked && (
@@ -4785,7 +4768,7 @@ export function BotWorkspace({
                 >
                   {(voice) => (
                     <>
-                      <div className="relative w-full">
+                      <div className="relative flex w-full items-start">
                         {!voice.active && slashMenuOpen && (
                           <SuggestionMenu
                             id={slashListId}
@@ -4945,8 +4928,24 @@ export function BotWorkspace({
                               ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
                               : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
                           }
-                          className="message-body keep disabled:opacity-45"
+                          className="message-body keep min-w-0 flex-1 disabled:opacity-45 [@container_writing_(width<=556px)]:min-h-[max(var(--sz-control-lg),2lh)]"
                         />
+                        {runPrompt.length > 0 && !voice.active ? (
+                          <button
+                            type="button"
+                            data-testid="bot-run-clear-btn"
+                            aria-label={t("bots.workspace.clearPrompt")}
+                            title={t("bots.workspace.clearPrompt")}
+                            disabled={runPromptInputDisabled}
+                            onClick={() => {
+                              clearRunPromptInput();
+                              schedulePromptSelection("", 0);
+                            }}
+                            className="ds-press mr-1.5 inline-flex size-9 min-h-9 min-w-9 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-[var(--s2,var(--secondary))] hover:text-foreground disabled:opacity-50"
+                          >
+                            <X className="size-3.5" aria-hidden="true" />
+                          </button>
+                        ) : null}
                       </div>
                       {voice.toolbar}
                       <ComposerToolbar

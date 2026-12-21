@@ -52,13 +52,19 @@ export function BotModelPicker({
   const { lang, t } = useI18n();
   const ko = lang === "ko";
   const contextClient = useContext(QueryClientContext);
-  const [fallbackClient] = useState(
-    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  const [initialClient] = useState(
+    () => contextClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   );
-  const activeClient = contextClient ?? fallbackClient;
+  const activeClient = contextClient ?? initialClient;
   const authEpoch = useComposerDraftAuthEpoch();
   const [open, setOpen] = useState(false);
   const [openSeq, setOpenSeq] = useState(0);
+  const [rememberedAccount, setRememberedAccount] = useState<{
+    botId: string;
+    authEpoch: ReturnType<typeof useComposerDraftAuthEpoch>;
+    tupleKey: string;
+    accountLabel: string;
+  } | null>(null);
 
   if (open && disabled) {
     setOpen(false);
@@ -123,7 +129,16 @@ export function BotModelPicker({
     !isLoading && !modelsQuery.isError && modelsQuery.data ? modelsQuery.data : [];
   const selectedKey = value ? tupleKey(value) : null;
   const selected = selectedKey ? models.find((o) => tupleKey(o) === selectedKey) : undefined;
-  const selectedAccount = value ? extractAccountLabel(selected?.label, value.model) : null;
+  const selectedAccount = value
+    ? selected
+      ? extractAccountLabel(selected.label, value.model)
+      : rememberedAccount &&
+          rememberedAccount.botId === botId &&
+          rememberedAccount.authEpoch === authEpoch &&
+          rememberedAccount.tupleKey === selectedKey
+        ? rememberedAccount.accountLabel
+        : null
+    : null;
   const trimmedDefault = defaultLabel.trim();
   const baseDefault = ko ? "봇 기본값" : "Bot default";
   const defaultItemText =
@@ -176,7 +191,10 @@ export function BotModelPicker({
         data-testid="bot-model-picker-menu"
       >
         <DropdownMenuItem
-          onSelect={() => onChange(null)}
+          onSelect={() => {
+            setRememberedAccount(null);
+            onChange(null);
+          }}
           title={defaultItemText}
           className={value === null ? "font-medium" : undefined}
         >
@@ -207,10 +225,16 @@ export function BotModelPicker({
             const ordinal = duplicate ? (labelOrdinals.get(label) ?? 0) + 1 : 0;
             if (duplicate) labelOrdinals.set(label, ordinal);
             const displayLabel = duplicate ? `${label} (${ordinal})` : label;
+            const accountLabel = extractAccountLabel(option.label, model);
             return (
               <DropdownMenuItem
                 key={key}
-                onSelect={() => onChange({ provider, accountId, model })}
+                onSelect={() => {
+                  setRememberedAccount(
+                    accountLabel ? { botId, authEpoch, tupleKey: key, accountLabel } : null,
+                  );
+                  onChange({ provider, accountId, model });
+                }}
                 title={`${label} (${provider} · ${model})`}
                 className={selectedKey === key ? "font-medium" : undefined}
               >

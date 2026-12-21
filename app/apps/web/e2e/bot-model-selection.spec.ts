@@ -6,6 +6,8 @@ import { startE2eServer } from "./support/server";
 
 const ALT_MODEL = "claude-sonnet-4-6";
 
+test.use({ locale: "ko-KR" });
+
 test("1:1 bot model picker discovers models, sends one-shot modelSelection without patching or leaking, and keeps one right-aligned row", async ({
   page,
 }) => {
@@ -232,9 +234,23 @@ test("1:1 bot model picker discovers models, sends one-shot modelSelection witho
         browserChatModelsOk = true;
     });
 
-    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.setViewportSize({ width: 320, height: 740 });
     await page.goto(`${server.url}/bots/model-bot`);
     const form = page.getByTestId("bot-run-form");
+    await expect(form).toBeVisible({ timeout: 15_000 });
+    await expect(form.getByTestId("bot-run-prompt-input")).toBeFocused({ timeout: 15_000 });
+    const initialTools = form.locator(".message-tools").first();
+    for (const loc of [
+      form,
+      initialTools.locator('button[data-composer-picker="model"]'),
+      initialTools.locator(".message-voice button"),
+      initialTools.locator("button[data-composer-submit], button[data-composer-stop]"),
+    ]) {
+      await expect(loc).toBeInViewport({ ratio: 1 });
+    }
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/bots/model-bot`);
     await expect(form).toBeVisible({ timeout: 15_000 });
 
     const checkWidth = async (width: number) => {
