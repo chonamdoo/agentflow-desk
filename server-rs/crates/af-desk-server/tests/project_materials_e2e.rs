@@ -2106,7 +2106,8 @@ async fn material_ref_queued_session_message_rejects_edit_and_allows_delete() {
         format!(
             "#!/bin/sh\n\
              touch '{}'\n\
-             while [ ! -f '{}' ]; do sleep 0.05; done\n\
+             i=0\n\
+             while [ ! -f '{}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done\n\
              printf '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}\\n'\n\
              printf '{{\"type\":\"turn.completed\"}}\\n'\n",
             gate_started.display(),

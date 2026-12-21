@@ -3575,7 +3575,7 @@ impl DeskDb {
                                     .unwrap_or("material_ref")
                             })
                     });
-                let is_home_bound_queued = should_queue && bound_turn_value.is_some();
+                let is_bound_queued = should_queue && bound_turn_value.is_some();
                 if should_queue && let Some(bound_val) = bound_turn_value {
                     crate::write::set_policy_flag_on_tx(
                         tx,
@@ -3706,7 +3706,7 @@ impl DeskDb {
                         "from": "user",
                         "createdAt": now
                     });
-                    if is_home_bound_queued {
+                    if is_bound_queued {
                         queued_message["editable"] = json!(false);
                     }
                     append_event_on_conn(
