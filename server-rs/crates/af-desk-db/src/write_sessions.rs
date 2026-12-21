@@ -1264,7 +1264,7 @@ impl DeskDb {
                 if bound.is_some() {
                     return Err(DbError::Conflict {
                         code: "bound_turn_immutable",
-                        message: "Home-bound queued turn text cannot be edited".to_string(),
+                        message: "Bound queued turn text cannot be edited".to_string(),
                     });
                 }
                 let has_attachments = item.pointer("/input/attachments").and_then(Value::as_array)
@@ -3562,15 +3562,25 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![sid, turn_id, thread_id, turn_status, now, act],
                 )?;
-                let is_home_bound_queued =
-                    should_queue && role_guard.and_then(|g| g.binding.as_ref()).is_some();
-                if should_queue
-                    && let Some((_, raw_sha256)) = role_guard.and_then(|g| g.binding.as_ref())
-                {
+                let bound_turn_value = role_guard
+                    .and_then(|g| g.binding.as_ref())
+                    .map(|(_, raw_sha256)| raw_sha256.as_str())
+                    .or_else(|| {
+                        payload
+                            .get("materialRef")
+                            .filter(|v| !v.is_null())
+                            .map(|v| {
+                                v.get("sha256")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("material_ref")
+                            })
+                    });
+                let is_bound_queued = should_queue && bound_turn_value.is_some();
+                if should_queue && let Some(bound_val) = bound_turn_value {
                     crate::write::set_policy_flag_on_tx(
                         tx,
                         &home_bound_turn_flag_key(&sid, &turn_id),
-                        raw_sha256,
+                        bound_val,
                         chrono::Utc::now().timestamp_millis(),
                     )?;
                 }
@@ -3696,7 +3706,7 @@ impl DeskDb {
                         "from": "user",
                         "createdAt": now
                     });
-                    if is_home_bound_queued {
+                    if is_bound_queued {
                         queued_message["editable"] = json!(false);
                     }
                     append_event_on_conn(
@@ -6294,6 +6304,20 @@ mod tests {
         let q_drop_id = q_drop["turnId"].as_str().unwrap().to_string();
         assert!(flag_exists(&q_drop_id));
 
+        let q_host_drop_guard = make_guard("host-drop", "non-owner queued then dropped");
+        let q_host_drop = db
+            .append_session_turn_guarded(
+                &pm.id,
+                "messages",
+                &json!({"text": "non-owner queued then dropped"}),
+                (None, &TurnEffortPatch::Unchanged),
+                Some(&q_host_drop_guard),
+                TurnOrigin::Host,
+            )
+            .unwrap();
+        let q_host_drop_id = q_host_drop["turnId"].as_str().unwrap().to_string();
+        assert!(flag_exists(&q_host_drop_id));
+
         let failed = db
             .fail_session_turn(
                 &pm.id,
@@ -6324,6 +6348,7 @@ mod tests {
             )
             .unwrap();
         assert!(!flag_exists(&q_drop_id));
+        assert!(!flag_exists(&q_host_drop_id));
 
         let q_archived_guard = make_guard("archived", "queued on archived session");
         let q_archived = db
@@ -6483,6 +6508,100 @@ mod tests {
             .query_row("SELECT COUNT(1) FROM desk_flags", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 2);
+    }
+
+    #[test]
+    fn material_ref_queued_owner_turn_rejects_edit_and_allows_delete() {
+        use super::TurnEffortPatch;
+        use crate::DbError;
+        use rusqlite::OptionalExtension;
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (project, _) = db
+            .create_project(&json!({"name": "MatProj", "path": "/tmp/mat-proj"}))
+            .unwrap();
+        let (sess, _) = db
+            .create_session(
+                &json!({"provider": "claude", "cwd": "/tmp/mat-proj", "projectId": project.id}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        let mat_ref = json!({
+            "id": "ZG9jcy9kcmFmdC5tZA",
+            "projectId": project.id,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "document"
+        });
+
+        let running = db
+            .append_session_turn_guarded(
+                &sess.id,
+                "messages",
+                &json!({"text": "Summarize draft.md", "materialRef": mat_ref}),
+                (None, &TurnEffortPatch::Unchanged),
+                None,
+                TurnOrigin::Owner,
+            )
+            .unwrap();
+        assert_eq!(running["status"], "running");
+        let running_id = running["turnId"].as_str().unwrap();
+        let running_flag: Option<String> = db
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1",
+                        [super::home_bound_turn_flag_key(&sess.id, running_id)],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .unwrap();
+        assert!(running_flag.is_none());
+
+        let queued = db
+            .append_session_turn_guarded(
+                &sess.id,
+                "messages",
+                &json!({"text": "Summarize draft.md", "materialRef": mat_ref}),
+                (None, &TurnEffortPatch::Unchanged),
+                None,
+                TurnOrigin::Owner,
+            )
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+        let queued_id = queued["turnId"].as_str().unwrap();
+
+        let listed = db.list_queued_messages(&sess.id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].editable, Some(false));
+
+        let err = db
+            .change_queued_owner_turn(&sess.id, queued_id, Some("Review PR using draft.md"))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "bound_turn_immutable",
+                ..
+            }
+        ));
+
+        let after_delete = db
+            .change_queued_owner_turn(&sess.id, queued_id, None)
+            .unwrap();
+        assert!(after_delete.is_empty());
+        let remaining_flag: Option<String> = db
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1",
+                        [super::home_bound_turn_flag_key(&sess.id, queued_id)],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .unwrap();
+        assert!(remaining_flag.is_none());
     }
 
     #[test]
