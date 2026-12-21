@@ -1042,6 +1042,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.workflows.predicate.thenNext": "참이면 이동",
   "bots.workflows.predicate.elseNext": "거짓이면 이동",
   "bots.workflows.predicate.endWorkflow": "워크플로우 종료",
+  "bots.workflows.predicate.selectBranchTarget": "이동 대상 선택...",
   "bots.workflows.predicate.error.stateKeyRequired": "상태 키를 공백 제외 1~128자로 입력해 주세요.",
   "bots.workflows.predicate.error.expectedRequired": "비교할 값을 선택해 주세요.",
   "bots.workflows.predicate.error.expectedForbidden": "이 연산자는 비교할 값을 받지 않습니다.",

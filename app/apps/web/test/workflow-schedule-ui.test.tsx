@@ -988,4 +988,109 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     fireEvent.click(screen.getByTestId("workflow-save-btn"));
     await waitFor(() => expect(writeRequests).toBe(1));
   });
+
+  it("reconciles decide_rule branch targets on move/remove and lets out-of-range stored targets recover cleanly (#2335)", async () => {
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const storedDef = {
+      workflowId: "wf_branch_recover",
+      botId: "bot-1",
+      version: 1,
+      definitionSha256: "d".repeat(64),
+      name: "Branch Recover",
+      description: "",
+      enabled: false,
+      trigger: { type: "manual" },
+      skillIds: [],
+      definition: {
+        workflowId: "wf_branch_recover",
+        version: 1,
+        botId: "bot-1",
+        steps: [
+          {
+            kind: "decide_rule",
+            stepName: "gate_1",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            thenNextIndex: 0,
+            elseNextIndex: 0,
+          },
+          {
+            kind: "ask_owner",
+            stepName: "ask_2",
+            question: "Proceed?",
+            inputStateKeys: [],
+            outputKey: "ans",
+          },
+        ],
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/bots/bot-1/workflows" && method === "GET") {
+        return Response.json({ workflows: [storedDef] });
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return Response.json({ workflows: [] });
+      }
+      if (method === "PATCH") {
+        savedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ workflow: storedDef }, { status: 200 });
+      }
+      return Response.json({});
+    });
+
+    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
+    await screen.findByTestId("workflow-card-wf_branch_recover");
+    fireEvent.click(screen.getByRole("button", { name: "편집" }));
+
+    const initialStep0 = screen.getByTestId("workflow-step-0");
+    expect(
+      (within(initialStep0).getByTestId("workflow-then-next") as HTMLSelectElement).value,
+    ).toBe("");
+    expect(
+      (within(initialStep0).getByTestId("workflow-else-next") as HTMLSelectElement).value,
+    ).toBe("");
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    expect(within(initialStep0).getByTestId("workflow-predicate-error")).toBeTruthy();
+    expect(savedBodies).toHaveLength(0);
+
+    fireEvent.change(within(initialStep0).getByTestId("workflow-then-next"), {
+      target: { value: "1" },
+    });
+    fireEvent.change(within(initialStep0).getByTestId("workflow-else-next"), {
+      target: { value: "2" },
+    });
+
+    fireEvent.click(within(initialStep0).getByRole("button", { name: "아래" }));
+    const movedStep1 = screen.getByTestId("workflow-step-1");
+    expect((within(movedStep1).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe(
+      "2",
+    );
+    expect((within(movedStep1).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe(
+      "2",
+    );
+
+    fireEvent.click(
+      within(screen.getByTestId("workflow-step-0")).getByRole("button", { name: "제거" }),
+    );
+    const soleStep0 = screen.getByTestId("workflow-step-0");
+    expect((within(soleStep0).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe(
+      "1",
+    );
+    expect((within(soleStep0).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe(
+      "1",
+    );
+
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(savedBodies).toHaveLength(1));
+    const savedSteps = savedBodies[0]?.steps as Array<{
+      thenNextIndex?: number;
+      elseNextIndex?: number;
+    }>;
+    expect(savedSteps[0]?.thenNextIndex).toBe(1);
+    expect(savedSteps[0]?.elseNextIndex).toBe(1);
+  });
 });

@@ -1046,6 +1046,7 @@ export const enPages = {
   "bots.workflows.predicate.thenNext": "If true, go to",
   "bots.workflows.predicate.elseNext": "If false, go to",
   "bots.workflows.predicate.endWorkflow": "End workflow",
+  "bots.workflows.predicate.selectBranchTarget": "Select target...",
   "bots.workflows.predicate.error.stateKeyRequired":
     "Enter a state key with 1 to 128 non-whitespace characters.",
   "bots.workflows.predicate.error.expectedRequired": "Select an expected value.",

@@ -278,6 +278,36 @@ function buildPredicate(draft: PredicateDraft, t: (key: MessageKey) => string): 
   });
 }
 
+function reconcileDecideRuleTargets(drafts: readonly WorkflowStepDraft[]): WorkflowStepDraft[] {
+  const count = drafts.length;
+  return drafts.map((draft, idx) => {
+    if (draft.step.kind !== "decide_rule") return draft;
+    const minTarget = idx + 1;
+    const rawThen = Number(draft.step.thenNextIndex);
+    const rawElse = Number(draft.step.elseNextIndex);
+    const nextThen =
+      Number.isInteger(rawThen) && rawThen >= minTarget && rawThen <= count
+        ? rawThen
+        : Math.min(count, Math.max(minTarget, Number.isInteger(rawThen) ? rawThen : minTarget));
+    const nextElse =
+      Number.isInteger(rawElse) && rawElse >= minTarget && rawElse <= count
+        ? rawElse
+        : Math.min(count, Math.max(minTarget, Number.isInteger(rawElse) ? rawElse : minTarget));
+    if (nextThen === draft.step.thenNextIndex && nextElse === draft.step.elseNextIndex) {
+      return draft;
+    }
+    return {
+      ...draft,
+      step: {
+        ...draft.step,
+        thenNextIndex: nextThen,
+        elseNextIndex: nextElse,
+      },
+      predicateError: undefined,
+    };
+  });
+}
+
 function readStepExecutionOutput(
   step: WorkflowStepExecutionWeb,
 ): WorkflowStepExecutionOutputWeb | null {
@@ -865,8 +895,12 @@ function SingleBotWorkflowBuilder({
       if (!item) return prev;
       copy.splice(index, 1);
       copy.splice(nextIdx, 0, item);
-      return copy;
+      return reconcileDecideRuleTargets(copy);
     });
+  };
+
+  const removeStep = (index: number) => {
+    setStepsDraft((prev) => reconcileDecideRuleTargets(prev.filter((_, i) => i !== index)));
   };
 
   const updateStepField = (index: number, key: string, value: string | number) => {
@@ -1097,7 +1131,7 @@ function SingleBotWorkflowBuilder({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setStepsDraft((prev) => prev.filter((_, i) => i !== idx))}
+                        onClick={() => removeStep(idx)}
                         className={`${AF_BTN_DANGER} px-1.5 py-0.5 text-[length:var(--t-3xs)]`}
                       >
                         제거
@@ -1268,44 +1302,75 @@ function SingleBotWorkflowBuilder({
                       ) : null}
                       {step.kind === "decide_rule" ? (
                         <div className="grid grid-cols-2 gap-1.5">
-                          <label className="flex flex-col gap-0.5">
-                            <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
-                              {t("bots.workflows.predicate.thenNext")}
-                            </span>
-                            <select
-                              data-testid="workflow-then-next"
-                              value={String(step.thenNextIndex ?? idx + 1)}
-                              onChange={(e) =>
-                                updateStepField(idx, "thenNextIndex", Number(e.target.value))
-                              }
-                              className={AF_INPUT_CLASS}
-                            >
-                              {branchTargets.map((target) => (
-                                <option key={target.index} value={String(target.index)}>
-                                  {target.label}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="flex flex-col gap-0.5">
-                            <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
-                              {t("bots.workflows.predicate.elseNext")}
-                            </span>
-                            <select
-                              data-testid="workflow-else-next"
-                              value={String(step.elseNextIndex ?? idx + 1)}
-                              onChange={(e) =>
-                                updateStepField(idx, "elseNextIndex", Number(e.target.value))
-                              }
-                              className={AF_INPUT_CLASS}
-                            >
-                              {branchTargets.map((target) => (
-                                <option key={target.index} value={String(target.index)}>
-                                  {target.label}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                          {(() => {
+                            const validIndices = new Set(
+                              branchTargets.map((target) => target.index),
+                            );
+                            const thenVal =
+                              typeof step.thenNextIndex === "number" &&
+                              validIndices.has(step.thenNextIndex)
+                                ? String(step.thenNextIndex)
+                                : "";
+                            const elseVal =
+                              typeof step.elseNextIndex === "number" &&
+                              validIndices.has(step.elseNextIndex)
+                                ? String(step.elseNextIndex)
+                                : "";
+                            return (
+                              <>
+                                <label className="flex flex-col gap-0.5">
+                                  <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                                    {t("bots.workflows.predicate.thenNext")}
+                                  </span>
+                                  <select
+                                    data-testid="workflow-then-next"
+                                    value={thenVal}
+                                    onChange={(e) => {
+                                      if (!e.target.value) return;
+                                      updateStepField(idx, "thenNextIndex", Number(e.target.value));
+                                    }}
+                                    className={AF_INPUT_CLASS}
+                                  >
+                                    {thenVal === "" ? (
+                                      <option value="">
+                                        {t("bots.workflows.predicate.selectBranchTarget")}
+                                      </option>
+                                    ) : null}
+                                    {branchTargets.map((target) => (
+                                      <option key={target.index} value={String(target.index)}>
+                                        {target.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <label className="flex flex-col gap-0.5">
+                                  <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                                    {t("bots.workflows.predicate.elseNext")}
+                                  </span>
+                                  <select
+                                    data-testid="workflow-else-next"
+                                    value={elseVal}
+                                    onChange={(e) => {
+                                      if (!e.target.value) return;
+                                      updateStepField(idx, "elseNextIndex", Number(e.target.value));
+                                    }}
+                                    className={AF_INPUT_CLASS}
+                                  >
+                                    {elseVal === "" ? (
+                                      <option value="">
+                                        {t("bots.workflows.predicate.selectBranchTarget")}
+                                      </option>
+                                    ) : null}
+                                    {branchTargets.map((target) => (
+                                      <option key={target.index} value={String(target.index)}>
+                                        {target.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              </>
+                            );
+                          })()}
                         </div>
                       ) : null}
                       {predicateError ? (
