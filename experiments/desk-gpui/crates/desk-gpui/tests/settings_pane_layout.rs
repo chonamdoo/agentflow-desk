@@ -13,8 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::backend::{BackendController, BackendMsg};
 use crate::failover_toast::{FailoverToastState, render_failover_toast};
 use crate::provider_accounts_view::{
-    AccountFailoverSettings, ProviderAccountsViewState, ProviderSettingsAction,
-    render_provider_accounts_settings_observed,
+    ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
 use crate::settings_pane::{
     SettingsPane, SettingsPaneCallbacks, SettingsTab, measure_settings_pane_layout_in_window,
@@ -109,7 +108,18 @@ fn start_isolated_desk_server(
         "migrations_dir missing: {}",
         migrations_dir.display()
     );
-    let child = Command::new(bin)
+    let empty_bin = root.join("empty-bin");
+    let xdg_config = fake_host_home.join(".config");
+    let xdg_state = fake_host_home.join(".local/state");
+    let xdg_data = fake_host_home.join(".local/share");
+    let xdg_cache = fake_host_home.join(".cache");
+    std::fs::create_dir_all(&empty_bin).expect("create empty_bin");
+    std::fs::create_dir_all(&xdg_config).expect("create xdg_config");
+    std::fs::create_dir_all(&xdg_state).expect("create xdg_state");
+    std::fs::create_dir_all(&xdg_data).expect("create xdg_data");
+    std::fs::create_dir_all(&xdg_cache).expect("create xdg_cache");
+    let mut cmd = Command::new(bin);
+    cmd.env_clear()
         .args([
             "--host",
             "127.0.0.1",
@@ -122,15 +132,30 @@ fn start_isolated_desk_server(
             "--migrations-dir",
             migrations_dir.to_str().expect("migrations_dir utf8"),
         ])
+        .env("PATH", &empty_bin)
+        .env("HOME", fake_host_home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
         .env("AFDESK_TOKEN", token)
         .env("AFDESK_HOME", root)
         .env("AF_DESK_HOME", root)
-        .env("HOME", fake_host_home)
-        .env_remove("AGY_HOME")
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn af-desk-server");
+        .stderr(Stdio::inherit());
+    for key in ["TMPDIR", "LANG", "LC_ALL"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    let child = cmd.spawn().expect("spawn af-desk-server");
     let mut guard = ChildGuard(Some(child));
     let stdout = guard
         .0
@@ -268,68 +293,238 @@ fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), Str
     Ok(())
 }
 
-fn pump_backend_until(
-    rx: &async_channel::Receiver<BackendMsg>,
-    settings_pane: &gpui::Entity<SettingsPane>,
-    accounts_state: &mut ProviderAccountsViewState,
-    cx: &mut App,
-    timeout: Duration,
-    mut done: impl FnMut(&SettingsPane, &ProviderAccountsViewState) -> bool,
-) -> Result<(), String> {
-    let started = Instant::now();
-    while !settings_pane.read_with(cx, |p, _| done(p, accounts_state)) {
-        if started.elapsed() > timeout {
-            return Err("timed out waiting for backend message settlement".to_string());
+#[derive(Default)]
+struct BackendPumpCounters {
+    snapshots: usize,
+    settings_loads_ok: usize,
+    settings_loads_err: usize,
+    settings_patches_ok: usize,
+    settings_patches_err: usize,
+    provider_accounts_ok: usize,
+    provider_accounts_err: usize,
+    usage_limits_ok: usize,
+    provider_actions_ok: usize,
+    provider_actions_err: usize,
+}
+
+struct BackendPump<'a> {
+    rx: &'a async_channel::Receiver<BackendMsg>,
+    pane: &'a gpui::Entity<SettingsPane>,
+    accounts_state: &'a mut ProviderAccountsViewState,
+    counters: BackendPumpCounters,
+    last_snapshot_settings: Option<Value>,
+}
+
+impl<'a> BackendPump<'a> {
+    fn new(
+        rx: &'a async_channel::Receiver<BackendMsg>,
+        pane: &'a gpui::Entity<SettingsPane>,
+        accounts_state: &'a mut ProviderAccountsViewState,
+    ) -> Self {
+        Self {
+            rx,
+            pane,
+            accounts_state,
+            counters: BackendPumpCounters::default(),
+            last_snapshot_settings: None,
         }
-        match rx.try_recv() {
-            Ok(msg) => match msg {
-                BackendMsg::ConnectionSnapshotUpdated(_, state) => {
-                    if let Some(snap) = &state.snapshot {
-                        settings_pane.update(cx, |p, cx| {
-                            p.sync_from_snapshot(
-                                &snap.settings,
-                                &snap.runner.providers,
-                                &snap.projects,
-                                snap.af.as_ref(),
-                                &snap.server_version,
-                                cx,
-                            );
-                        });
-                        accounts_state.sync_from_snapshot(snap);
-                    }
-                }
-                BackendMsg::SettingsDocumentLoaded {
-                    from_patch, result, ..
-                } => {
-                    settings_pane.update(cx, |p, cx| match result {
-                        Ok(doc) => p.apply_settings_document(*doc, from_patch, cx),
-                        Err(err) => p.apply_settings_error(err, from_patch, cx),
+    }
+
+    fn apply_msg(&mut self, msg: BackendMsg, cx: &mut App) {
+        match msg {
+            BackendMsg::ConnectionSnapshotUpdated(_, state) => {
+                if let Some(snap) = &state.snapshot {
+                    self.counters.snapshots += 1;
+                    self.last_snapshot_settings = Some(snap.settings.clone());
+                    self.pane.update(cx, |p, cx| {
+                        p.sync_from_snapshot(
+                            &snap.settings,
+                            &snap.runner.providers,
+                            &snap.projects,
+                            snap.af.as_ref(),
+                            &snap.server_version,
+                            cx,
+                        );
                     });
+                    self.accounts_state.sync_from_snapshot(snap);
                 }
-                BackendMsg::ProviderAccountsLoaded(_, _, Ok(list)) => {
-                    accounts_state.host_kind = list.host_kind;
-                    accounts_state.is_b_off = list.is_b_off;
-                    accounts_state.accounts = list.accounts;
-                }
-                BackendMsg::ProviderAccountsLoaded(_, _, Err(err)) => {
-                    accounts_state.error_message = Some(err);
-                }
-                BackendMsg::UsageLimitsLoaded(_, _, Ok(limits)) => {
-                    accounts_state.windows = limits.windows;
-                }
-                BackendMsg::ProviderAccountActionResult(_, _, res) => {
-                    accounts_state.error_message = res.err();
-                }
-                _ => {}
-            },
-            Err(async_channel::TryRecvError::Empty) => {
-                std::thread::sleep(Duration::from_millis(10));
             }
-            Err(async_channel::TryRecvError::Closed) => {
-                return Err("backend ui_rx closed unexpectedly".to_string());
+            BackendMsg::SettingsDocumentLoaded {
+                from_patch, result, ..
+            } => {
+                match (&result, from_patch) {
+                    (Ok(_), true) => self.counters.settings_patches_ok += 1,
+                    (Err(_), true) => self.counters.settings_patches_err += 1,
+                    (Ok(_), false) => self.counters.settings_loads_ok += 1,
+                    (Err(_), false) => self.counters.settings_loads_err += 1,
+                }
+                self.pane.update(cx, |p, cx| match result {
+                    Ok(doc) => p.apply_settings_document(*doc, from_patch, cx),
+                    Err(err) => p.apply_settings_error(err, from_patch, cx),
+                });
+            }
+            BackendMsg::ProviderAccountsLoaded(_, _, Ok(list)) => {
+                self.counters.provider_accounts_ok += 1;
+                self.accounts_state.host_kind = list.host_kind;
+                self.accounts_state.is_b_off = list.is_b_off;
+                self.accounts_state.accounts = list.accounts;
+            }
+            BackendMsg::ProviderAccountsLoaded(_, _, Err(err)) => {
+                self.counters.provider_accounts_err += 1;
+                self.accounts_state.error_message = Some(err);
+            }
+            BackendMsg::UsageLimitsLoaded(_, _, Ok(limits)) => {
+                self.counters.usage_limits_ok += 1;
+                self.accounts_state.windows = limits.windows;
+            }
+            BackendMsg::ProviderAccountActionResult(_, _, res) => {
+                match &res {
+                    Ok(()) => self.counters.provider_actions_ok += 1,
+                    Err(_) => self.counters.provider_actions_err += 1,
+                }
+                self.accounts_state.error_message = res.err();
+            }
+            _ => {}
+        }
+    }
+
+    fn drain(&mut self, phase: &str, cx: &mut App) -> Result<(), String> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(msg) => self.apply_msg(msg, cx),
+                Err(async_channel::TryRecvError::Empty) => return Ok(()),
+                Err(async_channel::TryRecvError::Closed) => {
+                    return Err(format!("{phase}: backend ui_rx closed unexpectedly"));
+                }
             }
         }
     }
+
+    fn wait_until(
+        &mut self,
+        phase: &str,
+        cx: &mut App,
+        timeout: Duration,
+        mut done: impl FnMut(&SettingsPane, &ProviderAccountsViewState, &BackendPumpCounters) -> bool,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        while !self
+            .pane
+            .read_with(cx, |p, _| done(p, self.accounts_state, &self.counters))
+        {
+            if started.elapsed() > timeout {
+                return Err(format!(
+                    "{phase}: timed out waiting for backend message settlement (snapshots={}, settings_ok={}, settings_err={}, patch_ok={}, patch_err={}, accounts_ok={}, accounts_err={}, usage_ok={}, action_ok={}, action_err={})",
+                    self.counters.snapshots,
+                    self.counters.settings_loads_ok,
+                    self.counters.settings_loads_err,
+                    self.counters.settings_patches_ok,
+                    self.counters.settings_patches_err,
+                    self.counters.provider_accounts_ok,
+                    self.counters.provider_accounts_err,
+                    self.counters.usage_limits_ok,
+                    self.counters.provider_actions_ok,
+                    self.counters.provider_actions_err,
+                ));
+            }
+            match self.rx.try_recv() {
+                Ok(msg) => self.apply_msg(msg, cx),
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(async_channel::TryRecvError::Closed) => {
+                    return Err(format!("{phase}: backend ui_rx closed unexpectedly"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn legacy_failover_patch(
+    provider: &str,
+    auto_switch_on_limit: Option<bool>,
+    backup_account_ids: Option<&[String]>,
+) -> Value {
+    let mut entry = serde_json::Map::new();
+    if let Some(enabled) = auto_switch_on_limit {
+        entry.insert("autoSwitchOnLimit".to_string(), Value::Bool(enabled));
+    }
+    if let Some(ids) = backup_account_ids {
+        entry.insert("backupAccountIds".to_string(), json!(ids));
+    }
+    json!({
+        "providers": {
+            "accountFailover": {
+                provider: Value::Object(entry)
+            }
+        }
+    })
+}
+
+fn assert_failover_json_disabled(phase: &str, settings: &Value) -> Result<(), String> {
+    let providers = settings
+        .get("providers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{phase}: settings.providers missing"))?;
+    if let Some(legacy) = providers.get("autoSwitchOnLimit")
+        && legacy != &Value::Bool(false)
+    {
+        return Err(format!(
+            "{phase}: providers.autoSwitchOnLimit must be false"
+        ));
+    }
+    let failover = providers
+        .get("accountFailover")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{phase}: providers.accountFailover missing"))?;
+    for provider in ["claude", "codex", "agy"] {
+        let entry = failover
+            .get(provider)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{phase}: accountFailover.{provider} missing"))?;
+        if entry.get("autoSwitchOnLimit") != Some(&Value::Bool(false)) {
+            return Err(format!(
+                "{phase}: accountFailover.{provider}.autoSwitchOnLimit must be false"
+            ));
+        }
+        if entry
+            .get("backupAccountIds")
+            .and_then(Value::as_array)
+            .is_none_or(|ids| !ids.is_empty())
+        {
+            return Err(format!(
+                "{phase}: accountFailover.{provider}.backupAccountIds must be empty"
+            ));
+        }
+        if let Some(downgrade) = entry.get("autoDowngradeModelOnLimit")
+            && downgrade != &Value::Bool(false)
+        {
+            return Err(format!(
+                "{phase}: accountFailover.{provider}.autoDowngradeModelOnLimit must be false"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assert_ui_failover_disabled(
+    phase: &str,
+    pane: &gpui::Entity<SettingsPane>,
+    snapshot_settings: Option<&Value>,
+    cx: &App,
+) -> Result<(), String> {
+    pane.read_with(cx, |p, _| {
+        if p.settings.providers.auto_switch_on_limit {
+            return Err(format!(
+                "{phase}: pane.settings.providers.auto_switch_on_limit must be false"
+            ));
+        }
+        Ok(())
+    })?;
+    let settings =
+        snapshot_settings.ok_or_else(|| format!("{phase}: missing synced snapshot settings"))?;
+    assert_failover_json_disabled(phase, settings)?;
     Ok(())
 }
 
@@ -409,6 +604,16 @@ fn measure_rendered_accounts_and_toast(
             {
                 return Err(format!(
                     "provider accounts bounds invalid at {mode:?}@{width}: {outer:?}"
+                ));
+            }
+            let probe_map = probe.lock().expect("provider accounts probe");
+            if probe_map
+                .keys()
+                .any(|k| k.contains("failover") || k.contains("auto-switch"))
+            {
+                return Err(format!(
+                    "unexpected failover control probe key at {mode:?}@{width}: {:?}",
+                    probe_map.keys().collect::<Vec<_>>()
                 ));
             }
         }
@@ -522,13 +727,17 @@ fn verify_account_failover_real_server_e2e(
             .await
             .expect("create x1");
 
-        client
+        let legacy_resp = client
             .patch_settings(&json!({ "providers": { "autoSwitchOnLimit": true } }))
             .await
-            .expect("patch legacy autoSwitchOnLimit");
+            .map_err(|_| "legacy-global-patch: PATCH /api/settings failed".to_string())?;
+        assert_failover_json_disabled("legacy-global-patch", &legacy_resp)?;
+        if legacy_resp["providers"]["autoSwitchOnLimit"] != Value::Bool(false) {
+            return Err("legacy-global-patch: expected autoSwitchOnLimit=false in response".to_string());
+        }
 
-        (c1.account.id, c2.account.id, x1.account.id)
-    });
+        Ok::<_, String>((c1.account.id, c2.account.id, x1.account.id))
+    })?;
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
@@ -558,241 +767,275 @@ fn verify_account_failover_real_server_e2e(
         p
     });
     let mut accounts_state = ProviderAccountsViewState::default();
+    let mut pump = BackendPump::new(&ui_rx, &pane, &mut accounts_state);
 
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
+    pump.wait_until(
+        "initial-load",
         cx,
         Duration::from_secs(10),
-        |p, a| {
-            a.accounts.iter().any(|item| item.account.id == c1_id)
+        |_, a, c| {
+            c.snapshots >= 1
+                && c.settings_loads_ok >= 1
+                && c.provider_accounts_ok >= 1
+                && c.usage_limits_ok >= 1
+                && a.accounts.iter().any(|item| item.account.id == c1_id)
                 && a.accounts.iter().any(|item| item.account.id == c2_id)
                 && a.accounts.iter().any(|item| item.account.id == x1_id)
-                && p.settings.providers.auto_switch_on_limit
         },
     )?;
-
+    if pump.counters.settings_loads_err != 0 || pump.counters.provider_accounts_err != 0 {
+        return Err("initial-load: unexpected backend load error".to_string());
+    }
     pane.read_with(cx, |p, _| {
-        assert!(!p.account_failover.is_enabled("claude"));
-        assert!(!p.account_failover.is_enabled("codex"));
-        assert!(!p.account_failover.is_enabled("agy"));
-    });
-    assert!(
-        !accounts_state
-            .account_failover
-            .is_auto_switch_enabled("claude")
-    );
-    assert!(
-        !accounts_state
-            .account_failover
-            .is_auto_switch_enabled("codex")
-    );
-    assert!(
-        !accounts_state
-            .account_failover
-            .is_auto_switch_enabled("agy")
-    );
-
-    pane.update(cx, |p, cx| p.toggle_account_failover("codex", cx));
-    pump_backend_until(
-        &ui_rx,
+        if p.settings.mobile.allow_conversation_account_switch {
+            return Err(
+                "initial-load: mobile.allow_conversation_account_switch must default to false"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "initial-load",
         &pane,
-        &mut accounts_state,
+        pump.last_snapshot_settings.as_ref(),
         cx,
-        Duration::from_secs(10),
-        |p, a| {
-            p.account_failover.is_enabled("codex")
-                && a.account_failover.is_auto_switch_enabled("codex")
-        },
     )?;
 
-    pane.update(cx, |p, cx| p.toggle_account_failover("agy", cx));
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |p, a| {
-            p.account_failover.is_enabled("agy") && a.account_failover.is_auto_switch_enabled("agy")
-        },
-    )?;
+    let conn_gen = backend.connection_generation();
+    for (phase, provider, enable) in [
+        ("codex-enable-patch", "codex", true),
+        ("agy-enable-patch", "agy", true),
+        ("agy-disable-patch", "agy", false),
+    ] {
+        pump.drain(phase, cx)?;
+        let expected_ok = pump.counters.settings_patches_ok + 1;
+        let expected_err = pump.counters.settings_patches_err;
+        backend.patch_settings_document(conn_gen, legacy_failover_patch(provider, Some(enable), None));
+        pump.wait_until(phase, cx, Duration::from_secs(10), |_, _, c| {
+            c.settings_patches_ok >= expected_ok || c.settings_patches_err > expected_err
+        })?;
+        if pump.counters.settings_patches_err != expected_err {
+            return Err(format!("{phase}: PATCH /api/settings returned error"));
+        }
+        assert_ui_failover_disabled(phase, &pane, pump.last_snapshot_settings.as_ref(), cx)?;
+    }
 
-    pane.update(cx, |p, cx| p.toggle_account_failover("agy", cx));
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |p, a| {
-            !p.account_failover.is_enabled("agy")
-                && !a.account_failover.is_auto_switch_enabled("agy")
-        },
-    )?;
-
-    assert!(
-        accounts_state
-            .append_backup_account("claude", &x1_id)
-            .is_none()
-    );
+    let check_client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
+        .expect("DeskClient");
     runtime.block_on(async {
-        let check_client =
-            DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
-                .expect("DeskClient");
         let cross_provider_err = check_client
-            .patch_settings(&AccountFailoverSettings::patch_for_provider(
+            .patch_settings(&legacy_failover_patch(
                 "claude",
                 Some(true),
                 Some(std::slice::from_ref(&x1_id)),
             ))
             .await;
-        assert!(
-            cross_provider_err.is_err(),
-            "expected server to reject cross-provider backup account id"
-        );
-    });
+        if cross_provider_err.is_ok() {
+            return Err(
+                "cross-provider-backup-reject: expected server to reject cross-provider backup account id"
+                    .to_string(),
+            );
+        }
+        Ok::<_, String>(())
+    })?;
 
-    let conn_gen = backend.connection_generation();
-    let added_1 = accounts_state
-        .append_backup_account("claude", &c2_id)
-        .ok_or_else(|| "append_backup_account c2 returned None".to_string())?;
-    let add_patch_1 =
-        AccountFailoverSettings::patch_for_provider("claude", Some(true), Some(&added_1));
-    let action = ProviderSettingsAction::PatchFailoverSettings(add_patch_1);
-    if let ProviderSettingsAction::PatchFailoverSettings(patch) = action {
-        backend.patch_provider_settings(conn_gen, patch);
-    }
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
+    pump.drain("claude-add-first-backup", cx)?;
+    let expected_ok = pump.counters.settings_patches_ok + 1;
+    let expected_err = pump.counters.settings_patches_err;
+    backend.patch_settings_document(
+        conn_gen,
+        legacy_failover_patch("claude", Some(true), Some(std::slice::from_ref(&c2_id))),
+    );
+    pump.wait_until(
+        "claude-add-first-backup",
         cx,
         Duration::from_secs(10),
-        |p, a| {
-            p.account_failover.is_enabled("claude")
-                && a.account_failover.is_auto_switch_enabled("claude")
-                && a.account_failover.claude.backup_account_ids == vec![c2_id.clone()]
+        |_, _, c| c.settings_patches_ok >= expected_ok || c.settings_patches_err > expected_err,
+    )?;
+    if pump.counters.settings_patches_err != expected_err {
+        return Err("claude-add-first-backup: PATCH /api/settings returned error".to_string());
+    }
+    assert_ui_failover_disabled(
+        "claude-add-first-backup",
+        &pane,
+        pump.last_snapshot_settings.as_ref(),
+        cx,
+    )?;
+
+    runtime.block_on(async {
+        for (phase, ids) in [
+            ("claude-add-second-backup", vec![c2_id.clone(), c1_id.clone()]),
+            ("claude-reorder-backup", vec![c1_id.clone(), c2_id.clone()]),
+            ("claude-remove-backup", vec![c1_id.clone()]),
+            ("claude-readd-backup", vec![c1_id.clone(), c2_id.clone()]),
+        ] {
+            let resp = check_client
+                .patch_settings(&legacy_failover_patch("claude", Some(true), Some(&ids)))
+                .await
+                .map_err(|_| format!("{phase}: PATCH /api/settings failed"))?;
+            assert_failover_json_disabled(phase, &resp)?;
+        }
+
+        let combined_resp = check_client
+            .patch_settings(&json!({
+                "worktrees": { "afterDays": 14 },
+                "providers": {
+                    "autoSwitchOnLimit": true,
+                    "accountFailover": {
+                        "claude": {
+                            "autoSwitchOnLimit": true,
+                            "backupAccountIds": [c1_id.clone(), c2_id.clone()]
+                        },
+                        "codex": {
+                            "autoSwitchOnLimit": true,
+                            "backupAccountIds": [x1_id.clone()]
+                        }
+                    }
+                }
+            }))
+            .await
+            .map_err(|_| "legacy-combined-with-unrelated: PATCH /api/settings failed".to_string())?;
+        assert_failover_json_disabled("legacy-combined-with-unrelated", &combined_resp)?;
+        if combined_resp["worktrees"]["afterDays"] != json!(14) {
+            return Err(
+                "legacy-combined-with-unrelated: unrelated worktrees.afterDays not saved"
+                    .to_string(),
+            );
+        }
+
+        let reordered = check_client
+            .reorder_provider_accounts(&[c2_id.clone(), c1_id.clone(), x1_id.clone()])
+            .await
+            .map_err(|_| "manual-account-reorder: POST reorder failed".to_string())?;
+        if reordered.first().map(|a| a.account.id.as_str()) != Some(c2_id.as_str()) {
+            return Err("manual-account-reorder: expected c2 first after reorder".to_string());
+        }
+        Ok::<_, String>(())
+    })?;
+
+    pump.drain("unrelated-mobile-setting-patch", cx)?;
+    let expected_patch_ok = pump.counters.settings_patches_ok + 1;
+    let expected_patch_err = pump.counters.settings_patches_err;
+    backend.patch_settings_document(
+        conn_gen,
+        json!({ "mobile": { "allowConversationAccountSwitch": true } }),
+    );
+    pump.wait_until(
+        "unrelated-mobile-setting-patch",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| {
+            c.settings_patches_ok >= expected_patch_ok || c.settings_patches_err > expected_patch_err
         },
     )?;
-
-    let added_2 = accounts_state
-        .append_backup_account("claude", &c1_id)
-        .ok_or_else(|| "append_backup_account c1 returned None".to_string())?;
-    assert_eq!(added_2, vec![c2_id.clone(), c1_id.clone()]);
-    backend.patch_provider_settings(
-        conn_gen,
-        AccountFailoverSettings::patch_for_provider("claude", None, Some(&added_2)),
-    );
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |_, a| a.account_failover.claude.backup_account_ids == vec![c2_id.clone(), c1_id.clone()],
-    )?;
-
-    let reordered = accounts_state
-        .move_backup_account("claude", 0, 1)
-        .ok_or_else(|| "move_backup_account returned None".to_string())?;
-    assert_eq!(reordered, vec![c1_id.clone(), c2_id.clone()]);
-    backend.patch_provider_settings(
-        conn_gen,
-        AccountFailoverSettings::patch_for_provider("claude", None, Some(&reordered)),
-    );
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone(), c2_id.clone()],
-    )?;
-
-    let removed_1 = accounts_state
-        .remove_backup_account("claude", 1)
-        .ok_or_else(|| "remove_backup_account returned None".to_string())?;
-    assert_eq!(removed_1, vec![c1_id.clone()]);
-    backend.patch_provider_settings(
-        conn_gen,
-        AccountFailoverSettings::patch_for_provider("claude", None, Some(&removed_1)),
-    );
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone()],
-    )?;
-
-    let re_added = accounts_state
-        .append_backup_account("claude", &c2_id)
-        .ok_or_else(|| "re-append c2 returned None".to_string())?;
-    assert_eq!(re_added, vec![c1_id.clone(), c2_id.clone()]);
-    backend.patch_provider_settings(
-        conn_gen,
-        AccountFailoverSettings::patch_for_provider("claude", None, Some(&re_added)),
-    );
-    pump_backend_until(
-        &ui_rx,
-        &pane,
-        &mut accounts_state,
-        cx,
-        Duration::from_secs(10),
-        |_, a| a.account_failover.claude.backup_account_ids == vec![c1_id.clone(), c2_id.clone()],
-    )?;
-
-    measure_rendered_accounts_and_toast(&accounts_state, window, cx)?;
-
-    server_1.shutdown();
-    pane.update(cx, |p, cx| {
-        p.toggle_account_failover("agy", cx);
-        assert!(p.account_failover.is_enabled("agy"));
-    });
-    let rollback_deadline = Instant::now();
-    let mut saw_patch_err = false;
-    while rollback_deadline.elapsed() < Duration::from_secs(10) {
-        match ui_rx.try_recv() {
-            Ok(BackendMsg::SettingsDocumentLoaded {
-                from_patch: true,
-                result: Err(err),
-                ..
-            }) => {
-                pane.update(cx, |p, cx| {
-                    p.apply_settings_error(err, true, cx);
-                    assert!(
-                        !p.account_failover.is_enabled("agy"),
-                        "apply_settings_error must immediately roll back optimistic agy toggle"
-                    );
-                });
-                saw_patch_err = true;
-                break;
-            }
-            Ok(_) => {}
-            Err(async_channel::TryRecvError::Empty) => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(async_channel::TryRecvError::Closed) => {
-                return Err("backend ui_rx closed while awaiting patch rollback".to_string());
-            }
-        }
-    }
-    if !saw_patch_err {
-        return Err("timed out waiting for patch error rollback".to_string());
+    if pump.counters.settings_patches_err != expected_patch_err {
+        return Err("unrelated-mobile-setting-patch: PATCH failed".to_string());
     }
     pane.read_with(cx, |p, _| {
-        assert!(p.account_failover.is_enabled("claude"));
-        assert!(p.account_failover.is_enabled("codex"));
-        assert!(!p.account_failover.is_enabled("agy"));
-    });
+        if p.settings.worktrees.after_days != 14 {
+            return Err("unrelated-mobile-setting-patch: worktrees.after_days != 14".to_string());
+        }
+        if !p.settings.mobile.allow_conversation_account_switch {
+            return Err(
+                "unrelated-mobile-setting-patch: mobile.allow_conversation_account_switch != true"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "unrelated-mobile-setting-patch",
+        &pane,
+        pump.last_snapshot_settings.as_ref(),
+        cx,
+    )?;
+
+    measure_rendered_accounts_and_toast(pump.accounts_state, window, cx)?;
+
+    pump.drain("offline-pre-shutdown-drain", cx)?;
+    let ok_before_shutdown = pump.counters.settings_patches_ok;
+    let err_before_shutdown = pump.counters.settings_patches_err;
+    server_1.shutdown();
+    backend.patch_settings_document(conn_gen, json!({ "worktrees": { "afterDays": 21 } }));
+    pump.wait_until(
+        "offline-patch-error",
+        cx,
+        Duration::from_secs(10),
+        |_, _, c| {
+            c.settings_patches_err > err_before_shutdown
+                || c.settings_patches_ok > ok_before_shutdown
+        },
+    )?;
+    if pump.counters.settings_patches_ok != ok_before_shutdown {
+        return Err(
+            "offline-patch-error: unexpected successful settings patch after shutdown".to_string(),
+        );
+    }
+    if pump.counters.settings_patches_err != err_before_shutdown + 1 {
+        return Err("offline-patch-error: missing expected patch error".to_string());
+    }
+    pane.read_with(cx, |p, _| {
+        if p.settings.worktrees.after_days != 14 {
+            return Err("offline-patch-error: worktrees.after_days mutated on failure".to_string());
+        }
+        if !p.settings.mobile.allow_conversation_account_switch {
+            return Err("offline-patch-error: mobile switch mutated on failure".to_string());
+        }
+        if !p.notice.as_ref().is_some_and(|(_, is_err)| *is_err) {
+            return Err("offline-patch-error: expected error notice on pane".to_string());
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "offline-patch-error",
+        &pane,
+        pump.last_snapshot_settings.as_ref(),
+        cx,
+    )?;
 
     drop(backend);
 
     let (base_url_2, mut server_2) =
         start_isolated_desk_server(&root, &data_dir, &fake_host_home, token);
+    runtime.block_on(async {
+        let client_2_check =
+            DeskClient::new(DeskConfig::new(&base_url_2, token).expect("DeskConfig"))
+                .expect("DeskClient");
+        let snap_2 = client_2_check
+            .get_snapshot()
+            .await
+            .map_err(|_| "restart-api-check: GET /api/snapshot failed".to_string())?;
+        assert_failover_json_disabled("restart-api-check", &snap_2.settings)?;
+        let doc_2 = client_2_check
+            .get_settings_document()
+            .await
+            .map_err(|_| "restart-api-check: GET /api/settings failed".to_string())?;
+        if doc_2.providers.auto_switch_on_limit {
+            return Err("restart-api-check: auto_switch_on_limit must be false".to_string());
+        }
+        if doc_2.worktrees.after_days != 14 {
+            return Err("restart-api-check: worktrees.after_days not persisted".to_string());
+        }
+        if !doc_2.mobile.allow_conversation_account_switch {
+            return Err(
+                "restart-api-check: mobile.allow_conversation_account_switch not persisted"
+                    .to_string(),
+            );
+        }
+        let accounts_2 = client_2_check
+            .list_provider_accounts()
+            .await
+            .map_err(|_| "restart-api-check: GET /api/provider-accounts failed".to_string())?;
+        if accounts_2.accounts.len() != 3 {
+            return Err(format!(
+                "restart-api-check: expected 3 accounts after restart, got {}",
+                accounts_2.accounts.len()
+            ));
+        }
+        Ok::<_, String>(())
+    })?;
+
     let (ui_tx_2, ui_rx_2) = async_channel::unbounded();
     let backend_2 = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx_2));
     let client_2 = DeskClient::new(DeskConfig::new(&base_url_2, token).expect("DeskConfig"))
@@ -805,30 +1048,45 @@ fn verify_account_failover_real_server_e2e(
     let pane_2 =
         cx.new(|cx| SettingsPane::new(cx, factory_stop_2, SettingsPaneCallbacks::default()));
     let mut accounts_state_2 = ProviderAccountsViewState::default();
+    let mut pump_2 = BackendPump::new(&ui_rx_2, &pane_2, &mut accounts_state_2);
 
-    pump_backend_until(
-        &ui_rx_2,
-        &pane_2,
-        &mut accounts_state_2,
+    pump_2.wait_until(
+        "restart-reload",
         cx,
         Duration::from_secs(10),
-        |p, a| {
-            p.account_failover.is_enabled("claude")
-                && p.account_failover.is_enabled("codex")
-                && !p.account_failover.is_enabled("agy")
-                && a.account_failover.is_auto_switch_enabled("claude")
-                && a.account_failover.is_auto_switch_enabled("codex")
-                && !a.account_failover.is_auto_switch_enabled("agy")
-                && a.account_failover.claude.backup_account_ids
-                    == vec![c1_id.clone(), c2_id.clone()]
+        |_, a, c| {
+            c.snapshots >= 1
+                && c.settings_loads_ok >= 1
+                && c.provider_accounts_ok >= 1
                 && a.accounts.len() == 3
         },
+    )?;
+    if pump_2.counters.settings_loads_err != 0 || pump_2.counters.provider_accounts_err != 0 {
+        return Err("restart-reload: unexpected backend load error".to_string());
+    }
+    pane_2.read_with(cx, |p, _| {
+        if p.settings.worktrees.after_days != 14 {
+            return Err("restart-reload: pane_2 worktrees.after_days != 14".to_string());
+        }
+        if !p.settings.mobile.allow_conversation_account_switch {
+            return Err(
+                "restart-reload: pane_2 mobile.allow_conversation_account_switch != true"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    })?;
+    assert_ui_failover_disabled(
+        "restart-reload",
+        &pane_2,
+        pump_2.last_snapshot_settings.as_ref(),
+        cx,
     )?;
 
     drop(backend_2);
     server_2.shutdown();
     println!(
-        "account_failover_real_server_e2e: PASSED persisted claude=[{c1_id},{c2_id}] codex=true agy=false"
+        "account_failover_real_server_e2e: PASSED effective_auto_switch=false backup_ids=[] worktrees.afterDays=14 mobile.allowConversationAccountSwitch=true accounts=3"
     );
     Ok(())
 }

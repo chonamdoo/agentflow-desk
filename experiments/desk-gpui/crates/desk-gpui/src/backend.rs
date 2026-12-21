@@ -4501,39 +4501,6 @@ impl BackendController {
         });
     }
 
-    pub fn patch_provider_settings(&self, generation: u64, patch: serde_json::Value) {
-        let Some((client, request, mut turn)) =
-            self.ordered_settings_client(generation, Some(&self.quota_requests.action))
-        else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        let rt_slot = self.realtime_slot.clone();
-        let active_connection = self.realtime_gen.clone();
-        self.runtime.spawn(async move {
-            turn.wait().await;
-            let res = client
-                .patch_settings(&patch)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            if res.is_ok() {
-                refresh_connection_snapshot(
-                    &client,
-                    &rt_slot,
-                    &tx,
-                    Some((&active_connection, generation)),
-                )
-                .await;
-            }
-            let _ = tx
-                .send(BackendMsg::ProviderAccountActionResult(
-                    generation, request, res,
-                ))
-                .await;
-        });
-    }
-
     pub fn save_af_workflow_model_defaults(
         &self,
         generation: u64,
