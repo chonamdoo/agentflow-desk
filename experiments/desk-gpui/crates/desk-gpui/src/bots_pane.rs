@@ -3121,7 +3121,7 @@ impl BotsPane {
             self.host_mode = host_mode;
             self.usage = Default::default();
             self.usage_conversation_id = None;
-            self.composer_tools_open = false;
+            self.close_composer_tools();
             self.context_panel_for = None;
             self.connected = connected;
             if !connected {
@@ -4447,7 +4447,7 @@ impl BotsPane {
     }
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
-        self.composer_tools_open = false;
+        self.close_composer_tools();
         let prev_selected = self.selection.selected_bot_id_owned();
         let changed = self.selection.active_room_id().is_some()
             || self.selection.selected_bot_id() != Some(bot_id.as_str());
@@ -5200,7 +5200,7 @@ impl BotsPane {
     }
 
     pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
-        self.composer_tools_open = false;
+        self.close_composer_tools();
         let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
             self.room_members_editor_open = false;
@@ -6714,7 +6714,7 @@ impl BotsPane {
 
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
         self.invalidate_reply_progress();
-        self.composer_tools_open = false;
+        self.close_composer_tools();
         self.usage = Default::default();
         self.usage_conversation_id = None;
         self.context_panel_for = None;
@@ -6937,8 +6937,16 @@ impl BotsPane {
             })
     }
 
-    fn toggle_model_picker(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+    fn close_composer_tools(&mut self) {
         self.composer_tools_open = false;
+        crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
+        if let Ok(mut guard) = self.room_reply_picker_trigger_bounds.lock() {
+            *guard = None;
+        }
+    }
+
+    fn toggle_model_picker(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.close_composer_tools();
         self.context_panel_for = None;
         if self.model_picker_open {
             self.model_picker_open = false;
@@ -8042,7 +8050,7 @@ impl BotsPane {
 
     fn open_attachment_picker(&mut self, cx: &mut Context<Self>) {
         if self.composer_tools_open {
-            self.composer_tools_open = false;
+            self.close_composer_tools();
             cx.notify();
         }
         if self.is_input_disabled() {
@@ -8117,7 +8125,7 @@ impl BotsPane {
     }
 
     pub(crate) fn trigger_submit(&mut self, cx: &mut Context<Self>) {
-        self.composer_tools_open = false;
+        self.close_composer_tools();
         if self.composer.is_composing() {
             return;
         }
@@ -8553,7 +8561,7 @@ impl BotsPane {
             && self.context_panel_for.is_none()
             && !self.room_reply_picker_open
         {
-            self.composer_tools_open = false;
+            self.close_composer_tools();
             self.focus_handle.focus(window);
             cx.stop_propagation();
             cx.notify();
@@ -9240,7 +9248,7 @@ impl gpui::Element for BotsComposerInputHook {
             let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
             let next = crate::composer::ComposerLayout::from_input(Some(bounds));
             if old.full != next.full || old.inline_tools != next.inline_tools {
-                pane.composer_tools_open = false;
+                pane.close_composer_tools();
             }
             if old != next
                 || (pane.context_panel_for.is_some() && pane.composer_bounds != Some(bounds))
@@ -9551,6 +9559,12 @@ impl ComposerToolHost for BotsPane {
         self.close_model_picker(cx);
         self.close_room_reply_picker(cx);
         self.context_panel_for = None;
+        if self.composer_tools_open {
+            crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
+            if let Ok(mut guard) = self.room_reply_picker_trigger_bounds.lock() {
+                *guard = None;
+            }
+        }
         &mut self.composer_tools_open
     }
 
@@ -9563,6 +9577,17 @@ impl Render for BotsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(viewer) = self.page_viewer.as_mut() {
             viewer.expire();
+        }
+        if !self.composer_tools_open
+            || self.page_viewer.is_some()
+            || self.usage_display().is_none()
+        {
+            crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
+        }
+        if (!self.composer_tools_open || self.page_viewer.is_some())
+            && let Ok(mut guard) = self.room_reply_picker_trigger_bounds.lock()
+        {
+            *guard = None;
         }
         if let Some(viewer) = self.page_viewer.as_ref() {
             let width: f32 = window.viewport_size().width.into();
@@ -14006,8 +14031,7 @@ impl BotsPane {
 
         let reply_target_active = self.effective_room_reply_target(room).is_some();
         let reply_pill_label = truncate_room_pill_label(&self.room_reply_target_label(room), 18);
-        let folded = !layout.inline_tools || is_running;
-        let mut usage = self.usage_button(layout, palette, cx);
+        let usage = self.usage_button(layout, palette, cx);
         let pane_for_room_attach = cx.entity().clone();
         let reply_bounds_slot = self.room_reply_picker_trigger_bounds.clone();
         let reply_probe = self.layout_probe.clone();
@@ -14134,11 +14158,11 @@ impl BotsPane {
                 "room-attach-btn",
                 layout,
                 palette,
-                disabled && !folded,
-                folded.then_some(self.composer_tools_open),
+                false,
+                Some(self.composer_tools_open),
                 move |_, cx| {
                     pane_for_room_attach.update(cx, |this, cx| {
-                        this.activate_composer_tools(folded, cx);
+                        this.activate_composer_tools(true, cx);
                     });
                 },
             ));
@@ -14200,7 +14224,6 @@ impl BotsPane {
             );
         }
 
-        right_actions = right_actions.when(layout.full, |d| d.children(usage.take()));
         let show_room_stop = should_render_room_composer_stop(
             is_running,
             &current_text,
@@ -14347,7 +14370,7 @@ impl BotsPane {
             }
         }
         let mut hint_col = layout
-            .extras(folded)
+            .extras(true)
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock()
@@ -14563,7 +14586,7 @@ impl BotsPane {
         let (left, tray) = layout.tools(
             attach_btn,
             Some(hint_col.children(usage)),
-            folded,
+            true,
             self.composer_tools_open,
             palette,
             (!disabled).then(|| cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
@@ -14820,22 +14843,21 @@ impl BotsPane {
 
         let layout = crate::composer::ComposerLayout::from_input(self.composer_bounds);
         let pane_for_attach = cx.entity().clone();
-        let folded = !layout.inline_tools;
-        let mut usage = self.usage_button(layout, palette, cx);
+        let usage = self.usage_button(layout, palette, cx);
         let attach_btn = render_attach_button(
             "bots-attach-btn",
             layout,
             palette,
-            disabled && !folded,
-            folded.then_some(self.composer_tools_open),
+            false,
+            Some(self.composer_tools_open),
             move |_, cx| {
                 pane_for_attach.update(cx, |this, cx| {
-                    this.activate_composer_tools(folded, cx);
+                    this.activate_composer_tools(true, cx);
                 });
             },
         );
         let mut left_hints = layout
-            .extras(folded)
+            .extras(true)
             .child({
                 let bot_for_dd = bot.clone();
                 let dd_active = self.bot_deep_drill_enabled(bot);
@@ -14970,11 +14992,11 @@ impl BotsPane {
             ));
         }
 
-        let extras = left_hints.when(!layout.full, |d| d.children(usage.take()));
+        let extras = left_hints.children(usage);
         let (left_hints, tray) = layout.tools(
             attach_btn,
             Some(extras),
-            folded,
+            true,
             self.composer_tools_open,
             palette,
             (!disabled).then(|| cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
@@ -15121,7 +15143,6 @@ impl BotsPane {
                                         ),
                                 )
                             })
-                            .children(usage)
                             .child(
                                 if should_render_bot_composer_stop(
                                     self.is_active_bot_working_turn(bot),

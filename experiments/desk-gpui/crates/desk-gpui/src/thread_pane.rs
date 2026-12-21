@@ -2776,6 +2776,7 @@ impl ThreadPane {
         if self.session_context_usage != context_usage {
             if context_usage.is_none() {
                 self.context_panel_expanded = false;
+                self.close_composer_tools();
             }
             self.session_context_usage = context_usage;
             changed = true;
@@ -2793,6 +2794,10 @@ impl ThreadPane {
         self.compaction_policy_pending = false;
         match result {
             Ok(context_usage) => {
+                if context_usage.is_none() {
+                    self.context_panel_expanded = false;
+                    self.close_composer_tools();
+                }
                 self.compaction_threshold_draft_percent = None;
                 self.session_context_usage = context_usage;
                 self.error_message = None;
@@ -3690,8 +3695,13 @@ impl ThreadPane {
         }
     }
 
-    pub fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_composer_tools(&mut self) {
         self.composer_tools_open = false;
+        crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
+    }
+
+    pub fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+        self.close_composer_tools();
         self.context_panel_expanded = false;
         self.model_picker.toggle();
         cx.notify();
@@ -3814,7 +3824,7 @@ impl ThreadPane {
 
     fn open_attachment_picker(&mut self, cx: &mut Context<Self>) {
         if self.composer_tools_open {
-            self.composer_tools_open = false;
+            self.close_composer_tools();
             cx.notify();
         }
         if self.draft_scope_locked {
@@ -3997,7 +4007,7 @@ impl ThreadPane {
         self.new_task_project_name = project_name;
         self.session_id = None;
         self.session_context_usage = None;
-        self.composer_tools_open = false;
+        self.close_composer_tools();
         self.context_panel_expanded = false;
         self.compaction_policy_pending = false;
         self.compaction_threshold_draft_percent = None;
@@ -4439,7 +4449,7 @@ impl ThreadPane {
 
     pub fn begin_session_load(&mut self, sid: &str) {
         self.dictation = None;
-        self.composer_tools_open = false;
+        self.close_composer_tools();
         self.new_task_draft = false;
         self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
@@ -5134,7 +5144,7 @@ impl ThreadPane {
         if self.dictation.is_some() {
             return;
         }
-        self.composer_tools_open = false;
+        self.close_composer_tools();
         if self.draft_scope_locked || self.send_held_by_modal || self.is_session_archived() {
             return;
         }
@@ -5366,7 +5376,7 @@ impl ThreadPane {
             && self.composer_tools_open
             && !self.context_panel_expanded
         {
-            self.composer_tools_open = false;
+            self.close_composer_tools();
             self.focus_handle.focus(window);
             cx.stop_propagation();
             cx.notify();
@@ -6080,7 +6090,7 @@ impl gpui::Element for ComposerInputHook {
             let old = dictation::thread_layout(pane.composer_bounds);
             let next = dictation::thread_layout(Some(bounds));
             if old.full != next.full || old.inline_tools != next.inline_tools {
-                pane.composer_tools_open = false;
+                pane.close_composer_tools();
             }
             if old != next
                 || dictation::narrow_toolbar(pane.composer_bounds)
@@ -7086,6 +7096,9 @@ impl ComposerToolHost for ThreadPane {
     fn prepare_tool_tray(&mut self, cx: &mut Context<Self>) -> &mut bool {
         self.close_model_picker(cx);
         self.context_panel_expanded = false;
+        if self.composer_tools_open {
+            crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
+        }
         &mut self.composer_tools_open
     }
 
@@ -7979,7 +7992,7 @@ impl Render for ThreadPane {
             composer_card = composer_card.child(chips);
         }
 
-        let mut usage = self
+        let usage = self
             .session_context_usage
             .as_ref()
             .filter(|_| !self.new_task_draft && self.session_id.is_some())
@@ -8000,8 +8013,11 @@ impl Render for ThreadPane {
                         cx.notify();
                     }))
             });
-        let folded = !layout.full && usage.is_some();
-        let extras = folded.then(|| layout.extras(true).children(usage.take()));
+        let folded = usage.is_some();
+        if !(folded && self.composer_tools_open && self.dictation.is_none()) {
+            crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
+        }
+        let extras = usage.map(|usage| layout.extras(true).child(usage));
         let (left, tray) = layout.tools(
             render_attach_button(
                 "thread-attach-btn",
@@ -8248,7 +8264,6 @@ impl Render for ThreadPane {
                                     )
                                 },
                             )
-                            .children(usage)
                             .when(!lookup && self.can_dictate(), |bar| {
                                 bar.child(self.microphone(layout, palette, cx))
                             })
