@@ -614,6 +614,11 @@ public struct BotLiveRunView: View {
     private let onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)?
     private let onToggleMcp: ((String, Bool) -> Void)?
     private let onToggleBotState: ((Bool) -> Void)?
+    private let conversationStops: [BotStopKey: BotStopRecord]
+    private let botStopGeneration: Int
+    private let onObserveBotStopTarget: ((BotStopTarget) -> Void)?
+    private let onStopConversation: ((BotStopTarget) -> Void)?
+    private let onBotConversationTerminal: ((BotChatMessageEvent) -> Void)?
     private let onDeleteBot: (() -> Void)?
     private let onToggleRoutine: ((String, Bool) -> Void)?
     private let onOpenSchedules: (() -> Void)?
@@ -652,7 +657,6 @@ public struct BotLiveRunView: View {
     @State private var runStartedAt: Date?
     @State private var lastEventAt: Date?
     @State private var finishedElapsedSeconds: Double = 0
-    @State private var userStopped = false
     @State private var selectedModel: ComposerModel?
     @State private var lastSubmittedModel: ComposerModel?
     @State private var lastSubmittedPrompt: String?
@@ -746,6 +750,11 @@ public struct BotLiveRunView: View {
         onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)? = nil,
         onToggleMcp: ((String, Bool) -> Void)? = nil,
         onToggleBotState: ((Bool) -> Void)? = nil,
+        conversationStops: [BotStopKey: BotStopRecord] = [:],
+        botStopGeneration: Int = 0,
+        onObserveBotStopTarget: ((BotStopTarget) -> Void)? = nil,
+        onStopConversation: ((BotStopTarget) -> Void)? = nil,
+        onBotConversationTerminal: ((BotChatMessageEvent) -> Void)? = nil,
         onDeleteBot: (() -> Void)? = nil,
         onToggleRoutine: ((String, Bool) -> Void)? = nil,
         onOpenSchedules: (() -> Void)? = nil,
@@ -838,6 +847,11 @@ public struct BotLiveRunView: View {
         self.onOpenQaDetail = onOpenQaDetail
         self.onToggleMcp = onToggleMcp
         self.onToggleBotState = onToggleBotState
+        self.conversationStops = conversationStops
+        self.botStopGeneration = botStopGeneration
+        self.onObserveBotStopTarget = onObserveBotStopTarget
+        self.onStopConversation = onStopConversation
+        self.onBotConversationTerminal = onBotConversationTerminal
         self.onDeleteBot = onDeleteBot
         self.onToggleRoutine = onToggleRoutine
         self.onOpenSchedules = onOpenSchedules
@@ -1119,8 +1133,7 @@ public struct BotLiveRunView: View {
                             botName: botName,
                             botIdentity: botSummary?.visualIdentity,
                             elapsedSeconds: elapsed,
-                            silenceSeconds: silence,
-                            userStopped: userStopped
+                            silenceSeconds: silence
                         ) {
                             WorkingCardView(
                                 model: workingModel,
@@ -1134,8 +1147,7 @@ public struct BotLiveRunView: View {
                     botName: botName,
                     botIdentity: botSummary?.visualIdentity,
                     elapsedSeconds: finishedElapsedSeconds,
-                    silenceSeconds: 0,
-                    userStopped: userStopped
+                    silenceSeconds: 0
                 ) {
                     WorkingCardView(
                         model: workingModel,
@@ -1403,6 +1415,10 @@ public struct BotLiveRunView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
+                if case .unconfirmed(let stopError) = currentStopRecord?.phase {
+                    RefusalNoticeBanner(title: "중단 요청을 확인하지 못했습니다", detail: stopError)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                }
                 UnifiedChatComposer(
                     text: $draft,
                     voiceContext: [botId, activeConversationId, hostId, dashboardAuthContextKey],
@@ -1411,7 +1427,8 @@ public struct BotLiveRunView: View {
                     isSending: sending,
                     canSend: canSend,
                     isInputDisabled: !canCompose,
-                    isRunning: state.isRunning,
+                    isRunning: hasActiveConversationTurn,
+                    isStopping: currentStopRecord != nil,
                     onStop: stopActionIfAllowed,
                     isFocused: $composerFocused,
                     directoryTarget: .bot(botId),
@@ -1434,7 +1451,6 @@ public struct BotLiveRunView: View {
                         attachmentError = nil
                         lastSubmittedPrompt = draft
                         lastSubmittedAttachments = pendingAttachments
-                        userStopped = false
                         runStartedAt = Date()
                         lastEventAt = Date()
                         lastSubmittedModel = selectedModel
@@ -1469,7 +1485,6 @@ public struct BotLiveRunView: View {
             if isRunning && !wasRunning {
                 runStartedAt = Date()
                 lastEventAt = Date()
-                userStopped = false
             } else if wasRunning && !isRunning {
                 if let started = runStartedAt {
                     finishedElapsedSeconds = max(0.1, Date().timeIntervalSince(started))
@@ -1641,6 +1656,9 @@ public struct BotLiveRunView: View {
             viewModel.updateActiveConversationId(activeConversationId)
             viewModel.reconcileStream(with: chatMessages, conversationId: activeConversationId)
             viewModel.connect(botId: botId, runId: runId)
+            if let target = activeStopTarget {
+                onObserveBotStopTarget?(target)
+            }
             onLoadPreSendContext?()
             hydrateVisibleResultChecklists(in: state.activities)
         }
@@ -1657,6 +1675,19 @@ public struct BotLiveRunView: View {
         }
         .onChange(of: chatMessages) { _, nextMessages in
             viewModel.reconcileStream(with: nextMessages, conversationId: activeConversationId)
+            if let target = activeStopTarget {
+                onObserveBotStopTarget?(target)
+            }
+        }
+        .onChange(of: activeStopTarget) { _, target in
+            if let target {
+                onObserveBotStopTarget?(target)
+            }
+        }
+        .onChange(of: state.lastTerminalBotChatMessage) { _, event in
+            if let event {
+                onBotConversationTerminal?(event)
+            }
         }
         .onChange(of: pendingSubmissions) { _, _ in
             viewModel.recoverCards()
@@ -1806,17 +1837,65 @@ public struct BotLiveRunView: View {
         }
     }
 
+    private var activeStopTarget: BotStopTarget? {
+        guard let normalizedBotId = BotMessageMergePolicy.normalizedId(botId) else {
+            return nil
+        }
+        let sessionState = viewModel.sessionState
+        let resolvedConversationId = BotMessageMergePolicy.normalizedId(activeConversationId)
+            ?? BotMessageMergePolicy.normalizedId(sessionState.activeConversationId)
+        guard let conversationId = resolvedConversationId else {
+            return nil
+        }
+        let matchingMessages = chatMessages.filter {
+            $0.conversationId.utf8.elementsEqual(conversationId.utf8)
+        }
+        if let streamMessageId = BotMessageMergePolicy.normalizedId(sessionState.activeStreamMessageId) {
+            let isAlreadyTerminal = matchingMessages.contains {
+                $0.messageId.utf8.elementsEqual(streamMessageId.utf8)
+                    && BotMessageMergePolicy.isTerminalMessage($0)
+            }
+            if !isAlreadyTerminal {
+                return BotStopTarget(
+                    botId: normalizedBotId,
+                    conversationId: conversationId,
+                    messageId: streamMessageId
+                )
+            }
+        }
+        guard let activeMessage = matchingMessages.last(where: {
+            $0.role == .assistant && $0.phase.isInProgress && !BotMessageMergePolicy.isTerminalMessage($0)
+        }),
+        let messageId = BotMessageMergePolicy.normalizedId(activeMessage.messageId) else {
+            return nil
+        }
+        return BotStopTarget(
+            botId: normalizedBotId,
+            conversationId: conversationId,
+            messageId: messageId
+        )
+    }
+
+    private var currentStopRecord: BotStopRecord? {
+        guard let target = activeStopTarget else {
+            return nil
+        }
+        return conversationStops[BotStopKey(generation: botStopGeneration, target: target)]
+    }
+
+    private var hasActiveConversationTurn: Bool {
+        viewModel.sessionState.isRunning || activeStopTarget != nil
+    }
+
     private var stopActionIfAllowed: (() -> Void)? {
-        guard let onToggleBotState,
-              MobileBotActionGate.canToggleBotState(scope: sessionScope, estopActive: estopActive) else {
+        guard let onStopConversation,
+              let target = activeStopTarget,
+              currentStopRecord == nil,
+              canCompose else {
             return nil
         }
         return {
-            if let started = runStartedAt {
-                finishedElapsedSeconds = max(0.1, Date().timeIntervalSince(started))
-            }
-            userStopped = true
-            onToggleBotState(false)
+            onStopConversation(target)
         }
     }
 
@@ -1830,7 +1909,6 @@ public struct BotLiveRunView: View {
             return nil
         }
         return {
-            userStopped = false
             runStartedAt = Date()
             lastEventAt = Date()
             if let prompt = lastSubmittedPrompt {

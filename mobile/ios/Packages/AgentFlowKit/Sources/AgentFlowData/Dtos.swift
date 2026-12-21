@@ -1471,6 +1471,12 @@ public struct ResumeRecoveryResponseDTO: Decodable, Sendable {
     public let turnId: String?
 }
 
+public struct BotConversationStopResponseDTO: Decodable, Sendable {
+    public let ok: Bool
+    public let botId: String
+    public let conversationId: String
+}
+
 public struct McpPreviewServerDTO: Decodable, Sendable {
     public let id: String
     public let name: String?
@@ -1608,7 +1614,7 @@ extension DtoMapper {
 
     static func mapResumeRecoveryOutcome(_ dto: ResumeRecoveryResponseDTO, fallbackSessionId: String) -> ResumeRecoveryOutcome {
         ResumeRecoveryOutcome(
-            ok: dto.ok ?? true,
+            ok: dto.ok ?? false,
             sessionId: dto.sessionId ?? fallbackSessionId,
             alreadyQueued: dto.alreadyQueued ?? false,
             turnId: dto.turnId

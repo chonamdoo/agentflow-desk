@@ -265,6 +265,48 @@ public struct BotChatSendResult: Sendable, Equatable, Hashable {
     }
 }
 
+public struct BotStopTarget: Hashable, Sendable {
+    public let botId: String
+    public let conversationId: String
+    public let messageId: String
+
+    public init(
+        botId: String,
+        conversationId: String,
+        messageId: String
+    ) {
+        self.botId = botId
+        self.conversationId = conversationId
+        self.messageId = messageId
+    }
+}
+
+public struct BotStopKey: Hashable, Sendable {
+    public let generation: Int
+    public let target: BotStopTarget
+
+    public init(generation: Int, target: BotStopTarget) {
+        self.generation = generation
+        self.target = target
+    }
+}
+
+public enum BotStopPhase: Equatable, Sendable {
+    case inFlight
+    case requested
+    case unconfirmed(String)
+}
+
+public struct BotStopRecord: Equatable, Sendable {
+    public let requestId: Int
+    public let phase: BotStopPhase
+
+    public init(requestId: Int, phase: BotStopPhase) {
+        self.requestId = requestId
+        self.phase = phase
+    }
+}
+
 public struct BotChatPollPolicy: Sendable, Equatable {
     public let activeIntervalSeconds: TimeInterval
     public let idleIntervalSeconds: TimeInterval

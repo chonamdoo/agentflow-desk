@@ -1130,4 +1130,376 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         )
         XCTAssertNil(BotLiveRunView.inProgressIndicatorLabel(for: doneMessage, sessionState: sessionWithLive))
     }
+
+    func testStopBotConversationUsesDedicatedEndpointAndFailsClosed() async throws {
+        let botId = "bot A/1?x#y%z"
+        let convId = "conv B/2?k#v%w"
+        let encodedBot = try XCTUnwrap(RemoteHostProfile.encodePathSegment(botId))
+        let encodedConv = try XCTUnwrap(RemoteHostProfile.encodePathSegment(convId))
+        let (repo, profileStore) = try await makeRepository()
+
+        BotChatMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "POST")
+            let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            XCTAssertEqual(components.percentEncodedPath, "/api/bots/\(encodedBot)/conversations/\(encodedConv)/stop")
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+            XCTAssertTrue(body.isEmpty)
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "ok": true,
+                "botId": botId,
+                "conversationId": convId
+            ])
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+            )
+            return (response, payload)
+        }
+
+        try await repo.stopBotConversation(botId: botId, conversationId: convId)
+        let okRequests = BotChatMockURLProtocol.recordedRequests()
+        XCTAssertEqual(okRequests.count, 1)
+        XCTAssertTrue(okRequests.allSatisfy { $0.httpMethod == "POST" })
+
+        for badPair in [("", "conv-1"), ("bot-1", ""), (".", "conv-1"), ("bot-1", ".."), ("  ", "conv-1")] {
+            BotChatMockURLProtocol.configure { _ in throw URLError(.badURL) }
+            do {
+                try await repo.stopBotConversation(botId: badPair.0, conversationId: badPair.1)
+                XCTFail("Expected invalid input for \(badPair)")
+            } catch DomainError.invalidInput {}
+            XCTAssertTrue(BotChatMockURLProtocol.recordedRequests().isEmpty)
+        }
+
+        for status in [401, 403, 404, 405, 500] {
+            BotChatMockURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let response = try XCTUnwrap(
+                    HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+                )
+                return (response, Data(#"{"error":"failed"}"#.utf8))
+            }
+            do {
+                try await repo.stopBotConversation(botId: "bot-a", conversationId: "conv-a")
+                XCTFail("Expected failure for HTTP \(status)")
+            } catch {
+                let recorded = BotChatMockURLProtocol.recordedRequests()
+                XCTAssertEqual(recorded.count, 1)
+                XCTAssertFalse(recorded.contains { $0.httpMethod == "PATCH" })
+            }
+        }
+
+        let badPayloads = [
+            #"{"ok":false,"botId":"bot-a","conversationId":"conv-a"}"#,
+            #"{"ok":true,"botId":"other-bot","conversationId":"conv-a"}"#,
+            #"{"ok":true,"botId":"bot-a","conversationId":"other-conv"}"#,
+            #"{"botId":"bot-a","conversationId":"conv-a"}"#,
+            #"not-json"#
+        ]
+        for badPayload in badPayloads {
+            BotChatMockURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let response = try XCTUnwrap(
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+                )
+                return (response, Data(badPayload.utf8))
+            }
+            do {
+                try await repo.stopBotConversation(botId: "bot-a", conversationId: "conv-a")
+                XCTFail("Expected failure for payload \(badPayload)")
+            } catch {
+                XCTAssertEqual(BotChatMockURLProtocol.recordedRequests().count, 1)
+                XCTAssertFalse(BotChatMockURLProtocol.recordedRequests().contains { $0.httpMethod == "PATCH" })
+            }
+        }
+
+        let readonlyProfile = RemoteHostProfile(
+            id: "https://readonly.tail.ts.net",
+            label: "Readonly",
+            baseURL: try XCTUnwrap(URL(string: "https://readonly.tail.ts.net")),
+            scope: .readonly
+        )
+        try await profileStore.saveProfile(readonlyProfile, bearerToken: "ro_token")
+        _ = try await profileStore.selectProfile(id: readonlyProfile.id)
+        BotChatMockURLProtocol.configure { _ in throw URLError(.badURL) }
+        do {
+            try await repo.stopBotConversation(botId: "bot-a", conversationId: "conv-a")
+            XCTFail("Expected readonly refusal")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "mobile_forbidden")
+        }
+        XCTAssertTrue(BotChatMockURLProtocol.recordedRequests().isEmpty)
+    }
+
+    func testBotsReducerConversationStopLockSurvivesSwitchAndAcceptUntilTerminalOrReset() {
+        let reducer = BotsReducer()
+        let pendingA1 = BotChatMessage(
+            messageId: "m-a1",
+            conversationId: "conv-a",
+            botId: "bot-a",
+            seq: 2,
+            role: .assistant,
+            content: "생각 중...",
+            contentRevision: 0,
+            phase: .pending,
+            isFinal: false
+        )
+        let targetA1 = BotStopTarget(botId: "bot-a", conversationId: "conv-a", messageId: "m-a1")
+
+        var state = reducer.reduce(state: BotsState(), intent: .selectBot("bot-a")).state
+        state = reducer.reduce(state: state, intent: .selectBotConversation(botId: "bot-a", conversationId: "conv-a")).state
+        state = reducer.reduce(
+            state: state,
+            intent: .botMessagesLoaded(
+                botId: "bot-a",
+                requestedConversationId: "conv-a",
+                generation: state.chatLoadGenerationByBotId["bot-a"],
+                thread: BotChatThread(conversationId: "conv-a", messages: [pendingA1])
+            )
+        ).state
+
+        let firstStop = reducer.reduce(state: state, intent: .stopBotConversation(targetA1))
+        state = firstStop.state
+        guard firstStop.effects.count == 1,
+              case .postBotConversationStop(let stopKey, let requestId) = firstStop.effects[0] else {
+            return XCTFail("Expected single postBotConversationStop effect, got \(firstStop.effects)")
+        }
+        XCTAssertEqual(state.conversationStops[stopKey]?.phase, .inFlight)
+        XCTAssertFalse(firstStop.effects.contains { if case .patchBotState = $0 { return true }; return false })
+
+        let duplicateStop = reducer.reduce(state: state, intent: .stopBotConversation(targetA1))
+        XCTAssertTrue(duplicateStop.effects.isEmpty)
+
+        state = reducer.reduce(state: state, intent: .selectBotConversation(botId: "bot-a", conversationId: "conv-b")).state
+        let acceptedWhileAway = reducer.reduce(
+            state: state,
+            intent: .botConversationStopAccepted(key: stopKey, requestId: requestId)
+        )
+        state = acceptedWhileAway.state
+        XCTAssertEqual(state.conversationStops[stopKey]?.phase, .requested)
+        XCTAssertTrue(acceptedWhileAway.effects.isEmpty)
+
+        state = reducer.reduce(state: state, intent: .selectBotConversation(botId: "bot-a", conversationId: "conv-a")).state
+        state = reducer.reduce(
+            state: state,
+            intent: .botMessagesLoaded(
+                botId: "bot-a",
+                requestedConversationId: "conv-a",
+                generation: state.chatLoadGenerationByBotId["bot-a"],
+                thread: BotChatThread(conversationId: "conv-a", messages: [pendingA1])
+            )
+        ).state
+        XCTAssertEqual(state.conversationStops[stopKey]?.phase, .requested)
+        XCTAssertTrue(reducer.reduce(state: state, intent: .stopBotConversation(targetA1)).effects.isEmpty)
+
+        let terminalEvent = BotChatMessageEvent(
+            botId: "bot-a",
+            conversationId: "conv-a",
+            messageId: "m-a1",
+            phase: .pending,
+            isFinal: true,
+            contentRevision: 1
+        )
+        state = reducer.reduce(state: state, intent: .botConversationTerminal(terminalEvent)).state
+        XCTAssertNil(state.conversationStops[stopKey])
+
+        let pendingA2 = BotChatMessage(
+            messageId: "m-a2",
+            conversationId: "conv-a",
+            botId: "bot-a",
+            seq: 4,
+            role: .assistant,
+            content: "새 응답 중...",
+            contentRevision: 0,
+            phase: .pending,
+            isFinal: false
+        )
+        let targetA2 = BotStopTarget(botId: "bot-a", conversationId: "conv-a", messageId: "m-a2")
+        state = reducer.reduce(
+            state: state,
+            intent: .botMessagesLoaded(
+                botId: "bot-a",
+                requestedConversationId: "conv-a",
+                generation: state.chatLoadGenerationByBotId["bot-a"],
+                thread: BotChatThread(conversationId: "conv-a", messages: [pendingA2])
+            )
+        ).state
+        let nextStop = reducer.reduce(state: state, intent: .stopBotConversation(targetA2))
+        state = nextStop.state
+        guard nextStop.effects.count == 1,
+              case .postBotConversationStop(let stopKey2, let requestId2) = nextStop.effects[0] else {
+            return XCTFail("Expected single stop effect for second turn")
+        }
+
+        let failedStop = reducer.reduce(
+            state: state,
+            intent: .botConversationStopFailed(key: stopKey2, requestId: requestId2, message: "응답 지연")
+        )
+        state = failedStop.state
+        XCTAssertEqual(state.conversationStops[stopKey2]?.phase, .unconfirmed("응답 지연"))
+        XCTAssertTrue(failedStop.effects.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: state, intent: .stopBotConversation(targetA2)).effects.isEmpty)
+
+        let siblingMessage = BotChatMessage(
+            messageId: "m-b1",
+            conversationId: "conv-b",
+            botId: "bot-a",
+            seq: 1,
+            role: .assistant,
+            content: "완료",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        state = reducer.reduce(
+            state: state,
+            intent: .botConversationTerminal(
+                BotChatMessageEvent(
+                    botId: "bot-a",
+                    conversationId: siblingMessage.conversationId,
+                    messageId: siblingMessage.messageId,
+                    phase: .done,
+                    isFinal: true,
+                    contentRevision: 1
+                )
+            )
+        ).state
+        XCTAssertEqual(state.conversationStops[stopKey2]?.phase, .unconfirmed("응답 지연"))
+
+        let reset = reducer.reduce(state: state, intent: .resetForConnectionChange).state
+        XCTAssertEqual(reset.botStopGeneration, state.botStopGeneration + 1)
+        XCTAssertTrue(reset.conversationStops.isEmpty)
+        let staleAccepted = reducer.reduce(
+            state: reset,
+            intent: .botConversationStopAccepted(key: stopKey2, requestId: requestId2)
+        )
+        XCTAssertTrue(staleAccepted.state.conversationStops.isEmpty)
+        XCTAssertTrue(staleAccepted.effects.isEmpty)
+        let staleFailed = reducer.reduce(
+            state: reset,
+            intent: .botConversationStopFailed(key: stopKey2, requestId: requestId2, message: "늦은 오류")
+        )
+        XCTAssertTrue(staleFailed.state.conversationStops.isEmpty)
+    }
+
+    @MainActor
+    func testAppStoresPostBotConversationStopBlocksReadonlyAndDiscardsStaleResults() async {
+        struct RecordingBotRepo: BotRepository {
+            let result: Result<Void, Error>
+            let onCall: @Sendable (String, String) -> Void
+
+            func fetchBots() async throws -> [BotSummary] { [] }
+            func fetchRooms() async throws -> [RoomSummary] { [] }
+            func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt] { [] }
+            func fetchRunDiff(runId: String) async throws -> [DiffFile] { [] }
+            func sendBotPrompt(botId: String, prompt: String, model: ComposerModel?, attachments: [ChatAttachmentDraft]) async throws -> String? { nil }
+            func sendBotPrompt(botId: String, prompt: String, model: ComposerModel?) async throws -> String? { nil }
+            func sendBotChatMessage(botId: String, prompt: String, conversationId: String?, model: ComposerModel?, attachments: [ChatAttachmentDraft]) async throws -> BotChatSendResult { BotChatSendResult() }
+            func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission { fatalError("unused") }
+            func fetchMcpInstalls() async throws -> [McpInstallSummary] { [] }
+            func toggleBotMcpInstall(installId: String, botId: String, enabled: Bool) async throws -> McpInstallSummary { fatalError("unused") }
+            func fetchBotDetail(botId: String) async throws -> BotDetailSnapshot { fatalError("unused") }
+            func fetchBrowserScreenshot(botId: String, artifactId: String) async throws -> Data { Data() }
+            func resolveBrowserWall(botId: String, action: String, runId: String?) async throws {}
+            func toggleBotState(botId: String, active: Bool) async throws -> BotSummary { fatalError("unused") }
+            func toggleBotRoutine(botId: String, routineId: String, paused: Bool) async throws -> BotRoutineSummary { fatalError("unused") }
+            func fetchScheduleCalendar(tzOffsetMinutes: Int) async throws -> ScheduleCalendarSnapshot { fatalError("unused") }
+            func fetchScheduleCalendar(tzOffsetMinutes: Int, startMs: Int64?, endMs: Int64?) async throws -> ScheduleCalendarSnapshot { fatalError("unused") }
+            func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft { fatalError("unused") }
+            func createBotRoutine(botId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary { fatalError("unused") }
+            func updateBotRoutine(botId: String, routineId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary { fatalError("unused") }
+            func deleteBotRoutine(botId: String, routineId: String) async throws {}
+            func runBotRoutineNow(botId: String, routineId: String) async throws -> String { "" }
+            func fetchWorkflowRuns(botId: String?) async throws -> [WorkflowRunSummary] { [] }
+            func fetchWorkflowHandoffs(runId: String) async throws -> [WorkflowHandoffSummary] { [] }
+            func completeWorkflowHandoff(runId: String, handoffId: String, decision: ApprovalResolution, reason: String?) async throws -> WorkflowRunSummary { fatalError("unused") }
+            func fetchBotTemplates(botId: String?) async throws -> BotTemplatesCatalog { fatalError("unused") }
+            func fetchConnectors() async throws -> [ConnectorHealthSummary] { [] }
+            func fetchResumableSessions() async throws -> [ResumableSessionSummary] { [] }
+            func resumeSessionRecovery(sessionId: String) async throws -> ResumeRecoveryOutcome { fatalError("unused") }
+            func fetchMcpPreview(projectId: String?, botId: String?) async throws -> [McpPreviewServer] { [] }
+            func fetchBotIntegrations(botId: String) async throws -> [BotIntegrationItem] { [] }
+            func fetchBotAutomations(botId: String, limit: Int?) async throws -> [BotAutomationSummary] { [] }
+            func fetchBotMessages(botId: String, conversationId: String?) async throws -> BotChatThread { BotChatThread() }
+            func stopBotConversation(botId: String, conversationId: String) async throws {
+                onCall(botId, conversationId)
+                try result.get()
+            }
+            func deleteBot(botId: String) async throws {}
+            func fetchRoomDetail(roomId: String) async throws -> RoomSummary { fatalError("unused") }
+            func fetchRoomMessagesPage(roomId: String, beforeSeq: String?, limit: Int) async throws -> RoomMessagesPage? { nil }
+            func createRoom(name: String, mode: String, botIds: [String], maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) async throws -> RoomSummary { fatalError("unused") }
+            func updateRoom(roomId: String, name: String?, botIds: [String]?, mode: String?, maxHops: Int?, coordinatorBotId: String?) async throws -> RoomSummary { fatalError("unused") }
+            func sendRoomMessage(roomId: String, content: String, turnSeq: Int?, targetBotId: String?, attachments: [ChatAttachmentDraft]) async throws -> RoomSummary { fatalError("unused") }
+            func stopRoom(roomId: String) async throws -> RoomSummary { fatalError("unused") }
+            func commitRoomCard(roomId: String, cardId: String, actionKind: RoomCardActionKind, optionId: String?, params: [String: String]?) async throws -> RoomCardCommitResult { fatalError("unused") }
+        }
+
+        final class CallLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [(String, String)] = []
+
+            func append(_ botId: String, _ conversationId: String) {
+                lock.lock()
+                entries.append((botId, conversationId))
+                lock.unlock()
+            }
+
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return entries.count
+            }
+
+            var isEmpty: Bool { count == 0 }
+        }
+
+        let target = BotStopTarget(botId: "bot-a", conversationId: "conv-a", messageId: "m-1")
+        let key = BotStopKey(generation: 1, target: target)
+        let called = CallLog()
+        let repo = RecordingBotRepo(result: .success(())) { botId, convId in
+            called.append(botId, convId)
+        }
+
+        var readonlyDispatched: [BotsIntent] = []
+        await AppStores.handlePostBotConversationStopEffect(
+            key: key,
+            requestId: 7,
+            scope: .readonly,
+            botRepo: repo,
+            notifyIfUnauthorized: { _ in },
+            dispatch: { readonlyDispatched.append($0) }
+        )
+        XCTAssertTrue(called.isEmpty)
+        guard readonlyDispatched.count == 1,
+              case .botConversationStopFailed(let failedKey, let failedRequestId, _) = readonlyDispatched[0] else {
+            return XCTFail("Expected stop failed for readonly scope")
+        }
+        XCTAssertEqual(failedKey, key)
+        XCTAssertEqual(failedRequestId, 7)
+
+        var staleDispatched: [BotsIntent] = []
+        await AppStores.handlePostBotConversationStopEffect(
+            key: key,
+            requestId: 8,
+            scope: .standard,
+            botRepo: repo,
+            isCurrent: { false },
+            notifyIfUnauthorized: { _ in },
+            dispatch: { staleDispatched.append($0) }
+        )
+        XCTAssertTrue(called.isEmpty)
+        XCTAssertTrue(staleDispatched.isEmpty)
+
+        var okDispatched: [BotsIntent] = []
+        await AppStores.handlePostBotConversationStopEffect(
+            key: key,
+            requestId: 9,
+            scope: .standard,
+            botRepo: repo,
+            notifyIfUnauthorized: { _ in },
+            dispatch: { okDispatched.append($0) }
+        )
+        XCTAssertEqual(called.count, 1)
+        XCTAssertEqual(okDispatched, [.botConversationStopAccepted(key: key, requestId: 9)])
+    }
 }

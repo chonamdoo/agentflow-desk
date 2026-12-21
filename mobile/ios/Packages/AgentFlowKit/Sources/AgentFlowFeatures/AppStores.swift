@@ -27,12 +27,14 @@ struct BotConnectionScope: Equatable {
     let id: String?
     let environmentId: String?
     let baseURL: URL?
+    let pairedGeneration: UInt64
     let generation: Int
 
-    init(profile: RemoteHostProfile?, generation: Int) {
+    init(profile: RemoteHostProfile?, pairedGeneration: UInt64 = 0, generation: Int) {
         self.id = profile?.id
         self.environmentId = profile?.environmentId
         self.baseURL = profile?.baseURL
+        self.pairedGeneration = pairedGeneration
         self.generation = generation
     }
 }
@@ -200,11 +202,14 @@ public final class AppStores {
         conversationId: String? = nil,
         generation: Int? = nil,
         botRepo: any BotRepository,
+        isCurrent: @escaping @MainActor () -> Bool = { true },
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void,
         dispatch: @escaping @MainActor (BotsIntent) -> Void
     ) async {
+        guard isCurrent() else { return }
         do {
             let thread = try await botRepo.fetchBotMessages(botId: botId, conversationId: conversationId)
+            guard isCurrent() else { return }
             dispatch(
                 .botMessagesLoaded(
                     botId: botId,
@@ -214,6 +219,7 @@ public final class AppStores {
                 )
             )
         } catch let error as DomainError {
+            guard isCurrent() else { return }
             if case .serverRefused(let code, _) = error, code == "http_404" {
                 dispatch(
                     .botMessagesFailed(
@@ -237,6 +243,7 @@ public final class AppStores {
                 )
             )
         } catch {
+            guard isCurrent() else { return }
             notifyIfUnauthorized(error)
             dispatch(
                 .botMessagesFailed(
@@ -245,6 +252,69 @@ public final class AppStores {
                     generation: generation,
                     message: Self.errorMessage(error),
                     isNotFound: false
+                )
+            )
+        }
+    }
+
+    static func handlePostResumeRecoveryEffect(
+        sessionId: String,
+        botRepo: any BotRepository,
+        isCurrent: @escaping @MainActor () -> Bool = { true },
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void,
+        dispatch: @escaping @MainActor (BotsIntent) -> Void
+    ) async {
+        guard isCurrent() else { return }
+        do {
+            let outcome = try await botRepo.resumeSessionRecovery(sessionId: sessionId)
+            guard isCurrent() else { return }
+            guard outcome.ok, outcome.sessionId == sessionId else {
+                dispatch(.sessionRecoveryFailed(sessionId: sessionId, message: "세션 재개 요청을 확인하지 못했습니다."))
+                return
+            }
+            dispatch(.sessionRecoveryResumed(outcome))
+        } catch {
+            guard isCurrent() else { return }
+            notifyIfUnauthorized(error)
+            dispatch(.sessionRecoveryFailed(sessionId: sessionId, message: Self.errorMessage(error)))
+        }
+    }
+
+    static func handlePostBotConversationStopEffect(
+        key: BotStopKey,
+        requestId: Int,
+        scope: MobileScope?,
+        botRepo: any BotRepository,
+        isCurrent: @escaping @MainActor () -> Bool = { true },
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void,
+        dispatch: @escaping @MainActor (BotsIntent) -> Void
+    ) async {
+        guard isCurrent() else { return }
+        guard scope == .standard else {
+            dispatch(
+                .botConversationStopFailed(
+                    key: key,
+                    requestId: requestId,
+                    message: "읽기 전용 기기에서는 대화 답변을 멈출 수 없습니다."
+                )
+            )
+            return
+        }
+        do {
+            try await botRepo.stopBotConversation(
+                botId: key.target.botId,
+                conversationId: key.target.conversationId
+            )
+            guard isCurrent() else { return }
+            dispatch(.botConversationStopAccepted(key: key, requestId: requestId))
+        } catch {
+            guard isCurrent() else { return }
+            notifyIfUnauthorized(error)
+            dispatch(
+                .botConversationStopFailed(
+                    key: key,
+                    requestId: requestId,
+                    message: Self.errorMessage(error)
                 )
             )
         }
@@ -401,11 +471,17 @@ public final class AppStores {
 
         let checklistEpoch = checklistConnection
         self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
-            let requested = BotConnectionScope(profile: connection.state.activeProfile, generation: checklistEpoch.current)
+            let requested = BotConnectionScope(
+                profile: connection.state.activeProfile,
+                pairedGeneration: connection.state.pairedGeneration,
+                generation: checklistEpoch.current
+            )
             Task {
                 @MainActor func botConnectionIsCurrent() -> Bool {
                     !Task.isCancelled && requested == BotConnectionScope(
-                        profile: connection.state.activeProfile, generation: checklistEpoch.current
+                        profile: connection.state.activeProfile,
+                        pairedGeneration: connection.state.pairedGeneration,
+                        generation: checklistEpoch.current
                     )
                 }
                 switch effect {
@@ -629,12 +705,13 @@ public final class AppStores {
                         dispatch(.resumableLoadFailed(Self.errorMessage(error)))
                     }
                 case .postResumeRecovery(let sessionId):
-                    do {
-                        dispatch(.sessionRecoveryResumed(try await botRepo.resumeSessionRecovery(sessionId: sessionId)))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.sessionRecoveryFailed(sessionId: sessionId, message: Self.errorMessage(error)))
-                    }
+                    await Self.handlePostResumeRecoveryEffect(
+                        sessionId: sessionId,
+                        botRepo: botRepo,
+                        isCurrent: botConnectionIsCurrent,
+                        notifyIfUnauthorized: notifyIfUnauthorized,
+                        dispatch: dispatch
+                    )
                 case .fetchMcpPreview(let projectId, let botId):
                     do {
                         dispatch(.mcpPreviewLoaded(botId: botId, servers: try await botRepo.fetchMcpPreview(projectId: projectId, botId: botId)))
@@ -668,6 +745,17 @@ public final class AppStores {
                         conversationId: conversationId,
                         generation: generation,
                         botRepo: botRepo,
+                        isCurrent: botConnectionIsCurrent,
+                        notifyIfUnauthorized: notifyIfUnauthorized,
+                        dispatch: dispatch
+                    )
+                case .postBotConversationStop(let key, let requestId):
+                    await Self.handlePostBotConversationStopEffect(
+                        key: key,
+                        requestId: requestId,
+                        scope: connection.state.activeProfile?.scope,
+                        botRepo: botRepo,
+                        isCurrent: botConnectionIsCurrent,
                         notifyIfUnauthorized: notifyIfUnauthorized,
                         dispatch: dispatch
                     )
