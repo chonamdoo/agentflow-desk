@@ -3940,7 +3940,9 @@
     .message-tools
       .message-options:not(.message-role-options)
       button[data-composer-picker="model"] {
-      flex-basis: min(100%, calc(3 * var(--composer-control)));
+      flex: 0 1 auto;
+      max-width: 100%;
+      margin-inline-start: auto;
     }
   }
 
