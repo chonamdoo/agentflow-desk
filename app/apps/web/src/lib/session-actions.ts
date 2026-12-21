@@ -14,6 +14,7 @@ import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
+import { t } from "./i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
@@ -111,12 +112,25 @@ const WIDE_ACTIONS = {
  * what, offers Push the branch first when that would save it, and Delete anyway, saying the work
  * is deleted for good.
  */
+export type WorktreeRemovalActions = {
+  requestRemoval: (sessionId: string) => void;
+  busy: boolean;
+};
+
+const NON_REMOVABLE_PRESERVATION_REASONS = new Set(["unapproved_repository", "unsafe_worktree"]);
+
 export function announceArchive(
   result: ArchiveSessionResponse,
-  actions: { undo: () => void; retry: () => void; force: () => void; push: () => void },
+  actions: {
+    undo: () => void;
+    retry: () => void;
+    requestRemoval: () => void;
+    forceContainer: () => void;
+    push: () => void;
+  },
 ): void {
   const undo = { label: "Undo", onClick: actions.undo };
-  const { status, message: detail, unpushed } = result.worktree;
+  const { status, reason, message: detail, unpushed } = result.worktree;
   if (status === "removed") {
     toast.success(
       unpushed
@@ -126,9 +140,26 @@ export function announceArchive(
     );
   } else if (status === "none") {
     toast.success("Session archived", { action: undo });
+  } else if (status === "skipped_external") {
+    if (reason && NON_REMOVABLE_PRESERVATION_REASONS.has(reason)) {
+      toast(t("worktree.removal.preservedSafe"), {
+        description: brief(detail),
+        action: undo,
+        duration: 10_000,
+      });
+      return;
+    }
+    const title =
+      reason === "unknown_origin" ? t("worktree.removal.unknown") : t("worktree.removal.external");
+    toast(title, {
+      description: brief(detail),
+      action: { label: t("worktree.removal.review"), onClick: actions.requestRemoval },
+      cancel: undo,
+      duration: 10_000,
+    });
   } else if (status === "kept_changes" && unpushed) {
     const work = describeUnpushedWork(unpushed);
-    const remove = { label: "Delete anyway", onClick: actions.force };
+    const remove = { label: "Delete anyway", onClick: actions.forceContainer };
     const push = { label: "Push the branch first", onClick: actions.push };
     toast.warning("Session archived. Its container was kept: it holds work that isn't pushed.", {
       description: `${work.charAt(0).toUpperCase()}${work.slice(1)}. Delete anyway deletes this work for good.`,
@@ -139,7 +170,8 @@ export function announceArchive(
     });
   } else if (status === "kept_changes") {
     toast("Session archived. The worktree has uncommitted changes, so it was kept.", {
-      action: { label: "Remove anyway", onClick: actions.force },
+      description: brief(detail),
+      action: { label: t("worktree.removal.review"), onClick: actions.requestRemoval },
       cancel: undo,
       duration: 10_000,
     });
@@ -249,7 +281,7 @@ export function useSessionActions(session: Session) {
     },
     onError,
   });
-  const announce = (result: ArchiveSessionResponse, force: boolean) => {
+  const announce = (result: ArchiveSessionResponse) => {
     if (result?.session) {
       const archivedAt = result.session.archivedAt ?? new Date().toISOString();
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
@@ -267,8 +299,9 @@ export function useSessionActions(session: Session) {
     }
     announceArchive(result, {
       undo: () => unarchive.mutate(),
-      retry: () => archive.mutate(force),
-      force: () => archive.mutate(true),
+      retry: () => archive.mutate(false),
+      requestRemoval: () => setWorktreeRemovalSessionId(session.id),
+      forceContainer: () => archive.mutate(true),
       push: () => pushThenArchive.mutate(),
     });
   };
@@ -284,7 +317,7 @@ export function useSessionActions(session: Session) {
       await client.gitPush(session.id, {});
       return client.archiveSession(session.id, { force: false });
     },
-    onSuccess: (result) => announce(result, false),
+    onSuccess: (result) => announce(result),
     onError: (error) => toast.error("Couldn't push the branch", { description: message(error) }),
   });
   const rename = useMutation({
@@ -342,6 +375,7 @@ export function useSessionActions(session: Session) {
   const setHandoff = useUiStore((s) => s.setHandoff);
   const blocked = useHandoffBlocked(session);
   const setReview = useUiStore((s) => s.setReview);
+  const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
   const reviewable = canReview(session);
   const notReviewable = useReviewBlocked(session);
 
@@ -384,6 +418,7 @@ export function useSessionActions(session: Session) {
     archived: Boolean(session.archivedAt),
     archive: () => archive.mutate(false),
     unarchive: () => unarchive.mutate(),
+    reviewWorktreeRemoval: () => setWorktreeRemovalSessionId(session.id),
     /** The provider can fork this session's conversation: show the Fork action. */
     canFork: fork.canFork,
     /** Why Fork is disabled right now (null when it can run). */

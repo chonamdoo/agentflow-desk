@@ -13,6 +13,8 @@ import {
   Overview,
   ProjectStatus,
   ProposedSwarmBatches,
+  RemoveSessionWorktreeRequest,
+  RemoveSessionWorktreeResponse,
   ResolveConflictResponse,
   RoleMessageResponse,
   RoleSessionResponse,
@@ -20,6 +22,7 @@ import {
   SessionGithubResponse,
   StartFreshRoleResponse,
   SwarmBatchDecision,
+  WorktreeRemovalTarget,
 } from "@codeden/contracts";
 import { z } from "zod";
 import { resolveHomeProjectChoiceSurface } from "../home-project-choice";
@@ -204,7 +207,7 @@ function parseHomeProjectRequestResult(raw: unknown): HomeProjectRequestResult {
       throw new Error("Ambiguous home project response requires bindingId and candidates");
     }
     const candidates = raw.candidates.map(parseHomeProjectCandidate);
-    const hasA2Ui = Object.prototype.hasOwnProperty.call(raw, "a2ui") && raw.a2ui !== undefined;
+    const hasA2Ui = Object.hasOwn(raw, "a2ui") && raw.a2ui !== undefined;
     let a2ui: HomeProjectChoiceSurface | undefined;
     if (hasA2Ui) {
       const resolved = resolveHomeProjectChoiceSurface(raw.a2ui, candidates);
@@ -378,6 +381,8 @@ type SessionAndConflictApi = Pick<
   | "setSessionAccount"
   | "archiveSession"
   | "unarchiveSession"
+  | "getSessionWorktreeRemoval"
+  | "removeSessionWorktree"
   | "listConflicts"
   | "resolveConflict"
 >;
@@ -421,6 +426,14 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
       http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),
     unarchiveSession: (id) =>
       http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => UnarchiveSessionResponse.parse(v)),
+    getSessionWorktreeRemoval: (id) =>
+      http.get(`/sessions/${enc(id)}/worktree-removal`, (v) => WorktreeRemovalTarget.parse(v)),
+    removeSessionWorktree: (id, request) =>
+      http.post(
+        `/sessions/${enc(id)}/worktree-removal`,
+        RemoveSessionWorktreeRequest.parse(request),
+        (v) => RemoveSessionWorktreeResponse.parse(v),
+      ),
     listConflicts: (q = {}) => http.get(`/conflicts${qs(q)}`, (v) => ConflictListResponse.parse(v)),
     resolveConflict: (id, request) =>
       http.post(`/conflicts/${enc(id)}/resolve`, request, (v) => ResolveConflictResponse.parse(v)),

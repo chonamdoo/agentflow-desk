@@ -121,10 +121,10 @@ export const enSettings = {
   "settings.general.killSwitchOffHelp": "Request a stop for all projects.",
   "settings.general.worktreesTitle": "Worktrees",
   "settings.general.worktreesDesc":
-    "Archiving a session removes its worktree unless it has uncommitted changes. Branches and checkpoints are kept, and a cleaned-up worktree is recreated when you message the session again.",
-  "settings.general.worktreesCleanup": "Clean up inactive worktrees",
+    "Archiving automatically removes only safe worktrees created by the app. Externally registered worktrees and those of unknown origin are kept.",
+  "settings.general.worktreesCleanup": "Automatically clean up inactive archived worktrees",
   "settings.general.worktreesCleanupHelp":
-    "Skips sessions with an open pull request and worktrees with uncommitted changes.",
+    "Skips open pull requests, active work, open terminals, changed or ignored files, and locks. Branches and execution history are kept.",
   "settings.general.inactiveFor": "Inactive for",
   "settings.general.inactiveForHelp": "Days without activity before cleanup.",
   "settings.general.daysBeforeCleanup": "Days before cleanup",

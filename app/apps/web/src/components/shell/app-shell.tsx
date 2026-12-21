@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
+import { WorktreeRemovalDialog } from "@/components/session/worktree-removal-dialog";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
 import { SetupFixDialogHost } from "@/components/setup/fix-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
@@ -304,6 +305,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
       {!isDisconnected && <AddProjectDialog />}
       {!isDisconnected && <HandoffDialog />}
       {!isDisconnected && <ReviewDialog />}
+      {!isDisconnected && <WorktreeRemovalDialog />}
       <ShortcutsDialog />
       <SetupFixDialogHost />
     </div>

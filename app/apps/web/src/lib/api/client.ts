@@ -61,6 +61,8 @@ import type {
   RecallMemoryListResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
+  RemoveSessionWorktreeRequest,
+  RemoveSessionWorktreeResponse,
   ResolveConflictRequestInit,
   ResolveConflictResponse,
   RestoreFilesRequest,
@@ -99,6 +101,7 @@ import type {
   UpdateSessionRequest,
   UpdateStatus,
   UserInputInit,
+  WorktreeRemovalTarget,
 } from "@codeden/contracts";
 import type { ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
@@ -343,6 +346,11 @@ export interface CodeDenClient extends AfCompositionsApi {
   /** Hide a session and remove its worktree (§9); `force` drops uncommitted changes. */
   archiveSession(sessionId: string, opts?: { force?: boolean }): Promise<ArchiveSessionResponse>;
   unarchiveSession(sessionId: string): Promise<Session>;
+  getSessionWorktreeRemoval(sessionId: string): Promise<WorktreeRemovalTarget>;
+  removeSessionWorktree(
+    sessionId: string,
+    request: RemoveSessionWorktreeRequest,
+  ): Promise<RemoveSessionWorktreeResponse>;
   /** Change model, effort or title; model and effort apply from the next turn. */
   updateSession(sessionId: string, patch: UpdateSessionRequest): Promise<Session>;
   setSessionAccount(

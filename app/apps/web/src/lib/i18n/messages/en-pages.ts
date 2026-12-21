@@ -990,4 +990,43 @@ export const enPages = {
   "details.loaded.hooksOverriddenAfter":
     " sets disableAllHooks, but a file with higher precedence sets it to false, so hooks run.",
   "details.loaded.responseStyleName": "{title} ({preset})",
+  "worktree.removal.review": "Review worktree removal",
+  "worktree.removal.external": "The externally registered folder was kept.",
+  "worktree.removal.unknown": "The folder was kept because its origin is unknown.",
+  "worktree.removal.preservedSafe": "The worktree folder was kept for safety.",
+  "worktree.removal.title": "Delete this worktree folder?",
+  "worktree.removal.description":
+    "Only the displayed folder will be removed. Branches and execution history will be kept.",
+  "worktree.removal.loading": "Checking removal target…",
+  "worktree.removal.projectLabel": "Project",
+  "worktree.removal.sessionLabel": "Session",
+  "worktree.removal.pathLabel": "Worktree path",
+  "worktree.removal.originLabel": "Origin",
+  "worktree.removal.origin.desk_created": "Created by app",
+  "worktree.removal.origin.external": "Externally registered",
+  "worktree.removal.origin.unknown": "Unknown origin",
+  "worktree.removal.confirm": "I have verified the displayed path.",
+  "worktree.removal.submit": "Delete folder",
+  "worktree.removal.submitting": "Deleting…",
+  "worktree.removal.cancel": "Cancel",
+  "worktree.removal.reviewAgain": "Review again",
+  "worktree.removal.removed": "Worktree folder removed. Branches and execution history were kept.",
+  "worktree.removal.changed": "The path or worktree changed. Review it again.",
+  "worktree.removal.ignored": "The worktree contains ignored files and cannot be removed.",
+  "worktree.removal.dirty": "The worktree has modified or untracked files and cannot be removed.",
+  "worktree.removal.terminal": "Close the open terminal and review again.",
+  "worktree.removal.activeSession":
+    "An active session or running turn is using this path and it cannot be removed.",
+  "worktree.removal.locked":
+    "A Git lock or another cleanup operation is active and it cannot be removed.",
+  "worktree.removal.missing": "The registered worktree directory was not found.",
+  "worktree.removal.alreadyRemoved": "This worktree has already been removed.",
+  "worktree.removal.identityUnavailable":
+    "The worktree registration fingerprint is unavailable, so it cannot be removed safely.",
+  "worktree.removal.forbidden": "This worktree cannot be deleted manually.",
+  "worktree.removal.notArchived": "Archive the session before removing its worktree.",
+  "worktree.removal.ownerRequired": "Owner permissions are required.",
+  "worktree.removal.inspectionFailed":
+    "Safety inspection could not be completed, so the folder was kept.",
+  "worktree.removal.unsupported": "This server does not support manual worktree removal review.",
 } as const;

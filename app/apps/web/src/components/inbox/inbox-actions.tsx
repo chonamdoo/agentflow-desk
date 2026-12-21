@@ -1,16 +1,26 @@
 import { githubPrId, type InboxItem, type Snapshot } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { ExternalLink, Eye, GitMerge, GitPullRequest, Play, RotateCcw } from "lucide-react";
+import {
+  ExternalLink,
+  Eye,
+  FolderX,
+  GitMerge,
+  GitPullRequest,
+  Play,
+  RotateCcw,
+} from "lucide-react";
 import { toast } from "sonner";
 import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { ChecksBadge, ReviewDecisionBadge } from "@/components/github/github-bits";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
+import { useUiStore } from "@/stores/ui";
 import { RunFailedActions } from "./run-failed-actions";
 
 const prIdOf = (item: InboxItem) =>
@@ -66,6 +76,8 @@ export function InboxActions({ item }: { item: InboxItem }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const openTab = useLayoutStore((s) => s.openRightTab);
+  const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
+  const { t } = useI18n();
   const prId = prIdOf(item);
   const fail = (e: Error) => toast.error("Couldn't update the item", { description: e.message });
   const settleItem = (status: "resolved" | "dismissed") => {
@@ -119,10 +131,26 @@ export function InboxActions({ item }: { item: InboxItem }) {
     },
     onError: fail,
     onSuccess: (res) => {
-      const { status, message, unpushed } = res.worktree;
+      const { status, reason, message, unpushed } = res.worktree;
       if (status === "removed") {
         toast.success(unpushed ? "Container deleted" : "Worktree removed", {
           description: message ?? undefined,
+        });
+      } else if (status === "skipped_external") {
+        const title =
+          reason === "unknown_origin"
+            ? t("worktree.removal.unknown")
+            : t("worktree.removal.external");
+        toast(title, {
+          description: message ?? undefined,
+          action:
+            item.sessionId && reason !== "unapproved_repository" && reason !== "unsafe_worktree"
+              ? {
+                  label: t("worktree.removal.review"),
+                  onClick: () => setWorktreeRemovalSessionId(item.sessionId),
+                }
+              : undefined,
+          duration: 10_000,
         });
       } else if (status === "kept_changes" && unpushed) {
         toast.warning("The container was kept: it holds work that isn't pushed", {
@@ -131,6 +159,15 @@ export function InboxActions({ item }: { item: InboxItem }) {
             .join(". "),
           action: { label: "Delete anyway", onClick: () => removeAgain.mutate(true) },
           duration: 20_000,
+        });
+      } else if (status === "kept_changes" && item.sessionId) {
+        toast("The worktree has uncommitted changes, so it was kept.", {
+          description: message ?? undefined,
+          action: {
+            label: t("worktree.removal.review"),
+            onClick: () => setWorktreeRemovalSessionId(item.sessionId),
+          },
+          duration: 10_000,
         });
       } else {
         toast.error("Couldn't remove the worktree", { description: message ?? undefined });
@@ -196,14 +233,25 @@ export function InboxActions({ item }: { item: InboxItem }) {
     case "cleanup_failed":
       return (
         <>
-          <Button
-            size="sm"
-            className="bg-foreground text-background hover:bg-foreground/90"
-            onClick={() => removeAgain.mutate(false)}
-            disabled={busy}
-          >
-            <RotateCcw /> {removeAgain.isPending ? "Removing…" : "Try again"}
-          </Button>
+          {item.sessionId ? (
+            <Button
+              size="sm"
+              className="bg-foreground text-background hover:bg-foreground/90"
+              onClick={() => setWorktreeRemovalSessionId(item.sessionId)}
+              disabled={busy}
+            >
+              <FolderX /> {t("worktree.removal.review")}
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              className="bg-foreground text-background hover:bg-foreground/90"
+              onClick={() => removeAgain.mutate(false)}
+              disabled={busy}
+            >
+              <RotateCcw /> {removeAgain.isPending ? "Removing…" : "Try again"}
+            </Button>
+          )}
           {dismissButton}
         </>
       );
