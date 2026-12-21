@@ -311,6 +311,28 @@ impl InboxPane {
             && self.malformed_question_ids.contains(&item.id)
     }
 
+    pub(crate) fn selected_detail_item(&self) -> Option<&InboxItemView> {
+        self.selected_item_id
+            .as_deref()
+            .and_then(|sel| self.open_items.iter().find(|it| it.id == sel))
+    }
+
+    pub(crate) fn has_selected_answerable_question_card(&self) -> bool {
+        if self.gate_blocked {
+            return false;
+        }
+        let Some(item) = self.selected_detail_item() else {
+            return false;
+        };
+        let Some(meta) = self.question_meta_for(item) else {
+            return false;
+        };
+        meta.verify_for_surface(None, None).is_ok()
+            && !self
+                .question_drafts
+                .is_in_flight(&meta.session_id, &meta.request_id)
+    }
+
     pub fn finish_question_respond(
         &mut self,
         session_id: &str,
@@ -707,10 +729,7 @@ impl Render for InboxPane {
             return root.child(header).child(render_empty_inbox(palette));
         }
 
-        let selected_detail = self
-            .selected_item_id
-            .as_deref()
-            .and_then(|sel| self.open_items.iter().find(|it| it.id == sel).cloned());
+        let selected_detail = self.selected_detail_item().cloned();
 
         let mut list_col = div()
             .flex_1()

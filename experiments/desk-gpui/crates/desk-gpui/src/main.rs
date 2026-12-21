@@ -2501,6 +2501,7 @@ pub struct DeskApp {
     project_home_drafts: project_home_starters::IsolatedDraftStore,
     thread_draft_origin: Option<thread_pane::chat_send::Origin>,
     _draft_owner_subscriptions: Vec<gpui::Subscription>,
+    _question_tab_entry_subscription: gpui::Subscription,
     pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
     pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
     pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
@@ -5203,6 +5204,14 @@ impl DeskApp {
         let initial_generation = backend.connection_generation();
         backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
+        let owner_window = window.window_handle();
+        let question_tab_entry_subscription =
+            cx.observe_keystrokes(move |this, event, window, cx| {
+                if window.window_handle() != owner_window {
+                    return;
+                }
+                this.handle_unfocused_question_tab_entry(event, window, cx);
+            });
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5378,6 +5387,7 @@ impl DeskApp {
             project_home_drafts: project_home_starters::IsolatedDraftStore::new(),
             thread_draft_origin: None,
             _draft_owner_subscriptions: Vec::new(),
+            _question_tab_entry_subscription: question_tab_entry_subscription,
             pre_send_readiness_slot,
             pre_send_blocked_requests,
             pending_starter_prompt: None,
@@ -6280,6 +6290,87 @@ impl DeskApp {
                 }
                 _ => false,
             }
+    }
+
+    fn inbox_detail_question_card_visible(&self, cx: &App) -> bool {
+        self.center_mode == CenterMode::Confirm
+            && self
+                .inbox_pane
+                .read(cx)
+                .has_selected_answerable_question_card()
+    }
+
+    fn has_live_answerable_thread_question(&self, cx: &App) -> bool {
+        let Some(active_sid) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        let thread_visible = match self.center_mode {
+            CenterMode::Home => true,
+            CenterMode::Project => {
+                self.project_tab == ProjectTab::Chat
+                    && !self
+                        .project_overview
+                        .as_ref()
+                        .is_some_and(|(id, _)| Some(id) == self.active_project_id.as_ref())
+            }
+            _ => false,
+        };
+        if !thread_visible {
+            return false;
+        }
+        let pane = self.thread_pane.read(cx);
+        if pane.session_archived {
+            return false;
+        }
+        let expected_session_id = pane.session_id.as_deref().or(Some(active_sid));
+        self.thread_pending_questions
+            .iter()
+            .filter(|meta| meta.session_id == active_sid)
+            .any(|meta| {
+                let transcript_item = self
+                    .thread_transcript_user_questions
+                    .iter()
+                    .find(|t| t.id == meta.item_id);
+                meta.verify_for_surface(expected_session_id, transcript_item)
+                    .is_ok()
+                    && !self
+                        .thread_question_drafts
+                        .is_in_flight(&meta.session_id, &meta.request_id)
+            })
+    }
+
+    fn has_visible_live_answerable_question(&self, cx: &App) -> bool {
+        self.inbox_detail_question_card_visible(cx)
+            || self.has_live_answerable_thread_question(cx)
+    }
+
+    fn handle_unfocused_question_tab_entry(
+        &mut self,
+        event: &gpui::KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.action.is_some() || window.focused(cx).is_some() {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        if event.keystroke.key != "tab"
+            || mods.control
+            || mods.alt
+            || mods.platform
+            || self.root_modal_open()
+            || self.open_subscription.is_some()
+            || !self.has_visible_live_answerable_question(cx)
+        {
+            return;
+        }
+        if mods.shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        window.refresh();
+        cx.stop_propagation();
     }
 
     fn render_thread_question_dock(
@@ -22331,6 +22422,7 @@ impl Render for DeskApp {
                     if !settings
                         && !this.starter_surface_visible(cx)
                         && !this.thread_question_dock_visible()
+                        && !this.inbox_detail_question_card_visible(cx)
                         && !this.subscription_focus.rail_focused(window)
                     {
                         return;

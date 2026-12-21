@@ -39,11 +39,7 @@ fn actor_or_default(ctx: &Batch3Context<'_>) -> String {
 }
 
 fn reject_readonly_actor(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
-    if ctx.actor == "mobile:readonly"
-        || ctx.actor.starts_with("mobile:readonly:")
-        || ctx.actor == "qa:node"
-        || ctx.actor.starts_with("qa:node:")
-    {
+    if ctx.actor == "mobile:readonly" || ctx.actor.starts_with("mobile:readonly:") {
         return Some(ctx.err(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -403,6 +399,13 @@ async fn handle_session_runtime_respond(
 ) -> Response<Full<Bytes>> {
     if let Some(err_resp) = reject_readonly_actor(ctx) {
         return err_resp;
+    }
+    if ctx.actor == "qa:node" || ctx.actor.starts_with("qa:node:") {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This session is not permitted to respond to session requests",
+        );
     }
     let allowed_projects: Option<Vec<String>> =
         if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {

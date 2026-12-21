@@ -927,11 +927,7 @@ fn question_store<'a>(
 }
 
 fn advance_tab_step(win: &mut Window, cx: &mut App) {
-    let before = win.focused(cx);
     win.dispatch_keystroke(keystroke("tab", false), cx);
-    if win.focused(cx) == before {
-        win.focus_next();
-    }
     win.refresh();
     win.draw(cx).clear();
 }
