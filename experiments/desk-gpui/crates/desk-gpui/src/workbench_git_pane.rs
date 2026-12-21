@@ -10,7 +10,7 @@ use desk_protocol::pty::{PtyClient, PtyEvent};
 use desk_protocol::types::SessionGitStatusResponse;
 use desk_protocol::{
     DeskClient, GitCommitRequest, GitPushRequest, GithubConnectionStatus, GithubIssueRecord,
-    GithubPrRecord, UpsertGithubIssueRequest,
+    GithubPrRecord, GithubSyncStatusRecord, UpsertGithubIssueRequest,
 };
 use gpui::{
     App, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
@@ -470,6 +470,11 @@ pub struct WorkbenchGitPane {
     git_status: Option<SessionGitStatusResponse>,
     active_tab: WorkbenchSectionTab,
     github_conn: Option<GithubConnectionStatus>,
+    issues_sync: Option<GithubSyncStatusRecord>,
+    prs_sync: Option<GithubSyncStatusRecord>,
+    issues_error: Option<String>,
+    prs_error: Option<String>,
+    github_request_gen: u64,
     issues: Vec<GithubIssueRecord>,
     prs: Vec<GithubPrRecord>,
     force_with_lease: bool,
@@ -514,6 +519,11 @@ impl WorkbenchGitPane {
             git_status: None,
             active_tab: WorkbenchSectionTab::GitAndGithub,
             github_conn: None,
+            issues_sync: None,
+            prs_sync: None,
+            issues_error: None,
+            prs_error: None,
+            github_request_gen: 0,
             issues: Vec::new(),
             prs: Vec::new(),
             force_with_lease: false,
@@ -590,10 +600,20 @@ impl WorkbenchGitPane {
             self.status_message = None;
         }
         if project_changed {
+            self.github_request_gen = self.github_request_gen.wrapping_add(1);
             self.issues.clear();
             self.prs.clear();
+            self.issues_sync = None;
+            self.prs_sync = None;
+            self.issues_error = None;
+            self.prs_error = None;
             self.github_dirty = self.project_id.is_some();
         } else if connection_changed && self.client.is_some() && self.project_id.is_some() {
+            self.github_request_gen = self.github_request_gen.wrapping_add(1);
+            self.issues_sync = None;
+            self.prs_sync = None;
+            self.issues_error = None;
+            self.prs_error = None;
             self.github_dirty = true;
         }
         cx.notify();
@@ -623,16 +643,21 @@ impl WorkbenchGitPane {
             return;
         };
         let pid = self.project_id.clone();
+        self.github_request_gen = self.github_request_gen.wrapping_add(1);
+        let req_gen = self.github_request_gen;
+        let expected_pid = pid.clone();
         self.github_dirty = false;
         self.github_loading = true;
         self.error_message = None;
+        self.issues_error = None;
+        self.prs_error = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let conn = client.get_github_connection_status().await;
             let project_data = match pid.as_deref() {
                 Some(project_id) => Some((
-                    client.list_project_github_issues(project_id).await,
-                    client.list_project_github_prs(project_id).await,
+                    client.list_project_github_issues_response(project_id).await,
+                    client.list_project_github_prs_response(project_id).await,
                 )),
                 None => None,
             };
@@ -641,31 +666,56 @@ impl WorkbenchGitPane {
         cx.spawn(async move |this, cx| {
             if let Ok((conn, project_data)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.github_request_gen != req_gen || pane.project_id != expected_pid {
+                        return;
+                    }
                     pane.github_loading = false;
                     if let Ok(c) = conn {
                         pane.github_conn = Some(c);
                     }
                     if let Some((issues_res, prs_res)) = project_data {
                         match issues_res {
-                            Ok(mut list) => {
-                                list.truncate(MAX_GITHUB_LIST_ITEMS);
-                                pane.issues = list;
+                            Ok(mut resp) => {
+                                if let Some(c) = resp.connection {
+                                    pane.github_conn = Some(c);
+                                }
+                                if resp.sync.is_some() {
+                                    pane.issues_sync = resp.sync;
+                                }
+                                resp.issues.truncate(MAX_GITHUB_LIST_ITEMS);
+                                pane.issues = resp.issues;
+                                pane.issues_error = None;
                             }
-                            Err(err) => pane.error_message = Some(err.to_string()),
+                            Err(err) => {
+                                pane.issues_error = Some(err.to_string());
+                            }
                         }
                         match prs_res {
-                            Ok(mut list) => {
-                                list.truncate(MAX_GITHUB_LIST_ITEMS);
-                                pane.prs = list;
+                            Ok(mut resp) => {
+                                if let Some(c) = resp.connection {
+                                    pane.github_conn = Some(c);
+                                }
+                                if resp.sync.is_some() {
+                                    pane.prs_sync = resp.sync;
+                                }
+                                resp.prs.truncate(MAX_GITHUB_LIST_ITEMS);
+                                pane.prs = resp.prs;
+                                pane.prs_error = None;
                             }
-                            Err(err) => pane.error_message = Some(err.to_string()),
+                            Err(err) => {
+                                pane.prs_error = Some(err.to_string());
+                            }
                         }
+                        pane.error_message =
+                            pane.issues_error.clone().or_else(|| pane.prs_error.clone());
                     }
                     cx.notify();
                 });
             } else {
                 let _ = this.update(cx, |pane, _| {
-                    pane.github_loading = false;
+                    if pane.github_request_gen == req_gen {
+                        pane.github_loading = false;
+                    }
                 });
             }
         })
@@ -1452,11 +1502,35 @@ impl WorkbenchGitPane {
 
         col = col.child(
             div()
-                .text_size(px(type_scale::XS2))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg3))
-                .child(format!("Pull Requests ({})", self.prs.len())),
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("Pull Requests ({})", self.prs.len())),
+                )
+                .when_some(
+                    self.prs_sync
+                        .as_ref()
+                        .and_then(|s| s.last_sync_at.as_deref()),
+                    |d, ts| {
+                        d.child(render_mono_caption(palette).child(format!("최근 동기화: {ts}")))
+                    },
+                ),
         );
+        if let Some(ref err) = self.prs_error {
+            col = col.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.needs))
+                    .child(format!("PR 조회 오류: {err}")),
+            );
+        }
         if self.prs.is_empty() {
             col = col.child(
                 div()
@@ -1546,11 +1620,37 @@ impl WorkbenchGitPane {
         col = col
             .child(
                 div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child(format!("이슈 ({})", self.issues.len())),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child(format!("이슈 ({})", self.issues.len())),
+                    )
+                    .when_some(
+                        self.issues_sync
+                            .as_ref()
+                            .and_then(|s| s.last_sync_at.as_deref()),
+                        |d, ts| {
+                            d.child(
+                                render_mono_caption(palette).child(format!("최근 동기화: {ts}")),
+                            )
+                        },
+                    ),
             )
+            .when_some(self.issues_error.as_deref(), |d, err| {
+                d.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.needs))
+                        .child(format!("이슈 조회 오류: {err}")),
+                )
+            })
             .child(
                 render_wrap_row_tight()
                     .child(div().min_w(px(dim::legacy::D160)).flex_1().child(

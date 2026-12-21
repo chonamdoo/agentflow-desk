@@ -78,7 +78,7 @@ use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiLayoutProbe,
     GenUiRenderContext, GenUiToggleHandler, RoomActionProposalClick,
     RoomActionProposalClickHandler, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
-    render_genui_block, render_room_action_proposal_card,
+    render_genui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -2606,6 +2606,14 @@ enum BotInlineA2UiAction {
         enabled: bool,
     },
     CommitRoomActionCard(RoomActionProposalClick),
+    TriangulateBotGenUi {
+        bot_id: String,
+        block_id: String,
+    },
+    TriangulateRoomCard {
+        room_id: String,
+        card_id: String,
+    },
 }
 
 pub fn remove_bot_from_roster(
@@ -2766,6 +2774,8 @@ pub struct BotsPane {
     room_reply_picker_open: bool,
     pub room_reply_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     committing_room_card_ids: HashSet<String>,
+    triangulating_genui_block_ids: HashSet<String>,
+    triangulating_room_card_ids: HashSet<String>,
     selected_run_id: Option<String>,
     dismissed_confirm_card_ids: Vec<String>,
     pub inspector_open: bool,
@@ -2880,6 +2890,8 @@ pub struct BotsPane {
     room_deliveries: HashMap<String, RoomDelivery>,
     pub on_halt_room_bot: Option<RoomHaltBotHandler>,
     pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
+    pub on_triangulate_genui: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    pub on_triangulate_room_card: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
     pub(crate) on_hold: Option<Arc<dyn Fn(room_execution_hold::Request) + Send + Sync>>,
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
@@ -2972,6 +2984,8 @@ impl BotsPane {
             room_reply_picker_open: false,
             room_reply_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             committing_room_card_ids: HashSet::new(),
+            triangulating_genui_block_ids: HashSet::new(),
+            triangulating_room_card_ids: HashSet::new(),
             selected_run_id: None,
             dismissed_confirm_card_ids: Vec::new(),
             inspector_open: false,
@@ -3086,6 +3100,8 @@ impl BotsPane {
             room_deliveries: HashMap::new(),
             on_halt_room_bot: None,
             on_commit_room_card: None,
+            on_triangulate_genui: None,
+            on_triangulate_room_card: None,
             on_load_bot_messages_page: None,
             on_hold: None,
             on_load_room_messages_page: None,
@@ -6545,7 +6561,111 @@ impl BotsPane {
                 }
                 cx.notify();
             }
+            BotInlineA2UiAction::TriangulateBotGenUi { bot_id, block_id } => {
+                if !self.connected
+                    || self.host_mode != HostMode::Normal
+                    || self.estop_active
+                    || self.triangulating_genui_block_ids.contains(&block_id)
+                {
+                    return;
+                }
+                self.triangulating_genui_block_ids.insert(block_id.clone());
+                if let Some(handler) = self.on_triangulate_genui.clone() {
+                    handler(bot_id, block_id);
+                } else {
+                    self.triangulating_genui_block_ids.remove(&block_id);
+                }
+                cx.notify();
+            }
+            BotInlineA2UiAction::TriangulateRoomCard { room_id, card_id } => {
+                if !self.connected
+                    || self.host_mode != HostMode::Normal
+                    || self.estop_active
+                    || self.triangulating_room_card_ids.contains(&card_id)
+                {
+                    return;
+                }
+                self.triangulating_room_card_ids.insert(card_id.clone());
+                if let Some(handler) = self.on_triangulate_room_card.clone() {
+                    handler(room_id, card_id);
+                } else {
+                    self.triangulating_room_card_ids.remove(&card_id);
+                }
+                cx.notify();
+            }
         }
+    }
+
+    pub fn apply_bot_genui_triangulated(
+        &mut self,
+        bot_id: &str,
+        block_id: &str,
+        result: Result<desk_protocol::BotGenUiTriangulateResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.triangulating_genui_block_ids.remove(block_id);
+        match result {
+            Ok(payload) => {
+                if payload.bot_id == bot_id
+                    && payload.block_id == block_id
+                    && let Some(blocks) = self.genui_blocks_by_bot.get_mut(bot_id)
+                    && let Some(slot) = blocks.iter_mut().find(|b| b.block_id == block_id)
+                {
+                    if let Some(updated_block) = payload.block {
+                        *slot = updated_block;
+                    } else if let Some(tri) = payload.triangulation
+                        && let Ok(tri_val) = serde_json::to_value(tri)
+                        && let Some(obj) = slot.payload.as_object_mut()
+                    {
+                        obj.insert("triangulation".to_string(), tri_val);
+                    }
+                }
+                self.error_message = None;
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn apply_room_card_triangulated(
+        &mut self,
+        room_id: &str,
+        card_id: &str,
+        result: Result<desk_protocol::RoomCardTriangulateResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.triangulating_room_card_ids.remove(card_id);
+        match result {
+            Ok(payload) => {
+                if payload.room_id == room_id
+                    && payload.card_id == card_id
+                    && let Some(detail) = self.room_details.get_mut(room_id)
+                    && let Some(slot) = detail
+                        .room
+                        .owner_cards
+                        .iter_mut()
+                        .find(|c| c.card_id == card_id)
+                {
+                    if let Some(updated_card) = payload.card {
+                        *slot = updated_card;
+                    } else if let Some(tri) = payload.triangulation
+                        && let Ok(tri_val) = serde_json::to_value(tri)
+                        && let Some(opts) = slot.options_json.as_mut()
+                    {
+                        if let Some(obj) = opts.as_object_mut() {
+                            obj.insert("triangulation".to_string(), tri_val);
+                        }
+                    }
+                }
+                self.error_message = None;
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn release_connection_requests(&mut self, cx: &mut Context<Self>) {
@@ -6554,6 +6674,8 @@ impl BotsPane {
         self.inline_a2ui_submissions.release();
         self.busy = false;
         self.committing_room_card_ids.clear();
+        self.triangulating_genui_block_ids.clear();
+        self.triangulating_room_card_ids.clear();
         self.optimistic_bot_models.clear();
         for paging in self
             .bot_paging_by_bot
@@ -9578,9 +9700,7 @@ impl Render for BotsPane {
         if let Some(viewer) = self.page_viewer.as_mut() {
             viewer.expire();
         }
-        if !self.composer_tools_open
-            || self.page_viewer.is_some()
-            || self.usage_display().is_none()
+        if !self.composer_tools_open || self.page_viewer.is_some() || self.usage_display().is_none()
         {
             crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
         }
@@ -11796,6 +11916,22 @@ impl BotsPane {
             genui_ctx.layout_probe = self.genui_layout_probe.clone();
 
             for block in &visible_genui {
+                let is_tri = self.triangulating_genui_block_ids.contains(&block.block_id);
+                genui_ctx.triangulating = is_tri;
+                genui_ctx.on_triangulate =
+                    if submit_enabled && !is_tri && self.on_triangulate_genui.is_some() {
+                        let tx_tri = self.inline_a2ui_tx.clone();
+                        let bot_id_owned = bot.bot_id.clone();
+                        Some(Arc::new(move |block_id: String| {
+                            let _ = tx_tri.try_send(BotInlineA2UiAction::TriangulateBotGenUi {
+                                bot_id: bot_id_owned.clone(),
+                                block_id,
+                            });
+                        })
+                            as crate::genui_view::GenUiTriangulateHandler)
+                    } else {
+                        None
+                    };
                 let block_el = render_genui_block(block, &genui_ctx);
                 col = col.child(div().w_full().flex_shrink_0().child(block_el));
             }
@@ -13076,7 +13212,36 @@ impl BotsPane {
                         palette,
                         on_select: Some(on_select),
                     };
-                    col = col.child(render_room_action_proposal_card(owner_card, &proposal_ctx));
+                    let tri_in_flight = self
+                        .triangulating_room_card_ids
+                        .contains(&owner_card.card_id);
+                    let on_tri = if can_interact_cards
+                        && !tri_in_flight
+                        && self.on_triangulate_room_card.is_some()
+                    {
+                        let tx_tri = self.inline_a2ui_tx.clone();
+                        let rid_tri = room.room_id.clone();
+                        let cid_tri = owner_card.card_id.clone();
+                        Some(Arc::new(move |room_id: String, card_id: String| {
+                            let _ = room_id;
+                            let _ = card_id;
+                            let _ = tx_tri.try_send(BotInlineA2UiAction::TriangulateRoomCard {
+                                room_id: rid_tri.clone(),
+                                card_id: cid_tri.clone(),
+                            });
+                        })
+                            as crate::genui_view::RoomActionProposalTriangulateHandler)
+                    } else {
+                        None
+                    };
+                    col = col.child(
+                        crate::genui_view::render_room_action_proposal_card_with_triangulate(
+                            owner_card,
+                            &proposal_ctx,
+                            on_tri,
+                            tri_in_flight,
+                        ),
+                    );
                 }
                 _ => {}
             }

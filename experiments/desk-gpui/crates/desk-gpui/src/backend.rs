@@ -587,6 +587,12 @@ pub enum BackendMsg {
     },
     BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
     BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
+    BotImportApprovalCreated {
+        intent_id: String,
+        preview_sha256: String,
+        policy_epoch: u64,
+        result: Result<desk_protocol::InstallApprovalRecord, String>,
+    },
     BotImportCommitted(Result<String, String>),
     ToggleDiffPane,
     OpenQaBrowser,
@@ -759,6 +765,16 @@ pub enum BackendMsg {
         result: Result<WorkflowRunStepsResponse, String>,
     },
     BotGenUiBlockChanged(String),
+    BotGenUiTriangulated {
+        bot_id: String,
+        block_id: String,
+        result: Result<desk_protocol::BotGenUiTriangulateResult, String>,
+    },
+    RoomCardTriangulated {
+        room_id: String,
+        card_id: String,
+        result: Result<desk_protocol::RoomCardTriangulateResult, String>,
+    },
     BotChatDelta {
         bot_id: String,
         conversation_id: Option<String>,
@@ -987,6 +1003,13 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<Box<AfCompositionListResponse>, String>,
     },
+    AfCompositionDetailLoaded {
+        connection: u64,
+        request: u64,
+        project_id: String,
+        composition_id: String,
+        result: Result<Box<desk_protocol::AfCompositionDetailResponse>, String>,
+    },
     AfCompositionChecked(Result<Box<AfCheckCompositionResponse>, String>),
     AfCompositionSaved {
         save: AfWorkflowSave,
@@ -1162,7 +1185,10 @@ impl BackendMsg {
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
+                | Self::BotImportApprovalCreated { .. }
                 | Self::BotImportCommitted(_)
+                | Self::BotGenUiTriangulated { .. }
+                | Self::RoomCardTriangulated { .. }
                 | Self::RoutineSaved(_)
                 | Self::WorkflowSaved(_)
                 | Self::BotScopeLoaded { .. }
@@ -1284,6 +1310,10 @@ impl BackendMsg {
                 ..
             }
             | Self::AfCompositionsLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::AfCompositionDetailLoaded {
                 connection: generation,
                 ..
             }
@@ -3040,6 +3070,28 @@ impl BackendController {
         });
     }
 
+    pub fn load_session_work_items(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_session_work_items(&session_id)
+                .await
+                .map(|resp| (resp.work_items, resp.seq))
+                .map_err(|e| format_work_item_error_ko(&e));
+            let _ = tx
+                .send(BackendMsg::WorkItemsUpdated {
+                    session_id,
+                    request_seq,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
     pub fn transition_work_item(
         &self,
         session_id: String,
@@ -4006,8 +4058,7 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         let active_connection = Arc::clone(&self.realtime_gen);
         self.runtime.spawn(async move {
-            if active_connection.load(Ordering::Acquire) != connection
-                || client.gate().is_revoked()
+            if active_connection.load(Ordering::Acquire) != connection || client.gate().is_revoked()
             {
                 let _ = tx
                     .send(BackendMsg::SwarmDecisionAnswered {
@@ -6111,6 +6162,36 @@ impl BackendController {
         });
     }
 
+    pub fn set_network_enabled(&self, enabled: bool) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::NetworkSettingsUpdated(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .set_network_enabled(enabled)
+                .await
+                .map(|status| desk_protocol::NetworkSettingsResponse {
+                    enabled: status.enabled,
+                    port: status.port,
+                    has_password: status.password_set,
+                    bind_host: None,
+                    mode: None,
+                    devices: status
+                        .devices
+                        .into_iter()
+                        .filter_map(|d| serde_json::to_value(d).ok())
+                        .collect(),
+                    tailscale: None,
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::NetworkSettingsUpdated(res)).await;
+        });
+    }
+
     pub fn update_network_settings(&self, req: NetworkPutRequest) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkSettingsUpdated(Err(
@@ -6354,6 +6435,153 @@ impl BackendController {
                 .await;
             let mapped = map_import_preview_response("붙여넣기", outcome);
             let _ = tx.send(BackendMsg::BotImportPreviewReady(mapped)).await;
+        });
+    }
+
+    pub fn create_pack_install_approval(
+        &self,
+        preview: InstallIntentPreview,
+        policy_epoch: u64,
+        capabilities: Option<desk_protocol::Capabilities>,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let intent_id = preview.intent_id.clone();
+        let preview_sha256 = preview.preview_sha256.clone();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotImportApprovalCreated {
+                intent_id,
+                preview_sha256,
+                policy_epoch,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        if !desk_protocol::is_capability_available(
+            capabilities.as_ref(),
+            desk_protocol::CapabilityId::BotsTemplates,
+        ) {
+            let _ = tx.try_send(BackendMsg::BotImportApprovalCreated {
+                intent_id,
+                preview_sha256,
+                policy_epoch,
+                result: Err("봇 설치 승인 기능을 사용할 수 없습니다.".to_string()),
+            });
+            return;
+        }
+        if let Err(err) = preview.validate_forced_t1() {
+            let _ = tx.try_send(BackendMsg::BotImportApprovalCreated {
+                intent_id,
+                preview_sha256,
+                policy_epoch,
+                result: Err(err.to_string()),
+            });
+            return;
+        }
+        self.runtime.spawn(async move {
+            let res = client
+                .create_pack_install_approval(&desk_protocol::CreateInstallApprovalRequest {
+                    intent_id: intent_id.clone(),
+                    payload_sha256: preview_sha256.clone(),
+                    policy_epoch: Some(policy_epoch),
+                })
+                .await
+                .map(|resp| resp.approval)
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::BotImportApprovalCreated {
+                    intent_id,
+                    preview_sha256,
+                    policy_epoch,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn approve_and_commit_pack_install(
+        &self,
+        preview: InstallIntentPreview,
+        files: Vec<ImportBundleFile>,
+        approval_id: String,
+        policy_epoch: u64,
+        capabilities: Option<desk_protocol::Capabilities>,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotImportCommitted(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        if !desk_protocol::is_capability_available(
+            capabilities.as_ref(),
+            desk_protocol::CapabilityId::BotsTemplates,
+        ) {
+            let _ = tx.try_send(BackendMsg::BotImportCommitted(Err(
+                "봇 설치 승인 기능을 사용할 수 없습니다.".to_string(),
+            )));
+            return;
+        }
+        if let Err(err) = preview.validate_forced_t1() {
+            let _ = tx.try_send(BackendMsg::BotImportCommitted(Err(err.to_string())));
+            return;
+        }
+        if files.is_empty() || approval_id.trim().is_empty() {
+            let _ = tx.try_send(BackendMsg::BotImportCommitted(Err(
+                "승인 식별자와 검증된 파일이 필요합니다.".to_string(),
+            )));
+            return;
+        }
+        let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
+        self.runtime.spawn(async move {
+            let approved = match client.approve_pack_install_approval(&approval_id).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::BotImportCommitted(Err(err.to_string())))
+                        .await;
+                    return;
+                }
+            };
+            if !approved.approved || approved.approval_id != approval_id {
+                let _ = tx
+                    .send(BackendMsg::BotImportCommitted(Err(
+                        "설치 승인 응답이 일치하지 않거나 승인되지 않았습니다.".to_string(),
+                    )))
+                    .await;
+                return;
+            }
+            match client
+                .commit_pack_install(&desk_protocol::CommitPackInstallRequest {
+                    intent_id: preview.intent_id.clone(),
+                    preview_sha256: preview.preview_sha256.clone(),
+                    approval_id,
+                    policy_epoch,
+                    files,
+                })
+                .await
+            {
+                Ok(committed) => {
+                    let bot_id = committed
+                        .bot_id
+                        .unwrap_or_else(|| preview.intent_id.clone());
+                    *active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+                    let _ = fetch_and_emit_bots(
+                        &client,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await;
+                    let _ = tx.send(BackendMsg::BotImportCommitted(Ok(bot_id))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::BotImportCommitted(Err(err.to_string())))
+                        .await;
+                }
+            }
         });
     }
 
@@ -7806,6 +8034,56 @@ impl BackendController {
         });
     }
 
+    pub fn triangulate_bot_genui(&self, bot_id: String, block_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotGenUiTriangulated {
+                bot_id,
+                block_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .triangulate_bot_genui(&bot_id, &block_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::BotGenUiTriangulated {
+                    bot_id,
+                    block_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn triangulate_room_card(&self, room_id: String, card_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::RoomCardTriangulated {
+                room_id,
+                card_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .triangulate_room_card(&room_id, &card_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::RoomCardTriangulated {
+                    room_id,
+                    card_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
     pub fn dry_run_bot_routine(&self, bot_id: String, routine_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::RoutineDryRunResult(Err(
@@ -7815,14 +8093,49 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = match client.dry_run_bot_routine(&bot_id, &routine_id).await {
-                Ok(val) => {
-                    let result_label = val
-                        .get("dryRun")
-                        .and_then(|d| d.get("result"))
-                        .and_then(|r| r.as_str())
-                        .unwrap_or("사전 점검 완료");
-                    Ok(format!("{routine_id}: {result_label}"))
+            let res = match client
+                .dry_run_bot_routine_preview(&bot_id, &routine_id)
+                .await
+            {
+                Ok(preview) => {
+                    let mut parts = Vec::new();
+                    let header = if preview.summary.trim().is_empty() {
+                        if preview.ok {
+                            "사전 점검 완료 (실제 실행 없음)"
+                        } else {
+                            "사전 점검 경고·오류 발견 (실제 실행 없음)"
+                        }
+                    } else {
+                        preview.summary.trim()
+                    };
+                    parts.push(format!("{routine_id}: {header}"));
+                    if !preview.state.trim().is_empty() {
+                        parts.push(format!("상태: {}", preview.state.trim()));
+                    }
+                    if let Some(label) = preview
+                        .dry_run
+                        .next_run_label
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        parts.push(format!("다음 실행: {label}"));
+                    }
+                    if !preview.dry_run.warnings.is_empty() {
+                        parts.push(format!("경고 {}건", preview.dry_run.warnings.len()));
+                    }
+                    if !preview.dry_run.errors.is_empty() {
+                        parts.push(format!("오류 {}건", preview.dry_run.errors.len()));
+                    }
+                    if preview.routine_remained_paused {
+                        parts.push("일시정지 유지됨".to_string());
+                    }
+                    if preview.external_writes_attempted > 0 {
+                        parts.push(format!(
+                            "외부 쓰기 시도 {}건",
+                            preview.external_writes_attempted
+                        ));
+                    }
+                    Ok(parts.join(" · "))
                 }
                 Err(err) => Err(format_automation_api_error_ko(&err)),
             };
@@ -8626,6 +8939,54 @@ impl BackendController {
                     connection,
                     request,
                     project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_af_composition_detail(
+        &self,
+        connection: u64,
+        request: u64,
+        project_id: String,
+        composition_id: String,
+    ) {
+        let slot = self.client_slot.lock().expect("client");
+        if self.connection_generation() != connection {
+            return;
+        }
+        let client = slot.clone();
+        drop(slot);
+        let Some(client) = client else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfCompositionDetailLoaded {
+                connection,
+                request,
+                project_id,
+                composition_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_af_composition(&project_id, &composition_id)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|detail| {
+                    if detail.project == project_id && detail.item.id == composition_id {
+                        Ok(Box::new(detail))
+                    } else {
+                        Err("Unexpected composition detail target".to_string())
+                    }
+                });
+            let _ = tx
+                .send(BackendMsg::AfCompositionDetailLoaded {
+                    connection,
+                    request,
+                    project_id,
+                    composition_id,
                     result: res,
                 })
                 .await;
@@ -18578,8 +18939,9 @@ Idle: 2
             }
         }))
         .expect("canonical af inbox item");
-        let decision = desk_protocol::orchestration::swarm_batches::SwarmDecision::from_inbox(&item)
-            .expect("swarm decision");
+        let decision =
+            desk_protocol::orchestration::swarm_batches::SwarmDecision::from_inbox(&item)
+                .expect("swarm decision");
 
         backend.answer_swarm_decision(
             conn_gen,

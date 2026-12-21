@@ -8,8 +8,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    AutomationRecord, AutomationRunRecord, CreateAutomationRequest, DeskClient,
-    ProjectAutomationSettings, RunAutomationOutcome, UpdateAutomationRequest,
+    AutomationRecord, AutomationRunRecord, Capabilities, CapabilityId, CreateAutomationRequest,
+    DeskClient, ProjectAutomationSettings, RunAutomationOutcome, UpdateAutomationRequest,
+    is_capability_available,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -139,6 +140,47 @@ enum AutoField {
     ImportJson,
 }
 
+fn parse_run_automation_value(val: Value) -> Result<RunAutomationOutcome, String> {
+    if let Ok(outcome) = serde_json::from_value::<RunAutomationOutcome>(val.clone()) {
+        return Ok(outcome);
+    }
+    let run = serde_json::from_value::<AutomationRunRecord>(val)
+        .map_err(|err| format!("실행 응답 해석 실패: {err}"))?;
+    let session_id = run.session_id.clone();
+    Ok(RunAutomationOutcome::Started { run, session_id })
+}
+
+fn is_not_found_error(err: &desk_protocol::DeskError) -> bool {
+    matches!(
+        err,
+        desk_protocol::DeskError::HttpStatus { status: 404, .. }
+    )
+}
+
+fn format_upcoming_entry_label(item: &Value) -> (String, String, bool) {
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| item.get("automationId").and_then(Value::as_str))
+        .unwrap_or("자동화")
+        .to_string();
+    let at = item
+        .get("at")
+        .and_then(Value::as_str)
+        .unwrap_or("예정 시각 미상")
+        .to_string();
+    let skipped = item
+        .get("skipped")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (name, at, skipped)
+}
+
+fn upcoming_allowed(caps: Option<&Capabilities>) -> bool {
+    is_capability_available(caps, CapabilityId::AutomationsUpcoming)
+}
+
 fn set_composer(buf: &mut ComposerBuffer, value: &str) {
     *buf = ComposerBuffer::new();
     if !value.is_empty() {
@@ -259,11 +301,16 @@ pub struct AutomationsPane {
     run_filter: RunStatusFilter,
     automations: Vec<AutomationRecord>,
     runs: Vec<AutomationRunRecord>,
+    upcoming: Vec<Value>,
+    upcoming_error: Option<String>,
+    capabilities: Option<Capabilities>,
     project_settings: Option<ProjectAutomationSettings>,
     export_json: String,
     loading: bool,
     busy: bool,
+    edit_loading: bool,
     request_gen: u64,
+    edit_request_gen: u64,
     error_message: Option<String>,
     status_message: Option<String>,
     editor_open: bool,
@@ -305,11 +352,16 @@ impl AutomationsPane {
             run_filter: RunStatusFilter::All,
             automations: Vec::new(),
             runs: Vec::new(),
+            upcoming: Vec::new(),
+            upcoming_error: None,
+            capabilities: None,
             project_settings: None,
             export_json: String::new(),
             loading: false,
             busy: false,
+            edit_loading: false,
             request_gen: 0,
+            edit_request_gen: 0,
             error_message: None,
             status_message: None,
             editor_open: false,
@@ -339,6 +391,23 @@ impl AutomationsPane {
         if self.theme_mode != mode {
             self.theme_mode = mode;
             cx.notify();
+        }
+    }
+
+    pub fn set_capabilities(&mut self, caps: Option<Capabilities>, cx: &mut Context<Self>) {
+        let was_allowed = upcoming_allowed(self.capabilities.as_ref());
+        let next_allowed = upcoming_allowed(caps.as_ref());
+        self.capabilities = caps;
+        if !next_allowed {
+            self.upcoming.clear();
+            self.upcoming_error = None;
+        }
+        if was_allowed != next_allowed {
+            if next_allowed && self.client.is_some() {
+                self.reload(cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -396,22 +465,32 @@ impl AutomationsPane {
             return;
         };
         let project_id = self.active_project_id.clone();
+        let fetch_upcoming = upcoming_allowed(self.capabilities.as_ref());
         self.request_gen = self.request_gen.wrapping_add(1);
         let req_gen = self.request_gen;
         self.loading = true;
         self.error_message = None;
+        if !fetch_upcoming {
+            self.upcoming.clear();
+            self.upcoming_error = None;
+        }
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let autos = client.list_all_automations(None).await;
             let runs = client.list_automation_runs(100).await;
+            let upcoming = if fetch_upcoming {
+                Some(client.list_upcoming_automations().await)
+            } else {
+                None
+            };
             let settings = match project_id.as_deref() {
                 Some(pid) => Some(client.get_project_automation_settings(pid).await),
                 None => None,
             };
-            let _ = tx.send((autos, runs, settings)).await;
+            let _ = tx.send((autos, runs, upcoming, settings)).await;
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((autos, runs, settings)) = rx.recv().await {
+            if let Ok((autos, runs, upcoming, settings)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
                     if pane.request_gen != req_gen {
                         return;
@@ -424,6 +503,7 @@ impl AutomationsPane {
                             {
                                 pane.editor_open = false;
                                 pane.editing_id = None;
+                                pane.edit_loading = false;
                             }
                             pane.automations = list;
                         }
@@ -431,6 +511,27 @@ impl AutomationsPane {
                     }
                     if let Ok(run_list) = runs {
                         pane.runs = run_list;
+                    }
+                    if upcoming_allowed(pane.capabilities.as_ref()) {
+                        match upcoming {
+                            Some(Ok(Value::Array(items))) => {
+                                pane.upcoming = items;
+                                pane.upcoming_error = None;
+                            }
+                            Some(Ok(_)) => {
+                                pane.upcoming.clear();
+                                pane.upcoming_error =
+                                    Some("예정 실행 응답 형식이 올바르지 않습니다.".to_string());
+                            }
+                            Some(Err(err)) => {
+                                pane.upcoming.clear();
+                                pane.upcoming_error = Some(err.to_string());
+                            }
+                            None => {}
+                        }
+                    } else {
+                        pane.upcoming.clear();
+                        pane.upcoming_error = None;
                     }
                     match settings {
                         Some(Ok(ps)) => pane.project_settings = Some(ps),
@@ -495,9 +596,7 @@ impl AutomationsPane {
         cx.notify();
     }
 
-    fn open_edit_editor(&mut self, auto: &AutomationRecord, cx: &mut Context<Self>) {
-        self.editor_open = true;
-        self.editing_id = Some(auto.id.clone());
+    fn apply_automation_to_editor(&mut self, auto: &AutomationRecord) {
         self.draft_enabled = auto.enabled;
         let trig_type = auto
             .trigger
@@ -528,7 +627,57 @@ impl AutomationsPane {
             .and_then(Value::as_str)
             .unwrap_or("");
         set_composer(&mut self.prompt_composer, prompt_str);
+    }
+
+    fn open_edit_editor(&mut self, auto: &AutomationRecord, cx: &mut Context<Self>) {
+        let target_id = auto.id.clone();
+        self.editor_open = true;
+        self.editing_id = Some(target_id.clone());
+        self.apply_automation_to_editor(auto);
         self.error_message = None;
+        self.edit_request_gen = self.edit_request_gen.wrapping_add(1);
+        let edit_gen = self.edit_request_gen;
+        if let Some(client) = self.client.clone() {
+            self.edit_loading = true;
+            let (tx, rx) = async_channel::bounded(1);
+            self.runtime.spawn(async move {
+                let res = client
+                    .get_automation(&target_id)
+                    .await
+                    .map_err(|err| (is_not_found_error(&err), err.to_string()));
+                let _ = tx.send(res).await;
+            });
+            let expected_id = auto.id.clone();
+            cx.spawn(async move |this, cx| {
+                if let Ok(res) = rx.recv().await {
+                    let _ = this.update(cx, |pane, cx| {
+                        if pane.edit_request_gen != edit_gen
+                            || pane.editing_id.as_deref() != Some(expected_id.as_str())
+                        {
+                            return;
+                        }
+                        pane.edit_loading = false;
+                        match res {
+                            Ok(fresh) => {
+                                pane.apply_automation_to_editor(&fresh);
+                            }
+                            Err((true, _)) => {
+                                pane.editor_open = false;
+                                pane.editing_id = None;
+                                pane.error_message =
+                                    Some("자동화가 삭제되어 목록을 새로 고쳤습니다.".to_string());
+                                pane.reload(cx);
+                            }
+                            Err((false, err)) => {
+                                pane.error_message = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -668,10 +817,16 @@ impl AutomationsPane {
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let res = client
-                .trigger_automation_run(&id, pid.as_deref())
-                .await
-                .map_err(|e| e.to_string());
+            let res = match pid.as_deref() {
+                Some(project_id) => client
+                    .trigger_automation_run(&id, Some(project_id))
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => match client.run_automation(&id).await {
+                    Ok(val) => parse_run_automation_value(val),
+                    Err(e) => Err(e.to_string()),
+                },
+            };
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -1826,6 +1981,87 @@ impl AutomationsPane {
             .gap(px(space::S2_5U))
             .child(self.probe_children("auto-run-filters", filter_row));
 
+        if upcoming_allowed(self.capabilities.as_ref()) {
+            let mut upcoming_box = div()
+                .id("auto-upcoming-section")
+                .w_full()
+                .p(px(space::S3U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(format!("예정된 실행 ({})", self.upcoming.len())),
+                );
+            if let Some(ref err) = self.upcoming_error {
+                upcoming_box = upcoming_box.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.needs))
+                        .child(err.clone()),
+                );
+            } else if self.upcoming.is_empty() {
+                upcoming_box = upcoming_box.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("예정된 자동화 실행이 없습니다."),
+                );
+            } else {
+                for (ux, item) in self.upcoming.iter().enumerate() {
+                    let (name, at, skipped) = format_upcoming_entry_label(item);
+                    upcoming_box = upcoming_box.child(
+                        div()
+                            .id(("auto-upcoming-row", ux))
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(at),
+                                    )
+                                    .when(skipped, |d| {
+                                        d.child(status_pill(
+                                            palette,
+                                            "•",
+                                            "건너뜀 예정",
+                                            StatusTone::Idle,
+                                        ))
+                                    }),
+                            ),
+                    );
+                }
+            }
+            col = col.child(upcoming_box);
+        }
+
         let visible: Vec<&AutomationRunRecord> = self
             .runs
             .iter()
@@ -2529,5 +2765,59 @@ mod tests {
         assert!(RunStatusFilter::Failed.matches("cancelled"));
         assert!(RunStatusFilter::Running.matches("running"));
         assert_eq!(run_status_badge("queued").0, "대기 중");
+    }
+
+    #[test]
+    fn upcoming_capability_gate_fails_closed() {
+        let mut caps = Capabilities {
+            schema: 1,
+            items: std::collections::BTreeMap::new(),
+        };
+        assert!(!upcoming_allowed(None));
+        assert!(!upcoming_allowed(Some(&caps)));
+        caps.items.insert(
+            "automations.upcoming".to_string(),
+            desk_protocol::CapabilityState::Unavailable {
+                reason: desk_protocol::CapabilityUnavailableReason::NotBuilt,
+            },
+        );
+        assert!(!upcoming_allowed(Some(&caps)));
+        caps.items.insert(
+            "automations.upcoming".to_string(),
+            desk_protocol::CapabilityState::Available,
+        );
+        assert!(upcoming_allowed(Some(&caps)));
+    }
+
+    #[test]
+    fn parse_run_automation_value_handles_outcomes_and_bare_runs() {
+        let started = json!({
+            "status": "started",
+            "sessionId": "s-1",
+            "run": { "id": "r-1", "automationId": "a-1", "status": "running" }
+        });
+        assert!(matches!(
+            parse_run_automation_value(started).unwrap(),
+            RunAutomationOutcome::Started { .. }
+        ));
+        let conflict = json!({ "status": "conflict", "existing": [] });
+        assert!(matches!(
+            parse_run_automation_value(conflict).unwrap(),
+            RunAutomationOutcome::Conflict { .. }
+        ));
+        let bare = json!({ "id": "r-2", "automationId": "a-1", "status": "running" });
+        assert!(matches!(
+            parse_run_automation_value(bare).unwrap(),
+            RunAutomationOutcome::Started { .. }
+        ));
+        assert!(parse_run_automation_value(json!("invalid")).is_err());
+        let (name, at, skipped) = format_upcoming_entry_label(&json!({
+            "name": "Morning Sync",
+            "at": "2026-12-22T09:00:00Z",
+            "skipped": true
+        }));
+        assert_eq!(name, "Morning Sync");
+        assert_eq!(at, "2026-12-22T09:00:00Z");
+        assert!(skipped);
     }
 }
