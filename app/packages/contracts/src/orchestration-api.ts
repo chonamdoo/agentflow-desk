@@ -202,28 +202,68 @@ export const ArchiveSessionRequest = z.object({
 });
 export type ArchiveSessionRequest = z.infer<typeof ArchiveSessionRequest>;
 
-/**
- * What worktree cleanup did: `removed` (`message` notes discarded uncommitted changes, or what
- * was deleted with a container); `kept_changes` (uncommitted changes, not forced; for a session
- * in a container also unpushed commits or stashes, #337); `none` (no worktree, or already
- * removed); `failed` (runner unavailable, a file in use, a container that couldn't be checked;
- * `message` says why).
- */
+export const WorktreeOrigin = z.enum(["desk_created", "external", "unknown"]);
+export type WorktreeOrigin = z.infer<typeof WorktreeOrigin>;
+
+export const WorktreePreservationReason = z.enum([
+  "external_origin",
+  "unknown_origin",
+  "unapproved_repository",
+  "identity_unavailable",
+  "identity_mismatch",
+  "active_session",
+  "open_terminal",
+  "dirty_files",
+  "ignored_files",
+  "git_locked",
+  "cleanup_busy",
+  "open_handles",
+  "unsafe_worktree",
+  "missing",
+  "inspection_failed",
+  "session_unarchived",
+  "path_changed",
+  "already_removed",
+]);
+export type WorktreePreservationReason = z.infer<typeof WorktreePreservationReason>;
+
 export const WorktreeCleanupOutcome = z.object({
-  status: z.enum(["removed", "kept_changes", "none", "failed"]),
+  status: z.enum(["removed", "kept_changes", "skipped_external", "none", "failed"]),
+  reason: WorktreePreservationReason.nullish(),
   message: z.string().nullable(),
-  /**
-   * For a session in a container: what exists only in its clone, as checked before archive
-   * kept or deleted the container (`kept_changes`, or `removed` when forced). Absent when it
-   * wasn't checked.
-   */
   unpushed: UnpushedWork.nullish(),
 });
 export type WorktreeCleanupOutcome = z.infer<typeof WorktreeCleanupOutcome>;
 
-/** `POST /api/sessions/:id/archive` response. */
 export const ArchiveSessionResponse = z.object({
   session: Session,
   worktree: WorktreeCleanupOutcome,
+  seq: z.number().int().optional(),
 });
 export type ArchiveSessionResponse = z.infer<typeof ArchiveSessionResponse>;
+
+export const WorktreeRemovalTarget = z.object({
+  sessionId: Id,
+  projectId: Id,
+  worktreePath: z.string().min(1),
+  origin: WorktreeOrigin,
+  expectedFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export type WorktreeRemovalTarget = z.infer<typeof WorktreeRemovalTarget>;
+
+export const RemoveSessionWorktreeRequest = WorktreeRemovalTarget.omit({ origin: true })
+  .extend({
+    confirm: z.literal(true),
+  })
+  .strict();
+export type RemoveSessionWorktreeRequest = z.infer<typeof RemoveSessionWorktreeRequest>;
+
+export const RemoveSessionWorktreeResponse = z.object({
+  session: Session,
+  worktree: z.object({
+    status: z.literal("removed"),
+    reason: z.null(),
+    message: z.string().nullable(),
+  }),
+});
+export type RemoveSessionWorktreeResponse = z.infer<typeof RemoveSessionWorktreeResponse>;

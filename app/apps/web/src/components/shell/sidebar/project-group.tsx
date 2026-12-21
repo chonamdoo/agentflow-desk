@@ -26,11 +26,12 @@ import {
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { t, useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { cn } from "@/lib/utils";
+import { describeWorktreePreservationReason } from "@/lib/worktree-preservation";
 import { useLayoutStore } from "@/stores/layout";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
 import { rowActive, rowBase, useIsActive } from "./nav-row";
@@ -356,14 +357,33 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
           }
           return;
         }
-        await client.archiveSession(sessionId, { force: false });
-        const archivedAt = new Date().toISOString();
+        const archived = await client.archiveSession(sessionId, { force: false });
+        const archivedAt = archived?.session?.archivedAt ?? new Date().toISOString();
         queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-          s ? withArchivedSession(s, sessionId, { archivedAt }) : s,
+          s
+            ? withArchivedSession(
+                s,
+                sessionId,
+                archived?.session ? { ...archived.session, archivedAt } : { archivedAt },
+              )
+            : s,
         );
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         setConfirming(false);
-        toast.success("대화가 삭제되었습니다");
+        if (
+          archived?.worktree?.status === "skipped_external" ||
+          (archived?.worktree?.status === "kept_changes" && !archived.worktree.unpushed)
+        ) {
+          toast.success("대화가 삭제되었습니다", {
+            description: describeWorktreePreservationReason(
+              archived.worktree.status,
+              archived.worktree.reason,
+              t,
+            ),
+          });
+        } else {
+          toast.success("대화가 삭제되었습니다");
+        }
         if (active) {
           void navigate({ to: "/projects/$projectId", params: { projectId } });
         }

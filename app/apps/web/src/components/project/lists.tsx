@@ -1,29 +1,45 @@
 import type { Session } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { ArchiveRestore, Loader2 } from "lucide-react";
+import { ArchiveRestore, FolderX, Loader2 } from "lucide-react";
 import { IssueBadge, PrBadge, ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useArchivedSessions } from "@/lib/archived-sessions";
 import { ageShort, statusLabel } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSessionActions } from "@/lib/session-actions";
 
 const startedBy = { user: "You", orchestrator: "Orchestrator", pm: "PM", automation: "Automation" };
 
-/** Unarchive from the list; sits above the row's stretched link. */
-function UnarchiveButton({ session }: { session: Session }) {
+function ArchivedSessionRowActions({ session }: { session: Session }) {
   const actions = useSessionActions(session);
+  const { t } = useI18n();
+  const canReviewWorktreeRemoval =
+    Boolean(session.worktreePath) && !session.worktreeRemovedAt && !session.id.startsWith("af:");
+
   return (
-    <Button
-      size="xs"
-      variant="outline"
-      className="relative z-10"
-      onClick={actions.unarchive}
-      aria-label={`Unarchive ${session.title ?? session.purpose}`}
-    >
-      <ArchiveRestore /> Unarchive
-    </Button>
+    <span className="relative z-10 flex items-center gap-1.5">
+      {canReviewWorktreeRemoval && (
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={actions.reviewWorktreeRemoval}
+          data-testid={`review-worktree-removal-${session.id}`}
+          aria-label={`${t("worktree.removal.review")} ${session.title ?? session.purpose}`}
+        >
+          <FolderX /> {t("worktree.removal.review")}
+        </Button>
+      )}
+      <Button
+        size="xs"
+        variant="outline"
+        onClick={actions.unarchive}
+        aria-label={`Unarchive ${session.title ?? session.purpose}`}
+      >
+        <ArchiveRestore /> Unarchive
+      </Button>
+    </span>
   );
 }
 
@@ -108,7 +124,7 @@ export function SessionsList({ sessions }: { sessions: Session[] }) {
             {s.archivedAt && (s.role === "orchestrator" || s.role === "pm") ? (
               <span className="text-right text-2xs text-[var(--fg4)]">Read-only</span>
             ) : s.archivedAt ? (
-              <UnarchiveButton session={s} />
+              <ArchivedSessionRowActions session={s} />
             ) : (
               <span className="w-11 text-right font-mono text-2xs text-[var(--fg4)] tabular-nums">
                 {ageShort(s.updatedAt)}

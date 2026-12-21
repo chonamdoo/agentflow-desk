@@ -21,6 +21,8 @@ import {
   useSessionActions,
 } from "@/lib/session-actions";
 import { activeSessions, sessionCounts } from "@/lib/session-filter";
+import { useLocaleStore } from "@/stores/locale";
+import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
 
 const toast = vi.hoisted(() =>
@@ -139,28 +141,130 @@ describe("useSessionActions", () => {
     await waitFor(() => expect(unarchive).toHaveBeenCalledWith("s-deps"));
   });
 
-  it("offers Remove anyway and Undo when the worktree had changes", async () => {
+  it("offers Review worktree removal and Undo when the worktree had changes without force archive", async () => {
+    useLocaleStore.getState().setLanguage("en");
+    useUiStore.getState().setWorktreeRemovalSessionId(null);
     toast.mockClear();
     const client = createMockClient();
     const kept: ArchiveSessionResponse = {
       session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
-      worktree: { status: "kept_changes", message: null },
+      worktree: { status: "kept_changes", reason: "dirty_files", message: null },
     };
-    const archive = vi
-      .spyOn(client, "archiveSession")
-      .mockResolvedValueOnce(kept)
-      .mockResolvedValueOnce({ ...kept, worktree: { status: "removed", message: null } });
+    const archive = vi.spyOn(client, "archiveSession").mockResolvedValueOnce(kept);
     const unarchive = vi.spyOn(client, "unarchiveSession");
     const { actions } = await actionsFor(session("s-deps"), client);
     actions.archive();
     await waitFor(() => expect(toast).toHaveBeenCalled());
     const [, options] = toast.mock.calls[0] ?? [];
-    expect(options.action.label).toBe("Remove anyway");
+    expect(options.action.label).toBe("Review worktree removal");
     expect(options.cancel.label).toBe("Undo");
     options.action.onClick();
-    await waitFor(() => expect(archive).toHaveBeenLastCalledWith("s-deps", { force: true }));
+    expect(useUiStore.getState().worktreeRemovalSessionId).toBe("s-deps");
+    expect(archive).toHaveBeenCalledTimes(1);
+    expect(archive).toHaveBeenCalledWith("s-deps", { force: false });
     options.cancel.onClick();
     await waitFor(() => expect(unarchive).toHaveBeenCalledWith("s-deps"));
+    useUiStore.getState().setWorktreeRemovalSessionId(null);
+  });
+
+  it("announces skipped_external with preservation reason and never offers delete for unapproved repositories", () => {
+    useLocaleStore.getState().setLanguage("en");
+    toast.mockClear();
+    const actions = {
+      undo: vi.fn(),
+      retry: vi.fn(),
+      requestRemoval: vi.fn(),
+      forceContainer: vi.fn(),
+      push: vi.fn(),
+    };
+    announceArchive(
+      {
+        session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
+        worktree: {
+          status: "skipped_external",
+          reason: "external_origin",
+          message: "External folder kept",
+        },
+      },
+      actions,
+    );
+    const [extTitle, extOptions] = toast.mock.calls[0] ?? [];
+    expect(extTitle).toBe("The externally registered folder was kept.");
+    expect(extOptions.action.label).toBe("Review worktree removal");
+    extOptions.action.onClick();
+    expect(actions.requestRemoval).toHaveBeenCalledTimes(1);
+    expect(actions.forceContainer).not.toHaveBeenCalled();
+
+    toast.mockClear();
+    announceArchive(
+      {
+        session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
+        worktree: {
+          status: "skipped_external",
+          reason: "unknown_origin",
+          message: null,
+        },
+      },
+      actions,
+    );
+    const [unkTitle, unkOptions] = toast.mock.calls[0] ?? [];
+    expect(unkTitle).toBe("The folder was kept because its origin is unknown.");
+    expect(unkOptions.action.label).toBe("Review worktree removal");
+
+    toast.mockClear();
+    announceArchive(
+      {
+        session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
+        worktree: {
+          status: "skipped_external",
+          reason: "unapproved_repository",
+          message: null,
+        },
+      },
+      actions,
+    );
+    const [safeTitle, safeOptions] = toast.mock.calls[0] ?? [];
+    expect(safeTitle).toBe("The worktree folder was kept for safety.");
+    expect(safeOptions.action.label).toBe("Undo");
+    expect(safeOptions.cancel).toBeUndefined();
+
+    toast.mockClear();
+    announceArchive(
+      {
+        session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
+        worktree: {
+          status: "kept_changes",
+          reason: "open_terminal",
+          message: null,
+        },
+      },
+      actions,
+    );
+    const [termTitle, termOptions] = toast.mock.calls[0] ?? [];
+    expect(termTitle).toBe("Close the open terminal and review again.");
+    expect(termOptions.action.label).toBe("Review worktree removal");
+
+    for (const nonRemovableReason of [
+      "unsafe_worktree",
+      "session_unarchived",
+      "already_removed",
+    ] as const) {
+      toast.mockClear();
+      announceArchive(
+        {
+          session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
+          worktree: {
+            status: "kept_changes",
+            reason: nonRemovableReason,
+            message: null,
+          },
+        },
+        actions,
+      );
+      const [, opts] = toast.mock.calls[0] ?? [];
+      expect(opts.action.label).toBe("Undo");
+      expect(opts.cancel).toBeUndefined();
+    }
   });
 
   it("offers Push the branch first and Delete anyway for a container kept for unpushed commits", async () => {
@@ -204,7 +308,13 @@ describe("useSessionActions", () => {
 
   it("offers Delete anyway and Undo when pushing the branch wouldn't save the work", () => {
     toast.warning.mockClear();
-    const actions = { undo: vi.fn(), retry: vi.fn(), force: vi.fn(), push: vi.fn() };
+    const actions = {
+      undo: vi.fn(),
+      retry: vi.fn(),
+      requestRemoval: vi.fn(),
+      forceContainer: vi.fn(),
+      push: vi.fn(),
+    };
     announceArchive(
       {
         session: { ...session("s-deps"), archivedAt: new Date().toISOString() },
@@ -427,6 +537,7 @@ describe("session row menu", () => {
     archived: false,
     archive: vi.fn(),
     unarchive: vi.fn(),
+    reviewWorktreeRemoval: vi.fn(),
     canFork: false,
     forkBlocked: null,
     fork: vi.fn(),
@@ -550,5 +661,10 @@ describe("archived sessions", () => {
     expect(buttons).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: /^Unarchive Dependency updates/ }));
     await waitFor(() => expect(unarchive).toHaveBeenCalledWith("s-deps"));
+
+    const reviewBtn = screen.getByTestId("review-worktree-removal-s-deps");
+    fireEvent.click(reviewBtn);
+    expect(useUiStore.getState().worktreeRemovalSessionId).toBe("s-deps");
+    useUiStore.getState().setWorktreeRemovalSessionId(null);
   });
 });

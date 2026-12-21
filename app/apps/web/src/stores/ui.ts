@@ -21,8 +21,8 @@ interface UiState {
   paletteReturnFocus: HTMLElement | null;
   /** The open handoff dialog, or null. */
   handoff: HandoffTarget | null;
-  /** The open review dialog, or null. */
   review: ReviewTarget | null;
+  worktreeRemovalSessionId: string | null;
   addProjectOpen: boolean;
   shortcutsOpen: boolean;
   /** The sidebar drawer on phones and tablets. */
@@ -35,8 +35,8 @@ interface UiState {
   clearPaletteReturnFocus: () => void;
   /** Open the handoff dialog for a session, optionally with a provider chosen; null closes it. */
   setHandoff: (target: HandoffTarget | null) => void;
-  /** Open the review dialog for a session, optionally with a provider chosen; null closes it. */
   setReview: (target: ReviewTarget | null) => void;
+  setWorktreeRemovalSessionId: (sessionId: string | null) => void;
   setAddProjectOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setNavOpen: (open: boolean) => void;
@@ -76,6 +76,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   paletteReturnFocus: null,
   handoff: null,
   review: null,
+  worktreeRemovalSessionId: null,
   addProjectOpen: false,
   shortcutsOpen: false,
   navOpen: false,
@@ -98,6 +99,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   },
   setHandoff: (handoff) => set({ handoff }),
   setReview: (review) => set({ review }),
+  setWorktreeRemovalSessionId: (worktreeRemovalSessionId) => set({ worktreeRemovalSessionId }),
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setNavOpen: (navOpen) => set({ navOpen }),

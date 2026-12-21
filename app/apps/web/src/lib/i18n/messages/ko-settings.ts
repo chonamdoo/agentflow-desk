@@ -124,10 +124,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.killSwitchOffHelp": "모든 프로젝트의 자동 작업 정지를 요청해요.",
   "settings.general.worktreesTitle": "워크트리",
   "settings.general.worktreesDesc":
-    "세션을 보관하면 커밋되지 않은 변경 사항이 없는 한 워크트리가 삭제됩니다. 브랜치와 체크포인트는 유지되며, 세션에 다시 메시지를 보내면 워크트리가 재생성됩니다.",
-  "settings.general.worktreesCleanup": "비활성 워크트리 자동 정리",
+    "세션을 보관하면 앱이 만든 안전한 워크트리만 자동으로 정리합니다. 외부에서 등록했거나 생성 출처를 확인할 수 없는 폴더는 보존합니다.",
+  "settings.general.worktreesCleanup": "보관된 비활성 워크트리 자동 정리",
   "settings.general.worktreesCleanupHelp":
-    "열린 PR이 있는 세션과 커밋되지 않은 변경 사항이 있는 워크트리는 건너뜁니다.",
+    "열린 PR, 실행 중인 작업, 열린 터미널, 변경 파일, Git이 무시하는 파일 또는 잠금이 있으면 건너뜁니다. 브랜치와 실행 기록은 유지됩니다.",
   "settings.general.inactiveFor": "비활성 기준 기간",
   "settings.general.inactiveForHelp": "정리 전 활동이 없는 일수입니다.",
   "settings.general.daysBeforeCleanup": "정리 전 일수",

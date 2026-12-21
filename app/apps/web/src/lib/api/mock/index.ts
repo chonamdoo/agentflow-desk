@@ -576,6 +576,55 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       if (!session) throw new Error("Session not found");
       return session;
     },
+    async getSessionWorktreeRemoval(sessionId) {
+      const session = world.snapshot.sessions.find((s) => s.id === sessionId);
+      if (!session) {
+        throw new ApiRequestError(404, "session_not_found", "Session not found");
+      }
+      if (!session.archivedAt) {
+        throw new ApiRequestError(409, "session_not_archived", "Session is not archived");
+      }
+      if (session.worktreeRemovedAt) {
+        throw new ApiRequestError(409, "worktree_removed", "Worktree already removed");
+      }
+      if (!session.worktreePath || !session.projectId) {
+        throw new ApiRequestError(404, "worktree_missing", "Worktree directory is missing");
+      }
+      return {
+        sessionId: session.id,
+        projectId: session.projectId,
+        worktreePath: session.worktreePath,
+        origin: "external",
+        expectedFingerprint: "a".repeat(64),
+      };
+    },
+    async removeSessionWorktree(sessionId, request) {
+      const session = world.snapshot.sessions.find((s) => s.id === sessionId);
+      if (!session) {
+        throw new ApiRequestError(404, "session_not_found", "Session not found");
+      }
+      if (!session.archivedAt) {
+        throw new ApiRequestError(409, "session_not_archived", "Session is not archived");
+      }
+      if (session.worktreeRemovedAt) {
+        throw new ApiRequestError(409, "worktree_removed", "Worktree already removed");
+      }
+      if (
+        request.sessionId !== session.id ||
+        request.projectId !== session.projectId ||
+        request.worktreePath !== session.worktreePath ||
+        !request.confirm
+      ) {
+        throw new ApiRequestError(409, "worktree_binding_mismatch", "Worktree binding mismatch");
+      }
+      const now = new Date().toISOString();
+      world.updateSession(sessionId, { worktreeRemovedAt: now });
+      const updated = world.snapshot.sessions.find((s) => s.id === sessionId) ?? session;
+      return {
+        session: updated,
+        worktree: { status: "removed", reason: null, message: null },
+      };
+    },
 
     async resolveInbox(itemId, resolution) {
       if (itemId.startsWith("af:")) {
