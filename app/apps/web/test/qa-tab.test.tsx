@@ -1,10 +1,22 @@
-import type { AfPr, AfRun, QaAttempt, QaJobResult, QaRequest, QaVerdict } from "@codeden/contracts";
+import type {
+  AfPr,
+  AfRun,
+  QaAttempt,
+  QaJobResult,
+  QaNodeListResponse,
+  QaRequest,
+  QaVerdict,
+} from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfRunPanel } from "@/components/af/af-run-panel";
 import {
   canMutateQaSession,
   evaluateQaOverallVerdict,
+  matchingQaNodes,
+  type QaNode,
+  resolveCancelNotice,
   resolveRunPrCommit,
   selectPlatformAttempt,
 } from "@/components/qa/qa-helpers";
@@ -13,6 +25,7 @@ import type { CodeDenClient } from "@/lib/api/client";
 import type { Fetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { httpQaApi } from "@/lib/api/qa-api";
+import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage";
 import { renderWithClient } from "./utils";
 
 const SHA_A = "a".repeat(64);
@@ -95,15 +108,35 @@ function makePr(overrides: Partial<AfPr> = {}): AfPr {
   };
 }
 
+function makeQaNode(overrides: Partial<QaNode> = {}): QaNode {
+  return {
+    nodeId: "mac-qa-1",
+    label: "QA Mac",
+    platforms: ["android", "ios"],
+    projectIds: ["proj-1"],
+    online: true,
+    ...overrides,
+  };
+}
+
+function makeNodeListResponse(nodes: QaNode[]): QaNodeListResponse {
+  return {
+    nodes,
+    anyOnline: nodes.some((node) => node.online),
+  };
+}
+
 function makeClientWithQa(
   requests: QaRequest[],
   overrides: Partial<CodeDenClient["qa"]> = {},
+  nodes: QaNode[] = [],
 ): CodeDenClient {
   const base = createMockClient();
   let current = structuredClone(requests);
   return {
     ...base,
     qa: {
+      listNodes: vi.fn(async () => structuredClone(makeNodeListResponse(nodes))),
       listRequests: vi.fn(async () => ({ requests: structuredClone(current) })),
       getRequest: vi.fn(async (id: string) => {
         const found = current.find((r) => r.requestId === id);
@@ -199,6 +232,30 @@ function makeClientWithQa(
       ...overrides,
     },
   };
+}
+
+function ProjectSwitcherHarness() {
+  const [currentProjectId, setCurrentProjectId] = useState("proj-1");
+  return (
+    <div>
+      <button
+        type="button"
+        data-testid="switch-project-btn"
+        onClick={() => setCurrentProjectId("proj-2")}
+      >
+        switch
+      </button>
+      <button type="button" data-testid="clear-project-btn" onClick={() => setCurrentProjectId("")}>
+        clear
+      </button>
+      <TaskQaTab
+        projectId={currentProjectId}
+        afRun="run-91c4"
+        prs={[makePr()]}
+        sessionScope="local_owner"
+      />
+    </div>
+  );
 }
 
 afterEach(() => {
@@ -348,18 +405,17 @@ describe("TaskQaTab UI", () => {
     });
     const unknownClient = makeClientWithQa([unknownReq]);
     renderWithClient(
-      <TaskQaTab
-        projectId="proj-1"
-        afRun="run-91c4"
-        prs={[makePr()]}
-        sessionScope="local_owner"
-        nodeOnline={false}
-      />,
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
       unknownClient,
     );
 
     const unknownVerdict = await screen.findByTestId("qa-overall-verdict");
     expect(unknownVerdict.getAttribute("data-verdict")).toBe("unknown");
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
     expect(screen.getByTestId("qa-cancel-in-flight").textContent).toContain(
       "취소 요청됨 · 노드 오프라인",
     );
@@ -542,7 +598,7 @@ describe("TaskQaTab UI", () => {
   });
 
   it("creates a QA request strictly from prs[].sha and blocks creation when no PR exists", async () => {
-    const emptyClient = makeClientWithQa([]);
+    const emptyClient = makeClientWithQa([], {}, [makeQaNode()]);
     const { unmount } = renderWithClient(
       <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[]} sessionScope="local_owner" />,
       emptyClient,
@@ -554,7 +610,7 @@ describe("TaskQaTab UI", () => {
     expect(disabledCreate.disabled).toBe(true);
     unmount();
 
-    const withPrClient = makeClientWithQa([]);
+    const withPrClient = makeClientWithQa([], {}, [makeQaNode()]);
     renderWithClient(
       <TaskQaTab
         projectId="proj-1"
@@ -566,7 +622,9 @@ describe("TaskQaTab UI", () => {
     );
 
     const createBtn = await screen.findByTestId<HTMLButtonElement>("qa-create-btn");
-    expect(createBtn.disabled).toBe(false);
+    await waitFor(() => {
+      expect(createBtn.disabled).toBe(false);
+    });
     expect(screen.queryByTestId("qa-commit-input")).toBeNull();
     fireEvent.click(createBtn);
 
@@ -587,7 +645,7 @@ describe("TaskQaTab UI", () => {
       approvedAt: null,
       attempts: [],
     });
-    const client = makeClientWithQa([draftReq]);
+    const client = makeClientWithQa([draftReq], {}, [makeQaNode()]);
     const { unmount } = renderWithClient(
       <TaskQaTab
         projectId="proj-1"
@@ -604,7 +662,11 @@ describe("TaskQaTab UI", () => {
       "페어링 재연결을 고쳤습니다.",
     );
 
-    fireEvent.click(screen.getByTestId("qa-approve-btn"));
+    const approveBtn = screen.getByTestId<HTMLButtonElement>("qa-approve-btn");
+    await waitFor(() => {
+      expect(approveBtn.disabled).toBe(false);
+    });
+    fireEvent.click(approveBtn);
     await waitFor(() => {
       expect(client.qa.approveRequest).toHaveBeenCalledWith("qa-req-1", {
         expectedPayloadSha256: SHA_D,
@@ -638,7 +700,7 @@ describe("TaskQaTab UI", () => {
         }),
       ],
     });
-    const liveClient = makeClientWithQa([activeReq]);
+    const liveClient = makeClientWithQa([activeReq], {}, [makeQaNode()]);
     renderWithClient(
       <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
       liveClient,
@@ -654,7 +716,10 @@ describe("TaskQaTab UI", () => {
       expect(liveClient.qa.cancelAttempt).toHaveBeenCalledWith("qa-req-live", "android", 1);
     });
 
-    const rerunBtn = screen.getByTestId("qa-rerun-btn-ios");
+    const rerunBtn = screen.getByTestId<HTMLButtonElement>("qa-rerun-btn-ios");
+    await waitFor(() => {
+      expect(rerunBtn.disabled).toBe(false);
+    });
     fireEvent.click(rerunBtn);
     await waitFor(() => {
       expect(liveClient.qa.rerunPlatform).toHaveBeenCalledWith("qa-req-live", "ios");
@@ -664,26 +729,48 @@ describe("TaskQaTab UI", () => {
     });
   });
 
-  it("switches AfRunPanel to the QA tab and loads TaskQaTab", async () => {
+  it("switches AfRunPanel to the QA tab and fetches real QA node availability", async () => {
     const run: AfRun = {
       run: "run-91c4",
       project: "proj-1",
       card_state: "WORKING",
       worktree: "/tmp/wt/run-91c4",
     };
-    const client = makeClientWithQa([]);
-    renderWithClient(
+    const offlineClient = makeClientWithQa([]);
+    const { unmount } = renderWithClient(
       <AfRunPanel run={run} projectId="proj-1" prs={[makePr()]} onClose={() => {}} />,
-      client,
+      offlineClient,
     );
 
     expect(screen.getByTestId("af-run-tab-overview").getAttribute("aria-selected")).toBe("true");
     fireEvent.click(screen.getByTestId("af-run-tab-qa"));
     expect(await screen.findByTestId("task-qa-tab")).toBeTruthy();
     expect(await screen.findByTestId("qa-pr-commit-sha")).toBeTruthy();
+    await waitFor(() => {
+      expect(offlineClient.qa.listNodes).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
+    expect(screen.getByTestId<HTMLButtonElement>("qa-create-btn").disabled).toBe(true);
+    unmount();
+
+    const onlineClient = makeClientWithQa([], {}, [makeQaNode({ label: "Real QA Runner" })]);
+    renderWithClient(
+      <AfRunPanel run={run} projectId="proj-1" prs={[makePr()]} onClose={() => {}} />,
+      onlineClient,
+    );
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("Real QA Runner");
+    expect(screen.getByTestId<HTMLButtonElement>("qa-create-btn").disabled).toBe(false);
   });
 
-  it("parses httpQaApi cancelAttempt and rerunPlatform responses with QaAttempt", async () => {
+  it("parses httpQaApi listNodes, cancelAttempt, and rerunPlatform responses strictly", async () => {
     const cancelled = makeAttempt({
       requestId: "qa-req-http",
       platform: "android",
@@ -698,12 +785,17 @@ describe("TaskQaTab UI", () => {
       state: "queued",
       cause: "human_rerun",
     });
+    const nodePayload = makeNodeListResponse([makeQaNode()]);
+    let nextGetPayload: unknown = nodePayload;
+    const get = vi.fn(async (_path: string, parse?: (raw: unknown) => unknown) => {
+      return parse ? parse(nextGetPayload) : nextGetPayload;
+    });
     const post = vi.fn(async (path: string, _body: unknown, parse?: (raw: unknown) => unknown) => {
       const payload = path.endsWith("/cancel") ? cancelled : rerun;
       return parse ? parse(payload) : payload;
     });
     const fetcher = {
-      get: vi.fn(),
+      get,
       post,
       put: vi.fn(),
       delete: vi.fn(),
@@ -711,8 +803,22 @@ describe("TaskQaTab UI", () => {
     } as unknown as Fetcher;
 
     const api = httpQaApi(fetcher, "http://127.0.0.1:4327");
+    await expect(api.listNodes()).resolves.toEqual(nodePayload);
+    expect(get).toHaveBeenCalledWith("/qa/nodes", expect.any(Function));
     await expect(api.cancelAttempt("qa-req-http", "android", 1)).resolves.toEqual(cancelled);
     await expect(api.rerunPlatform("qa-req-http", "ios")).resolves.toEqual(rerun);
+
+    nextGetPayload = {
+      nodes: [{ ...makeQaNode(), online: "true" }],
+      anyOnline: true,
+    };
+    await expect(api.listNodes()).rejects.toThrow();
+
+    nextGetPayload = {
+      nodes: [{ ...makeQaNode(), online: undefined }],
+      anyOnline: true,
+    };
+    await expect(api.listNodes()).rejects.toThrow();
   });
 
   it("polls unfinished requests for PASS/cancelled updates without qa.result and stops once settled", async () => {
@@ -794,10 +900,14 @@ describe("TaskQaTab UI", () => {
       expect(screen.getByTestId("qa-overall-verdict").getAttribute("data-verdict")).toBe("PASS");
 
       const callsAfterSettled = vi.mocked(client.qa.listRequests).mock.calls.length;
+      const nodeCallsAfterSettled = vi.mocked(client.qa.listNodes).mock.calls.length;
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(6_000);
+        await vi.advanceTimersByTimeAsync(15_100);
       });
       expect(vi.mocked(client.qa.listRequests).mock.calls.length).toBe(callsAfterSettled);
+      expect(vi.mocked(client.qa.listNodes).mock.calls.length).toBeGreaterThan(
+        nodeCallsAfterSettled,
+      );
     } finally {
       vi.useRealTimers();
     }
@@ -823,7 +933,7 @@ describe("TaskQaTab UI", () => {
         }),
       ],
     });
-    const client = makeClientWithQa([existingReq]);
+    const client = makeClientWithQa([existingReq], {}, [makeQaNode()]);
 
     renderWithClient(
       <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
@@ -835,10 +945,429 @@ describe("TaskQaTab UI", () => {
     const card = await screen.findByTestId("qa-new-request-card");
     expect(within(card).getByTestId("qa-pr-commit-sha").textContent).toContain("7c1e4d9a12b3");
 
-    fireEvent.click(within(card).getByTestId("qa-create-btn"));
+    const createBtn = within(card).getByTestId<HTMLButtonElement>("qa-create-btn");
+    await waitFor(() => {
+      expect(createBtn.disabled).toBe(false);
+    });
+    fireEvent.click(createBtn);
     await waitFor(() => {
       expect(client.qa.createRequest).toHaveBeenCalledTimes(1);
     });
     expect(await screen.findByTestId("qa-request-switcher")).toBeTruthy();
+  });
+
+  it("stays fail-closed while node status is loading, empty, or errored, and preserves requests on error", async () => {
+    const pendingNodes = Promise.withResolvers<QaNodeListResponse>();
+    const draftReq = makeRequest({
+      state: "draft",
+      approvedBy: null,
+      approvedAt: null,
+      attempts: [],
+    });
+    const loadingClient = makeClientWithQa([draftReq], {
+      listNodes: vi.fn(() => pendingNodes.promise),
+    });
+    const { unmount } = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      loadingClient,
+    );
+
+    const statusBar = await screen.findByTestId("qa-node-status-bar");
+    expect(statusBar.getAttribute("data-node-status")).toBe("loading");
+    expect(statusBar.textContent).toContain("QA 노드 연결 확인 중");
+    const approveBtn = await screen.findByTestId<HTMLButtonElement>("qa-approve-btn");
+    expect(approveBtn.disabled).toBe(true);
+
+    pendingNodes.resolve({ nodes: [], anyOnline: false });
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("QA 노드 오프라인");
+    expect(approveBtn.disabled).toBe(true);
+    unmount();
+
+    const loadingRunningNodes = Promise.withResolvers<QaNodeListResponse>();
+    const runningReq = makeRequest({
+      attempts: [
+        makeAttempt({
+          platform: "android",
+          attempt: 1,
+          state: "running",
+          result: null,
+          artifacts: [],
+        }),
+      ],
+    });
+    const loadingCancelClient = makeClientWithQa([runningReq], {
+      listNodes: vi.fn(() => loadingRunningNodes.promise),
+    });
+    const loadingCancelRender = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      loadingCancelClient,
+    );
+    expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+      "loading",
+    );
+    expect((await screen.findByTestId<HTMLButtonElement>("qa-cancel-btn-android-1")).disabled).toBe(
+      false,
+    );
+    loadingCancelRender.unmount();
+
+    const errorClient = makeClientWithQa([draftReq], {
+      listNodes: vi.fn(async () => {
+        throw new Error("HTTP 500");
+      }),
+    });
+    const errorRender = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      errorClient,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "error",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain(
+      "QA 노드 상태를 확인하지 못했습니다",
+    );
+    expect(screen.getByTestId("qa-draft-authority")).toBeTruthy();
+    expect(screen.getByTestId<HTMLButtonElement>("qa-approve-btn").disabled).toBe(true);
+    expect(screen.getByTestId("qa-node-retry-btn")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("qa-node-retry-btn"));
+    await waitFor(() => {
+      expect(errorClient.qa.listNodes).toHaveBeenCalledTimes(2);
+    });
+    errorRender.unmount();
+
+    const zodErr = new Error('[{"code":"invalid_type","path":["nodes",0,"online"]}]');
+    zodErr.name = "ZodError";
+    const schemaErrorClient = makeClientWithQa([], {
+      listNodes: vi.fn(async () => {
+        throw zodErr;
+      }),
+    });
+    renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      schemaErrorClient,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "error",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain(
+      "QA 노드 응답 형식을 확인하지 못했습니다",
+    );
+    expect(screen.getByTestId("qa-node-status-bar").textContent).not.toContain("invalid_type");
+  });
+
+  it("enforces project scoping, offline exclusion, wildcard arrays, and per-platform create/approve/rerun gating", async () => {
+    const otherProjectNode = makeQaNode({ nodeId: "other-1", projectIds: ["proj-other"] });
+    const offlineNode = makeQaNode({ nodeId: "offline-1", online: false });
+    const wildcardProjectNode = makeQaNode({
+      nodeId: "wild-proj",
+      label: " ",
+      projectIds: [],
+      platforms: [],
+    });
+    expect(matchingQaNodes([otherProjectNode, offlineNode], "proj-1")).toEqual([]);
+    expect(matchingQaNodes([otherProjectNode, makeQaNode()], " proj-1 ")).toHaveLength(1);
+    expect(matchingQaNodes([wildcardProjectNode], "proj-1")).toEqual([wildcardProjectNode]);
+
+    const otherOnlyClient = makeClientWithQa([], {
+      listNodes: vi.fn(async () => ({ nodes: [otherProjectNode, offlineNode], anyOnline: true })),
+    });
+    const { unmount } = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      otherOnlyClient,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
+    expect(screen.getByTestId<HTMLButtonElement>("qa-create-btn").disabled).toBe(true);
+    unmount();
+
+    const androidOnlyCreateClient = makeClientWithQa([], {}, [
+      makeQaNode({ nodeId: "android-only", label: "Android Runner", platforms: ["android"] }),
+    ]);
+    const androidCreateRender = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      androidOnlyCreateClient,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId<HTMLButtonElement>("qa-create-btn").disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("qa-create-platform-ios"));
+    expect(screen.getByTestId<HTMLButtonElement>("qa-create-btn").disabled).toBe(false);
+    androidCreateRender.unmount();
+
+    const draftBothPlatforms = makeRequest({
+      state: "draft",
+      approvedBy: null,
+      approvedAt: null,
+      requiredPlatforms: ["android", "ios"],
+      attempts: [],
+    });
+    const androidOnlyApproveClient = makeClientWithQa([draftBothPlatforms], {}, [
+      makeQaNode({ nodeId: "android-only", label: "Android Runner", platforms: ["android"] }),
+    ]);
+    const androidApproveRender = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      androidOnlyApproveClient,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId<HTMLButtonElement>("qa-approve-btn").disabled).toBe(true);
+    androidApproveRender.unmount();
+
+    const approvedReq = makeRequest({
+      attempts: [
+        makeAttempt({ platform: "android", attempt: 1, state: "reported" }),
+        makeAttempt({ platform: "ios", attempt: 1, state: "reported" }),
+      ],
+    });
+    const androidOnlyClient = makeClientWithQa([approvedReq], {}, [
+      makeQaNode({ nodeId: "android-only", label: "Android Runner", platforms: ["android"] }),
+    ]);
+    const androidRender = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      androidOnlyClient,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("Android Runner");
+    expect(screen.getByTestId("qa-node-status-bar").textContent).not.toContain("iOS");
+    expect(screen.getByTestId<HTMLButtonElement>("qa-rerun-btn-android").disabled).toBe(false);
+    expect(screen.getByTestId<HTMLButtonElement>("qa-rerun-btn-ios").disabled).toBe(true);
+    androidRender.unmount();
+
+    const splitNodesClient = makeClientWithQa([approvedReq], {}, [
+      makeQaNode({ nodeId: "n-android", label: " ", platforms: ["android"] }),
+      makeQaNode({ nodeId: "n-ios", label: "iOS Mac", platforms: ["ios"] }),
+    ]);
+    const splitRender = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      splitNodesClient,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("n-android 외 1대");
+    expect(screen.getByTestId<HTMLButtonElement>("qa-rerun-btn-android").disabled).toBe(false);
+    expect(screen.getByTestId<HTMLButtonElement>("qa-rerun-btn-ios").disabled).toBe(false);
+    splitRender.unmount();
+
+    const readonlyOnlineClient = makeClientWithQa([approvedReq], {}, [wildcardProjectNode]);
+    renderWithClient(
+      <TaskQaTab
+        projectId="proj-1"
+        afRun="run-91c4"
+        prs={[makePr()]}
+        sessionScope="mobile:readonly"
+      />,
+      readonlyOnlineClient,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain("wild-proj");
+    expect(screen.queryByTestId("qa-rerun-btn-android")).toBeNull();
+    expect(screen.queryByTestId("qa-rerun-btn-ios")).toBeNull();
+  });
+
+  it("blocks execution immediately on online-to-error transition, recovers on offline-to-online poll, and allows cancel while offline", async () => {
+    let mode: "online" | "error" | "offline" = "online";
+    const runningReq = makeRequest({
+      attempts: [
+        makeAttempt({
+          platform: "android",
+          attempt: 1,
+          state: "running",
+          result: null,
+          artifacts: [],
+        }),
+        makeAttempt({ platform: "ios", attempt: 1, state: "reported" }),
+      ],
+    });
+    const client = makeClientWithQa([runningReq], {
+      listNodes: vi.fn(async () => {
+        if (mode === "error") throw new Error("network down");
+        if (mode === "offline") return { nodes: [], anyOnline: false };
+        return makeNodeListResponse([makeQaNode()]);
+      }),
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderWithClient(
+        <TaskQaTab
+          projectId="proj-1"
+          afRun="run-91c4"
+          prs={[makePr()]}
+          sessionScope="local_owner"
+        />,
+        client,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+      expect(screen.getByTestId<HTMLButtonElement>("qa-rerun-btn-ios").disabled).toBe(false);
+
+      mode = "error";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_100);
+      });
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "error",
+      );
+      expect(screen.getByTestId<HTMLButtonElement>("qa-rerun-btn-ios").disabled).toBe(true);
+      expect(screen.getByTestId<HTMLButtonElement>("qa-cancel-btn-android-1").disabled).toBe(false);
+
+      mode = "offline";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_100);
+      });
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+      expect(screen.getByTestId<HTMLButtonElement>("qa-cancel-btn-android-1").disabled).toBe(false);
+      fireEvent.click(screen.getByTestId("qa-cancel-btn-android-1"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(client.qa.cancelAttempt).toHaveBeenCalledWith("qa-req-1", "android", 1);
+      expect(screen.getByTestId("qa-cancel-in-flight").textContent).toContain(
+        "취소 요청됨 · 노드 오프라인",
+      );
+
+      mode = "online";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_100);
+      });
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+      expect(screen.getByTestId<HTMLButtonElement>("qa-rerun-btn-ios").disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores late wildcard node responses from a previous projectId or authEpoch, rejects empty projectId, and checks per-platform cancel notice", async () => {
+    const firstProjectNodes = Promise.withResolvers<QaNodeListResponse>();
+    let callCount = 0;
+    const client = makeClientWithQa([], {
+      listNodes: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) return firstProjectNodes.promise;
+        return Promise.resolve({ nodes: [], anyOnline: false });
+      }),
+    });
+
+    const projectRender = renderWithClient(<ProjectSwitcherHarness />, client);
+    expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+      "loading",
+    );
+
+    fireEvent.click(screen.getByTestId("switch-project-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
+
+    firstProjectNodes.resolve(makeNodeListResponse([makeQaNode({ projectIds: [] })]));
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("clear-project-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "error",
+      );
+    });
+    expect(screen.getByTestId("qa-node-status-bar").textContent).toContain(
+      "프로젝트를 확인할 수 없습니다",
+    );
+    projectRender.unmount();
+
+    const firstEpochNodes = Promise.withResolvers<QaNodeListResponse>();
+    let epochCallCount = 0;
+    const epochClient = makeClientWithQa([], {
+      listNodes: vi.fn(() => {
+        epochCallCount += 1;
+        if (epochCallCount === 1) return firstEpochNodes.promise;
+        return Promise.resolve({ nodes: [], anyOnline: false });
+      }),
+    });
+    renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      epochClient,
+    );
+    expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+      "loading",
+    );
+
+    act(() => {
+      clearScopedComposerDraftStorage();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
+
+    firstEpochNodes.resolve(makeNodeListResponse([makeQaNode({ projectIds: [] })]));
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "offline",
+      );
+    });
+
+    const pendingAttempt = makeAttempt({
+      platform: "ios",
+      state: "running",
+      cancelRequestedAt: "2026-11-26T09:40:00.000Z",
+      result: null,
+    });
+    expect(resolveCancelNotice([pendingAttempt], { kind: "loading" })?.label).toBe(
+      "취소 요청됨 · 노드 상태 확인 중",
+    );
+    expect(resolveCancelNotice([pendingAttempt], { kind: "error", message: "500" })?.label).toBe(
+      "취소 요청됨 · 노드 상태 확인 불가",
+    );
+    expect(
+      resolveCancelNotice([pendingAttempt], {
+        kind: "online",
+        nodes: [makeQaNode({ platforms: ["android"] })],
+        platforms: ["android"],
+      })?.label,
+    ).toBe("취소 요청됨 · 노드 오프라인");
   });
 });

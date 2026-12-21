@@ -2,6 +2,7 @@ import {
   type ApproveQaRequestBody,
   type CreateQaRequestBody,
   QaAttempt,
+  QaNodeListResponse,
   type QaPlatform,
   QaRequest,
   QaRequestListResponse,
@@ -16,6 +17,7 @@ export interface QaArtifactContent {
 }
 
 export interface QaApi {
+  listNodes(): Promise<QaNodeListResponse>;
   listRequests(query?: { projectId?: string; afRun?: string }): Promise<QaRequestListResponse>;
   getRequest(requestId: string): Promise<QaRequest>;
   createRequest(body: CreateQaRequestBody): Promise<QaRequest>;
@@ -53,6 +55,7 @@ function isTextualContentType(contentType: string): boolean {
 
 export function httpQaApi(http: Fetcher, origin: string): QaApi {
   return {
+    listNodes: () => http.get("/qa/nodes", QaNodeListResponse.parse),
     listRequests(query = {}) {
       const params = new URLSearchParams();
       if (query.projectId) params.set("projectId", query.projectId);
@@ -88,6 +91,7 @@ export function httpQaApi(http: Fetcher, origin: string): QaApi {
 export function mockQaApi(): QaApi {
   const requests = new Map<string, QaRequest>();
   return {
+    listNodes: async () => ({ nodes: [], anyOnline: false }),
     listRequests: async (query = {}) => {
       const list = Array.from(requests.values()).filter((req) => {
         if (query.projectId && req.projectId !== query.projectId) return false;

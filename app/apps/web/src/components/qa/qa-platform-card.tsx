@@ -30,6 +30,7 @@ interface QaPlatformCardProps {
   readonly onSelectAttempt: (platform: QaPlatform, attempt: number) => void;
   readonly onOpenArtifact: (platform: QaPlatform, attempt: number, artifact: QaArtifact) => void;
   readonly canMutate: boolean;
+  readonly canStartPlatform: boolean;
   readonly onCancelAttempt?: (platform: QaPlatform, attempt: number) => void;
   readonly onRerunPlatform?: (platform: QaPlatform) => void;
   readonly pendingAction?: string | null;
@@ -85,6 +86,7 @@ export function QaPlatformCard({
   onSelectAttempt,
   onOpenArtifact,
   canMutate,
+  canStartPlatform,
   onCancelAttempt,
   onRerunPlatform,
   pendingAction,
@@ -306,7 +308,7 @@ export function QaPlatformCard({
               <button
                 type="button"
                 className="btn sm"
-                disabled={rerunPending}
+                disabled={rerunPending || !canStartPlatform}
                 data-pending={rerunPending ? "true" : undefined}
                 data-testid={`qa-rerun-btn-${platform}`}
                 onClick={() => onRerunPlatform(platform)}

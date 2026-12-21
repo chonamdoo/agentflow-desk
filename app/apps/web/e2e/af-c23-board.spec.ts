@@ -797,6 +797,74 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(prOpenCard.getByTestId("af-card-pr-link")).toBeVisible();
     await expect(prOpenCard.getByTestId("af-action-merge")).toBeVisible();
 
+    await prOpenCard.getByTestId("af-card-select-run-run-c23-pr-open").click();
+    const [initialNodesRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/api/qa/nodes") && res.status() === 200),
+      runPanel.getByTestId("af-run-tab-qa").click(),
+    ]);
+    expect((await initialNodesRes.json()).anyOnline).toBe(false);
+    const nodeStatusBar = runPanel.getByTestId("qa-node-status-bar");
+    await expect(nodeStatusBar).toHaveAttribute("data-node-status", "offline");
+    await expect(nodeStatusBar).toContainText("QA 노드 오프라인");
+    await expect(runPanel.getByTestId("qa-create-btn")).toBeDisabled();
+
+    const otherNodeRes = await page.request.post(`${server.url}/api/qa-node/register`, {
+      headers,
+      data: {
+        nodeId: "e2e-qa-other-project",
+        sessionId: "e2e-qa-sess-other",
+        label: "Other Project QA Mac",
+        platforms: ["android", "ios"],
+        projectIds: ["other-project-only"],
+        simulators: [
+          { platform: "android", udidOrAvd: "other-android-1" },
+          { platform: "ios", udidOrAvd: "other-ios-1" },
+        ],
+      },
+    });
+    expect(otherNodeRes.status(), await otherNodeRes.text()).toBe(200);
+
+    await runPanel.getByTestId("af-run-tab-overview").click();
+    const [otherNodesRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/api/qa/nodes") && res.status() === 200),
+      runPanel.getByTestId("af-run-tab-qa").click(),
+    ]);
+    expect((await otherNodesRes.json()).anyOnline).toBe(true);
+    await expect(nodeStatusBar).toHaveAttribute("data-node-status", "offline");
+    await expect(runPanel.getByTestId("qa-create-btn")).toBeDisabled();
+
+    const currentNodeRes = await page.request.post(`${server.url}/api/qa-node/register`, {
+      headers,
+      data: {
+        nodeId: "e2e-qa-current-project",
+        sessionId: "e2e-qa-sess-current",
+        label: "E2E QA Runner",
+        platforms: ["android", "ios"],
+        projectIds: [afProjectId],
+        simulators: [
+          { platform: "android", udidOrAvd: "e2e-android-1" },
+          { platform: "ios", udidOrAvd: "e2e-ios-1" },
+        ],
+      },
+    });
+    expect(currentNodeRes.status(), await currentNodeRes.text()).toBe(200);
+
+    const heartbeatRes = await page.request.post(`${server.url}/api/qa-node/heartbeat`, {
+      headers,
+      data: { nodeId: "e2e-qa-current-project" },
+    });
+    expect(heartbeatRes.status(), await heartbeatRes.text()).toBe(200);
+
+    await runPanel.getByTestId("af-run-tab-overview").click();
+    await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/api/qa/nodes") && res.status() === 200),
+      runPanel.getByTestId("af-run-tab-qa").click(),
+    ]);
+    await expect(nodeStatusBar).toHaveAttribute("data-node-status", "online");
+    await expect(nodeStatusBar).toContainText("E2E QA Runner");
+    await expect(nodeStatusBar).toContainText("Android · iOS");
+    await expect(runPanel.getByTestId("qa-create-btn")).toBeEnabled();
+
     expect(pageErrors).toEqual([]);
   });
 });
