@@ -3,9 +3,11 @@ package com.agentflow.mobile
 import com.agentflow.mobile.core.model.BotChecklistItem
 import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
+import com.agentflow.mobile.core.model.BotDashboardConfirmed
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
 import com.agentflow.mobile.core.model.BotDashboardFreshness
+import com.agentflow.mobile.core.model.BotDashboardLayout
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotDashboardStateKind
@@ -32,6 +34,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -214,5 +217,132 @@ class BotParityViewModelTest {
         vm.toggleChecklistItem("i1", true, "conv-1")
         advanceUntilIdle()
         assertEquals(true, vm.state.value.checklist?.items?.single()?.checked)
+    }
+
+    @Test
+    fun refreshAllDoesNotStrandMutatingMemoryFlag() = runTest {
+        val gate = CompletableDeferred<Result<BotMemoryForgetReceipt>>()
+        val note = BotMemoryNote(
+            botId = "b1", noteId = "n1", rev = 1L, title = "t", body = "b", bodySha256 = "sha",
+            provenance = "owner", status = "active", sourceRunId = null, sourceTaint = 0L,
+            sourceRef = null, scopeRef = null, pinned = false, priority = 0L, expiresAt = null,
+            createdAt = 1L, updatedAt = 1L, expiryNoticeEmitted = false,
+        )
+        val repo = object : FakeBotParityRepo() {
+            override suspend fun forgetMemory(host: HostProfile, botId: String, noteId: String, expectedRev: Long): Result<BotMemoryForgetReceipt> =
+                gate.await()
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.forgetMemory(note)
+        assertTrue(vm.state.value.mutatingMemory)
+        vm.refreshAll()
+        gate.complete(Result.success(BotMemoryForgetReceipt(true, "b1", "n1", 2L, 10L, 2L)))
+        advanceUntilIdle()
+
+        assertFalse(vm.state.value.mutatingMemory)
+    }
+
+    @Test
+    fun rebindingSameHostAndBotWithNullChecklistPreservesDraftAndChecklistBlock() = runTest {
+        val repo = object : FakeBotParityRepo() {
+            override suspend fun loadChecklist(host: HostProfile, botId: String, blockId: String): Result<BotChecklistSnapshot> =
+                Result.success(BotChecklistSnapshot(botId, blockId, null, emptyList(), false, false))
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        vm.syncChecklistBlockIds(listOf("blk-1"))
+        val draft = BotMemoryDraft(title = "Keep me", body = "Do not wipe")
+        vm.editMemoryDraft(draft)
+        advanceUntilIdle()
+
+        vm.bind(hostA, "b1", checklistBlockId = null)
+        advanceUntilIdle()
+
+        assertEquals("blk-1", vm.state.value.checklistBlockId)
+        assertEquals("Keep me", vm.state.value.memoryDraft?.title)
+    }
+
+    @Test
+    fun approveMemoryLeavesEditedFieldsNullAndDistinguishesInvalidNoteStatus() = runTest {
+        var capturedDraft: BotMemoryDraft? = null
+        val pendingNote = BotMemoryNote(
+            botId = "b1", noteId = "n1", rev = 1L, title = "Bot title", body = "Bot body", bodySha256 = "sha",
+            provenance = "bot_proposed", status = "pending", sourceRunId = "r1", sourceTaint = 0L,
+            sourceRef = null, scopeRef = null, pinned = false, priority = 0L, expiresAt = null,
+            createdAt = 1L, updatedAt = 1L, expiryNoticeEmitted = false,
+        )
+        val repo = object : FakeBotParityRepo() {
+            override suspend fun approveMemory(host: HostProfile, botId: String, noteId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt> {
+                capturedDraft = draft
+                return Result.failure(ParityFailureException("invalid_note_status", "not pending", httpStatus = 409, isConflict = true))
+            }
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.approveMemoryProposal(pendingNote)
+        advanceUntilIdle()
+
+        assertNull(capturedDraft?.editedTitle)
+        assertNull(capturedDraft?.editedBody)
+        assertFalse(vm.state.value.memoryConflict)
+        assertEquals("not pending", vm.state.value.memoryError)
+    }
+
+    @Test
+    fun confirmDashboardReusesRequestIdAcrossRetryForSamePreviewSha() = runTest {
+        val ids = mutableListOf<String?>()
+        val repo = object : FakeBotParityRepo() {
+            override suspend fun confirmDashboard(
+                host: HostProfile,
+                botId: String,
+                previewSha256: String,
+                requestId: String?,
+                milestones: List<BotDashboardMilestoneDraft>?,
+            ): Result<BotDashboardConfirmReceipt> {
+                ids += requestId
+                return if (ids.size == 1) {
+                    Result.failure(ParityFailureException("network_error", "timeout"))
+                } else {
+                    Result.success(
+                        BotDashboardConfirmReceipt(
+                            botId = botId,
+                            confirmed = BotDashboardConfirmed(
+                                layout = BotDashboardLayout("g", emptyList(), emptyList(), 60L, emptyList()),
+                                layoutSha256 = previewSha256,
+                                version = 1L,
+                                confirmedAt = 10L,
+                                confirmedBy = "mobile:standard",
+                                requestId = requestId.orEmpty(),
+                                codingComplete = false,
+                                completionTruth = "bot_milestone",
+                            ),
+                            confirmedVersion = 1L,
+                            confirmedAt = 10L,
+                            requestId = requestId.orEmpty(),
+                            idempotentReplay = true,
+                            codingComplete = false,
+                            completionTruth = "bot_milestone",
+                        ),
+                    )
+                }
+            }
+        }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        vm.confirmDashboard("sha-1")
+        advanceUntilIdle()
+        vm.confirmDashboard("sha-1")
+        advanceUntilIdle()
+
+        assertEquals(2, ids.size)
+        assertNotNull(ids[0])
+        assertEquals(ids[0], ids[1])
     }
 }

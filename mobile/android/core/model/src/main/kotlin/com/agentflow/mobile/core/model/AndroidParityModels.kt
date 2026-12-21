@@ -294,6 +294,8 @@ data class BotMemoryDraft(
     val scopeRef: String? = null,
     val expectedRev: Long? = null,
     val expectedBodySha256: String? = null,
+    val editedTitle: String? = null,
+    val editedBody: String? = null,
 )
 
 @Immutable

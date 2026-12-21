@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
+import com.agentflow.mobile.core.model.BotMemoryDraft
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
@@ -271,6 +272,93 @@ class AndroidParityRepositoriesTest {
             )
             assertTrue(mismatch.isFailure)
             assertEquals("action_hash_mismatch", (mismatch.exceptionOrNull() as ParityFailureException).code)
+
+            val expiredApproval = """
+                {"approvals":[{"approvalId":"a1","sessionId":"s1","turnId":"t1","provider":"codex",
+                  "requestId":"r1","toolName":"Read","riskLevel":"low","mobileApprovable":true,
+                  "actionHash":"$validHash","status":"pending","createdAt":"2020-01-01T00:00:00Z",
+                  "expiresAt":"2020-01-02T00:00:00Z"}]}
+            """.trimIndent()
+            server.enqueue(MockResponse().setResponseCode(200).setBody(expiredApproval))
+            val expiredRes = h.sessionRepo.decideToolApproval(
+                h.host, "s1", "a1", "approve", validHash, null, 1700000000000L,
+            )
+            assertTrue(expiredRes.isFailure)
+            assertEquals("mobile_tool_risk_blocked", (expiredRes.exceptionOrNull() as ParityFailureException).code)
+
+            val lowApproval = """
+                {"approvals":[{"approvalId":"a2","sessionId":"s1","turnId":"t1","provider":"codex",
+                  "requestId":"r2","toolName":"Read","riskLevel":"low","mobileApprovable":true,
+                  "actionHash":"$validHash","status":"pending","createdAt":"2026-12-22T00:00:00Z",
+                  "expiresAt":"2099-01-01T00:00:00Z"}]}
+            """.trimIndent()
+            val decidedJson = """
+                {"approval":{"approvalId":"a2","sessionId":"s1","turnId":"t1","provider":"codex",
+                  "requestId":"r2","toolName":"Read","riskLevel":"low","mobileApprovable":true,
+                  "actionHash":"$validHash","status":"approved","decision":"approve",
+                  "decidedBy":"mobile:standard","createdAt":"2026-12-22T00:00:00Z",
+                  "expiresAt":"2099-01-01T00:00:00Z","decidedAt":"2026-12-22T00:01:00Z"}}
+            """.trimIndent()
+            server.enqueue(MockResponse().setResponseCode(200).setBody(lowApproval))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(decidedJson))
+            val ok = h.sessionRepo.decideToolApproval(
+                h.host, "s1", "a2", "approve", validHash, null, 1700000000000L,
+            )
+            assertTrue(ok.isSuccess)
+            assertEquals("approved", ok.getOrThrow().status)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun approveMemoryOmitsEditedFieldsWhenUnchangedAndSendsOnlyChangedField() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val h = Harness(server)
+            val noteJson = """
+                {"note":{"botId":"b1","noteId":"n1","rev":2,"title":"Rule","body":"Be brief","bodySha256":"abc",
+                  "provenance":"verified","status":"active","sourceRunId":"run-1","sourceTaint":0,
+                  "sourceRef":null,"scopeRef":null,"pinned":false,"priority":1,"expiresAt":9999999,
+                  "createdAt":100,"updatedAt":200,"expiryNoticeEmitted":false},"memoryGeneration":5}
+            """.trimIndent()
+            server.enqueue(MockResponse().setResponseCode(200).setBody(noteJson))
+            val unchanged = h.botRepo.approveMemory(
+                h.host,
+                "b1",
+                "n1",
+                BotMemoryDraft(
+                    noteId = "n1",
+                    title = "Rule",
+                    body = "Be brief",
+                    expectedRev = 1L,
+                    expectedBodySha256 = "abc",
+                ),
+            )
+            assertTrue(unchanged.isSuccess)
+            val unchangedBody = server.takeRequest().body.readUtf8()
+            assertTrue(!unchangedBody.contains("editedTitle"))
+            assertTrue(!unchangedBody.contains("editedBody"))
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody(noteJson))
+            val titleEdited = h.botRepo.approveMemory(
+                h.host,
+                "b1",
+                "n1",
+                BotMemoryDraft(
+                    noteId = "n1",
+                    title = "Rule",
+                    body = "Be brief",
+                    expectedRev = 1L,
+                    expectedBodySha256 = "abc",
+                    editedTitle = "New title",
+                ),
+            )
+            assertTrue(titleEdited.isSuccess)
+            val editedBody = server.takeRequest().body.readUtf8()
+            assertTrue(editedBody.contains("\"editedTitle\":\"New title\""))
+            assertTrue(!editedBody.contains("editedBody"))
         } finally {
             server.shutdown()
         }

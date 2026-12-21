@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -15,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -85,6 +88,7 @@ fun SessionToolApprovalsSection(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    var pendingDecision by remember { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
     Column(
         modifier = modifier.fillMaxWidth().testTag("session-tool-approvals-section"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -129,6 +133,13 @@ fun SessionToolApprovalsSection(
                     StatusPill("위험: ${approval.riskLevel.wire}", tone)
                 }
                 KeyValueRow("제공자", approval.provider)
+                val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
+                Text(
+                    inputSummary,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = tokens.fg2,
+                    modifier = Modifier.testTag("tool-approval-input-${approval.approvalId}"),
+                )
                 if (!canApprove) {
                     Text(
                         "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다.",
@@ -139,16 +150,48 @@ fun SessionToolApprovalsSection(
                 Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     PrimaryActionButton(
                         label = "승인",
-                        onClick = { onDecide(approval, "approve") },
+                        onClick = { pendingDecision = approval to "approve" },
                         enabled = canApprove && !busy,
                     )
                     SecondaryActionButton(
                         label = "거절",
-                        onClick = { onDecide(approval, "deny") },
+                        onClick = { pendingDecision = approval to "deny" },
                         enabled = canDeny && !busy,
                     )
                 }
             }
         }
+    }
+    pendingDecision?.let { (approval, decision) ->
+        val isApprove = decision == "approve"
+        val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
+        AlertDialog(
+            onDismissRequest = { pendingDecision = null },
+            title = { Text(if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    KeyValueRow("도구", approval.toolName)
+                    KeyValueRow("제공자", approval.provider)
+                    KeyValueRow("위험 등급", approval.riskLevel.wire)
+                    Text(
+                        inputText,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg2,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDecision = null
+                    onDecide(approval, decision)
+                }) { Text(if (isApprove) "승인 실행" else "거절 실행") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDecision = null }) { Text("취소") }
+            },
+        )
     }
 }

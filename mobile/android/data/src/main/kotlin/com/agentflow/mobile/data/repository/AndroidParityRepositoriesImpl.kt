@@ -510,8 +510,8 @@ class BotParityRepositoryImpl @Inject constructor(
                 MemoryApproveRequestDto(
                     expectedRev = expectedRev,
                     expectedBodySha256 = expectedSha,
-                    editedTitle = draft.title.trim().takeIf { it.isNotEmpty() },
-                    editedBody = draft.body.takeIf { it.isNotEmpty() },
+                    editedTitle = draft.editedTitle,
+                    editedBody = draft.editedBody,
                     pinned = draft.pinned,
                     priority = draft.priority,
                     scopeRef = draft.scopeRef?.trim()?.takeIf { it.isNotEmpty() },

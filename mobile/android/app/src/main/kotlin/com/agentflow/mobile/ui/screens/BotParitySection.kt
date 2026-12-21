@@ -211,6 +211,12 @@ private fun BotPagesCard(
             state.pages.forEach { page ->
                 val busy = page.pageId in state.busyPageIds
                 val revoked = page.isRevoked
+                val expired = page.isExpired(System.currentTimeMillis())
+                val statusLabel = when {
+                    revoked -> "철회됨"
+                    expired -> "만료됨"
+                    else -> "v${page.currentVersion}"
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -219,14 +225,14 @@ private fun BotPagesCard(
                     ) {
                         Text(page.title.ifBlank { page.pageId }, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
                         StatusPill(
-                            text = if (revoked) "철회됨" else "v${page.currentVersion}",
-                            tone = if (revoked) StatusTone.FAILED else StatusTone.IDLE,
+                            text = statusLabel,
+                            tone = if (revoked || expired) StatusTone.FAILED else StatusTone.IDLE,
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         TextButton(
                             onClick = { onOpenPage(page.pageId) },
-                            enabled = !busy && !revoked,
+                            enabled = !busy && !revoked && !expired,
                         ) { Text("열기") }
                         if (state.writable && !revoked) {
                             TextButton(
@@ -342,26 +348,28 @@ private fun BotMemoryCard(
                     Text(note.body, style = MaterialTheme.typography.bodySmall, color = tokens.fg2)
                     if (state.writable) {
                         Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                            TextButton(
-                                onClick = {
-                                    onEditMemoryDraft(
-                                        BotMemoryDraft(
-                                            noteId = note.noteId,
-                                            title = note.title,
-                                            body = note.body,
-                                            pinned = note.pinned,
-                                            priority = note.priority,
-                                            expiresAt = note.expiresAt,
-                                            sourceRef = note.sourceRef,
-                                            scopeRef = note.scopeRef,
-                                            expectedRev = note.rev,
-                                            expectedBodySha256 = note.bodySha256,
-                                        ),
-                                    )
-                                },
-                                enabled = !state.mutatingMemory,
-                            ) { Text("수정") }
-                            if (note.status == "proposed") {
+                            if (note.status == "active") {
+                                TextButton(
+                                    onClick = {
+                                        onEditMemoryDraft(
+                                            BotMemoryDraft(
+                                                noteId = note.noteId,
+                                                title = note.title,
+                                                body = note.body,
+                                                pinned = note.pinned,
+                                                priority = note.priority,
+                                                expiresAt = note.expiresAt,
+                                                sourceRef = note.sourceRef,
+                                                scopeRef = note.scopeRef,
+                                                expectedRev = note.rev,
+                                                expectedBodySha256 = note.bodySha256,
+                                            ),
+                                        )
+                                    },
+                                    enabled = !state.mutatingMemory,
+                                ) { Text("수정") }
+                            }
+                            if (note.status == "pending" || note.status == "quarantined") {
                                 TextButton(
                                     onClick = { onApproveMemory(note) },
                                     enabled = !state.mutatingMemory,

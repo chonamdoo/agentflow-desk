@@ -17,6 +17,7 @@ import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.domain.repository.BotParityRepository
 import com.agentflow.mobile.domain.repository.ParityFailureException
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.util.UUID
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
@@ -70,15 +71,31 @@ class BotParityViewModel @Inject constructor(
 
     private var boundHost: HostProfile? = null
     private var boundBotId: String? = null
-    private var generation: Long = 0L
+    private var bindingGeneration: Long = 0L
+    private var loadGeneration: Long = 0L
     private var loadJob: Job? = null
+    private var checklistLoadGeneration: Long = 0L
+    private var checklistLoadJob: Job? = null
+    private var pendingConfirmPreviewSha: String? = null
+    private var pendingConfirmRequestId: String? = null
 
     fun bind(host: HostProfile?, botId: String?, checklistBlockId: String? = null) {
         val cleanBot = botId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanBlock = checklistBlockId?.trim()?.takeIf { it.isNotEmpty() }
         val sameBinding = boundHost == host && boundBotId == cleanBot
-        if (sameBinding && checklistBlockId == _state.value.checklistBlockId) return
-        generation++
+        if (sameBinding) {
+            if (cleanBlock != null && cleanBlock != _state.value.checklistBlockId) {
+                selectChecklistBlock(cleanBlock)
+            }
+            return
+        }
+        bindingGeneration++
+        loadGeneration++
+        checklistLoadGeneration++
         loadJob?.cancel()
+        checklistLoadJob?.cancel()
+        pendingConfirmPreviewSha = null
+        pendingConfirmRequestId = null
         boundHost = host
         boundBotId = cleanBot
         val writable = host != null && ParityPermissionPolicy.isWritable(host.scope)
@@ -86,7 +103,7 @@ class BotParityViewModel @Inject constructor(
             hostId = host?.id,
             botId = cleanBot,
             writable = writable,
-            checklistBlockId = checklistBlockId?.trim()?.takeIf { it.isNotEmpty() },
+            checklistBlockId = cleanBlock,
         )
         if (host != null && cleanBot != null) {
             refreshAll()
@@ -94,20 +111,39 @@ class BotParityViewModel @Inject constructor(
     }
 
     fun clear() {
-        generation++
+        bindingGeneration++
+        loadGeneration++
+        checklistLoadGeneration++
         loadJob?.cancel()
+        checklistLoadJob?.cancel()
+        pendingConfirmPreviewSha = null
+        pendingConfirmRequestId = null
         boundHost = null
         boundBotId = null
         _state.value = BotParityUiState()
     }
 
-    private fun isCurrent(expectedGen: Long, host: HostProfile, botId: String): Boolean =
-        generation == expectedGen && boundHost == host && boundBotId == botId
+    private fun isCurrentBinding(expectedBinding: Long, host: HostProfile, botId: String): Boolean =
+        bindingGeneration == expectedBinding && boundHost == host && boundBotId == botId
+
+    private fun isCurrentLoad(
+        expectedBinding: Long,
+        expectedLoad: Long,
+        host: HostProfile,
+        botId: String,
+    ): Boolean =
+        isCurrentBinding(expectedBinding, host, botId) && loadGeneration == expectedLoad
+
+    private fun isMemoryVersionConflict(err: Throwable): Boolean {
+        val parity = err as? ParityFailureException ?: return false
+        return parity.isConflict && parity.code != "invalid_note_status"
+    }
 
     fun refreshAll() {
         val host = boundHost ?: return
         val botId = boundBotId ?: return
-        val expectedGen = ++generation
+        val expectedBinding = bindingGeneration
+        val expectedLoad = ++loadGeneration
         loadJob?.cancel()
         val checklistBlockId = _state.value.checklistBlockId
         _state.update {
@@ -122,85 +158,91 @@ class BotParityViewModel @Inject constructor(
             )
         }
         loadJob = viewModelScope.launch {
-            val toneRes = repository.loadTone(host, botId)
-            if (!isCurrent(expectedGen, host, botId)) return@launch
-            toneRes.onSuccess { tone ->
-                _state.update { it.copy(tone = tone, toneError = null) }
-            }.onFailure { err ->
-                _state.update { it.copy(toneError = err.message) }
-            }
-
-            val pagesRes = repository.loadPages(host, botId)
-            if (!isCurrent(expectedGen, host, botId)) return@launch
-            pagesRes.onSuccess { pages ->
-                _state.update { it.copy(pages = pages.toImmutableList(), pagesError = null) }
-            }.onFailure { err ->
-                _state.update { it.copy(pagesError = err.message) }
-            }
-
-            val dashRes = repository.loadDashboard(host, botId)
-            if (!isCurrent(expectedGen, host, botId)) return@launch
-            dashRes.onSuccess { dash ->
-                _state.update {
-                    it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
+            try {
+                val toneRes = repository.loadTone(host, botId)
+                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                toneRes.onSuccess { tone ->
+                    _state.update { it.copy(tone = tone, toneError = null) }
+                }.onFailure { err ->
+                    _state.update { it.copy(toneError = err.message) }
                 }
-            }.onFailure { err ->
-                val gone = (err as? ParityFailureException)?.isGone == true
-                _state.update {
-                    it.copy(
-                        dashboard = if (gone) null else it.dashboard,
-                        dashboardRevoked = gone,
-                        dashboardError = err.message,
-                    )
+
+                val pagesRes = repository.loadPages(host, botId)
+                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                pagesRes.onSuccess { pages ->
+                    _state.update { it.copy(pages = pages.toImmutableList(), pagesError = null) }
+                }.onFailure { err ->
+                    _state.update { it.copy(pagesError = err.message) }
                 }
-            }
 
-            val memRes = repository.loadMemory(host, botId, includeInactive = true)
-            if (!isCurrent(expectedGen, host, botId)) return@launch
-            memRes.onSuccess { notes ->
-                _state.update { it.copy(memoryNotes = notes.toImmutableList(), memoryError = null) }
-            }.onFailure { err ->
-                _state.update { it.copy(memoryError = err.message) }
-            }
-
-            if (checklistBlockId != null) {
-                val checklistRes = repository.loadChecklist(host, botId, checklistBlockId)
-                if (!isCurrent(expectedGen, host, botId)) return@launch
-                checklistRes.onSuccess { snap ->
+                val dashRes = repository.loadDashboard(host, botId)
+                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                dashRes.onSuccess { dash ->
                     _state.update {
-                        it.copy(
-                            checklist = snap,
-                            checklistUnavailable = false,
-                            checklistError = null,
-                        )
+                        it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
                     }
                 }.onFailure { err ->
-                    val capUnavailable = (err as? ParityFailureException)?.isCapabilityUnavailable == true
+                    val gone = (err as? ParityFailureException)?.isGone == true
                     _state.update {
                         it.copy(
-                            checklist = if (capUnavailable) null else it.checklist,
-                            checklistUnavailable = capUnavailable,
-                            checklistError = err.message,
+                            dashboard = if (gone) null else it.dashboard,
+                            dashboardRevoked = gone,
+                            dashboardError = err.message,
                         )
                     }
                 }
-            }
 
-            _state.update { it.copy(loading = false) }
+                val memRes = repository.loadMemory(host, botId, includeInactive = true)
+                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                memRes.onSuccess { notes ->
+                    _state.update { it.copy(memoryNotes = notes.toImmutableList(), memoryError = null) }
+                }.onFailure { err ->
+                    _state.update { it.copy(memoryError = err.message) }
+                }
+
+                if (checklistBlockId != null) {
+                    val checklistRes = repository.loadChecklist(host, botId, checklistBlockId)
+                    if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                    if (_state.value.checklistBlockId == checklistBlockId) {
+                        checklistRes.onSuccess { snap ->
+                            _state.update {
+                                it.copy(
+                                    checklist = snap,
+                                    checklistUnavailable = false,
+                                    checklistError = null,
+                                )
+                            }
+                        }.onFailure { err ->
+                            val capUnavailable = (err as? ParityFailureException)?.isCapabilityUnavailable == true
+                            _state.update {
+                                it.copy(
+                                    checklist = if (capUnavailable) null else it.checklist,
+                                    checklistUnavailable = capUnavailable,
+                                    checklistError = err.message,
+                                )
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (isCurrentLoad(expectedBinding, expectedLoad, host, botId)) {
+                    _state.update { it.copy(loading = false) }
+                }
+            }
         }
     }
 
     fun attemptToneUpdate(fileName: String, content: String) {
         val host = boundHost ?: return
         val botId = boundBotId ?: return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
         viewModelScope.launch {
             repository.updateTone(host, botId, fileName, content).onSuccess { updated ->
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(tone = updated, toneError = null) }
                 }
             }.onFailure { err ->
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(toneError = err.message) }
                 }
             }
@@ -211,16 +253,16 @@ class BotParityViewModel @Inject constructor(
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (pageId in _state.value.busyPageIds) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
         _state.update { it.copy(busyPageIds = (it.busyPageIds + pageId).toImmutableSet(), pagesError = null) }
         viewModelScope.launch {
             try {
                 repository.loadPageBundle(host, botId, pageId).onSuccess { bundle ->
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         _state.update { it.copy(selectedPageBundle = bundle, pagesError = null) }
                     }
                 }.onFailure { err ->
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         val gone = (err as? ParityFailureException)?.isGone == true
                         _state.update {
                             it.copy(
@@ -235,7 +277,7 @@ class BotParityViewModel @Inject constructor(
                     }
                 }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(busyPageIds = (it.busyPageIds - pageId).toImmutableSet()) }
                 }
             }
@@ -250,12 +292,12 @@ class BotParityViewModel @Inject constructor(
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (!_state.value.writable || pageId in _state.value.busyPageIds) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
         _state.update { it.copy(busyPageIds = (it.busyPageIds + pageId).toImmutableSet(), pagesError = null) }
         viewModelScope.launch {
             try {
                 repository.revokePage(host, botId, pageId).onSuccess { updated ->
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         _state.update { current ->
                             current.copy(
                                 pages = current.pages.map {
@@ -271,12 +313,12 @@ class BotParityViewModel @Inject constructor(
                         }
                     }
                 }.onFailure { err ->
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         _state.update { it.copy(pagesError = err.message) }
                     }
                 }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(busyPageIds = (it.busyPageIds - pageId).toImmutableSet()) }
                 }
             }
@@ -292,19 +334,21 @@ class BotParityViewModel @Inject constructor(
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingDashboard) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
         _state.update { it.copy(mutatingDashboard = true, dashboardError = null) }
         viewModelScope.launch {
             try {
                 repository.previewDashboard(host, botId, goal, milestones, widgets, staleAfterSec)
                     .onSuccess { dash ->
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
+                            pendingConfirmPreviewSha = null
+                            pendingConfirmRequestId = null
                             _state.update {
                                 it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
                             }
                         }
                     }.onFailure { err ->
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
                             val gone = (err as? ParityFailureException)?.isGone == true
                             _state.update {
                                 it.copy(
@@ -316,7 +360,7 @@ class BotParityViewModel @Inject constructor(
                         }
                     }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
@@ -327,15 +371,27 @@ class BotParityViewModel @Inject constructor(
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingDashboard) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
+        val cleanSha = previewSha256.trim()
+        val effectiveRequestId = requestId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (pendingConfirmPreviewSha == cleanSha && pendingConfirmRequestId != null) {
+                pendingConfirmRequestId!!
+            } else {
+                UUID.randomUUID().toString().also {
+                    pendingConfirmPreviewSha = cleanSha
+                    pendingConfirmRequestId = it
+                }
+            }
         _state.update { it.copy(mutatingDashboard = true, dashboardError = null) }
         viewModelScope.launch {
             try {
-                repository.confirmDashboard(host, botId, previewSha256, requestId, null)
+                repository.confirmDashboard(host, botId, cleanSha, effectiveRequestId, null)
                     .onSuccess {
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
+                            pendingConfirmPreviewSha = null
+                            pendingConfirmRequestId = null
                             val refreshed = repository.loadDashboard(host, botId)
-                            if (isCurrent(expectedGen, host, botId)) {
+                            if (isCurrentBinding(expectedBinding, host, botId)) {
                                 refreshed.onSuccess { dash ->
                                     _state.update {
                                         it.copy(
@@ -351,7 +407,7 @@ class BotParityViewModel @Inject constructor(
                             }
                         }
                     }.onFailure { err ->
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
                             val gone = (err as? ParityFailureException)?.isGone == true
                             _state.update {
                                 it.copy(
@@ -363,7 +419,7 @@ class BotParityViewModel @Inject constructor(
                         }
                     }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
@@ -374,12 +430,12 @@ class BotParityViewModel @Inject constructor(
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingDashboard) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
         _state.update { it.copy(mutatingDashboard = true, dashboardError = null) }
         viewModelScope.launch {
             try {
                 repository.updateDecisions(host, botId, items).onSuccess { updated ->
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         _state.update { current ->
                             val nextDash = (current.dashboard as? BotDashboardSnapshot.Active)
                                 ?.copy(decisionItems = updated) ?: current.dashboard
@@ -387,12 +443,12 @@ class BotParityViewModel @Inject constructor(
                         }
                     }
                 }.onFailure { err ->
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         _state.update { it.copy(dashboardError = err.message) }
                     }
                 }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
@@ -408,7 +464,7 @@ class BotParityViewModel @Inject constructor(
         val botId = boundBotId ?: return
         val draft = _state.value.memoryDraft ?: return
         if (!_state.value.writable || _state.value.mutatingMemory) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
         _state.update { it.copy(mutatingMemory = true, memoryError = null, memoryConflict = false) }
         viewModelScope.launch {
             try {
@@ -419,9 +475,9 @@ class BotParityViewModel @Inject constructor(
                     repository.updateMemory(host, botId, draftNoteId, draft)
                 }
                 res.onSuccess {
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         val reloaded = repository.loadMemory(host, botId, includeInactive = true)
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
                             _state.update { current ->
                                 current.copy(
                                     memoryNotes = reloaded.getOrNull()?.toImmutableList() ?: current.memoryNotes,
@@ -434,14 +490,14 @@ class BotParityViewModel @Inject constructor(
                         }
                     }
                 }.onFailure { err ->
-                    if (isCurrent(expectedGen, host, botId)) {
-                        val conflict = (err as? ParityFailureException)?.isConflict == true
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
+                        val conflict = isMemoryVersionConflict(err)
                         val refreshed = if (conflict) {
                             repository.loadMemory(host, botId, includeInactive = true).getOrNull()
                         } else {
                             null
                         }
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
                             _state.update { current ->
                                 current.copy(
                                     memoryNotes = refreshed?.toImmutableList() ?: current.memoryNotes,
@@ -454,35 +510,43 @@ class BotParityViewModel @Inject constructor(
                     }
                 }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(mutatingMemory = false) }
                 }
             }
         }
     }
 
-    fun approveMemoryProposal(note: BotMemoryNote) {
+    fun approveMemoryProposal(
+        note: BotMemoryNote,
+        editedTitle: String? = null,
+        editedBody: String? = null,
+    ) {
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingMemory) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
+        val changedTitle = editedTitle?.takeIf { it != note.title }
+        val changedBody = editedBody?.takeIf { it != note.body }
         val draft = BotMemoryDraft(
             noteId = note.noteId,
-            title = note.title,
-            body = note.body,
+            title = changedTitle ?: note.title,
+            body = changedBody ?: note.body,
             pinned = note.pinned,
             priority = note.priority,
             scopeRef = note.scopeRef,
             expectedRev = note.rev,
             expectedBodySha256 = note.bodySha256,
+            editedTitle = changedTitle,
+            editedBody = changedBody,
         )
         _state.update { it.copy(mutatingMemory = true, memoryError = null, memoryConflict = false) }
         viewModelScope.launch {
             try {
                 repository.approveMemory(host, botId, note.noteId, draft).onSuccess {
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         val reloaded = repository.loadMemory(host, botId, includeInactive = true)
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
                             _state.update { current ->
                                 current.copy(
                                     memoryNotes = reloaded.getOrNull()?.toImmutableList() ?: current.memoryNotes,
@@ -493,13 +557,13 @@ class BotParityViewModel @Inject constructor(
                         }
                     }
                 }.onFailure { err ->
-                    if (isCurrent(expectedGen, host, botId)) {
-                        val conflict = (err as? ParityFailureException)?.isConflict == true
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
+                        val conflict = isMemoryVersionConflict(err)
                         _state.update { it.copy(memoryConflict = conflict, memoryError = err.message) }
                     }
                 }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(mutatingMemory = false) }
                 }
             }
@@ -510,14 +574,14 @@ class BotParityViewModel @Inject constructor(
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingMemory) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
         _state.update { it.copy(mutatingMemory = true, memoryError = null, memoryConflict = false) }
         viewModelScope.launch {
             try {
                 repository.forgetMemory(host, botId, note.noteId, note.rev).onSuccess {
-                    if (isCurrent(expectedGen, host, botId)) {
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
                         val reloaded = repository.loadMemory(host, botId, includeInactive = true)
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
                             _state.update { current ->
                                 current.copy(
                                     memoryNotes = reloaded.getOrNull()?.toImmutableList() ?: current.memoryNotes,
@@ -528,13 +592,13 @@ class BotParityViewModel @Inject constructor(
                         }
                     }
                 }.onFailure { err ->
-                    if (isCurrent(expectedGen, host, botId)) {
-                        val conflict = (err as? ParityFailureException)?.isConflict == true
+                    if (isCurrentBinding(expectedBinding, host, botId)) {
+                        val conflict = isMemoryVersionConflict(err)
                         _state.update { it.copy(memoryConflict = conflict, memoryError = err.message) }
                     }
                 }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(mutatingMemory = false) }
                 }
             }
@@ -564,7 +628,9 @@ class BotParityViewModel @Inject constructor(
             }
             return
         }
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
+        val expectedChecklistLoad = ++checklistLoadGeneration
+        checklistLoadJob?.cancel()
         _state.update {
             it.copy(
                 checklistBlockId = cleanBlock,
@@ -573,9 +639,12 @@ class BotParityViewModel @Inject constructor(
                 checklistError = null,
             )
         }
-        viewModelScope.launch {
+        checklistLoadJob = viewModelScope.launch {
             repository.loadChecklist(host, botId, cleanBlock).onSuccess { snap ->
-                if (isCurrent(expectedGen, host, botId) && _state.value.checklistBlockId == cleanBlock) {
+                if (isCurrentBinding(expectedBinding, host, botId) &&
+                    checklistLoadGeneration == expectedChecklistLoad &&
+                    _state.value.checklistBlockId == cleanBlock
+                ) {
                     _state.update {
                         it.copy(
                             checklist = snap,
@@ -585,7 +654,10 @@ class BotParityViewModel @Inject constructor(
                     }
                 }
             }.onFailure { err ->
-                if (isCurrent(expectedGen, host, botId) && _state.value.checklistBlockId == cleanBlock) {
+                if (isCurrentBinding(expectedBinding, host, botId) &&
+                    checklistLoadGeneration == expectedChecklistLoad &&
+                    _state.value.checklistBlockId == cleanBlock
+                ) {
                     val capUnavailable = (err as? ParityFailureException)?.isCapabilityUnavailable == true
                     _state.update {
                         it.copy(
@@ -604,7 +676,7 @@ class BotParityViewModel @Inject constructor(
         val botId = boundBotId ?: return
         val blockId = _state.value.checklistBlockId ?: return
         if (!_state.value.writable || itemId in _state.value.busyChecklistItemIds) return
-        val expectedGen = generation
+        val expectedBinding = bindingGeneration
         _state.update {
             it.copy(
                 busyChecklistItemIds = (it.busyChecklistItemIds + itemId).toImmutableSet(),
@@ -615,15 +687,21 @@ class BotParityViewModel @Inject constructor(
             try {
                 repository.setChecklistItem(host, botId, blockId, itemId, checked, conversationId)
                     .onSuccess { updated ->
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId) &&
+                            _state.value.checklistBlockId == blockId
+                        ) {
                             _state.update { it.copy(checklist = updated, checklistError = null) }
                         }
                     }.onFailure { err ->
-                        if (isCurrent(expectedGen, host, botId)) {
+                        if (isCurrentBinding(expectedBinding, host, botId) &&
+                            _state.value.checklistBlockId == blockId
+                        ) {
                             val conflict = (err as? ParityFailureException)?.isConflict == true
                             if (conflict) {
                                 val refreshed = repository.loadChecklist(host, botId, blockId).getOrNull()
-                                if (isCurrent(expectedGen, host, botId)) {
+                                if (isCurrentBinding(expectedBinding, host, botId) &&
+                                    _state.value.checklistBlockId == blockId
+                                ) {
                                     _state.update { current ->
                                         current.copy(
                                             checklist = refreshed ?: current.checklist,
@@ -637,7 +715,7 @@ class BotParityViewModel @Inject constructor(
                         }
                     }
             } finally {
-                if (isCurrent(expectedGen, host, botId)) {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update {
                         it.copy(busyChecklistItemIds = (it.busyChecklistItemIds - itemId).toImmutableSet())
                     }

@@ -16,6 +16,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,11 +48,15 @@ class SessionParityViewModel @Inject constructor(
     private var boundHost: HostProfile? = null
     private var boundSessionId: String? = null
     private var generation: Long = 0L
+    private var refreshGeneration: Long = 0L
+    private var refreshJob: Job? = null
 
     fun bind(host: HostProfile?, sessionId: String?) {
         val cleanSession = sessionId?.trim()?.takeIf { it.isNotEmpty() }
         if (boundHost == host && boundSessionId == cleanSession) return
         generation++
+        refreshGeneration++
+        refreshJob?.cancel()
         boundHost = host
         boundSessionId = cleanSession
         _state.value = SessionParityUiState(
@@ -103,22 +108,24 @@ class SessionParityViewModel @Inject constructor(
         val host = boundHost ?: return
         val sessionId = boundSessionId ?: return
         val expectedGen = generation
+        val expectedRefresh = ++refreshGeneration
+        refreshJob?.cancel()
         _state.update { it.copy(loadingApprovals = true, approvalsError = null) }
-        viewModelScope.launch {
+        refreshJob = viewModelScope.launch {
             try {
                 repository.listToolApprovals(host, sessionId, "pending").onSuccess { items ->
-                    if (isCurrent(expectedGen, host, sessionId)) {
+                    if (isCurrent(expectedGen, host, sessionId) && refreshGeneration == expectedRefresh) {
                         _state.update {
                             it.copy(toolApprovals = items.toImmutableList(), approvalsError = null)
                         }
                     }
                 }.onFailure { err ->
-                    if (isCurrent(expectedGen, host, sessionId)) {
+                    if (isCurrent(expectedGen, host, sessionId) && refreshGeneration == expectedRefresh) {
                         _state.update { it.copy(approvalsError = err.message) }
                     }
                 }
             } finally {
-                if (isCurrent(expectedGen, host, sessionId)) {
+                if (isCurrent(expectedGen, host, sessionId) && refreshGeneration == expectedRefresh) {
                     _state.update { it.copy(loadingApprovals = false) }
                 }
             }
