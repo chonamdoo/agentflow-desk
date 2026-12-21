@@ -1,5 +1,5 @@
 use crate::theme::dim;
-use crate::ui_components::{render_wrap_row_between_clamped, render_wrap_row_tight};
+use crate::ui_components::render_wrap_row_between_clamped;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -706,31 +706,28 @@ fn render_setup_tool_row(
         .gap(px(space::S1_5U))
         .child(header_row);
     if let Some(meta) = meta_chip {
-        header_section = header_section.child(
-            render_wrap_row_tight()
-                .when_some(probe.clone(), |el, p| {
-                    el.on_children_prepainted(move |children, _, _| {
-                        if let Ok(mut map) = p.lock()
-                            && let Some(chip) = children.first().copied()
-                        {
-                            map.insert(meta_chip_key, chip);
-                        }
-                    })
+        header_section = header_section
+            .when_some(probe.clone(), |el, p| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = p.lock()
+                        && let Some(chip) = children.get(1).copied()
+                    {
+                        map.insert(meta_chip_key, chip);
+                    }
                 })
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .max_w_full()
-                        .px(px(space::S1_5U))
-                        .py(px(space::legacy::PX1_5))
-                        .rounded(px(radius::SM))
-                        .bg(rgb(palette.s3))
-                        .text_size(px(type_scale::XS3))
-                        .line_height(px(type_scale::LH_XS3))
-                        .text_color(rgb(palette.text_secondary))
-                        .child(meta),
-                ),
-        );
+            })
+            .child(
+                div()
+                    .w_full()
+                    .px(px(space::S1_5U))
+                    .py(px(space::legacy::PX1_5))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s3))
+                    .text_size(px(type_scale::XS3))
+                    .line_height(px(type_scale::LH_XS3))
+                    .text_color(rgb(palette.text_secondary))
+                    .child(meta),
+            );
     }
 
     let copy_cb = on_action.clone();
