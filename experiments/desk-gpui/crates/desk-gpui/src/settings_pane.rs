@@ -7507,7 +7507,9 @@ mod tests {
             .expect("providers object");
         assert!(!providers_obj.contains_key("accountFailover"));
         assert_eq!(
-            providers_obj.get("autoSwitchOnLimit").and_then(Value::as_bool),
+            providers_obj
+                .get("autoSwitchOnLimit")
+                .and_then(Value::as_bool),
             Some(false)
         );
 

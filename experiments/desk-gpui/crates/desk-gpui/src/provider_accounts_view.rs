@@ -3853,7 +3853,11 @@ mod tests {
         let guide =
             classify_account_recovery(&state.accounts[0], "Claude", &claude_items, false).unwrap();
         assert_eq!(guide.kind, ProviderAccountRecoveryKind::LimitExhausted);
-        assert!(guide.detail.contains("다른 계정으로 자동 전환하지 않습니다"));
+        assert!(
+            guide
+                .detail
+                .contains("다른 계정으로 자동 전환하지 않습니다")
+        );
         assert!(!guide.allow_cli_relogin);
 
         state

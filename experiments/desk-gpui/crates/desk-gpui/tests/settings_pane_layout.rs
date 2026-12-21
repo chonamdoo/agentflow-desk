@@ -604,7 +604,10 @@ fn is_forbidden_failover_probe_tag(tag: &str) -> bool {
 }
 
 #[cfg(feature = "gallery-observe")]
-fn is_forbidden_failover_text(text: &str) -> bool {
+const ALLOWED_NO_AUTO_SWITCH_GUIDE: &str = "다른 계정으로 자동 전환하지 않습니다";
+
+#[cfg(feature = "gallery-observe")]
+fn contains_raw_forbidden_failover_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     text.contains("자동 전환")
         || text.contains("자동전환")
@@ -625,6 +628,12 @@ fn is_forbidden_failover_text(text: &str) -> bool {
 }
 
 #[cfg(feature = "gallery-observe")]
+fn is_forbidden_failover_text(text: &str) -> bool {
+    text.split(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+        .any(contains_raw_forbidden_failover_text)
+}
+
+#[cfg(feature = "gallery-observe")]
 fn assert_observed_no_failover_controls(
     surface: &str,
     nodes: &[gpui::observe::ObservedNode],
@@ -633,7 +642,7 @@ fn assert_observed_no_failover_controls(
     if nodes.is_empty() {
         return Err(format!("{surface}: gallery-observe captured 0 nodes"));
     }
-    let mut rendered_texts: Vec<&str> = Vec::new();
+    let mut rendered_texts: Vec<(&str, &str)> = Vec::new();
     for node in nodes {
         if let Some(id) = node.id.as_deref()
             && is_forbidden_failover_probe_tag(id)
@@ -643,6 +652,14 @@ fn assert_observed_no_failover_controls(
             ));
         }
         if let Some(text) = node.text.as_ref() {
+            if text.text.contains(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+                && !text.shown.contains(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+            {
+                return Err(format!(
+                    "{surface}: allowed negative guide truncated in shown text '{}'",
+                    text.shown
+                ));
+            }
             for candidate in [text.text.as_str(), text.shown.as_str()] {
                 if is_forbidden_failover_text(candidate) {
                     return Err(format!(
@@ -650,7 +667,7 @@ fn assert_observed_no_failover_controls(
                     ));
                 }
             }
-            rendered_texts.push(text.text.as_str());
+            rendered_texts.push((text.text.as_str(), text.shown.as_str()));
         }
     }
     if rendered_texts.is_empty() {
@@ -659,14 +676,177 @@ fn assert_observed_no_failover_controls(
     for required in required_texts {
         if !rendered_texts
             .iter()
-            .any(|actual| actual.contains(required))
+            .any(|(full, shown)| full.contains(required) && shown.contains(required))
         {
             return Err(format!(
-                "{surface}: gallery-observe missing expected rendered text '{required}' (captured {} text nodes)",
+                "{surface}: gallery-observe missing expected visible text '{required}' (captured {} text nodes)",
                 rendered_texts.len()
             ));
         }
     }
+    Ok(())
+}
+
+#[cfg(feature = "gallery-observe")]
+fn observe_synthetic_text_element(
+    text: &str,
+    width: f32,
+    truncate: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<gpui::observe::ObservedNode> {
+    let mut el = div().w(px(width)).text_size(px(14.0));
+    if truncate {
+        el = el.truncate();
+    }
+    let mut root = el.child(text.to_string()).into_any_element();
+    window.observe_begin();
+    root.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(width)),
+            AvailableSpace::MinContent,
+        ),
+        window,
+        cx,
+    );
+    window.observe_take()
+}
+
+#[cfg(feature = "gallery-observe")]
+fn verify_failover_text_observer_controls(window: &mut Window, cx: &mut App) -> Result<(), String> {
+    match assert_observed_no_failover_controls(
+        "synthetic-empty-observation",
+        &[],
+        &[ALLOWED_NO_AUTO_SWITCH_GUIDE],
+    ) {
+        Err(err) if err.contains("captured 0 nodes") => {}
+        other => {
+            return Err(format!(
+                "synthetic empty observation control: expected 0-node failure, got {other:?}"
+            ));
+        }
+    }
+
+    let synthetic_marker = "합성 관찰 마커 · 자동 전환";
+    let marker_nodes = observe_synthetic_text_element(synthetic_marker, 360.0, false, window, cx);
+    let marker_observed = marker_nodes.iter().any(|node| {
+        node.text.as_ref().is_some_and(|text| {
+            text.text.contains(synthetic_marker) && text.shown.contains(synthetic_marker)
+        })
+    });
+    if !marker_observed {
+        return Err(format!(
+            "synthetic failover marker: gallery-observe did not capture '{synthetic_marker}' (nodes={})",
+            marker_nodes.len()
+        ));
+    }
+    match assert_observed_no_failover_controls(
+        "synthetic-failover-marker",
+        &marker_nodes,
+        &[synthetic_marker],
+    ) {
+        Ok(()) => {
+            return Err(
+                "synthetic failover marker: forbidden text unexpectedly passed".to_string(),
+            );
+        }
+        Err(err) if err.contains("rendered forbidden failover text") => {}
+        Err(err) => {
+            return Err(format!(
+                "synthetic failover marker: unexpected rejection reason: {err}"
+            ));
+        }
+    }
+
+    for (label, sample) in [
+        (
+            "extra-forbidden",
+            format!("{ALLOWED_NO_AUTO_SWITCH_GUIDE} · 백업 계정"),
+        ),
+        (
+            "adjoining-suffix-ko",
+            format!("{ALLOWED_NO_AUTO_SWITCH_GUIDE}자동 전환"),
+        ),
+        (
+            "adjoining-prefix-ko",
+            format!("자동 전환{ALLOWED_NO_AUTO_SWITCH_GUIDE}"),
+        ),
+        (
+            "adjoining-prefix-en",
+            format!("failover{ALLOWED_NO_AUTO_SWITCH_GUIDE}"),
+        ),
+        (
+            "adjoining-suffix-en",
+            format!("{ALLOWED_NO_AUTO_SWITCH_GUIDE}failover"),
+        ),
+    ] {
+        let nodes = observe_synthetic_text_element(&sample, 520.0, false, window, cx);
+        let observed = nodes.iter().any(|node| {
+            node.text
+                .as_ref()
+                .is_some_and(|text| text.text.contains(&sample) && text.shown.contains(&sample))
+        });
+        if !observed {
+            return Err(format!(
+                "synthetic {label}: gallery-observe did not capture '{sample}' (nodes={})",
+                nodes.len()
+            ));
+        }
+        match assert_observed_no_failover_controls(
+            &format!("synthetic-{label}"),
+            &nodes,
+            &[sample.as_str()],
+        ) {
+            Ok(()) => {
+                return Err(format!(
+                    "synthetic {label}: forbidden text alongside allowed guide unexpectedly passed"
+                ));
+            }
+            Err(err) if err.contains("rendered forbidden failover text") => {}
+            Err(err) => {
+                return Err(format!(
+                    "synthetic {label}: unexpected rejection reason: {err}"
+                ));
+            }
+        }
+    }
+
+    let truncated_nodes =
+        observe_synthetic_text_element(ALLOWED_NO_AUTO_SWITCH_GUIDE, 64.0, true, window, cx);
+    let truncation_observed = truncated_nodes.iter().any(|node| {
+        node.text.as_ref().is_some_and(|text| {
+            text.text.contains(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+                && !text.shown.contains(ALLOWED_NO_AUTO_SWITCH_GUIDE)
+        })
+    });
+    if !truncation_observed {
+        return Err(format!(
+            "synthetic truncated guide: gallery-observe did not capture truncated negative guide (nodes={})",
+            truncated_nodes.len()
+        ));
+    }
+    match assert_observed_no_failover_controls(
+        "synthetic-truncated-guide",
+        &truncated_nodes,
+        &[ALLOWED_NO_AUTO_SWITCH_GUIDE],
+    ) {
+        Ok(()) => {
+            return Err(
+                "synthetic truncated guide: truncated negative guide unexpectedly passed"
+                    .to_string(),
+            );
+        }
+        Err(err)
+            if err.contains("allowed negative guide truncated")
+                || err.contains("rendered forbidden failover text") => {}
+        Err(err) => {
+            return Err(format!(
+                "synthetic truncated guide: unexpected rejection reason: {err}"
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -737,9 +917,7 @@ fn measure_rendered_live_settings_pane(
                     });
 
                     let outer = outer_slot.borrow().ok_or_else(|| {
-                        format!(
-                            "live settings pane missing root bounds {tab:?}/{mode:?}@{width}"
-                        )
+                        format!("live settings pane missing root bounds {tab:?}/{mode:?}@{width}")
                     })?;
                     let root_left = f32::from(outer.left());
                     let root_right = f32::from(outer.right());
@@ -866,115 +1044,133 @@ fn measure_rendered_accounts_and_toast(
         return Err(format!("unexpected FailoverToast detail: {}", toast.detail));
     }
 
+    #[cfg(feature = "gallery-observe")]
+    verify_failover_text_observer_controls(window, cx)?;
+
+    let mut limit_accounts_state = accounts_state.clone();
+    let first_account = limit_accounts_state
+        .accounts
+        .first_mut()
+        .ok_or_else(|| "provider accounts limit state: missing account".to_string())?;
+    first_account.status.failure_class = Some("subscription_limit_exhausted".to_string());
+
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         let palette = ThemePalette::for_mode(mode);
-        for width in [380.0_f32, 760.0] {
-            let probe = Arc::new(Mutex::new(BTreeMap::new()));
-            let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
-            let outer_cap = Rc::clone(&outer_slot);
-            let sections_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
-                Rc::new(RefCell::new(Vec::new()));
-            let sections_cap = Rc::clone(&sections_slot);
-            let card = render_provider_accounts_settings_observed(
-                accounts_state,
-                palette,
-                |_| {},
-                Some(Arc::clone(&probe)),
-            )
-            .on_children_prepainted(move |children, _, _| {
-                *sections_cap.borrow_mut() = children;
-            });
-            let mut root = div()
-                .w(px(width))
+        for (surface_prefix, state) in [
+            ("provider accounts", accounts_state),
+            ("provider accounts limit state", &limit_accounts_state),
+        ] {
+            for width in [380.0_f32, 760.0] {
+                let probe = Arc::new(Mutex::new(BTreeMap::new()));
+                let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+                let outer_cap = Rc::clone(&outer_slot);
+                let sections_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let sections_cap = Rc::clone(&sections_slot);
+                let card = render_provider_accounts_settings_observed(
+                    state,
+                    palette,
+                    |_| {},
+                    Some(Arc::clone(&probe)),
+                )
                 .on_children_prepainted(move |children, _, _| {
-                    if let Some(first) = children.first().copied() {
-                        *outer_cap.borrow_mut() = Some(first);
+                    *sections_cap.borrow_mut() = children;
+                });
+                let mut root = div()
+                    .w(px(width))
+                    .on_children_prepainted(move |children, _, _| {
+                        if let Some(first) = children.first().copied() {
+                            *outer_cap.borrow_mut() = Some(first);
+                        }
+                    })
+                    .child(card)
+                    .into_any_element();
+                #[cfg(feature = "gallery-observe")]
+                window.observe_begin();
+                root.prepaint_as_root(
+                    point(px(0.0), px(0.0)),
+                    size(
+                        AvailableSpace::Definite(px(width)),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                );
+                #[cfg(feature = "gallery-observe")]
+                let observed_nodes = window.observe_take();
+                let outer = outer_slot
+                    .borrow()
+                    .ok_or_else(|| format!("missing {surface_prefix} bounds {mode:?}@{width}"))?;
+                if f32::from(outer.size.width) <= 0.0
+                    || f32::from(outer.size.height) <= 0.0
+                    || f32::from(outer.right()) > width + 1.0
+                {
+                    return Err(format!(
+                        "{surface_prefix} bounds invalid at {mode:?}@{width}: {outer:?}"
+                    ));
+                }
+                let sections = sections_slot.borrow();
+                if sections.len() != 3 {
+                    return Err(format!(
+                        "{surface_prefix} expected 3 top-level sections at {mode:?}@{width}, got {}",
+                        sections.len()
+                    ));
+                }
+                for (ix, sb) in sections.iter().enumerate() {
+                    if f32::from(sb.size.width) <= 0.0
+                        || f32::from(sb.size.height) <= 0.0
+                        || f32::from(sb.right()) > f32::from(outer.right()) + 1.0
+                    {
+                        return Err(format!(
+                            "{surface_prefix} section #{ix} invalid at {mode:?}@{width}: {sb:?}"
+                        ));
                     }
-                })
-                .child(card)
-                .into_any_element();
-            #[cfg(feature = "gallery-observe")]
-            window.observe_begin();
-            root.prepaint_as_root(
-                point(px(0.0), px(0.0)),
-                size(
-                    AvailableSpace::Definite(px(width)),
-                    AvailableSpace::MinContent,
-                ),
-                window,
-                cx,
-            );
-            #[cfg(feature = "gallery-observe")]
-            let observed_nodes = window.observe_take();
-            let outer = outer_slot
-                .borrow()
-                .ok_or_else(|| format!("missing provider accounts bounds {mode:?}@{width}"))?;
-            if f32::from(outer.size.width) <= 0.0
-                || f32::from(outer.size.height) <= 0.0
-                || f32::from(outer.right()) > width + 1.0
-            {
-                return Err(format!(
-                    "provider accounts bounds invalid at {mode:?}@{width}: {outer:?}"
-                ));
-            }
-            let sections = sections_slot.borrow();
-            if sections.len() != 3 {
-                return Err(format!(
-                    "provider accounts expected 3 top-level sections at {mode:?}@{width}, got {}",
-                    sections.len()
-                ));
-            }
-            for (ix, sb) in sections.iter().enumerate() {
-                if f32::from(sb.size.width) <= 0.0
-                    || f32::from(sb.size.height) <= 0.0
-                    || f32::from(sb.right()) > f32::from(outer.right()) + 1.0
-                {
+                }
+                let probe_map = probe.lock().expect("provider accounts probe");
+                for required_key in [
+                    "accounts-card-first",
+                    "accounts-card-last",
+                    "acct-row-0-info",
+                    "acct-row-0-actions",
+                ] {
+                    let pb = probe_map.get(required_key).copied().ok_or_else(|| {
+                        format!(
+                            "missing {surface_prefix} probe key '{required_key}' at {mode:?}@{width}"
+                        )
+                    })?;
+                    if f32::from(pb.size.width) <= 0.0
+                        || f32::from(pb.size.height) <= 0.0
+                        || f32::from(pb.right()) > f32::from(outer.right()) + 1.0
+                    {
+                        return Err(format!(
+                            "invalid {surface_prefix} probe '{required_key}' at {mode:?}@{width}: {pb:?}"
+                        ));
+                    }
+                }
+                if probe_map.keys().any(|k| is_forbidden_failover_probe_tag(k)) {
                     return Err(format!(
-                        "provider accounts section #{ix} invalid at {mode:?}@{width}: {sb:?}"
+                        "unexpected failover control probe key at {surface_prefix} {mode:?}@{width}: {:?}",
+                        probe_map.keys().collect::<Vec<_>>()
                     ));
                 }
-            }
-            let probe_map = probe.lock().expect("provider accounts probe");
-            for required_key in [
-                "accounts-card-first",
-                "accounts-card-last",
-                "acct-row-0-info",
-                "acct-row-0-actions",
-            ] {
-                let pb = probe_map.get(required_key).copied().ok_or_else(|| {
-                    format!(
-                        "missing provider accounts probe key '{required_key}' at {mode:?}@{width}"
-                    )
-                })?;
-                if f32::from(pb.size.width) <= 0.0
-                    || f32::from(pb.size.height) <= 0.0
-                    || f32::from(pb.right()) > f32::from(outer.right()) + 1.0
+                #[cfg(feature = "gallery-observe")]
                 {
-                    return Err(format!(
-                        "invalid provider accounts probe '{required_key}' at {mode:?}@{width}: {pb:?}"
-                    ));
+                    let mut required_texts = vec![
+                        "프로바이더 및 계정",
+                        "Claude Main",
+                        "Claude Backup",
+                        "Codex Main",
+                    ];
+                    if surface_prefix == "provider accounts limit state" {
+                        required_texts.push(ALLOWED_NO_AUTO_SWITCH_GUIDE);
+                    }
+                    assert_observed_no_failover_controls(
+                        &format!("{surface_prefix} {mode:?}@{width}"),
+                        &observed_nodes,
+                        &required_texts,
+                    )?;
                 }
             }
-            if probe_map
-                .keys()
-                .any(|k| is_forbidden_failover_probe_tag(k))
-            {
-                return Err(format!(
-                    "unexpected failover control probe key at {mode:?}@{width}: {:?}",
-                    probe_map.keys().collect::<Vec<_>>()
-                ));
-            }
-            #[cfg(feature = "gallery-observe")]
-            assert_observed_no_failover_controls(
-                &format!("provider accounts {mode:?}@{width}"),
-                &observed_nodes,
-                &[
-                    "프로바이더 및 계정",
-                    "Claude Main",
-                    "Claude Backup",
-                    "Codex Main",
-                ],
-            )?;
         }
 
         let toast_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
@@ -994,8 +1190,6 @@ fn measure_rendered_accounts_and_toast(
                 |_, _| {},
             ))
             .into_any_element();
-        #[cfg(feature = "gallery-observe")]
-        window.observe_begin();
         toast_root.prepaint_as_root(
             point(px(0.0), px(0.0)),
             size(
@@ -1005,22 +1199,6 @@ fn measure_rendered_accounts_and_toast(
             window,
             cx,
         );
-        #[cfg(feature = "gallery-observe")]
-        {
-            let toast_nodes = window.observe_take();
-            let detected_forbidden = toast_nodes.iter().any(|node| {
-                node.text.as_ref().is_some_and(|text| {
-                    is_forbidden_failover_text(text.text.as_str())
-                        || is_forbidden_failover_text(text.shown.as_str())
-                })
-            });
-            if !detected_forbidden {
-                return Err(format!(
-                    "failover toast negative control {mode:?}: gallery-observe did not capture forbidden '자동 전환' text (nodes={})",
-                    toast_nodes.len()
-                ));
-            }
-        }
         let tb = toast_slot
             .borrow()
             .ok_or_else(|| format!("missing failover toast bounds {mode:?}"))?;
@@ -1053,83 +1231,84 @@ fn verify_account_failover_real_server_e2e(
     let runtime =
         Arc::new(tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?);
 
-    let (c1_id, c2_id, x1_id) = runtime.block_on(async {
-        let client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
-            .expect("DeskClient");
-        let health = DeskClient::probe_health(&base_url_1)
-            .await
-            .expect("probe_health");
-        assert!(health.ok, "af-desk-server health not ok: {health:?}");
+    let (c1_id, c2_id, x1_id) =
+        runtime.block_on(async {
+            let client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
+                .expect("DeskClient");
+            let health = DeskClient::probe_health(&base_url_1)
+                .await
+                .expect("probe_health");
+            assert!(health.ok, "af-desk-server health not ok: {health:?}");
 
-        let c1 = client
-            .create_provider_account(&CreateProviderAccountRequest {
-                provider_kind: "claude".to_string(),
-                label: Some("Claude Main".to_string()),
-                display_alias: None,
-                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-                profile_isolation: Some("isolated_dir".to_string()),
-                api_key: None,
-                endpoint_url: None,
-                default_model: None,
-                default_effort: None,
-            })
-            .await
-            .expect("create c1");
-        let c2 = client
-            .create_provider_account(&CreateProviderAccountRequest {
-                provider_kind: "claude".to_string(),
-                label: Some("Claude Backup".to_string()),
-                display_alias: None,
-                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-                profile_isolation: Some("isolated_dir".to_string()),
-                api_key: None,
-                endpoint_url: None,
-                default_model: None,
-                default_effort: None,
-            })
-            .await
-            .expect("create c2");
-        let x1 = client
-            .create_provider_account(&CreateProviderAccountRequest {
-                provider_kind: "codex".to_string(),
-                label: Some("Codex Main".to_string()),
-                display_alias: None,
-                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-                profile_isolation: Some("isolated_dir".to_string()),
-                api_key: None,
-                endpoint_url: None,
-                default_model: None,
-                default_effort: None,
-            })
-            .await
-            .expect("create x1");
+            let c1 = client
+                .create_provider_account(&CreateProviderAccountRequest {
+                    provider_kind: "claude".to_string(),
+                    label: Some("Claude Main".to_string()),
+                    display_alias: None,
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: Some("isolated_dir".to_string()),
+                    api_key: None,
+                    endpoint_url: None,
+                    default_model: None,
+                    default_effort: None,
+                })
+                .await
+                .expect("create c1");
+            let c2 = client
+                .create_provider_account(&CreateProviderAccountRequest {
+                    provider_kind: "claude".to_string(),
+                    label: Some("Claude Backup".to_string()),
+                    display_alias: None,
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: Some("isolated_dir".to_string()),
+                    api_key: None,
+                    endpoint_url: None,
+                    default_model: None,
+                    default_effort: None,
+                })
+                .await
+                .expect("create c2");
+            let x1 = client
+                .create_provider_account(&CreateProviderAccountRequest {
+                    provider_kind: "codex".to_string(),
+                    label: Some("Codex Main".to_string()),
+                    display_alias: None,
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: Some("isolated_dir".to_string()),
+                    api_key: None,
+                    endpoint_url: None,
+                    default_model: None,
+                    default_effort: None,
+                })
+                .await
+                .expect("create x1");
 
-        let legacy_resp = client
-            .patch_settings(&json!({ "providers": { "autoSwitchOnLimit": true } }))
-            .await
-            .map_err(|_| "legacy-global-patch: PATCH /api/settings failed".to_string())?;
-        assert_failover_json_disabled("legacy-global-patch", &legacy_resp)?;
-        if legacy_resp["providers"]["autoSwitchOnLimit"] != Value::Bool(false) {
-            return Err("legacy-global-patch: expected autoSwitchOnLimit=false in response".to_string());
-        }
-        let legacy_snap = client
-            .get_snapshot()
-            .await
-            .map_err(|_| "legacy-global-patch: post-write GET /api/snapshot failed".to_string())?;
-        assert_failover_json_disabled("legacy-global-patch", &legacy_snap.settings)?;
-        let legacy_doc = client
-            .get_settings_document()
-            .await
-            .map_err(|_| "legacy-global-patch: post-write GET /api/settings failed".to_string())?;
-        if legacy_doc.providers.auto_switch_on_limit {
-            return Err(
-                "legacy-global-patch: GET /api/settings auto_switch_on_limit must be false"
-                    .to_string(),
-            );
-        }
+            let legacy_resp = client
+                .patch_settings(&json!({ "providers": { "autoSwitchOnLimit": true } }))
+                .await
+                .map_err(|_| "legacy-global-patch: PATCH /api/settings failed".to_string())?;
+            assert_failover_json_disabled("legacy-global-patch", &legacy_resp)?;
+            if legacy_resp["providers"]["autoSwitchOnLimit"] != Value::Bool(false) {
+                return Err(
+                    "legacy-global-patch: expected autoSwitchOnLimit=false in response".to_string(),
+                );
+            }
+            let legacy_snap = client.get_snapshot().await.map_err(|_| {
+                "legacy-global-patch: post-write GET /api/snapshot failed".to_string()
+            })?;
+            assert_failover_json_disabled("legacy-global-patch", &legacy_snap.settings)?;
+            let legacy_doc = client.get_settings_document().await.map_err(|_| {
+                "legacy-global-patch: post-write GET /api/settings failed".to_string()
+            })?;
+            if legacy_doc.providers.auto_switch_on_limit {
+                return Err(
+                    "legacy-global-patch: GET /api/settings auto_switch_on_limit must be false"
+                        .to_string(),
+                );
+            }
 
-        Ok::<_, String>((c1.account.id, c2.account.id, x1.account.id))
-    })?;
+            Ok::<_, String>((c1.account.id, c2.account.id, x1.account.id))
+        })?;
 
     let check_client = DeskClient::new(DeskConfig::new(&base_url_1, token).expect("DeskConfig"))
         .expect("DeskClient");
@@ -1164,20 +1343,15 @@ fn verify_account_failover_real_server_e2e(
     let mut accounts_state = ProviderAccountsViewState::default();
     let mut pump = BackendPump::new(&ui_rx, &pane, &mut accounts_state);
 
-    pump.wait_until(
-        "initial-load",
-        cx,
-        Duration::from_secs(10),
-        |_, a, c| {
-            c.snapshots >= 1
-                && c.settings_loads_ok >= 1
-                && c.provider_accounts_ok >= 1
-                && c.usage_limits_ok >= 1
-                && a.accounts.iter().any(|item| item.account.id == c1_id)
-                && a.accounts.iter().any(|item| item.account.id == c2_id)
-                && a.accounts.iter().any(|item| item.account.id == x1_id)
-        },
-    )?;
+    pump.wait_until("initial-load", cx, Duration::from_secs(10), |_, a, c| {
+        c.snapshots >= 1
+            && c.settings_loads_ok >= 1
+            && c.provider_accounts_ok >= 1
+            && c.usage_limits_ok >= 1
+            && a.accounts.iter().any(|item| item.account.id == c1_id)
+            && a.accounts.iter().any(|item| item.account.id == c2_id)
+            && a.accounts.iter().any(|item| item.account.id == x1_id)
+    })?;
     if pump.counters.settings_loads_err != 0 || pump.counters.provider_accounts_err != 0 {
         return Err("initial-load: unexpected backend load error".to_string());
     }
@@ -1210,7 +1384,10 @@ fn verify_account_failover_real_server_e2e(
         pump.last_snapshot_settings = None;
         let expected_ok = pump.counters.settings_patches_ok + 1;
         let expected_err = pump.counters.settings_patches_err;
-        backend.patch_settings_document(conn_gen, legacy_failover_patch(provider, Some(enable), None));
+        backend.patch_settings_document(
+            conn_gen,
+            legacy_failover_patch(provider, Some(enable), None),
+        );
         pump.wait_until(phase, cx, Duration::from_secs(10), |_, _, c| {
             c.settings_patches_ok >= expected_ok || c.settings_patches_err > expected_err
         })?;
@@ -1279,7 +1456,10 @@ fn verify_account_failover_real_server_e2e(
     )?;
 
     for (phase, ids) in [
-        ("claude-add-second-backup", vec![c2_id.clone(), c1_id.clone()]),
+        (
+            "claude-add-second-backup",
+            vec![c2_id.clone(), c1_id.clone()],
+        ),
         ("claude-reorder-backup", vec![c1_id.clone(), c2_id.clone()]),
         ("claude-remove-backup", vec![c1_id.clone()]),
         ("claude-readd-backup", vec![c1_id.clone(), c2_id.clone()]),
@@ -1409,7 +1589,8 @@ fn verify_account_failover_real_server_e2e(
         cx,
         Duration::from_secs(10),
         |_, _, c| {
-            c.settings_patches_ok >= expected_patch_ok || c.settings_patches_err > expected_patch_err
+            c.settings_patches_ok >= expected_patch_ok
+                || c.settings_patches_err > expected_patch_err
         },
     )?;
     if pump.counters.settings_patches_err != expected_patch_err {
@@ -1451,10 +1632,10 @@ fn verify_account_failover_real_server_e2e(
     measure_rendered_live_settings_pane(&pane, window, cx)?;
 
     pump.drain("offline-pre-shutdown-drain", cx)?;
-    let confirmed_compaction_before =
-        pane.read_with(cx, |p, _| p.confirmed_compaction_threshold());
-    let compaction_input_before =
-        pane.read_with(cx, |p, _| p.global_compaction_threshold_input.text().to_string());
+    let confirmed_compaction_before = pane.read_with(cx, |p, _| p.confirmed_compaction_threshold());
+    let compaction_input_before = pane.read_with(cx, |p, _| {
+        p.global_compaction_threshold_input.text().to_string()
+    });
     let optimistic_compaction_pct = if confirmed_compaction_before == Some(75) {
         40
     } else {
@@ -1593,9 +1774,7 @@ fn verify_account_failover_real_server_e2e(
             return Err("offline-patch-error: mobile switch mutated on failure".to_string());
         }
         if p.settings.effective_auto_compact_threshold_percent() != confirmed_compaction_before {
-            return Err(
-                "offline-patch-error: compaction threshold mutated on failure".to_string(),
-            );
+            return Err("offline-patch-error: compaction threshold mutated on failure".to_string());
         }
         if !p
             .notice
@@ -1658,15 +1837,8 @@ fn verify_account_failover_real_server_e2e(
                 accounts_2.accounts.len()
             ));
         }
-        if accounts_2
-            .accounts
-            .first()
-            .map(|a| a.account.id.as_str())
-            != Some(c2_id.as_str())
-        {
-            return Err(
-                "restart-api-check: expected c2 first after restart".to_string(),
-            );
+        if accounts_2.accounts.first().map(|a| a.account.id.as_str()) != Some(c2_id.as_str()) {
+            return Err("restart-api-check: expected c2 first after restart".to_string());
         }
         Ok::<_, String>(())
     })?;
@@ -1685,17 +1857,12 @@ fn verify_account_failover_real_server_e2e(
     let mut accounts_state_2 = ProviderAccountsViewState::default();
     let mut pump_2 = BackendPump::new(&ui_rx_2, &pane_2, &mut accounts_state_2);
 
-    pump_2.wait_until(
-        "restart-reload",
-        cx,
-        Duration::from_secs(10),
-        |_, a, c| {
-            c.snapshots >= 1
-                && c.settings_loads_ok >= 1
-                && c.provider_accounts_ok >= 1
-                && a.accounts.len() == 3
-        },
-    )?;
+    pump_2.wait_until("restart-reload", cx, Duration::from_secs(10), |_, a, c| {
+        c.snapshots >= 1
+            && c.settings_loads_ok >= 1
+            && c.provider_accounts_ok >= 1
+            && a.accounts.len() == 3
+    })?;
     if pump_2.counters.settings_loads_err != 0 || pump_2.counters.provider_accounts_err != 0 {
         return Err("restart-reload: unexpected backend load error".to_string());
     }
