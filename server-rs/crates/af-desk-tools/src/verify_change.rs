@@ -8,15 +8,233 @@ use af_review_gate::{
     manifest::{DiffIntegrity, ManifestBuildInput, ReviewManifest, build_manifest},
     policy::DEFAULT_POLICY_REL_PATH,
     readiness::{DIRECTORY_ENV, Target, private_directory, review_pair},
+    sha256_hex,
+    submission::parse_submission_json,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     env, fs,
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
-const USAGE: &str = "verify-change [--round N] --plan <base-ref> | verify-change [--round N] <base-ref> <project> <run> <left.json> <right.json>";
+
+const USAGE: &str = "verify-change [--round N] --plan <base-ref> | verify-change [--round N] [--managed] <base-ref> <project> <run> <left.json> <right.json>";
+const MANAGED_EXECUTION_SCHEMA: &str = "af-local-review-execution/1";
+const MAX_MANAGED_INPUT_BYTES: usize = 64 * 1024;
+const MAX_EXECUTION_ATTEMPTS: u8 = 2;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedReviewer {
+    slot: u8,
+    attempt: u8,
+    session: String,
+    #[serde(rename = "submissionDigest")]
+    submission_digest: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedExecution {
+    schema: String,
+    number: u64,
+    project: String,
+    run: String,
+    round: u8,
+    head: String,
+    #[serde(rename = "mergeBase")]
+    merge_base: String,
+    manifest: String,
+    generation: u64,
+    #[serde(rename = "historyRevision")]
+    history_revision: u64,
+    #[serde(rename = "historyDigest")]
+    history_digest: String,
+    reviewers: [ManagedReviewer; 2],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction<'a> {
+    Plan {
+        round: u8,
+        base: &'a str,
+    },
+    Verify {
+        round: u8,
+        managed: bool,
+        args: [&'a str; 5],
+    },
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_round(value: &str) -> Result<u8, String> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid_round".into());
+    }
+    let n = value.parse::<u8>().map_err(|_| "invalid_round")?;
+    if !(1..=af_review_gate::rounds::MAX_REVIEW_ROUNDS).contains(&n) {
+        return Err("invalid_round".into());
+    }
+    Ok(n)
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction<'_>, String> {
+    let mut round: Option<u8> = None;
+    let mut managed = false;
+    let mut plan = false;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--round" {
+            if round.is_some() {
+                return Err("duplicate_round".into());
+            }
+            let value = args.get(idx + 1).ok_or("invalid_round")?;
+            round = Some(parse_round(value)?);
+            idx += 2;
+        } else if arg == "--managed" {
+            if managed {
+                return Err("duplicate_managed_flag".into());
+            }
+            managed = true;
+            idx += 1;
+        } else if arg == "--plan" {
+            if plan {
+                return Err(USAGE.into());
+            }
+            plan = true;
+            idx += 1;
+        } else if arg.starts_with("--") {
+            return Err(USAGE.into());
+        } else {
+            positional.push(arg);
+            idx += 1;
+        }
+    }
+    if plan {
+        if managed || positional.len() != 1 {
+            return Err(USAGE.into());
+        }
+        return Ok(CliAction::Plan {
+            round: round.unwrap_or(1),
+            base: positional[0],
+        });
+    }
+    if managed && round.is_none() {
+        return Err("managed_round_required".into());
+    }
+    if positional.len() != 5 {
+        return Err(USAGE.into());
+    }
+    Ok(CliAction::Verify {
+        round: round.unwrap_or(1),
+        managed,
+        args: [
+            positional[0],
+            positional[1],
+            positional[2],
+            positional[3],
+            positional[4],
+        ],
+    })
+}
+
+fn read_managed_input(reader: impl Read) -> Result<ManagedExecution, String> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_MANAGED_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| "invalid_managed_execution")?;
+    if buf.is_empty() || buf.len() > MAX_MANAGED_INPUT_BYTES {
+        return Err("invalid_managed_execution".into());
+    }
+    serde_json::from_slice(&buf).map_err(|_| "invalid_managed_execution".into())
+}
+
+fn validate_managed_execution(
+    managed: &ManagedExecution,
+    cli_round: u8,
+    project: &str,
+    run: &str,
+    head: &str,
+    m: &ReviewManifest,
+    submissions: [&str; 2],
+) -> Result<(), String> {
+    if managed.schema != MANAGED_EXECUTION_SCHEMA
+        || managed.number == 0
+        || managed.project != project
+        || managed.run != run
+        || managed.generation == 0
+        || managed.history_revision == 0
+        || !is_lower_hex(&managed.history_digest, 64)
+    {
+        return Err("invalid_managed_execution".into());
+    }
+    if managed.round != cli_round
+        || !(1..=af_review_gate::rounds::MAX_REVIEW_ROUNDS).contains(&managed.round)
+        || managed.round != m.round
+    {
+        return Err("managed_round_mismatch".into());
+    }
+    let head_lower = head.to_ascii_lowercase();
+    let base_lower = m.base_sha.to_ascii_lowercase();
+    let manifest_sha = m.canonical_sha256();
+    if !is_lower_hex(&managed.head, 40)
+        || !is_lower_hex(&managed.merge_base, 40)
+        || !is_lower_hex(&managed.manifest, 64)
+        || managed.head != head_lower
+        || managed.merge_base != base_lower
+        || managed.manifest != manifest_sha
+    {
+        return Err("managed_target_mismatch".into());
+    }
+    let r0 = &managed.reviewers[0];
+    let r1 = &managed.reviewers[1];
+    if r0.slot == r1.slot || r0.slot > 1 || r1.slot > 1 {
+        return Err("invalid_managed_execution".into());
+    }
+    for r in [&r0, &r1] {
+        if !(1..=MAX_EXECUTION_ATTEMPTS).contains(&r.attempt) {
+            return Err("execution_budget_exceeded".into());
+        }
+        if r.session.trim().is_empty()
+            || r.session.trim() != r.session
+            || !is_lower_hex(&r.submission_digest, 64)
+        {
+            return Err("invalid_managed_execution".into());
+        }
+    }
+    if r0.session == r1.session || r0.submission_digest == r1.submission_digest {
+        return Err("independent_reviews_required".into());
+    }
+    let parsed_sessions = [
+        parse_submission_json(submissions[0])
+            .map_err(|_| "invalid_review")?
+            .reviewer
+            .session,
+        parse_submission_json(submissions[1])
+            .map_err(|_| "invalid_review")?
+            .reviewer
+            .session,
+    ];
+    let file_digests = [
+        sha256_hex(submissions[0].as_bytes()),
+        sha256_hex(submissions[1].as_bytes()),
+    ];
+    for r in [r0, r1] {
+        let idx = usize::from(r.slot);
+        if parsed_sessions[idx].trim() != r.session || file_digests[idx] != r.submission_digest {
+            return Err("managed_submission_mismatch".into());
+        }
+    }
+    Ok(())
+}
 
 fn manifest(root: &Path, base_ref: &str, head: &str, round: u8) -> Result<ReviewManifest, String> {
     ensure_clean_working_tree(root)?;
@@ -124,15 +342,28 @@ fn submission(root: &Path, file: &str) -> Result<String, String> {
     Ok(s)
 }
 
-fn verify(
-    root: &Path,
-    dir: &Path,
-    args: [&str; 5],
+struct VerifyParams<'a> {
+    root: &'a Path,
+    dir: &'a Path,
+    args: [&'a str; 5],
     round: u8,
+    managed: Option<&'a ManagedExecution>,
     target_dir: Option<PathBuf>,
+}
+
+fn verify_with_managed(
+    params: VerifyParams<'_>,
     runner: &mut dyn CommandRunner,
+    recheck_managed: &dyn Fn() -> Result<(), String>,
 ) -> Result<Value, String> {
-    let [base, project, run, left, right] = args;
+    let VerifyParams {
+        root,
+        dir,
+        args: [base, project, run, left, right],
+        round,
+        managed,
+        target_dir,
+    } = params;
     let head = resolve_commit_sha(root, "HEAD")?;
     let target = Target::new(project, run, &head)?;
     let dir = private_directory(dir, root)?;
@@ -151,7 +382,20 @@ fn verify(
         Err(_) => return Err("cannot_revoke_receipt".into()),
     }
     let m = manifest(root, base, &head, round)?;
-    let pair = review_pair(&m, [&submission(root, left)?, &submission(root, right)?])?;
+    let left_raw = submission(root, left)?;
+    let right_raw = submission(root, right)?;
+    if let Some(binding) = managed {
+        validate_managed_execution(
+            binding,
+            round,
+            project,
+            run,
+            &head,
+            &m,
+            [&left_raw, &right_raw],
+        )?;
+    }
+    let pair = review_pair(&m, [&left_raw, &right_raw])?;
     let suites = regressions(root, &head)?;
     let count = suites.len();
     if count == 0
@@ -206,10 +450,28 @@ fn verify(
     {
         return Err("checkout_changed".into());
     }
+    if managed.is_some() {
+        recheck_managed()?;
+    }
     tmp.persist(&path).map_err(|_| "cannot_publish_receipt")?;
-    Ok(
-        json!({"head_sha":head,"base_sha":m.base_sha,"regressions":count,"receipt":path.file_name().and_then(|s|s.to_str()),"report_sha256":af_review_gate::sha256_hex(&bytes)}),
-    )
+    let mut result = json!({
+        "head_sha": head,
+        "base_sha": m.base_sha,
+        "regressions": count,
+        "receipt": path.file_name().and_then(|s| s.to_str()),
+        "report_sha256": sha256_hex(&bytes),
+    });
+    if let Some(binding) = managed {
+        let obj = result
+            .as_object_mut()
+            .ok_or_else(|| "report_encoding".to_string())?;
+        obj.insert("round".into(), json!(binding.round));
+        obj.insert("generation".into(), json!(binding.generation));
+        obj.insert("manifest_sha256".into(), json!(binding.manifest));
+        obj.insert("history_revision".into(), json!(binding.history_revision));
+        obj.insert("history_digest".into(), json!(binding.history_digest));
+    }
+    Ok(result)
 }
 
 fn ensure_root(root: &Path) -> Result<(), String> {
@@ -227,33 +489,39 @@ fn execute(args: &[String]) -> Result<Value, String> {
         .and_then(|p| p.canonicalize())
         .map_err(|_| "invalid_working_directory")?;
     ensure_root(&root)?;
-    let (round, args) = match args {
-        [flag, value, rest @ ..] if flag == "--round" => {
-            let n = value.parse::<u8>().map_err(|_| "invalid_round")?;
-            if !(1..=af_review_gate::rounds::MAX_REVIEW_ROUNDS).contains(&n) {
-                return Err("invalid_round".into());
-            }
-            (n, rest)
-        }
-        _ => (1, args),
-    };
-    match args {
-        [flag, base] if flag == "--plan" => {
+    match parse_cli_args(args)? {
+        CliAction::Plan { round, base } => {
             let head = resolve_commit_sha(&root, "HEAD")?;
             let m = manifest(&root, base, &head, round)?;
             Ok(
                 json!({"base_sha":m.base_sha,"head_sha":head,"manifest_sha256":m.canonical_sha256(),"round":m.round,"paths":m.reviewable_paths()}),
             )
         }
-        [base, project, run, a, b] => verify(
-            &root,
-            &PathBuf::from(env::var_os(DIRECTORY_ENV).ok_or("missing_evidence_directory")?),
-            [base, project, run, a, b],
+        CliAction::Verify {
             round,
-            env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
-            &mut ProcessCommandRunner,
-        ),
-        _ => Err(USAGE.into()),
+            managed,
+            args,
+        } => {
+            let binding = if managed {
+                Some(read_managed_input(io::stdin().lock())?)
+            } else {
+                None
+            };
+            verify_with_managed(
+                VerifyParams {
+                    root: &root,
+                    dir: &PathBuf::from(
+                        env::var_os(DIRECTORY_ENV).ok_or("missing_evidence_directory")?,
+                    ),
+                    args,
+                    round,
+                    managed: binding.as_ref(),
+                    target_dir: env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
+                },
+                &mut ProcessCommandRunner,
+                &|| Ok(()),
+            )
+        }
     }
 }
 
@@ -280,6 +548,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn journey(tiers: &[&str]) -> String {
         let steps = tiers
@@ -313,97 +582,194 @@ mod tests {
         assert!(!check(&[], 1));
     }
 
-    struct Fixture(&'static str);
-    impl CommandRunner for Fixture {
+    struct Fixture<'a> {
+        mode: &'static str,
+        calls: &'a Cell<usize>,
+    }
+
+    impl CommandRunner for Fixture<'_> {
         fn run(&mut self, spec: &CommandSpec) -> Result<CommandOutput, String> {
-            if self.0 == "dirty" && spec.id.starts_with("journey:") {
+            self.calls.set(self.calls.get() + 1);
+            if self.mode == "dirty" && spec.id.starts_with("journey:") {
                 fs::write(spec.cwd.join("untracked"), b"changed").unwrap();
             }
-            let count = match self.0 {
+            let count = match self.mode {
                 "empty" => 0,
                 "partial" => 1,
                 "extra" => 3,
                 _ => 2,
             };
-            let id = if self.0 == "wrong" { "other" } else { "smoke" };
+            let id = if self.mode == "wrong" {
+                "other"
+            } else {
+                "smoke"
+            };
             let stdout =
                 json!({"t0":"pass","reports":[{"id":id,"stepsExecuted":count}]}).to_string();
             Ok(CommandOutput {
                 stdout,
                 stderr: String::new(),
-                exit_code: i32::from(spec.id == self.0),
+                exit_code: i32::from(spec.id == self.mode),
                 terminated_by_signal: None,
             })
         }
     }
 
-    #[test]
-    fn verify_change_publishes_only_current_success_and_revokes_on_failure() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let root = dir.join("repo");
-        fs::create_dir_all(root.join("tests/journeys/regression")).unwrap();
-        fs::create_dir_all(root.join("tools")).unwrap();
-        fs::write(
-            root.join("tests/journeys/regression/test.journey.json"),
-            journey(&["T0", "both", "T1"]),
-        )
-        .unwrap();
-        fs::write(root.join("tools/ci-unrun-tests-pending.txt"), "").unwrap();
-        let git = |args: &[&str]| run_git_raw(&root, args).unwrap().trim().to_string();
-        git(&["init", "-q"]);
-        ensure_root(&root).unwrap();
-        assert_eq!(
-            ensure_root(&root.join("tools")).unwrap_err(),
-            "run_at_repo_root"
-        );
-        git(&["config", "user.name", "Test"]);
-        git(&["config", "user.email", "test@example.invalid"]);
-        let commit = || {
-            git(&["add", "."]);
-            git(&["-c", "commit.gpgsign=false", "commit", "-qm", "test"]);
-            git(&["rev-parse", "HEAD"])
-        };
-        let base = commit();
-        fs::write(root.join("feature.rs"), "fn example() {}\n").unwrap();
-        let head = commit();
-        let m = manifest(&root, &base, &head, 1).unwrap();
-        assert_ne!(
-            m.canonical_sha256(),
-            manifest(&root, &base, &head, 2).unwrap().canonical_sha256()
-        );
-        let review = |id: &str| {
-            let p = dir.join(id);
-            fs::write(&p,json!({"reviewer":{"provider":id,"model":id,"session":id},"head_sha":head,"manifest_sha256":m.canonical_sha256(),"round":1,"verdict":"approve","coverage":[{"path":"feature.rs","state":{"status":"reviewed"}}]}).to_string()).unwrap();
-            p.to_str().unwrap().to_owned()
-        };
-        let (a, b) = (review("alpha"), review("beta"));
-        let bins = dir.join("target/debug");
-        fs::create_dir_all(&bins).unwrap();
-        for bin in ["af-desk-server", "af-journey-runner"] {
+    struct RepoHarness {
+        _tmp: tempfile::TempDir,
+        dir: PathBuf,
+        root: PathBuf,
+        base: String,
+        head: String,
+        target_dir: PathBuf,
+    }
+
+    impl RepoHarness {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().canonicalize().unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let root = dir.join("repo");
+            fs::create_dir_all(root.join("tests/journeys/regression")).unwrap();
+            fs::create_dir_all(root.join("tools")).unwrap();
             fs::write(
-                bins.join(format!("{bin}{}", env::consts::EXE_SUFFIX)),
-                b"fixture",
+                root.join("tests/journeys/regression/test.journey.json"),
+                journey(&["T0", "both", "T1"]),
             )
             .unwrap();
+            fs::write(root.join("tools/ci-unrun-tests-pending.txt"), "").unwrap();
+            let git = |args: &[&str]| run_git_raw(&root, args).unwrap().trim().to_string();
+            git(&["init", "-q"]);
+            git(&["config", "user.name", "Test"]);
+            git(&["config", "user.email", "test@example.invalid"]);
+            let commit = || {
+                git(&["add", "."]);
+                git(&["-c", "commit.gpgsign=false", "commit", "-qm", "test"]);
+                git(&["rev-parse", "HEAD"])
+            };
+            let base = commit();
+            fs::write(root.join("feature.rs"), "fn example() {}\n").unwrap();
+            let head = commit();
+            let target_dir = dir.join("target");
+            let bins = target_dir.join("debug");
+            fs::create_dir_all(&bins).unwrap();
+            for bin in ["af-desk-server", "af-journey-runner"] {
+                fs::write(
+                    bins.join(format!("{bin}{}", env::consts::EXE_SUFFIX)),
+                    b"fixture",
+                )
+                .unwrap();
+            }
+            Self {
+                _tmp: tmp,
+                dir,
+                root,
+                base,
+                head,
+                target_dir,
+            }
         }
+
+        fn write_review(
+            &self,
+            name: &str,
+            id: &str,
+            m: &ReviewManifest,
+            verdict: &str,
+        ) -> (String, String) {
+            let body = json!({
+                "reviewer": {"provider": id, "model": id, "session": id},
+                "head_sha": self.head,
+                "manifest_sha256": m.canonical_sha256(),
+                "round": m.round,
+                "verdict": verdict,
+                "coverage": [{"path": "feature.rs", "state": {"status": "reviewed"}}],
+            })
+            .to_string();
+            let p = self.dir.join(name);
+            fs::write(&p, &body).unwrap();
+            (p.to_str().unwrap().to_owned(), sha256_hex(body.as_bytes()))
+        }
+
+        fn managed(
+            &self,
+            m: &ReviewManifest,
+            attempt_a: u8,
+            attempt_b: u8,
+            digest_a: &str,
+            digest_b: &str,
+        ) -> ManagedExecution {
+            ManagedExecution {
+                schema: MANAGED_EXECUTION_SCHEMA.into(),
+                number: 7,
+                project: "desk".into(),
+                run: "r".into(),
+                round: m.round,
+                head: self.head.to_ascii_lowercase(),
+                merge_base: m.base_sha.to_ascii_lowercase(),
+                manifest: m.canonical_sha256(),
+                generation: 1,
+                history_revision: 4,
+                history_digest: "e".repeat(64),
+                reviewers: [
+                    ManagedReviewer {
+                        slot: 0,
+                        attempt: attempt_a,
+                        session: "alpha".into(),
+                        submission_digest: digest_a.into(),
+                    },
+                    ManagedReviewer {
+                        slot: 1,
+                        attempt: attempt_b,
+                        session: "beta".into(),
+                        submission_digest: digest_b.into(),
+                    },
+                ],
+            }
+        }
+    }
+
+    #[test]
+    fn verify_change_publishes_only_current_success_and_revokes_on_failure() {
+        let h = RepoHarness::new();
+        ensure_root(&h.root).unwrap();
+        assert_eq!(
+            ensure_root(&h.root.join("tools")).unwrap_err(),
+            "run_at_repo_root"
+        );
+        let m = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        assert_ne!(
+            m.canonical_sha256(),
+            manifest(&h.root, &h.base, &h.head, 2)
+                .unwrap()
+                .canonical_sha256()
+        );
+        let (a, _) = h.write_review("alpha", "alpha", &m, "approve");
+        let (b, _) = h.write_review("beta", "beta", &m, "approve");
+        let calls = Cell::new(0);
         let check = |mode| {
-            verify(
-                &root,
-                &dir,
-                [&base, "desk", "r", &a, &b],
-                1,
-                Some(dir.join("target")),
-                &mut Fixture(mode),
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a, &b],
+                    round: 1,
+                    managed: None,
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode,
+                    calls: &calls,
+                },
+                &|| Ok(()),
             )
         };
-        let target = Target::new("desk", "r", &head).unwrap();
-        let path = target.path(&dir);
+        let target = Target::new("desk", "r", &h.head).unwrap();
+        let path = target.path(&h.dir);
         for mode in [
             "build_server_and_runner",
             "empty",
@@ -419,11 +785,331 @@ mod tests {
             assert!(check(mode).is_err());
             assert!(!path.exists());
         }
-        fs::remove_file(root.join("untracked")).unwrap();
+        fs::remove_file(h.root.join("untracked")).unwrap();
         check("success").unwrap();
         fs::write(&b, "{}").unwrap();
         assert!(check("success").is_err());
         assert!(!path.exists());
-        assert!(private_directory(&root, &root).is_err());
+        assert!(private_directory(&h.root, &h.root).is_err());
+    }
+
+    #[test]
+    fn review_round_accepts_only_one_through_three() {
+        for valid in ["1", "2", "3"] {
+            assert_eq!(parse_round(valid).unwrap(), valid.parse::<u8>().unwrap());
+        }
+        for invalid in ["", "0", "4", "12", "255", "256", "+1", " 1", "1 ", "abc"] {
+            assert_eq!(parse_round(invalid).unwrap_err(), "invalid_round");
+        }
+    }
+
+    #[test]
+    fn managed_review_requires_explicit_round() {
+        let args: Vec<String> = ["--managed", "main", "desk", "r", "left.json", "right.json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(parse_cli_args(&args).unwrap_err(), "managed_round_required");
+        let dup_round: Vec<String> = ["--round", "1", "--round", "2", "--plan", "main"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(parse_cli_args(&dup_round).unwrap_err(), "duplicate_round");
+        let dup_managed: Vec<String> = [
+            "--round",
+            "1",
+            "--managed",
+            "--managed",
+            "main",
+            "desk",
+            "r",
+            "l",
+            "r2",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            parse_cli_args(&dup_managed).unwrap_err(),
+            "duplicate_managed_flag"
+        );
+    }
+
+    #[test]
+    fn execution_attempt_two_keeps_review_round_one() {
+        let h = RepoHarness::new();
+        let m = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        let (a, da) = h.write_review("alpha", "alpha", &m, "approve");
+        let (b, db) = h.write_review("beta", "beta", &m, "approve");
+        let binding = h.managed(&m, 1, 2, &da, &db);
+        let calls = Cell::new(0);
+        let out = verify_with_managed(
+            VerifyParams {
+                root: &h.root,
+                dir: &h.dir,
+                args: [&h.base, "desk", "r", &a, &b],
+                round: 1,
+                managed: Some(&binding),
+                target_dir: Some(h.target_dir.clone()),
+            },
+            &mut Fixture {
+                mode: "success",
+                calls: &calls,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(out["round"], 1);
+        assert_eq!(out["generation"], 1);
+        assert_eq!(out["history_revision"], 4);
+        assert_eq!(out["history_digest"], "e".repeat(64));
+        assert!(calls.get() > 0);
+    }
+
+    #[test]
+    fn attempt_index_cannot_replace_review_round() {
+        let h = RepoHarness::new();
+        let m1 = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        let (a, da) = h.write_review("alpha", "alpha", &m1, "approve");
+        let (b, db) = h.write_review("beta", "beta", &m1, "approve");
+        let binding = h.managed(&m1, 1, 2, &da, &db);
+        let calls = Cell::new(0);
+        let err = verify_with_managed(
+            VerifyParams {
+                root: &h.root,
+                dir: &h.dir,
+                args: [&h.base, "desk", "r", &a, &b],
+                round: 2,
+                managed: Some(&binding),
+                target_dir: Some(h.target_dir.clone()),
+            },
+            &mut Fixture {
+                mode: "success",
+                calls: &calls,
+            },
+            &|| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "managed_round_mismatch");
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn managed_review_rejects_incomplete_pair() {
+        let h = RepoHarness::new();
+        let m = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        let (a, da) = h.write_review("alpha", "alpha", &m, "approve");
+        let (b, db) = h.write_review("beta", "beta", &m, "request_changes");
+        let binding = h.managed(&m, 1, 1, &da, &db);
+        let calls = Cell::new(0);
+        assert!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a, &b],
+                    round: 1,
+                    managed: Some(&binding),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .is_err()
+        );
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn managed_review_rejects_exhausted_history() {
+        let h = RepoHarness::new();
+        let m = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        let (a, da) = h.write_review("alpha", "alpha", &m, "approve");
+        let (b, db) = h.write_review("beta", "beta", &m, "approve");
+        for bad_attempt in [0, 3] {
+            let binding = h.managed(&m, 1, bad_attempt, &da, &db);
+            let calls = Cell::new(0);
+            let err = verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a, &b],
+                    round: 1,
+                    managed: Some(&binding),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err, "execution_budget_exceeded");
+            assert_eq!(calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn managed_review_rejects_stale_generation() {
+        let h = RepoHarness::new();
+        let m = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        let (a, da) = h.write_review("alpha", "alpha", &m, "approve");
+        let (b, db) = h.write_review("beta", "beta", &m, "approve");
+        let mut binding = h.managed(&m, 1, 1, &da, &db);
+        binding.generation = 0;
+        let calls = Cell::new(0);
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a, &b],
+                    round: 1,
+                    managed: Some(&binding),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "invalid_managed_execution"
+        );
+        assert_eq!(calls.get(), 0);
+
+        let mut wrong_head = h.managed(&m, 1, 1, &da, &db);
+        wrong_head.head = "0".repeat(40);
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a, &b],
+                    round: 1,
+                    managed: Some(&wrong_head),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "managed_target_mismatch"
+        );
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn managed_review_rejects_manifest_or_submission_substitution() {
+        let h = RepoHarness::new();
+        let m = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        let (a, da) = h.write_review("alpha", "alpha", &m, "approve");
+        let (b, db) = h.write_review("beta", "beta", &m, "approve");
+        let binding = h.managed(&m, 1, 1, &da, &db);
+        let (_, _) = h.write_review("beta", "gamma", &m, "approve");
+        let calls = Cell::new(0);
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a, &b],
+                    round: 1,
+                    managed: Some(&binding),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "managed_submission_mismatch"
+        );
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn approved_third_round_can_retry_regression() {
+        let h = RepoHarness::new();
+        let m3 = manifest(&h.root, &h.base, &h.head, 3).unwrap();
+        let (a, da) = h.write_review("alpha", "alpha", &m3, "approve");
+        let (b, db) = h.write_review("beta", "beta", &m3, "approve");
+        let binding = h.managed(&m3, 2, 2, &da, &db);
+        let calls = Cell::new(0);
+        let out = verify_with_managed(
+            VerifyParams {
+                root: &h.root,
+                dir: &h.dir,
+                args: [&h.base, "desk", "r", &a, &b],
+                round: 3,
+                managed: Some(&binding),
+                target_dir: Some(h.target_dir.clone()),
+            },
+            &mut Fixture {
+                mode: "success",
+                calls: &calls,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(out["round"], 3);
+        assert_eq!(out["regressions"], 1);
+    }
+
+    #[test]
+    fn managed_history_changes_during_execution_prevent_publication() {
+        let h = RepoHarness::new();
+        let m = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        let (a, da) = h.write_review("alpha", "alpha", &m, "approve");
+        let (b, db) = h.write_review("beta", "beta", &m, "approve");
+        let binding = h.managed(&m, 1, 1, &da, &db);
+        let calls = Cell::new(0);
+        let target = Target::new("desk", "r", &h.head).unwrap();
+        let path = target.path(&h.dir);
+        verify_with_managed(
+            VerifyParams {
+                root: &h.root,
+                dir: &h.dir,
+                args: [&h.base, "desk", "r", &a, &b],
+                round: 1,
+                managed: Some(&binding),
+                target_dir: Some(h.target_dir.clone()),
+            },
+            &mut Fixture {
+                mode: "success",
+                calls: &calls,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(path.exists());
+        let err = verify_with_managed(
+            VerifyParams {
+                root: &h.root,
+                dir: &h.dir,
+                args: [&h.base, "desk", "r", &a, &b],
+                round: 1,
+                managed: Some(&binding),
+                target_dir: Some(h.target_dir.clone()),
+            },
+            &mut Fixture {
+                mode: "success",
+                calls: &calls,
+            },
+            &|| Err("history_changed".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "history_changed");
+        assert!(!path.exists());
     }
 }

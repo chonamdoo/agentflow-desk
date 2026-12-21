@@ -1,7 +1,29 @@
 use crate::routes_batch3::mobile_crypto::verify_p256_der_signature;
-use af_review_gate::readiness::{Target, private_directory};
-use serde::Deserialize;
-use std::{io::Read, path::Path};
+use af_review_gate::{
+    readiness::{Target, private_directory},
+    sha256_hex,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+};
+
+const MAX_POLICY_BYTES: usize = 16_384;
+const MAX_PROOF_BYTES: usize = 16_384;
+const MAX_RECEIPT_BYTES: usize = 8_192;
+const MAX_CHECKPOINT_BYTES: usize = 16_384;
+const MAX_FLOOR_BYTES: usize = 16_384;
+const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PROOF_AGE_SECS: i64 = 86_400;
+const MAX_EXECUTION_ATTEMPTS: usize = 2;
+const MAX_TOTAL_EXECUTIONS: usize = 12;
+const HISTORY_SCHEMA: &str = "af-local-review-history/2";
+const CHECKPOINT_SCHEMA: &str = "af-local-review-checkpoint/1";
+const FLOOR_SCHEMA: &str = "af-local-review-floor/1";
+const RECEIPT_SCHEMA: &str = "af-local-readiness/1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,12 +32,14 @@ struct Policy {
     branch: String,
     key: String,
 }
-#[derive(Deserialize)]
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
     payload: String,
     signature: String,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proof {
@@ -28,55 +52,1047 @@ struct Proof {
     receipt: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptTargetBinding {
+    project: String,
+    run: String,
+    head: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptReviewsBinding {
+    head: String,
+    manifest: String,
+    submissions: [String; 2],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptBinding {
+    schema: String,
+    target: ReceiptTargetBinding,
+    regressions: usize,
+    reviews: ReceiptReviewsBinding,
+    report: String,
+    checksum: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryCheckpoint {
+    schema: String,
+    project: String,
+    repo: String,
+    branch: String,
+    number: u64,
+    revision: u64,
+    history_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryFloor {
+    schema: String,
+    number: u64,
+    revision: u64,
+    history_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HistoryOutcome {
+    Incomplete,
+    ChangesRequested,
+    NeedsHuman,
+    InfraHumanReviewRequired,
+    VerificationFailed,
+    Passed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExecutionFailureReason {
+    SpawnFailed,
+    Timeout,
+    NonzeroExit,
+    TerminatedBySignal,
+    OutputLimit,
+    MalformedJson,
+    IncompleteJson,
+    InvalidVerdict,
+    InvalidFinding,
+    HeadMismatch,
+    MergeBaseMismatch,
+    ManifestMismatch,
+    RoundMismatch,
+    Interrupted,
+    TargetChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AttemptState {
+    Reserved,
+    Responded,
+    Failed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryFinding {
+    severity: String,
+    path: String,
+    line: u64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryAttempt {
+    attempt: usize,
+    session: String,
+    generation: u64,
+    head: String,
+    #[serde(rename = "mergeBase")]
+    merge_base: String,
+    manifest: String,
+    started: i64,
+    finished: Option<i64>,
+    state: AttemptState,
+    verdict: Option<String>,
+    raw_sha256: Option<String>,
+    findings: Option<Vec<HistoryFinding>>,
+    reason: Option<ExecutionFailureReason>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryReviewer {
+    slot: u8,
+    provider: String,
+    model: String,
+    attempts: Vec<HistoryAttempt>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryInfraHold {
+    slot: u8,
+    attempt: usize,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryLegacy {
+    envelope: Envelope,
+    #[serde(rename = "consumedRounds")]
+    consumed_rounds: usize,
+    #[serde(rename = "incompleteRecords")]
+    incomplete_records: usize,
+    #[serde(rename = "completedExecutions")]
+    completed_executions: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRound {
+    round: u8,
+    head: String,
+    #[serde(rename = "mergeBase")]
+    merge_base: String,
+    manifest: String,
+    generation: u64,
+    paths: Vec<String>,
+    started: i64,
+    finished: Option<i64>,
+    outcome: HistoryOutcome,
+    #[serde(rename = "changesSeen")]
+    changes_seen: Option<bool>,
+    #[serde(rename = "legacyReserved")]
+    legacy_reserved: Option<usize>,
+    #[serde(rename = "legacyApproved")]
+    legacy_approved: Option<bool>,
+    approvals: Option<Vec<Value>>,
+    #[serde(rename = "infraHold")]
+    infra_hold: Option<HistoryInfraHold>,
+    #[serde(rename = "receiptBase")]
+    receipt_base: Option<String>,
+    receipts: Option<BTreeMap<String, String>>,
+    #[serde(rename = "receiptDigest")]
+    receipt_digest: Option<String>,
+    regressions: Option<usize>,
+    reviewers: Vec<HistoryReviewer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewHistory {
+    schema: String,
+    number: u64,
+    project: String,
+    repo: String,
+    branch: String,
+    revision: u64,
+    rounds: Vec<HistoryRound>,
+    legacy: Option<HistoryLegacy>,
+}
+
+struct LegacySummary {
+    consumed_rounds: usize,
+    incomplete_records: usize,
+    last_entry: Option<Value>,
+}
+
 pub(super) struct Observation {
     pub repo: String,
     pub pr: u64,
     pub base: Option<(String, String)>,
     pub now: i64,
+    pub history_dir: Option<PathBuf>,
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let meta = path.symlink_metadata().map_err(|_| "missing_proof")?;
-    if !meta.is_file() || meta.len() > 16384 {
-        return Err("invalid_proof_file");
+pub(super) fn resolve_project_history_dir(
+    project_id: &str,
+    history_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let digest = sha256_hex(project_id.as_bytes());
+    if let Some(root) = history_root {
+        return Some(root.join(digest));
+    }
+    let home = std::env::var_os("HOME")?;
+    let home_path = PathBuf::from(home);
+    if !home_path.is_absolute() {
+        return None;
+    }
+    Some(
+        home_path
+            .join(".local")
+            .join("state")
+            .join("agent-flow")
+            .join("afdesk")
+            .join(digest),
+    )
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_hex40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_bounded(
+    path: &Path,
+    max_bytes: usize,
+    missing_err: &'static str,
+    invalid_err: &'static str,
+    unreadable_err: &'static str,
+    oversized_err: &'static str,
+) -> Result<Vec<u8>, &'static str> {
+    let meta = path.symlink_metadata().map_err(|_| missing_err)?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return Err(invalid_err);
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
-        .and_then(|f| f.take(16385).read_to_end(&mut bytes))
-        .map_err(|_| "unreadable_proof")?;
-    if bytes.len() > 16384 {
-        return Err("oversized_proof");
+        .and_then(|f| f.take((max_bytes + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|_| unreadable_err)?;
+    if bytes.len() > max_bytes {
+        return Err(oversized_err);
     }
     Ok(bytes)
 }
 
+fn read_optional_in_private_dir(
+    dir: &Path,
+    repo: &Path,
+    file_name: &str,
+    max_bytes: usize,
+    invalid_err: &'static str,
+) -> Result<Option<(PathBuf, Vec<u8>)>, &'static str> {
+    match dir.symlink_metadata() {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid_err),
+    }
+    let checked_dir = private_directory(dir, repo)?;
+    let path = checked_dir.join(file_name);
+    match path.symlink_metadata() {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid_err),
+    }
+    let bytes = read_bounded(
+        &path,
+        max_bytes,
+        invalid_err,
+        invalid_err,
+        invalid_err,
+        invalid_err,
+    )?;
+    Ok(Some((path, bytes)))
+}
+
+fn read_proof(path: &Path) -> Result<Vec<u8>, &'static str> {
+    read_bounded(
+        path,
+        MAX_PROOF_BYTES,
+        "missing_proof",
+        "invalid_proof_file",
+        "unreadable_proof",
+        "oversized_proof",
+    )
+}
+
+fn verify_envelope(key: &str, envelope: &Envelope) -> Result<(), &'static str> {
+    verify_p256_der_signature(key, envelope.payload.as_bytes(), &envelope.signature)
+        .map_err(|_| "invalid_signature")
+}
+
+fn envelope_digest(envelope: &Envelope) -> Result<String, &'static str> {
+    serde_json::to_vec(envelope)
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|_| "invalid_envelope")
+}
+
+fn receipt_id(envelope: &Envelope) -> Result<String, &'static str> {
+    serde_json::to_vec(&[&envelope.payload, &envelope.signature])
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|_| "invalid_envelope")
+}
+
+fn has_effective_changes(verdict: &str, findings: &[HistoryFinding]) -> bool {
+    verdict == "request_changes"
+        || findings
+            .iter()
+            .any(|f| f.severity == "blocking" || f.severity == "major")
+}
+
+fn valid_finding(f: &HistoryFinding) -> bool {
+    matches!(f.severity.as_str(), "blocking" | "major" | "minor")
+        && !f.path.is_empty()
+        && f.line >= 1
+        && !f.message.is_empty()
+}
+
+fn slot_charged_count(round: &HistoryRound, slot: usize) -> usize {
+    round.reviewers[slot].attempts.len() + round.legacy_reserved.unwrap_or(0)
+}
+
+fn current_response_for_slot(
+    round: &HistoryRound,
+    slot: usize,
+) -> Result<Option<&HistoryAttempt>, &'static str> {
+    let mut found: Option<&HistoryAttempt> = None;
+    for attempt in &round.reviewers[slot].attempts {
+        if attempt.state == AttemptState::Responded
+            && attempt.generation == round.generation
+            && attempt.head == round.head
+            && attempt.merge_base == round.merge_base
+            && attempt.manifest == round.manifest
+        {
+            if found.is_some() {
+                return Err("invalid_history");
+            }
+            found = Some(attempt);
+        }
+    }
+    Ok(found)
+}
+
+fn inspect_legacy_payload(
+    payload: &Value,
+    expected_pr: u64,
+) -> Result<LegacySummary, &'static str> {
+    let obj = payload.as_object().ok_or("invalid_history")?;
+    if obj.get("number").and_then(Value::as_u64) != Some(expected_pr) {
+        return Err("invalid_history");
+    }
+    let attempts = obj
+        .get("attempts")
+        .and_then(Value::as_array)
+        .ok_or("invalid_history")?;
+    let mut consumed_rounds = 0usize;
+    let mut incomplete_records = 0usize;
+    for entry in attempts {
+        let map = entry.as_object().ok_or("invalid_history")?;
+        let reviewed = map
+            .get("reviewed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let outcome = map.get("outcome").and_then(Value::as_str);
+        let has_approvals = map
+            .get("approvals")
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+        if reviewed || outcome == Some("passed") {
+            consumed_rounds += 1;
+        } else if !has_approvals {
+            incomplete_records += 1;
+        }
+    }
+    Ok(LegacySummary {
+        consumed_rounds,
+        incomplete_records,
+        last_entry: attempts.last().cloned(),
+    })
+}
+
+fn validate_history(
+    history: &ReviewHistory,
+    expected_pr: u64,
+    expected_project: &str,
+    expected_repo: &str,
+    expected_branch: &str,
+    policy_key: &str,
+) -> Result<Option<LegacySummary>, &'static str> {
+    if history.schema != HISTORY_SCHEMA
+        || history.number != expected_pr
+        || history.project != expected_project
+        || history.repo != expected_repo
+        || history.branch != expected_branch
+        || history.project.is_empty()
+        || history.repo.is_empty()
+        || history.branch.is_empty()
+        || history.revision == 0
+        || history.rounds.len() > usize::from(af_review_gate::rounds::MAX_REVIEW_ROUNDS)
+    {
+        return Err("invalid_history");
+    }
+    if history.legacy.is_none() && history.rounds.is_empty() {
+        return Err("invalid_history");
+    }
+
+    let legacy_summary = if let Some(legacy) = &history.legacy {
+        verify_envelope(policy_key, &legacy.envelope)?;
+        let legacy_value: Value =
+            serde_json::from_str(&legacy.envelope.payload).map_err(|_| "invalid_history")?;
+        let summary = inspect_legacy_payload(&legacy_value, history.number)?;
+        if legacy.consumed_rounds != summary.consumed_rounds
+            || legacy.incomplete_records != summary.incomplete_records
+        {
+            return Err("invalid_history");
+        }
+        if let Some(completed_execs) = legacy.completed_executions
+            && completed_execs != summary.consumed_rounds * 2
+        {
+            return Err("invalid_history");
+        }
+        Some(summary)
+    } else {
+        None
+    };
+
+    let mut total_charged = history
+        .legacy
+        .as_ref()
+        .and_then(|l| l.completed_executions)
+        .unwrap_or(0);
+    for r in &history.rounds {
+        if r.reviewers.len() != 2 {
+            return Err("invalid_history");
+        }
+        let reserved = r.legacy_reserved.unwrap_or(0);
+        if reserved > MAX_EXECUTION_ATTEMPTS {
+            return Err("invalid_history");
+        }
+        total_charged = total_charged
+            .saturating_add(r.reviewers[0].attempts.len() + reserved)
+            .saturating_add(r.reviewers[1].attempts.len() + reserved);
+    }
+    if total_charged > MAX_TOTAL_EXECUTIONS {
+        return Err("execution_budget_exceeded");
+    }
+
+    let mut seen_sessions = BTreeSet::new();
+    let mut prev_round_num: Option<u8> = None;
+    let mut prev_terminal = false;
+    let mut prev_approved = false;
+
+    for (round_idx, r) in history.rounds.iter().enumerate() {
+        if prev_terminal || prev_approved {
+            return Err("invalid_history");
+        }
+        if !(1..=af_review_gate::rounds::MAX_REVIEW_ROUNDS).contains(&r.round) {
+            return Err("invalid_history");
+        }
+        if r.legacy_approved == Some(true) {
+            let Some(summary) = &legacy_summary else {
+                return Err("invalid_history");
+            };
+            if round_idx != 0 {
+                return Err("invalid_history");
+            }
+            let Some(last_entry) = summary.last_entry.as_ref().and_then(Value::as_object) else {
+                return Err("invalid_history");
+            };
+            let outcome = last_entry.get("outcome").and_then(Value::as_str);
+            if !matches!(outcome, Some("passed" | "verification_failed")) {
+                return Err("invalid_history");
+            }
+            let Some(legacy_approvals) = last_entry.get("approvals").and_then(Value::as_array)
+            else {
+                return Err("invalid_history");
+            };
+            if legacy_approvals.len() != 2
+                || last_entry.get("round").and_then(Value::as_u64) != Some(u64::from(r.round))
+                || last_entry.get("head").and_then(Value::as_str) != Some(r.head.as_str())
+                || r.approvals.as_deref() != Some(legacy_approvals.as_slice())
+                || !matches!(
+                    r.outcome,
+                    HistoryOutcome::Passed | HistoryOutcome::VerificationFailed
+                )
+            {
+                return Err("invalid_history");
+            }
+            if let Some(mb) = last_entry.get("mergeBase").and_then(Value::as_str)
+                && mb != r.merge_base
+            {
+                return Err("invalid_history");
+            }
+        } else if let Some(prev) = prev_round_num {
+            if r.round != prev.saturating_add(1) {
+                return Err("invalid_history");
+            }
+        } else if let Some(summary) = &legacy_summary {
+            if usize::from(r.round) != summary.consumed_rounds.saturating_add(1) {
+                return Err("invalid_history");
+            }
+        } else if r.round != 1 {
+            return Err("invalid_history");
+        }
+        prev_round_num = Some(r.round);
+
+        if !is_lower_hex(&r.head, 40)
+            || !is_lower_hex(&r.merge_base, 40)
+            || !is_lower_hex(&r.manifest, 64)
+            || r.generation == 0
+            || r.paths.is_empty()
+            || r.started < 0
+        {
+            return Err("invalid_history");
+        }
+        if let Some(finished) = r.finished
+            && finished < r.started
+        {
+            return Err("invalid_history");
+        }
+        let mut seen_paths = BTreeSet::new();
+        for p in &r.paths {
+            if p.is_empty() || !seen_paths.insert(p.as_str()) {
+                return Err("invalid_history");
+            }
+        }
+
+        let reserved = r.legacy_reserved.unwrap_or(0);
+        let mut seen_slots = BTreeSet::new();
+        let mut seen_providers = BTreeSet::new();
+        for rv in &r.reviewers {
+            if rv.slot > 1 || !seen_slots.insert(rv.slot) {
+                return Err("invalid_history");
+            }
+            if rv.provider.is_empty() || rv.model.is_empty() {
+                return Err("invalid_history");
+            }
+            let identity = format!("{}/{}", rv.provider, rv.model);
+            if !seen_providers.insert(identity) {
+                return Err("invalid_history");
+            }
+            if rv.attempts.len() + reserved > MAX_EXECUTION_ATTEMPTS {
+                return Err("execution_budget_exceeded");
+            }
+            for (idx, a) in rv.attempts.iter().enumerate() {
+                if a.attempt != idx + 1
+                    || a.session.is_empty()
+                    || !seen_sessions.insert(a.session.as_str())
+                    || a.generation == 0
+                    || a.generation > r.generation
+                    || !is_lower_hex(&a.head, 40)
+                    || !is_lower_hex(&a.merge_base, 40)
+                    || !is_lower_hex(&a.manifest, 64)
+                    || a.started < 0
+                {
+                    return Err("invalid_history");
+                }
+                match a.state {
+                    AttemptState::Reserved => {
+                        if r.outcome != HistoryOutcome::Incomplete
+                            || a.finished.is_some()
+                            || a.verdict.is_some()
+                            || a.raw_sha256.is_some()
+                            || a.findings.is_some()
+                            || a.reason.is_some()
+                        {
+                            return Err("invalid_history");
+                        }
+                    }
+                    AttemptState::Responded => {
+                        let Some(finished) = a.finished else {
+                            return Err("invalid_history");
+                        };
+                        let Some(verdict) = a.verdict.as_deref() else {
+                            return Err("invalid_history");
+                        };
+                        let Some(raw_sha) = a.raw_sha256.as_deref() else {
+                            return Err("invalid_history");
+                        };
+                        let Some(findings) = a.findings.as_ref() else {
+                            return Err("invalid_history");
+                        };
+                        if finished < a.started
+                            || !matches!(verdict, "approve" | "request_changes")
+                            || !is_lower_hex(raw_sha, 64)
+                            || !findings.iter().all(valid_finding)
+                            || a.reason.is_some()
+                        {
+                            return Err("invalid_history");
+                        }
+                    }
+                    AttemptState::Failed => {
+                        let Some(finished) = a.finished else {
+                            return Err("invalid_history");
+                        };
+                        if finished < a.started
+                            || a.reason.is_none()
+                            || a.verdict.is_some()
+                            || a.raw_sha256.is_some()
+                            || a.findings.is_some()
+                        {
+                            return Err("invalid_history");
+                        }
+                    }
+                }
+            }
+        }
+
+        let cur0 = current_response_for_slot(r, 0)?;
+        let cur1 = current_response_for_slot(r, 1)?;
+        let has_both_current = cur0.is_some() && cur1.is_some();
+        let changes_in_attempts = r.reviewers.iter().any(|rv| {
+            rv.attempts.iter().any(|a| {
+                if a.state != AttemptState::Responded {
+                    return false;
+                }
+                match (a.verdict.as_deref(), a.findings.as_deref()) {
+                    (Some(verdict), Some(findings)) => has_effective_changes(verdict, findings),
+                    _ => false,
+                }
+            })
+        });
+        if r.changes_seen == Some(false) && changes_in_attempts {
+            return Err("invalid_history");
+        }
+        let changes_seen = r.changes_seen == Some(true) || changes_in_attempts;
+
+        match r.outcome {
+            HistoryOutcome::Passed | HistoryOutcome::VerificationFailed => {
+                if r.legacy_approved != Some(true) {
+                    let (Some(a0), Some(a1)) = (cur0, cur1) else {
+                        return Err("incomplete_round");
+                    };
+                    let f0 = a0.findings.as_deref().unwrap_or(&[]);
+                    let f1 = a1.findings.as_deref().unwrap_or(&[]);
+                    if changes_seen
+                        || a0.verdict.as_deref() != Some("approve")
+                        || a1.verdict.as_deref() != Some("approve")
+                        || !f0.iter().all(|f| f.severity == "minor")
+                        || !f1.iter().all(|f| f.severity == "minor")
+                    {
+                        return Err("invalid_history");
+                    }
+                }
+                prev_approved = true;
+            }
+            HistoryOutcome::ChangesRequested => {
+                if !has_both_current
+                    || r.round >= af_review_gate::rounds::MAX_REVIEW_ROUNDS
+                    || !changes_seen
+                {
+                    return Err("invalid_history");
+                }
+            }
+            HistoryOutcome::NeedsHuman => {
+                if !has_both_current
+                    || r.round != af_review_gate::rounds::MAX_REVIEW_ROUNDS
+                    || !changes_seen
+                {
+                    return Err("invalid_history");
+                }
+                prev_terminal = true;
+            }
+            HistoryOutcome::InfraHumanReviewRequired => {
+                let slot_exhausted = (0..2usize).any(|slot| {
+                    matches!(current_response_for_slot(r, slot), Ok(None))
+                        && slot_charged_count(r, slot) >= MAX_EXECUTION_ATTEMPTS
+                });
+                let total_exhausted = r.infra_hold.as_ref().is_some_and(|h| {
+                    h.slot <= 1
+                        && h.attempt <= MAX_EXECUTION_ATTEMPTS
+                        && h.reason == "total_budget_exhausted"
+                }) && total_charged >= MAX_TOTAL_EXECUTIONS;
+                if !slot_exhausted && !total_exhausted {
+                    return Err("invalid_history");
+                }
+                prev_terminal = true;
+            }
+            HistoryOutcome::Incomplete => {
+                if has_both_current {
+                    return Err("invalid_history");
+                }
+            }
+        }
+
+        if round_idx + 1 < history.rounds.len() && r.outcome != HistoryOutcome::ChangesRequested {
+            return Err("invalid_history");
+        }
+    }
+
+    Ok(legacy_summary)
+}
+
+fn matches_receipt_fields(
+    outcome: Option<&str>,
+    receipt_base: Option<&str>,
+    receipts: Option<&BTreeMap<String, String>>,
+    receipt_digest: Option<&str>,
+    base: &str,
+    task: &str,
+    envelope: &Envelope,
+) -> Result<bool, &'static str> {
+    if outcome != Some("passed") {
+        return Ok(false);
+    }
+    let task_key = sha256_hex(task.as_bytes());
+    let expected_id = receipt_id(envelope)?;
+    if let Some(map) = receipts {
+        if receipt_base != Some(base) {
+            return Ok(false);
+        }
+        return Ok(map.get(&task_key).map(String::as_str) == Some(expected_id.as_str()));
+    }
+    let payload_digest = sha256_hex(envelope.payload.as_bytes());
+    Ok(receipt_digest == Some(payload_digest.as_str()))
+}
+
+fn outcome_str(outcome: HistoryOutcome) -> &'static str {
+    match outcome {
+        HistoryOutcome::Passed => "passed",
+        HistoryOutcome::VerificationFailed => "verification_failed",
+        HistoryOutcome::ChangesRequested => "changes_requested",
+        HistoryOutcome::NeedsHuman => "needs_human",
+        HistoryOutcome::InfraHumanReviewRequired => "infra_human_review_required",
+        HistoryOutcome::Incomplete => "incomplete",
+    }
+}
+
 impl Observation {
     pub fn check(&self, dir: &Path, repo: &Path, target: &Target) -> Result<(), &'static str> {
+        self.check_with_hook(dir, repo, target, || {})
+    }
+
+    fn check_with_hook(
+        &self,
+        dir: &Path,
+        repo: &Path,
+        target: &Target,
+        after_validate: impl FnOnce(),
+    ) -> Result<(), &'static str> {
         let dir = private_directory(dir, repo)?;
-        let policy = serde_json::from_slice(&read(&dir.join("policy.json"))?)
-            .map_err(|_| "invalid_policy")?;
-        let path = target.path(&dir);
-        let raw = read(&path)?;
-        let envelope = serde_json::from_slice(&raw).map_err(|_| "invalid_envelope")?;
-        self.validate(&policy, target, &envelope)?;
-        if read(&path)? != raw {
+        let policy_path = dir.join("policy.json");
+        let policy_raw = read_bounded(
+            &policy_path,
+            MAX_POLICY_BYTES,
+            "missing_policy",
+            "invalid_policy",
+            "invalid_policy",
+            "invalid_policy",
+        )?;
+        let policy: Policy = serde_json::from_slice(&policy_raw).map_err(|_| "invalid_policy")?;
+        let proof_path = target.path(&dir);
+        let proof_raw = read_proof(&proof_path)?;
+        let proof_envelope: Envelope =
+            serde_json::from_slice(&proof_raw).map_err(|_| "invalid_envelope")?;
+        let (proof, binding) = self.validate_proof(&policy, target, &proof_envelope)?;
+
+        let history_dir_input = self
+            .history_dir
+            .as_deref()
+            .ok_or("missing_history_directory")?;
+        let history_dir = private_directory(history_dir_input, repo)?;
+        let pr_file = format!("pr-{}.json", self.pr);
+        let history_path = history_dir.join(&pr_file);
+        let history_raw = read_bounded(
+            &history_path,
+            MAX_HISTORY_BYTES,
+            "missing_history",
+            "invalid_history",
+            "unreadable_history",
+            "oversized_history",
+        )?;
+        let history_envelope: Envelope =
+            serde_json::from_slice(&history_raw).map_err(|_| "invalid_history")?;
+        verify_envelope(&policy.key, &history_envelope)?;
+        let history_digest = envelope_digest(&history_envelope)?;
+
+        let checkpoints_dir = dir.join("checkpoints");
+        let checkpoint_opt = read_optional_in_private_dir(
+            &checkpoints_dir,
+            repo,
+            &pr_file,
+            MAX_CHECKPOINT_BYTES,
+            "invalid_checkpoint",
+        )?;
+        let floors_dir = history_dir.join("floors");
+        let floor_opt = read_optional_in_private_dir(
+            &floors_dir,
+            repo,
+            &pr_file,
+            MAX_FLOOR_BYTES,
+            "invalid_floor",
+        )?;
+
+        let history_value: Value =
+            serde_json::from_str(&history_envelope.payload).map_err(|_| "invalid_history")?;
+        let (branch, base) = self.base.as_ref().ok_or("missing_pr_base")?;
+
+        if history_value.get("schema").and_then(Value::as_str) == Some(HISTORY_SCHEMA) {
+            let Some((_, ref cp_raw)) = checkpoint_opt else {
+                return Err("missing_checkpoint");
+            };
+            let cp_envelope: Envelope =
+                serde_json::from_slice(cp_raw).map_err(|_| "invalid_checkpoint")?;
+            verify_envelope(&policy.key, &cp_envelope)?;
+            let checkpoint: HistoryCheckpoint =
+                serde_json::from_str(&cp_envelope.payload).map_err(|_| "invalid_checkpoint")?;
+            if checkpoint.schema != CHECKPOINT_SCHEMA
+                || checkpoint.project != binding.target.project
+                || checkpoint.repo != self.repo
+                || checkpoint.branch != *branch
+                || checkpoint.number != self.pr
+                || checkpoint.revision == 0
+                || !is_lower_hex(&checkpoint.history_sha256, 64)
+            {
+                return Err("invalid_checkpoint");
+            }
+
+            let floor = if let Some((_, ref fl_raw)) = floor_opt {
+                let fl_envelope: Envelope =
+                    serde_json::from_slice(fl_raw).map_err(|_| "invalid_floor")?;
+                verify_envelope(&policy.key, &fl_envelope)?;
+                let parsed: HistoryFloor =
+                    serde_json::from_str(&fl_envelope.payload).map_err(|_| "invalid_floor")?;
+                if parsed.schema != FLOOR_SCHEMA
+                    || parsed.number != self.pr
+                    || parsed.revision == 0
+                    || !is_lower_hex(&parsed.history_sha256, 64)
+                {
+                    return Err("invalid_floor");
+                }
+                Some(parsed)
+            } else {
+                None
+            };
+
+            let history: ReviewHistory =
+                serde_json::from_value(history_value).map_err(|_| "invalid_history")?;
+            let legacy_summary = validate_history(
+                &history,
+                self.pr,
+                &binding.target.project,
+                &self.repo,
+                branch,
+                &policy.key,
+            )?;
+
+            if let Some(ref fl) = floor {
+                if checkpoint.revision < fl.revision
+                    || (checkpoint.revision == fl.revision
+                        && checkpoint.history_sha256 != fl.history_sha256)
+                {
+                    return Err("history_rollback");
+                }
+                if history.revision < fl.revision
+                    || (history.revision == fl.revision && history_digest != fl.history_sha256)
+                {
+                    return Err("history_rollback");
+                }
+            }
+            if history.revision != checkpoint.revision
+                || history_digest != checkpoint.history_sha256
+            {
+                return Err("history_rollback");
+            }
+
+            if let Some(last) = history.rounds.last() {
+                match last.outcome {
+                    HistoryOutcome::Passed => {}
+                    HistoryOutcome::Incomplete => return Err("incomplete_round"),
+                    HistoryOutcome::InfraHumanReviewRequired => {
+                        return Err("infra_human_review_required");
+                    }
+                    HistoryOutcome::NeedsHuman => return Err("human_review_required"),
+                    HistoryOutcome::ChangesRequested => return Err("changes_requested"),
+                    HistoryOutcome::VerificationFailed => return Err("verification_failed"),
+                }
+                if last.round != proof.round
+                    || last.head != binding.target.head
+                    || last.manifest != binding.reviews.manifest
+                {
+                    return Err("stale_history_authorization");
+                }
+                if let Some(count) = last.regressions
+                    && (count == 0 || count != binding.regressions)
+                {
+                    return Err("stale_history_authorization");
+                }
+                let matched = matches_receipt_fields(
+                    Some(outcome_str(last.outcome)),
+                    last.receipt_base.as_deref(),
+                    last.receipts.as_ref(),
+                    last.receipt_digest.as_deref(),
+                    base,
+                    &binding.target.run,
+                    &proof_envelope,
+                )?;
+                if !matched {
+                    return Err("revoked_or_mismatched_receipt");
+                }
+            } else {
+                let legacy_last = legacy_summary
+                    .and_then(|s| s.last_entry)
+                    .ok_or("invalid_history")?;
+                Self::validate_legacy_entry(&legacy_last, &proof, &binding, base, &proof_envelope)?;
+            }
+        } else {
+            if checkpoint_opt.is_some() || floor_opt.is_some() {
+                return Err("history_rollback");
+            }
+            let summary = inspect_legacy_payload(&history_value, self.pr)?;
+            let legacy_last = summary.last_entry.ok_or("invalid_history")?;
+            Self::validate_legacy_entry(&legacy_last, &proof, &binding, base, &proof_envelope)?;
+        }
+
+        after_validate();
+
+        if read_bounded(
+            &policy_path,
+            MAX_POLICY_BYTES,
+            "missing_policy",
+            "invalid_policy",
+            "invalid_policy",
+            "invalid_policy",
+        )? != policy_raw
+            || read_proof(&proof_path)? != proof_raw
+            || read_bounded(
+                &history_path,
+                MAX_HISTORY_BYTES,
+                "missing_history",
+                "invalid_history",
+                "unreadable_history",
+                "oversized_history",
+            )? != history_raw
+        {
             return Err("proof_changed");
+        }
+        let cp_after = read_optional_in_private_dir(
+            &checkpoints_dir,
+            repo,
+            &pr_file,
+            MAX_CHECKPOINT_BYTES,
+            "invalid_checkpoint",
+        )?;
+        if cp_after != checkpoint_opt {
+            return Err("proof_changed");
+        }
+        let fl_after = read_optional_in_private_dir(
+            &floors_dir,
+            repo,
+            &pr_file,
+            MAX_FLOOR_BYTES,
+            "invalid_floor",
+        )?;
+        if fl_after != floor_opt {
+            return Err("proof_changed");
+        }
+
+        Ok(())
+    }
+
+    fn validate_legacy_entry(
+        entry: &Value,
+        proof: &Proof,
+        binding: &ReceiptBinding,
+        base: &str,
+        proof_envelope: &Envelope,
+    ) -> Result<(), &'static str> {
+        let map = entry.as_object().ok_or("invalid_history")?;
+        let outcome = map.get("outcome").and_then(Value::as_str);
+        match outcome {
+            Some("passed") => {}
+            Some("needs_human") => return Err("human_review_required"),
+            Some("infra_human_review_required") => return Err("infra_human_review_required"),
+            Some("incomplete") => return Err("incomplete_round"),
+            _ => return Err("stale_history_authorization"),
+        }
+        if map.get("round").and_then(Value::as_u64) != Some(u64::from(proof.round))
+            || map.get("head").and_then(Value::as_str) != Some(binding.target.head.as_str())
+        {
+            return Err("stale_history_authorization");
+        }
+        if let Some(manifest) = map.get("manifest").and_then(Value::as_str)
+            && manifest != binding.reviews.manifest
+        {
+            return Err("stale_history_authorization");
+        }
+        if let Some(mb) = map.get("mergeBase").and_then(Value::as_str)
+            && !is_hex40(mb)
+        {
+            return Err("invalid_history");
+        }
+        if let Some(approvals) = map.get("approvals").and_then(Value::as_array)
+            && approvals.len() != 2
+        {
+            return Err("invalid_history");
+        }
+        let receipts_map: Option<BTreeMap<String, String>> = match map.get("receipts") {
+            Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| "invalid_history")?),
+            None => None,
+        };
+        let matched = matches_receipt_fields(
+            outcome,
+            map.get("receiptBase").and_then(Value::as_str),
+            receipts_map.as_ref(),
+            map.get("receiptDigest").and_then(Value::as_str),
+            base,
+            &binding.target.run,
+            proof_envelope,
+        )?;
+        if !matched {
+            return Err("revoked_or_mismatched_receipt");
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn validate(
         &self,
         policy: &Policy,
         target: &Target,
         envelope: &Envelope,
     ) -> Result<(), &'static str> {
-        verify_p256_der_signature(
-            &policy.key,
-            envelope.payload.as_bytes(),
-            &envelope.signature,
-        )
-        .map_err(|_| "invalid_signature")?;
+        self.validate_proof(policy, target, envelope).map(|_| ())
+    }
+
+    fn validate_proof(
+        &self,
+        policy: &Policy,
+        target: &Target,
+        envelope: &Envelope,
+    ) -> Result<(Proof, ReceiptBinding), &'static str> {
+        verify_envelope(&policy.key, envelope)?;
         let proof: Proof =
             serde_json::from_str(&envelope.payload).map_err(|_| "invalid_payload")?;
         let (branch, base) = self.base.as_ref().ok_or("missing_pr_base")?;
@@ -86,29 +1102,405 @@ impl Observation {
             || proof.pr != self.pr
             || branch != &policy.branch
             || proof.branch != *branch
-            || base.len() != 40
-            || !base.bytes().all(|b| b.is_ascii_hexdigit())
+            || !is_hex40(base)
             || proof.base != *base
         {
             return Err("wrong_pr_base");
         }
-        if !(0..=86400).contains(&self.now.saturating_sub(proof.issued))
+        if !(0..=MAX_PROOF_AGE_SECS).contains(&self.now.saturating_sub(proof.issued))
             || !(1..=af_review_gate::rounds::MAX_REVIEW_ROUNDS).contains(&proof.round)
+            || proof.receipt.len() > MAX_RECEIPT_BYTES
             || !target.accepts(proof.receipt.as_bytes())
         {
             return Err("expired_or_invalid_proof");
         }
-        Ok(())
+        let binding: ReceiptBinding =
+            serde_json::from_str(&proof.receipt).map_err(|_| "expired_or_invalid_proof")?;
+        if binding.schema != RECEIPT_SCHEMA
+            || binding.regressions == 0
+            || binding.reviews.head != binding.target.head
+            || binding.reviews.submissions[0] == binding.reviews.submissions[1]
+            || !binding
+                .reviews
+                .submissions
+                .iter()
+                .all(|s| is_lower_hex(s, 64))
+            || !is_lower_hex(&binding.reviews.manifest, 64)
+            || !is_lower_hex(&binding.report, 64)
+            || !is_lower_hex(&binding.checksum, 64)
+        {
+            return Err("expired_or_invalid_proof");
+        }
+        Ok((proof, binding))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    pub(in crate::factory) struct TestSigner {
+        pub(in crate::factory) public_key_b64: String,
+        private_pem: String,
+    }
+
+    impl TestSigner {
+        pub(in crate::factory) fn generate() -> Self {
+            let output = Command::new("node")
+                .arg("-e")
+                .arg(
+                    "const c=require('node:crypto');const p=c.generateKeyPairSync('ec',{namedCurve:'prime256v1'});process.stdout.write(JSON.stringify({pub:p.publicKey.export({type:'spki',format:'der'}).toString('base64'),priv:p.privateKey.export({type:'pkcs8',format:'pem'})}));",
+                )
+                .output()
+                .expect("node signer");
+            assert!(output.status.success());
+            let parsed: Value = serde_json::from_slice(&output.stdout).expect("signer json");
+            Self {
+                public_key_b64: parsed["pub"].as_str().unwrap().to_string(),
+                private_pem: parsed["priv"].as_str().unwrap().to_string(),
+            }
+        }
+
+        pub(in crate::factory) fn seal_raw(&self, payload: &str) -> (String, String) {
+            let req = json!({"priv": self.private_pem, "payload": payload}).to_string();
+            let mut child = Command::new("node")
+                .arg("-e")
+                .arg(
+                    "const fs=require('node:fs'),c=require('node:crypto');const i=JSON.parse(fs.readFileSync(0,'utf8'));const sig=c.sign('sha256',Buffer.from(i.payload),i.priv).toString('base64');process.stdout.write(JSON.stringify({payload:i.payload,signature:sig}));",
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("node sign");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(req.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let env_val: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let envelope_json = serde_json::to_string(&json!({
+                "payload": env_val["payload"].as_str().unwrap(),
+                "signature": env_val["signature"].as_str().unwrap(),
+            }))
+            .unwrap();
+            let receipt_id = sha256_hex(
+                serde_json::to_vec(&[
+                    env_val["payload"].as_str().unwrap(),
+                    env_val["signature"].as_str().unwrap(),
+                ])
+                .unwrap()
+                .as_slice(),
+            );
+            (envelope_json, receipt_id)
+        }
+
+        pub(in crate::factory) fn seal_json(&self, value: &Value) -> (String, String, String) {
+            let payload = serde_json::to_string(value).unwrap();
+            let (envelope_json, rid) = self.seal_raw(&payload);
+            let env_sha = sha256_hex(envelope_json.as_bytes());
+            (envelope_json, rid, env_sha)
+        }
+    }
+
+    pub(in crate::factory) fn make_private_dir(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    pub(in crate::factory) fn make_receipt(
+        project: &str,
+        run: &str,
+        head: &str,
+        manifest: &str,
+    ) -> String {
+        #[derive(Serialize)]
+        struct TestTarget<'a> {
+            project: &'a str,
+            run: &'a str,
+            head: &'a str,
+        }
+        #[derive(Serialize)]
+        struct TestReviews<'a> {
+            head: &'a str,
+            manifest: &'a str,
+            submissions: [String; 2],
+        }
+        let target = TestTarget { project, run, head };
+        let reviews = TestReviews {
+            head,
+            manifest,
+            submissions: ["c".repeat(64), "d".repeat(64)],
+        };
+        let report = "e".repeat(64);
+        let checksum_input =
+            serde_json::to_vec(&(RECEIPT_SCHEMA, &target, 1usize, &reviews, &report)).unwrap();
+        let checksum = sha256_hex(&checksum_input);
+        serde_json::to_string(&json!({
+            "schema": RECEIPT_SCHEMA,
+            "target": target,
+            "regressions": 1,
+            "reviews": reviews,
+            "report": report,
+            "checksum": checksum,
+        }))
+        .unwrap()
+    }
+
+    pub(in crate::factory) fn make_v2_round(
+        round: u8,
+        head: &str,
+        merge_base: &str,
+        manifest: &str,
+        outcome: &str,
+        receipt_base: Option<&str>,
+        receipts: Option<Value>,
+        attempts_a: Vec<Value>,
+        attempts_b: Vec<Value>,
+    ) -> Value {
+        let mut obj = json!({
+            "round": round,
+            "head": head,
+            "mergeBase": merge_base,
+            "manifest": manifest,
+            "generation": 1,
+            "paths": ["src/lib.rs"],
+            "started": 1000,
+            "finished": 1010,
+            "outcome": outcome,
+            "reviewers": [
+                {"slot": 0, "provider": "agy", "model": "model-a", "attempts": attempts_a},
+                {"slot": 1, "provider": "claude", "model": "model-b", "attempts": attempts_b},
+            ]
+        });
+        if let Some(base) = receipt_base {
+            obj["receiptBase"] = json!(base);
+        }
+        if let Some(map) = receipts {
+            obj["receipts"] = map;
+        }
+        obj
+    }
+
+    pub(in crate::factory) fn ok_attempt(
+        attempt: usize,
+        session: &str,
+        head: &str,
+        merge_base: &str,
+        manifest: &str,
+        verdict: &str,
+    ) -> Value {
+        json!({
+            "attempt": attempt,
+            "session": session,
+            "generation": 1,
+            "head": head,
+            "mergeBase": merge_base,
+            "manifest": manifest,
+            "started": 1000,
+            "finished": 1005,
+            "state": "responded",
+            "verdict": verdict,
+            "raw_sha256": "1".repeat(64),
+            "findings": [],
+        })
+    }
+
+    pub(in crate::factory) fn failed_attempt(
+        attempt: usize,
+        session: &str,
+        head: &str,
+        merge_base: &str,
+        manifest: &str,
+        reason: &str,
+    ) -> Value {
+        json!({
+            "attempt": attempt,
+            "session": session,
+            "generation": 1,
+            "head": head,
+            "mergeBase": merge_base,
+            "manifest": manifest,
+            "started": 1000,
+            "finished": 1005,
+            "state": "failed",
+            "reason": reason,
+        })
+    }
+
+    pub(in crate::factory) struct ProofSpec<'a> {
+        pub(in crate::factory) repo: &'a str,
+        pub(in crate::factory) branch: &'a str,
+        pub(in crate::factory) pr: u64,
+        pub(in crate::factory) base: &'a str,
+        pub(in crate::factory) project: &'a str,
+        pub(in crate::factory) run: &'a str,
+        pub(in crate::factory) head: &'a str,
+        pub(in crate::factory) issued: i64,
+        pub(in crate::factory) round: u8,
+        pub(in crate::factory) manifest: &'a str,
+    }
+
+    pub(in crate::factory) fn write_policy_and_proof(
+        signer: &TestSigner,
+        evidence_dir: &Path,
+        history_dir: &Path,
+        spec: ProofSpec<'_>,
+    ) -> (String, String, String) {
+        make_private_dir(evidence_dir);
+        make_private_dir(history_dir);
+        let policy =
+            json!({"repo": spec.repo, "branch": spec.branch, "key": signer.public_key_b64});
+        std::fs::write(
+            evidence_dir.join("policy.json"),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .unwrap();
+        let target = Target::new(spec.project, spec.run, spec.head).unwrap();
+        let receipt = make_receipt(spec.project, spec.run, spec.head, spec.manifest);
+        let proof_payload = json!({
+            "repo": spec.repo,
+            "pr": spec.pr,
+            "branch": spec.branch,
+            "base": spec.base,
+            "issued": spec.issued,
+            "round": spec.round,
+            "receipt": receipt,
+        });
+        let (proof_env, rid, _) = signer.seal_json(&proof_payload);
+        let payload_sha = sha256_hex(serde_json::to_string(&proof_payload).unwrap().as_bytes());
+        std::fs::write(target.path(evidence_dir), &proof_env).unwrap();
+        (proof_env, rid, payload_sha)
+    }
+
+    pub(in crate::factory) fn write_v2_history_and_checkpoint(
+        signer: &TestSigner,
+        evidence_dir: &Path,
+        history_dir: &Path,
+        project: &str,
+        repo: &str,
+        branch: &str,
+        pr: u64,
+        revision: u64,
+        rounds: Vec<Value>,
+        with_floor: bool,
+    ) -> String {
+        let history = json!({
+            "schema": HISTORY_SCHEMA,
+            "number": pr,
+            "project": project,
+            "repo": repo,
+            "branch": branch,
+            "revision": revision,
+            "rounds": rounds,
+        });
+        let (hist_env, _, hist_sha) = signer.seal_json(&history);
+        let pr_file = format!("pr-{pr}.json");
+        std::fs::write(history_dir.join(&pr_file), &hist_env).unwrap();
+        let cp_dir = evidence_dir.join("checkpoints");
+        make_private_dir(&cp_dir);
+        let cp = json!({
+            "schema": CHECKPOINT_SCHEMA,
+            "project": project,
+            "repo": repo,
+            "branch": branch,
+            "number": pr,
+            "revision": revision,
+            "history_sha256": hist_sha,
+        });
+        let (cp_env, _, _) = signer.seal_json(&cp);
+        std::fs::write(cp_dir.join(&pr_file), cp_env).unwrap();
+        if with_floor {
+            let fl_dir = history_dir.join("floors");
+            make_private_dir(&fl_dir);
+            let fl = json!({
+                "schema": FLOOR_SCHEMA,
+                "number": pr,
+                "revision": revision,
+                "history_sha256": hist_sha,
+            });
+            let (fl_env, _, _) = signer.seal_json(&fl);
+            std::fs::write(fl_dir.join(&pr_file), fl_env).unwrap();
+        }
+        hist_sha
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
+    use serde_json::json;
+
+    struct TempEnv {
+        root: PathBuf,
+        repo: PathBuf,
+        evidence: PathBuf,
+        history: PathBuf,
+    }
+
+    impl TempEnv {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "af-sr-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(unique);
+            let repo = root.join("repo");
+            let evidence = root.join("evidence");
+            let history = root.join("history");
+            std::fs::create_dir_all(&repo).unwrap();
+            make_private_dir(&evidence);
+            make_private_dir(&history);
+            Self {
+                root,
+                repo,
+                evidence,
+                history,
+            }
+        }
+    }
+
+    impl Drop for TempEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn base_obs(env: &TempEnv, pr: u64, base: &str, now: i64) -> Observation {
+        Observation {
+            repo: "org/repo".into(),
+            pr,
+            base: Some(("main".into(), base.into())),
+            now,
+            history_dir: Some(env.history.clone()),
+        }
+    }
+
     #[test]
     fn signed_receipt_requires_matching_run_base_pr_and_time() {
-        let policy=Policy{repo:"org/repo".into(),branch:"main".into(),key:"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETiR6BC/aAHzPTQ+uftUUimkOplrphE7XLYy47sadQpxT/Kl5HtZVdhtYiqI59Vpi6j20YJxaxepKluvSs35pfg==".into()};
-        let mut envelope=Envelope{payload:r##"{"repo":"org/repo","pr":32,"branch":"main","base":"ffffffffffffffffffffffffffffffffffffffff","issued":1234,"round":1,"receipt":"{\"schema\":\"af-local-readiness/1\",\"target\":{\"project\":\"p\",\"run\":\"r\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"regressions\":1,\"reviews\":{\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"manifest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"submissions\":[\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"]},\"report\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"checksum\":\"f5eac05865bcc76ae6bff2e61e0b9232a1cbb79027245150e0977400f3a34c44\"}"}"##.into(),signature:"MEYCIQCJJqiG/Vg4/3djl+vnpQqtNyGq5i3LI8enNWkgg+pEtwIhAPWLTCj3NmnT4CAfkpyzhsMaPpDyib4WIZLYdr7fN2jh".into()};
+        let policy = Policy {
+            repo: "org/repo".into(),
+            branch: "main".into(),
+            key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETiR6BC/aAHzPTQ+uftUUimkOplrphE7XLYy47sadQpxT/Kl5HtZVdhtYiqI59Vpi6j20YJxaxepKluvSs35pfg==".into(),
+        };
+        let mut envelope = Envelope {
+            payload: r##"{"repo":"org/repo","pr":32,"branch":"main","base":"ffffffffffffffffffffffffffffffffffffffff","issued":1234,"round":1,"receipt":"{\"schema\":\"af-local-readiness/1\",\"target\":{\"project\":\"p\",\"run\":\"r\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"regressions\":1,\"reviews\":{\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"manifest\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"submissions\":[\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"]},\"report\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"checksum\":\"f5eac05865bcc76ae6bff2e61e0b9232a1cbb79027245150e0977400f3a34c44\"}"}"##.into(),
+            signature: "MEYCIQCJJqiG/Vg4/3djl+vnpQqtNyGq5i3LI8enNWkgg+pEtwIhAPWLTCj3NmnT4CAfkpyzhsMaPpDyib4WIZLYdr7fN2jh".into(),
+        };
         let head = "a".repeat(40);
         let target = Target::new("p", "r", &head).unwrap();
         let mut obs = Observation {
@@ -116,6 +1508,7 @@ mod tests {
             pr: 32,
             base: Some(("main".into(), "f".repeat(40))),
             now: 1235,
+            history_dir: None,
         };
         obs.validate(&policy, &target, &envelope).unwrap();
         assert!(
@@ -140,6 +1533,899 @@ mod tests {
         assert_eq!(
             obs.validate(&policy, &target, &envelope),
             Err("invalid_signature")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_accepts_current_completed_round() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("accept");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![
+                failed_attempt(1, "s2", &head, &base, &manifest, "timeout"),
+                ok_attempt(2, "s3", &head, &base, &manifest, "approve"),
+            ],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            4,
+            vec![round],
+            true,
+        );
+        base_obs(&env, 32, &base, 1200)
+            .check(&env.evidence, &env.repo, &target)
+            .unwrap();
+    }
+
+    #[test]
+    fn signed_readiness_rejects_tampered_history() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("tampered");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![round],
+            true,
+        );
+        let path = env.history.join("pr-32.json");
+        let mut hist: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut payload = hist["payload"].as_str().unwrap().to_string();
+        payload.push(' ');
+        hist["payload"] = json!(payload);
+        std::fs::write(&path, serde_json::to_vec(&hist).unwrap()).unwrap();
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("invalid_signature")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_corrupt_attempt_sequence() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("corrupt-seq");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid })),
+            vec![
+                failed_attempt(1, "s1", &head, &base, &manifest, "timeout"),
+                failed_attempt(2, "s2", &head, &base, &manifest, "timeout"),
+                ok_attempt(3, "s3", &head, &base, &manifest, "approve"),
+            ],
+            vec![ok_attempt(1, "s4", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            3,
+            vec![round],
+            true,
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("execution_budget_exceeded")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_incomplete_round() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("incomplete");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "incomplete",
+            None,
+            None,
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![failed_attempt(1, "s2", &head, &base, &manifest, "timeout")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![round],
+            true,
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("incomplete_round")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_infra_exhaustion() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("infra");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let mut round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "infra_human_review_required",
+            None,
+            None,
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![
+                failed_attempt(1, "s2", &head, &base, &manifest, "timeout"),
+                failed_attempt(2, "s3", &head, &base, &manifest, "nonzero_exit"),
+            ],
+        );
+        round["infraHold"] = json!({"slot": 1, "attempt": 2, "reason": "nonzero_exit"});
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            3,
+            vec![round],
+            true,
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("infra_human_review_required")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_convergence_hold() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("convergence");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let m1 = "1".repeat(64);
+        let m2 = "2".repeat(64);
+        let m3 = "3".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 3,
+                manifest: &m3,
+            },
+        );
+        let r1 = make_v2_round(
+            1,
+            &head,
+            &base,
+            &m1,
+            "changes_requested",
+            None,
+            None,
+            vec![ok_attempt(1, "s1", &head, &base, &m1, "request_changes")],
+            vec![ok_attempt(1, "s2", &head, &base, &m1, "approve")],
+        );
+        let r2 = make_v2_round(
+            2,
+            &head,
+            &base,
+            &m2,
+            "changes_requested",
+            None,
+            None,
+            vec![ok_attempt(1, "s3", &head, &base, &m2, "request_changes")],
+            vec![ok_attempt(1, "s4", &head, &base, &m2, "approve")],
+        );
+        let r3 = make_v2_round(
+            3,
+            &head,
+            &base,
+            &m3,
+            "needs_human",
+            None,
+            None,
+            vec![ok_attempt(1, "s5", &head, &base, &m3, "request_changes")],
+            vec![ok_attempt(1, "s6", &head, &base, &m3, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            6,
+            vec![r1, r2, r3],
+            true,
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("human_review_required")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_previous_round_receipt() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("prev-round");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let m1 = "1".repeat(64);
+        let m2 = "2".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &m1,
+            },
+        );
+        let r1 = make_v2_round(
+            1,
+            &head,
+            &base,
+            &m1,
+            "changes_requested",
+            None,
+            None,
+            vec![ok_attempt(1, "s1", &head, &base, &m1, "request_changes")],
+            vec![ok_attempt(1, "s2", &head, &base, &m1, "approve")],
+        );
+        let r2 = make_v2_round(
+            2,
+            &head,
+            &base,
+            &m2,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid })),
+            vec![ok_attempt(1, "s3", &head, &base, &m2, "approve")],
+            vec![ok_attempt(1, "s4", &head, &base, &m2, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            4,
+            vec![r1, r2],
+            true,
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("stale_history_authorization")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_replayed_history_revision() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("replay");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let r1 = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![r1.clone()],
+            true,
+        );
+        let old_hist = std::fs::read(env.history.join("pr-32.json")).unwrap();
+        let r2 = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "verification_failed",
+            None,
+            None,
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            3,
+            vec![r2],
+            true,
+        );
+        std::fs::write(env.history.join("pr-32.json"), old_hist).unwrap();
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("history_rollback")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_stale_partial_approval() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("stale-partial");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let old_manifest = "1".repeat(64);
+        let new_manifest = "2".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &new_manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &new_manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid })),
+            vec![ok_attempt(1, "s1", &head, &base, &old_manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &new_manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![round],
+            true,
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("incomplete_round")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_revoked_task_receipt() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("revoked-task");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): "9".repeat(64) })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![round],
+            true,
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
+            Err("revoked_or_mismatched_receipt")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_retains_independent_task_receipts() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("two-tasks");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let t1 = Target::new("p", "r1", &head).unwrap();
+        let t2 = Target::new("p", "r2", &head).unwrap();
+        let (_, rid1, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let (_, rid2, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r2",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid1, sha256_hex(b"r2"): rid2 })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![round],
+            true,
+        );
+        let obs = base_obs(&env, 32, &base, 1200);
+        obs.check(&env.evidence, &env.repo, &t1).unwrap();
+        obs.check(&env.evidence, &env.repo, &t2).unwrap();
+    }
+
+    #[test]
+    fn signed_readiness_enforces_exact_age_boundaries() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("age");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![round],
+            true,
+        );
+        assert!(
+            base_obs(&env, 32, &base, 1000)
+                .check(&env.evidence, &env.repo, &target)
+                .is_ok()
+        );
+        assert!(
+            base_obs(&env, 32, &base, 87_400)
+                .check(&env.evidence, &env.repo, &target)
+                .is_ok()
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 999).check(&env.evidence, &env.repo, &target),
+            Err("expired_or_invalid_proof")
+        );
+        assert_eq!(
+            base_obs(&env, 32, &base, 87_401).check(&env.evidence, &env.repo, &target),
+            Err("expired_or_invalid_proof")
+        );
+    }
+
+    #[test]
+    fn signed_readiness_rejects_changed_files_during_validation() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("toctou");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, rid, _) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let round = make_v2_round(
+            1,
+            &head,
+            &base,
+            &manifest,
+            "passed",
+            Some(&base),
+            Some(json!({ sha256_hex(b"r1"): rid })),
+            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &env.evidence,
+            &env.history,
+            "p",
+            "org/repo",
+            "main",
+            32,
+            2,
+            vec![round],
+            true,
+        );
+        let obs = base_obs(&env, 32, &base, 1200);
+        let err = obs
+            .check_with_hook(&env.evidence, &env.repo, &target, || {
+                let path = env.evidence.join("checkpoints/pr-32.json");
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes.push(b'\n');
+                std::fs::write(&path, bytes).unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(err, "proof_changed");
+    }
+
+    #[test]
+    fn signed_readiness_accepts_authorized_legacy_receipt() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("legacy");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        let (_, _, payload_sha) = write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let legacy = json!({
+            "number": 32,
+            "attempts": [{
+                "round": 1,
+                "head": head,
+                "mergeBase": base,
+                "manifest": manifest,
+                "reviewed": true,
+                "outcome": "passed",
+                "receiptDigest": payload_sha,
+            }]
+        });
+        let (hist_env, _, _) = signer.seal_json(&legacy);
+        std::fs::write(env.history.join("pr-32.json"), hist_env).unwrap();
+        base_obs(&env, 32, &base, 1200)
+            .check(&env.evidence, &env.repo, &target)
+            .unwrap();
+    }
+
+    #[test]
+    fn signed_readiness_never_falls_back_after_signed_failure() {
+        let signer = TestSigner::generate();
+        let env = TempEnv::new("no-fallback");
+        let head = "a".repeat(40);
+        let base = "f".repeat(40);
+        let manifest = "b".repeat(64);
+        let target = Target::new("p", "r1", &head).unwrap();
+        write_policy_and_proof(
+            &signer,
+            &env.evidence,
+            &env.history,
+            ProofSpec {
+                repo: "org/repo",
+                branch: "main",
+                pr: 32,
+                base: &base,
+                project: "p",
+                run: "r1",
+                head: &head,
+                issued: 1000,
+                round: 1,
+                manifest: &manifest,
+            },
+        );
+        let obs = base_obs(&env, 32, &base, 1200);
+        assert_eq!(
+            obs.check(&env.evidence, &env.repo, &target),
+            Err("missing_history")
         );
     }
 }
