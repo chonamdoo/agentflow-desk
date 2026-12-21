@@ -554,6 +554,7 @@ export function mergeBotDetailIntoRosterItem(
       : (base.writeMode ?? "read_only");
   return {
     ...base,
+    avatarSeed: bot.avatarSeed === undefined ? base.avatarSeed : bot.avatarSeed,
     name: bot.displayName,
     role: bot.role,
     originTemplateId: bot.originTemplateId ?? base.originTemplateId ?? null,
@@ -947,6 +948,7 @@ export async function postCreateBot(
 export async function patchBot(
   botId: string,
   patch: {
+    avatarSeed?: string;
     autonomyLevel?: 0 | 1 | 2 | 3;
     writeMode?: BotWriteMode;
     state?: "active" | "paused";

@@ -151,6 +151,7 @@ async function expectLocked(page: Page) {
     cards.locator('[data-slot="genui-choice-confirm"]'),
     cards.locator('[data-slot="genui-form"] input'),
     cards.locator('[data-slot="genui-form"] button[type="submit"]'),
+    page.getByTestId("edit-bot-avatar"),
     page.getByTestId("inspector-toggle-bot-state"),
     page.getByTestId("inspector-archive-bot"),
     page.getByTestId("estop-toggle-btn"),

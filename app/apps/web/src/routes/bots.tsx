@@ -622,6 +622,8 @@ function ScopedBotsPage({
                 ? {
                     ...existing,
                     name: nextItem.name,
+                    avatarSeed:
+                      nextItem.avatarSeed === undefined ? existing.avatarSeed : nextItem.avatarSeed,
                     role: nextItem.role,
                     originTemplateId:
                       nextItem.originTemplateId ?? existing.originTemplateId ?? null,
