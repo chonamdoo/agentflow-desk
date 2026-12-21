@@ -629,7 +629,7 @@ fn verify_desk_app_auth_required_wiring(
     };
     app.update(cx, |a, cx| {
         a.handle_backend_msg(
-            BackendMsg::SetupStatusLoaded(gen0, 0, Ok(setup_ok.clone())),
+            BackendMsg::SetupStatusLoaded(gen0, 0, Ok((setup_ok.clone(), None))),
             &session_slot,
             cx,
         );
@@ -779,7 +779,7 @@ fn verify_desk_app_auth_required_wiring(
             );
         }
         a.handle_backend_msg(
-            BackendMsg::SetupStatusLoaded(gen0, 0, Ok(setup_ok.clone())),
+            BackendMsg::SetupStatusLoaded(gen0, 0, Ok((setup_ok.clone(), None))),
             &session_slot,
             cx,
         );

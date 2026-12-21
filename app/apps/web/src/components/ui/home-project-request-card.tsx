@@ -1,16 +1,9 @@
 import { useRouter } from "@tanstack/react-router";
-import {
-  AlertCircle,
-  CheckCircle2,
-  ExternalLink,
-  FolderKanban,
-  Loader2,
-  Send,
-  X,
-} from "lucide-react";
+import { AlertCircle, CheckCircle2, ExternalLink, Loader2, Send, X } from "lucide-react";
 import { type MouseEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { HomeProjectCandidate } from "@/lib/api/feature-apis";
+import { useI18n } from "@/lib/i18n";
 import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
@@ -169,32 +162,47 @@ export function HomeProjectTargetPicker({
   disabled?: boolean;
   onSelect: (projectId: string | null) => void;
 }) {
+  const { t } = useI18n();
   const locked = useConnectionStore(draftsLocked);
   if (projects.length === 0 && !selectedProjectId) return null;
   const selected = selectedProjectId
     ? (projects.find((p) => p.id === selectedProjectId) ?? null)
     : null;
+  const isDisabled = disabled || locked;
+  const placeholderLabel = t("home.targetSelectPlaceholder");
+  const reselectLabel = t("home.targetReselect");
+  const visibleLabel = selected?.name ?? (selectedProjectId ? reselectLabel : placeholderLabel);
   return (
     <div
-      className="home-target inline-flex min-w-0 max-w-full items-center gap-1.5"
+      className="home-target"
       data-selected={Boolean(selectedProjectId)}
       data-testid="home-project-target-picker"
     >
-      <label className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-2xs font-medium text-[var(--fg2,var(--foreground))]">
-        <FolderKanban className="size-3 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
+      <label
+        className="home-target-control"
+        data-disabled={isDisabled ? "true" : undefined}
+        data-touch-target="true"
+      >
+        <span
+          aria-hidden="true"
+          className="home-target-label"
+          data-testid="home-project-target-label"
+        >
+          {visibleLabel}
+        </span>
         <select
-          aria-label="프로젝트 대상 선택"
+          aria-label={t("home.targetSelectAria")}
           data-testid="home-project-target-select"
           value={selectedProjectId ?? ""}
-          disabled={disabled || locked}
+          disabled={isDisabled}
           onChange={(e) => onSelect(e.target.value || null)}
-          title={selected?.name ?? "프로젝트 직접 지정"}
-          className="min-w-0 max-w-44 cursor-pointer truncate bg-transparent text-2xs font-medium text-[var(--fg,var(--foreground))] outline-none disabled:cursor-not-allowed disabled:opacity-60"
+          title={visibleLabel}
+          className="home-target-select appearance-none"
         >
-          <option value="">프로젝트 지정 안 함</option>
+          <option value="">{placeholderLabel}</option>
           {selectedProjectId && !selected && (
             <option value={selectedProjectId} disabled>
-              프로젝트 다시 선택
+              {reselectLabel}
             </option>
           )}
           {projects.map((project) => (
@@ -207,13 +215,14 @@ export function HomeProjectTargetPicker({
       {selectedProjectId ? (
         <button
           type="button"
-          aria-label="프로젝트 지정 해제"
+          aria-label={t("home.targetClearAria")}
           data-testid="home-project-target-clear"
-          disabled={disabled || locked}
+          data-touch-target="true"
+          disabled={isDisabled}
           onClick={() => onSelect(null)}
-          className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))] disabled:opacity-50"
+          className="home-target-clear"
         >
-          <X className="size-3" />
+          <X className="size-3.5" aria-hidden="true" />
         </button>
       ) : null}
     </div>

@@ -72,6 +72,7 @@ pub(crate) mod selectable_text;
 pub(crate) mod server_host;
 pub(crate) mod settings_code_review;
 pub(crate) mod settings_pane;
+mod setup_recovery;
 pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
 mod subscription_rail;
@@ -7527,7 +7528,7 @@ impl DeskApp {
                 .provider_registry_slot
                 .lock()
                 .expect("provider_registry") = Default::default();
-            self.setup_state.registry = Default::default();
+            self.setup_state.reset_for_new_connection();
             self.provider_accounts_state = Default::default();
             self.open_subscription = None;
             self.pending_auth_expired_sessions.clear();
@@ -7583,6 +7584,9 @@ impl DeskApp {
         if msg.is_from_previous_quota_connection(generation)
             || self.backend.superseded_quota_request(&msg)
         {
+            if let BackendMsg::SetupCompleted(_, _, dispatch, res) = &msg {
+                dispatch.finish_record(res.as_ref().err());
+            }
             return;
         }
         match msg {
@@ -12782,10 +12786,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenSetupView => {
-                self.center_mode = CenterMode::Setup;
-                self.setup_state.loading = true;
-                self.setup_state.error_message = None;
-                self.setup_state.notice_message = None;
+                open_setup_view(&mut self.setup_state, &mut self.center_mode);
                 self.backend.fetch_setup_status(generation, true);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -12801,10 +12802,7 @@ impl DeskApp {
                     let setup_unready = provider_id.trim().is_empty()
                         || self.setup_unready_for_provider(&provider_id);
                     if setup_unready {
-                        self.center_mode = CenterMode::Setup;
-                        self.setup_state.loading = true;
-                        self.setup_state.error_message = None;
-                        self.setup_state.notice_message = None;
+                        open_setup_view(&mut self.setup_state, &mut self.center_mode);
                         self.backend.fetch_setup_status(generation, true);
                         self.sync_sidebar_selection(cx);
                     } else {
@@ -12819,26 +12817,27 @@ impl DeskApp {
             BackendMsg::SetupStatusLoaded(_, _, res) => {
                 self.setup_state.loading = false;
                 match res {
-                    Ok(status) => {
+                    Ok((status, scope)) => {
                         let user_navigated_away = !matches!(
                             self.center_mode,
                             CenterMode::Home | CenterMode::WorkspaceEmpty
                         );
-                        let should_enter = should_auto_enter_setup(
+                        let should_enter = reconcile_setup_entry(
+                            &mut self.setup_state,
                             &status,
                             &self.provider_registry,
-                            self.setup_state.settings_setup_completed,
-                            self.setup_state.auto_entry_evaluated,
+                            setup_recovery::Store::resolve(
+                                self.cloud_registry_path.as_deref(),
+                                scope.as_deref(),
+                            ),
                             user_navigated_away,
                         );
-                        self.setup_state.auto_entry_evaluated = true;
                         clear_recovered_provider_auth_expiry(
                             &mut self.provider_accounts_state,
                             &mut self.pending_auth_expired_sessions,
                             &status,
                         );
                         self.setup_state.status = Some(status);
-                        self.setup_state.error_message = None;
                         self.backend.refresh_usage_limits();
                         if self.center_mode == CenterMode::Reports {
                             self.backend.load_usage_server_limits();
@@ -12856,7 +12855,14 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::SetupCompleted(_, res) => {
+            BackendMsg::SetupCompleted(_, _, dispatch, res) => {
+                let Some(res) =
+                    setup_recovery::settle(&dispatch, self.setup_state.recovery.as_ref(), res)
+                else {
+                    self.setup_state.completing = false;
+                    cx.notify();
+                    return;
+                };
                 if apply_setup_completed(
                     &mut self.setup_state,
                     &mut self.center_mode,
@@ -12901,9 +12907,7 @@ impl DeskApp {
             BackendMsg::SetupUiAction(action) => {
                 match action {
                     SetupAction::Refresh => {
-                        self.setup_state.loading = true;
-                        self.setup_state.error_message = None;
-                        self.setup_state.notice_message = None;
+                        begin_setup_refresh(&mut self.setup_state);
                         self.backend.fetch_setup_status(generation, true);
                     }
                     SetupAction::CopyCommand { command, .. } => {
@@ -12953,8 +12957,16 @@ impl DeskApp {
                     }
                     SetupAction::Complete | SetupAction::Skip => {
                         if !self.setup_state.completing {
-                            begin_setup_completion(&mut self.setup_state);
-                            self.backend.complete_setup(generation);
+                            match self.backend.complete_setup(
+                                generation,
+                                self.setup_state.recovery.as_ref(),
+                                action == SetupAction::Complete,
+                            ) {
+                                Ok(()) => begin_setup_completion(&mut self.setup_state),
+                                Err(message) => {
+                                    self.setup_state.error_message = Some(message.to_owned())
+                                }
+                            }
                         }
                     }
                 }
@@ -15292,8 +15304,7 @@ impl DeskApp {
             }
             CenterMode::Setup => {
                 let generation = self.quota_connection_generation.load(Ordering::Acquire);
-                self.setup_state.loading = true;
-                self.setup_state.error_message = None;
+                begin_setup_refresh(&mut self.setup_state);
                 self.backend.fetch_setup_status(generation, true);
             }
             CenterMode::WorkspaceEmpty => {}
@@ -22856,6 +22867,66 @@ fn plan_provider_login_terminal_action(
         env,
         cwd,
     }
+}
+
+fn begin_setup_refresh(state: &mut SetupViewState) {
+    state.loading = true;
+    let status_completed = state
+        .status
+        .as_ref()
+        .is_some_and(desk_protocol::SetupStatusResponse::is_completed);
+    let complete = state.settings_setup_completed || status_completed;
+    let preserve_recovery = state.recovery.is_some()
+        && !complete
+        && setup_recovery::is_banner_message(state.error_message.as_deref());
+    if !preserve_recovery {
+        state.error_message = None;
+    }
+    state.notice_message = None;
+}
+
+fn open_setup_view(state: &mut SetupViewState, center_mode: &mut CenterMode) {
+    *center_mode = CenterMode::Setup;
+    begin_setup_refresh(state);
+}
+
+fn evaluate_startup_setup_entry(
+    state: &mut SetupViewState,
+    status: &desk_protocol::SetupStatusResponse,
+    registry: &desk_protocol::ProviderRegistry,
+    recovery_outcome: setup_recovery::ReconcileOutcome,
+    user_navigated_away: bool,
+) -> bool {
+    let already_evaluated = state.auto_entry_evaluated;
+    state.auto_entry_evaluated = true;
+    let recover_entry = !already_evaluated
+        && !user_navigated_away
+        && recovery_outcome == setup_recovery::ReconcileOutcome::Rejected;
+    recover_entry
+        || should_auto_enter_setup(
+            status,
+            registry,
+            state.settings_setup_completed,
+            already_evaluated,
+            user_navigated_away,
+        )
+}
+
+fn reconcile_setup_entry(
+    state: &mut SetupViewState,
+    status: &desk_protocol::SetupStatusResponse,
+    registry: &desk_protocol::ProviderRegistry,
+    store: Option<setup_recovery::Store>,
+    user_navigated_away: bool,
+) -> bool {
+    let complete = state.settings_setup_completed || status.is_completed();
+    let outcome = setup_recovery::refresh_banner(
+        &mut state.recovery,
+        &mut state.error_message,
+        store,
+        complete,
+    );
+    evaluate_startup_setup_entry(state, status, registry, outcome, user_navigated_away)
 }
 
 fn begin_setup_completion(state: &mut SetupViewState) {

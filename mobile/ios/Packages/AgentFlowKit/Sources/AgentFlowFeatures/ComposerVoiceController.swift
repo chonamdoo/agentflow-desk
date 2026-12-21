@@ -1124,40 +1124,32 @@ struct VoiceMicButton: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isDark = colorScheme == .dark
-        let idleFill = isDark ? palette.s3 : palette.s2
         let activeLabel = isListening ? "음성 입력 중지" : "음성 입력 시작"
 
         Button(action: onTap) {
-            ZStack {
-                if isListening {
-                    Circle()
-                        .fill(palette.ember.opacity(0.22))
-                        .frame(width: 40, height: 40)
-                }
-                Circle()
-                    .fill(isListening ? palette.ember : idleFill)
-                    .overlay {
-                        if !isListening {
-                            Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
-                        }
-                    }
-                    .frame(width: 34, height: 34)
-                    .overlay {
-                        Image(systemName: isListening ? "stop.fill" : "mic")
-                            .font(.system(size: isListening ? AgentFlowTypeSize.xxxs : AgentFlowTypeSize.ui, weight: .semibold))
-                            .foregroundStyle(
-                                isListening
-                                    ? palette.emberInk
-                                    : (isDisabled ? palette.fg4 : palette.fg2)
-                            )
-                    }
+            ComposerCircleFace(fill: isListening ? palette.ember : palette.s2) {
+                ShellActionSymbol(
+                    isListening ? "stop.fill" : "mic",
+                    size: isListening ? AgentFlowTypeSize.xxxs : AgentFlowComponentSize.iconMd,
+                    weight: .semibold
+                )
+                .foregroundStyle(
+                    isListening
+                        ? palette.emberInk
+                        : (isDisabled ? palette.fg4 : palette.fg)
+                )
             }
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Circle())
         }
         .buttonStyle(TactilePillButtonStyle())
         .composerDisabled(isDisabled)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: ComposerActionFramePreferenceKey.self,
+                    value: [identifier: proxy.frame(in: .global)]
+                )
+            }
+        )
         .accessibilityLabel(activeLabel)
         .accessibilityValue(isListening ? "듣는 중" : "대기 중")
         .accessibilityAddTraits(isListening ? .isSelected : [])

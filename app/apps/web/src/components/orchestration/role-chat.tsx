@@ -1,7 +1,6 @@
-import type { Session, UserInputInit } from "@codeden/contracts";
+import type { Session, SettingsPatch, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { ArrowUp, ChevronDown, SlidersHorizontal } from "lucide-react";
+import { useNavigate } from "@tanstack/react-router";
 import { Fragment, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
@@ -11,6 +10,10 @@ import {
   composerPlaceholderKeys,
   isSendKey,
 } from "@/components/composer/composer-box";
+import { ComposerSubmitButton } from "@/components/composer/composer-frame";
+import { PickerFooterAction, PickerFooterChoice } from "@/components/composer/model-picker/footer";
+import type { ModelChoice } from "@/components/composer/model-picker/logic";
+import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { parseSideChatDraft } from "@/components/composer/side-chat-command";
 import { clearSubmittedDraft } from "@/components/composer/submitted-draft";
 import {
@@ -19,21 +22,23 @@ import {
   suggestionStatus,
 } from "@/components/composer/suggestion-menu";
 import { useComposerSuggestions } from "@/components/composer/use-composer-suggestions";
+import { useSettings } from "@/components/settings/settings-ui";
+import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
-import { Button } from "@/components/ui/button";
 import { HomeProjectRequestCard, HomeProjectTargetPicker } from "@/components/ui/design-system";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useClient } from "@/lib/api";
 import type { OrchestrationRole } from "@/lib/api/feature-apis";
+import { ApiRequestError } from "@/lib/api/http";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
   offlineActionErrorMessage,
+  useClientDisconnected,
 } from "@/lib/offline-guard";
-import { useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { useEnabledProviders, useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { useViewport } from "@/lib/viewport";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import {
@@ -82,6 +87,27 @@ export function usePmWorkspace(projectId: string | undefined) {
   return { session, starterProject };
 }
 
+function renderHomeTargetSelector(
+  controller: HomeProjectRequestController | null,
+  disabled: boolean,
+) {
+  if (
+    !controller ||
+    !controller.showTargetPicker ||
+    (controller.projects.length === 0 && !controller.selectedProjectId)
+  ) {
+    return undefined;
+  }
+  return (
+    <HomeProjectTargetPicker
+      projects={controller.projects}
+      selectedProjectId={controller.selectedProjectId}
+      disabled={disabled}
+      onSelect={controller.setSelectedProjectId}
+    />
+  );
+}
+
 export function StartComposer({
   kind: role,
   focusedStart = false,
@@ -100,8 +126,13 @@ export function StartComposer({
   onSendSuccess?: (projectId: string | null) => void;
 }) {
   const client = useClient();
+  const navigate = useNavigate();
   const project = useProject(projectId);
   const { data: snapshot } = useSnapshot();
+  const { settings, updateAsync, isPending: savingModel } = useSettings();
+  const hostLocks = useHostControlLocks();
+  const disconnected = useClientDisconnected();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const isEmptyOrchestratorProjects =
     role === "orchestrator" && snapshot !== undefined && snapshot.projects.length === 0;
   const defaultProvider = useSnapshotData((s) => {
@@ -123,6 +154,8 @@ export function StartComposer({
   const activeRoleRef = useRef(role);
   activeRoleRef.current = role;
   const epoch = useComposerDraftAuthEpoch();
+  const [settingsDeniedEpoch, setSettingsDeniedEpoch] = useState<number | null>(null);
+  const settingsDenied = settingsDeniedEpoch === epoch;
   const sendLocked =
     useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal") ||
     Boolean(project?.killSwitch || project?.archivedAt);
@@ -132,14 +165,52 @@ export function StartComposer({
     readonly role: OrchestrationRole;
   } | null>(null);
   const listId = useId();
-  const provider = project?.defaultProvider ?? defaultProvider;
-  const roleDefaults = snapshot?.settings.providers[role];
-  const configuredProvider = project?.defaultProvider ?? roleDefaults?.provider;
-  const providerLabel =
-    !configuredProvider || configuredProvider === "auto"
-      ? t("pm.start.auto")
-      : (snapshot?.runner.providers.find((item) => item.id === configuredProvider)?.displayName ??
-        configuredProvider);
+  const roleDefaults = settings.providers[role];
+  const projectPmOverride =
+    role === "pm" && projectId ? settings.providers.projects[projectId]?.pm : undefined;
+  const hasProjectOverride = Boolean(
+    projectPmOverride &&
+      (projectPmOverride.provider !== undefined ||
+        projectPmOverride.model !== undefined ||
+        projectPmOverride.effort !== undefined ||
+        projectPmOverride.accountId !== undefined),
+  );
+  const selectedModel: ModelChoice | null = (() => {
+    if (role === "pm" && projectId && projectPmOverride) {
+      if (projectPmOverride.provider === "auto") return null;
+      if (projectPmOverride.provider) {
+        return {
+          provider: projectPmOverride.provider,
+          model: projectPmOverride.model ?? null,
+          effort: projectPmOverride.effort ?? null,
+          ...(projectPmOverride.accountId !== undefined
+            ? { accountId: projectPmOverride.accountId }
+            : {}),
+        };
+      }
+      if (roleDefaults.provider !== "auto") {
+        return {
+          provider: roleDefaults.provider,
+          model:
+            projectPmOverride.model !== undefined ? projectPmOverride.model : roleDefaults.model,
+          effort:
+            projectPmOverride.effort !== undefined ? projectPmOverride.effort : roleDefaults.effort,
+          ...(projectPmOverride.accountId !== undefined
+            ? { accountId: projectPmOverride.accountId }
+            : {}),
+        };
+      }
+      return null;
+    }
+    if (roleDefaults.provider === "auto") return null;
+    return {
+      provider: roleDefaults.provider,
+      model: roleDefaults.model,
+      effort: roleDefaults.effort,
+    };
+  })();
+  const enabledProviders = useEnabledProviders(selectedModel?.provider ?? undefined);
+  const provider = selectedModel?.provider ?? enabledProviders[0]?.id ?? defaultProvider;
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
   const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
     kind: "role",
@@ -246,7 +317,100 @@ export function StartComposer({
     isValidatingHere ||
     send.isPending ||
     sendHomeProject.isPending ||
-    Boolean(activeHomeController?.isBusy);
+    Boolean(activeHomeController?.isBusy) ||
+    savingModel;
+  const modelLocked =
+    !snapshot ||
+    sendLocked ||
+    viewOnly ||
+    disconnected ||
+    hostLocks.mutationsLocked ||
+    settingsDenied ||
+    isBusy;
+  const saveModelPatch = (patch: SettingsPatch) => {
+    if (
+      !snapshot ||
+      !draftActionAllowed(epoch) ||
+      sendLocked ||
+      viewOnly ||
+      hostLocks.mutationsLocked ||
+      settingsDenied ||
+      isBusy ||
+      inFlightDraftKeysRef.current.has(key)
+    ) {
+      return;
+    }
+    if (isClientDisconnected()) {
+      toast.error(t("settings.saveError"), { description: offlineActionErrorMessage(lang) });
+      return;
+    }
+    void updateAsync(patch).catch((error: unknown) => {
+      if (
+        error instanceof ApiRequestError &&
+        (error.status === 403 || error.code === "forbidden" || error.code === "readonly_forbidden")
+      ) {
+        setSettingsDeniedEpoch(epoch);
+      }
+    });
+  };
+  const handleModelChange = (next: ModelChoice) => {
+    const model = next.model || null;
+    const effort = next.effort ?? null;
+    if (role === "pm" && projectId) {
+      const currentProvider =
+        projectPmOverride?.provider && projectPmOverride.provider !== "auto"
+          ? projectPmOverride.provider
+          : roleDefaults.provider !== "auto"
+            ? roleDefaults.provider
+            : null;
+      const accountId =
+        next.accountId !== undefined
+          ? next.accountId
+          : projectPmOverride?.accountId && next.provider !== currentProvider
+            ? null
+            : undefined;
+      if (
+        projectPmOverride &&
+        projectPmOverride.provider === next.provider &&
+        (projectPmOverride.model ?? null) === model &&
+        (projectPmOverride.effort ?? null) === effort &&
+        (accountId === undefined || (projectPmOverride.accountId ?? null) === accountId)
+      ) {
+        return;
+      }
+      saveModelPatch({
+        providers: {
+          projects: {
+            [projectId]: {
+              pm: {
+                provider: next.provider,
+                model,
+                effort,
+                ...(accountId !== undefined ? { accountId } : {}),
+              },
+            },
+          },
+        },
+      });
+      return;
+    }
+    if (
+      roleDefaults.provider === next.provider &&
+      roleDefaults.model === model &&
+      roleDefaults.effort === effort
+    ) {
+      return;
+    }
+    saveModelPatch({
+      providers: {
+        [role]: {
+          provider: next.provider,
+          model,
+          effort,
+        },
+      },
+    });
+  };
   const canSend = !sendLocked && canSendDraft(draft);
   const submit = async () => {
     const targetDraftKey = key;
@@ -402,25 +566,11 @@ export function StartComposer({
               ? "composer.placeholder.orchestratorEmpty"
               : composerPlaceholderKeys[role],
         )}
-        attachText={focusedStart ? t("pm.start.attach") : undefined}
-        beforeAttach={
-          focusedStart && project ? (
-            <Button variant="ghost" size="icon" className="pm-options" asChild>
-              <Link
-                to="/projects/$projectId"
-                params={{ projectId: project.id }}
-                search={{ tab: "settings" }}
-                aria-label={t("project.settingsBtn")}
-              >
-                <SlidersHorizontal aria-hidden="true" />
-              </Link>
-            </Button>
-          ) : undefined
-        }
         onKeyDown={onKeyDown}
         onCaret={setCaret}
         onOpenSuggestions={suggestions.reopen}
         textareaRef={ref}
+        aboveBox={renderHomeTargetSelector(activeHomeController, isBusy)}
         pinnedBanner={pinnedBanner}
         projectStart={focusedStart}
         focusOnMount={(role === "orchestrator" || focusedStart) && !drawerNav}
@@ -459,46 +609,75 @@ export function StartComposer({
           </>
         }
         options={
-          focusedStart && project ? (
-            <>
-              <Button variant="ghost" size="sm" className="pm-provider" asChild>
-                <Link to="/settings/$section" params={{ section: "providers" }}>
-                  <span className="truncate">
-                    {[
-                      providerLabel,
-                      project.defaultModel ??
-                        (!project.defaultProvider ? roleDefaults?.model : null),
-                      project.defaultEffort ??
-                        (!project.defaultProvider ? roleDefaults?.effort : null),
-                    ]
-                      .filter(Boolean)
-                      .join(" · ") || t("project.settingsBtn")}
-                  </span>
-                  <ChevronDown aria-hidden="true" />
-                </Link>
-              </Button>
-              <Popover>
-                <PopoverTrigger asChild>
-                  <Button variant="ghost" size="sm" type="button" className="pm-permission">
-                    {t("role.readonly")}
-                    <ChevronDown aria-hidden="true" />
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent align="start" side="top" aria-label={t("role.readonly")}>
-                  {t("role.readonlyTip")}
-                </PopoverContent>
-              </Popover>
-            </>
-          ) : activeHomeController ? (
-            <div className="flex min-w-0 flex-1 items-center">
-              <HomeProjectTargetPicker
-                projects={activeHomeController.projects}
-                selectedProjectId={activeHomeController.selectedProjectId}
-                disabled={isBusy}
-                onSelect={activeHomeController.setSelectedProjectId}
-              />
-            </div>
-          ) : undefined
+          <div className="message-options message-role-options flex flex-nowrap items-center justify-end gap-1.5">
+            <ModelPicker
+              providers={enabledProviders}
+              accounts={role === "pm" && projectId ? undefined : []}
+              align="end"
+              disabled={modelLocked}
+              placeholder={lang === "ko" ? "기본 모델" : "Auto"}
+              value={selectedModel}
+              shortcut
+              onChange={handleModelChange}
+              footer={(close) => (
+                <div className="flex w-full flex-col gap-1">
+                  {role === "pm" && projectId ? (
+                    <PickerFooterChoice
+                      active={!hasProjectOverride}
+                      onClick={() => {
+                        if (hasProjectOverride) {
+                          saveModelPatch({
+                            providers: { projects: { [projectId]: { pm: null } } },
+                          } as unknown as SettingsPatch);
+                        }
+                        close();
+                      }}
+                    >
+                      {lang === "ko"
+                        ? "프로젝트 기본 설정 따르기"
+                        : "Use default project manager model"}
+                    </PickerFooterChoice>
+                  ) : (
+                    <PickerFooterChoice
+                      active={roleDefaults.provider === "auto"}
+                      onClick={() => {
+                        if (
+                          roleDefaults.provider !== "auto" ||
+                          roleDefaults.model !== null ||
+                          roleDefaults.effort !== null
+                        ) {
+                          saveModelPatch({
+                            providers: {
+                              [role]: { provider: "auto", model: null, effort: null },
+                            },
+                          });
+                        }
+                        close();
+                      }}
+                    >
+                      {lang === "ko"
+                        ? "사용 가능한 첫 프로바이더의 기본 모델"
+                        : "Auto: the first ready provider and its default model"}
+                    </PickerFooterChoice>
+                  )}
+                  {project ? (
+                    <PickerFooterAction
+                      note={project.name}
+                      action={t("project.settingsBtn")}
+                      onClick={() => {
+                        close();
+                        void navigate({
+                          to: "/projects/$projectId",
+                          params: { projectId: project.id },
+                          search: { tab: "settings" },
+                        });
+                      }}
+                    />
+                  ) : null}
+                </div>
+              )}
+            />
+          </div>
         }
         footer={
           focusedStart ? undefined : (
@@ -515,19 +694,11 @@ export function StartComposer({
           )
         }
       >
-        <Button
-          size="icon-sm"
-          className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
-          data-composer-submit=""
+        <ComposerSubmitButton
           onClick={() => void submit()}
           disabled={!canSend || isBusy}
           aria-label={t(focusedStart ? "pm.start.send" : "role.send")}
-        >
-          <span className="message-submit-label">
-            {t(focusedStart ? "pm.start.send" : "role.send")}
-          </span>
-          <ArrowUp />
-        </Button>
+        />
       </ComposerBox>
     </>
   );
@@ -599,15 +770,8 @@ export function RoleChat({
               <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
             ) : undefined
           }
-          composerExtraOptions={
-            isHome ? (
-              <HomeProjectTargetPicker
-                projects={homeController.projects}
-                selectedProjectId={homeController.selectedProjectId}
-                disabled={homeController.isBusy}
-                onSelect={homeController.setSelectedProjectId}
-              />
-            ) : undefined
+          composerAboveBox={
+            isHome ? renderHomeTargetSelector(homeController, homeController.isBusy) : undefined
           }
           checkInterceptSend={isHome ? homeController.checkIntercept : undefined}
           onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}

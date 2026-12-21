@@ -470,12 +470,16 @@ class UnifiedChatComposerReplySpecTest {
             val send = composeRule.onNodeWithTag("composer-primary-action").getUnclippedBoundsInRoot()
             val ctx = composeRule.onNodeWithTag("composer-context-row").getUnclippedBoundsInRoot()
             composeRule.onNodeWithTag("composer-voice-mic").assertDoesNotExist()
+            val voice = composeRule.onNodeWithTag("composer-voice-trigger").assertIsDisplayed().getUnclippedBoundsInRoot()
 
             val plusW = (plus.right - plus.left).value
             val plusH = (plus.bottom - plus.top).value
+            val voiceW = (voice.right - voice.left).value
+            val voiceH = (voice.bottom - voice.top).value
             val sendW = (send.right - send.left).value
             val sendH = (send.bottom - send.top).value
             val plusGap = (plus.top - input.bottom).value
+            val voiceGap = (voice.top - input.bottom).value
             val sendGap = (send.top - input.bottom).value
             val twoLineH = (input.bottom - input.top).value
 
@@ -483,11 +487,19 @@ class UnifiedChatComposerReplySpecTest {
 
             assertEquals(48f, plusW, 0.5f)
             assertEquals(48f, plusH, 0.5f)
+            assertEquals(48f, voiceW, 0.5f)
+            assertEquals(48f, voiceH, 0.5f)
             assertEquals(48f, sendW, 0.5f)
             assertEquals(48f, sendH, 0.5f)
             assertTrue(plusGap >= 0f)
+            assertTrue(voiceGap >= 0f)
             assertTrue(sendGap >= 0f)
+            assertEquals(plus.top.value, voice.top.value, 1f)
+            assertEquals(send.top.value, voice.top.value, 1f)
+            assertEquals(send.bottom.value, voice.bottom.value, 1f)
             assertTrue(input.left <= plus.right && input.right >= send.left)
+            assertTrue(plus.right <= voice.left)
+            assertTrue(voice.right <= send.left)
             assertTrue(plus.right <= send.left)
             assertEquals(48f, twoLineH, 1.5f)
             assertEquals(334f, (container.right - container.left).value, 0.5f)

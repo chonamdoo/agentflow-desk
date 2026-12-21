@@ -18,12 +18,16 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
@@ -132,7 +136,6 @@ class UnifiedChatComposerLayoutTest {
     fun longModelAndEffortHaveEqualArrowInsetsAndSeparateTouchTargetsAt320dp() {
         lateinit var root: View
         lateinit var inputModes: InputModeManager
-        var selected: ChatModelOption? = null
         val model = ChatModelOption(
             accountId = "account",
             provider = "provider",
@@ -141,6 +144,7 @@ class UnifiedChatComposerLayoutTest {
             efforts = listOf("medium", "xhigh"),
             effort = "xhigh",
         )
+        var selected by mutableStateOf<ChatModelOption?>(model)
         var darkTheme by mutableStateOf(true)
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
@@ -155,7 +159,7 @@ class UnifiedChatComposerLayoutTest {
                         onEdit = {},
                         onSend = {},
                         modelTargetId = "thread",
-                        selectedModel = model,
+                        selectedModel = selected,
                         onLoadModels = { Result.success(listOf(model)) },
                         onSelectModel = { selected = it },
                     )
@@ -166,32 +170,69 @@ class UnifiedChatComposerLayoutTest {
         for (isDark in listOf(true, false)) {
             darkTheme = isDark
             composeRule.waitForIdle()
-            assertPickerLayout(model.label, "매우 높음")
+            composeRule.onAllNodesWithTag("composer-model-picker").assertCountEquals(1)
+            composeRule.onAllNodesWithTag("composer-picker-pill", useUnmergedTree = true).assertCountEquals(1)
+            composeRule.onAllNodesWithText("매우 높음").assertCountEquals(0)
+            composeRule.onAllNodesWithContentDescription("음성 입력 시작").assertCountEquals(1)
+            composeRule.onAllNodesWithContentDescription("보내기, 입력 필요").assertCountEquals(1)
+            assertPickerLayout(model.label)
+
+            val modelBounds = composeRule.onNodeWithText(model.label).assertIsDisplayed().getUnclippedBoundsInRoot()
+            val micBounds = composeRule.onNodeWithTag("composer-voice-trigger").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val sendBounds = composeRule.onNodeWithTag("composer-primary-action").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertEquals(AgentFlowComponentSize.controlMd, micBounds.right - micBounds.left)
+            assertEquals(AgentFlowComponentSize.controlMd, micBounds.bottom - micBounds.top)
+            assertEquals(AgentFlowComponentSize.controlMd, sendBounds.right - sendBounds.left)
+            assertEquals(AgentFlowComponentSize.controlMd, sendBounds.bottom - sendBounds.top)
+            assertTrue(modelBounds.left >= 0.dp)
+            assertTrue(modelBounds.right <= micBounds.left)
+            assertTrue(micBounds.right <= sendBounds.left)
+            assertTrue(sendBounds.right <= 320.dp)
+            assertEquals(modelBounds.top, micBounds.top)
+            assertEquals(modelBounds.bottom, micBounds.bottom)
+            assertEquals(micBounds.top, sendBounds.top)
+            assertEquals(micBounds.bottom, sendBounds.bottom)
+
             val colors = if (isDark) AgentFlowDarkColors else AgentFlowLightColors
-            fun assertEffortFocus(focused: Boolean) {
+            fun assertModelFocus(focused: Boolean) {
                 pumpFrames()
-                val bounds = composeRule.onAllNodesWithTag("composer-picker-pill", useUnmergedTree = true)[1]
+                val bounds = composeRule.onAllNodesWithTag("composer-picker-pill", useUnmergedTree = true)[0]
                     .fetchSemanticsNode().boundsInRoot
                 val image = composeRule.runOnIdle { root.drawToBitmap() }
                 val width = bounds.width.roundToInt()
                 val height = bounds.height.roundToInt()
                 val pixels = IntArray(width * height)
                 image.getPixels(pixels, 0, width, bounds.left.roundToInt(), bounds.top.roundToInt(), width, height)
-                assertEquals("effort ring dark=$isDark", focused, pixels.any { it == colors.ring.toArgb() })
+                assertEquals("model ring dark=$isDark", focused, pixels.any { it == colors.ring.toArgb() })
             }
+
             composeRule.runOnIdle { inputModes.requestInputMode(InputMode.Keyboard) }
-            composeRule.onNodeWithText(model.label).performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
-            assertEffortFocus(false)
-            composeRule.onNodeWithText("매우 높음").performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
-            assertEffortFocus(true)
-            assertPickerLayout(model.label, "매우 높음")
+            assertModelFocus(false)
+            composeRule.onNodeWithText(model.label)
+                .performSemanticsAction(SemanticsActions.RequestFocus)
+                .assertIsFocused()
+            assertModelFocus(true)
+            assertPickerLayout(model.label)
+            composeRule.onNodeWithTag("composer-voice-trigger")
+                .performSemanticsAction(SemanticsActions.RequestFocus)
+                .assertIsFocused()
+            composeRule.onNodeWithText(model.label).assertIsNotFocused()
+            assertModelFocus(false)
         }
-        composeRule.onNodeWithText("매우 높음").performClick()
-        composeRule.onNodeWithText("보통").assertIsDisplayed().performClick()
+
+        composeRule.onNodeWithText(model.label).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("모델 선택").assertIsDisplayed()
+        composeRule.onNodeWithText("추론 강도").assertIsDisplayed()
+        composeRule.onNodeWithText("매우 높음").assertIsDisplayed().assertIsSelected()
+        composeRule.onNodeWithText("보통").assertIsDisplayed().assertIsNotSelected().performClick()
         composeRule.waitForIdle()
         assertEquals(model.withEffort("medium"), selected)
-        composeRule.onNodeWithText(model.label).performClick()
-        composeRule.onNodeWithText("모델 선택").assertIsDisplayed()
+        composeRule.onNodeWithText("보통").assertIsSelected()
+        composeRule.onNodeWithText("매우 높음").assertIsNotSelected()
+        composeRule.onNodeWithContentDescription("닫기").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("모델 및 추론 강도 선택, 보통, ${model.label}").assertIsDisplayed()
     }
 
     @Test

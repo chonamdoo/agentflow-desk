@@ -255,6 +255,12 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
         withRouter: true,
       });
       const box = (await screen.findByRole("textbox", { name: "Message" })) as HTMLTextAreaElement;
+      const modelPickerButton = screen.getByRole("button", {
+        name: "Provider and model: Auto",
+      }) as HTMLButtonElement;
+      expect(modelPickerButton.disabled).toBe(true);
+      fireEvent.click(modelPickerButton);
+      expect(screen.queryByTestId("model-picker")).toBeNull();
 
       fireEvent.change(box, { target: { value: "@src", selectionStart: 4 } });
       fireEvent.select(box, { target: { selectionStart: 4 } });
@@ -272,8 +278,9 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
         await snapshotPromise;
       });
 
-      const hydratedProviderLink = await screen.findByRole("link", { name: /Claude|Codex|Auto/ });
-      expect(hydratedProviderLink).toBeTruthy();
+      await waitFor(() => {
+        expect(modelPickerButton.disabled).toBe(false);
+      });
 
       const liveListbox = screen.getByRole("listbox", { name: "Files" });
       const liveOption = within(liveListbox).getByRole("option", { name: "src/app.ts, file" });
@@ -284,6 +291,12 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
           "@src/app.ts ",
         );
       });
+
+      fireEvent.click(modelPickerButton);
+      const picker = await screen.findByTestId("model-picker");
+      expect(within(picker).getByRole("button", { name: "Claude Code" })).toBeTruthy();
+      expect(within(picker).getByText("Opus")).toBeTruthy();
+      expect(within(picker).getByRole("button", { name: "Settings" })).toBeTruthy();
     } finally {
       fetchSpy.mockRestore();
     }

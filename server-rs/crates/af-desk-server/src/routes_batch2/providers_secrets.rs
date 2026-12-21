@@ -1839,14 +1839,29 @@ pub async fn handle(
     if path == "/setup/status" && *method == Method::GET {
         let query = parse_query_map(ctx.raw_query);
         let refresh = matches!(query.get("refresh").map(String::as_str), Some("1" | "true"));
-        let settings = read_settings_json(ctx.data_dir);
-        let setup_completed = is_setup_completed(&settings);
+        let settings = af_desk_db::settings::try_read_settings_json(ctx.data_dir);
+        let scope =
+            super::setup_recovery::for_actor(ctx.state.setup_recovery_scope.as_deref(), ctx.actor)
+                .filter(|_| {
+                    settings.is_ok() && query.get("recovery").is_some_and(|value| value == "1")
+                });
+        let setup_completed = settings.as_ref().is_ok_and(is_setup_completed);
         let status = ctx
             .state
             .setup_status_cache
             .get_status(ctx.data_dir, setup_completed, refresh)
             .await;
         ctx.state.provider_update.observe_setup_status(&status);
+        if let Some(scope) = scope {
+            let mut payload = json!(status);
+            payload["setupRecoveryScope"] = json!(scope);
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &payload,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         return Some(json_response_opts(
             StatusCode::OK,
             &status,
@@ -1883,6 +1898,24 @@ pub async fn handle(
     }
 
     if path == "/setup/complete" && *method == Method::POST {
+        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+            Ok(body) => body,
+            Err(response) => return Some(*response),
+        };
+        let scope =
+            super::setup_recovery::for_actor(ctx.state.setup_recovery_scope.as_deref(), ctx.actor);
+        let requested = body.get("setupRecoveryScope");
+        if let Some(value) = requested
+            && (scope.is_none() || value.as_str() != scope)
+        {
+            return Some(json_error_opts(
+                StatusCode::CONFLICT,
+                "setup_scope_changed",
+                "Setup scope changed. Refresh setup before retrying.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let data_dir = ctx.data_dir.to_path_buf();
         let completed_at = now_iso();
         let patch = json!({
@@ -1892,9 +1925,12 @@ pub async fn handle(
                 "completedAt": completed_at,
             }
         });
-        let res = run_db(ctx.db, move |db| db.patch_settings_json(&data_dir, &patch)).await;
+        let res = run_db(ctx.db, move |db| {
+            Ok(db.patch_settings_json(&data_dir, &patch))
+        })
+        .await;
         return Some(match res {
-            Ok(updated) => json_response_opts(
+            Ok(Ok(updated)) => json_response_opts(
                 StatusCode::OK,
                 &json!({
                     "setupCompleted": is_setup_completed(&updated),
@@ -1903,7 +1939,13 @@ pub async fn handle(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Ok(Err(_)) if requested.is_some() => json_response_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error":{"code":"setup_save_failed", "message":"Setup settings could not be saved.", "setupRecoveryScope":scope}}),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Ok(Err(err)) | Err(err) => db_error_response(err, &b1),
         });
     }
 

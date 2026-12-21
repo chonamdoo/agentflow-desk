@@ -45,6 +45,7 @@ export const QueuedMessage = z.object({
   /** Who queued it. Events written before senders were recorded were all the user's. */
   from: QueueSender.default("user"),
   createdAt: Timestamp,
+  editable: z.boolean().optional(),
 });
 export type QueuedMessage = z.infer<typeof QueuedMessage>;
 

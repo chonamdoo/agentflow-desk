@@ -61,6 +61,11 @@ const HOME_PROJECT_PAUSED_MESSAGE =
 
 const IDLE: HomeProjectRequestUiState = { phase: "idle" };
 
+export function isHomeProjectTargetTrigger(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed === "/pm" || trimmed === "/project";
+}
+
 const inlineReportedHomeProjectErrors = new WeakSet<object>();
 
 function markHomeProjectErrorShownInline<T>(error: T): T {
@@ -276,6 +281,7 @@ interface PendingRetryRequest {
 export interface HomeProjectRequestController {
   projects: HomeProjectTargetOption[];
   selectedProjectId: string | null;
+  showTargetPicker: boolean;
   setSelectedProjectId: (projectId: string | null) => void;
   selectedMaterial: MaterialDraftRef | null;
   setSelectedMaterial: (material: MaterialDraftRef | null) => void;
@@ -429,6 +435,9 @@ export function useHomeProjectRequestController(
   }, [client, scope]);
   const snapshotProjects = useSnapshotData((s) => s.projects, []);
   const recipient = useComposerStore((s) => getDraft(s, draftKey).recipient);
+  const hasTargetTrigger = useComposerStore((s) =>
+    isHomeProjectTargetTrigger(getDraft(s, draftKey).text),
+  );
   const projects = useMemo(
     () =>
       snapshotProjects
@@ -440,6 +449,10 @@ export function useHomeProjectRequestController(
         .map((p) => ({ id: p.id, name: p.name, createdAt: p.createdAt })),
     [recipient, snapshotProjects],
   );
+  const selectedProjectId = recipient?.id ?? null;
+  const showTargetPicker =
+    Boolean(selectedProjectId) ||
+    (projects.length > 0 && (selectedMaterial !== null || hasTargetTrigger));
   const setSelectedProjectId = useCallback(
     (id: string | null) => {
       if (!isCurrent() || !draftActionAllowed(epoch)) return;
@@ -455,6 +468,14 @@ export function useHomeProjectRequestController(
         ?.projects.find((p) => p.id === id);
       if (!live || live.archivedAt || live.createdAt !== selected.createdAt) return;
       store.setRecipient(draftKey, { id, createdAt: live.createdAt });
+      const updated = getDraft(useComposerStore.getState(), draftKey);
+      if (
+        updated.recipient?.id === id &&
+        updated.recipient.createdAt === live.createdAt &&
+        isHomeProjectTargetTrigger(updated.text)
+      ) {
+        store.setText(draftKey, "");
+      }
     },
     [draftKey, epoch, isCurrent, projects, queryClient],
   );
@@ -784,7 +805,8 @@ export function useHomeProjectRequestController(
 
   return {
     projects,
-    selectedProjectId: recipient?.id ?? null,
+    selectedProjectId,
+    showTargetPicker,
     setSelectedProjectId,
     selectedMaterial,
     setSelectedMaterial,

@@ -377,17 +377,28 @@ internal fun UnifiedChatComposer(
                     }
                 }
             }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .testTag("composer-ask-row")
-                    .padding(
-                        start = sideInset,
-                        end = sideInset,
-                        top = if (hasFiles) AgentFlowSpacing.s2u else AgentFlowComposerMetrics.topInset,
-                        bottom = AgentFlowComposerMetrics.controlInset,
-                    ),
-            ) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val minNormalWidth = AgentFlowComponentSize.controlMd * 4 +
+                    AgentFlowSpacing.s2u * 3 +
+                    sideInset * 2
+                val isTightWidth = !voiceMode && maxWidth < minNormalWidth
+                val effectiveSideInset = if (isTightWidth) AgentFlowSpacing.s1u else sideInset
+                val toolbarGap = when {
+                    voiceMode -> AgentFlowSpacing.s1u
+                    isTightWidth -> AgentFlowSpacing.s0_5u
+                    else -> AgentFlowSpacing.s2u
+                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .testTag("composer-ask-row")
+                        .padding(
+                            start = effectiveSideInset,
+                            end = effectiveSideInset,
+                            top = if (hasFiles) AgentFlowSpacing.s2u else AgentFlowComposerMetrics.topInset,
+                            bottom = AgentFlowComposerMetrics.controlInset,
+                        ),
+                ) {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val minInputHeight = AgentFlowSpacing.s6u * fontScale
                 val maxInputHeight = minInputHeight * 4
@@ -475,7 +486,7 @@ internal fun UnifiedChatComposer(
                             .fillMaxWidth()
                             .heightIn(min = AgentFlowComponentSize.controlMd)
                             .testTag("composer-context-row"),
-                        horizontalArrangement = Arrangement.spacedBy(if (voiceMode) AgentFlowSpacing.s1u else AgentFlowSpacing.s2u),
+                        horizontalArrangement = Arrangement.spacedBy(toolbarGap),
                         verticalAlignment = Alignment.CenterVertically,
                     ) toolbar@{
                         if (voiceMode) {
@@ -502,7 +513,7 @@ internal fun UnifiedChatComposer(
                         )
                         Row(
                             modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             leadingActionSlot?.invoke(this)
@@ -514,9 +525,20 @@ internal fun UnifiedChatComposer(
                                     enabled = modelEnabled,
                                     onLoad = onLoadModels,
                                     onSelect = onSelectModel,
-                                    modifier = Modifier.weight(1f, fill = false).testTag("composer-model-picker"),
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .testTag("composer-model-picker"),
+                                    showEffortChip = false,
                                 )
                             }
+                        }
+                        if (showVoiceButton) {
+                            VoiceMicButton(
+                                isListening = activeVoice.state.isListening,
+                                enabled = enabled && !isSending,
+                                onClick = activeVoice::toggleListening,
+                                tag = "composer-voice-trigger",
+                            )
                         }
                         val actionBg = when (primaryAction) {
                             ComposerPrimaryActionMode.STOP -> if (tokens.isDark || !enabled) tokens.s3 else tokens.action
@@ -629,6 +651,7 @@ internal fun UnifiedChatComposer(
                         }
                     }
                 }
+            }
             }
         }
         footerSlot?.invoke()

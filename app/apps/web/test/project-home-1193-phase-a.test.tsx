@@ -258,6 +258,7 @@ describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ proj
     renderWithClient(<HomePage />, client, { withRouter: true });
 
     expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
     expect(screen.getByText("무엇을 도와드릴까요?")).toBeTruthy();
     expect(screen.getByText("AI 동료들과 함께 일하는 공간")).toBeTruthy();
     expect(screen.getByText("보내기 전에 내용을 고칠 수 있어요.")).toBeTruthy();
@@ -439,7 +440,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
         roleSessions: { orchestrator: null, pms: {} },
       }),
     };
-    renderWithClient(<PmPage projectId={project.id} embedded focused />, client, {
+    const view = renderWithClient(<PmPage projectId={project.id} embedded focused />, client, {
       withRouter: true,
     });
     expect((await screen.findByTestId("pm-project-context-pill")).textContent).toContain(
@@ -449,11 +450,15 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
     expect(box.placeholder).toBe(MESSAGES.ko["pm.start.placeholder"]);
-    const permission = screen.getByRole("button", { name: MESSAGES.ko["role.readonly"] });
-    fireEvent.click(permission);
-    expect(await screen.findByText(MESSAGES.ko["role.readonlyTip"])).toBeTruthy();
-    fireEvent.keyDown(document, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByText(MESSAGES.ko["role.readonlyTip"])).toBeNull());
+    expect(screen.queryByRole("button", { name: "읽기 전용" })).toBeNull();
+    expect(screen.queryByText("읽기 전용")).toBeNull();
+    expect(screen.queryByText(/저장소를 읽고 읽기 전용 명령만 실행합니다/)).toBeNull();
+    expect(view.container.querySelector(".pm-permission")).toBeNull();
+    expect(view.container.querySelector(".message-more")).toBeNull();
+    expect(
+      view.container.querySelectorAll('.message-tools button[data-composer-picker="model"]'),
+    ).toHaveLength(1);
+    expect(view.container.querySelector(".message-tools a")).toBeNull();
     fireEvent.click(screen.getByTestId("pm-starter-structure"));
     expect(box.value).toBe(MESSAGES.ko["pm.start.structureDraft"]);
     expect(send).not.toHaveBeenCalled();
@@ -665,12 +670,15 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     };
 
     renderWithClient(<HomePage />, client, { withRouter: true });
+    await screen.findByTestId("home-starter-writing");
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+
+    const box = screen.getByLabelText(MESSAGES.ko["composer.messageAria"]) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/pm" } });
     const select = await screen.findByTestId("home-project-target-select");
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
 
-    const box = screen.getByRole("textbox", {
-      name: MESSAGES.ko["composer.messageAria"],
-    }) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "읽기 전용 권한 테스트" } });
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
 

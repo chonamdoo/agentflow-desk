@@ -16,6 +16,8 @@ const WEB_ROOT = resolve(import.meta.dirname, "..");
 const INDEX_CSS_PATH = resolve(WEB_ROOT, "src/index.css");
 const TOUCH_TARGETS_CSS_PATH = resolve(WEB_ROOT, "src/touch-targets.css");
 const GENERATED_TOKENS_CSS_PATH = resolve(WEB_ROOT, "src/styles/generated-tokens.css");
+const VOICE_COMPOSER_CSS_PATH = resolve(WEB_ROOT, "src/styles/voice-composer.css");
+const PM_START_CSS_PATH = resolve(WEB_ROOT, "src/routes/pm-start.css");
 
 function extractBalancedBlocks(css: string, header: string): string[] {
   const blocks: string[] = [];
@@ -103,6 +105,8 @@ describe("web coarse touch targets single SSOT and mouse size guards (#1456)", (
     const indexCss = readFileSync(INDEX_CSS_PATH, "utf8");
     const touchCss = readFileSync(TOUCH_TARGETS_CSS_PATH, "utf8");
     const tokensCss = readFileSync(GENERATED_TOKENS_CSS_PATH, "utf8");
+    const voiceCss = readFileSync(VOICE_COMPOSER_CSS_PATH, "utf8");
+    const pmStartCss = readFileSync(PM_START_CSS_PATH, "utf8");
 
     expect(tokensCss).toContain("--sz-control-lg: 44px;");
 
@@ -123,7 +127,11 @@ describe("web coarse touch targets single SSOT and mouse size guards (#1456)", (
     expect(touchCss).toContain('[data-variant][data-size^="icon"]:not([class*="min-w-"])');
     expect(touchCss).toContain('[data-touch-target="true"]:not([class*="min-h-"])');
     expect(touchCss).toContain('[data-touch-target="true"]:not([class*="min-w-"])');
-    expect(touchCss).toContain(".message-shortcuts button");
+    expect(touchCss).not.toContain(".message-shortcuts");
+    expect(indexCss).not.toContain(".message-shortcuts");
+    expect(indexCss).not.toContain("--composer-shortcut-tracking");
+    expect(voiceCss).not.toContain(".message-shortcuts");
+    expect(pmStartCss).not.toContain(".message-shortcuts");
     expect(touchCss).toContain('.message-tools button[data-composer-picker="context"]');
     expect(touchCss).toContain(".set-exit");
     expect(touchCss).not.toContain(".set-footer");

@@ -613,7 +613,9 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(plusRect.width, 44)
         XCTAssertGreaterThanOrEqual(plusRect.height, 44)
 
-        XCTAssertNil(composerFrames["composer-voice-mic"])
+        let micRect = try XCTUnwrap(composerFrames["composer-voice-mic"])
+        XCTAssertGreaterThanOrEqual(micRect.width, 44)
+        XCTAssertGreaterThanOrEqual(micRect.height, 44)
 
         let sendRect = try XCTUnwrap(composerFrames["composer-send"])
         XCTAssertGreaterThanOrEqual(sendRect.width, 44)
@@ -634,13 +636,17 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(modelChevronRect.midY - modelChipRect.midY), 0.5)
         let modelInset = modelChipRect.maxX - modelChevronRect.maxX
         XCTAssertEqual(modelInset, AgentFlowSpace.u1_5, accuracy: 0.5)
-        XCTAssertEqual(modelChipRect.minX - plusRect.maxX, AgentFlowSpace.u2, accuracy: 0.5)
+        XCTAssertNil(composerFrames["composer-effort-chip-box"])
         for target in [modelChipRect, replyChipRect] {
             XCTAssertGreaterThanOrEqual(target.height, 44)
             XCTAssertGreaterThanOrEqual(target.width, 44)
         }
+        for control in [modelChipRect, micRect, sendRect] {
+            XCTAssertEqual(control.midY, plusRect.midY, accuracy: 0.5)
+        }
         XCTAssertLessThanOrEqual(plusRect.maxX, modelChipRect.minX)
-        XCTAssertLessThanOrEqual(modelChipRect.maxX, sendRect.minX)
+        XCTAssertLessThanOrEqual(modelChipRect.maxX, micRect.minX)
+        XCTAssertLessThanOrEqual(micRect.maxX, sendRect.minX)
 
         let oneLineFrames = Self.measureComposerFrames(
             text: "첫 번째 줄",
@@ -757,15 +763,21 @@ final class AppUpdateAndComposerTests: XCTestCase {
         )
         let plusRect = try XCTUnwrap(draftFrames["composer-plus"])
         let fieldRect = try XCTUnwrap(draftFrames["room-composer-field"])
+        let micRect = try XCTUnwrap(draftFrames["room-composer-voice-mic"])
         let sendRect = try XCTUnwrap(draftFrames["room-composer-send"])
         let targetRect = try XCTUnwrap(draftFrames["composer-reply-target-chip"])
-        XCTAssertLessThanOrEqual(plusRect.maxX, targetRect.minX)
-        XCTAssertLessThanOrEqual(targetRect.maxX, sendRect.minX)
-        XCTAssertLessThanOrEqual(abs(plusRect.midY - targetRect.midY), 1.0)
-        XCTAssertGreaterThanOrEqual(plusRect.width, 44)
-        XCTAssertGreaterThanOrEqual(sendRect.width, 44)
+        let targetChevronRect = try XCTUnwrap(draftFrames["composer-reply-target-chevron"])
+        for control in [plusRect, micRect, sendRect, targetRect] {
+            XCTAssertGreaterThanOrEqual(control.width, 44)
+            XCTAssertGreaterThanOrEqual(control.height, 44)
+        }
+        XCTAssertLessThanOrEqual(abs(targetChevronRect.midY - targetRect.midY), 0.5)
+        XCTAssertLessThanOrEqual(plusRect.maxX, micRect.minX)
+        XCTAssertLessThanOrEqual(micRect.maxX, sendRect.minX)
+        XCTAssertLessThanOrEqual(abs(plusRect.midY - micRect.midY), 1.0)
         XCTAssertLessThanOrEqual(abs(plusRect.midY - sendRect.midY), 1.0)
-        XCTAssertLessThanOrEqual(fieldRect.maxY, min(plusRect.minY, sendRect.minY))
+        XCTAssertLessThan(targetRect.midY, fieldRect.midY)
+        XCTAssertLessThanOrEqual(fieldRect.maxY, min(plusRect.minY, min(micRect.minY, sendRect.minY)))
         XCTAssertLessThanOrEqual(fieldRect.minX, plusRect.maxX)
         XCTAssertGreaterThanOrEqual(fieldRect.maxX, sendRect.minX)
 
@@ -774,14 +786,27 @@ final class AppUpdateAndComposerTests: XCTestCase {
             attachments: [],
             scheme: .dark
         )
-        XCTAssertNil(emptyFrames["room-composer-voice-mic"])
         let tools = try XCTUnwrap(emptyFrames["composer-plus"])
-        XCTAssertGreaterThanOrEqual(tools.width, 44)
-        XCTAssertGreaterThanOrEqual(tools.height, 44)
+        let emptyMic = try XCTUnwrap(emptyFrames["room-composer-voice-mic"])
+        let emptySend = try XCTUnwrap(emptyFrames["room-composer-send"])
+        let emptyTarget = try XCTUnwrap(emptyFrames["composer-reply-target-chip"])
+        let emptyField = try XCTUnwrap(emptyFrames["room-composer-field"])
+        for control in [tools, emptyMic, emptySend, emptyTarget] {
+            XCTAssertGreaterThanOrEqual(control.width, 44)
+            XCTAssertGreaterThanOrEqual(control.height, 44)
+        }
+        XCTAssertLessThanOrEqual(tools.maxX, emptyMic.minX)
+        XCTAssertLessThanOrEqual(emptyMic.maxX, emptySend.minX)
+        XCTAssertLessThanOrEqual(abs(tools.midY - emptyMic.midY), 1.0)
+        XCTAssertLessThanOrEqual(abs(tools.midY - emptySend.midY), 1.0)
+        XCTAssertLessThan(emptyTarget.midY, emptyField.midY)
+        XCTAssertLessThanOrEqual(emptyField.maxY, min(tools.minY, min(emptyMic.minY, emptySend.minY)))
 
         let chipRect = try XCTUnwrap(draftFrames["composer-attachment-chip-att-1"])
         let nameRect = try XCTUnwrap(draftFrames["composer-attachment-name-att-1"])
         let removeRect = try XCTUnwrap(draftFrames["composer-attachment-remove-att-1"])
+        XCTAssertLessThan(targetRect.midY, chipRect.midY)
+        XCTAssertLessThan(chipRect.midY, fieldRect.midY)
         XCTAssertGreaterThanOrEqual(removeRect.width, 44)
         XCTAssertGreaterThanOrEqual(removeRect.height, 44)
         XCTAssertGreaterThanOrEqual(chipRect.height, 44)
@@ -959,17 +984,20 @@ final class AppUpdateAndComposerTests: XCTestCase {
                     )
                     let tools = try XCTUnwrap(frames["composer-plus"])
                     let model = try XCTUnwrap(frames["composer-model-chip-box"])
+                    let mic = try XCTUnwrap(frames["composer-voice-mic"])
                     let send = try XCTUnwrap(frames["composer-send"])
                     let field = try XCTUnwrap(frames["composer-field"])
-                    for control in [tools, model, send] {
+                    for control in [tools, model, mic, send] {
                         XCTAssertGreaterThanOrEqual(control.width, 44)
                         XCTAssertGreaterThanOrEqual(control.height, 44)
                         XCTAssertEqual(control.midY, tools.midY, accuracy: 0.5)
                     }
+                    XCTAssertNil(frames["composer-effort-chip-box"])
                     XCTAssertEqual(tools.minX, field.minX, accuracy: 0.5)
                     XCTAssertEqual(send.maxX, field.maxX, accuracy: 0.5)
-                    XCTAssertEqual(model.minX - tools.maxX, AgentFlowSpace.u2, accuracy: 0.5)
-                    XCTAssertGreaterThanOrEqual(send.minX - model.maxX, AgentFlowSpace.u2)
+                    XCTAssertLessThanOrEqual(tools.maxX, model.minX)
+                    XCTAssertLessThanOrEqual(model.maxX, mic.minX)
+                    XCTAssertLessThanOrEqual(mic.maxX, send.minX)
                     if width == 240 || category.isAccessibilitySize {
                         XCTAssertEqual(model.width, AgentFlowComponentSize.composerCompactButton, accuracy: 0.5)
                     }
@@ -1112,7 +1140,8 @@ private struct ComposerGeometryHarness: View {
         accountId: "acc-1",
         provider: "claude",
         model: "claude-sonnet",
-        label: "Claude Sonnet"
+        label: "Claude Sonnet",
+        efforts: ["low", "high"]
     )
     @FocusState private var isFocused: Bool
 

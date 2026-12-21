@@ -61,6 +61,29 @@ async function touchBox(button: Locator) {
   return box;
 }
 
+async function expectHomeTargetAboveComposer(page: Page) {
+  const box = page.locator("fieldset.message-box");
+  const tools = box.locator(".message-tools");
+  const picker = page.getByTestId("home-project-target-picker");
+  const select = page.getByTestId("home-project-target-select");
+  await expect(tools.getByTestId("home-project-target-picker")).toHaveCount(0);
+  await expect(box.getByTestId("home-project-target-picker")).toHaveCount(0);
+  const frame = await visibleBox(box);
+  const pickerBox = await readableBox(picker);
+  const selectBox = await touchBox(select);
+  expect(pickerBox.bottom).toBeLessThanOrEqual(frame.top);
+  expect(pickerBox.left).toBeGreaterThanOrEqual(frame.left);
+  expect(pickerBox.right).toBeLessThanOrEqual(frame.right);
+  expect(selectBox.bottom).toBeLessThanOrEqual(frame.top);
+  if ((await picker.getAttribute("data-selected")) === "true") {
+    const clearBox = await touchBox(page.getByTestId("home-project-target-clear"));
+    expect(clearBox.bottom).toBeLessThanOrEqual(frame.top);
+    expect(clearBox.left).toBeGreaterThanOrEqual(selectBox.right);
+    expect(clearBox.right).toBeLessThanOrEqual(frame.right);
+  }
+  return { frame, pickerBox, selectBox };
+}
+
 async function openConversation(page: Page, url: string, sessionId: string) {
   const [response] = await Promise.all([
     page.waitForResponse((res) => {
@@ -89,25 +112,42 @@ async function openConversation(page: Page, url: string, sessionId: string) {
 
 async function expectRoomControls(page: Page) {
   const reply = page.getByTestId("room-reply-target-pill");
+  const input = page.getByTestId("room-composer-input");
+  const submit = page.getByTestId("room-composer-submit-btn");
   await reply.scrollIntoViewIfNeeded();
-  const [audience, attach, target, meter, send] = await Promise.all([
-    readableBox(page.getByTestId("room-audience-pill").locator("span")),
-    touchBox(page.getByTestId("room-attach-btn")),
-    touchBox(reply),
-    touchBox(page.getByTestId("room-composer-form").locator('[data-composer-picker="context"]')),
-    touchBox(page.getByTestId("room-composer-submit-btn")),
-  ]);
-  await readableBox(reply.locator("span"));
-  expect(attach.right).toBeLessThanOrEqual(target.left);
-  expect(target.right).toBeLessThanOrEqual(meter.left);
-  expect(meter.right).toBeLessThanOrEqual(send.left);
-  if (page.viewportSize()!.width <= 390) {
-    expect(audience.bottom).toBeLessThanOrEqual(attach.top);
-  } else {
-    expect(audience.left).toBeGreaterThanOrEqual(attach.right);
-    expect(audience.right).toBeLessThanOrEqual(target.left);
+  const initialValue = await input.inputValue();
+  const wasEmpty = initialValue.trim().length === 0;
+  if (wasEmpty) {
+    await expect(submit).toBeVisible();
+    await expect(submit).toBeDisabled();
+    await input.fill("전송 버튼 확인용 초안");
   }
-  return { audience, attach, target, meter, send };
+  await expect(submit).toBeEnabled();
+  try {
+    const [audience, attach, target, meter, send] = await Promise.all([
+      readableBox(page.getByTestId("room-audience-pill").locator("span")),
+      touchBox(page.getByTestId("room-attach-btn")),
+      touchBox(reply),
+      touchBox(page.getByTestId("room-composer-form").locator('[data-composer-picker="context"]')),
+      touchBox(submit),
+    ]);
+    await readableBox(reply.locator("span"));
+    expect(attach.right).toBeLessThanOrEqual(target.left);
+    expect(target.right).toBeLessThanOrEqual(meter.left);
+    expect(meter.right).toBeLessThanOrEqual(send.left);
+    if (page.viewportSize()!.width <= 390) {
+      expect(audience.bottom).toBeLessThanOrEqual(attach.top);
+    } else {
+      expect(audience.left).toBeGreaterThanOrEqual(attach.right);
+      expect(audience.right).toBeLessThanOrEqual(target.left);
+    }
+    return { audience, attach, target, meter, send };
+  } finally {
+    if (wasEmpty) {
+      await input.fill(initialValue);
+      await expect(submit).toBeDisabled();
+    }
+  }
 }
 
 async function expectExample(button: Locator, name: string) {
@@ -120,7 +160,39 @@ async function expectExample(button: Locator, name: string) {
   return frame;
 }
 
-async function expectStartComposer(page: Page, project?: string) {
+async function expectSharedIconActions(
+  tools: Locator,
+  {
+    attachName,
+    submitName,
+    expectVoice = false,
+  }: { attachName: RegExp; submitName: RegExp; expectVoice?: boolean },
+) {
+  const attach = tools.getByRole("button", { name: attachName });
+  const submit = tools.getByRole("button", { name: submitName });
+  await expect(attach).toHaveCount(1);
+  await expect(attach).toBeVisible();
+  await expect(attach).toHaveText("");
+  await expect(attach.locator("svg")).toBeVisible();
+  await expect(attach.locator("span")).toHaveCount(0);
+  if (expectVoice) {
+    const mic = tools.getByRole("button", { name: /받아쓰기|Dictat/ });
+    await expect(mic).toHaveCount(1);
+    await expect(mic).toBeVisible();
+    await expect(mic.locator("svg")).toBeVisible();
+  }
+  await expect(submit).toHaveCount(1);
+  await expect(submit).toBeVisible();
+  await expect(submit).toHaveText("");
+  await expect(submit.locator("svg")).toBeVisible();
+  await expect(tools.locator(".message-submit-label")).toHaveCount(0);
+  await expect(tools.locator(".pm-permission")).toHaveCount(0);
+  await expect(tools.getByText(/읽기 전용|Read-only/)).toHaveCount(0);
+  await expect(tools.getByRole("button", { name: /^(더보기|More)$/ })).toHaveCount(0);
+  await expect(tools.locator(".message-more")).toHaveCount(0);
+}
+
+async function expectStartComposer(page: Page, project?: string, expectTarget = false) {
   const start = page.getByTestId("role-chat-start");
   const composer = start.locator("fieldset.message-box");
   const overflow = await start.evaluate((el) =>
@@ -130,12 +202,9 @@ async function expectStartComposer(page: Page, project?: string) {
   const frame = await readableBox(composer);
   await expect(composer.getByTestId("execution-location-bar")).toHaveCount(0);
   await expect(composer.getByText(/읽기 전용/)).toHaveCount(0);
-  const more = composer.locator(".message-more");
-  for (const name of ["@ 멘션", "/ 스킬"]) {
-    await expect(composer.getByRole("button", { name })).toBeVisible({
-      visible: !(await more.isVisible()),
-    });
-  }
+  await expect(composer.locator(".message-shortcuts")).toHaveCount(0);
+  await expect(composer.getByRole("button", { name: /^@\s*(멘션|Mention)$/ })).toHaveCount(0);
+  await expect(composer.getByRole("button", { name: /^\/\s*(스킬|Skills)$/ })).toHaveCount(0);
   await expect(page.getByTestId("read-only-badge")).toHaveCount(0);
   const hint = start.getByTestId("role-first-message-hint");
   await expect(hint).toHaveText(
@@ -176,7 +245,21 @@ async function expectStartComposer(page: Page, project?: string) {
     expect(content.top).toBeGreaterThan(frame.top);
     expect(content.bottom).toBeLessThan(frame.bottom);
   }
-  await expectToolbarRow(composer.locator(".message-tools"));
+  const tools = composer.locator(".message-tools");
+  await expectToolbarRow(tools);
+  await expectSharedIconActions(tools, {
+    attachName: /^(Attach files|파일 첨부)$/,
+    submitName: /^(Send|보내기|전송)$/,
+    expectVoice: true,
+  });
+  await expect(tools.locator('button[data-composer-picker="model"]')).toHaveCount(1);
+  await expect(tools.locator('[data-composer-picker="context"]')).toHaveCount(0);
+  await expect(tools.getByRole("link")).toHaveCount(0);
+  if (project || !expectTarget) {
+    await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
+  } else {
+    await expectHomeTargetAboveComposer(page);
+  }
   return { frame, guidance };
 }
 
@@ -206,42 +289,24 @@ async function expectSelectedCandidate(list: Locator) {
 
 async function expectToolbarRow(tools: Locator) {
   const frame = await readableBox(tools);
+  await expect(tools.locator(".message-shortcuts")).toHaveCount(0);
   const controls = await tools.locator("button:visible, select:visible").evaluateAll((nodes) =>
-    nodes
-      .filter((node) => !node.closest(".message-shortcuts"))
-      .map((node) => {
-        const r = node.getBoundingClientRect();
-        return {
-          center: r.y + r.height / 2,
-          left: r.left,
-          right: r.right,
-          top: r.top,
-          attach: node.classList.contains("message-attach"),
-        };
-      }),
+    nodes.map((node) => {
+      const r = node.getBoundingClientRect();
+      return {
+        center: r.y + r.height / 2,
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        attach: node.classList.contains("message-attach"),
+      };
+    }),
   );
   const attach = controls.filter((control) => control.attach);
   const rest = controls.filter((control) => !control.attach);
   expect(attach.length).toBeLessThanOrEqual(1);
   const buttonRow = [...attach, ...rest];
   expect(buttonRow.length).toBeGreaterThanOrEqual(2);
-  const shortcuts = tools.locator(".message-shortcuts button");
-  await expect(shortcuts).toHaveCount(2);
-  if (await tools.locator(".message-more").isVisible()) {
-    await expect(shortcuts.first()).toBeHidden();
-    await expect(shortcuts.last()).toBeHidden();
-  } else {
-    const mention = await touchBox(shortcuts.first());
-    const slash = await touchBox(shortcuts.last());
-    expect(mention.right).toBeLessThanOrEqual(slash.left);
-    expect(mention.top).toBeCloseTo(slash.top);
-    if (attach[0]) {
-      expect(attach[0].right).toBeLessThanOrEqual(mention.left);
-    }
-    const first = rest[0];
-    if (!first) throw new Error("Missing composer controls");
-    expect(slash.right <= first.left || slash.bottom <= first.top).toBe(true);
-  }
   for (const [index, control] of buttonRow.entries()) {
     expect(Math.abs(control.center - (buttonRow[0]?.center ?? Number.NaN))).toBeLessThanOrEqual(1);
     expect(control.left).toBeGreaterThanOrEqual(buttonRow[index - 1]?.right ?? frame.left);
@@ -265,7 +330,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
       await api(server, page, "PATCH", "/settings", {
         providers: { allowlist: [{ ...role, account: "default" }], pm: role, orchestrator: role },
       });
-      const { project } = await api<{ project: { id: string } }>(
+      const { project } = await api<{ project: { id: string; name: string } }>(
         server,
         page,
         "POST",
@@ -283,45 +348,68 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
         await page.goto(server.url + path);
         const tools = page.locator(".message-tools");
         const model = tools.locator('[data-composer-picker="model"]');
+        await expect(model).toHaveCount(1);
         await expect(model).toHaveAccessibleName(new RegExp(displayName));
-        await page.locator(".message-body").fill("이번 주 진행 상황을 정리해 주세요.");
+        const body = page.locator(".message-body");
+        if (path !== "/") {
+          await body.fill("/pm");
+          await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
+          await body.fill("/project");
+          await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
+        }
+        await body.fill("이번 주 진행 상황을 정리해 주세요.");
         for (const width of [320, 360, 390, 1280]) {
           await page.setViewportSize({ width, height: 740 });
           await expectToolbarRow(tools);
+          await expectSharedIconActions(tools, {
+            attachName: /^(Attach files|파일 첨부)$/,
+            submitName: /^(Send|전송)$/,
+            expectVoice: true,
+          });
+          await expect(tools.getByRole("link")).toHaveCount(0);
+          await expect(tools.locator('[data-composer-picker="context"]')).toHaveCount(0);
           const trigger = await readableBox(model);
-          const context = tools.locator('[data-composer-picker="context"]');
-          const meter = await readableBox(context);
-          const send = await readableBox(tools.locator("[data-composer-submit]"));
-          expect(trigger.right).toBeLessThanOrEqual(meter.left);
-          expect(meter.right).toBeLessThanOrEqual(send.left);
+          const mic = await readableBox(tools.getByRole("button", { name: /받아쓰기|Dictat/ }));
+          const send = await readableBox(tools.getByRole("button", { name: /^(Send|전송)$/ }));
+          expect(trigger.right).toBeLessThanOrEqual(mic.left);
+          expect(mic.right).toBeLessThanOrEqual(send.left);
           const capture = displayName === "Discovered Claude" && path === "/";
+          await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
           if (capture) {
-            await page.locator(".message-box").screenshot({
+            await page.locator(".message-dock").screenshot({
               path: info.outputPath(`home-${width}.png`),
               animations: "disabled",
             });
           }
-          if (capture && width === 360) {
-            const targetPicker = tools.getByTestId("home-project-target-picker");
-            const targetSelect = tools.getByTestId("home-project-target-select");
-            const targetClear = tools.getByTestId("home-project-target-clear");
-            const more = tools.locator(".message-more");
-            await expect(targetPicker).toBeHidden();
-            await more.tap();
-            await expect(tools).toHaveAttribute("data-expanded", "true");
-            await expect(targetSelect).toBeVisible();
+          if (capture && (width === 360 || width === 1280)) {
+            await body.fill("/pm");
+            const targetPicker = page.getByTestId("home-project-target-picker");
+            const targetLabel = page.getByTestId("home-project-target-label");
+            const targetSelect = page.getByTestId("home-project-target-select");
+            const targetClear = page.getByTestId("home-project-target-clear");
+            await expect(targetPicker).toHaveAttribute("data-selected", "false");
+            await expect(targetLabel).toHaveText(/^(프로젝트 지정|Set project)$/);
+            await expect(targetClear).toHaveCount(0);
+            await expectHomeTargetAboveComposer(page);
+            if (width === 360) {
+              await expect(tools.locator(".message-more")).toHaveCount(0);
+              await expect(tools.locator(".message-shortcuts")).toHaveCount(0);
+            }
             await targetSelect.selectOption(project.id);
+            await expect(body).toHaveValue("");
             await expect(targetPicker).toHaveAttribute("data-selected", "true");
-            await more.tap();
-            await expect(tools).toHaveAttribute("data-expanded", "false");
-            await expect(targetSelect).toBeVisible();
-            const chipBox = await visibleBox(targetPicker);
-            const clearBox = await visibleBox(targetClear);
-            const modelBox = await visibleBox(model);
-            expect(chipBox.bottom).toBeLessThanOrEqual(modelBox.top);
-            expect(clearBox.bottom).toBeLessThanOrEqual(modelBox.top);
+            await expect(targetSelect).toHaveValue(project.id);
+            await expect(targetLabel).toHaveText(project.name);
+            await expect(targetClear).toBeVisible();
+            await body.fill("이번 주 진행 상황을 정리해 주세요.");
+            await expectHomeTargetAboveComposer(page);
+            await page.locator(".message-dock").screenshot({
+              path: info.outputPath(`home-target-selected-${width}.png`),
+              animations: "disabled",
+            });
             await targetClear.tap();
-            await expect(targetPicker).toBeHidden();
+            await expect(targetPicker).toHaveCount(0);
+            await expect(body).toHaveValue("이번 주 진행 상황을 정리해 주세요.");
           }
           if (capture && (width === 320 || width === 1280)) {
             const attach = tools.getByRole("button", { name: /^(Attach files|파일 첨부)$/ });
@@ -346,10 +434,43 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
             await page.keyboard.press("Escape");
             await expect(hint).toHaveCount(0);
           }
-          await context.click();
-          const popover = page.getByRole("dialog", { name: /컨텍스트|Context/ });
-          await expect(popover).toBeVisible();
-          await expect(popover).toBeInViewport({ ratio: 1 });
+          if (path !== "/") {
+            await expect(
+              page
+                .getByRole("main")
+                .locator('[data-slot="page-header"]')
+                .getByRole("button", { name: /^(설정|Settings)$/ }),
+            ).toBeVisible();
+          }
+          await model.click();
+          const modelPicker = page.getByTestId("model-picker");
+          await expect(modelPicker).toBeVisible();
+          await expect(modelPicker).toBeInViewport({ ratio: 1 });
+          await expect(
+            modelPicker.getByRole("combobox", { name: "Models", exact: true }),
+          ).toBeFocused();
+          await expect(modelPicker.locator('[data-composer-picker="context"]')).toHaveCount(0);
+          const contextHeading = modelPicker.getByRole("heading", {
+            name: /^(대화 문맥|Context window)$/,
+          });
+          const contextReading = modelPicker.getByTestId("context-window-reading");
+          const contextSection = modelPicker
+            .locator("section")
+            .filter({ has: page.getByTestId("context-window-reading") });
+          await expect(contextSection).toHaveCount(1);
+          await contextSection.scrollIntoViewIfNeeded();
+          await expect(contextReading).toHaveAttribute("data-usage-status", /^(observed|unknown)$/);
+          await expect(contextReading).toHaveText(/^(—|.+tokens.*)$/);
+          const pickerBox = await visibleBox(modelPicker);
+          const contextBox = await readableBox(contextSection);
+          const headingBox = await readableBox(contextHeading);
+          const readingBox = await readableBox(contextReading);
+          for (const box of [contextBox, headingBox, readingBox]) {
+            expect(box.left).toBeGreaterThanOrEqual(pickerBox.left);
+            expect(box.right).toBeLessThanOrEqual(pickerBox.right);
+            expect(box.top).toBeGreaterThanOrEqual(pickerBox.top);
+            expect(box.bottom).toBeLessThanOrEqual(pickerBox.bottom);
+          }
           if (capture) {
             await page.screenshot({
               path: info.outputPath(`context-${width}.png`),
@@ -357,7 +478,8 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
             });
           }
           await page.keyboard.press("Escape");
-          await expect(context).toBeFocused();
+          await expect(modelPicker).toBeHidden();
+          await expect(model).toBeFocused();
           const compactIcon = model.locator(".model-compact-icon");
           const available = await tools
             .locator(".message-role-options")
@@ -589,6 +711,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(page.getByTestId("home-starter-resume-project")).toBeVisible();
         await expect(page.getByText(/풀 리퀘스트/)).toHaveCount(0);
         await expect(page.getByText(/QA 상태/)).toHaveCount(0);
+        await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
         await expectStartComposer(page);
         await capture("home-1280");
         await captureOtherSizes("home", () => expectStartComposer(page));
@@ -840,6 +963,62 @@ for (const theme of ["dark", "light"] as const) {
         await page.setViewportSize({ width: 1440, height: 900 });
       });
 
+      await test.step("focused PM start keeps shared icon-only actions on one line without default permission", async () => {
+        const pmProject = createdProjects[1];
+        if (!pmProject) throw new Error("Expected a project for focused PM start");
+        await page.goto(`${server.url}/projects/${pmProject.id}/pm`);
+        const tools = page.locator(".message-tools");
+        const input = page.getByRole("textbox", { name: /^(메시지|Message)$/ });
+        const attachButton = tools.getByRole("button", { name: /^(Attach files|파일 첨부)$/ });
+        const submitButton = tools.getByRole("button", { name: /^(Send|보내기|전송)$/ });
+        const micButton = tools.getByRole("button", { name: /받아쓰기|Dictat/ });
+        const modelTrigger = tools.locator('button[data-composer-picker="model"]');
+        for (const [width, height] of [
+          [1280, 740],
+          [360, 740],
+        ] as const) {
+          await page.setViewportSize({ width, height });
+          await expectToolbarRow(tools);
+          await expectSharedIconActions(tools, {
+            attachName: /^(Attach files|파일 첨부)$/,
+            submitName: /^(Send|보내기|전송)$/,
+            expectVoice: true,
+          });
+          await expect(modelTrigger).toHaveCount(1);
+          await expect(tools.getByRole("link")).toHaveCount(0);
+          await expect(tools.locator('[data-composer-picker="context"]')).toHaveCount(0);
+          await expect(page.locator(".pm-permission")).toHaveCount(0);
+          await expect(page.locator(".message-dock").getByText(/읽기 전용|Read-only/)).toHaveCount(
+            0,
+          );
+          await expect(submitButton).toBeVisible();
+          await expect(submitButton).toBeDisabled();
+          await input.fill("PM 전송 확인용 초안");
+          await expect(submitButton).toBeEnabled();
+          try {
+            const attach = await visibleBox(attachButton);
+            const provider = await readableBox(modelTrigger);
+            const mic = await visibleBox(micButton);
+            const submit = await visibleBox(submitButton);
+            expect(attach.right).toBeLessThanOrEqual(provider.left);
+            expect(provider.right).toBeLessThanOrEqual(mic.left);
+            expect(mic.right).toBeLessThanOrEqual(submit.left);
+            await modelTrigger.click();
+            const modelPicker = page.getByTestId("model-picker");
+            await expect(modelPicker).toBeVisible();
+            await expect(
+              modelPicker.getByRole("button", { name: /^(설정|Settings)$/ }),
+            ).toBeVisible();
+            await page.keyboard.press("Escape");
+            await expect(modelTrigger).toBeFocused();
+          } finally {
+            await input.fill("");
+            await expect(submitButton).toBeDisabled();
+          }
+        }
+        await page.setViewportSize({ width: 1440, height: 900 });
+      });
+
       await test.step("group room renders audience and reply target pills without writes", async () => {
         await openConversation(
           page,
@@ -856,6 +1035,13 @@ for (const theme of ["dark", "light"] as const) {
         await expect(replyTargetPill).toContainText("답장:");
         const measure = async () => {
           const controls = await expectRoomControls(page);
+          await expectSharedIconActions(
+            page.getByTestId("room-composer-form").locator(".message-tools"),
+            {
+              attachName: /^(Attach files|파일 첨부)$/,
+              submitName: /^(Send|보내기|전송|전송 중\.\.\.)$/,
+            },
+          );
           await info.attach(`${theme}-room-${page.viewportSize()!.width}`, {
             contentType: "application/json",
             body: JSON.stringify(controls),
@@ -935,12 +1121,33 @@ for (const theme of ["dark", "light"] as const) {
         await capture("private-bot");
         await captureOtherSizes("private-bot", async () => {
           await form.scrollIntoViewIfNeeded();
-          await visibleBox(page.getByTestId("bot-run-prompt-input"));
-          const label = await visibleBox(form.locator(".message-tools span[title]"));
-          const meter = await touchBox(form.locator('[data-composer-picker="context"]'));
-          const send = await touchBox(page.getByTestId("bot-run-submit-btn"));
-          expect(label.right).toBeLessThanOrEqual(meter.left);
-          expect(meter.right).toBeLessThanOrEqual(send.left);
+          const promptInput = page.getByTestId("bot-run-prompt-input");
+          const submitButton = page.getByTestId("bot-run-submit-btn");
+          await visibleBox(promptInput);
+          await expectSharedIconActions(form.locator(".message-tools"), {
+            attachName: /^(Attach files|파일 첨부)$/,
+            submitName: /^(Send|보내기|전송|전송 중\.\.\.)$/,
+          });
+          const initialValue = await promptInput.inputValue();
+          const wasEmpty = initialValue.trim().length === 0;
+          if (wasEmpty) {
+            await expect(submitButton).toBeVisible();
+            await expect(submitButton).toBeDisabled();
+            await promptInput.fill("전송 버튼 확인용 초안");
+          }
+          await expect(submitButton).toBeEnabled();
+          try {
+            const label = await visibleBox(form.locator(".message-tools span[title]"));
+            const meter = await touchBox(form.locator('[data-composer-picker="context"]'));
+            const send = await touchBox(submitButton);
+            expect(label.right).toBeLessThanOrEqual(meter.left);
+            expect(meter.right).toBeLessThanOrEqual(send.left);
+          } finally {
+            if (wasEmpty) {
+              await promptInput.fill(initialValue);
+              await expect(submitButton).toBeDisabled();
+            }
+          }
         });
         const content = "배포 일정을 정리해 줘.";
         await page.getByTestId("bot-run-prompt-input").fill(content);
@@ -954,7 +1161,8 @@ for (const theme of ["dark", "light"] as const) {
         await page.goto(`${server.url}/projects/${project.id}/new`);
         const name = page.getByTestId("new-session-project-name");
         await expect(name).toContainText(project.name);
-        const more = page.locator(".message-more");
+        const tools = page.locator(".message-tools");
+        const inputTools = tools.getByRole("button", { name: /^(입력 도구|Input tools)$/ });
 
         const permissions = page.getByRole("button", { name: "권한", exact: true });
         const draft = page.locator("textarea").first();
@@ -963,8 +1171,13 @@ for (const theme of ["dark", "light"] as const) {
         await expect(submit).toBeEnabled();
         await captureOtherSizes("new-session", async () => {
           await readableBox(name);
-          if ((await more.isVisible()) && (await more.getAttribute("aria-expanded")) === "false")
-            await more.tap();
+          await expect(tools.locator(".message-more")).toHaveCount(0);
+          if (!(await permissions.isVisible()) && (await inputTools.isVisible())) {
+            await inputTools.tap();
+            await page
+              .getByRole("menuitemcheckbox", { name: /^(더보기|More)$/, checked: false })
+              .tap();
+          }
           await touchBox(permissions);
           await touchBox(submit);
         });
@@ -981,11 +1194,18 @@ for (const theme of ["dark", "light"] as const) {
 
       await test.step("home routes to the selected PM, with durable proof and working links", async () => {
         await page.goto(`${server.url}/`);
+        const message = page.getByLabel("메시지", { exact: true });
+        const remove = page.getByRole("button", { name: "Remove note.png" });
+        await expect(remove).toBeVisible();
+        await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
+        await message.fill("/project");
+        await expect(page.getByTestId("home-project-target-label")).toHaveText("프로젝트 지정");
         const picker = page.getByTestId("home-project-target-select");
         await picker.selectOption(project.id);
-        const message = page.getByLabel("메시지", { exact: true });
+        await expect(message).toHaveValue("");
+        await expect(page.getByTestId("home-project-target-label")).toHaveText(project.name);
+        await expect(page.getByTestId("home-project-target-clear")).toBeVisible();
         const content = "표지판 위치를 확인해 줘.";
-        const remove = page.getByRole("button", { name: "Remove note.png" });
         await expect(remove).toBeVisible();
         await message.fill(content);
         const writesBefore = writeRequests.length;
@@ -997,9 +1217,11 @@ for (const theme of ["dark", "light"] as const) {
         await expect(picker).toHaveValue(project.id);
         await expect(remove).toBeVisible();
         expect(writeRequests).toHaveLength(writesBefore);
-        await expectStartComposer(page);
+        await expectStartComposer(page, undefined, true);
         await capture("pm-attachment-blocked");
-        await captureOtherSizes("pm-attachment-blocked", () => expectStartComposer(page));
+        await captureOtherSizes("pm-attachment-blocked", () =>
+          expectStartComposer(page, undefined, true),
+        );
         await remove.tap();
         await expect(remove).toBeHidden();
         await expect(message).toHaveValue(content);
@@ -1027,9 +1249,9 @@ for (const theme of ["dark", "light"] as const) {
           `/projects/${project.id}/pm`,
         );
         await expect(page.getByText(blocked)).toHaveCount(0);
-        await expectStartComposer(page);
+        await expectStartComposer(page, undefined, true);
         await capture("pm-delivery");
-        await captureOtherSizes("pm-delivery", () => expectStartComposer(page));
+        await captureOtherSizes("pm-delivery", () => expectStartComposer(page, undefined, true));
         await page.getByTestId("home-project-evidence-link").press("Enter");
         await expect(page).toHaveURL(`${server.url}/sessions/${receipt.sessionId}`);
         await expect(page.getByText(content, { exact: true }).first()).toBeVisible();
@@ -1041,12 +1263,14 @@ for (const theme of ["dark", "light"] as const) {
         await expect(field).toHaveValue("");
         const target = page.getByTestId("home-project-target-select");
         await expect(target).toHaveValue(project.id);
+        await expect(page.getByTestId("home-project-target-label")).toHaveText(project.name);
+        await expectHomeTargetAboveComposer(page);
         await field.fill("@");
         await expect(page.getByRole("option", { name: /README.md/ }).first()).toBeVisible();
         await expect(page.getByRole("option", { name: "품질 점검, bot" })).toHaveCount(0);
         await field.fill("");
         await page.getByTestId("home-project-target-clear").tap();
-        await expect(target).toHaveValue("");
+        await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
         const writes = writeRequests.length;
         await field.fill("@");
         const choice = page.getByRole("option", { name: "품질 점검, bot" });

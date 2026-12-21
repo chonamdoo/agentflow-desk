@@ -2094,3 +2094,147 @@ async fn b1_b3_openat_toctou_symlink_fifo_nested_data_dir_and_concurrent_swap_ra
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn material_ref_queued_session_message_rejects_edit_and_allows_delete() {
+    let harness = Harness::start("mat-queued-edit", None).await;
+    let gate_started = harness.root.join("gate-started");
+    let gate_release = harness.root.join("gate-release");
+    let gate_cli = harness.root.join("gate-provider.sh");
+    fs::write(
+        &gate_cli,
+        format!(
+            "#!/bin/sh\n\
+             touch '{}'\n\
+             i=0\n\
+             while [ ! -f '{}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done\n\
+             printf '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}\\n'\n\
+             printf '{{\"type\":\"turn.completed\"}}\\n'\n",
+            gate_started.display(),
+            gate_release.display()
+        ),
+    )
+    .expect("write gate provider");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gate_cli, fs::Permissions::from_mode(0o755)).expect("chmod gate");
+    }
+    harness.server.set_test_provider_bin(Some(gate_cli));
+
+    let proj_dir = harness.root.join("proj-mat-q");
+    fs::create_dir_all(proj_dir.join("docs")).expect("docs");
+    let doc_bytes = b"# Draft\nSummary only";
+    fs::write(proj_dir.join("docs/draft.md"), doc_bytes).expect("write draft");
+
+    let (st, _, body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/projects",
+        Some(&json!({
+            "id": "proj-mat-q",
+            "name": "MatQueue",
+            "path": proj_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    let (st, _, sess_resp) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/sessions",
+        Some(&json!({
+            "projectId": "proj-mat-q",
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "hold session"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_resp}");
+    let sid = sess_resp["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    let (st, _, first_turn) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(&json!({ "content": "hold active turn" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{first_turn}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !gate_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for held turn to start"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let doc_ref = json!({
+        "id": encode_material_id("docs/draft.md"),
+        "projectId": "proj-mat-q",
+        "sha256": sha256_hex(doc_bytes),
+        "kind": "document"
+    });
+    let (st, _, queued) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(&json!({
+            "content": "Summarize draft.md",
+            "materialRef": doc_ref
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{queued}");
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let turn_id = queued["turnId"].as_str().expect("turnId").to_string();
+
+    let (st, _, queue_list) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/sessions/{sid}/queue"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{queue_list}");
+    let msgs = queue_list["messages"].as_array().expect("messages");
+    assert_eq!(msgs.len(), 1, "{queue_list}");
+    assert_eq!(msgs[0]["id"], format!("turn-{turn_id}"));
+    assert_eq!(msgs[0]["editable"], false);
+
+    let (st, _, patch_err) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/queue/turn-{turn_id}"),
+        Some(&json!({ "text": "Review PR using draft.md" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{patch_err}");
+    assert_eq!(patch_err["error"]["code"], "bound_turn_immutable");
+
+    let (st, _, del_ok) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::DELETE,
+        &format!("/api/sessions/{sid}/queue/turn-{turn_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_ok}");
+    assert!(del_ok["messages"].as_array().is_some_and(Vec::is_empty));
+
+    fs::write(&gate_release, "go").expect("release gate");
+    harness.shutdown().await;
+}

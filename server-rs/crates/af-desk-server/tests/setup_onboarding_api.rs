@@ -942,3 +942,66 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
     server.shutdown().await;
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[tokio::test]
+async fn setup_recovery_binds_opt_in_refusal_and_retry_to_the_installation() {
+    let root = unique_temp_dir("setup-recovery");
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let bin = root.join("bin");
+    let home = root.join("home");
+    for dir in [&data, &lock, &bin, &home] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    disable_live_discovery_in_settings(&data);
+    let server = spawn_server(test_config(data.clone(), lock), None)
+        .await
+        .unwrap();
+    server.set_test_setup_probe_env(
+        Some(
+            SetupProbeEnv::for_isolated_path(bin, home, Duration::from_secs(2))
+                .with_class_b_off(true),
+        ),
+        Some(Duration::from_secs(60)),
+    );
+    let port = server.port();
+    let get = "/api/setup/status?recovery=1";
+    let post = "/api/setup/complete";
+    let (st, initial) = http_req(port, Method::GET, get, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let scope = initial["setupRecoveryScope"].as_str().unwrap();
+    assert_eq!(scope.len(), 64);
+    assert_eq!(initial["setupCompleted"], false);
+    let (_, ordinary) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert!(ordinary.get("setupRecoveryScope").is_none());
+    let (st, rejected) = http_req(
+        port,
+        Method::POST,
+        post,
+        Some(json!({"setupRecoveryScope":"wrong"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(rejected["error"]["code"], "setup_scope_changed");
+    let (_, unchanged) = http_req(port, Method::GET, get, None).await;
+    assert_eq!(unchanged["setupCompleted"], false);
+    let body = json!({"setupRecoveryScope":scope});
+    let settings = data.join("settings.json");
+    let saved = fs::read(&settings).unwrap();
+    fs::write(&settings, "{").unwrap();
+    let (st, error) = http_req(port, Method::POST, post, Some(body.clone())).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error["error"]["code"], "setup_save_failed");
+    assert_eq!(error["error"]["setupRecoveryScope"], scope);
+    let (_, unknown) = http_req(port, Method::GET, get, None).await;
+    assert!(unknown.get("setupRecoveryScope").is_none());
+    fs::write(settings, saved).unwrap();
+    let (st, done) = http_req(port, Method::POST, post, Some(body)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(done["setupCompleted"], true);
+    let (_, final_status) = http_req(port, Method::GET, get, None).await;
+    assert_eq!(final_status["setupCompleted"], true);
+    assert_eq!(final_status["setupRecoveryScope"], scope);
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}

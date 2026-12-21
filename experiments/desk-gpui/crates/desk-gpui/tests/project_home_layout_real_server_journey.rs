@@ -170,6 +170,20 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
     (url, server)
 }
 
+fn seed_completed_onboarding(runtime: &tokio::runtime::Runtime, client: &DeskClient) {
+    let completed = runtime
+        .block_on(client.complete_setup())
+        .expect("POST /api/setup/complete");
+    assert!(
+        completed.setup_completed == Some(true)
+            && completed
+                .setup
+                .as_ref()
+                .is_some_and(|setup| setup.completed && setup.completed_at.is_some()),
+        "POST /api/setup/complete did not confirm completed onboarding: {completed:?}"
+    );
+}
+
 fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) -> String {
     let project_dir = root.join("gpui-owner-workspace");
     std::fs::create_dir_all(&project_dir).expect("create project_dir");
@@ -598,10 +612,19 @@ async fn assert_empty_project_layout(
         };
         let tabs = visible("project-tabs");
         let problem = visible("project-starter-problem-session-row");
+        let border = crate::theme::border::HAIRLINE;
         let composer = visible("thread-composer-card");
+        let input = visible("thread-composer-input");
         let send = visible("thread-send-btn");
-        let button =
-            crate::composer::ComposerLayout::for_width(f32::from(composer.size.width)).button();
+        let mic_reserve = if cfg!(target_os = "macos") {
+            crate::theme::composer_layout::SEND + crate::theme::space::S2U
+        } else {
+            0.0
+        };
+        let effective_width = f32::from(input.size.width)
+            + crate::theme::space::both_sides(crate::theme::composer_layout::INSET + border)
+            - mic_reserve;
+        let button = crate::composer::ComposerLayout::for_width(effective_width).button();
         assert_eq!(
             send.size,
             size(px(button), px(button)),
@@ -609,7 +632,6 @@ async fn assert_empty_project_layout(
         );
         assert!(composer.size.width <= px(crate::theme::component_size::COMPOSER_MAX_WIDTH));
         assert!(composer.size.height >= px(crate::theme::component_size::COMPOSER_MIN_HEIGHT));
-        let border = crate::theme::border::HAIRLINE;
         let scroll = app
             .read_with(cx, |app, _| app.project_starter_scroll.clone())
             .expect("read project starter viewport");
@@ -693,18 +715,20 @@ async fn assert_empty_project_layout(
                 "starter title sits on the bottom inset: {starter:?} / {label:?}"
             );
         }
+        let send_pad = if f32::from(composer.size.width) <= crate::theme::voice_toolbar::NARROW {
+            crate::theme::space::legacy::PX9
+        } else {
+            crate::theme::space::S2_5U
+        };
+        let send_center = (crate::theme::voice_toolbar::CONTROL - button) / 2.0;
+        let send_bottom = border + border + send_pad + send_center;
+        let send_right = crate::theme::voice_toolbar::FIELD_INSET + border;
         assert!(
-            (f32::from(composer.bottom() - send.bottom()) - crate::theme::space::S3U - border)
-                .abs()
-                <= 1.,
+            near(composer.bottom() - send.bottom(), send_bottom),
             "send bottom inset: {composer:?} / {send:?}"
         );
         assert!(
-            (f32::from(composer.right() - send.right())
-                - crate::theme::composer_layout::INSET
-                - border)
-                .abs()
-                <= 1.,
+            near(composer.right() - send.right(), send_right),
             "send right inset: {composer:?} / {send:?}"
         );
         for key in [
@@ -858,13 +882,100 @@ async fn assert_settings_layout(
     .await;
     settle_and_draw(cx, window).await;
     let sidebar: crate::bots_pane::LayoutProbe = Default::default();
+    let settings_body: crate::settings_pane::SettingsLayoutProbe = Default::default();
     app.update(cx, |app, cx| {
         app.task_pane.update(cx, |pane, cx| {
             pane.layout_probe = Some(sidebar.clone());
             cx.notify();
         });
+        app.settings_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(settings_body.clone());
+            cx.notify();
+        });
     })
-    .expect("install settings rail probe");
+    .expect("install settings layout probes");
+    let assert_nav_geometry =
+        |cx: &mut gpui::AsyncApp, width: f32, height: f32, expected_rail: f32, label: &str| {
+            let (nav, nav_max) = app
+                .read_with(cx, |app, _| {
+                    (
+                        app.settings_navigation_scroll.bounds(),
+                        app.settings_navigation_scroll.max_offset(),
+                    )
+                })
+                .expect("read settings navigation viewport");
+            assert_eq!(nav.left(), px(0.), "{label}: settings nav left");
+            assert_eq!(
+                nav.size.width + px(crate::theme::border::HAIRLINE),
+                px(expected_rail),
+                "{label}: settings nav width {nav:?}"
+            );
+            assert!(
+                nav.size.height > px(0.)
+                    && nav.top() > px(0.)
+                    && nav.bottom() <= px(height)
+                    && nav.right() <= px(width)
+                    && nav.size.height + nav_max.height > px(0.),
+                "{label}: settings nav geometry {nav:?} max={nav_max:?}"
+            );
+        };
+    let assert_body_geometry =
+        |cx: &mut gpui::AsyncApp, width: f32, height: f32, expected_rail: f32, label: &str| {
+            let (viewport, max_offset) = app
+                .read_with(cx, |app, _| {
+                    (
+                        app.settings_scroll.bounds(),
+                        app.settings_scroll.max_offset(),
+                    )
+                })
+                .expect("read settings body viewport");
+            assert_eq!(
+                viewport.left(),
+                px(expected_rail),
+                "{label}: settings body left {viewport:?}"
+            );
+            assert_eq!(
+                viewport.size.width,
+                px(width - expected_rail),
+                "{label}: settings body width {viewport:?}"
+            );
+            assert!(
+                viewport.size.height > px(0.)
+                    && viewport.top() > px(0.)
+                    && viewport.bottom() <= px(height)
+                    && viewport.right() <= px(width),
+                "{label}: settings body viewport {viewport:?}"
+            );
+            let probed = settings_body.borrow();
+            let header = probed
+                .iter()
+                .find(|(tag, _)| tag == "settings-header[0]")
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| panic!("{label}: missing settings-header[0]"));
+            let body = probed
+                .iter()
+                .find(|(tag, _)| tag == "settings-body[0]")
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| panic!("{label}: missing settings-body[0]"));
+            assert!(
+                header.size.width > px(0.)
+                    && header.size.height > px(0.)
+                    && header.left() >= viewport.left()
+                    && header.right() <= viewport.right()
+                    && header.top() >= viewport.top()
+                    && header.bottom() <= viewport.bottom(),
+                "{label}: settings header clipped {header:?} in {viewport:?}"
+            );
+            assert!(
+                body.size.width > px(0.)
+                    && body.size.height > px(0.)
+                    && body.left() >= viewport.left()
+                    && body.right() <= viewport.right()
+                    && body.top() >= viewport.top()
+                    && body.bottom() <= viewport.bottom() + max_offset.height + px(1.),
+                "{label}: settings body unreachable {body:?} in {viewport:?} max={max_offset:?}"
+            );
+        };
     for (width, height, index) in [
         (900., 640., false),
         (721., 640., false),
@@ -873,6 +984,7 @@ async fn assert_settings_layout(
         (640., 640., true),
     ] {
         let target = size(px(width), px(height));
+        let label = format!("{width}x{height}");
         window
             .update(cx, |_, w, _| w.resize(target))
             .expect("resize settings");
@@ -883,40 +995,71 @@ async fn assert_settings_layout(
         })
         .await;
         sidebar.lock().expect("clear settings geometry").clear();
+        settings_body.borrow_mut().clear();
         settle_and_draw(cx, window).await;
-        let footer = sidebar.lock().expect("settings geometry")["sidebar-footer"];
-        assert_eq!(
-            footer.size.height,
-            px(55.),
-            "settings footer without a subscription"
+        assert!(
+            sidebar.lock().expect("settings geometry").is_empty(),
+            "{label}: workspace sidebar controls must not render in settings"
         );
-        assert_eq!(
-            footer.size.width + px(crate::theme::border::HAIRLINE),
-            px(240.)
-        );
+        let expected_rail = if index {
+            width
+        } else {
+            crate::theme::project_home_layout::rail_width(width)
+        };
         app.read_with(cx, |app, _| {
-            assert_eq!(app.center_mode, CenterMode::Settings, "{width}x{height}");
-            assert_eq!(app.workspace_rail_width(width), 240., "{width}x{height}");
-            assert_eq!(app.show_settings_index(), index);
+            assert_eq!(app.center_mode, CenterMode::Settings, "{label}");
+            assert_eq!(app.settings_single_column, index, "{label}");
+            assert!(!app.settings_detail_open, "{label}");
+            assert_eq!(app.workspace_rail_width(width), expected_rail, "{label}");
+            assert_eq!(app.show_settings_index(), index, "{label}");
         })
         .expect("check settings layout");
+        assert_nav_geometry(cx, width, height, expected_rail, &label);
+        if index {
+            assert!(
+                settings_body.borrow().is_empty(),
+                "{label}: settings body must stay hidden while index owns the column"
+            );
+        } else {
+            assert_body_geometry(cx, width, height, expected_rail, &label);
+        }
     }
-    for (shortcut, index) in [("secondary-f", true), ("enter", false), ("escape", true)] {
+    for (shortcut, index, search_open) in [
+        ("secondary-f", true, true),
+        ("enter", false, false),
+        ("escape", true, false),
+    ] {
+        sidebar.lock().expect("clear settings geometry").clear();
+        settings_body.borrow_mut().clear();
         key(cx, shortcut);
         settle_and_draw(cx, window).await;
+        assert!(
+            sidebar.lock().expect("settings geometry").is_empty(),
+            "{shortcut}: workspace sidebar controls must not render in settings"
+        );
+        let expected_rail = if index { 640. } else { 0. };
         app.read_with(cx, |app, _| {
             assert_eq!(app.center_mode, CenterMode::Settings, "{shortcut}");
+            assert_eq!(app.show_global_search_modal, search_open, "{shortcut}");
             assert_eq!(app.show_settings_index(), index, "{shortcut}");
-            assert_eq!(
-                app.workspace_rail_width(640.),
-                if index { 240. } else { 0. }
-            );
+            assert_eq!(app.settings_detail_open, !index, "{shortcut}");
+            assert_eq!(app.workspace_rail_width(640.), expected_rail, "{shortcut}");
         })
         .expect("check settings search and back");
+        if index {
+            assert_nav_geometry(cx, 640., 640., expected_rail, shortcut);
+            assert!(
+                settings_body.borrow().is_empty(),
+                "{shortcut}: settings body must stay hidden on index"
+            );
+        } else {
+            assert_body_geometry(cx, 640., 640., expected_rail, shortcut);
+        }
     }
     app.update(cx, |app, cx| {
         app.task_pane.update(cx, |pane, _| pane.layout_probe = None);
         app.settings_pane.update(cx, |pane, cx| {
+            pane.layout_probe = None;
             pane.app_update.guide_open = true;
             cx.notify();
         });
@@ -925,9 +1068,10 @@ async fn assert_settings_layout(
     settle_and_draw(cx, window).await;
     key(cx, "escape");
     settle_and_draw(cx, window).await;
-    app.read_with(cx, |app, _| {
+    app.read_with(cx, |app, cx| {
         assert!(app.center_mode == CenterMode::Project);
         assert_eq!(app.workspace_rail_width(640.), 0.);
+        assert!(app.settings_pane.read(cx).app_update.guide_open);
     })
     .expect("return to compact project");
     println!("SETTINGS_SPLIT_AND_INDEX search=true back=true");
@@ -1022,6 +1166,7 @@ pub fn run() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let config = DeskConfig::new(base_url.clone(), token.clone()).expect("desk config");
     let client = DeskClient::new(config).expect("desk client");
+    seed_completed_onboarding(&runtime, &client);
     let project_id = create_local_project(&root, &base_url, &token, "GPUI 초안 경계 프로젝트");
     let session_a = start_turnless_session(&base_url, &token, &project_id, "작업 A", "idle");
     let session_b = start_turnless_session(&base_url, &token, &project_id, "작업 B", "failed");

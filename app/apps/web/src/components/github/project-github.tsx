@@ -537,7 +537,11 @@ function IssueStartDialog({
   const activeConflict = useMemo(() => {
     if (serverConflict) return serverConflict;
     if (matchingWork.length === 0) return null;
-    const record = localConflict(issueRequest, { status: "conflict", existing: matchingWork });
+    const record = localConflict(issueRequest, {
+      status: "conflict",
+      existing: matchingWork,
+      supportedResolutions: ["skip", "force"],
+    });
     return { record, request: issueRequest };
   }, [serverConflict, matchingWork, issueRequest]);
 
@@ -584,7 +588,31 @@ function IssueStartDialog({
         await client.resolveConflict(activeConflict.record.id, { ...decision, ...replacement })
       ).result;
     }
-    return client.startSession({ ...issueRequest, conflict: decision });
+    if (decision.resolution === "skip") {
+      return { status: "skipped" };
+    }
+    const probe = await client.startSession(issueRequest);
+    if (probe.status !== "conflict") {
+      return probe;
+    }
+    if (!probe.conflictId) {
+      throw new Error("Server did not return a conflict id to resolve");
+    }
+    const seenIds = new Set(activeConflict.record.existing.map((entry) => entry.id));
+    if (probe.existing.some((entry) => !seenIds.has(entry.id))) {
+      const persisted = (await client.listConflicts({ projectId: project.id })).find(
+        (c) => c.id === probe.conflictId,
+      );
+      const updated = persisted ?? localConflict(issueRequest, probe);
+      if (!persisted) updated.id = probe.conflictId;
+      setServerConflict({ record: updated, request: issueRequest });
+      void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
+      throw new Error(
+        "New running work matched this key; review the updated conflict and confirm again",
+      );
+    }
+    return (await client.resolveConflict(probe.conflictId, { ...decision, start: issueRequest }))
+      .result;
   };
 
   const onConflictResolved = (_outcome: ConflictOutcome) => {

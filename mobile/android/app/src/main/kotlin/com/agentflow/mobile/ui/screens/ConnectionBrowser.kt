@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.DropdownMenu
@@ -31,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -42,6 +44,7 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsActionRow
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
@@ -53,6 +56,7 @@ import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal enum class ServiceGroup(val title: String) { ALL("전체"), MCP("MCP 도구"), MAIL("메일 · 메신저"), SOCIAL("소셜") }
@@ -191,23 +195,50 @@ internal fun ConnectionBrowser(
     close: () -> Unit,
     modifier: Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    initialTab: String = "목록",
 ) {
-    var tab by rememberSaveable { mutableStateOf("목록") }
-    var filter by rememberSaveable(stateSaver = filterSaver) { mutableStateOf(DirectoryFilter()) }
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    var manual by rememberSaveable { mutableStateOf(false) }
-    var refresh by remember { mutableStateOf(0) }
-    var tools by remember(refresh) { mutableStateOf<Result<List<CatalogTool>>?>(null) }
-    var installs by remember(refresh) { mutableStateOf<Result<List<InstalledTool>>?>(null) }
-    var accounts by remember(refresh) { mutableStateOf<Result<List<ConnectorHealthSummary>>?>(null) }
-    var tickets by remember(refresh) { mutableStateOf<Result<List<ChannelTicket>>?>(null) }
-    LaunchedEffect(refresh) {
+    var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
+    var filter by rememberSaveable(host.id, stateSaver = filterSaver) { mutableStateOf(DirectoryFilter()) }
+    var selected by rememberSaveable(host.id) { mutableStateOf<String?>(null) }
+    var manual by rememberSaveable(host.id) { mutableStateOf(false) }
+    var refresh by remember(host, workspace) { mutableStateOf(0) }
+    var pairingsRefresh by remember(host, workspace) { mutableStateOf(0) }
+    var tools by remember(host, workspace, refresh) { mutableStateOf<Result<List<CatalogTool>>?>(null) }
+    var installs by remember(host, workspace, refresh) { mutableStateOf<Result<List<InstalledTool>>?>(null) }
+    var accounts by remember(host, workspace, refresh) { mutableStateOf<Result<List<ConnectorHealthSummary>>?>(null) }
+    var tickets by remember(host, workspace, refresh) { mutableStateOf<Result<List<ChannelTicket>>?>(null) }
+    var pairingsState by remember(host, workspace) {
+        mutableStateOf<ChannelPairingsLoadState>(ChannelPairingsLoadState.Loading)
+    }
+    val latestHost by rememberUpdatedState(host)
+    val latestWorkspace by rememberUpdatedState(workspace)
+    val latestTab by rememberUpdatedState(tab)
+    LaunchedEffect(host, workspace, refresh) {
         launch { accounts = workspace.connectors(host) }
         launch { tools = workspace.catalog(host) }
         launch { installs = workspace.installs(host) }
     }
-    LaunchedEffect(refresh, tab) {
+    LaunchedEffect(host, workspace, refresh, tab) {
         if (tab == "승인 티켓") tickets = workspace.tickets(host)
+    }
+    LaunchedEffect(host, workspace, tab, refresh, pairingsRefresh) {
+        if (tab != "페어링") {
+            pairingsState = ChannelPairingsLoadState.Loading
+            return@LaunchedEffect
+        }
+        pairingsState = ChannelPairingsLoadState.Loading
+        val result = workspace.channelPairings(host)
+        if (!isActive ||
+            latestHost != host ||
+            latestWorkspace !== workspace ||
+            latestTab != "페어링"
+        ) {
+            return@LaunchedEffect
+        }
+        pairingsState = result.fold(
+            onSuccess = { ChannelPairingsLoadState.Loaded(it) },
+            onFailure = { ChannelPairingsLoadState.Error(classifyChannelPairingError(it)) },
+        )
     }
     val entries = remember(accounts, tools, installs) {
         serviceEntries(tools?.getOrNull().orEmpty(), installs?.getOrNull(), accounts?.getOrNull())
@@ -248,6 +279,8 @@ internal fun ConnectionBrowser(
                     SettingsActionRow("소셜", "게시할 계정과 승인 범위", "계정 찾기", { explore(DirectoryFilter(group = ServiceGroup.SOCIAL)) })
                     SettingsActionRow("직접 추가", "주소로 MCP 서버 등록", "MCP 추가", { manual = true }, icon = DsIcons.Plus)
                     SettingsActionRow("조치 필요", "연결 오류와 만료된 계정", "다시 연결", { explore(DirectoryFilter(state = "조치 필요")) })
+                    SettingsActionRow("채널 페어링", "승인 대기와 연결된 외부 채널 상태 확인", "상태 보기", { tab = "페어링" })
+                    SettingsActionRow("이 기기 QR 연결", "QR 코드로 이 기기를 Mac에 연결", "QR 연결", pair, icon = DsIcons.QrGrid)
                 }
             }
         }
@@ -262,19 +295,28 @@ internal fun ConnectionBrowser(
             modifier,
             onBack = { tab = "목록" },
             backLabel = "연결 · 채널",
-            action = { TextButton({ refresh++ }) { ConnectionLabel("새로 고침") } },
+            action = {
+                TextButton({ refresh++ }, Modifier.heightIn(min = AgentFlowComponentSize.controlMd)) {
+                    ConnectionLabel("새로 고침")
+                }
+            },
             spacing = AgentFlowSpacing.s2u,
         ) {
             item {
                 ChoiceStrip(listOf("탐색", "페어링", "승인 티켓", "외부 수신", "기기 상태"), tab, { it }, {
                     when (it) {
-                        "페어링" -> pair()
                         "기기 상태" -> devices()
                         else -> tab = it
                     }
                 }, navigation = true)
             }
-            if (tab == "승인 티켓") {
+            if (tab == "페어링") {
+                channelPairingsItems(
+                    state = pairingsState,
+                    onRetry = { pairingsRefresh++ },
+                    onOpenDeviceQr = pair,
+                )
+            } else if (tab == "승인 티켓") {
                 item { TicketPreview(example) { example = !example } }
                 item { SectionLabel("서버 티켓 · 발급과 폐기는 데스크톱에서만") }
                 when {

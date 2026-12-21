@@ -30,6 +30,11 @@ export const WorkKey = z
   .regex(/^[a-z][a-z0-9_-]*:\S.*$/, "Expected <kind>:<id>, e.g. issue:142");
 export type WorkKey = z.infer<typeof WorkKey>;
 
+export const SessionWorkKey = z
+  .string()
+  .refine((value) => value.trim().length > 0, "Work key must not be empty");
+export type SessionWorkKey = z.infer<typeof SessionWorkKey>;
+
 /** Where the work happens: a project, optionally narrowed to paths or a named area. */
 export const WorkScope = z.object({
   projectId: Id.nullable(),
@@ -65,6 +70,7 @@ export const WorkSummary = z.object({
   sessionId: Id.nullable(),
   projectId: Id.nullable(),
   ...workFields,
+  workKey: SessionWorkKey,
   /** Session status or automation run status. */
   status: z.string(),
   startedAt: Timestamp,
@@ -87,6 +93,7 @@ export const StartWorkResult = z.discriminatedUnion("status", [
     existing: z.array(WorkSummary).min(1),
     /** Inbox conflict item persisted for this attempt (user starts), resolvable later. */
     conflictId: Id.optional(),
+    supportedResolutions: z.array(z.lazy(() => ConflictResolution)).optional(),
   }),
 ]);
 export type StartWorkResult = z.infer<typeof StartWorkResult>;

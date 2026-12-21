@@ -13,7 +13,7 @@ import {
 } from "@codeden/contracts";
 import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { ArrowUp, ChevronDown, Square } from "lucide-react";
+import { ChevronDown, Square } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -33,6 +33,7 @@ import {
   ComposerAttachButton,
   ComposerForm,
   ComposerFrame,
+  ComposerSubmitButton,
   ComposerToolbar,
 } from "@/components/composer/composer-frame";
 import { ComposerContext } from "@/components/composer/context-window";
@@ -4686,7 +4687,7 @@ export function BotWorkspace({
                       <Square className="size-3 fill-current" />
                     </button>
                   ) : (
-                    <button
+                    <ComposerSubmitButton
                       type="submit"
                       data-testid="bot-run-submit-btn"
                       disabled={
@@ -4695,11 +4696,8 @@ export function BotWorkspace({
                         (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
                       }
                       aria-label={runBusy ? "전송 중..." : "보내기"}
-                      data-composer-submit=""
                       className="ds-press"
-                    >
-                      <ArrowUp />
-                    </button>
+                    />
                   )}
                 </ComposerToolbar>
               </ComposerFrame>
@@ -5882,16 +5880,13 @@ export function BotWorkspace({
                             재개하고 보내기
                           </button>
                         ) : (
-                          <button
+                          <ComposerSubmitButton
                             type="submit"
                             data-testid="room-composer-submit-btn"
                             aria-label={activeRoomSendBusy ? "전송 중..." : "보내기"}
                             disabled={composerMode !== "send" || sendDisabled}
-                            data-composer-submit=""
                             className="ds-press shrink-0"
-                          >
-                            <ArrowUp />
-                          </button>
+                          />
                         )}
                       </ComposerToolbar>
                     </ComposerForm>
