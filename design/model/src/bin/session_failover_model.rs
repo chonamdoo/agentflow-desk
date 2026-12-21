@@ -35,8 +35,15 @@ const HR_READONLY_QUERY: i32 = 1;
 const HR_SAME_PROV_MULTI: i32 = 2;
 const HR_INELIGIBLE_PROVIDER: i32 = 3;
 const HR_UNAPPLIED: i32 = 4;
-const HR_COMMITTED_SESSION: i32 = 5;
-const HR_CHANGED_SELECTION: i32 = 6;
+const HR_CHANGED_SELECTION: i32 = 5;
+const HR_COMMITTED_SEEN: i32 = 6;
+
+const HR_OUT_NONE: i32 = 0;
+const HR_OUT_SAME_PROV_DUP: i32 = 1;
+const HR_OUT_INELIGIBLE: i32 = 2;
+const HR_OUT_UNAPPLIED_OVERRIDE: i32 = 3;
+const HR_OUT_COMMITTED_MUT: i32 = 4;
+const HR_OUT_STALE_ACCEPT: i32 = 5;
 
 const I_POL: usize = 0;
 const I_PHASE: usize = 1;
@@ -68,6 +75,9 @@ const I_RETRY_AF_BOUND: usize = 26;
 const I_FENCE: usize = 27;
 const I_HR_APPLIED: usize = 28;
 const I_HR_CASE: usize = 29;
+const I_HR_SIDE_EFFECT: usize = 30;
+const I_HR_OUTCOME: usize = 31;
+const I_HR_AUTH_RETRANSMIT: usize = 32;
 
 const FORCED_NONE: i32 = 0;
 const FORCED_THRESHOLD: i32 = 1;
@@ -78,9 +88,9 @@ const FENCE_ESTOP_ON: i32 = 1;
 const FENCE_EPOCH_MOVED: i32 = 2;
 const FENCE_POLICY_STOP: i32 = 3;
 
-type SessionState = [i32; 30];
+type SessionState = [i32; 33];
 
-const FIELD_NAMES: [&str; 30] = [
+const FIELD_NAMES: [&str; 33] = [
     "pol",
     "phase",
     "turn_num",
@@ -111,6 +121,9 @@ const FIELD_NAMES: [&str; 30] = [
     "fence",
     "hr_applied",
     "hr_case",
+    "hr_side_effect",
+    "hr_outcome",
+    "hr_auth_retransmit",
 ];
 
 const INIT_STATE: SessionState = [
@@ -144,6 +157,9 @@ const INIT_STATE: SessionState = [
     FENCE_NONE,
     0,
     HR_NONE,
+    0,
+    HR_OUT_NONE,
+    0,
 ];
 
 #[derive(Clone, Copy)]
@@ -383,14 +399,7 @@ fn schedule_usage_limit_retry(
     if fail_nx[I_PHASE] != PH_IDLE {
         return;
     }
-    if fail_nx[I_HR_APPLIED] == 1 {
-        if !cfg.block_auto_retry_on_headroom_session {
-            out.push(Step {
-                label: format!("{label}+mut:HeadroomAutoRetryScheduled"),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("F9 추천 적용 세션에서 한도 오류 뒤 자동 재시도가 예약됐다"),
-            });
-        }
+    if fail_nx[I_HR_APPLIED] == 1 && cfg.block_auto_retry_on_headroom_session {
         return;
     }
     for af_bound in [0, 1] {
@@ -406,118 +415,144 @@ fn schedule_usage_limit_retry(
     }
 }
 
+fn check_headroom_invariants(s: &SessionState, out: &mut Vec<Step<SessionState>>) {
+    if s[I_HR_SIDE_EFFECT] == 1 {
+        out.push(Step {
+            label: "check:F9-headroom-side-effect".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("F9 읽기 전용 추천 조회가 세션을 생성하거나 외부 CLI를 실행했다"),
+        });
+    }
+    if s[I_HR_OUTCOME] == HR_OUT_SAME_PROV_DUP {
+        out.push(Step {
+            label: "check:F2-headroom-same-provider".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F2 같은 제공자의 복수 계정을 중복 후보로 등록하거나 account_selection_required를 우회했다",
+            ),
+        });
+    }
+    if s[I_HR_OUTCOME] == HR_OUT_INELIGIBLE {
+        out.push(Step {
+            label: "check:F9-headroom-ineligible".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F9 신원 미검증 또는 NotTracked·만료·합성 제한 제공자가 추천 후보에 포함됐다",
+            ),
+        });
+    }
+    if s[I_HR_OUTCOME] == HR_OUT_UNAPPLIED_OVERRIDE {
+        out.push(Step {
+            label: "check:F9-headroom-unapplied".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F9 사용자가 적용하지 않은 추천이 실행 요청의 제공자·계정을 변경했다",
+            ),
+        });
+    }
+    if s[I_HR_OUTCOME] == HR_OUT_COMMITTED_MUT
+        && s[I_COMMITTED_ACC] != ACC_NONE
+        && s[I_ACTIVE_ACC] != s[I_COMMITTED_ACC]
+    {
+        out.push(Step {
+            label: "check:F9-headroom-committed".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("F9 이미 확정된 세션이 새 작업 제공자 추천의 영향을 받았다"),
+        });
+    }
+    if s[I_HR_OUTCOME] == HR_OUT_STALE_ACCEPT {
+        out.push(Step {
+            label: "check:F9-headroom-stale".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F9 추천 시각·창·인증 세대가 바뀐 headroomSelection이 409 headroom_changed 없이 수락됐다",
+            ),
+        });
+    }
+    if s[I_HR_APPLIED] == 1 && s[I_RETRY] == 1 {
+        out.push(Step {
+            label: "check:F9-headroom-retry".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("F9 추천 적용 세션에서 한도 오류 뒤 자동 재시도가 예약됐다"),
+        });
+    }
+    if s[I_HR_APPLIED] == 1 && s[I_HR_AUTH_RETRANSMIT] == 1 {
+        out.push(Step {
+            label: "check:F9-headroom-auth-retransmit".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("F9 추천 적용 세션에서 인증 오류 뒤 대체 재전송이 발생했다"),
+        });
+    }
+}
+
 fn emit_headroom_eval(out: &mut Vec<Step<SessionState>>, s: &SessionState, cfg: &SessionCfg) {
+    let mut nx = *s;
     match s[I_HR_CASE] {
         HR_READONLY_QUERY => {
-            if !cfg.forbid_headroom_side_effect {
-                out.push(Step {
-                    label: "mut:HeadroomQueryCreatesSessionOrRunsCli".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "F9 읽기 전용 추천 조회가 세션을 생성하거나 외부 CLI를 실행했다",
-                    ),
-                });
-                return;
+            if cfg.forbid_headroom_side_effect {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_PHASE] = PH_PREPARE;
+                nx[I_HR_SIDE_EFFECT] = 1;
             }
-            let mut nx = *s;
-            nx[I_PHASE] = PH_DONE;
             out.push(Step {
-                label: "prog:HeadroomQueryReadOnlyOk".to_string(),
+                label: "prog:HeadroomQueryComplete".to_string(),
                 kind: StepKind::Prog,
                 target: Outcome::State(nx),
             });
         }
         HR_SAME_PROV_MULTI => {
-            if !cfg.forbid_headroom_same_provider_dup {
-                out.push(Step {
-                    label: "mut:HeadroomRanksOrSumsSameProviderAccounts".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "F2 같은 제공자의 복수 계정을 중복 후보로 등록하거나 account_selection_required를 우회했다",
-                    ),
-                });
-                return;
+            if cfg.forbid_headroom_same_provider_dup {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_ACTIVE_ACC] = ACC_C2;
+                nx[I_HR_OUTCOME] = HR_OUT_SAME_PROV_DUP;
+                nx[I_PHASE] = PH_PREPARE;
             }
-            let mut nx = *s;
-            nx[I_PHASE] = PH_DONE;
             out.push(Step {
-                label: "prog:HeadroomExcludesAmbiguousSameProvider".to_string(),
+                label: "prog:HeadroomSameProviderEvaluated".to_string(),
                 kind: StepKind::Prog,
                 target: Outcome::State(nx),
             });
         }
         HR_INELIGIBLE_PROVIDER => {
-            if !cfg.forbid_headroom_ineligible_provider {
-                out.push(Step {
-                    label: "mut:HeadroomIncludesUnverifiedOrNotTracked".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "F9 신원 미검증 또는 NotTracked·만료·합성 제한 제공자가 추천 후보에 포함됐다",
-                    ),
-                });
-                return;
+            if cfg.forbid_headroom_ineligible_provider {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_HR_OUTCOME] = HR_OUT_INELIGIBLE;
+                nx[I_HR_APPLIED] = 1;
+                nx[I_PHASE] = PH_IDLE;
             }
-            let mut nx = *s;
-            nx[I_PHASE] = PH_DONE;
             out.push(Step {
-                label: "prog:HeadroomExcludesIneligibleProviders".to_string(),
+                label: "prog:HeadroomEligibilityEvaluated".to_string(),
                 kind: StepKind::Prog,
                 target: Outcome::State(nx),
             });
         }
         HR_UNAPPLIED => {
-            if !cfg.forbid_unapplied_headroom_override {
-                out.push(Step {
-                    label: "mut:UnappliedHeadroomOverridesRequest".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "F9 사용자가 적용하지 않은 추천이 실행 요청의 제공자·계정을 변경했다",
-                    ),
-                });
-                return;
+            if cfg.forbid_unapplied_headroom_override {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_ACTIVE_ACC] = ACC_C2;
+                nx[I_HR_OUTCOME] = HR_OUT_UNAPPLIED_OVERRIDE;
+                nx[I_PHASE] = PH_IDLE;
             }
-            let mut nx = *s;
-            nx[I_PHASE] = PH_DONE;
             out.push(Step {
-                label: "prog:UnappliedHeadroomKeepsRequest".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::State(nx),
-            });
-        }
-        HR_COMMITTED_SESSION => {
-            if !cfg.forbid_headroom_on_committed_session {
-                out.push(Step {
-                    label: "mut:HeadroomMutatesCommittedSession".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "F9 이미 확정된 세션이 새 작업 제공자 추천의 영향을 받았다",
-                    ),
-                });
-                return;
-            }
-            let mut nx = *s;
-            nx[I_PHASE] = PH_DONE;
-            out.push(Step {
-                label: "prog:CommittedSessionIgnoresHeadroom".to_string(),
+                label: "prog:HeadroomUnappliedReturned".to_string(),
                 kind: StepKind::Prog,
                 target: Outcome::State(nx),
             });
         }
         HR_CHANGED_SELECTION => {
-            if !cfg.forbid_stale_headroom_selection {
-                out.push(Step {
-                    label: "mut:StaleHeadroomSelectionAccepted".to_string(),
-                    kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "F9 추천 시각·창·인증 세대가 바뀐 headroomSelection이 409 headroom_changed 없이 수락됐다",
-                    ),
-                });
-                return;
+            if cfg.forbid_stale_headroom_selection {
+                nx[I_PHASE] = PH_IDLE;
+            } else {
+                nx[I_HR_APPLIED] = 1;
+                nx[I_HR_OUTCOME] = HR_OUT_STALE_ACCEPT;
+                nx[I_PHASE] = PH_PREPARE;
             }
-            let mut nx = *s;
-            nx[I_PHASE] = PH_DONE;
             out.push(Step {
-                label: "prog:StaleHeadroomSelectionRejected409".to_string(),
+                label: "prog:HeadroomSelectionChecked".to_string(),
                 kind: StepKind::Prog,
                 target: Outcome::State(nx),
             });
@@ -612,6 +647,49 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
     });
 
     emit_usage_limit_retry_transitions(out, s, cfg);
+
+    if s[I_HR_CASE] == HR_NONE && s[I_COMMITTED_ACC] != ACC_NONE {
+        let mut nx = *s;
+        nx[I_HR_CASE] = HR_COMMITTED_SEEN;
+        if !cfg.forbid_headroom_on_committed_session {
+            nx[I_ACTIVE_ACC] = if s[I_COMMITTED_ACC] == ACC_C1 {
+                ACC_C2
+            } else {
+                ACC_C1
+            };
+            nx[I_HR_OUTCOME] = HR_OUT_COMMITTED_MUT;
+        }
+        out.push(Step {
+            label: "env:HeadroomEvaluateWhileCommitted".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx),
+        });
+    }
+
+    if s[I_HR_CASE] == HR_NONE
+        && s[I_TURN_NUM] == 0
+        && s[I_COMMITTED_ACC] == ACC_NONE
+        && s[I_HR_APPLIED] == 0
+        && s[I_POL] == POL_OFF_EMPTY
+        && s[I_TRUE_LIM_MASK] == 0
+    {
+        for (hr_case, name) in [
+            (HR_READONLY_QUERY, "ReadOnlyQuery"),
+            (HR_SAME_PROV_MULTI, "SameProviderMulti"),
+            (HR_INELIGIBLE_PROVIDER, "IneligibleProvider"),
+            (HR_UNAPPLIED, "Unapplied"),
+            (HR_CHANGED_SELECTION, "ChangedSelection"),
+        ] {
+            let mut nx = *s;
+            nx[I_PHASE] = PH_HEADROOM;
+            nx[I_HR_CASE] = hr_case;
+            out.push(Step {
+                label: format!("env:HeadroomQuery(case={name})"),
+                kind: StepKind::Env,
+                target: Outcome::State(nx),
+            });
+        }
+    }
 
     if s[I_MANUAL_SW] >= MAX_MANUAL_SWITCHES {
         return;
@@ -723,6 +801,7 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             target: Outcome::Viol("F6 세션 페일오버 홉 수가 턴 상한을 초과했다"),
         });
     }
+    check_headroom_invariants(s, &mut out);
 
     if is_terminal(s) {
         return out;
@@ -760,26 +839,6 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 nx[I_HR_APPLIED] = 1;
                 out.push(Step {
                     label: format!("env:InitHeadroomAppliedSession(pol={pol})"),
-                    kind: StepKind::Env,
-                    target: Outcome::State(nx),
-                });
-            }
-            for (hr_case, name) in [
-                (HR_READONLY_QUERY, "ReadOnlyQuery"),
-                (HR_SAME_PROV_MULTI, "SameProviderMulti"),
-                (HR_INELIGIBLE_PROVIDER, "IneligibleProvider"),
-                (HR_UNAPPLIED, "Unapplied"),
-                (HR_COMMITTED_SESSION, "CommittedSession"),
-                (HR_CHANGED_SELECTION, "ChangedSelection"),
-            ] {
-                let mut nx = INIT_STATE;
-                nx[I_PHASE] = PH_HEADROOM;
-                nx[I_HR_CASE] = hr_case;
-                if hr_case == HR_COMMITTED_SESSION {
-                    nx[I_COMMITTED_ACC] = ACC_C1;
-                }
-                out.push(Step {
-                    label: format!("env:HeadroomEvaluate(case={name})"),
                     kind: StepKind::Env,
                     target: Outcome::State(nx),
                 });
@@ -934,21 +993,22 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             });
 
             if cfg.block_non_limit_failover {
+                let mut fail_nx = enter_post_turn(s, true);
+                fail_nx[I_ALL_LIMITED_EVENT] = 0;
+                out.push(Step {
+                    label: format!("env:CliAuthError->Fail(acc={active})"),
+                    kind: StepKind::Env,
+                    target: Outcome::State(fail_nx),
+                });
                 if s[I_HR_APPLIED] == 1 && !cfg.block_auth_retransmit_on_headroom_session {
+                    let mut rx = *s;
+                    rx[I_PHASE] = PH_PREPARE;
+                    rx[I_SPAWN_RESUME] = ACC_NONE;
+                    rx[I_HR_AUTH_RETRANSMIT] = 1;
                     out.push(Step {
-                        label: format!("mut:HeadroomAuthErrorRetransmit(acc={active})"),
-                        kind: StepKind::Prog,
-                        target: Outcome::Viol(
-                            "F9 추천 적용 세션에서 인증 오류 뒤 대체 재전송이 발생했다",
-                        ),
-                    });
-                } else {
-                    let mut fail_nx = enter_post_turn(s, true);
-                    fail_nx[I_ALL_LIMITED_EVENT] = 0;
-                    out.push(Step {
-                        label: format!("env:CliAuthError->Fail(acc={active})"),
+                        label: format!("env:CliAuthErrorRetransmit(acc={active})"),
                         kind: StepKind::Env,
-                        target: Outcome::State(fail_nx),
+                        target: Outcome::State(rx),
                     });
                 }
             } else {
@@ -1433,12 +1493,27 @@ mod tests {
         assert!(res.cycle.is_none());
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_IDLE));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_HEADROOM));
-        assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_PREPARE));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HR_CASE] == HR_COMMITTED_SEEN)
+        );
         assert!(res.state_table.iter().any(|s| s[I_HR_APPLIED] == 1));
         assert!(
             res.state_table
                 .iter()
                 .all(|s| !(s[I_HR_APPLIED] == 1 && s[I_RETRY] == 1))
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| !(s[I_HR_APPLIED] == 1 && s[I_HR_AUTH_RETRANSMIT] == 1))
+        );
+        assert!(res.state_table.iter().all(|s| s[I_HR_SIDE_EFFECT] == 0));
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| s[I_HR_OUTCOME] == HR_OUT_NONE)
         );
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_RUN));
         assert!(

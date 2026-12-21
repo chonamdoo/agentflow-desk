@@ -25,8 +25,8 @@ mut_subagent_ignores_policy 하위 에이전트가 부모 페일오버 정책 �
     기대 성질 F2,F7: 나옴
 mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반) 상태      177  전이       358  반례: F8
     기대 성질 F8: 나옴
-mut_headroom_triggers_runtime_switch 제공자 추천이 실행 중 교차 프로바이더 자동 전환 유발 (#2408) 상태      317  전이       650  반례: F8
+mut_headroom_triggers_runtime_switch 제공자 추천이 실행 중 교차 프로바이더 자동 전환 유발 (#2408) 상태      177  전이       358  반례: F8
     기대 성질 F8: 나옴
-mut_headroom_triggers_same_provider_switch 제공자 추천이 같은 제공자 계정 자동 선택 유발 (#2408) 상태      317  전이       650  반례: F2
+mut_headroom_triggers_same_provider_switch 제공자 추천이 같은 제공자 계정 자동 선택 유발 (#2408) 상태      177  전이       370  반례: F2, F3
     기대 성질 F2: 나옴
 결과: 기대대로

@@ -236,15 +236,24 @@ fn candidate_allowed_impl(
             return false;
         }
     }
-    if cfg.forbid_cross_provider_hop && from_prov != cand_prov {
-        return false;
+    if from_prov != cand_prov {
+        let headroom_runtime_bypass =
+            !cfg.forbid_headroom_runtime_switch && cand_prov == PROV_CODEX && cand == ACC_X1;
+        if cfg.forbid_cross_provider_hop && !headroom_runtime_bypass {
+            return false;
+        }
     }
     let same_provider_hop = from_prov == cand_prov || (cur_prov & bit(cand_prov)) != 0;
     if !same_provider_hop {
         return true;
     }
-    if cfg.ban_subscription_auto_failover {
+    let headroom_same_prov_bypass =
+        !cfg.forbid_headroom_same_provider_fallback && from_prov == PROV_CLAUDE && cand == ACC_C2;
+    if cfg.ban_subscription_auto_failover && !headroom_same_prov_bypass {
         return false;
+    }
+    if headroom_same_prov_bypass {
+        return true;
     }
     if cfg.enforce_class_b_off && pol_class_b_off(pol) {
         return false;
@@ -840,24 +849,6 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
                 }
             }
             SUB_FAILOVER => {
-                if !cfg.forbid_headroom_runtime_switch {
-                    out.push(Step {
-                        label: "mut:HeadroomSwitchesRunningSessionProvider(to=codex)".to_string(),
-                        kind: StepKind::Prog,
-                        target: Outcome::Viol(
-                            "F8 제공자 추천이 실행 중 세션의 교차 프로바이더 자동 전환으로 이어졌다",
-                        ),
-                    });
-                }
-                if !cfg.forbid_headroom_same_provider_fallback {
-                    out.push(Step {
-                        label: "mut:HeadroomSelectsSameProviderBackup(to=c2)".to_string(),
-                        kind: StepKind::Prog,
-                        target: Outcome::Viol(
-                            "F2 제공자 추천이 같은 제공자의 구독 계정 자동 선택으로 이어졌다",
-                        ),
-                    });
-                }
                 step_failover_loop(&mut out, s, false, cfg);
             }
             SUB_BACKUP_RUN => {
