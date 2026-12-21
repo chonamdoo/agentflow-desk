@@ -2283,6 +2283,28 @@ fn create_session_on_conn_with_git_refs(
     Ok((created, seq))
 }
 
+pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, s.worktree_path, s.updated_at, s.pr \
+     FROM sessions AS s \
+     WHERE s.worktree_origin = 'desk_created' \
+       AND s.archived_at IS NOT NULL \
+       AND s.worktree_removed_at IS NULL \
+       AND s.worktree_retire_state = 'idle' \
+       AND s.project_id IS NOT NULL \
+       AND TRIM(COALESCE(s.project_id, '')) <> '' \
+       AND TRIM(COALESCE(s.worktree_path, '')) <> '' \
+       AND TRIM(COALESCE(s.af_run, '')) = '' \
+       AND s.id NOT GLOB 'af:*' \
+       AND s.updated_at <= ?1 \
+       AND LOWER(s.status) NOT IN ('running', 'queued', 'starting', 'waiting') \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM turns AS t \
+           WHERE t.session_id = s.id \
+             AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
+       ) \
+       AND (?2 IS NULL OR (s.updated_at, s.id) > (?2, ?3)) \
+     ORDER BY s.updated_at ASC, s.id ASC \
+     LIMIT 200";
+
 pub(crate) fn has_open_pull_request(raw: Option<&str>) -> bool {
     raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .is_some_and(|pr| {
@@ -2891,28 +2913,7 @@ impl DeskDb {
     ) -> Result<Vec<(String, Option<String>, String)>, DbError> {
         const PAGE_SIZE: usize = 200;
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT s.id, s.project_id, s.worktree_path, s.updated_at, s.pr \
-                 FROM sessions AS s \
-                 WHERE s.worktree_origin = 'desk_created' \
-                   AND s.archived_at IS NOT NULL \
-                   AND s.worktree_removed_at IS NULL \
-                   AND s.worktree_retire_state = 'idle' \
-                   AND s.project_id IS NOT NULL \
-                   AND TRIM(COALESCE(s.worktree_path, '')) <> '' \
-                   AND TRIM(COALESCE(s.af_run, '')) = '' \
-                   AND s.id NOT GLOB 'af:*' \
-                   AND s.updated_at <= ?1 \
-                   AND LOWER(s.status) NOT IN ('running', 'queued', 'starting', 'waiting') \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM turns AS t \
-                       WHERE t.session_id = s.id \
-                         AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
-                   ) \
-                   AND (?2 IS NULL OR (s.updated_at, s.id) > (?2, ?3)) \
-                 ORDER BY s.updated_at ASC, s.id ASC \
-                 LIMIT 200",
-            )?;
+            let mut stmt = conn.prepare(COMPAT_STALE_WORKTREES_SQL)?;
             let mut candidates = Vec::new();
             let mut last_updated: Option<String> = None;
             let mut last_id: Option<String> = None;

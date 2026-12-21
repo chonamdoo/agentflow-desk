@@ -25,6 +25,54 @@ const IDENTITY_KEY_PREFIX: &str = "session_worktree_identity:";
 const FINGERPRINT_PREFIX: &str = "v2|";
 const OPEN_TURN_SQL: &str = "EXISTS(SELECT 1 FROM turns WHERE turns.session_id = sessions.id \
      AND LOWER(turns.status) IN ('running', 'starting', 'queued', 'waiting'))";
+const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
+     SET worktree_retire_state = 'idle' \
+     WHERE worktree_retire_state = 'pending' \
+       AND (worktree_origin <> 'desk_created' \
+         OR archived_at IS NULL \
+         OR worktree_removed_at IS NOT NULL \
+         OR project_id IS NULL \
+         OR TRIM(COALESCE(project_id, '')) = '' \
+         OR TRIM(COALESCE(worktree_path, '')) = '' \
+         OR TRIM(COALESCE(af_run, '')) <> '' \
+         OR id GLOB 'af:*')";
+const SWEEP_PENDING_PROBE_SQL: &str = "SELECT 1 FROM sessions \
+     WHERE worktree_origin = 'desk_created' \
+       AND archived_at IS NOT NULL \
+       AND worktree_removed_at IS NULL \
+       AND worktree_retire_state = 'pending' \
+     LIMIT 1";
+const SWEEP_ADMIT_SQL: &str = "UPDATE sessions AS s \
+     SET worktree_retire_state = 'pending' \
+     WHERE worktree_retire_state = 'idle' \
+       AND worktree_origin = 'desk_created' \
+       AND archived_at IS NOT NULL \
+       AND worktree_removed_at IS NULL \
+       AND project_id IS NOT NULL \
+       AND TRIM(COALESCE(project_id, '')) <> '' \
+       AND TRIM(COALESCE(worktree_path, '')) <> '' \
+       AND TRIM(COALESCE(af_run, '')) = '' \
+       AND id NOT GLOB 'af:*' \
+       AND updated_at <= ?1 \
+       AND LOWER(status) NOT IN ('running', 'queued', 'starting', 'waiting') \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM turns AS t \
+           WHERE t.session_id = s.id \
+             AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
+       )";
+const SWEEP_PENDING_PAGE_SQL: &str = "SELECT id, project_id, worktree_path, updated_at, pr \
+     FROM sessions \
+     WHERE worktree_origin = 'desk_created' \
+       AND archived_at IS NOT NULL \
+       AND worktree_removed_at IS NULL \
+       AND worktree_retire_state = 'pending' \
+       AND project_id IS NOT NULL \
+       AND TRIM(COALESCE(project_id, '')) <> '' \
+       AND TRIM(COALESCE(worktree_path, '')) <> '' \
+       AND TRIM(COALESCE(af_run, '')) = '' \
+       AND id NOT GLOB 'af:*' \
+     ORDER BY updated_at ASC, id ASC \
+     LIMIT ?1";
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static CLAIMED: LazyLock<Mutex<Vec<ClaimedPath>>> = LazyLock::new(Mutex::default);
@@ -134,7 +182,7 @@ pub struct WorktreeRetirementClaim {
     token: u64,
     intent_kind: ClaimIntentKind,
     db_worktree_path: String,
-    was_pending: bool,
+    initial_retire_state: WorktreeRetireState,
     pub origin: WorktreeOrigin,
     pub session_id: String,
     pub project_id: String,
@@ -407,6 +455,25 @@ pub(crate) fn record_worktree_identity_on_conn(
                 "Desk-created worktree proof does not match the session binding",
             ));
         }
+        let proj_path: Option<String> = conn
+            .query_row(
+                "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL",
+                [proof.project_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(proj_path) = proj_path else {
+            return Err(conflict(
+                "worktree_unapproved_repository",
+                "Desk-created worktree project does not exist or is archived",
+            ));
+        };
+        if worktree_paths_match(&proj_path, &key) || covers_path(&key, &proj_path) {
+            return Err(conflict(
+                "worktree_unapproved_repository",
+                "Desk-created worktree cannot match or contain the project repository root",
+            ));
+        }
         if is_shared_worktree_on_conn(conn, session_id, &key)? {
             return Err(conflict(
                 "worktree_binding_mismatch",
@@ -651,41 +718,14 @@ impl DeskDb {
 
     pub fn begin_worktree_retirement_sweep(&self, cutoff_iso: &str) -> Result<bool, DbError> {
         self.with_write_tx(|tx| {
+            tx.execute(SWEEP_CLEAR_OUT_OF_SCOPE_SQL, [])?;
             let has_pending: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM sessions \
-                     WHERE worktree_origin = 'desk_created' \
-                       AND archived_at IS NOT NULL \
-                       AND worktree_removed_at IS NULL \
-                       AND worktree_retire_state = 'pending' \
-                     LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
+                .query_row(SWEEP_PENDING_PROBE_SQL, [], |row| row.get(0))
                 .optional()?;
             if has_pending.is_some() {
                 return Ok(true);
             }
-            let admitted = tx.execute(
-                "UPDATE sessions AS s \
-                 SET worktree_retire_state = 'pending' \
-                 WHERE worktree_retire_state = 'idle' \
-                   AND worktree_origin = 'desk_created' \
-                   AND archived_at IS NOT NULL \
-                   AND worktree_removed_at IS NULL \
-                   AND project_id IS NOT NULL \
-                   AND TRIM(COALESCE(worktree_path, '')) <> '' \
-                   AND TRIM(COALESCE(af_run, '')) = '' \
-                   AND id NOT GLOB 'af:*' \
-                   AND updated_at <= ?1 \
-                   AND LOWER(status) NOT IN ('running', 'queued', 'starting', 'waiting') \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM turns AS t \
-                       WHERE t.session_id = s.id \
-                         AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
-                   )",
-                params![cutoff_iso],
-            )?;
+            let admitted = tx.execute(SWEEP_ADMIT_SQL, params![cutoff_iso])?;
             Ok(admitted > 0)
         })
     }
@@ -696,23 +736,14 @@ impl DeskDb {
     ) -> Result<Vec<PendingWorktreeRetirement>, DbError> {
         let clamped = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, project_id, worktree_path, updated_at, pr \
-                 FROM sessions \
-                 WHERE worktree_origin = 'desk_created' \
-                   AND archived_at IS NOT NULL \
-                   AND worktree_removed_at IS NULL \
-                   AND worktree_retire_state = 'pending' \
-                 ORDER BY updated_at ASC, id ASC \
-                 LIMIT ?1",
-            )?;
+            let mut stmt = conn.prepare(SWEEP_PENDING_PAGE_SQL)?;
             let rows = stmt
                 .query_map(params![clamped], |row| {
                     let pr_raw: Option<String> = row.get(4)?;
                     Ok(PendingWorktreeRetirement {
                         session_id: row.get(0)?,
-                        project_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        worktree_path: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        project_id: row.get::<_, String>(1)?,
+                        worktree_path: row.get::<_, String>(2)?,
                         updated_at: row.get(3)?,
                         has_open_pr: has_open_pull_request(pr_raw.as_deref()),
                     })
@@ -729,48 +760,65 @@ impl DeskDb {
         worktree_path: &str,
         outcome: WorktreeRetireState,
     ) -> Result<bool, DbError> {
-        if outcome == WorktreeRetireState::Pending {
+        if outcome != WorktreeRetireState::Idle {
             return Err(DbError::InvalidInput {
                 code: "invalid_worktree_retire_state",
-                message: "Cannot complete a pending inspection with pending state".to_string(),
+                message: "Only idle may complete a pending inspection; use record_absent_worktree or record_replaced_worktree for terminal states".to_string(),
             });
         }
-        let Some(target) = normalize_worktree_path_key(worktree_path) else {
-            return Ok(false);
-        };
         self.with_write_tx(|tx| {
-            let row: Option<(Option<String>, Option<String>)> = tx
+            let row: Option<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                bool,
+                bool,
+            )> = tx
                 .query_row(
-                    "SELECT project_id, worktree_path FROM sessions \
-                     WHERE id = ?1 \
-                       AND worktree_retire_state = 'pending' \
-                       AND worktree_removed_at IS NULL",
+                    "SELECT project_id, worktree_path, af_run, worktree_origin, \
+                     archived_at IS NOT NULL, worktree_removed_at IS NOT NULL \
+                     FROM sessions \
+                     WHERE id = ?1 AND worktree_retire_state = 'pending'",
                     [session_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let Some((current_project, current_path)) = row else {
+            let Some((current_project, current_path, af_run, origin_raw, archived, removed)) = row
+            else {
                 return Ok(false);
             };
-            if current_project.as_deref() != Some(project_id)
-                || !is_same_stored_path(current_path.as_deref(), &target)
-            {
+            let out_of_scope = WorktreeOrigin::from_db(&origin_raw) != WorktreeOrigin::DeskCreated
+                || !archived
+                || removed
+                || current_project
+                    .as_deref()
+                    .is_none_or(|p| p.trim().is_empty())
+                || current_path.as_deref().is_none_or(|p| p.trim().is_empty())
+                || af_run.as_deref().is_some_and(|v| !v.trim().is_empty())
+                || session_id.starts_with(AF_SESSION_ID_PREFIX);
+            let target = normalize_worktree_path_key(worktree_path);
+            let same_binding = target.as_deref().is_some_and(|t| {
+                current_project.as_deref() == Some(project_id)
+                    && is_same_stored_path(current_path.as_deref(), t)
+            });
+            if !out_of_scope && !same_binding {
                 return Ok(false);
             }
             let updated = tx.execute(
                 "UPDATE sessions \
-                 SET worktree_retire_state = ?2 \
-                 WHERE id = ?1 \
-                   AND worktree_retire_state = 'pending' \
-                   AND worktree_removed_at IS NULL \
-                   AND project_id = ?3 \
-                   AND worktree_path = ?4",
-                params![
-                    session_id,
-                    outcome.as_str(),
-                    project_id,
-                    current_path.unwrap_or_default()
-                ],
+                 SET worktree_retire_state = 'idle' \
+                 WHERE id = ?1 AND worktree_retire_state = 'pending'",
+                params![session_id],
             )?;
             Ok(updated == 1)
         })
@@ -951,6 +999,19 @@ impl DeskDb {
                     "Another active session uses this worktree path",
                 ));
             }
+            let meta = fs::symlink_metadata(&target.stored).map_err(|err| {
+                if is_absence(&err) {
+                    DbError::NotFound {
+                        code: "worktree_missing",
+                        message: "Registered worktree directory does not exist".to_string(),
+                    }
+                } else {
+                    conflict(
+                        "worktree_inspection_failed",
+                        "Could not inspect the registered worktree directory",
+                    )
+                }
+            })?;
             let recorded = recorded_identity_on_conn(tx, session_id, &target.stored)?
                 .filter(|id| is_registered_fingerprint(id))
                 .ok_or_else(|| {
@@ -983,19 +1044,6 @@ impl DeskDb {
                     ));
                 }
             }
-            let meta = fs::symlink_metadata(&target.stored).map_err(|err| {
-                if is_absence(&err) {
-                    DbError::NotFound {
-                        code: "worktree_missing",
-                        message: "Registered worktree directory does not exist".to_string(),
-                    }
-                } else {
-                    conflict(
-                        "worktree_inspection_failed",
-                        "Could not inspect the registered worktree directory",
-                    )
-                }
-            })?;
             if !meta.is_dir() {
                 return Err(conflict(
                     "worktree_identity_mismatch",
@@ -1034,7 +1082,7 @@ impl DeskDb {
                 token,
                 intent_kind,
                 db_worktree_path,
-                was_pending: retire_state == WorktreeRetireState::Pending,
+                initial_retire_state: retire_state,
                 origin,
                 session_id: session_id.to_string(),
                 project_id,
@@ -1163,11 +1211,7 @@ impl DeskDb {
                 ));
             }
             let retire_state = WorktreeRetireState::from_db(&retire_state_raw);
-            if matches!(
-                retire_state,
-                WorktreeRetireState::Missing | WorktreeRetireState::Replaced
-            ) || (claim.was_pending && retire_state != WorktreeRetireState::Pending)
-            {
+            if retire_state != claim.initial_retire_state {
                 return Err(conflict(
                     "worktree_binding_mismatch",
                     "Worktree retirement state changed before completion",
@@ -2579,7 +2623,21 @@ mod tests {
                 .expect("admit")
         );
 
+        fixture
+            .db
+            .with_conn(|conn| {
+                for i in 0..201 {
+                    conn.execute(
+                        "UPDATE sessions SET status = 'waiting' WHERE id = ?1",
+                        [format!("refused-{i:03}")],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("activate refused rows");
+
         let mut page_sizes = Vec::new();
+        let mut refused_count = 0usize;
         let mut saw_target = false;
         loop {
             let page = fixture
@@ -2593,6 +2651,29 @@ mod tests {
             for item in page {
                 if item.session_id == "target-after-all" {
                     saw_target = true;
+                } else if item.session_id.starts_with("refused-") {
+                    let err = fixture
+                        .db
+                        .claim_worktree_retirement_for(
+                            &item.session_id,
+                            &item.worktree_path,
+                            RetirementIntent::Ttl {
+                                cutoff: "2026-02-01T00:00:00Z",
+                            },
+                        )
+                        .err()
+                        .expect("refused row must fail claim");
+                    assert!(
+                        matches!(
+                            err,
+                            DbError::Conflict {
+                                code: "worktree_active_session",
+                                ..
+                            }
+                        ),
+                        "{err:?}"
+                    );
+                    refused_count += 1;
                 }
                 let updated = fixture
                     .db
@@ -2607,6 +2688,7 @@ mod tests {
             }
         }
         assert_eq!(page_sizes, vec![200, 200, 3]);
+        assert_eq!(refused_count, 201);
         assert!(saw_target);
         assert_eq!(
             fixture.retire_state("target-after-all"),
@@ -2617,6 +2699,8 @@ mod tests {
     #[test]
     fn sweep_option_d_resumes_pending_across_reopen_and_defers_new_arrivals() {
         let root = std::env::temp_dir().join(format!("af-sweep-{}", uuid::Uuid::new_v4()));
+        let missing_wt = root.join("missing-wt");
+        let missing_wt_str = missing_wt.display().to_string();
         fs::create_dir_all(&root).expect("temp dir");
         let db_path = root.join("sweep.db");
         let migrations = crate::test_support::migrations_dir();
@@ -2630,8 +2714,8 @@ mod tests {
             for id in ["s1", "s2"] {
                 conn.execute(
                     "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, worktree_path, created_at, updated_at, archived_at, worktree_origin) \
-                     VALUES (?1, 'proj-a', 'agent', '{\"kind\":\"user\"}', 'p', ?1, '{}', 'claude', 'ask', 'archived', '/tmp/w', '/tmp/w', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', 'desk_created')",
-                    [id],
+                     VALUES (?1, 'proj-a', 'agent', '{\"kind\":\"user\"}', 'p', ?1, '{}', 'claude', 'ask', 'archived', ?2, ?2, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', 'desk_created')",
+                    params![id, missing_wt_str],
                 )?;
             }
             Ok(())
@@ -2643,20 +2727,40 @@ mod tests {
         );
         let first = db.list_pending_worktree_retirements(1).expect("first");
         assert_eq!(first[0].session_id, "s1");
-        assert!(
+        assert!(matches!(
             db.complete_pending_worktree_retirement(
                 "s1",
                 "proj-a",
-                "/tmp/w",
+                &missing_wt_str,
                 WorktreeRetireState::Missing,
-            )
-            .expect("mark missing")
+            ),
+            Err(DbError::InvalidInput {
+                code: "invalid_worktree_retire_state",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.complete_pending_worktree_retirement(
+                "s1",
+                "proj-a",
+                &missing_wt_str,
+                WorktreeRetireState::Replaced,
+            ),
+            Err(DbError::InvalidInput {
+                code: "invalid_worktree_retire_state",
+                ..
+            })
+        ));
+        assert!(
+            db.record_absent_worktree("s1", &missing_wt_str)
+                .expect("mark missing via fs check")
+                .is_some()
         );
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, worktree_path, created_at, updated_at, archived_at, worktree_origin) \
-                 VALUES ('s0-new', 'proj-a', 'agent', '{\"kind\":\"user\"}', 'p', 's0-new', '{}', 'claude', 'ask', 'archived', '/tmp/w', '/tmp/w', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'desk_created')",
-                [],
+                 VALUES ('s0-new', 'proj-a', 'agent', '{\"kind\":\"user\"}', 'p', 's0-new', '{}', 'claude', 'ask', 'archived', ?1, ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'desk_created')",
+                [&missing_wt_str],
             )?;
             Ok(())
         })
@@ -2695,7 +2799,7 @@ mod tests {
                 .complete_pending_worktree_retirement(
                     "s2",
                     "proj-a",
-                    "/tmp/w",
+                    &missing_wt_str,
                     WorktreeRetireState::Idle,
                 )
                 .expect("finish s2")
@@ -2717,96 +2821,46 @@ mod tests {
     #[test]
     fn sweep_option_d_explain_query_plan_uses_partial_index_without_temp_sort() {
         let fixture = Fixture::new();
-        let explain = |sql: &str| -> Vec<String> {
+        let explain = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
             fixture
                 .db
                 .with_conn(|conn| {
                     let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
                     let rows = stmt
-                        .query_map([], |row| row.get::<_, String>(3))?
+                        .query_map(args, |row| row.get::<_, String>(3))?
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok(rows)
                 })
                 .expect("explain")
         };
 
-        let probe_plan = explain(
-            "SELECT 1 FROM sessions \
-             WHERE worktree_origin = 'desk_created' \
-               AND archived_at IS NOT NULL \
-               AND worktree_removed_at IS NULL \
-               AND worktree_retire_state = 'pending' \
-             LIMIT 1",
-        )
-        .join("\n");
+        let probe_plan = explain(SWEEP_PENDING_PROBE_SQL, &[]).join("\n");
         assert!(
             probe_plan.contains("sessions_worktree_retirement_idx"),
             "{probe_plan}"
         );
         assert!(!probe_plan.contains("TEMP B-TREE"), "{probe_plan}");
 
-        let admit_plan = explain(
-            "UPDATE sessions AS s SET worktree_retire_state = 'pending' \
-             WHERE worktree_retire_state = 'idle' \
-               AND worktree_origin = 'desk_created' \
-               AND archived_at IS NOT NULL \
-               AND worktree_removed_at IS NULL \
-               AND project_id IS NOT NULL \
-               AND TRIM(COALESCE(worktree_path, '')) <> '' \
-               AND TRIM(COALESCE(af_run, '')) = '' \
-               AND id NOT GLOB 'af:*' \
-               AND updated_at <= '2026-02-01T00:00:00Z' \
-               AND LOWER(status) NOT IN ('running', 'queued', 'starting', 'waiting') \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM turns AS t \
-                   WHERE t.session_id = s.id \
-                     AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
-               )",
-        )
-        .join("\n");
+        let cutoff = "2026-02-01T00:00:00Z";
+        let admit_plan = explain(SWEEP_ADMIT_SQL, &[&cutoff]).join("\n");
         assert!(
             admit_plan.contains("sessions_worktree_retirement_idx"),
             "{admit_plan}"
         );
         assert!(!admit_plan.contains("TEMP B-TREE"), "{admit_plan}");
 
-        let page_plan = explain(
-            "SELECT id, project_id, worktree_path, updated_at, pr \
-             FROM sessions \
-             WHERE worktree_origin = 'desk_created' \
-               AND archived_at IS NOT NULL \
-               AND worktree_removed_at IS NULL \
-               AND worktree_retire_state = 'pending' \
-             ORDER BY updated_at ASC, id ASC \
-             LIMIT 200",
-        )
-        .join("\n");
+        let limit: i64 = 200;
+        let page_plan = explain(SWEEP_PENDING_PAGE_SQL, &[&limit]).join("\n");
         assert!(
             page_plan.contains("sessions_worktree_retirement_idx"),
             "{page_plan}"
         );
         assert!(!page_plan.contains("TEMP B-TREE"), "{page_plan}");
 
+        let none_cursor: Option<&str> = None;
         let compat_plan = explain(
-            "SELECT s.id, s.project_id, s.worktree_path, s.updated_at, s.pr \
-             FROM sessions AS s \
-             WHERE s.worktree_origin = 'desk_created' \
-               AND s.archived_at IS NOT NULL \
-               AND s.worktree_removed_at IS NULL \
-               AND s.worktree_retire_state = 'idle' \
-               AND s.project_id IS NOT NULL \
-               AND TRIM(COALESCE(s.worktree_path, '')) <> '' \
-               AND TRIM(COALESCE(s.af_run, '')) = '' \
-               AND s.id NOT GLOB 'af:*' \
-               AND s.updated_at <= '2026-02-01T00:00:00Z' \
-               AND LOWER(s.status) NOT IN ('running', 'queued', 'starting', 'waiting') \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM turns AS t \
-                   WHERE t.session_id = s.id \
-                     AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
-               ) \
-             ORDER BY s.updated_at ASC, s.id ASC \
-             LIMIT 200",
+            crate::write_sessions::COMPAT_STALE_WORKTREES_SQL,
+            &[&cutoff, &none_cursor, &none_cursor],
         )
         .join("\n");
         assert!(
@@ -2814,6 +2868,341 @@ mod tests {
             "{compat_plan}"
         );
         assert!(!compat_plan.contains("TEMP B-TREE"), "{compat_plan}");
+    }
+
+    #[test]
+    fn sweep_option_d_clears_out_of_scope_pending_rows_without_deadlock() {
+        let fixture = Fixture::new();
+        for id in ["drop-proj", "drop-wt", "set-af"] {
+            fixture.insert_legacy_session(
+                id,
+                Some("proj-a"),
+                Some(&format!("/tmp/{id}")),
+                "desk_created",
+                "idle",
+                true,
+                "2026-01-01T00:00:00Z",
+                None,
+            );
+        }
+        fixture.insert_legacy_session(
+            "eligible-next",
+            Some("proj-a"),
+            Some("/tmp/eligible-next"),
+            "desk_created",
+            "idle",
+            true,
+            "2026-01-02T00:00:00Z",
+            None,
+        );
+        assert!(
+            fixture
+                .db
+                .begin_worktree_retirement_sweep("2026-02-01T00:00:00Z")
+                .expect("admit")
+        );
+        fixture
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET project_id = NULL WHERE id = 'drop-proj'",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE sessions SET worktree_path = '' WHERE id = 'drop-wt'",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE sessions SET af_run = 'run-1' WHERE id = 'set-af'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("mutate out of scope");
+
+        assert!(
+            fixture
+                .db
+                .complete_pending_worktree_retirement(
+                    "drop-proj",
+                    "",
+                    "/tmp/drop-proj",
+                    WorktreeRetireState::Idle,
+                )
+                .expect("clear null project mid-sweep")
+        );
+        assert!(
+            fixture
+                .db
+                .complete_pending_worktree_retirement(
+                    "drop-wt",
+                    "proj-a",
+                    "",
+                    WorktreeRetireState::Idle,
+                )
+                .expect("clear empty worktree mid-sweep")
+        );
+        assert_eq!(fixture.retire_state("drop-proj"), WorktreeRetireState::Idle);
+        assert_eq!(fixture.retire_state("drop-wt"), WorktreeRetireState::Idle);
+        assert!(
+            fixture
+                .db
+                .complete_pending_worktree_retirement(
+                    "eligible-next",
+                    "proj-a",
+                    "/tmp/eligible-next",
+                    WorktreeRetireState::Idle,
+                )
+                .expect("finish eligible")
+        );
+
+        assert!(
+            fixture
+                .db
+                .begin_worktree_retirement_sweep("2026-02-01T00:00:00Z")
+                .expect("clear stale af pending and admit next sweep")
+        );
+        assert_eq!(fixture.retire_state("set-af"), WorktreeRetireState::Idle);
+        let next = fixture
+            .db
+            .list_pending_worktree_retirements(200)
+            .expect("next page");
+        let next_ids: Vec<&str> = next.iter().map(|r| r.session_id.as_str()).collect();
+        assert_eq!(next_ids, vec!["eligible-next"]);
+    }
+
+    #[test]
+    fn manual_and_archive_claim_and_finish_clear_remounted_excluded_state() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        fixture
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET worktree_retire_state = 'replaced' WHERE id = ?1",
+                    [&owner],
+                )?;
+                Ok(())
+            })
+            .expect("mark replaced");
+        assert!(matches!(
+            fixture.db.claim_worktree_retirement_for(
+                &owner,
+                &fixture.path(),
+                RetirementIntent::Ttl {
+                    cutoff: "9999-12-31T00:00:00Z"
+                },
+            ),
+            Err(DbError::Conflict {
+                code: "worktree_identity_mismatch",
+                ..
+            })
+        ));
+        let claim = fixture
+            .db
+            .claim_worktree_retirement_for(&owner, &fixture.path(), RetirementIntent::Archive)
+            .expect("archive claim succeeds when live identity matches");
+        let finished = fixture
+            .db
+            .finish_worktree_retirement(&claim)
+            .expect("finish clears prior replaced state");
+        assert!(finished.worktree_removed_at.is_some());
+        assert_eq!(fixture.retire_state(&owner), WorktreeRetireState::Idle);
+        drop(claim);
+
+        let manual_owner = fixture.desk_created_session();
+        fixture.archive(&manual_owner);
+        fixture
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET worktree_retire_state = 'missing' WHERE id = ?1",
+                    [&manual_owner],
+                )?;
+                Ok(())
+            })
+            .expect("mark missing");
+        let recorded = fixture.recorded(&manual_owner).expect("recorded");
+        let expected =
+            expected_worktree_fingerprint(&manual_owner, "proj-a", &fixture.path(), &recorded)
+                .expect("expected");
+        let manual_claim = fixture
+            .db
+            .claim_worktree_retirement_for(
+                &manual_owner,
+                &fixture.path(),
+                RetirementIntent::Manual {
+                    project_id: "proj-a",
+                    expected_fingerprint: &expected,
+                },
+            )
+            .expect("manual claim succeeds when remounted identity matches");
+        let mut flipped_claim = manual_claim;
+        fixture
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET worktree_retire_state = 'replaced' WHERE id = ?1",
+                    [&manual_owner],
+                )?;
+                Ok(())
+            })
+            .expect("concurrent transition after claim");
+        assert!(matches!(
+            fixture.db.finish_worktree_retirement(&flipped_claim),
+            Err(DbError::Conflict {
+                code: "worktree_binding_mismatch",
+                ..
+            })
+        ));
+        fixture
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET worktree_retire_state = 'missing' WHERE id = ?1",
+                    [&manual_owner],
+                )?;
+                Ok(())
+            })
+            .expect("restore initial state");
+        let finished_manual = fixture
+            .db
+            .finish_worktree_retirement(&flipped_claim)
+            .expect("finish clears prior missing state");
+        assert!(finished_manual.worktree_removed_at.is_some());
+        assert_eq!(
+            fixture.retire_state(&manual_owner),
+            WorktreeRetireState::Idle
+        );
+        flipped_claim.peer_ids.clear();
+        drop(flipped_claim);
+    }
+
+    #[test]
+    fn absent_worktree_without_identity_returns_not_found_before_identity_unavailable() {
+        let fixture = Fixture::new();
+        let id = "missing-no-fp";
+        fixture.insert_legacy_session(
+            id,
+            Some("proj-a"),
+            Some(&fixture.root.join("gone").display().to_string()),
+            "external",
+            "idle",
+            true,
+            "2026-01-01T00:00:00Z",
+            None,
+        );
+        let gone_path = fixture.root.join("gone").display().to_string();
+        let err = fixture
+            .db
+            .claim_worktree_retirement_for(
+                id,
+                &gone_path,
+                RetirementIntent::Manual {
+                    project_id: "proj-a",
+                    expected_fingerprint: "0000000000000000000000000000000000000000000000000000000000000000",
+                },
+            )
+            .err()
+            .expect("absent must fail");
+        assert!(matches!(
+            err,
+            DbError::NotFound {
+                code: "worktree_missing",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn created_worktree_rejects_project_root_and_missing_or_archived_project() {
+        let fixture = Fixture::new();
+        fixture.register_worktree();
+        let fp = fixture.fingerprint().expect("fp");
+        let now = now_iso();
+
+        let missing_proj_proof = CreatedWorktree {
+            session_id: "s-miss-proj".to_string(),
+            project_id: "no-such-proj".to_string(),
+            path: fixture.path(),
+            fingerprint: fp.clone(),
+        };
+        assert!(matches!(
+            fixture.db.create_derived_session_with_worktree(
+                &json!({
+                    "id": "s-miss-proj",
+                    "projectId": "no-such-proj",
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": fixture.path(),
+                    "worktreePath": fixture.path()
+                }),
+                None,
+                None,
+                UsageInitiatorKind::Unknown,
+                &missing_proj_proof,
+            ),
+            Err(DbError::Conflict {
+                code: "worktree_unapproved_repository",
+                ..
+            })
+        ));
+
+        fixture
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at, archived_at) \
+                     VALUES ('proj-arch', 'repo', 'proj-arch', 'proj-arch', ?1, 1, ?2, ?2, ?2)",
+                    params![fixture.root.join("other-repo").display().to_string(), now],
+                )?;
+                conn.execute(
+                    "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at) \
+                     VALUES ('proj-same-wt', 'repo', 'proj-same-wt', 'proj-same-wt', ?1, 1, ?2, ?2)",
+                    params![fixture.path(), now],
+                )?;
+                conn.execute(
+                    "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at) \
+                     VALUES ('proj-nested', 'repo', 'proj-nested', 'proj-nested', ?1, 1, ?2, ?2)",
+                    params![fixture.worktree.join("sub").display().to_string(), now],
+                )?;
+                Ok(())
+            })
+            .expect("insert projects");
+
+        for (sid, pid) in [
+            ("s-arch-proj", "proj-arch"),
+            ("s-same-wt", "proj-same-wt"),
+            ("s-nested", "proj-nested"),
+        ] {
+            let proof = CreatedWorktree {
+                session_id: sid.to_string(),
+                project_id: pid.to_string(),
+                path: fixture.path(),
+                fingerprint: fp.clone(),
+            };
+            assert!(matches!(
+                fixture.db.create_derived_session_with_worktree(
+                    &json!({
+                        "id": sid,
+                        "projectId": pid,
+                        "role": "agent",
+                        "provider": "claude",
+                        "cwd": fixture.path(),
+                        "worktreePath": fixture.path()
+                    }),
+                    None,
+                    None,
+                    UsageInitiatorKind::Unknown,
+                    &proof,
+                ),
+                Err(DbError::Conflict {
+                    code: "worktree_unapproved_repository",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
