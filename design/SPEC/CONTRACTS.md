@@ -1425,6 +1425,13 @@ gates:
   - `compositeArtifactSha256`: `SHA-256(UTF-8(JSON.stringify([afRunId, headCommitSha, runDoneEventSha256, scopeExecOutputSha256])))`.
   `af_run_seals.artifact_sha256`(코딩 위임 `type = 'af_run'`의 정본 봉인)은 8필드 고정 배열 튜플 `JSON.stringify([stepId, afRunId, repoId, headCommitSha, runDoneEventSha256, tamperVerdictSha256, scopeExecOutputSha256, compositeArtifactSha256])`의 UTF-8 SHA-256으로 계산해 `stepId`·`repoId`·`tamperVerdictSha256` 전부가 결정적으로 이 해시에 결속되게 한다(비코딩 `bot_deliverables`의 `sealed_sha256` 정의는 아래 영수증 수명주기 문단을 따른다).
 - **영수증·서명·복귀 승인 CAS(`M-03`).** 영수증 수명주기는 `DRAFT → VALIDATED → (signoff_required=1이면 SIGNED_OFF → SEALED, 아니면 SEALED)`이며 검증 실패 시 `INVALID`다. 봉인 해시는 `SHA-256(UTF-8(JSON.stringify([artifactSha256, validatorsSha256, signoffApprovalId ?? "", externalEffectRef ?? ""])))`로 고정한다(`null`/미지정은 빈 문자열 `""`로 정규화). `signOffDeliverable`(`VALIDATED → SIGNED_OFF`)과 `NEEDS_YOU` 복귀는 단일 SQLite 트랜잭션 안에서 `(botId, botRunId, actionClass, payloadSha256, policyEpoch)` 조건부 CAS 소비(`bot_approvals`, 변경 행 1)가 성공할 때만 전이한다. `bot_runs.state = 'DONE'`은 모든 `required = 1` 산출물이 `SEALED`이고 `deliverable.sealed`가 기록된 경우에만 허용한다.
+- **일반 워크플로의 코딩 위임(#2328, B10).** `delegate_af`의 `approved=true`는 해당 단계의 코딩 위임 실행을 한 번 허가한다. 승인 소비만으로 `completed_steps`, `current_step_index`를 증가시키거나 단계 `succeeded`, 실행 `SUCCEEDED`를 기록하지 않는다.
+  - 실행은 시작 시 `definition_version`과 `definition_sha256`을 고정한다. 승인 소비와 위임 완료 반영은 각각 같은 쓰기 트랜잭션 안에서 현재 정의, 봇, 단계 인덱스·종류·이름, 인계 세대의 일치를 검사한다. 정의 변경·삭제·재등록은 기존 인계의 실행 권한을 무효화한다.
+  - `state_json`의 저장된 UTF-8 원문에 대한 SHA-256이 `state_sha256`과 일치해야 한다. 불일치, JSON 손상, 객체 형식 위반은 실행을 거절한다. 빈 객체 대체와 손상 상태의 재해싱을 금지한다.
+  - 일반 워크플로의 `initialState.botRunId`는 예약 키다. 봇 실행의 종결은 서버가 생성한 연결이 확인된 실행에만 반영한다. 워크플로 상태 JSON은 연결 권한의 근거로 사용할 수 없다.
+  - 실제 검증기 연결 전(Phase B)에는 미연결 `delegate_af` 실행과 승인 소비를 거절한다. 연결 후(Phase D)에는 승인 소비, 위임 제출 기록, `workflow_af_delegations` 연결, `RUNNING` 전이를 하나의 트랜잭션에서 기록한다. 실행 상태에는 선택적 위임 진행 정보를 추가할 수 있다.
+  - 위임 단계는 §26.2 위임 완료 검증의 조건 1–3을 통과한 동일 `af_run_id`, 저장소, 단계의 `DONE_VERIFIED`와 유효한 `af_run_seals`를 같은 트랜잭션에서 확인할 때만 한 번 완료한다. 이후 다음 단계를 실행하거나 마지막 단계이면 `SUCCEEDED`로 전이한다. 다른 실행·저장소·단계·이전 세대에서 도착한 늦은 증거는 무시하고 현재 실행의 `RUNNING` 상태를 유지한다. 현재 실행의 완료 증거 누락·변조 판정 실패·봉인 해시 불일치·봉인 누락은 `FAILED`로 종결한다.
+  - 정의 변경·상태 손상으로 무효화된 `NEEDS_YOU` 실행은 소유자 취소만 허용하고 늦게 도착한 `DONE_VERIFIED`·봉인은 무시한다. 종결 이후 도착한 응답은 실행 상태를 변경하지 않는다. 과거 `SUCCEEDED` 기록은 재작성하지 않는다.
 
 ### 26.3 Desk 봇 `estop`과 코딩 `af` 중단의 비침범 (`M-07`, `F-05`, `F-06`)
 
@@ -1896,7 +1903,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **사유(닫힌 집합).** `not_built`, `unsupported_platform`은 501, `missing_dependency`, `disabled`는 503이다. 클라이언트는 상태 코드가 아니라 `code`로 가른다.
 - **알림.** `GET /api/snapshot`의 `"capabilities":{"schema":1,"items":{"<id>":{"state":"available"}|{"state":"unavailable","reason":…}}}`. 거절과 알림은 같은 상태 값을 읽는다. `features`는 사용자 설정값이므로 그대로 둔다.
 - **클라이언트 규칙.** `items`에 id가 없거나 `schema`를 모르면 "없음"으로 본다.
-- **ADR-0035 §5 UI 숨김 표지(알림 전용, 기본 `disabled`, `routes: []`).** 연결·실행기가 완성되기 전까지 클라이언트(웹·GPUI·모바일)가 화면에서 가리는 데 쓰는 표지 11종을 `CapabilityId`에 둔다(ADR-0027 `NotBuilt == 0` 래칫 준수): `bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `af.unverified_start_models`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`. 서버 라우트 동작과 저장 값은 바꾸지 않으며, `bots.routine_run_once_on_wake`가 꺼진 상태에서 웹 새 루틴 편집기의 기본 누락 실행 정책은 `"skip"`이다(기존 저장 루틴의 `"run_once_on_wake"` 값은 보존·유지). `af.unverified_start_models`는 #708(ADR-0035 §5.3) 뒤로 codex 관리 모드 모델 선택만 가린다. claude 모델 선택지는 이 표지와 무관하게 서버 조회 목록을 보인다(§30.7). 이 표지는 코어가 codex 관리 모드 워커의 비용을 관측하고(코어 §16.2 변경), 서버가 §30.7의 `managed_cost_unobserved` 거부를 거두고, 그 경로의 효과 여정이 통과한 뒤에만 `available`이 된다. 그 전에는 `disabled`다.
+- **ADR-0035 §5 UI 숨김 표지(기본 `disabled`, `routes: []`).** 연결·실행기가 완성되기 전까지 클라이언트(웹·GPUI·모바일)가 화면에서 가리는 데 쓰는 표지 11종을 `CapabilityId`에 둔다(ADR-0027 `NotBuilt == 0` 래칫 준수): `bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `af.unverified_start_models`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`. `bots.workflow_handoff_steps`를 제외한 나머지 10종은 알림 전용으로 서버 라우트 동작과 저장 값을 바꾸지 않으며, `bots.routine_run_once_on_wake`가 꺼진 상태에서 웹 새 루틴 편집기의 기본 누락 실행 정책은 `"skip"`이다(기존 저장 루틴의 `"run_once_on_wake"` 값은 보존·유지). `af.unverified_start_models`는 #708(ADR-0035 §5.3) 뒤로 codex 관리 모드 모델 선택만 가린다. claude 모델 선택지는 이 표지와 무관하게 서버 조회 목록을 보인다(§30.7). 이 표지는 코어가 codex 관리 모드 워커의 비용을 관측하고(코어 §16.2 변경), 서버가 §30.7의 `managed_cost_unobserved` 거부를 거두고, 그 경로의 효과 여정이 통과한 뒤에만 `available`이 된다. 그 전에는 `disabled`다.
+- **워크플로 위임 기능 표지(#2328).** `bots.workflow_handoff_steps`는 기본 `disabled`이며 공용 경로를 사용하는 `delegate_af` 실행과 승인 처리에서 서버가 조건부로 검사한다. `routes: []`를 유지한다. 클라이언트는 기능이 없거나 비활성이면 해당 실행 진입점을 숨긴다. 실행 가능한 `delegate_af` 단계를 포함한 워크플로는 실행 시작 요청 시(앞 단계의 부작용 실행 전) HTTP 503 `capability_unavailable`로 거절한다. 업그레이드 전부터 대기 중인 위임 인계의 승인 요청(`approved=true`)도 같은 503으로 거절한다. 오류에는 `capability: "bots.workflow_handoff_steps"`와 `reason: "disabled"`를 포함한다. 정의 조회·저장·안전 테스트, 일반 단계, 승인 거절, 취소는 이 조건으로 차단하지 않는다. 동일 실행 검증, 완료 봉인, 중복 방지, 재시작 복구, 취소 후 늦은 완료 거절, 클라이언트 호환 여정이 통과한 뒤에만 `available`로 변경한다.
 - **소유자 승인 확장 기능 표지 (`#797#issuecomment-7665281267`, `NotBuilt == 0` 래칫 준수).** 아래 5종을 `CapabilityId`에 등록하며, 각 구현·검증이 완료되기 전까지 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다:
   - `sessions.conversation_quote`(CR1, `#997`, §34): 정적 라우트 게이트(`GET /api/sessions/*/items/*/source`) + 공용 기존 경로 핸들러 조건 게이트(`GET /api/search/transcripts`는 `speaker` 지정 시에만, `POST /api/sessions/:id/messages`는 `quoteRefs` 지정 시에만 `503 capability_unavailable`; 미지정 일반 검색·전송은 그대로 허용).
   - `sessions.approved_recall`(CR2, `#997`, §34): 정적 라우트 게이트(`/api/recall/memories`·`/api/recall/memories/**`) + 공용 기존 경로 핸들러 조건 게이트(`POST /api/sessions/:id/messages`는 `excludeMemoryIds` 지정 시에만 `503 capability_unavailable`). **`#816`(`#968`)과 `#817`(`#993`, §26.4 오프라인 복원 잠금·묘비 보존 포함)이 모두 해결·`main` 병합·재검증되기 전까지 `available`로 열지 않는다.**
@@ -3195,6 +3203,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-22 · #2328 (#2323) 일반 워크플로 `delegate_af` 대기 및 완료 검증
+
+일반 워크플로 `delegate_af`에서 승인 소비만으로 `SUCCEEDED`를 기록하는 문제를 막았다. §26.2에서 승인과 완료를 분리해 `RUNNING` 유지, 정의·상태 무결성, `state_json.botRunId` 연결 우회 차단, 동일 실행의 `DONE_VERIFIED`와 유효 `af_run_seals` 검증 후 완료 규칙을 정했다. §28에서 `bots.workflow_handoff_steps`를 조건부 서버 검사 표지로 분리했다. 적용 대상은 #2329 DB, #2330 서버, #2331 웹 및 후속 Phase D 구현이다.
 
 ### 2026-12-22 · #2324 (#2323) 워크트리 생성 출처와 삭제 권한
 

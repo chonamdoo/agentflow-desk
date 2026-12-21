@@ -110,6 +110,7 @@
   를 모두 확인한다.
 - **정본 `AfRunReceipt` (`M-02`):** `@codeden/contracts/bots`에 단일 정의되는 필수 8필드(식별자 3필드 `stepId`, `afRunId`, `repoId`; 40자 소문자 hex `headCommitSha`; 64자 소문자 hex `runDoneEventSha256`, `tamperVerdictSha256`, `scopeExecOutputSha256`, `compositeArtifactSha256`)를 사용하며, `compositeArtifactSha256 = SHA-256(UTF-8(JSON.stringify([afRunId, headCommitSha, runDoneEventSha256, scopeExecOutputSha256])))`로 생산자(`P4-6`)와 검증기(`P4-2`)가 100% 일치한다. `bot_deliverables.artifact_sha256`은 8필드 고정 배열 튜플 `JSON.stringify([stepId, afRunId, repoId, headCommitSha, runDoneEventSha256, tamperVerdictSha256, scopeExecOutputSha256, compositeArtifactSha256])`의 UTF-8 SHA-256으로 계산한다.
 - **`estop` 비침범 (`M-07`):** `AfDelegationManager.estop()` 및 `cancelWaiting()`은 Desk 위임 폴링·대기만 멈추고 봇 run을 `ESTOPPED`로 종결하며 `af abort` / `cancelRun`을 호출하지 않는다. 실행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 조회한다.
+- **일반 워크플로 `delegate_af` 경계 (`#2328`, B10):** 일반 워크플로의 코딩 위임 승인과 완료 분리, 정의·상태 무결성, `state_json.botRunId` 우회 차단, 동일 실행 `DONE_VERIFIED`·`af_run_seals` 검증 후 완료 전이, `bots.workflow_handoff_steps` 조건부 검사는 `CONTRACTS.md` §26.2·§28을 따른다.
 
 ---
 

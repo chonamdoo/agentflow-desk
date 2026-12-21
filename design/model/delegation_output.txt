@@ -58,4 +58,65 @@ reuse_consumed_exception 소비된 소유자 예외를 다시 소비   상태   
     기대 성질 T1: 나옴
 변이 검출: 23 / 23
 성질별 반례가 나온 설정이 있는 성질: 17 / 17
+== 모델 16b: 일반 워크플로 delegate_af(RUNNING 대기, DONE_VERIFIED·봉인, 정의·상태 무결성, botRunId 우회 차단) ==
+워크플로 설계(Phase B 차단 + Phase D 검증)             상태      396  전이       468  반례 0
+    도달 가능성: 10 / 10
+-- 워크플로 변이: 지정한 성질의 반례가 나와야 한다
+approve_immediate_succeed 승인 직후 성공           상태      154  전이       176  반례: W1, W2
+    기대 성질 W1: 나옴
+accept_other_run_evidence 다른 실행 증거 수락        상태      400  전이       472  반례: W2
+    기대 성질 W2: 나옴
+accept_other_repo_evidence 다른 저장소 증거 수락      상태      400  전이       472  반례: W2
+    기대 성질 W2: 나옴
+accept_other_step_evidence 다른 단계 증거 수락       상태      400  전이       472  반례: W2
+    기대 성질 W2: 나옴
+accept_other_gen_evidence 다른 세대 증거 수락        상태      400  전이       472  반례: W2
+    기대 성질 W2: 나옴
+accept_missing_evidence 실행 증거 누락 허용          상태      396  전이       472  반례: W2
+    기대 성질 W2: 나옴
+accept_tampered_verification 변조된 검증 수락       상태      396  전이       472  반례: W2
+    기대 성질 W2: 나옴
+accept_failed_tamper_check 변조 판정 실패 수락       상태      396  전이       472  반례: W2
+    기대 성질 W2: 나옴
+accept_missing_seal 봉인 누락 허용                 상태      396  전이       472  반례: W2
+    기대 성질 W2: 나옴
+accept_bad_seal_hash 봉인 해시 불일치 허용            상태      396  전이       472  반례: W2
+    기대 성질 W2: 나옴
+ignore_def_version_change 정의 버전 변경 무시        상태      410  전이       522  반례: W3
+    기대 성질 W3: 나옴
+ignore_def_hash_change 정의 해시 변경 무시           상태      410  전이       522  반례: W3
+    기대 성질 W3: 나옴
+ignore_def_deleted 정의 삭제 무시                  상태      410  전이       522  반례: W3
+    기대 성질 W3: 나옴
+ignore_def_recreate 동일 내용 재등록 무시             상태      410  전이       522  반례: W3
+    기대 성질 W3: 나옴
+ignore_def_step_swap 단계 교체 무시                상태      410  전이       522  반례: W3
+    기대 성질 W3: 나옴
+allow_state_json_link_general 일반 실행 state_json 연결 허용 상태      397  전이       469  반례: W4
+    기대 성질 W4: 나옴
+allow_state_json_link_delegate 위임 실행 state_json 연결 허용 상태      396  전이       476  반례: W2, W4
+    기대 성질 W4: 나옴
+allow_corrupt_state_json 손상 state_json 허용    상태      410  전이       522  반례: W5
+    기대 성질 W5: 나옴
+allow_state_hash_mismatch 해시 불일치 허용          상태      410  전이       522  반례: W5
+    기대 성질 W5: 나옴
+allow_late_complete_after_cancel 취소 후 완료 덮어쓰기 상태      436  전이       596  반례: W2, W3, W5, W6
+    기대 성질 W6: 나옴
+allow_late_complete_after_fail 실패 후 완료 덮어쓰기  상태      420  전이       536  반례: W2, W6
+    기대 성질 W6: 나옴
+allow_late_complete_in_needs_you 무효 NEEDS_YOU 늦은 완료 수락 상태      424  전이       544  반례: W2, W3, W5
+    기대 성질 W3,W5: 나옴
+allow_phase_b_preexec_submit 기능 비활성 사전 거절 우회 제출 상태      513  전이       736  반례: W2, W7
+    기대 성질 W7,W2: 나옴
+allow_phase_b_wait_submit 기능 비활성 기존 대기 행 제출 허용 상태      514  전이       732  반례: W7
+    기대 성질 W7: 나옴
+    나오면 안 되는 성질 W2: 안 나옴
+allow_double_approve 중복 승인 소비·재제출 허용         상태      632  전이       996  반례: W7
+    기대 성질 W7: 나옴
+allow_reapply_complete 완료 재적용·이중 전진 허용       상태      408  전이       498  반례: W6, W7, WL1
+    기대 성질 W7,W6: 나옴
+resubmit_on_boot 재시작 복구 중복 재제출 허용            상태      582  전이       862  반례: W5, W7
+    기대 성질 W7: 나옴
+워크플로 변이 검출: 27 / 27
+워크플로 성질별 반례가 나온 설정이 있는 성질: 7 / 7
 결과: 기대대로
