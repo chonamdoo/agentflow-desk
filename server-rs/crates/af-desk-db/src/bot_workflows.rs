@@ -1457,19 +1457,35 @@ impl DeskDb {
         bot_id: &str,
         wf_id: &str,
     ) -> Result<Value, DbError> {
-        self.with_conn(|c| {
-            let (bid, _) = bot_info(c, bot_id)?;
-            let (_def, steps) = load_validated_def_on_conn(c, &bid, wf_id)?;
-            let (mut planned, mut approvals) = (Vec::with_capacity(steps.len()), Vec::new());
-            for (idx, step) in steps.iter().enumerate() {
-                let (k, req) = (jstr(step, "kind"), matches!(jstr(step, "kind"), "ask_owner" | "review" | "delegate_af"));
-                let lbl = opt_str(step.get("approvalLabel"), "approvalLabel", 200, true).ok().flatten().filter(|s| !s.is_empty()).or_else(|| match k { "ask_owner" | "review" => Some("승인/거절 필요".into()), "delegate_af" => Some("코딩 위임 실행 승인".into()), _ => None });
-                let e = json!({ "stepIndex": idx, "stepName": jstr(step, "stepName"), "kind": k, "requiresApproval": req, "approvalLabel": lbl });
-                if req { approvals.push(e.clone()); }
-                planned.push(e);
+        let def = self.get_validated_bot_workflow_definition(bot_id, wf_id)?;
+        let bid = jstr(&def, "botId");
+        let steps = def["definition"]["steps"]
+            .as_array()
+            .ok_or_else(|| bd("steps array required"))?;
+        let (mut planned, mut approvals) = (Vec::with_capacity(steps.len()), Vec::new());
+        for (idx, step) in steps.iter().enumerate() {
+            let (k, req) = (
+                jstr(step, "kind"),
+                matches!(jstr(step, "kind"), "ask_owner" | "review" | "delegate_af"),
+            );
+            let lbl = opt_str(step.get("approvalLabel"), "approvalLabel", 200, true)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .or_else(|| match k {
+                    "ask_owner" | "review" => Some("승인/거절 필요".into()),
+                    "delegate_af" => Some("코딩 위임 실행 승인".into()),
+                    _ => None,
+                });
+            let e = json!({ "stepIndex": idx, "stepName": jstr(step, "stepName"), "kind": k, "requiresApproval": req, "approvalLabel": lbl });
+            if req {
+                approvals.push(e.clone());
             }
-            Ok(json!({ "dryRun": true, "workflowId": wf_id, "botId": bid, "stepsPlanned": planned, "wouldRequireApproval": approvals }))
-        })
+            planned.push(e);
+        }
+        Ok(
+            json!({ "dryRun": true, "workflowId": wf_id, "botId": bid, "stepsPlanned": planned, "wouldRequireApproval": approvals }),
+        )
     }
 
     pub fn start_bot_workflow_run(
