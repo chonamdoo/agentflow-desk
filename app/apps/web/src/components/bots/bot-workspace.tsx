@@ -1212,6 +1212,34 @@ function mapRunStateMeta(state: string): {
   return { tone: "idle", glyph: "idle", label: state };
 }
 
+function hasOverflowScrollY(el: HTMLElement): boolean {
+  const y = window.getComputedStyle(el).overflowY;
+  return y === "auto" || y === "scroll";
+}
+
+function findOuterScrollParent(el: HTMLElement): HTMLElement | null {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    if (hasOverflowScrollY(p)) return p;
+  }
+  return null;
+}
+
+function computeOuterScrollTop(
+  parent: HTMLElement,
+  listEl: HTMLElement,
+  formEl: HTMLFormElement | null,
+): number {
+  const parentRect = parent.getBoundingClientRect();
+  const listRect = listEl.getBoundingClientRect();
+  const formRect = formEl?.getBoundingClientRect();
+  const anchorBottom =
+    formRect && formRect.bottom - listRect.bottom < parentRect.height
+      ? formRect.bottom
+      : listRect.bottom;
+  const maxTop = Math.max(0, parent.scrollHeight - parent.clientHeight);
+  return Math.max(0, Math.min(maxTop, parent.scrollTop + anchorBottom - parentRect.bottom));
+}
+
 export function BotWorkspace({
   bots,
   rooms,
@@ -1290,6 +1318,7 @@ export function BotWorkspace({
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
+  const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
   const [roomPromptByRoomId, setRoomPromptByRoomId] = useState<Record<string, string>>({});
@@ -3152,67 +3181,79 @@ export function BotWorkspace({
   const scrollBotChatToBottom = useCallback(() => {
     const listEl = botRunsListRef.current;
     if (!listEl) return;
-    const scrollTarget = (el: HTMLElement) => {
+    const scrollTarget = (el: HTMLElement, top: number) => {
       if (typeof el.scrollTo === "function") {
-        el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+        el.scrollTo({ top, behavior: "auto" });
+      } else {
+        el.scrollTop = top;
       }
-      el.scrollTop = el.scrollHeight;
     };
-    if (listEl.scrollHeight > listEl.clientHeight) {
-      scrollTarget(listEl);
+    if (hasOverflowScrollY(listEl) && listEl.scrollHeight > listEl.clientHeight) {
+      scrollTarget(listEl, listEl.scrollHeight);
     }
-    let parent = listEl.parentElement;
-    while (parent) {
-      const style = window.getComputedStyle(parent);
-      const isScrollable =
-        style.overflowY === "auto" ||
-        style.overflowY === "scroll" ||
-        parent.scrollHeight > parent.clientHeight;
-      if (isScrollable && parent.scrollHeight > parent.clientHeight) {
-        scrollTarget(parent);
-        break;
-      }
-      parent = parent.parentElement;
+    const outerEl = findOuterScrollParent(listEl);
+    if (outerEl && outerEl.scrollHeight > outerEl.clientHeight) {
+      scrollTarget(outerEl, computeOuterScrollTop(outerEl, listEl, botRunFormRef.current));
     }
   }, []);
 
   useEffect(() => {
     botScrollStickRef.current = true;
-    void activeBot?.botId;
+    if (selectedView !== "bot" || !activeBot?.botId) return;
     const listEl = botRunsListRef.current;
     if (!listEl) return;
-    let scrollEl: HTMLElement | null = listEl;
-    if (listEl.scrollHeight <= listEl.clientHeight) {
-      let parent = listEl.parentElement;
-      scrollEl = null;
-      while (parent) {
-        const style = window.getComputedStyle(parent);
-        if (style.overflowY === "auto" || style.overflowY === "scroll") {
-          scrollEl = parent;
-          break;
-        }
-        parent = parent.parentElement;
-      }
-    }
+    const scrollEl =
+      hasOverflowScrollY(listEl) && listEl.scrollHeight > listEl.clientHeight
+        ? listEl
+        : findOuterScrollParent(listEl);
     if (!scrollEl) return;
     const onScroll = () => {
-      botScrollStickRef.current =
-        scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 48;
+      const targetTop =
+        scrollEl === listEl
+          ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+          : computeOuterScrollTop(scrollEl, listEl, botRunFormRef.current);
+      botScrollStickRef.current = Math.abs(targetTop - scrollEl.scrollTop) < 48;
     };
     scrollEl.addEventListener("scroll", onScroll, { passive: true });
     return () => scrollEl.removeEventListener("scroll", onScroll);
-  }, [activeBot?.botId]);
+  }, [activeBot?.botId, selectedView]);
 
-  const botFeedVersion =
-    chronologicalMessages.length +
-    chronologicalRuns.length +
-    (streamingChatMessage?.content.length ?? 0) +
-    (runBusy ? 1 : 0);
+  const lastBotMessage = chronologicalMessages.at(-1);
+  const messageCount = chronologicalMessages.length;
+  const runCount = chronologicalRuns.length;
+  const lastMessageId = lastBotMessage?.messageId;
+  const lastMessageLength = lastBotMessage?.content.length ?? 0;
+  const streamingMessageLength = streamingChatMessage?.content.length ?? 0;
+  const liveProgressPhase = liveBotProgress?.phase;
+  const liveProgressLabel = liveBotProgress?.label;
 
   useEffect(() => {
-    if (botFeedVersion === 0 || !botScrollStickRef.current) return;
-    scrollBotChatToBottom();
-  }, [botFeedVersion, scrollBotChatToBottom]);
+    if (!botScrollStickRef.current) return;
+    if (
+      messageCount ||
+      runCount ||
+      lastMessageId ||
+      lastMessageLength ||
+      streamingMessageId ||
+      streamingMessageLength ||
+      liveProgressPhase ||
+      liveProgressLabel ||
+      runBusy
+    ) {
+      scrollBotChatToBottom();
+    }
+  }, [
+    messageCount,
+    runCount,
+    lastMessageId,
+    lastMessageLength,
+    streamingMessageId,
+    streamingMessageLength,
+    liveProgressPhase,
+    liveProgressLabel,
+    runBusy,
+    scrollBotChatToBottom,
+  ]);
 
   const findOriginalMessage: FindBotMessage | undefined = onFindBotMessage
     ? async (messageId, signal) => {
@@ -4477,6 +4518,7 @@ export function BotWorkspace({
             </div>
 
             <form
+              ref={botRunFormRef}
               data-testid="bot-run-form"
               onSubmit={handleDirectRunSubmit}
               className="message-dock mt-3"
