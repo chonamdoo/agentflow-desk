@@ -1,0 +1,181 @@
+== 모델 1: Rust Review Gate 상태 기계 (불변식 I1~I10, 변이 10개) ==
+설계(최대 1라운드, I1~I10)                          상태      342  전이      1339  반례 0
+설계(최대 2라운드, I1~I10)                          상태     1890  전이      8196  반례 0
+설계(최대 3라운드, I1~I10)                          상태     4890  전이     21751  반례 0
+재기동 시 라운드 초기화                                상태      846  전이      2914  반례: I1
+    기대 성질 I1: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut1_no_head_check head 비교 제거                상태      174  전이       635  반례: I2
+    기대 성질 I2: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut2_reject_counts_round 반려를 라운드로 셈          상태      222  전이       707  반례: I3
+    기대 성질 I3: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut3_auto_rereview_uncounted 자동 재리뷰를 라운드에서 뺌 상태      342  전이      1291  반례: I1
+    기대 성질 I1: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut4_partial_approve partial에서 승인 허용         상태      342  전이      1267  반례: I5
+    기대 성질 I5: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut5_post_cap_auto_exit 3라운드 뒤 자동 전이 허용      상태      450  전이      1579  반례: I4
+    기대 성질 I4: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut6_agent_human_slot 리뷰어 제출로 사람 자리를 채움      상태      342  전이      1329  반례: I6
+    기대 성질 I6: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut7_breaker_auto_close 입력 회복 시 차단기 자동 닫힘    상태      450  전이      1555  반례: I7
+    기대 성질 I7: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut8_stale_tier_elig head 변경 시 단계·자격 미재계산    상태      344  전이      1341  반례: I8
+    기대 성질 I8: 나옴
+    나오면 안 되는 성질 LIVENESS,I6: 안 나옴
+mut9_author_closes_finding 작성자가 차단 지적을 혼자 닫음 상태      378  전이      1411  반례: I9
+    기대 성질 I9: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut10_same_provider_dual 같은 프로바이더 리뷰 2회로 승인 수 채움 상태      378  전이      1375  반례: I10
+    기대 성질 I10: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+1라운드 변이 검출: 10 / 10
+재기동 시 라운드 초기화                                상태     5970  전이     23941  반례: I1
+    기대 성질 I1: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut1_no_head_check head 비교 제거                상태      894  전이      3543  반례: I2
+    기대 성질 I2: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut2_reject_counts_round 반려를 라운드로 셈          상태     1086  전이      3663  반례: I3
+    기대 성질 I3: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut3_auto_rereview_uncounted 자동 재리뷰를 라운드에서 뺌 상태     2214  전이      9188  반례: I1
+    기대 성질 I1: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut4_partial_approve partial에서 승인 허용         상태     1890  전이      7788  반례: I5
+    기대 성질 I5: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut5_post_cap_auto_exit 3라운드 뒤 자동 전이 허용      상태     2106  전이      8904  반례: I4
+    기대 성질 I4: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut6_agent_human_slot 리뷰어 제출로 사람 자리를 채움      상태     1890  전이      8150  반례: I6
+    기대 성질 I6: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut7_breaker_auto_close 입력 회복 시 차단기 자동 닫힘    상태     2514  전이      9444  반례: I7
+    기대 성질 I7: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut8_stale_tier_elig head 변경 시 단계·자격 미재계산    상태     1899  전이      8205  반례: I8
+    기대 성질 I8: 나옴
+    나오면 안 되는 성질 LIVENESS,I6: 안 나옴
+mut9_author_closes_finding 작성자가 차단 지적을 혼자 닫음 상태     1806  전이      7137  반례: I9
+    기대 성질 I9: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut10_same_provider_dual 같은 프로바이더 리뷰 2회로 승인 수 채움 상태     2058  전이      8364  반례: I10
+    기대 성질 I10: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+2라운드 변이 검출: 10 / 10
+재기동 시 라운드 초기화                                상태    18786  전이     78941  반례: I1
+    기대 성질 I1: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut1_no_head_check head 비교 제거                상태     2862  전이     11659  반례: I2
+    기대 성질 I2: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut2_reject_counts_round 반려를 라운드로 셈          상태     3342  전이     11683  반례: I3
+    기대 성질 I3: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut3_auto_rereview_uncounted 자동 재리뷰를 라운드에서 뺌 상태     6654  전이     28853  반례: I1
+    기대 성질 I1: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut4_partial_approve partial에서 승인 허용         상태     4890  전이     20647  반례: I5
+    기대 성질 I5: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut5_post_cap_auto_exit 3라운드 뒤 자동 전이 허용      상태     5214  전이     23023  반례: I4
+    기대 성질 I4: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut6_agent_human_slot 리뷰어 제출로 사람 자리를 채움      상태     4890  전이     21643  반례: I6
+    기대 성질 I6: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut7_breaker_auto_close 입력 회복 시 차단기 자동 닫힘    상태     6514  전이     24999  반례: I7
+    기대 성질 I7: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut8_stale_tier_elig head 변경 시 단계·자격 미재계산    상태     4911  전이     21772  반례: I8
+    기대 성질 I8: 나옴
+    나오면 안 되는 성질 LIVENESS,I6: 안 나옴
+mut9_author_closes_finding 작성자가 차단 지적을 혼자 닫음 상태     4326  전이     17566  반례: I9
+    기대 성질 I9: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+mut10_same_provider_dual 같은 프로바이더 리뷰 2회로 승인 수 채움 상태     5286  전이     22147  반례: I10
+    기대 성질 I10: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+3라운드 변이 검출: 10 / 10
+== 병렬 리뷰: 구독·중첩 한도·시도별 증거 ==
+afdesk/6 변이: 계정·대체 순서·라운드 구별 실패 3 / 3
+슬롯별 탐색: 지정 대체=false                          상태      480  전이      2652  반례 0
+슬롯별 탐색: 지정 대체=true                           상태     2400  전이     14474  반례 0
+두 슬롯 집계: 기대 None, 관측 {}
+두 슬롯 집계: 기대 Some("R6"), 관측 {"R6"}
+두 슬롯 집계: 기대 Some("R5"), 관측 {"R5"}
+두 슬롯 집계: 기대 Some("R7"), 관측 {"R7"}
+두 슬롯 집계: 기대 Some("R7"), 관측 {"R7"}
+두 슬롯 집계: 기대 Some("R7"), 관측 {"R7"}
+두 슬롯 집계: 기대 Some("R8"), 관측 {"R8"}
+두 슬롯 집계: 기대 Some("R2"), 관측 {"R2"}
+R1                                           상태     2340  전이     14288  반례: R1
+R2                                           상태     2390  전이     14460  반례: R2
+R2                                           상태     2380  전이     14392  반례: R2
+R3                                           상태     2400  전이     14474  반례: R3
+R4                                           상태      480  전이      2906  반례: R4
+R9                                           상태     2400  전이     14579  반례: R9
+R10                                          상태     2400  전이     14508  반례: R10
+R10                                          상태     2400  전이     14579  반례: R10
+R11                                          상태     2400  전이     14474  반례: R11
+슬롯 변이 검출: 9 / 9
+
+== 모델 2: Q6 확인 — 현재 TS 공장 자동 재리뷰 전이 (rereview.ts / owned.ts / failures.ts, CI green 전제; recover/recheck/restart 제외) ==
+q6_ts_current_default (maxFix=2, autoReReview 상한 밖) 상태       14  전이        17  반례: I1
+    위반: I1 [Q6 TS] 사람 결정 없이 열린 리뷰가 3번을 넘었다(rereview.ts autoReReview가 상한 밖에서 새 리뷰를 염)
+       1. ts:ensureReviewer head=0 리뷰 #1 시작(attempts=0, auto=0)
+       2. ts:reviewer request_changes(head=0) → handleFailure revise round 1 (att=0 < allowed=2)
+       3. ts:builder 수정 커밋 푸시(head=1) → verifying 복귀
+       4. ts:ensureReviewer head=1 리뷰 #2 시작(attempts=1, auto=0)
+       5. ts:reviewer request_changes(head=1) → handleFailure revise round 2 (att=1 < allowed=2)
+       6. ts:builder 수정 커밋 푸시(head=2) → verifying 복귀
+       7. ts:ensureReviewer head=2 리뷰 #3 시작(attempts=2, auto=0)
+       8. ts:reviewer request_changes(head=2) → handleFailure failItem(stage=failed, att=2, allowed=2)
+       9. env:owned.ts 충돌 리베이스/후속 푸시로 새 head=3 도착(CI green)
+      10. ts:owned.ts settleStopped → autoReReview=now → resumeReview(autoHead=3, att=2 유지, auto=1/3)
+      11. ts:ensureReviewer head=3 리뷰 #4 시작(attempts=2, auto=1)
+      12. 검사:I1 위반
+    기대 성질 I1: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+q6_ts_current_maxfix0 (maxFix=0, autoReReview 상한 밖) 상태       15  전이        20  반례: I1
+    기대 성질 I1: 나옴
+    나오면 안 되는 성질 LIVENESS: 안 나옴
+q6_fix_counted (Q6(가): 자동 재리뷰도 3라운드 상한에 포함)  상태       12  전이        14  반례 0
+q6_fix_counted_maxfix0 (Q6(가): maxFix=0에서도 상한 포함) 상태       13  전이        17  반례 0
+
+== 모델 3: M18 로컬 리뷰어 실행 시도 예산 분리 (불변식 E1~E12, 변이 8개) ==
+m18_design (3라운드, 리뷰어별 2회, 총 12회 상한)         상태   523287  전이   1099772  반례 0
+M18 도달 가능성 확인: 9 / 9
+m18_mut1_unlimited_retry 실행 시도 상한 제거         상태   559559  전이   1423852  반례: E2, E8
+    기대 성질 E2: 나옴
+    나오면 안 되는 성질 E12: 안 나옴
+m18_mut2_failure_opens_round 실패를 새 라운드로 집계   상태   468679  전이   1091348  반례: E1, E4
+    기대 성질 E1,E4: 나옴
+    나오면 안 되는 성질 E12: 안 나옴
+m18_mut3_persist_after_spawn 실행 전 예약 영속 누락   상태      207  전이       644  반례: E3, 순환(C)
+    기대 성질 E3: 나옴
+    나오면 안 되는 성질 E12: 안 나옴
+m18_mut4_reset_budget_on_scope 대상 변경 시 예산 초기화 상태   134049  전이    463830  반례: E3, E7
+    기대 성질 E7: 나옴
+    나오면 안 되는 성질 E12: 안 나옴
+m18_mut5_reuse_stale_approval 낡은 승인 재사용      상태   478273  전이    988352  반례: E12, E5, E7
+    기대 성질 E5,E7: 나옴
+    나오면 안 되는 성질 E1,E2,E3,E4,E6,E8,E9: 안 나옴
+m18_mut6_drop_peer_changes 상대 실패 시 수정 요청 유실  상태   523287  전이   1099772  반례: E6
+    기대 성질 E6: 나옴
+    나오면 안 되는 성질 E12: 안 나옴
+m18_mut7_exhausted_receipt 한도 소진 리뷰어 결과 생성   상태   523287  전이   1214396  반례: E8
+    기대 성질 E8: 나옴
+    나오면 안 되는 성질 E12: 안 나옴
+m18_mut8_infra_conv_hold 인프라 소진의 수렴 보류 오분류   상태   422219  전이   1200840  반례: E12, E8, E9
+    기대 성질 E8,E9: 나옴
+    나오면 안 되는 성질 E1,E2,E3,E4,E5,E6,E7: 안 나옴
+M18 변이 검출: 8 / 8
+결과: 기대대로
