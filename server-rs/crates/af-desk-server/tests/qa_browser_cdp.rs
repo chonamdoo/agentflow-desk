@@ -331,8 +331,8 @@ async fn startup_sweeps_profiles_and_shutdown_closes_live_sessions() {
         .await
         .json_at(StatusCode::NOT_IMPLEMENTED);
     assert_eq!(ios["error"]["code"], "capability_unavailable");
-    assert_eq!(ios["error"]["capability"], "qa.ios_simulator_input");
-    assert_eq!(ios["error"]["reason"], "not_built");
+    assert_eq!(ios["error"]["capability"], "qa.ios_simulator_advanced");
+    assert_eq!(ios["error"]["reason"], "unsupported_platform");
     fixture.shutdown().await;
     assert!(!profile.exists());
     assert!(!directory.exists());

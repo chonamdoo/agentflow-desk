@@ -244,6 +244,11 @@ pub(super) const ROWS: &[Row] = &[
         state: qa_ios_simulator_input,
     },
     Row {
+        capability: Capability::QaIosSimulatorAdvanced,
+        routes: &[],
+        state: |_| State::Unavailable(Reason::UnsupportedPlatform),
+    },
+    Row {
         capability: Capability::OncallRepro,
         routes: &[route(Verb::Any, "/api/oncall/**")],
         state: oncall_repro,

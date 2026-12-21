@@ -34,12 +34,21 @@ describe("capability contract", () => {
       items: {
         "github.pr_merge": { state: "unavailable", reason: "not_built" },
         "bots.computer_control": { state: "available" },
+        "qa.ios_simulator_input": { state: "available" },
+        "qa.ios_simulator_advanced": { state: "unavailable", reason: "unsupported_platform" },
       },
     };
     const parsed = Snapshot.parse(JSON.parse(JSON.stringify({ ...baseSnapshot, capabilities })));
     expect(parsed.capabilities).toEqual(capabilities);
     expect(capabilityState(parsed.capabilities, "bots.computer_control")).toEqual({
       state: "available",
+    });
+    expect(capabilityState(parsed.capabilities, "qa.ios_simulator_input")).toEqual({
+      state: "available",
+    });
+    expect(capabilityState(parsed.capabilities, "qa.ios_simulator_advanced")).toEqual({
+      state: "unavailable",
+      reason: "unsupported_platform",
     });
     expect(capabilityState(parsed.capabilities, "github.pr_merge")).toEqual({
       state: "unavailable",
@@ -75,6 +84,7 @@ describe("capability contract", () => {
       "providers.anthropic_messages",
       "providers.openai_responses",
       "providers.google_generate_content",
+      "qa.ios_simulator_advanced",
     ] as const) {
       expect(capabilityState(known, id)).toEqual(closed);
       expect(capabilityState(undefined, id)).toEqual(closed);

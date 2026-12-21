@@ -69,6 +69,7 @@ define_capability_ids!(
     QaHeadlessBrowser => "qa.headless_browser",
     QaMobileTooling => "qa.mobile_tooling",
     QaIosSimulatorInput => "qa.ios_simulator_input",
+    QaIosSimulatorAdvanced => "qa.ios_simulator_advanced",
     OncallRepro => "oncall.repro",
     AfGcRun => "af.gc_run",
     AfIncidentPublish => "af.incident_publish",

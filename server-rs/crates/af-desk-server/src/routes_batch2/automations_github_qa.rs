@@ -504,6 +504,7 @@ fn write_qa_artifact_atomic_durable(
 
 pub(crate) struct QaContext<'a> {
     pub manager: &'a Arc<QaBrowserManager>,
+    pub raw_query: Option<&'a str>,
     pub body: &'a [u8],
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
@@ -514,7 +515,7 @@ pub(crate) async fn handle_local_qa(
     path: &str,
     ctx: QaContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let reply = qa_routes::handle(method, path, ctx.manager, ctx.body).await?;
+    let reply = qa_routes::handle(method, path, ctx.raw_query, ctx.manager, ctx.body).await?;
     Some(match reply {
         Ok(qa_routes::Reply::Json(status, payload)) => {
             json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)

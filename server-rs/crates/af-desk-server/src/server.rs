@@ -4092,6 +4092,7 @@ async fn dispatch_authenticated(
             &decoded_path,
             QaContext {
                 manager,
+                raw_query: parts.uri.query(),
                 body: &body_bytes,
                 csp_host: csp_host_ref,
                 skip_csp,
