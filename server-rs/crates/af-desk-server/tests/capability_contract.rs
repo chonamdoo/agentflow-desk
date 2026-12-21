@@ -99,7 +99,10 @@ const EXPECTED_IDS: &[&str] = &[
     "personal_assist.action",
     "personal_assist.reply_style",
     "providers.multi_account_login",
+    "skills.sync",
 ];
+
+const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
     "workbench.browser",
@@ -521,6 +524,14 @@ fn assert_rejected(status: StatusCode, body: &Value, capability: &str, reason: &
     );
 }
 
+fn build_feature_snapshot(id: &str) -> Value {
+    match id {
+        "skills.sync" if cfg!(feature = "skills-sync") => json!({ "state": "available" }),
+        "skills.sync" => json!({ "state": "unavailable", "reason": "disabled" }),
+        other => panic!("no build feature snapshot for {other}"),
+    }
+}
+
 fn concrete_path(pattern: &str) -> String {
     pattern
         .split('/')
@@ -677,6 +688,11 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
     for row in rows() {
         let id = row.capability.id();
         let item = &items[id];
+        if BUILD_FEATURE_IDS.contains(&id) {
+            assert_eq!(*item, build_feature_snapshot(id), "{id}");
+            assert!(row.routes.is_empty(), "{id}");
+            continue;
+        }
         if RUNTIME_PROBED_IDS.contains(&id) && item["state"] == "available" {
             continue;
         }
@@ -986,5 +1002,48 @@ async fn t8_direct_api_runtime_capabilities_are_always_disabled() {
             )
             .all(|row| row.routes.is_empty())
     );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn t9_skills_sync_is_snapshot_only_and_follows_the_build_feature() {
+    assert_eq!(Capability::SkillsSync.id(), "skills.sync");
+    let row = rows()
+        .find(|row| row.capability.id() == "skills.sync")
+        .expect("skills.sync row");
+    assert!(row.routes.is_empty());
+
+    let h = Harness::start("t9").await;
+    let items = h.snapshot_items().await;
+    assert_eq!(items["skills.sync"], build_feature_snapshot("skills.sync"));
+    let af_before = af_call_lines(&h.data_dir);
+    let (status, body) = request(h.port(), Some(TOKEN), "GET", "/api/skills/sync/status").await;
+    if cfg!(feature = "skills-sync") {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], false, "{body}");
+        assert_eq!(body["state"], "disabled", "{body}");
+    } else {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "feature_disabled", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
+            "{body}"
+        );
+    }
+    assert!(body["error"].get("capability").is_none(), "{body}");
+    assert!(body["error"].get("reason").is_none(), "{body}");
+    assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
+    assert_eq!(af_call_lines(&h.data_dir), af_before);
+    assert!(!h.data_dir.join("skills-cache").exists());
+
+    for token in [None, Some("wrong-token-0123456789abcdef0123456789")] {
+        let (status, body) = request(h.port(), token, "GET", "/api/skills/sync/status").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(body["error"].get("capability").is_none(), "{body}");
+        assert!(body["error"].get("reason").is_none(), "{body}");
+        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
+    }
     h.shutdown().await;
 }

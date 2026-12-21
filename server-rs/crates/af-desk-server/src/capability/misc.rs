@@ -326,6 +326,14 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[],
         state: providers_multi_account_login_state,
     },
+    Row {
+        capability: Capability::SkillsSync,
+        routes: &[],
+        #[cfg(feature = "skills-sync")]
+        state: available,
+        #[cfg(not(feature = "skills-sync"))]
+        state: disabled,
+    },
 ];
 
 fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
