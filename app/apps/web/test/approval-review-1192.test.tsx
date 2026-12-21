@@ -19,16 +19,13 @@ import {
   shouldDeferSuggestionsForDraft,
 } from "@/components/inbox/approval-review-detail";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
-import {
-  SessionToolApprovalsList,
-  sessionToolApprovalsKey,
-  toApprovalRequestItem,
-} from "@/components/thread/session-tool-approvals";
+import { SessionToolApprovalsList } from "@/components/thread/session-tool-approvals";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import * as apiMod from "@/lib/api";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
+import { sessionToolApprovalsKey, toApprovalRequestItem } from "@/lib/tool-approvals";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";

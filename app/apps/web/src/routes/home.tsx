@@ -27,11 +27,6 @@ import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project
 import { RequestExample, RequestHeading, type RequestKind } from "@/components/request-example";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
-import {
-  fetchPendingToolApprovals,
-  pendingToolApprovalsKey,
-  sessionToolApprovalToInboxItem,
-} from "@/components/thread/session-tool-approvals";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -54,6 +49,11 @@ import {
 } from "@/lib/new-session-starters";
 import { useSnapshot } from "@/lib/queries";
 import { homePalette } from "@/lib/shell-metrics";
+import {
+  fetchPendingToolApprovals,
+  pendingToolApprovalsKey,
+  sessionToolApprovalToInboxItem,
+} from "@/lib/tool-approvals";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useUiStore } from "@/stores/ui";
