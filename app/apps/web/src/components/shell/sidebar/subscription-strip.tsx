@@ -4,14 +4,14 @@ import type {
   RateLimitWindow,
 } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { ChevronRight, X } from "lucide-react";
+import { ChevronRight, RefreshCw, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { Meter } from "@/components/ui/card";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { useRateLimits } from "@/components/usage/api";
+import { useRateLimits, useRefreshHostRateLimits } from "@/components/usage/api";
 import {
   currentLimit,
   isFiveHourWindow,
@@ -19,7 +19,13 @@ import {
   quotaPeriod,
   remainingLimit,
 } from "@/components/usage/format";
-import { type Account, type Service, summaryServices } from "@/components/usage/summary-services";
+import {
+  type Account,
+  accountStatusKey,
+  refreshableHostServices,
+  type Service,
+  summaryServices,
+} from "@/components/usage/summary-services";
 import {
   effectiveAccountDisplayName,
   normalizeAccountFailoverProvider,
@@ -70,19 +76,6 @@ function groupSubscriptions(
     else service.accounts.push(row);
   }
   return [...services.values()];
-}
-
-function statusKey(account: Account) {
-  if (account.signedOut) return "subscriptions.login";
-  switch (account.entry?.state) {
-    case "unmetered":
-      return "subscriptions.unmetered";
-    case "expired":
-    case "stale":
-      return "subscriptions.stale";
-    default:
-      return "subscriptions.unknown";
-  }
 }
 
 function summary(current: Account, warnPercent: number) {
@@ -174,9 +167,16 @@ function ServiceButton({
 }) {
   const { t, lang } = useI18n();
   const [open, setOpen] = useState(false);
+  const refresh = useRefreshHostRateLimits();
   const first = services[0];
   const current = first?.accounts[0];
   if (!first || !current) return null;
+  const refreshableHosts = refreshableHostServices(services);
+  const canRefreshHost = refreshableHosts.length > 0;
+  const refreshHostLabel = refreshableHosts
+    .map((service) => service.displayName ?? PROVIDER_NAMES[service.provider] ?? service.provider)
+    .join(", ");
+  const multiService = services.length > 1;
   const count = services.reduce((sum, g) => sum + g.accounts.length, 0);
   const title = bundle
     ? t("subscriptions.strip")
@@ -186,7 +186,7 @@ function ServiceButton({
   const { primary, left, warn } = summary(current, warnPercent);
   const detail =
     left === null
-      ? t(statusKey(current))
+      ? t(accountStatusKey(current))
       : [primary && quotaPeriod(primary, lang), t("subscriptions.remaining", { pct: left })]
           .filter(Boolean)
           .join(" ");
@@ -203,7 +203,7 @@ function ServiceButton({
               ? t("subscriptions.login")
               : pct === null
                 ? a
-                  ? t(statusKey(a))
+                  ? t(accountStatusKey(a))
                   : t("subscriptions.unknown")
                 : t("subscriptions.remaining", { pct }))
           );
@@ -213,7 +213,13 @@ function ServiceButton({
       ? `${title} +${services.length}`
       : [title, current.label, detail, t("subscriptions.accounts", { count })].join(" · ");
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next && !refresh.isPending) refresh.reset();
+      }}
+    >
       <PopoverTrigger asChild>
         <Button
           type="button"
@@ -285,7 +291,7 @@ function ServiceButton({
                       <p className="text-fg3">
                         {a.entry?.state === "available" && a.entry.remainingPercent !== null
                           ? t("subscriptions.remaining", { pct: a.entry.remainingPercent })
-                          : t(statusKey(a))}
+                          : t(accountStatusKey(a))}
                       </p>
                     ) : (
                       <div
@@ -342,6 +348,38 @@ function ServiceButton({
           ))}
         </div>
         <div className="grid border-t border-line px-[var(--s2u)] py-[var(--s1u)]">
+          {canRefreshHost && (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                className="justify-between pointer-coarse:min-h-[var(--sz-control-lg)]"
+                disabled={refresh.isPending}
+                onClick={() => {
+                  if (!refresh.isPending) refresh.mutate();
+                }}
+              >
+                <span>
+                  {refresh.isPending
+                    ? multiService
+                      ? t("subscriptions.refreshingHost", { host: refreshHostLabel })
+                      : t("subscriptions.refreshing")
+                    : multiService
+                      ? t("subscriptions.refreshHost", { host: refreshHostLabel })
+                      : t("subscriptions.refresh")}
+                </span>
+                <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />
+              </Button>
+              {refresh.isError && (
+                <p
+                  role="alert"
+                  className="px-[var(--s3u)] py-[var(--s1u)] text-xs text-[var(--failed)]"
+                >
+                  {t("subscriptions.refreshFailed")}
+                </p>
+              )}
+            </>
+          )}
           <Button
             variant="ghost"
             asChild
@@ -443,7 +481,10 @@ export function SubscriptionStrip({
   const fallback = useProviderAccountsList({ enabled: !!limits.data && !limits.data.summary });
   const { t } = useI18n();
   if (!limits.data?.summary && fallback.data?.isBOff) return null;
-  if (limits.isError || (!limits.data?.summary && fallback.isError)) {
+  if (
+    (!limits.data && limits.isError) ||
+    (!limits.data?.summary && !fallback.data && fallback.isError)
+  ) {
     return (
       <Link className="text-xs text-fg3" to="/reports">
         {t("subscriptions.failed")}

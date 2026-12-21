@@ -1,17 +1,23 @@
 import { Link, useLocation } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
+import { Button } from "@/components/ui/button";
 import { Meter } from "@/components/ui/card";
-import { useRateLimits } from "@/components/usage/api";
+import { useRateLimits, useRefreshHostRateLimits } from "@/components/usage/api";
 import {
   isFiveHourWindow,
   PROVIDER_NAMES,
   quotaPeriod,
   remainingLimit,
 } from "@/components/usage/format";
-import { type Account, summaryServices } from "@/components/usage/summary-services";
+import {
+  type Account,
+  accountStatusKey,
+  refreshableHostServices,
+  summaryServices,
+} from "@/components/usage/summary-services";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 
@@ -57,13 +63,18 @@ function Disclosure({
 function AccountLimits({ account, warnPercent }: { account: Account; warnPercent: number }) {
   const { t, lang } = useI18n();
   const entry = account.entry;
-  if (entry?.state === "unmetered") return <p>{t("subscriptions.unmetered")}</p>;
-  if (entry?.unavailableReason === "auth_failed") return <p>{t("subscriptions.login")}</p>;
   const periods = account.windows
     .filter((w) => w.windowId.trim() && quotaPeriod(w, lang).trim())
     .sort((a, b) => Number(isFiveHourWindow(b.windowId)) - Number(isFiveHourWindow(a.windowId)));
-  if (!periods.length || (entry?.validity && entry.validity !== "fresh"))
-    return <p>{t("settings.usage.unavailable")}</p>;
+  if (!periods.length) {
+    return (
+      <p>
+        {entry?.state === "available" && entry.remainingPercent !== null
+          ? t("subscriptions.remaining", { pct: entry.remainingPercent })
+          : t(accountStatusKey(account))}
+      </p>
+    );
+  }
   return periods.map((w) => {
     const period = quotaPeriod(w, lang);
     const pct = remainingLimit(w);
@@ -114,9 +125,12 @@ function SubscriptionUsage() {
     undefined,
   );
   const now = useNow();
-  const { data, isError, isPending } = useRateLimits();
-  if (isError) return <p role="alert">{t("subscriptions.failed")}</p>;
-  if (isPending) return <p role="status">{t("settings.usage.loading")}</p>;
+  const { data, isError } = useRateLimits();
+  const refresh = useRefreshHostRateLimits();
+  if (!data) {
+    if (isError) return <p role="alert">{t("subscriptions.failed")}</p>;
+    return <p role="status">{t("settings.usage.loading")}</p>;
+  }
   const services = summaryServices(
     data,
     session?.accountId,
@@ -125,45 +139,76 @@ function SubscriptionUsage() {
     "periods",
   );
   if (!services.length) return <p>{t("settings.usage.unavailable")}</p>;
+  const refreshableHosts = refreshableHostServices(services);
+  const refreshHostLabel = refreshableHosts
+    .map((service) => service.displayName ?? PROVIDER_NAMES[service.provider] ?? service.provider)
+    .join(", ");
   const current = services.find(
     (s) => s.provider === session?.provider && s.accounts.some((a) => a.active),
   );
-  return services.map((service) => {
-    const { provider, displayName, accounts } = service;
-    const active = current === service;
-    return (
-      <Disclosure
-        key={provider}
-        initial={active || (!current && service === services[0])}
-        label={
-          <>
-            <ProviderMark provider={provider} />
-            <span>{displayName ?? PROVIDER_NAMES[provider] ?? provider}</span>
-            <span>{t("settings.usage.accounts", { count: accounts.length })}</span>
-          </>
-        }
-      >
-        {accounts.map((a, index) => (
+  return (
+    <>
+      {refreshableHosts.length > 0 && (
+        <div className="space-y-[var(--s1u)]">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={refresh.isPending}
+            onClick={() => {
+              if (!refresh.isPending) refresh.mutate();
+            }}
+          >
+            <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />
+            {refresh.isPending
+              ? t("subscriptions.refreshingHost", { host: refreshHostLabel })
+              : t("subscriptions.refreshHost", { host: refreshHostLabel })}
+          </Button>
+          {refresh.isError && (
+            <p role="alert" className="text-xs text-[var(--failed)]">
+              {t("subscriptions.refreshFailed")}
+            </p>
+          )}
+        </div>
+      )}
+      {services.map((service) => {
+        const { provider, displayName, accounts } = service;
+        const active = current === service;
+        return (
           <Disclosure
-            key={a.id}
-            initial={index === 0}
+            key={provider}
+            initial={active || (!current && service === services[0])}
             label={
               <>
-                <span>{a.label}</span>
-                {active && a.active && (
-                  <span className="text-xs text-fg3">{t("settings.usage.current")}</span>
-                )}
+                <ProviderMark provider={provider} />
+                <span>{displayName ?? PROVIDER_NAMES[provider] ?? provider}</span>
+                <span>{t("settings.usage.accounts", { count: accounts.length })}</span>
               </>
             }
           >
-            <div className="space-y-[var(--s3u)] pb-[var(--s3u)] text-ui text-fg3 [overflow-wrap:anywhere]">
-              <AccountLimits account={a} warnPercent={data.warnPercent} />
-            </div>
+            {accounts.map((a, index) => (
+              <Disclosure
+                key={a.id}
+                initial={index === 0}
+                label={
+                  <>
+                    <span>{a.label}</span>
+                    {active && a.active && (
+                      <span className="text-xs text-fg3">{t("settings.usage.current")}</span>
+                    )}
+                  </>
+                }
+              >
+                <div className="space-y-[var(--s3u)] pb-[var(--s3u)] text-ui text-fg3 [overflow-wrap:anywhere]">
+                  <AccountLimits account={a} warnPercent={data.warnPercent} />
+                </div>
+              </Disclosure>
+            ))}
           </Disclosure>
-        ))}
-      </Disclosure>
-    );
-  });
+        );
+      })}
+    </>
+  );
 }
 
 export function UsageSettings() {

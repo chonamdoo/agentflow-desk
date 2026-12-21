@@ -660,6 +660,7 @@ async fn manual_agy_setup_reuses_host_windows_without_another_cli_call() {
             .expect("host");
         assert_eq!(host["source"], "host");
         assert_eq!(host["remainingPercent"], 0);
+        assert_eq!(host["manualRefreshAllowed"], true);
         for id in ["isolated-a", "isolated-b"] {
             let row = entries
                 .iter()
@@ -668,6 +669,8 @@ async fn manual_agy_setup_reuses_host_windows_without_another_cli_call() {
             assert_eq!(row["source"], "account");
             assert_eq!(row["state"], "unknown");
             assert!(row["remainingPercent"].is_null());
+            assert_eq!(row["unavailableReason"], "manual_only");
+            assert_eq!(row["manualRefreshAllowed"], false);
         }
         let rows = limits["windows"].as_array().expect("windows");
         assert_eq!(rows.len(), 2, "{limits}");
@@ -764,6 +767,10 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
     for dir in [&data, &lock, &bin, &home] {
         fs::create_dir_all(dir).expect("mkdir");
     }
+    let agy_host_dir = home.join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(&agy_host_dir).expect("mkdir agy host");
+    fs::write(agy_host_dir.join("installation_id"), "host-agy-install")
+        .expect("write agy installation_id");
     let agy_calls = root.join("agy-usage-calls");
     write_fake_bin(
         &bin,
@@ -778,13 +785,18 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
     let agy_reply = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         "name":"g","buckets":[{"id":"weekly","remaining_percent":62}]
     }]}}});
+    let agy_logged_out_reply = json!({
+        "status": "UNAUTHENTICATED",
+        "error": { "message": "Not logged in. Run agy acp --login" }
+    });
     write_fake_bin(
         &bin,
         "agy",
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.5.31'; exit 0; fi\nif [ \"$*\" = 'usage --json' ]; then echo hit >> '{}'; printf '%s\\n' '{}'; exit 0; fi\nexit 1\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.5.31'; exit 0; fi\nif [ \"$*\" = 'usage --json' ]; then echo hit >> '{}'; if [ -f \"$HOME/.gemini/antigravity-cli/installation_id\" ]; then printf '%s\\n' '{}'; exit 0; fi; printf '%s\\n' '{}'; exit 1; fi\nexit 1\n",
             agy_calls.display(),
-            agy_reply
+            agy_reply,
+            agy_logged_out_reply
         ),
     );
     let server = af_desk_server::server::spawn_server_isolated(
@@ -814,13 +826,20 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
     assert_eq!(st_limits, StatusCode::OK);
     let entries = limits["summary"]["entries"].as_array().expect("entries");
     assert_eq!(entries.len(), 3, "{entries:?}");
-    for id in ["default:claude", "default:codex", "default:agy"] {
+    for (id, expected_reason, expected_manual_refresh) in [
+        ("default:claude", Value::Null, false),
+        ("default:codex", Value::Null, false),
+        ("default:agy", json!("manual_only"), true),
+    ] {
         let row = entries
             .iter()
             .find(|e| e["accountId"] == id)
             .unwrap_or_else(|| panic!("missing {id}: {entries:?}"));
         assert_eq!(row["source"], "host");
         assert_eq!(row["state"], "unknown");
+        assert_eq!(row["validity"], "unavailable");
+        assert_eq!(row["unavailableReason"], expected_reason);
+        assert_eq!(row["manualRefreshAllowed"], expected_manual_refresh);
     }
     assert!(!agy_calls.exists());
 
@@ -859,26 +878,29 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
     let (_, after_db) = http_req(port, Method::GET, "/api/usage/limits", None).await;
     let db_entries = after_db["summary"]["entries"].as_array().expect("entries");
     assert_eq!(db_entries.len(), 3, "{db_entries:?}");
-    assert!(
-        db_entries
-            .iter()
-            .any(|e| e["accountId"] == "acc-claude-team" && e["source"] == "account")
-    );
+    let claude_team = db_entries
+        .iter()
+        .find(|e| e["accountId"] == "acc-claude-team" && e["source"] == "account")
+        .expect("acc-claude-team");
+    assert!(claude_team["unavailableReason"].is_null());
+    assert_eq!(claude_team["manualRefreshAllowed"], false);
     assert!(
         db_entries
             .iter()
             .all(|e| e["accountId"] != "default:claude")
     );
-    assert!(
-        db_entries
-            .iter()
-            .any(|e| e["accountId"] == "default:codex" && e["source"] == "host")
-    );
-    assert!(
-        db_entries
-            .iter()
-            .any(|e| e["accountId"] == "default:agy" && e["source"] == "host")
-    );
+    let codex_host = db_entries
+        .iter()
+        .find(|e| e["accountId"] == "default:codex" && e["source"] == "host")
+        .expect("default:codex");
+    assert!(codex_host["unavailableReason"].is_null());
+    assert_eq!(codex_host["manualRefreshAllowed"], false);
+    let agy_host = db_entries
+        .iter()
+        .find(|e| e["accountId"] == "default:agy" && e["source"] == "host")
+        .expect("default:agy");
+    assert_eq!(agy_host["unavailableReason"], "manual_only");
+    assert_eq!(agy_host["manualRefreshAllowed"], true);
 
     let (st_disable_acc, _) = http_req(
         port,
@@ -923,6 +945,7 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
     .await;
     assert_eq!(st_manual, StatusCode::OK);
     assert_eq!(manual_resp["id"], "default:agy");
+    assert_eq!(manual_resp["ok"], true);
     assert!(!agy_calls.exists());
 
     let (st_refresh, _) = http_req(port, Method::GET, "/api/setup/status?refresh=1", None).await;
@@ -936,8 +959,383 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
         .expect("default:agy");
     assert_eq!(agy_entry["source"], "host");
     assert_eq!(agy_entry["state"], "available");
+    assert_eq!(agy_entry["validity"], "fresh");
     assert_eq!(agy_entry["remainingPercent"], 62);
+    assert!(agy_entry["unavailableReason"].is_null());
+    assert_eq!(agy_entry["manualRefreshAllowed"], true);
     assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+
+    fs::remove_file(agy_host_dir.join("installation_id")).expect("remove agy installation_id");
+    let (st_signed_out_probe, signed_out_probe) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/default:agy/probe?refresh=manual",
+        None,
+    )
+    .await;
+    assert_eq!(st_signed_out_probe, StatusCode::OK);
+    assert_eq!(signed_out_probe["id"], "default:agy");
+    assert_eq!(signed_out_probe["ok"], false);
+    let (_, after_sign_out) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+    let signed_out_agy = after_sign_out["summary"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|e| e["accountId"] == "default:agy")
+        .expect("default:agy");
+    assert_eq!(signed_out_agy["manualRefreshAllowed"], false);
+    assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+
+    server.shutdown().await;
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_host_agy_usage_summary_reports_manual_only_and_narrows_after_manual_refresh() {
+    let root = unique_temp_dir("cold-host-agy-manual-only");
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let lock_after_restart = root.join("lock-restart");
+    let bin = root.join("bin");
+    let home = root.join("home");
+    for dir in [&data, &lock, &lock_after_restart, &bin, &home] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let agy_calls = root.join("agy-usage-calls");
+    write_fake_bin(
+        &bin,
+        "claude",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.353 (Claude Code)'; exit 0; fi\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"host@example.com\"}'; exit 0; fi\nexit 0\n",
+    );
+    write_fake_bin(
+        &bin,
+        "codex",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.118.0'; exit 0; fi\nif [ \"$1\" = login ] && [ \"$2\" = status ]; then echo 'Logged in using ChatGPT'; exit 0; fi\nexit 0\n",
+    );
+    let agy_reply = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
+        "name":"g","buckets":[
+          {"id":"5h","remaining_percent":64},
+          {"id":"weekly","remaining_percent":63}
+        ]
+    }]}}});
+    write_fake_bin(
+        &bin,
+        "agy",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.6.1'; exit 0; fi\nif [ \"$*\" = 'usage --json' ]; then echo hit >> '{}'; printf '%s\\n' '{}'; exit 0; fi\nexit 1\n",
+            agy_calls.display(),
+            agy_reply
+        ),
+    );
+    let env = SetupProbeEnv::for_isolated_path(bin.clone(), home.clone(), Duration::from_secs(2))
+        .with_class_b_off(false);
+
+    let server = af_desk_server::server::spawn_server_isolated(
+        test_config(data.clone(), lock),
+        home.clone(),
+        bin.clone(),
+    )
+    .await
+    .expect("isolated server");
+    server.set_test_setup_probe_env(Some(env.clone()), None);
+    let port = server.port();
+
+    let (st_setup, setup_body) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st_setup, StatusCode::OK);
+    assert_eq!(find_check(&setup_body, "agy")["installed"], true);
+    assert_eq!(
+        http_req(port, Method::GET, "/api/snapshot", None).await.0,
+        StatusCode::OK
+    );
+    assert!(!agy_calls.exists());
+
+    let (st_cold, cold_limits) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st_cold, StatusCode::OK);
+    assert_eq!(cold_limits["windows"], json!([]));
+    let cold_entries = cold_limits["summary"]["entries"]
+        .as_array()
+        .expect("entries");
+    for (id, provider, expected_reason, expected_manual_refresh) in [
+        ("default:agy", "agy", json!("manual_only"), true),
+        ("default:claude", "claude", Value::Null, false),
+        ("default:codex", "codex", Value::Null, false),
+    ] {
+        let row = cold_entries
+            .iter()
+            .find(|e| e["accountId"] == id)
+            .unwrap_or_else(|| panic!("missing {id}: {cold_entries:?}"));
+        assert_eq!(row["provider"], provider);
+        assert_eq!(row["source"], "host");
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["validity"], "unavailable");
+        assert_eq!(row["unavailableReason"], expected_reason);
+        assert_eq!(row["manualRefreshAllowed"], expected_manual_refresh);
+    }
+    assert!(!agy_calls.exists());
+
+    let (st_refresh, refreshed_setup) =
+        http_req(port, Method::GET, "/api/setup/status?refresh=1", None).await;
+    assert_eq!(st_refresh, StatusCode::OK);
+    assert_eq!(find_check(&refreshed_setup, "agy")["loggedIn"], true);
+
+    let (st_after, after_limits) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st_after, StatusCode::OK);
+    let agy_after = after_limits["summary"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|e| e["accountId"] == "default:agy")
+        .expect("default:agy");
+    assert_eq!(agy_after["provider"], "agy");
+    assert_eq!(agy_after["source"], "host");
+    assert_eq!(agy_after["state"], "available");
+    assert_eq!(agy_after["validity"], "fresh");
+    assert_eq!(agy_after["remainingPercent"], 63);
+    assert!(agy_after["unavailableReason"].is_null());
+    assert_eq!(agy_after["manualRefreshAllowed"], true);
+    assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+
+    let (st_repeat, _) = http_req(port, Method::GET, "/api/setup/status?refresh=1", None).await;
+    assert_eq!(st_repeat, StatusCode::OK);
+    assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+
+    server.set_test_setup_probe_env(Some(env.clone()), Some(Duration::ZERO));
+    let (st_expired_setup, _) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st_expired_setup, StatusCode::OK);
+    let (st_expired_limits, expired_limits) =
+        http_req(port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st_expired_limits, StatusCode::OK);
+    assert_eq!(expired_limits["windows"], json!([]));
+    let expired_entries = expired_limits["summary"]["entries"]
+        .as_array()
+        .expect("entries");
+    for (id, expected_reason, expected_manual_refresh) in [
+        ("default:agy", json!("manual_only"), true),
+        ("default:claude", Value::Null, false),
+        ("default:codex", Value::Null, false),
+    ] {
+        let row = expired_entries
+            .iter()
+            .find(|e| e["accountId"] == id)
+            .unwrap_or_else(|| panic!("missing {id} after expiry: {expired_entries:?}"));
+        assert_eq!(row["source"], "host");
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["validity"], "unavailable");
+        assert_eq!(row["unavailableReason"], expected_reason);
+        assert_eq!(row["manualRefreshAllowed"], expected_manual_refresh);
+    }
+    assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+
+    let probes_path = data.join("provider-account-probes.json");
+    fs::write(
+        &probes_path,
+        serde_json::to_string(&json!({
+            "legacy:agy": {
+                "authState": "needs_login",
+                "lastCheckedAt": "2026-12-21T00:00:00Z"
+            }
+        }))
+        .expect("serialize signed-out probe"),
+    )
+    .expect("write signed-out probe");
+    let (st_signed_out, signed_out_limits) =
+        http_req(port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st_signed_out, StatusCode::OK);
+    let signed_out_entries = signed_out_limits["summary"]["entries"]
+        .as_array()
+        .expect("entries");
+    let agy_signed_out = signed_out_entries
+        .iter()
+        .find(|e| e["accountId"] == "default:agy")
+        .expect("default:agy signed out");
+    assert_eq!(agy_signed_out["state"], "unknown");
+    assert_eq!(agy_signed_out["unavailableReason"], "auth_failed");
+    assert_eq!(agy_signed_out["manualRefreshAllowed"], false);
+    let claude_signed_out_side = signed_out_entries
+        .iter()
+        .find(|e| e["accountId"] == "default:claude")
+        .expect("default:claude");
+    assert!(claude_signed_out_side["unavailableReason"].is_null());
+    assert_eq!(claude_signed_out_side["manualRefreshAllowed"], false);
+    assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+    fs::remove_file(&probes_path).expect("remove signed-out probe");
+
+    server.shutdown().await;
+
+    let restarted = af_desk_server::server::spawn_server_isolated(
+        test_config(data.clone(), lock_after_restart),
+        home,
+        bin,
+    )
+    .await
+    .expect("restarted isolated server");
+    restarted.set_test_setup_probe_env(Some(env), None);
+    let restart_port = restarted.port();
+
+    let (st_restart_setup, _) =
+        http_req(restart_port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st_restart_setup, StatusCode::OK);
+    assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+
+    let (st_restart_limits, restart_limits) =
+        http_req(restart_port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st_restart_limits, StatusCode::OK);
+    let restart_entries = restart_limits["summary"]["entries"]
+        .as_array()
+        .expect("entries");
+    for (id, provider, expected_reason, expected_manual_refresh) in [
+        ("default:agy", "agy", json!("manual_only"), true),
+        ("default:claude", "claude", Value::Null, false),
+        ("default:codex", "codex", Value::Null, false),
+    ] {
+        let row = restart_entries
+            .iter()
+            .find(|e| e["accountId"] == id)
+            .unwrap_or_else(|| panic!("missing {id} after restart: {restart_entries:?}"));
+        assert_eq!(row["provider"], provider);
+        assert_eq!(row["source"], "host");
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["validity"], "unavailable");
+        assert_eq!(row["unavailableReason"], expected_reason);
+        assert_eq!(row["manualRefreshAllowed"], expected_manual_refresh);
+    }
+    assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+
+    restarted.shutdown().await;
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manual_legacy_agy_probe_conforms_to_client_provider_account_dto() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyProbeAccountDto {
+        id: String,
+        provider_kind: String,
+        label: String,
+        auth_mode: String,
+        profile_isolation: String,
+        #[serde(default)]
+        profile_dir: Option<String>,
+        #[serde(default)]
+        vault_secret_ref: Option<String>,
+        #[serde(default)]
+        endpoint_url: Option<String>,
+        enabled: bool,
+        priority: u32,
+        #[serde(default)]
+        default_model: Option<String>,
+        #[serde(default)]
+        default_effort: Option<String>,
+        created_at: String,
+        updated_at: String,
+        #[serde(default)]
+        archived_at: Option<String>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyProbeStatusDto {
+        account_id: String,
+        #[serde(default)]
+        isolation_status: Option<String>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyProbeResponseDto {
+        account: LegacyProbeAccountDto,
+        status: LegacyProbeStatusDto,
+    }
+
+    let root = unique_temp_dir("manual-legacy-agy-probe-dto");
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let bin = root.join("bin");
+    let home = root.join("home");
+    for dir in [&data, &lock, &bin, &home] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    write_fake_bin(
+        &bin,
+        "agy",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.6.1'; exit 0; fi\nexit 1\n",
+    );
+
+    let server = af_desk_server::server::spawn_server_isolated(
+        test_config(data.clone(), lock),
+        home.clone(),
+        bin.clone(),
+    )
+    .await
+    .expect("isolated server");
+    let env =
+        SetupProbeEnv::for_isolated_path(bin, home, Duration::from_secs(2)).with_class_b_off(false);
+    server.set_test_setup_probe_env(Some(env), None);
+    let port = server.port();
+
+    let (st_auto_reject, auto_err) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/default:agy/probe",
+        None,
+    )
+    .await;
+    assert_eq!(st_auto_reject, StatusCode::BAD_REQUEST);
+    assert_eq!(auto_err["error"]["code"], "manual_refresh_required");
+
+    for alias in ["default:agy", "legacy:agy"] {
+        let path = format!("/api/provider-accounts/{alias}/probe?refresh=manual");
+        let (st_manual, manual_resp) = http_req(
+            port,
+            Method::POST,
+            &path,
+            Some(json!({ "refresh": "manual" })),
+        )
+        .await;
+        assert_eq!(st_manual, StatusCode::OK, "{manual_resp:?}");
+        assert_eq!(manual_resp["id"], alias);
+
+        let decoded: LegacyProbeResponseDto =
+            serde_json::from_value(manual_resp.clone()).unwrap_or_else(|err| {
+                panic!("legacy probe response failed client DTO decode for {alias}: {err}; body={manual_resp}")
+            });
+        assert_eq!(decoded.account.id, alias);
+        assert_eq!(decoded.account.provider_kind, "agy");
+        assert_eq!(decoded.account.label, "Antigravity Default");
+        assert_eq!(decoded.account.auth_mode, "subscription_cli");
+        assert_eq!(decoded.account.profile_isolation, "host_default");
+        assert!(decoded.account.profile_dir.is_none());
+        assert!(decoded.account.vault_secret_ref.is_none());
+        assert!(decoded.account.endpoint_url.is_none());
+        assert!(decoded.account.enabled);
+        assert_eq!(decoded.account.priority, 0);
+        assert!(decoded.account.default_model.is_none());
+        assert!(decoded.account.default_effort.is_none());
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&decoded.account.created_at).is_ok(),
+            "createdAt must be RFC3339: {}",
+            decoded.account.created_at
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&decoded.account.updated_at).is_ok(),
+            "updatedAt must be RFC3339: {}",
+            decoded.account.updated_at
+        );
+        assert!(decoded.account.archived_at.is_none());
+        assert_eq!(decoded.status.account_id, alias);
+        assert_eq!(
+            decoded.status.isolation_status.as_deref(),
+            Some("host_shared")
+        );
+    }
+
+    let (st_list, list_resp) = http_req(port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    assert_eq!(list_resp["accounts"], json!([]));
+    assert!(!data.join("profiles").exists());
 
     server.shutdown().await;
     fs::remove_dir_all(root).expect("cleanup");
@@ -1004,4 +1402,198 @@ async fn setup_recovery_binds_opt_in_refusal_and_retry_to_the_installation() {
     assert_eq!(final_status["setupRecoveryScope"], scope);
     server.shutdown().await;
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_agy_usage_summary_resolves_freshest_probe_across_aliases_and_restart() {
+    let root = unique_temp_dir("host-agy-alias-freshness");
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let lock_after_restart = root.join("lock-restart");
+    let bin = root.join("bin");
+    let home = root.join("home");
+    for dir in [&data, &lock, &lock_after_restart, &bin, &home] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let agy_calls = root.join("agy-usage-calls");
+    write_fake_bin(
+        &bin,
+        "claude",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.353 (Claude Code)'; exit 0; fi\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"host@example.com\"}'; exit 0; fi\nexit 0\n",
+    );
+    write_fake_bin(
+        &bin,
+        "agy",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.6.1'; exit 0; fi\nif [ \"$*\" = 'usage --json' ]; then echo hit >> '{}'; exit 0; fi\nexit 1\n",
+            agy_calls.display()
+        ),
+    );
+    let env = SetupProbeEnv::for_isolated_path(bin.clone(), home.clone(), Duration::from_secs(2))
+        .with_class_b_off(false);
+
+    let server = af_desk_server::server::spawn_server_isolated(
+        test_config(data.clone(), lock),
+        home.clone(),
+        bin.clone(),
+    )
+    .await
+    .expect("isolated server");
+    server.set_test_setup_probe_env(Some(env.clone()), None);
+    let port = server.port();
+
+    let (st_setup, _) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st_setup, StatusCode::OK);
+    assert!(!agy_calls.exists());
+
+    let probes_path = data.join("provider-account-probes.json");
+    let find_entry = |body: &Value, id: &str| {
+        body["summary"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|e| e["accountId"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {id}: {body}"))
+    };
+
+    for (probes_json, expected_reason, expected_manual_refresh) in [
+        (
+            json!({
+                "legacy:agy": {
+                    "authState": "needs_login",
+                    "lastCheckedAt": "2026-12-21T00:00:00Z"
+                },
+                "default:agy": {
+                    "authState": "ready",
+                    "lastCheckedAt": "2026-12-21T01:00:00Z"
+                },
+                "acc-other-agy": {
+                    "authState": "needs_login",
+                    "lastCheckedAt": "2026-12-21T05:00:00Z"
+                }
+            }),
+            "manual_only",
+            true,
+        ),
+        (
+            json!({
+                "default:agy": {
+                    "authState": "ready",
+                    "lastCheckedAt": "2026-12-21T00:00:00Z"
+                },
+                "legacy:agy": {
+                    "authState": "needs_login",
+                    "lastCheckedAt": "2026-12-21T01:00:00Z"
+                }
+            }),
+            "auth_failed",
+            false,
+        ),
+        (
+            json!({
+                "default:agy": {
+                    "authState": "ready",
+                    "lastCheckedAt": "2026-12-21T02:00:00Z"
+                },
+                "legacy:agy": {
+                    "authState": "needs_login",
+                    "lastCheckedAt": "2026-12-21T11:00:00+09:00"
+                }
+            }),
+            "manual_only",
+            true,
+        ),
+        (
+            json!({
+                "legacy:agy": {
+                    "authState": "ready",
+                    "lastCheckedAt": "2026-12-21T00:00:00Z"
+                },
+                "default:agy": {
+                    "authState": "ready",
+                    "lastCheckedAt": "2026-12-21T03:00:00Z",
+                    "loginExpiresAt": "2020-01-01T00:00:00Z"
+                }
+            }),
+            "auth_failed",
+            false,
+        ),
+        (
+            json!({
+                "default:agy": {
+                    "authState": "ready",
+                    "lastCheckedAt": "2026-12-21T04:00:00Z"
+                },
+                "legacy:agy": {
+                    "authState": "needs_login",
+                    "lastCheckedAt": "not-a-timestamp"
+                }
+            }),
+            "auth_failed",
+            false,
+        ),
+    ] {
+        fs::write(
+            &probes_path,
+            serde_json::to_string(&probes_json).expect("serialize probes"),
+        )
+        .expect("write probes");
+        let (st, limits) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let agy = find_entry(&limits, "default:agy");
+        assert_eq!(agy["state"], "unknown");
+        assert_eq!(agy["unavailableReason"], expected_reason);
+        assert_eq!(agy["manualRefreshAllowed"], expected_manual_refresh);
+        let claude = find_entry(&limits, "default:claude");
+        assert!(claude["unavailableReason"].is_null());
+        assert_eq!(claude["manualRefreshAllowed"], false);
+    }
+
+    fs::write(
+        &probes_path,
+        serde_json::to_string(&json!({
+            "legacy:agy": {
+                "authState": "needs_login",
+                "lastCheckedAt": "2026-12-21T00:00:00Z"
+            },
+            "default:agy": {
+                "authState": "ready",
+                "lastCheckedAt": "2026-12-21T01:00:00Z"
+            }
+        }))
+        .expect("serialize restart probes"),
+    )
+    .expect("write restart probes");
+
+    server.shutdown().await;
+
+    let restarted = af_desk_server::server::spawn_server_isolated(
+        test_config(data.clone(), lock_after_restart),
+        home,
+        bin,
+    )
+    .await
+    .expect("restarted isolated server");
+    restarted.set_test_setup_probe_env(Some(env), None);
+    let restart_port = restarted.port();
+
+    let (st_restart_setup, _) =
+        http_req(restart_port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st_restart_setup, StatusCode::OK);
+    let (st_restart_limits, restart_limits) =
+        http_req(restart_port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st_restart_limits, StatusCode::OK);
+    let agy_after_restart = find_entry(&restart_limits, "default:agy");
+    assert_eq!(agy_after_restart["state"], "unknown");
+    assert_eq!(agy_after_restart["unavailableReason"], "manual_only");
+    assert_eq!(agy_after_restart["manualRefreshAllowed"], true);
+    let claude_after_restart = find_entry(&restart_limits, "default:claude");
+    assert!(claude_after_restart["unavailableReason"].is_null());
+    assert_eq!(claude_after_restart["manualRefreshAllowed"], false);
+    assert!(!agy_calls.exists());
+
+    restarted.shutdown().await;
+    fs::remove_dir_all(root).expect("cleanup");
 }
