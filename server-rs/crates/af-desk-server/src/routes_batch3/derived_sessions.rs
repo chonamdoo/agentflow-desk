@@ -8,6 +8,7 @@ use std::sync::Arc;
 use af_desk_db::DbError;
 use af_desk_db::derived_sessions::CheckpointRecord;
 use af_desk_db::models::{SessionRecord, TurnRecord};
+use af_desk_db::worktree_claims::{CreatedWorktree, is_registered_fingerprint};
 use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{DeskDb, is_provider_disabled, read_disabled_providers};
@@ -37,6 +38,7 @@ use crate::routes_batch3::{Batch3Context, validate_and_normalize_session_create_
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{SpawnTurnParams, is_everyday_session_record};
 use crate::workspace_isolation::sibling_workspace_root;
+use crate::worktree_identity::{PathBinding, WorktreeIdentity, WorktreeProbe};
 
 const CHECKPOINT_ROOT: &str = "refs/codeden/checkpoints";
 const TITLE_MAX: usize = 200;
@@ -897,13 +899,6 @@ fn resolve_derived_requested_autonomy_on_db(
     source_eff.as_str().to_string()
 }
 
-async fn cleanup_derived_worktree_and_branch(repo_top: &Path, wt_path: &Path, branch: &str) {
-    let wt_s = wt_path.to_string_lossy().into_owned();
-    let _ = run_isolated_git(repo_top, &["worktree", "remove", "--force", &wt_s]).await;
-    let _ = fs::remove_dir_all(wt_path);
-    let _ = run_isolated_git(repo_top, &["branch", "-D", branch]).await;
-}
-
 fn map_derived_db_err(err: DbError, ctx: &Batch3Context<'_>) -> RouteErr {
     if matches!(
         err,
@@ -1290,46 +1285,106 @@ async fn run_handoff_or_review(
     let cp_commit = latest_cp.as_ref().map(|c| c.commit.clone());
     let lease_sid = source.id.clone();
 
-    let (created_wt, had_live_changes) = run_with_workspace_write_lease(
-        ctx,
-        &repo_top,
-        "worktree_setup_failed",
-        move |leased_top| async move {
-            let wt_s = wt_task.to_string_lossy().into_owned();
-            let add = run_isolated_git(
-                &leased_top,
-                &["worktree", "add", "-b", &br_task, &wt_s, &ref_task],
-            )
-            .await
-            .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?;
-            if !add.status.success() {
-                let _ = fs::remove_dir_all(&wt_task);
-                return Err((
-                    StatusCode::CONFLICT,
-                    "worktree_setup_failed",
-                    String::from_utf8_lossy(&add.stderr).trim().to_string(),
-                ));
-            }
-            let mut restored_changes = false;
-            if let Some(ref commit) = cp_commit {
-                match restore_commit_into_workdir(&wt_task, &lease_sid, commit, &[]).await {
-                    Ok((restored_paths, deleted_paths)) => {
-                        restored_changes = !restored_paths.is_empty() || !deleted_paths.is_empty();
+    let (created_wt, created_identity, created_fingerprint, had_live_changes) =
+        run_with_workspace_write_lease(
+            ctx,
+            &repo_top,
+            "worktree_setup_failed",
+            move |leased_top| async move {
+                match fs::symlink_metadata(&wt_task) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "worktree_setup_failed",
+                            "Derived worktree destination already exists".to_string(),
+                        ));
                     }
-                    Err(m) => {
-                        cleanup_derived_worktree_and_branch(&leased_top, &wt_task, &br_task).await;
-                        return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
+                    Err(err) => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "worktree_setup_failed",
+                            format!("Cannot inspect derived worktree destination: {err}"),
+                        ));
                     }
                 }
-            }
-            Ok((wt_task, restored_changes))
-        },
-    )
-    .await
-    .map_err(|r| RouteErr::Raw(Box::new(r)))?
-    .map_err(|(s, c, m)| RouteErr::json(s, c, m))?;
+                let wt_s = wt_task.to_string_lossy().into_owned();
+                let add = run_isolated_git(
+                    &leased_top,
+                    &["worktree", "add", "-b", &br_task, &wt_s, &ref_task],
+                )
+                .await
+                .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?;
+                if !add.status.success() {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "worktree_setup_failed",
+                        String::from_utf8_lossy(&add.stderr).trim().to_string(),
+                    ));
+                }
+                let identity = match WorktreeIdentity::capture(&wt_task) {
+                    WorktreeProbe::Present(identity) => identity,
+                    WorktreeProbe::Missing => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "worktree_setup_failed",
+                            "Created worktree could not be found after creation".to_string(),
+                        ));
+                    }
+                    WorktreeProbe::Inaccessible(reason) => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "worktree_setup_failed",
+                            format!("Created worktree could not be verified: {reason}"),
+                        ));
+                    }
+                };
+                let fingerprint = identity
+                    .fingerprint()
+                    .filter(|fp| is_registered_fingerprint(fp))
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::CONFLICT,
+                            "worktree_setup_failed",
+                            "Created worktree registration fingerprint could not be verified"
+                                .to_string(),
+                        )
+                    })?;
+                let mut restored_changes = false;
+                if let Some(ref commit) = cp_commit {
+                    match restore_commit_into_workdir(&wt_task, &lease_sid, commit, &[]).await {
+                        Ok((restored_paths, deleted_paths)) => {
+                            restored_changes =
+                                !restored_paths.is_empty() || !deleted_paths.is_empty();
+                        }
+                        Err(m) => {
+                            return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
+                        }
+                    }
+                }
+                Ok((
+                    identity.path().to_path_buf(),
+                    identity,
+                    fingerprint,
+                    restored_changes,
+                ))
+            },
+        )
+        .await
+        .map_err(|r| RouteErr::Raw(Box::new(r)))?
+        .map_err(|(s, c, m)| RouteErr::json(s, c, m))?;
 
     let wt_str = created_wt.to_string_lossy().into_owned();
+    let created_proof = source
+        .project_id
+        .as_deref()
+        .filter(|pid| !pid.trim().is_empty())
+        .map(|pid| CreatedWorktree {
+            session_id: new_session_id.clone(),
+            project_id: pid.to_string(),
+            path: wt_str.clone(),
+            fingerprint: created_fingerprint.clone(),
+        });
     let autonomy = prechecked_autonomy;
 
     let source_provider_name = SupportedProvider::from_id(&source.provider)
@@ -1506,12 +1561,31 @@ async fn run_handoff_or_review(
         if let Some(ref synced_branch) = source_branch_for_sync {
             db.sync_session_branch(&source_id_for_cap, synced_branch)?;
         }
-        let (created, _) = db.create_derived_session(
-            &create_input,
-            Some(&new_branch_for_db),
-            Some(&base_branch_for_db),
-            derived_initiator,
-        )?;
+        let (created, _) = if let Some(ref proof) = created_proof {
+            if created_identity.binding() != PathBinding::Same
+                || created_identity.fingerprint().as_deref() != Some(proof.fingerprint.as_str())
+            {
+                return Err(DbError::Conflict {
+                    code: "worktree_identity_mismatch",
+                    message: "Created worktree identity changed before session registration"
+                        .to_string(),
+                });
+            }
+            db.create_derived_session_with_worktree(
+                &create_input,
+                Some(&new_branch_for_db),
+                Some(&base_branch_for_db),
+                derived_initiator,
+                proof,
+            )?
+        } else {
+            db.create_derived_session(
+                &create_input,
+                Some(&new_branch_for_db),
+                Some(&base_branch_for_db),
+                derived_initiator,
+            )?
+        };
         let turn_info = db.append_session_turn_message(
             &created.id,
             "messages",
@@ -1530,7 +1604,6 @@ async fn run_handoff_or_review(
     let (created, turn_info, recorded_provenance) = match commit_result {
         Ok(res) => res,
         Err(err) => {
-            cleanup_derived_worktree_and_branch(&repo_top, &created_wt, &new_branch).await;
             return Err(map_derived_db_err(err, ctx));
         }
     };

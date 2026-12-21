@@ -530,7 +530,8 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
     )
     .await;
     assert_eq!(arch_dirty_st, StatusCode::OK);
-    assert_eq!(arch_dirty["worktree"]["status"], "kept_changes");
+    assert_eq!(arch_dirty["worktree"]["status"], "skipped_external");
+    assert_eq!(arch_dirty["worktree"]["reason"], "unknown_origin");
     assert!(arch_dirty["session"]["worktreeRemovedAt"].is_null());
     assert!(wt_dirty.join("untracked.txt").exists());
 
@@ -620,9 +621,10 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
     )
     .await;
     assert_eq!(arch_clean_st, StatusCode::OK);
-    assert_eq!(arch_clean["worktree"]["status"], "removed");
-    assert!(arch_clean["session"]["worktreeRemovedAt"].is_string());
-    assert!(!wt_clean.exists());
+    assert_eq!(arch_clean["worktree"]["status"], "skipped_external");
+    assert_eq!(arch_clean["worktree"]["reason"], "unknown_origin");
+    assert!(arch_clean["session"]["worktreeRemovedAt"].is_null());
+    assert!(wt_clean.exists());
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);

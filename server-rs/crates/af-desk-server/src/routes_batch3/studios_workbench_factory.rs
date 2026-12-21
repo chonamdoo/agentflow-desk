@@ -2645,17 +2645,70 @@ mod workbench_subpath_tests {
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
         let base = std::env::temp_dir().join(format!("af-wt-commit-{}", new_uuid()));
+        let repo = base.join("repo");
         let worktree = base.join("wt");
-        fs::create_dir_all(&worktree).expect("mkdir worktree");
-        let wt_str = worktree.display().to_string();
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        let run_git = |args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        run_git(&["init"]);
+        fs::write(repo.join("README.md"), "hi\n").expect("readme");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        run_git(&[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().expect("wt utf8"),
+            "HEAD",
+        ]);
+        let (project, _) = db
+            .create_project(&serde_json::json!({
+                "name": "wt-commit",
+                "path": repo.display().to_string()
+            }))
+            .expect("create project");
+        let canon = fs::canonicalize(&worktree).expect("canon");
+        let meta = fs::symlink_metadata(&canon).expect("meta");
+        let fp = af_desk_db::worktree_claims::worktree_fingerprint(&canon, &meta).expect("fp");
+        let session_id = new_uuid();
+        let wt_str = canon.display().to_string();
+        let proof = af_desk_db::worktree_claims::CreatedWorktree {
+            session_id: session_id.clone(),
+            project_id: project.id.clone(),
+            path: wt_str.clone(),
+            fingerprint: fp,
+        };
         let (session, _) = db
-            .create_session(
+            .create_derived_session_with_worktree(
                 &serde_json::json!({
+                    "id": session_id,
+                    "projectId": project.id,
+                    "role": "agent",
                     "provider": "claude",
                     "cwd": wt_str,
                     "worktreePath": wt_str
                 }),
+                None,
+                None,
                 af_desk_db::UsageInitiatorKind::Unknown,
+                &proof,
             )
             .expect("create session");
         db.set_session_archived(&session.id, true).expect("archive");
