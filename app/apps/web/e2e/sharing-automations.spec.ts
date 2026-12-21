@@ -109,4 +109,23 @@ test("create an automation in the editor, export it, delete it and import it bac
     await expect(listed.getByRole("switch")).not.toBeChecked();
     await expect(listed).toContainText("Imported");
   });
+
+  await test.step("download the project ZIP and preview the saved automation", async () => {
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export all" }).click();
+    const saved = await download;
+    expect(saved.suggestedFilename()).toMatch(/\.zip$/);
+    await page.getByRole("button", { name: "Import" }).click();
+    const dialog = page.getByTestId("import-dialog");
+    await dialog.getByTestId("import-file-input").setInputFiles({
+      name: saved.suggestedFilename(),
+      mimeType: "application/zip",
+      buffer: readFileSync(await saved.path()),
+    });
+    const row = dialog.getByTestId("import-preview-row").filter({ hasText: name });
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText("Every day at 02:15");
+    await expect(row).toContainText("Read-only");
+    await expect(row.getByRole("checkbox")).toBeEnabled();
+  });
 });
