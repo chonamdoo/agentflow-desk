@@ -603,6 +603,73 @@ fn is_forbidden_failover_probe_tag(tag: &str) -> bool {
         || lower.contains("backup")
 }
 
+#[cfg(feature = "gallery-observe")]
+fn is_forbidden_failover_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.contains("자동 전환")
+        || text.contains("자동전환")
+        || text.contains("백업 후보")
+        || text.contains("백업 계정")
+        || text.contains("대체 후보")
+        || text.contains("대체 계정")
+        || text.contains("전환 후보")
+        || lower.contains("auto-switch")
+        || lower.contains("auto switch")
+        || lower.contains("auto_switch")
+        || lower.contains("failover")
+        || lower.contains("backup candidate")
+        || lower.contains("backup-candidate")
+        || lower.contains("backup account")
+        || lower.contains("backup-account")
+        || lower.contains("backup_account")
+}
+
+#[cfg(feature = "gallery-observe")]
+fn assert_observed_no_failover_controls(
+    surface: &str,
+    nodes: &[gpui::observe::ObservedNode],
+    required_texts: &[&str],
+) -> Result<(), String> {
+    if nodes.is_empty() {
+        return Err(format!("{surface}: gallery-observe captured 0 nodes"));
+    }
+    let mut rendered_texts: Vec<&str> = Vec::new();
+    for node in nodes {
+        if let Some(id) = node.id.as_deref()
+            && is_forbidden_failover_probe_tag(id)
+        {
+            return Err(format!(
+                "{surface}: rendered forbidden failover element id '{id}'"
+            ));
+        }
+        if let Some(text) = node.text.as_ref() {
+            for candidate in [text.text.as_str(), text.shown.as_str()] {
+                if is_forbidden_failover_text(candidate) {
+                    return Err(format!(
+                        "{surface}: rendered forbidden failover text '{candidate}'"
+                    ));
+                }
+            }
+            rendered_texts.push(text.text.as_str());
+        }
+    }
+    if rendered_texts.is_empty() {
+        return Err(format!("{surface}: gallery-observe captured 0 text nodes"));
+    }
+    for required in required_texts {
+        if !rendered_texts
+            .iter()
+            .any(|actual| actual.contains(required))
+        {
+            return Err(format!(
+                "{surface}: gallery-observe missing expected rendered text '{required}' (captured {} text nodes)",
+                rendered_texts.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn measure_rendered_live_settings_pane(
     pane: &gpui::Entity<SettingsPane>,
     window: &mut Window,
@@ -616,6 +683,7 @@ fn measure_rendered_live_settings_pane(
             4
         }
     });
+    let expected_general_cards = 7usize;
 
     let outcome = (|| -> Result<(), String> {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
@@ -651,6 +719,8 @@ fn measure_rendered_live_settings_pane(
                         })
                         .child(measured_content)
                         .into_any_element();
+                    #[cfg(feature = "gallery-observe")]
+                    window.observe_begin();
                     root.prepaint_as_root(
                         point(px(0.0), px(0.0)),
                         size(
@@ -660,6 +730,8 @@ fn measure_rendered_live_settings_pane(
                         window,
                         cx,
                     );
+                    #[cfg(feature = "gallery-observe")]
+                    let observed_nodes = window.observe_take();
                     pane.update(cx, |p, _| {
                         p.layout_probe = None;
                     });
@@ -692,9 +764,9 @@ fn measure_rendered_live_settings_pane(
                             "live settings pane Models expected {expected_models_cards} body cards, got {body_cards_count} at {mode:?}@{width}"
                         ));
                     }
-                    if tab == SettingsTab::General && body_cards_count == 0 {
+                    if tab == SettingsTab::General && body_cards_count != expected_general_cards {
                         return Err(format!(
-                            "live settings pane General missing body cards at {mode:?}@{width}"
+                            "live settings pane General expected {expected_general_cards} body cards, got {body_cards_count} at {mode:?}@{width}"
                         ));
                     }
                     if let Some((bad_tag, _)) = probed
@@ -720,6 +792,28 @@ fn measure_rendered_live_settings_pane(
                                 "live settings pane probe '{tag}' overflow on {tab:?}/{mode:?}@{width}"
                             ));
                         }
+                    }
+                    #[cfg(feature = "gallery-observe")]
+                    {
+                        let required_texts: &[&str] = match tab {
+                            SettingsTab::Models => &[
+                                "환경 및 상세 설정",
+                                "모바일 계정 전환 허용",
+                                "사용자 지정 모델",
+                            ],
+                            SettingsTab::General => &[
+                                "환경 및 상세 설정",
+                                "외관 · 언어",
+                                "후속 제안 · 세션 동작",
+                                "AgentFlow 데이터 폴더",
+                            ],
+                            _ => &["환경 및 상세 설정"],
+                        };
+                        assert_observed_no_failover_controls(
+                            &format!("live settings pane {tab:?}/{mode:?}@{width}"),
+                            &observed_nodes,
+                            required_texts,
+                        )?;
                     }
                 }
             }
@@ -799,6 +893,8 @@ fn measure_rendered_accounts_and_toast(
                 })
                 .child(card)
                 .into_any_element();
+            #[cfg(feature = "gallery-observe")]
+            window.observe_begin();
             root.prepaint_as_root(
                 point(px(0.0), px(0.0)),
                 size(
@@ -808,6 +904,8 @@ fn measure_rendered_accounts_and_toast(
                 window,
                 cx,
             );
+            #[cfg(feature = "gallery-observe")]
+            let observed_nodes = window.observe_take();
             let outer = outer_slot
                 .borrow()
                 .ok_or_else(|| format!("missing provider accounts bounds {mode:?}@{width}"))?;
@@ -866,6 +964,17 @@ fn measure_rendered_accounts_and_toast(
                     probe_map.keys().collect::<Vec<_>>()
                 ));
             }
+            #[cfg(feature = "gallery-observe")]
+            assert_observed_no_failover_controls(
+                &format!("provider accounts {mode:?}@{width}"),
+                &observed_nodes,
+                &[
+                    "프로바이더 및 계정",
+                    "Claude Main",
+                    "Claude Backup",
+                    "Codex Main",
+                ],
+            )?;
         }
 
         let toast_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
@@ -885,6 +994,8 @@ fn measure_rendered_accounts_and_toast(
                 |_, _| {},
             ))
             .into_any_element();
+        #[cfg(feature = "gallery-observe")]
+        window.observe_begin();
         toast_root.prepaint_as_root(
             point(px(0.0), px(0.0)),
             size(
@@ -894,6 +1005,22 @@ fn measure_rendered_accounts_and_toast(
             window,
             cx,
         );
+        #[cfg(feature = "gallery-observe")]
+        {
+            let toast_nodes = window.observe_take();
+            let detected_forbidden = toast_nodes.iter().any(|node| {
+                node.text.as_ref().is_some_and(|text| {
+                    is_forbidden_failover_text(text.text.as_str())
+                        || is_forbidden_failover_text(text.shown.as_str())
+                })
+            });
+            if !detected_forbidden {
+                return Err(format!(
+                    "failover toast negative control {mode:?}: gallery-observe did not capture forbidden '자동 전환' text (nodes={})",
+                    toast_nodes.len()
+                ));
+            }
+        }
         let tb = toast_slot
             .borrow()
             .ok_or_else(|| format!("missing failover toast bounds {mode:?}"))?;
@@ -1410,7 +1537,11 @@ fn verify_account_failover_real_server_e2e(
         if !p.settings.mobile.allow_conversation_account_switch {
             return Err("offline-pane-rollback: mobile switch mutated on failure".to_string());
         }
-        if !p.notice.as_ref().is_some_and(|(_, is_err)| *is_err) {
+        if !p
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, is_err)| *is_err && !msg.trim().is_empty())
+        {
             return Err("offline-pane-rollback: expected error notice on pane".to_string());
         }
         Ok(())
@@ -1422,6 +1553,17 @@ fn verify_account_failover_real_server_e2e(
         cx,
     )?;
     assert_provider_actions_zero("offline-pane-rollback", &pump.counters)?;
+
+    pump.drain("offline-patch-error-pre", cx)?;
+    pane.update(cx, |p, _| {
+        p.notice = None;
+    });
+    pane.read_with(cx, |p, _| {
+        if p.notice.is_some() {
+            return Err("offline-patch-error: failed to clear prior error notice".to_string());
+        }
+        Ok(())
+    })?;
 
     let ok_before_direct_offline = pump.counters.settings_patches_ok;
     let err_before_direct_offline = pump.counters.settings_patches_err;
@@ -1455,8 +1597,12 @@ fn verify_account_failover_real_server_e2e(
                 "offline-patch-error: compaction threshold mutated on failure".to_string(),
             );
         }
-        if !p.notice.as_ref().is_some_and(|(_, is_err)| *is_err) {
-            return Err("offline-patch-error: expected error notice on pane".to_string());
+        if !p
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, is_err)| *is_err && !msg.trim().is_empty())
+        {
+            return Err("offline-patch-error: expected fresh error notice on pane".to_string());
         }
         Ok(())
     })?;
