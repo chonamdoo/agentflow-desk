@@ -34,13 +34,36 @@ data class CatalogTool(val id: String, val title: String, val summary: String, v
 data class InstalledTool(val id: String, val catalogId: String, val title: String, val enabled: Boolean, val tested: Boolean?, val botCount: Int)
 data class ChannelTicket(val provider: String, val expiresAt: String, val used: Boolean)
 
+enum class ChannelPairingKind {
+    TELEGRAM,
+    SLACK,
+    DISCORD,
+    WHATSAPP,
+    MATRIX,
+    WEBHOOK,
+    UNKNOWN,
+}
+
+enum class ChannelPairingStatus {
+    PENDING,
+    CONNECTED,
+    OWNER_CONNECTED,
+}
+
+enum class ChannelPairingScope {
+    BOARD_READ,
+    REQUEST_START,
+    ACTION_APPROVE,
+    RUN_ABORT,
+    OTHER,
+}
+
 data class ChannelPairingItem(
-    val providerLabel: String,
-    val displayLabel: String,
-    val scopeLabels: List<String>,
-    val projectScopeLabel: String,
+    val kind: ChannelPairingKind,
+    val status: ChannelPairingStatus,
+    val scopes: List<ChannelPairingScope> = emptyList(),
+    val allowedProjectCount: Int = 0,
     val expiresAtEpochMs: Long? = null,
-    val isOwner: Boolean = false,
 )
 
 data class ChannelPairingsOverview(

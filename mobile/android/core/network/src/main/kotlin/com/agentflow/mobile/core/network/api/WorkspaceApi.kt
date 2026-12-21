@@ -66,29 +66,22 @@ data class TicketDto(val provider: String, val expiresAt: String, val consumedAt
 
 @Serializable
 data class PendingChannelPairingDto(
-    val id: String = "",
-    val pairingId: String = "",
-    val status: String = "",
-    val provider: String = "",
-    val senderId: String = "",
-    val displayName: String? = null,
-    val requestedScopes: List<String> = emptyList(),
+    val id: String? = null,
+    val pairingId: String? = null,
+    val status: String? = null,
+    val provider: String? = null,
+    val requestedScopes: List<String>? = null,
     val allowedProjects: List<String>? = null,
-    val createdAt: String? = null,
     val expiresAt: String? = null,
 )
 
 @Serializable
 data class PairedChannelDto(
-    val id: String = "",
-    val provider: String = "",
-    val senderId: String = "",
-    val displayName: String? = null,
-    val provenance: String? = null,
-    val scopes: List<String> = emptyList(),
+    val id: String? = null,
+    val provider: String? = null,
+    val scopes: List<String>? = null,
     val allowedProjects: List<String>? = null,
     val isOwner: Boolean = false,
-    val createdAt: String? = null,
     val expiresAt: String? = null,
     val revokedAt: String? = null,
     val status: String? = null,

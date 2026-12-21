@@ -10,6 +10,9 @@ import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.domain.repository.ChannelPairingKind
+import com.agentflow.mobile.domain.repository.ChannelPairingScope
+import com.agentflow.mobile.domain.repository.ChannelPairingStatus
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -86,10 +89,20 @@ class ChannelPairingsRepositoryTest {
                   "provider": "telegram",
                   "senderId": "99887766",
                   "displayName": "운영팀 텔레그램",
+                  "name": "010 1234 5678로 연락",
                   "requestedScopes": ["board:read", "action:approve"],
                   "allowedProjects": ["proj_internal_1"],
                   "createdAt": "2026-06-01T08:00:00Z",
                   "expiresAt": "2026-06-01T08:15:00Z"
+                },
+                {
+                  "id": "pend-2",
+                  "pairingId": "pair_secret_222",
+                  "status": "pending",
+                  "provider": "010 1234 5678로 연락",
+                  "senderId": "77665544",
+                  "displayName": "OTP 123 456",
+                  "requestedScopes": ["evil:scope"]
                 }
               ],
               "pairings": [
@@ -97,13 +110,31 @@ class ChannelPairingsRepositoryTest {
                   "id": "conn-1",
                   "provider": "slack",
                   "senderId": "U04RAWID1",
-                  "displayName": "cds_leaked_token_value",
+                  "displayName": "민수 (운영 채널)",
                   "provenance": "confirm_code",
                   "scopes": ["board:read"],
                   "allowedProjects": null,
                   "isOwner": true,
                   "createdAt": "2026-05-01T08:00:00Z",
                   "expiresAt": null,
+                  "revokedAt": null
+                },
+                {
+                  "id": "conn-2",
+                  "provider": "discord",
+                  "senderId": "33445566",
+                  "displayName": "1234 5678",
+                  "scopes": ["board:read"],
+                  "isOwner": false,
+                  "revokedAt": null
+                },
+                {
+                  "id": "conn-3",
+                  "provider": "unknown_bridge_x",
+                  "senderId": "bridge-99",
+                  "displayName": "cds_leaked_token_value",
+                  "scopes": ["board:read"],
+                  "isOwner": false,
                   "revokedAt": null
                 },
                 {
@@ -143,15 +174,45 @@ class ChannelPairingsRepositoryTest {
 
                 assertTrue("scope $scope failed: ${result.exceptionOrNull()}", result.isSuccess)
                 val overview = result.getOrThrow()
-                assertEquals(1, overview.pending.size)
-                assertEquals("운영팀 텔레그램", overview.pending.single().displayLabel)
-                assertEquals("허용 프로젝트 1개", overview.pending.single().projectScopeLabel)
-                assertEquals(1, overview.connected.size)
-                assertEquals("Slack 연결", overview.connected.single().displayLabel)
-                assertTrue(overview.connected.single().isOwner)
-                assertFalse(overview.toString().contains("pair_secret_111"))
-                assertFalse(overview.toString().contains("cds_leaked_token_value"))
-                assertFalse(overview.toString().contains("해제된 디스코드"))
+                assertEquals(2, overview.pending.size)
+                assertEquals(ChannelPairingKind.TELEGRAM, overview.pending[0].kind)
+                assertEquals(ChannelPairingStatus.PENDING, overview.pending[0].status)
+                assertEquals(
+                    listOf(ChannelPairingScope.BOARD_READ, ChannelPairingScope.ACTION_APPROVE),
+                    overview.pending[0].scopes,
+                )
+                assertEquals(1, overview.pending[0].allowedProjectCount)
+                assertEquals(ChannelPairingKind.UNKNOWN, overview.pending[1].kind)
+                assertEquals(ChannelPairingStatus.PENDING, overview.pending[1].status)
+                assertEquals(listOf(ChannelPairingScope.OTHER), overview.pending[1].scopes)
+
+                assertEquals(3, overview.connected.size)
+                assertEquals(ChannelPairingKind.SLACK, overview.connected[0].kind)
+                assertEquals(ChannelPairingStatus.OWNER_CONNECTED, overview.connected[0].status)
+                assertEquals(ChannelPairingKind.DISCORD, overview.connected[1].kind)
+                assertEquals(ChannelPairingStatus.CONNECTED, overview.connected[1].status)
+                assertEquals(ChannelPairingKind.UNKNOWN, overview.connected[2].kind)
+                assertEquals(ChannelPairingStatus.CONNECTED, overview.connected[2].status)
+
+                val serialized = overview.toString()
+                listOf(
+                    "운영팀 텔레그램",
+                    "민수 (운영 채널)",
+                    "010 1234 5678로 연락",
+                    "OTP 123 456",
+                    "1234 5678",
+                    "unknown_bridge_x",
+                    "pair_secret_111",
+                    "pair_secret_222",
+                    "proj_internal_1",
+                    "99887766",
+                    "U04RAWID1",
+                    "cds_leaked_token_value",
+                    "evil:scope",
+                    "해제된 디스코드",
+                ).forEach { forbidden ->
+                    assertFalse("forbidden leak: $forbidden", serialized.contains(forbidden))
+                }
             }
 
             assertEquals(listOf("GET", "GET"), methods)
@@ -255,7 +316,11 @@ class ChannelPairingsRepositoryTest {
         val server = MockWebServer()
         server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"code":"unauthorized"}}"""))
         server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":{"code":"forbidden"}}"""))
-        server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":{"message":"sql_internal_secret"}}"""))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(500)
+                .setBody("""{"error":{"message":"sql_internal_secret 010 1234 5678로 연락 OTP 123 456"}}"""),
+        )
         server.enqueue(MockResponse().setResponseCode(200).setBody("not-json"))
         server.start()
         try {
@@ -287,7 +352,10 @@ class ChannelPairingsRepositoryTest {
             )
             val res500 = repo500.channelPairings(host500)
             assertTrue(res500.isFailure)
-            assertFalse(res500.exceptionOrNull()?.message.orEmpty().contains("sql_internal_secret"))
+            val err500 = res500.exceptionOrNull()?.message.orEmpty()
+            assertFalse(err500.contains("sql_internal_secret"))
+            assertFalse(err500.contains("010 1234 5678로 연락"))
+            assertFalse(err500.contains("OTP 123 456"))
 
             val hostBadJson = hostFor(baseUrl, id = "host-json", scope = MobileScope.MOBILE_STANDARD.wire, pairedAt = 1004L)
             val repoBadJson = buildRepository(

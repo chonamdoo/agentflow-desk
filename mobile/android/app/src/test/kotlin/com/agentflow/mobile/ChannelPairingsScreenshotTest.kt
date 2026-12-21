@@ -13,9 +13,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -34,6 +37,9 @@ import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.repository.BotFlow
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.ChannelPairingItem
+import com.agentflow.mobile.domain.repository.ChannelPairingKind
+import com.agentflow.mobile.domain.repository.ChannelPairingScope
+import com.agentflow.mobile.domain.repository.ChannelPairingStatus
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.ImageEngine
@@ -118,20 +124,19 @@ class ChannelPairingsScreenshotTest {
     private val fixtureOverview = ChannelPairingsOverview(
         pending = listOf(
             ChannelPairingItem(
-                providerLabel = "Telegram",
-                displayLabel = "운영팀 배포 승인 텔레그램 채널",
-                scopeLabels = listOf("보드 조회", "승인 처리"),
-                projectScopeLabel = "허용 프로젝트 2개",
+                kind = ChannelPairingKind.TELEGRAM,
+                status = ChannelPairingStatus.PENDING,
+                scopes = listOf(ChannelPairingScope.BOARD_READ, ChannelPairingScope.ACTION_APPROVE),
+                allowedProjectCount = 2,
                 expiresAtEpochMs = 1780301700000L,
             ),
         ),
         connected = listOf(
             ChannelPairingItem(
-                providerLabel = "Slack",
-                displayLabel = "민수 (운영 채널)",
-                scopeLabels = listOf("보드 조회", "작업 요청"),
-                projectScopeLabel = "모든 프로젝트",
-                isOwner = true,
+                kind = ChannelPairingKind.SLACK,
+                status = ChannelPairingStatus.OWNER_CONNECTED,
+                scopes = listOf(ChannelPairingScope.BOARD_READ, ChannelPairingScope.REQUEST_START),
+                allowedProjectCount = 0,
             ),
         ),
     )
@@ -285,9 +290,24 @@ class ChannelPairingsScreenshotTest {
         compose.waitForIdle()
         compose.onNodeWithText("채널 페어링").assertExists()
         compose.onNodeWithTag("channel-pairings-mac-notice").assertExists()
-        compose.onNodeWithTag("channel-pairing-pending-0").assertExists()
+        compose.onNodeWithTag("channel-pairing-pending-0", useUnmergedTree = true)
+            .assertExists()
+            .assert(hasAnyDescendant(hasText("Telegram")))
+            .assert(hasAnyDescendant(hasText("허용 프로젝트 2개")))
+            .assert(hasAnyDescendant(hasText("승인 대기")))
+            .assert(hasAnyDescendant(hasText("요청 권한 · 보드 조회 · 승인 처리")))
+        compose.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("channel-pairing-connected-0"))
+        compose.waitForIdle()
+        compose.onNodeWithTag("channel-pairing-connected-0", useUnmergedTree = true)
+            .assertExists()
+            .assert(hasAnyDescendant(hasText("Slack")))
+            .assert(hasAnyDescendant(hasText("모든 프로젝트")))
+            .assert(hasAnyDescendant(hasText("소유자 연결")))
+            .assert(hasAnyDescendant(hasText("허용 권한 · 보드 조회 · 작업 요청")))
         compose.onNode(hasScrollToIndexAction())
             .performScrollToNode(hasTestTag("channel-pairings-device-qr"))
+        compose.waitForIdle()
         compose.onNodeWithTag("channel-pairings-device-qr")
             .assertExists()
             .assertHeightIsAtLeast(48.dp)

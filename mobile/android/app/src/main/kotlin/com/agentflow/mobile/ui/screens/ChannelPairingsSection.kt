@@ -31,32 +31,76 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.repository.ChannelPairingItem
+import com.agentflow.mobile.domain.repository.ChannelPairingKind
+import com.agentflow.mobile.domain.repository.ChannelPairingScope
+import com.agentflow.mobile.domain.repository.ChannelPairingStatus
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.io.IOException
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.serialization.SerializationException
+
+internal enum class ChannelPairingsErrorKind(val messageKo: String) {
+    UNAUTHORIZED("기기 연결이 만료되었습니다. 설정에서 이 기기를 다시 연결하세요."),
+    FORBIDDEN("이 기기에서 채널 페어링 상태를 볼 권한이 없습니다."),
+    HOST_CHANGED("연결된 기기가 바뀌었습니다. 다시 시도하세요."),
+    OFFLINE("연결이 끊겼습니다. 네트워크를 확인하고 다시 시도하세요."),
+    INVALID_RESPONSE("서버 응답을 확인하지 못했습니다. 잠시 뒤 다시 시도하세요."),
+    GENERIC("채널 페어링 상태를 불러오지 못했습니다. 잠시 뒤 다시 시도하세요."),
+}
 
 internal sealed interface ChannelPairingsLoadState {
     data object Loading : ChannelPairingsLoadState
     data class Loaded(val overview: ChannelPairingsOverview) : ChannelPairingsLoadState
-    data class Error(val message: String) : ChannelPairingsLoadState
+    data class Error(val kind: ChannelPairingsErrorKind) : ChannelPairingsLoadState
 }
 
-internal fun channelPairingErrorMessage(error: Throwable?): String {
-    if (error is UnauthorizedSessionException) {
-        return "기기 연결이 만료되었습니다. 설정에서 이 기기를 다시 연결하세요."
-    }
+internal fun classifyChannelPairingError(error: Throwable?): ChannelPairingsErrorKind {
+    if (error is UnauthorizedSessionException) return ChannelPairingsErrorKind.UNAUTHORIZED
+    if (error is IOException) return ChannelPairingsErrorKind.OFFLINE
+    if (error is SerializationException) return ChannelPairingsErrorKind.INVALID_RESPONSE
     val message = error?.message.orEmpty()
     return when {
-        message.contains("권한") -> "이 기기에서 채널 페어링 상태를 볼 권한이 없습니다."
-        message.contains("연결된 기기가 바뀌었습니다") -> "연결된 기기가 바뀌었습니다. 다시 시도하세요."
-        message.contains("연결이 끊겼습니다") -> "연결이 끊겼습니다. 네트워크를 확인하고 다시 시도하세요."
-        message.contains("서버 응답을 확인할 수 없습니다") -> "서버 응답을 확인하지 못했습니다. 잠시 뒤 다시 시도하세요."
-        else -> "채널 페어링 상태를 불러오지 못했습니다. 잠시 뒤 다시 시도하세요."
+        message.contains("권한") -> ChannelPairingsErrorKind.FORBIDDEN
+        message.contains("연결된 기기가 바뀌었습니다") -> ChannelPairingsErrorKind.HOST_CHANGED
+        message.contains("연결이 끊겼습니다") -> ChannelPairingsErrorKind.OFFLINE
+        message.contains("서버 응답을 확인할 수 없습니다") -> ChannelPairingsErrorKind.INVALID_RESPONSE
+        else -> ChannelPairingsErrorKind.GENERIC
     }
 }
+
+internal fun channelPairingErrorMessage(error: Throwable?): String =
+    classifyChannelPairingError(error).messageKo
+
+internal fun channelPairingKindLabel(kind: ChannelPairingKind): String = when (kind) {
+    ChannelPairingKind.TELEGRAM -> "Telegram"
+    ChannelPairingKind.SLACK -> "Slack"
+    ChannelPairingKind.DISCORD -> "Discord"
+    ChannelPairingKind.WHATSAPP -> "WhatsApp"
+    ChannelPairingKind.MATRIX -> "Matrix"
+    ChannelPairingKind.WEBHOOK -> "웹훅"
+    ChannelPairingKind.UNKNOWN -> "외부 채널"
+}
+
+internal fun channelPairingStatusLabel(status: ChannelPairingStatus): String = when (status) {
+    ChannelPairingStatus.PENDING -> "승인 대기"
+    ChannelPairingStatus.CONNECTED -> "연결됨"
+    ChannelPairingStatus.OWNER_CONNECTED -> "소유자 연결"
+}
+
+internal fun channelPairingScopeLabel(scope: ChannelPairingScope): String = when (scope) {
+    ChannelPairingScope.BOARD_READ -> "보드 조회"
+    ChannelPairingScope.REQUEST_START -> "작업 요청"
+    ChannelPairingScope.ACTION_APPROVE -> "승인 처리"
+    ChannelPairingScope.RUN_ABORT -> "실행 중단"
+    ChannelPairingScope.OTHER -> "추가 권한"
+}
+
+internal fun channelPairingProjectScopeLabel(allowedProjectCount: Int): String =
+    if (allowedProjectCount <= 0) "모든 프로젝트" else "허용 프로젝트 ${allowedProjectCount}개"
 
 internal fun formatChannelPairingExpiry(
     epochMs: Long,
@@ -99,7 +143,7 @@ internal fun LazyListScope.channelPairingsItems(
             item(key = "channel-pairings-error") {
                 NoticeBox(
                     title = "채널 페어링 상태를 불러오지 못했습니다",
-                    body = state.message,
+                    body = state.kind.messageKo,
                     tone = NoticeTone.DANGER,
                     modifier = Modifier.testTag("channel-pairings-error"),
                 )
@@ -147,7 +191,6 @@ internal fun LazyListScope.channelPairingsItems(
                     ) { index, item ->
                         ChannelPairingCard(
                             item = item,
-                            pending = true,
                             modifier = Modifier.testTag("channel-pairing-pending-$index"),
                         )
                     }
@@ -171,7 +214,6 @@ internal fun LazyListScope.channelPairingsItems(
                     ) { index, item ->
                         ChannelPairingCard(
                             item = item,
-                            pending = false,
                             modifier = Modifier.testTag("channel-pairing-connected-$index"),
                         )
                     }
@@ -202,15 +244,11 @@ internal fun LazyListScope.channelPairingsItems(
 @Composable
 private fun ChannelPairingCard(
     item: ChannelPairingItem,
-    pending: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val statusText = when {
-        pending -> "승인 대기"
-        item.isOwner -> "소유자 연결"
-        else -> "연결됨"
-    }
+    val pending = item.status == ChannelPairingStatus.PENDING
+    val statusText = channelPairingStatusLabel(item.status)
     val statusTone = if (pending) StatusTone.NEEDS else StatusTone.DONE
     val scopePrefix = if (pending) "요청 권한" else "허용 권한"
     val localActionNote = if (pending) {
@@ -228,14 +266,14 @@ private fun ChannelPairingCard(
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                 ) {
                     Text(
-                        text = item.displayLabel,
+                        text = channelPairingKindLabel(item.kind),
                         style = MaterialTheme.typography.titleMedium,
                         color = tokens.fg,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${item.providerLabel} · ${item.projectScopeLabel}",
+                        text = channelPairingProjectScopeLabel(item.allowedProjectCount),
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.fg3,
                     )
@@ -257,9 +295,9 @@ private fun ChannelPairingCard(
                 }
             }
         }
-        if (item.scopeLabels.isNotEmpty()) {
+        if (item.scopes.isNotEmpty()) {
             Text(
-                text = "$scopePrefix · ${item.scopeLabels.joinToString(" · ")}",
+                text = "$scopePrefix · ${item.scopes.joinToString(" · ", transform = ::channelPairingScopeLabel)}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg2,
             )

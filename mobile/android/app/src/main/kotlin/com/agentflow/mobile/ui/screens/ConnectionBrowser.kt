@@ -237,7 +237,7 @@ internal fun ConnectionBrowser(
         }
         pairingsState = result.fold(
             onSuccess = { ChannelPairingsLoadState.Loaded(it) },
-            onFailure = { ChannelPairingsLoadState.Error(channelPairingErrorMessage(it)) },
+            onFailure = { ChannelPairingsLoadState.Error(classifyChannelPairingError(it)) },
         )
     }
     val entries = remember(accounts, tools, installs) {

@@ -6,10 +6,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -23,9 +28,15 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.network.api.ChannelPairingsResponseDto
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
 import com.agentflow.mobile.domain.repository.BotFlow
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.ChannelPairingItem
+import com.agentflow.mobile.domain.repository.ChannelPairingKind
+import com.agentflow.mobile.domain.repository.ChannelPairingScope
+import com.agentflow.mobile.domain.repository.ChannelPairingStatus
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.ImageEngine
@@ -42,6 +53,7 @@ import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -105,20 +117,19 @@ class ChannelPairingsUiTest {
         val sample = ChannelPairingsOverview(
             pending = listOf(
                 ChannelPairingItem(
-                    providerLabel = "Telegram",
-                    displayLabel = "운영팀 텔레그램",
-                    scopeLabels = listOf("보드 조회", "승인 처리"),
-                    projectScopeLabel = "허용 프로젝트 2개",
+                    kind = ChannelPairingKind.TELEGRAM,
+                    status = ChannelPairingStatus.PENDING,
+                    scopes = listOf(ChannelPairingScope.BOARD_READ, ChannelPairingScope.ACTION_APPROVE),
+                    allowedProjectCount = 2,
                     expiresAtEpochMs = 1780301700000L,
                 ),
             ),
             connected = listOf(
                 ChannelPairingItem(
-                    providerLabel = "Slack",
-                    displayLabel = "민수 (운영 채널)",
-                    scopeLabels = listOf("보드 조회", "작업 요청"),
-                    projectScopeLabel = "모든 프로젝트",
-                    isOwner = true,
+                    kind = ChannelPairingKind.SLACK,
+                    status = ChannelPairingStatus.OWNER_CONNECTED,
+                    scopes = listOf(ChannelPairingScope.BOARD_READ, ChannelPairingScope.REQUEST_START),
+                    allowedProjectCount = 0,
                 ),
             ),
         )
@@ -156,14 +167,18 @@ class ChannelPairingsUiTest {
         compose.onNodeWithTag("channel-pairings-mac-notice").assertExists()
         compose.onNodeWithText("승인과 관리는 Mac에서 진행하세요").assertExists()
         compose.onNodeWithText("승인 대기 · 1").assertExists()
-        compose.onNodeWithText("운영팀 텔레그램").assertExists()
-        compose.onNodeWithText("Telegram · 허용 프로젝트 2개").assertExists()
+        compose.onNodeWithTag("channel-pairing-pending-0", useUnmergedTree = true)
+            .assert(hasAnyDescendant(hasText("Telegram")))
+            .assert(hasAnyDescendant(hasText("허용 프로젝트 2개")))
+            .assert(hasAnyDescendant(hasText("승인 대기")))
 
         compose.onNode(hasScrollToIndexAction())
             .performScrollToNode(hasTestTag("channel-pairing-connected-0"))
         compose.onNodeWithText("연결된 채널 · 1").assertExists()
-        compose.onNodeWithText("민수 (운영 채널)").assertExists()
-        compose.onNodeWithText("소유자 연결").assertExists()
+        compose.onNodeWithTag("channel-pairing-connected-0", useUnmergedTree = true)
+            .assert(hasAnyDescendant(hasText("Slack")))
+            .assert(hasAnyDescendant(hasText("모든 프로젝트")))
+            .assert(hasAnyDescendant(hasText("소유자 연결")))
 
         for (forbiddenAction in listOf("승인하기", "요청 승인", "페어링 요청", "연결 해제하기", "코드 입력")) {
             compose.onNodeWithText(forbiddenAction).assertDoesNotExist()
@@ -176,6 +191,154 @@ class ChannelPairingsUiTest {
             .assertHeightIsAtLeast(48.dp)
             .performClick()
         assertEquals(1, qrClicks)
+        assertEquals(0, fake.editCalls)
+    }
+
+    @Test
+    fun realMappingOmitsUntrustedNamesSensitiveStringsAndMalformedKindsInUi() {
+        val rawPayload = """
+            {
+              "pending": [
+                {
+                  "id": "pend-raw-1",
+                  "pairingId": "pair_raw_secret_1",
+                  "status": "pending",
+                  "provider": "telegram",
+                  "senderId": "8844221100",
+                  "displayName": "010 1234 5678로 연락",
+                  "name": "긴급 연락",
+                  "requestedScopes": ["board:read", "action:approve"],
+                  "allowedProjects": ["proj_secret_1"],
+                  "expiresAt": "2026-06-01T08:15:00Z"
+                },
+                {
+                  "id": "pend-raw-2",
+                  "pairingId": "pair_raw_secret_2",
+                  "status": "pending",
+                  "provider": "010 1234 5678로 연락",
+                  "senderId": "77665544",
+                  "displayName": "OTP 123 456",
+                  "requestedScopes": ["evil:write"]
+                }
+              ],
+              "pairings": [
+                {
+                  "id": "conn-raw-1",
+                  "provider": "slack",
+                  "senderId": "U04OWNER99",
+                  "displayName": "민수 (운영 채널)",
+                  "name": "운영 슬랙",
+                  "scopes": ["board:read"],
+                  "isOwner": true
+                },
+                {
+                  "id": "conn-raw-2",
+                  "provider": "discord",
+                  "senderId": "55667788",
+                  "displayName": "1234 5678",
+                  "scopes": ["board:read"],
+                  "isOwner": false
+                },
+                {
+                  "id": "conn-raw-3",
+                  "provider": "webhook",
+                  "senderId": "wh-raw-3",
+                  "displayName": "운영팀 배포 알림",
+                  "scopes": ["board:read"],
+                  "isOwner": false
+                },
+                {
+                  "id": "conn-raw-4",
+                  "provider": "unknown_bridge_evil",
+                  "senderId": "bridge-raw-4",
+                  "displayName": "cds_secret_token_value",
+                  "scopes": ["board:read", "evil:write"],
+                  "allowedProjects": ["proj_secret_1"],
+                  "isOwner": false
+                },
+                {
+                  "id": "conn-raw-revoked",
+                  "provider": "matrix",
+                  "senderId": "@revoked:matrix.example",
+                  "displayName": "해제된 매트릭스",
+                  "scopes": ["board:read"],
+                  "revokedAt": "2026-05-02T08:00:00Z"
+                }
+              ]
+            }
+        """.trimIndent()
+        val json = NetworkModule.provideJson()
+        val mapped = ChannelPairingsMapper.map(
+            json.decodeFromString(ChannelPairingsResponseDto.serializer(), rawPayload),
+        )
+        val fake = FakeWorkspace { Result.success(mapped) }
+        val vm = viewModelFor(fake)
+
+        val forbiddenUiStrings = listOf(
+            "010 1234 5678로 연락",
+            "010 1234",
+            "긴급 연락",
+            "OTP 123 456",
+            "1234 5678",
+            "민수 (운영 채널)",
+            "민수",
+            "운영 슬랙",
+            "운영팀 배포 알림",
+            "unknown_bridge_evil",
+            "cds_secret_token_value",
+            "evil:write",
+            "proj_secret_1",
+            "8844221100",
+            "pair_raw_secret_1",
+            "해제된 매트릭스",
+        )
+
+        fun assertNoForbiddenTextVisible() {
+            forbiddenUiStrings.forEach { forbidden ->
+                compose.onAllNodesWithText(forbidden, substring = true).assertCountEquals(0)
+            }
+        }
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    ConnectionBrowser(
+                        host = host("mac-1", "Mac Studio"),
+                        workspace = vm,
+                        projects = emptyList(),
+                        bots = emptyList(),
+                        pair = {},
+                        devices = {},
+                        close = {},
+                        modifier = Modifier.fillMaxSize(),
+                        initialTab = "페어링",
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        val expectedCards = listOf(
+            Triple("channel-pairing-pending-0", "Telegram", "승인 대기"),
+            Triple("channel-pairing-pending-1", "외부 채널", "승인 대기"),
+            Triple("channel-pairing-connected-0", "Slack", "소유자 연결"),
+            Triple("channel-pairing-connected-1", "Discord", "연결됨"),
+            Triple("channel-pairing-connected-2", "웹훅", "연결됨"),
+            Triple("channel-pairing-connected-3", "외부 채널", "연결됨"),
+        )
+
+        expectedCards.forEach { (tag, expectedKindLabel, expectedStatusLabel) ->
+            compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag(tag))
+            compose.waitForIdle()
+            compose.onNodeWithTag(tag, useUnmergedTree = true)
+                .assert(hasAnyDescendant(hasText(expectedKindLabel)))
+                .assert(hasAnyDescendant(hasText(expectedStatusLabel)))
+            assertNoForbiddenTextVisible()
+        }
+
+        compose.onNodeWithTag("channel-pairing-connected-3", useUnmergedTree = true)
+            .assert(hasAnyDescendant(hasText("허용 프로젝트 1개")))
+            .assert(hasAnyDescendant(hasText("추가 권한", substring = true)))
         assertEquals(0, fake.editCalls)
     }
 
@@ -215,6 +378,16 @@ class ChannelPairingsUiTest {
             "기기 연결이 만료되었습니다. 설정에서 이 기기를 다시 연결하세요.",
             channelPairingErrorMessage(UnauthorizedSessionException()),
         )
+        listOf(
+            RuntimeException("010 1234 5678로 연락"),
+            IllegalStateException("OTP 123 456"),
+            IOException("1234 5678"),
+        ).forEach { err ->
+            val mapped = channelPairingErrorMessage(err)
+            assertFalse(mapped.contains("010 1234"))
+            assertFalse(mapped.contains("OTP 123 456"))
+            assertFalse(mapped.contains("1234 5678"))
+        }
     }
 
     @Test
@@ -252,11 +425,20 @@ class ChannelPairingsUiTest {
 
         compose.onNodeWithTag("channel-pairings-loading").assertExists()
 
-        compose.runOnIdle { gate.complete(Result.failure(IOException("연결이 끊겼습니다. token=cds_secret_leak"))) }
+        compose.runOnIdle {
+            gate.complete(
+                Result.failure(
+                    IOException("연결이 끊겼습니다. token=cds_secret_leak 010 1234 5678로 연락 OTP 123 456 1234 5678"),
+                ),
+            )
+        }
         compose.waitForIdle()
 
         compose.onNodeWithTag("channel-pairings-error").assertExists()
-        compose.onNodeWithText("cds_secret_leak", substring = true).assertDoesNotExist()
+        compose.onAllNodesWithText("cds_secret_leak", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("010 1234", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("OTP 123 456", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("1234 5678", substring = true).assertCountEquals(0)
         compose.onNodeWithTag("channel-pairings-retry")
             .assertExists()
             .assertHeightIsAtLeast(48.dp)
@@ -309,10 +491,10 @@ class ChannelPairingsUiTest {
                     ChannelPairingsOverview(
                         connected = listOf(
                             ChannelPairingItem(
-                                providerLabel = "Slack",
-                                displayLabel = "Host A 전용 채널",
-                                scopeLabels = listOf("보드 조회"),
-                                projectScopeLabel = "모든 프로젝트",
+                                kind = ChannelPairingKind.SLACK,
+                                status = ChannelPairingStatus.CONNECTED,
+                                scopes = listOf(ChannelPairingScope.BOARD_READ),
+                                allowedProjectCount = 0,
                             ),
                         ),
                     ),
@@ -320,7 +502,7 @@ class ChannelPairingsUiTest {
             )
         }
         compose.waitForIdle()
-        compose.onNodeWithText("Host A 전용 채널").assertDoesNotExist()
+        compose.onNodeWithText("Slack").assertDoesNotExist()
         compose.onNodeWithTag("channel-pairings-loading").assertExists()
 
         compose.runOnIdle {
@@ -329,10 +511,10 @@ class ChannelPairingsUiTest {
                     ChannelPairingsOverview(
                         connected = listOf(
                             ChannelPairingItem(
-                                providerLabel = "Telegram",
-                                displayLabel = "Host B 운영 채널",
-                                scopeLabels = listOf("보드 조회"),
-                                projectScopeLabel = "모든 프로젝트",
+                                kind = ChannelPairingKind.TELEGRAM,
+                                status = ChannelPairingStatus.CONNECTED,
+                                scopes = listOf(ChannelPairingScope.BOARD_READ),
+                                allowedProjectCount = 0,
                             ),
                         ),
                     ),
@@ -341,10 +523,11 @@ class ChannelPairingsUiTest {
         }
         compose.waitForIdle()
 
-        compose.onNodeWithText("Host A 전용 채널").assertDoesNotExist()
+        compose.onNodeWithText("Slack").assertDoesNotExist()
         compose.onNode(hasScrollToIndexAction())
             .performScrollToNode(hasTestTag("channel-pairing-connected-0"))
-        compose.onNodeWithText("Host B 운영 채널").assertExists()
+        compose.onNodeWithTag("channel-pairing-connected-0", useUnmergedTree = true)
+            .assert(hasAnyDescendant(hasText("Telegram")))
         assertEquals(0, fake.editCalls)
     }
 
@@ -383,10 +566,10 @@ class ChannelPairingsUiTest {
                     ChannelPairingsOverview(
                         pending = listOf(
                             ChannelPairingItem(
-                                providerLabel = "Discord",
-                                displayLabel = "취소된 요청 채널",
-                                scopeLabels = listOf("보드 조회"),
-                                projectScopeLabel = "모든 프로젝트",
+                                kind = ChannelPairingKind.MATRIX,
+                                status = ChannelPairingStatus.PENDING,
+                                scopes = listOf(ChannelPairingScope.BOARD_READ),
+                                allowedProjectCount = 0,
                             ),
                         ),
                     ),
@@ -395,7 +578,8 @@ class ChannelPairingsUiTest {
         }
         compose.waitForIdle()
 
-        compose.onNodeWithText("취소된 요청 채널").assertDoesNotExist()
+        compose.onNodeWithText("Matrix").assertDoesNotExist()
+        compose.onNodeWithTag("channel-pairing-pending-0").assertDoesNotExist()
         compose.onNodeWithText("연결 탐색").assertExists()
         assertEquals(0, fake.editCalls)
     }
