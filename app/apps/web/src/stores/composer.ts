@@ -162,7 +162,7 @@ export const useComposerStore = create<ComposerState>()((set) => {
         },
       }));
     },
-    focus: () => set((s) => ({ focusToken: s.focusToken + 1 })),
+    focus: () => set((s) => ({ focusToken: s.focusToken + 1, pendingFocus: null })),
     requestPendingFocus: (draftKey, source) => {
       if (draftsLocked(useConnectionStore.getState())) return;
       nextPendingFocusToken += 1;

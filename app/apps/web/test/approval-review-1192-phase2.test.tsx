@@ -539,7 +539,7 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
     expect(useComposerStore.getState().pendingFocus).toBeNull();
   });
 
-  it("never steals focus on another session, expires pending focus on other routes or global focus(), and clears stale state across profile scope changes", async () => {
+  it("never steals focus on another session, expires pending focus on other routes, and clears stale state across profile scope changes", async () => {
     if (!Element.prototype.scrollTo) {
       Element.prototype.scrollTo = () => {};
     }
@@ -622,22 +622,6 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
     const targetComposer = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
     expect(document.activeElement).not.toBe(targetComposer);
 
-    await act(async () => {
-      await router.navigate({ to: "/inbox" });
-    });
-    await screen.findByTestId("inbox-filter-bar");
-    act(() => {
-      useComposerStore.getState().focus();
-    });
-    await act(async () => {
-      await router.navigate({
-        to: "/sessions/$sessionId",
-        params: { sessionId: targetSession.id },
-      });
-    });
-    const targetAfterGlobalFocus = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
-    expect(document.activeElement).not.toBe(targetAfterGlobalFocus);
-
     unmount();
 
     act(() => {
@@ -681,5 +665,79 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
       clearScopedComposerDraftStorage();
     });
     expect(useComposerStore.getState().pendingFocus).toBeNull();
+  });
+
+  it("expires non-null pending focus when superseded by global focus() before navigating to the target session", async () => {
+    if (!Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = () => {};
+    }
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-global-focus", "GlobalFocusRepo");
+    const targetSession: Session = makeSession({
+      id: "sess-global-focus",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Global Focus Agent",
+      purpose: "Global Focus Agent",
+      workKey: "task:global-focus",
+      status: "waiting",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [targetSession],
+      inbox: [],
+    };
+    const client = {
+      ...base,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+      getSessionSnapshot: async () =>
+        makeTestSessionSnapshot(
+          targetSession,
+          makeApprovalTranscriptItem({
+            id: `item-${targetSession.id}`,
+            requestId: `req-${targetSession.id}`,
+          }),
+        ),
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createAppRouter(createMemoryHistory({ initialEntries: ["/inbox"] }));
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByTestId("inbox-filter-bar");
+
+    act(() => {
+      useComposerStore.getState().requestPendingFocus(targetSession.id, "approval_revision");
+    });
+    expect(useComposerStore.getState().pendingFocus).not.toBeNull();
+    expect(useComposerStore.getState().pendingFocus?.draftKey).toBe(targetSession.id);
+
+    act(() => {
+      useComposerStore.getState().focus();
+    });
+    expect(useComposerStore.getState().pendingFocus).toBeNull();
+    expect(useComposerStore.getState().focusToken).toBe(1);
+
+    await act(async () => {
+      await router.navigate({
+        to: "/sessions/$sessionId",
+        params: { sessionId: targetSession.id },
+      });
+    });
+    const targetAfterGlobalFocus = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
+    expect(document.activeElement).not.toBe(targetAfterGlobalFocus);
   });
 });
