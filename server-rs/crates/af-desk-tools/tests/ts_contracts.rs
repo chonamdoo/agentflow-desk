@@ -71,6 +71,7 @@ fn render_is_deterministic_comment_free_and_matches_pilot_contracts() {
             "bots.ts",
             "capabilities.ts",
             "constants.ts",
+            "feature-discovery.ts",
             "host-mode.ts",
             "index.ts",
             "settings.ts"
@@ -117,6 +118,22 @@ fn render_is_deterministic_comment_free_and_matches_pilot_contracts() {
     assert!(caps.contains("{ \"state\": \"unavailable\", reason: CapabilityUnavailableReason, }"));
     assert!(caps.contains("code: \"capability_unavailable\""));
 
+    let fd = &files["feature-discovery.ts"];
+    for needle in [
+        "export type DeviceDiscoveryRequest = { deviceId: string, botId: string, conversationId: string, };",
+        "export type DeviceDiscoveryResponse = { schema: number, deviceId: string, online: boolean, supportedKinds: Array<DeviceQueryKind>, allowedKinds: Array<DeviceQueryKind>, availableKinds: Array<DeviceQueryKind>, presenceExpiresInMs: number, };",
+        "export type DeviceQueryKind = \"calendar_busy\" | \"contact_selected\";",
+        "export type FeatureSettingReason = \"disabled\" | \"class_b_off\" | \"lsp_off\" | \"missing_runtime\" | \"unsupported_platform\" | \"release_prerequisite_unmet\";",
+        "export type FeatureSettingSource = \"default\" | \"settings\" | \"environment\";",
+        "export type FeatureSettingStatus = { requested: boolean, effective: boolean, source: FeatureSettingSource, reason: FeatureSettingReason | null, };",
+        "export type FeatureStatusResponse = { schema: number, lspDirectDownload: FeatureSettingStatus, claudeForceLivePreflight: FeatureSettingStatus, claudeSubscriptionVerificationRequired: boolean, };",
+        "export type LspInstallMode = \"direct\" | \"manual\" | \"unsupported\" | \"disabled\";",
+        "export type LspServerAvailability = { platformSupported: boolean, queryAvailable: boolean, directDownloadEnabled: boolean, installMode: LspInstallMode, unavailableCode: LspUnavailableCode | null, };",
+        "export type LspUnavailableCode = \"unsupported_platform\" | \"disabled\" | \"class_b_off\" | \"lsp_off\" | \"missing_runtime\" | \"not_installed\" | \"incompatible\" | \"network_download_not_configured\";",
+    ] {
+        assert!(fd.contains(needle), "{needle}\n{fd}");
+    }
+
     let settings = &files["settings.ts"];
     assert!(!settings.contains("bigint") && settings.contains("fastExitThresholdMs: number"));
     assert!(settings.contains("export type UiLanguage = \"en\" | \"ko\";"));
@@ -125,6 +142,8 @@ fn render_is_deterministic_comment_free_and_matches_pilot_contracts() {
     for needle in [
         "CAPABILITIES_SCHEMA = 1 as const;",
         "CAPABILITY_UNAVAILABLE_CODE = \"capability_unavailable\" as const;",
+        "DEVICE_DISCOVERY_SCHEMA = 1 as const;",
+        "FEATURE_STATUS_SCHEMA = 1 as const;",
         "MAX_REVIEW_ROUNDS = 3 as const;",
         "RESPONSE_STYLE_MAX_CUSTOM_CHARS = 4000 as const;",
         "RESPONSE_STYLE_PRESETS = [\"default\", \"concise\", \"friendly\", \"custom\", \"none\"] as const;",
@@ -136,8 +155,9 @@ fn render_is_deterministic_comment_free_and_matches_pilot_contracts() {
     for sub in [
         "export type { ",
         "./bots",
-        "./host-mode",
         "./capabilities",
+        "./feature-discovery",
+        "./host-mode",
         "./settings",
         "./constants",
     ] {

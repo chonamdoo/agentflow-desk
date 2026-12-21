@@ -127,9 +127,10 @@ enum NormalizedType {
     Array(Box<FieldShape>),
 }
 
-const HAND_CONTRACT_FILES: [&str; 5] = [
+const HAND_CONTRACT_FILES: [&str; 6] = [
     "capabilities.ts",
     "checks.ts",
+    "feature-discovery.ts",
     "host-mode.ts",
     "input.ts",
     "settings.ts",
@@ -147,7 +148,8 @@ pub fn compare_object_pair(
     symbol: &str,
 ) -> Result<Vec<String>, String> {
     let gen_fields = parse_generated_object_body(find_export_type_rhs(gen_src, symbol)?, symbol)?;
-    let hand_raw = extract_zod_object_raw_props(find_export_const_init(hand_src, symbol)?, symbol)?;
+    let hand_raw =
+        extract_zod_object_raw_props(find_hand_zod_schema_init(hand_src, symbol)?, symbol)?;
     let hand_fields = parse_zod_props_map(hand_src, &hand_raw)?;
     let mut drifts = BTreeSet::new();
     diff_object_fields(file, symbol, &gen_fields, &hand_fields, &mut drifts);
@@ -350,6 +352,11 @@ fn collect_hand_contract_drifts(
     for (file, symbol) in [
         ("capabilities.ts", "CapabilityId"),
         ("capabilities.ts", "CapabilityUnavailableReason"),
+        ("feature-discovery.ts", "DeviceQueryKind"),
+        ("feature-discovery.ts", "FeatureSettingReason"),
+        ("feature-discovery.ts", "FeatureSettingSource"),
+        ("feature-discovery.ts", "LspInstallMode"),
+        ("feature-discovery.ts", "LspUnavailableCode"),
         ("host-mode.ts", "HostMode"),
         ("settings.ts", "ImageEngineSetting"),
         ("settings.ts", "ReadAloudContent"),
@@ -361,6 +368,11 @@ fn collect_hand_contract_drifts(
     }
     for (file, symbol) in [
         ("capabilities.ts", "Capabilities"),
+        ("feature-discovery.ts", "DeviceDiscoveryRequest"),
+        ("feature-discovery.ts", "DeviceDiscoveryResponse"),
+        ("feature-discovery.ts", "FeatureSettingStatus"),
+        ("feature-discovery.ts", "FeatureStatusResponse"),
+        ("feature-discovery.ts", "LspServerAvailability"),
         ("host-mode.ts", "HostStatusResponse"),
         ("host-mode.ts", "HostResumeResponse"),
         ("host-mode.ts", "HostModeChangedPayload"),
@@ -375,6 +387,8 @@ fn collect_hand_contract_drifts(
         ("capabilities.ts", "CAPABILITY_UNAVAILABLE_CODE"),
         ("checks.ts", "MAX_REVIEW_ROUNDS"),
         ("checks.ts", "MAX_FACTORY_FIX_ATTEMPTS"),
+        ("feature-discovery.ts", "DEVICE_DISCOVERY_SCHEMA"),
+        ("feature-discovery.ts", "FEATURE_STATUS_SCHEMA"),
         ("input.ts", "MAX_ATTACHMENTS_PER_MESSAGE"),
         ("settings.ts", "READ_ALOUD_SUMMARY_MAX_CHARS"),
         ("settings.ts", "READ_ALOUD_FULL_MAX_CHARS"),
@@ -456,7 +470,7 @@ fn compare_object(
         errors,
         |s| parse_generated_object_body(find_export_type_rhs(s, symbol)?, symbol),
         |s| {
-            let raw = extract_zod_object_raw_props(find_export_const_init(s, symbol)?, symbol)?;
+            let raw = extract_zod_object_raw_props(find_hand_zod_schema_init(s, symbol)?, symbol)?;
             parse_zod_props_map(s, &raw)
         },
     ) else {
@@ -724,8 +738,18 @@ fn find_export_type_rhs<'a>(src: &'a str, symbol: &str) -> Result<&'a str, Strin
         .ok_or_else(|| format!("missing `export type {symbol}`"))
 }
 
+fn find_hand_zod_schema_init<'a>(src: &'a str, symbol: &str) -> Result<&'a str, String> {
+    match find_export_const_init(src, symbol) {
+        Ok(init) => Ok(init),
+        Err(primary_err) => {
+            let suffixed = format!("{symbol}Schema");
+            find_export_const_init(src, &suffixed).map_err(|_| primary_err)
+        }
+    }
+}
+
 fn parse_hand_zod_enum_variants(src: &str, symbol: &str) -> Result<BTreeSet<String>, String> {
-    let arg = extract_call_args(find_export_const_init(src, symbol)?, "z.enum", symbol)?;
+    let arg = extract_call_args(find_hand_zod_schema_init(src, symbol)?, "z.enum", symbol)?;
     let items = if arg.starts_with('[') {
         parse_ts_string_array_expr(arg)?
     } else if is_ident_expr(arg) {
@@ -745,7 +769,13 @@ fn extract_zod_object_raw_props(
     expr: &str,
     symbol: &str,
 ) -> Result<BTreeMap<String, String>, String> {
-    let arg = extract_call_args(expr, "z.object", symbol)?;
+    let trimmed = &expr[skip_ts_ws_comments(expr.as_bytes(), 0)..];
+    let callee = if trimmed.starts_with("z.strictObject") {
+        "z.strictObject"
+    } else {
+        "z.object"
+    };
+    let arg = extract_call_args(expr, callee, symbol)?;
     let inner = strip_delimited(arg, b'{', b'}', symbol)?;
     parse_ts_object_raw_props(inner)?
         .into_iter()
@@ -829,6 +859,11 @@ fn parse_generated_record(k_ty: &str, v_ty: &str) -> Result<NormalizedType, Stri
 
 fn parse_generated_type_expr(raw: &str) -> Result<NormalizedType, String> {
     let t = raw.trim();
+    if let Some(inner) = t.strip_prefix("Array<").and_then(|s| s.strip_suffix('>')) {
+        return Ok(NormalizedType::Array(Box::new(
+            parse_generated_field_shape(false, inner)?,
+        )));
+    }
     if let Some(elem) = t.strip_suffix("[]").map(str::trim) {
         let inner = if elem.starts_with('(')
             && find_matching_delim(elem.as_bytes(), 0, b'(', b')') == Some(elem.len() - 1)
@@ -904,7 +939,7 @@ fn parse_zod_field_shape(hand_src: &str, raw: &str) -> Result<FieldShape, String
                 optional = true;
                 nullable = true;
             }
-            "positive" | "nonnegative" | "min" | "max" | "trim" | "default" | "catch"
+            "int" | "positive" | "nonnegative" | "min" | "max" | "trim" | "default" | "catch"
             | "describe" | "refine" | "superRefine" => {}
             _ => return Err(format!("unsupported Zod modifier `.{method}(...)`")),
         }
@@ -919,7 +954,11 @@ fn parse_zod_field_shape(hand_src: &str, raw: &str) -> Result<FieldShape, String
 fn parse_zod_base_type(hand_src: &str, base: &str) -> Result<NormalizedType, String> {
     let b = base.trim();
     if is_ident_expr(b) {
-        return Ok(NormalizedType::Named(b.to_string()));
+        let normalized = b
+            .strip_suffix("Schema")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(b);
+        return Ok(NormalizedType::Named(normalized.to_string()));
     }
     let (callee, args_str) = split_call(b, "Zod type")?;
     match callee {
@@ -949,7 +988,8 @@ fn parse_zod_base_type(hand_src: &str, base: &str) -> Result<NormalizedType, Str
                 )),
                 _ if is_ident_expr(a) => match parse_hand_constant_depth(hand_src, a, 0)? {
                     GenConst::Str(s) => Ok(NormalizedType::LiteralStr(s)),
-                    _ => Err(format!("non-string constant `{a}` in `z.literal`")),
+                    GenConst::UInt(_) => Ok(NormalizedType::Number),
+                    _ => Err(format!("unsupported constant `{a}` in `z.literal`")),
                 },
                 _ => Err(format!("unsupported `z.literal` arg `{a}`")),
             }

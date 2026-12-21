@@ -88,7 +88,7 @@ fn live_workspace_contract_parity_gate_passes() {
     let root = workspace_root();
     let report = check_repo(&root, None);
     assert!(report.ok, "expected pass, errors: {:?}", report.errors);
-    assert_eq!(report.checked_symbols, 24);
+    assert_eq!(report.checked_symbols, 36);
     assert_eq!(report.drift_count, 0);
     assert_eq!(report.pending_count, 0);
     assert!(report.unallowed_drifts.is_empty());
@@ -112,7 +112,7 @@ fn cli_json_and_bad_flags_handled() {
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["checkedSymbols"], 24);
+    assert_eq!(parsed["checkedSymbols"], 36);
     assert_eq!(parsed["pendingCount"], 0);
 
     let mut help_out = Vec::new();
@@ -565,4 +565,76 @@ fn r3_nested_collection_nullability_and_optionality_rejected() {
     )
     .expect("compare matching nullable record");
     assert!(rec_match.is_empty(), "{rec_match:?}");
+}
+
+#[test]
+fn feature_discovery_parity_rejects_field_type_enum_nullable_and_const_drift() {
+    let tmp = TempDir::new("feature-discovery-drift");
+    stage_live_copy(&tmp.path);
+    let fd_file = tmp
+        .path
+        .join(HAND_CONTRACTS_DIR)
+        .join("feature-discovery.ts");
+    let orig = fs::read_to_string(&fd_file).expect("read feature-discovery");
+
+    let mutated = orig
+        .replace("  conversationId: z.string().min(1),\n", "")
+        .replace("  online: z.boolean(),", "  online: z.string(),")
+        .replace(
+            "  presenceExpiresInMs: z.number().int().nonnegative(),",
+            "  presenceExpiresInMs: z.string(),",
+        )
+        .replace(
+            "z.enum([\"calendar_busy\", \"contact_selected\"])",
+            "z.enum([\"calendar_busy\"])",
+        )
+        .replace(
+            "  reason: FeatureSettingReasonSchema.nullable(),",
+            "  reason: FeatureSettingReasonSchema,",
+        )
+        .replace(
+            "export const FEATURE_STATUS_SCHEMA = 1;",
+            "export const FEATURE_STATUS_SCHEMA = 2;",
+        );
+    assert_ne!(mutated, orig);
+    fs::write(&fd_file, mutated).expect("write mutated feature-discovery");
+
+    let r = check_repo(&tmp.path, None);
+    assert!(!r.ok);
+    for expected in [
+        "feature-discovery.ts:DeviceDiscoveryRequest:missing_field:conversationId",
+        "feature-discovery.ts:DeviceDiscoveryResponse:field_mismatch:online",
+        "feature-discovery.ts:DeviceDiscoveryResponse:field_mismatch:presenceExpiresInMs",
+        "feature-discovery.ts:DeviceQueryKind:missing:contact_selected",
+        "feature-discovery.ts:FeatureSettingStatus:field_mismatch:reason",
+        "feature-discovery.ts:FEATURE_STATUS_SCHEMA:const_mismatch:2",
+    ] {
+        assert!(
+            r.unallowed_drifts.contains(&expected.to_string()),
+            "missing expected drift `{expected}`; got {:?}",
+            r.unallowed_drifts
+        );
+    }
+
+    fs::write(&fd_file, &orig).expect("restore feature-discovery");
+    let gen_fd = tmp.path.join(GENERATED_DIR).join("feature-discovery.ts");
+    let gen_orig = fs::read_to_string(&gen_fd).expect("read generated feature-discovery");
+    fs::write(
+        &gen_fd,
+        gen_orig.replace(
+            "export type FeatureSettingStatus =",
+            "export type RenamedFeatureSettingStatus =",
+        ),
+    )
+    .expect("mutate generated type name");
+    let r_gen = check_repo(&tmp.path, None);
+    assert!(!r_gen.ok);
+    assert!(
+        r_gen
+            .errors
+            .iter()
+            .any(|e| e.contains("generated TS contract drift (modified): app/apps/web/src/generated/contracts/feature-discovery.ts")),
+        "{:?}",
+        r_gen.errors
+    );
 }
