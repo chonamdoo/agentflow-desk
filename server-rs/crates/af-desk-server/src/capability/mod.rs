@@ -719,4 +719,45 @@ mod tests {
         };
         assert_eq!(automations_power_gate(&ProbeCtx::default()), expected);
     }
+
+    #[tokio::test]
+    async fn bots_workflow_handoff_steps_is_disabled_and_unrouted() {
+        use http_body_util::BodyExt;
+
+        let row = rows()
+            .find(|r| r.capability == Capability::BotsWorkflowHandoffSteps)
+            .expect("BotsWorkflowHandoffSteps row");
+        assert!(row.routes.is_empty());
+        assert_eq!(
+            capability_state(Capability::BotsWorkflowHandoffSteps, &ProbeCtx::default()),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            match_route(&Method::POST, "/api/bots/b1/workflows/w1/run").map(|r| r.capability),
+            Some(Capability::BotsWorkflowDefinitions)
+        );
+        assert_eq!(
+            capability_state(Capability::BotsWorkflowDefinitions, &ProbeCtx::default()),
+            State::Available
+        );
+        assert!(
+            match_route(&Method::POST, "/api/bots/workflows/r1/handoffs/h1/complete").is_none()
+        );
+        let resp = unavailable_response(
+            Capability::BotsWorkflowHandoffSteps,
+            Reason::Disabled,
+            None,
+            true,
+        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        let err_dto: af_protocol::CapabilityUnavailableError =
+            serde_json::from_slice(&raw).expect("decode CapabilityUnavailableError");
+        assert_eq!(err_dto.error.code, CAPABILITY_UNAVAILABLE_CODE);
+        assert_eq!(
+            err_dto.error.capability,
+            Capability::BotsWorkflowHandoffSteps.id()
+        );
+        assert_eq!(err_dto.error.reason, Reason::Disabled);
+    }
 }

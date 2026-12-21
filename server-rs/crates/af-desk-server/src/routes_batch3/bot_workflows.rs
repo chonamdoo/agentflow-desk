@@ -83,6 +83,45 @@ fn wf_wrap(r: Result<Value, DbError>) -> Result<Value, DbError> {
     r.map(|w| json!({ "workflow": w }))
 }
 
+fn is_executable_delegate_af_request(def: &Value, body: &Value) -> bool {
+    let has_delegate = def["definition"]["steps"]
+        .as_array()
+        .is_some_and(|steps| steps.iter().any(|s| s["kind"] == "delegate_af"));
+    if !has_delegate {
+        return false;
+    }
+    let Some(obj) = body.as_object() else {
+        return false;
+    };
+    match obj.get("initialState") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) if !m.contains_key("botRunId") => {}
+        _ => return false,
+    }
+    if obj
+        .get("workflowRunId")
+        .filter(|v| !v.is_null())
+        .is_some_and(|v| !v.is_string())
+    {
+        return false;
+    }
+    let taint = match obj.get("taint").filter(|v| !v.is_null()) {
+        None => 0,
+        Some(v) => match v.as_i64().filter(|n| matches!(n, 0 | 1)) {
+            Some(n) => n,
+            None => return false,
+        },
+    };
+    let req_c = match obj.get("authorityCeiling").filter(|v| !v.is_null()) {
+        None => 3,
+        Some(v) => match v.as_i64().filter(|n| (0..=3).contains(n)) {
+            Some(n) => n,
+            None => return false,
+        },
+    };
+    taint == 0 && req_c > 1
+}
+
 pub async fn handle_bot_workflows_subroute(
     method: &Method,
     bot_id: &str,
@@ -278,6 +317,20 @@ pub async fn handle_bot_workflows_subroute(
             .is_some_and(|steps| steps.iter().any(|s| s["kind"] == "connector_read"))
         {
             return Some(personal::execute(ctx, def, body).await);
+        }
+        if is_executable_delegate_af_request(&def, &body)
+            && let crate::capability::State::Unavailable(reason) =
+                crate::capability::capability_state(
+                    crate::capability::Capability::BotsWorkflowHandoffSteps,
+                    &crate::capability::ProbeCtx::default(),
+                )
+        {
+            return Some(crate::capability::unavailable_response(
+                crate::capability::Capability::BotsWorkflowHandoffSteps,
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
         }
         let r = run_db(ctx.db, move |db| {
             db.start_bot_workflow_run(&bid, &wf_id, &body)
