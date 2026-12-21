@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,7 +11,8 @@ use af_desk_db::{
     AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_NEEDS_YOU, AF_DELEGATION_STATUS_PENDING,
     AF_DELEGATION_STATUS_RUNNING, AfDelegationApprovalConsume, AfDelegationCompletion,
     AfDelegationRecord, AfRunSeal, CreateAfDelegationInput, DbError, DeskDb,
-    UpdateAfDelegationStatusInput, is_terminal_af_delegation_status,
+    UpdateAfDelegationStatusInput, WorkflowAfCompletionEvidence, WorkflowAfDelegationInput,
+    WorkflowDelegationAdvance, is_terminal_af_delegation_status,
 };
 use af_protocol::af_delegation_request_id;
 use af_redact::redact_sensitive_text_untruncated;
@@ -53,6 +55,22 @@ pub enum DelegationOrigin {
         bot_id: String,
         conversation_id: Option<String>,
     },
+    Workflow {
+        bot_id: String,
+        workflow_run_id: String,
+        handoff_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowDelegationApproveRequest {
+    pub workflow_run_id: String,
+    pub handoff_id: String,
+    pub generation: i64,
+    pub bot_id: String,
+    pub repo_id: String,
+    pub task_summary: String,
+    pub actor: String,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +198,21 @@ fn build_prefill_payload(params: &AfDelegationParams) -> Value {
                     );
                 }
             }
+            DelegationOrigin::Workflow {
+                bot_id,
+                workflow_run_id,
+                handoff_id,
+            } => {
+                map.insert("sourceBotId".to_string(), Value::String(bot_id.clone()));
+                map.insert(
+                    "sourceWorkflowRunId".to_string(),
+                    Value::String(workflow_run_id.clone()),
+                );
+                map.insert(
+                    "sourceHandoffId".to_string(),
+                    Value::String(handoff_id.clone()),
+                );
+            }
         }
     }
     prefill
@@ -204,11 +237,25 @@ fn delegation_run_id(origin: &DelegationOrigin, step_id: &str) -> String {
             ..
         } => format!("room:{room_id}:{step_id}"),
         DelegationOrigin::Bot { bot_id, .. } => format!("bot:{bot_id}:{step_id}"),
+        DelegationOrigin::Workflow {
+            workflow_run_id, ..
+        } => format!("wf:{workflow_run_id}:{step_id}"),
     }
 }
 
 fn delegation_core_origin(step_id: &str) -> String {
     format!("bot:{step_id}")
+}
+
+fn is_workflow_origin(rec: &AfDelegationRecord) -> bool {
+    if rec.run_id.starts_with("wf:") {
+        return true;
+    }
+    rec.receipt_json
+        .as_ref()
+        .and_then(|v| v.get("originKind"))
+        .and_then(Value::as_str)
+        == Some("workflow")
 }
 
 fn origin_receipt_fields(origin: &DelegationOrigin) -> Value {
@@ -233,6 +280,19 @@ fn origin_receipt_fields(origin: &DelegationOrigin) -> Value {
             "originCardId": Value::Null,
             "originBotId": bot_id,
             "originConversationId": conversation_id,
+        }),
+        DelegationOrigin::Workflow {
+            bot_id,
+            workflow_run_id,
+            handoff_id,
+        } => json!({
+            "originKind": "workflow",
+            "originRoomId": Value::Null,
+            "originCardId": Value::Null,
+            "originBotId": bot_id,
+            "originConversationId": Value::Null,
+            "originWorkflowRunId": workflow_run_id,
+            "originHandoffId": handoff_id,
         }),
     }
 }
@@ -439,7 +499,7 @@ fn is_head_commit_sha(value: &str) -> bool {
 }
 
 pub fn parse_af_summary_conditions(stdout: &str) -> Option<String> {
-    parse_af_summary(stdout).map(|summary| summary.sha)
+    parse_af_summary(stdout, None, None).map(|summary| summary.sha)
 }
 
 struct AfSummary {
@@ -448,8 +508,39 @@ struct AfSummary {
     base_oid: Option<String>,
 }
 
-fn parse_af_summary(stdout: &str) -> Option<AfSummary> {
-    let val = JsValue::parse(stdout.trim())?;
+fn parse_af_summary(
+    stdout: &str,
+    expected_repo_id: Option<&str>,
+    expected_run_id: Option<&str>,
+) -> Option<AfSummary> {
+    let val = JsValue::parse_strict(stdout.trim())?;
+    if let Some(repo_id) = expected_repo_id {
+        if let Some(proj) = val.get("project") {
+            let matches = proj
+                .as_str()
+                .or_else(|| proj.get("id").and_then(JsValue::as_str))
+                == Some(repo_id);
+            if !matches {
+                return None;
+            }
+        }
+        for key in ["project_id", "projectId"] {
+            if let Some(pid) = val.get(key)
+                && pid.as_str() != Some(repo_id)
+            {
+                return None;
+            }
+        }
+    }
+    if let Some(run_id) = expected_run_id {
+        for key in ["run", "run_id", "runId", "afRunId"] {
+            if let Some(rid) = val.get(key)
+                && rid.as_str() != Some(run_id)
+            {
+                return None;
+            }
+        }
+    }
     let summary = val.get("summary")?;
     let sha = summary.get("sha")?.as_str()?;
     if !is_head_commit_sha(sha) {
@@ -469,6 +560,44 @@ fn parse_af_summary(stdout: &str) -> Option<AfSummary> {
         scope_exec_output_json: verify.stringify(),
         base_oid,
     })
+}
+
+pub fn parse_board_run_id_for_request_or_origin(
+    stdout: &str,
+    repo_id: &str,
+    request_id: &str,
+    expected_origin: &str,
+) -> Option<String> {
+    let root = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+    if !root.is_object() {
+        return None;
+    }
+    if root.pointer("/project/id").and_then(Value::as_str) != Some(repo_id) {
+        return None;
+    }
+    let entry_matches = |obj: &Value| {
+        let req_val = non_empty_json_str(obj, &["request_id", "requestId"]);
+        let orig_val = non_empty_json_str(obj, &["origin"]);
+        match (req_val, orig_val) {
+            (Some(r), Some(o)) => r == request_id && o == expected_origin,
+            (Some(r), None) => r == request_id,
+            (None, Some(o)) => o == expected_origin,
+            (None, None) => false,
+        }
+    };
+    if let Some(runs) = root.get("runs").and_then(Value::as_array)
+        && let Some(entry) = runs.iter().find(|r| entry_matches(r))
+        && let Some(rid) = non_empty_json_str(entry, &["run", "run_id", "runId", "afRunId"])
+    {
+        return Some(rid.to_string());
+    }
+    if let Some(requests) = root.get("requests").and_then(Value::as_array)
+        && let Some(entry) = requests.iter().find(|r| entry_matches(r))
+        && let Some(rid) = non_empty_json_str(entry, &["run", "run_id", "runId", "afRunId"])
+    {
+        return Some(rid.to_string());
+    }
+    None
 }
 
 pub fn extract_run_done_line<'a>(stdout: &'a str, af_run_id: &str) -> Option<&'a str> {
@@ -505,6 +634,7 @@ fn parse_resume_after_seq(stderr: &str) -> Option<u64> {
 enum DoneVerdict {
     Verified {
         summary_sha: String,
+        run_done_line: String,
         run_done_event_sha256: String,
         scope_exec_output_json: String,
         base_oid: Option<String>,
@@ -561,6 +691,7 @@ async fn read_run_done_line(
     cursor: &mut Option<u64>,
 ) -> RunDoneRead {
     let started = Instant::now();
+    let mut found_line: Option<String> = None;
     for _ in 0..RUN_DONE_PAGE_LIMIT {
         if poll_interrupted(ctx).await {
             return RunDoneRead::Interrupted;
@@ -585,10 +716,18 @@ async fn read_run_done_line(
             return RunDoneRead::Unavailable;
         }
         if let Some(line) = extract_run_done_line(&out.stdout, &ctx.af_run_id) {
-            return RunDoneRead::Found(line.to_string());
+            if let Some(existing) = found_line.as_deref()
+                && existing != line
+            {
+                return RunDoneRead::Unavailable;
+            }
+            found_line = Some(line.to_string());
         }
         if out.code == Some(0) {
-            return RunDoneRead::Absent;
+            return match found_line {
+                Some(line) => RunDoneRead::Found(line),
+                None => RunDoneRead::Absent,
+            };
         }
         match parse_resume_after_seq(&out.stderr) {
             Some(seq) if seq > cursor.unwrap_or(0) => *cursor = Some(seq),
@@ -626,7 +765,11 @@ async fn verify_finished_run(
         sha: summary_sha,
         scope_exec_output_json,
         base_oid,
-    }) = parse_af_summary(&summary_out.stdout)
+    }) = parse_af_summary(
+        &summary_out.stdout,
+        Some(&ctx.project_id),
+        Some(&ctx.af_run_id),
+    )
     else {
         return DoneVerdict::Unmet("summary_conditions_unmet");
     };
@@ -634,6 +777,7 @@ async fn verify_finished_run(
         RunDoneRead::Found(line) => DoneVerdict::Verified {
             summary_sha,
             run_done_event_sha256: run_done_line_sha256(&line),
+            run_done_line: line,
             scope_exec_output_json,
             base_oid,
         },
@@ -740,7 +884,9 @@ async fn resolve_delegation_autonomy_preset(
     let origin = origin.clone();
     let bot_level = run_db(db, move |d| {
         let auth_bot_id = match &origin {
-            DelegationOrigin::Bot { bot_id, .. } => Some(bot_id.clone()),
+            DelegationOrigin::Bot { bot_id, .. } | DelegationOrigin::Workflow { bot_id, .. } => {
+                Some(bot_id.clone())
+            }
             DelegationOrigin::Room {
                 room_id,
                 card_id,
@@ -921,9 +1067,9 @@ pub async fn start_af_delegation(
     }
 
     let bot_id = match &params.origin {
-        DelegationOrigin::Room { bot_id, .. } | DelegationOrigin::Bot { bot_id, .. } => {
-            bot_id.clone()
-        }
+        DelegationOrigin::Room { bot_id, .. }
+        | DelegationOrigin::Bot { bot_id, .. }
+        | DelegationOrigin::Workflow { bot_id, .. } => bot_id.clone(),
     };
     let (run_id, step_id) = match &params.approval_binding {
         Some(binding) => (binding.run_id.clone(), binding.step_id.clone()),
@@ -1110,6 +1256,148 @@ fn persist_failure_reason(err: &DbError) -> (&'static str, String) {
     }
 }
 
+pub fn workflow_step_executable(kind: &str, delegation_available: bool) -> bool {
+    match kind {
+        "delegate_af" => delegation_available,
+        "ai" | "review" => false,
+        _ => true,
+    }
+}
+
+pub async fn approve_and_spawn_workflow_af_delegation(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    req: WorkflowDelegationApproveRequest,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+) -> Result<Value, DbError> {
+    let repo_id = req.repo_id.clone();
+    let project = run_db(db, move |d| d.get_project(&repo_id))
+        .await
+        .map_err(|err| match err {
+            DbError::NotFound { .. } => DbError::Conflict {
+                code: "project_not_found",
+                message: format!("Project {} not found for delegate_af", req.repo_id),
+            },
+            other => other,
+        })?;
+    let project_path = PathBuf::from(&project.path);
+    let path_for_git = project_path.clone();
+    let is_git = tokio::task::spawn_blocking(move || is_real_git_repo(&path_for_git))
+        .await
+        .unwrap_or(false);
+    if !is_git {
+        return Err(DbError::Conflict {
+            code: "not_a_git_repo",
+            message: "Selected project path is not a Git repository".to_string(),
+        });
+    }
+    if let Err(err) = resolve_af_executable_with_default_xdg(data_dir, None) {
+        return Err(DbError::Conflict {
+            code: "af_unavailable",
+            message: format!("af executable unavailable ({})", err.code),
+        });
+    }
+    let origin = DelegationOrigin::Workflow {
+        bot_id: req.bot_id.clone(),
+        workflow_run_id: req.workflow_run_id.clone(),
+        handoff_id: req.handoff_id.clone(),
+    };
+    let step_id = new_delegation_step_id();
+    let run_id = delegation_run_id(&origin, &step_id);
+    let request_id = af_delegation_request_id(&run_id, &step_id);
+    let origin_str = delegation_core_origin(&step_id);
+    let title = req
+        .task_summary
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workflow-delegate-af")
+        .chars()
+        .take(120)
+        .collect::<String>();
+    let start_body = json!({
+        "project": project.id,
+        "requestId": request_id,
+        "origin": origin_str,
+        "title": title,
+        "task": req.task_summary,
+        "managed": true,
+    });
+    let argv = match build_af_op_argv("start", &start_body) {
+        Ok(Some((argv, _))) => argv,
+        Ok(None) => {
+            return Err(DbError::Conflict {
+                code: "af_start_unsupported",
+                message: "Could not construct af start command".to_string(),
+            });
+        }
+        Err((code, msg)) => {
+            return Err(DbError::InvalidInput { code, message: msg });
+        }
+    };
+    let pending_receipt = merge_origin_into_receipt(
+        json!({
+            "origin": origin_str,
+            "projectId": project.id,
+            "projectName": project.name,
+            "tainted": false,
+        }),
+        &origin,
+    );
+    let wf_run_id_for_steps = req.workflow_run_id.clone();
+    let input = WorkflowAfDelegationInput {
+        workflow_run_id: req.workflow_run_id,
+        handoff_id: req.handoff_id,
+        generation: req.generation,
+        actor: req.actor,
+        create: CreateAfDelegationInput {
+            delegation_id: None,
+            request_id,
+            bot_id: req.bot_id,
+            run_id,
+            step_id,
+            repo_id: project.id.clone(),
+            task: req.task_summary,
+            taint: false,
+            af_run_id: None,
+            status: AF_DELEGATION_STATUS_PENDING.to_string(),
+            receipt_json: Some(pending_receipt),
+        },
+        submit_json: json!({ "startBody": start_body }),
+    };
+    let (started, snapshot) = run_db(db, move |d| {
+        let started = d.approve_workflow_af_delegation(&input)?;
+        let snapshot = d.list_workflow_steps(&wf_run_id_for_steps)?;
+        Ok((started, snapshot))
+    })
+    .await?;
+    sync_db_events_and_notify(db, realtime).await;
+
+    let bg_db = Arc::clone(db);
+    let bg_realtime = Arc::clone(realtime);
+    let bg_data_dir = data_dir.to_path_buf();
+    tokio::spawn(async move {
+        submit_persisted_delegation(
+            &bg_db,
+            &bg_realtime,
+            &bg_data_dir,
+            PersistedSubmission {
+                record: started.delegation,
+                project,
+                origin,
+                taint: false,
+                argv,
+            },
+            Value::Null,
+            shutdown_rx,
+        )
+        .await;
+    });
+    Ok(snapshot)
+}
+
 async fn fail_delegation(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -1156,58 +1444,127 @@ async fn submit_persisted_delegation(
     let request_id = pending_record.request_id.clone();
     let origin_str = delegation_core_origin(&pending_record.step_id);
 
-    let fail_pending = |reason_code: &'static str, detail: String| UpdateAfDelegationStatusInput {
-        delegation_id: pending_record.delegation_id.clone(),
-        status: AF_DELEGATION_STATUS_FAILED.to_string(),
-        af_run_id: None,
-        run_done_event_sha256: None,
-        tamper_verdict_sha256: None,
-        receipt_json: Some(merge_origin_into_receipt(
-            json!({
-                "origin": origin_str,
-                "projectId": project.id,
-                "projectName": project.name,
-                "tainted": taint,
-                "fallbackReasonCode": reason_code,
-                "reason": detail,
-            }),
-            &origin,
-        )),
+    let is_workflow = matches!(origin, DelegationOrigin::Workflow { .. });
+    let fail_or_needs_you =
+        |status: &str, reason_code: &'static str, detail: String| UpdateAfDelegationStatusInput {
+            delegation_id: pending_record.delegation_id.clone(),
+            status: status.to_string(),
+            af_run_id: None,
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(merge_origin_into_receipt(
+                json!({
+                    "origin": origin_str,
+                    "projectId": project.id,
+                    "projectName": project.name,
+                    "tainted": taint,
+                    "fallbackReasonCode": reason_code,
+                    "reason": detail,
+                }),
+                &origin,
+            )),
+        };
+    let fail_pending = |reason_code: &'static str, detail: String| {
+        fail_or_needs_you(AF_DELEGATION_STATUS_FAILED, reason_code, detail)
+    };
+    let uncertain_status = if is_workflow {
+        AF_DELEGATION_STATUS_NEEDS_YOU
+    } else {
+        AF_DELEGATION_STATUS_FAILED
     };
 
     let delegation_id_for_marker = pending_record.delegation_id.clone();
-    let attempt = match run_db(db, move |d| {
-        d.begin_af_delegation_start_attempt(&delegation_id_for_marker)
-    })
-    .await
-    {
-        Ok(state) => state,
-        Err(DbError::Conflict {
-            code: "af_delegation_not_pending",
-            ..
-        }) => {
-            return AfDelegationOutcome::FallbackPrefill {
-                fallback_reason_code: "af_delegation_not_pending",
-                reason: "이미 제출이 진행되었거나 끝난 위임이라 af start를 부르지 않았습니다."
-                    .to_string(),
-                tainted: taint,
-                prefill,
-            };
+    let attempt = if is_workflow {
+        match run_db(db, move |d| {
+            d.claim_workflow_af_delegation_first_submit(&delegation_id_for_marker)
+        })
+        .await
+        {
+            Ok(state) => state,
+            Err(DbError::Conflict {
+                code:
+                    code @ ("af_delegation_already_claimed"
+                    | "workflow_delegation_not_active"
+                    | "workflow_delegation_link_missing"),
+                ..
+            }) => {
+                if code == "workflow_delegation_not_active" {
+                    close_orphaned_workflow_delegation(
+                        db,
+                        realtime,
+                        &pending_record.delegation_id,
+                        pending_record.af_run_id.as_deref(),
+                        AF_DELEGATION_STATUS_CANCELLED,
+                        &origin,
+                        "workflow_not_active",
+                    )
+                    .await;
+                }
+                return AfDelegationOutcome::FallbackPrefill {
+                    fallback_reason_code: code,
+                    reason:
+                        "이미 제출 권한이 점유되었거나 활성 상태가 아니어서 af start를 부르지 않았습니다."
+                            .to_string(),
+                    tainted: taint,
+                    prefill,
+                };
+            }
+            Err(err) => {
+                let reason = format!(
+                    "af start 최초 제출 표지를 영속하지 못해 af start를 부르지 않았습니다: {err}"
+                );
+                let upd = fail_or_needs_you(
+                    uncertain_status,
+                    "delegation_persist_failed",
+                    reason.clone(),
+                );
+                return fail_delegation(
+                    db,
+                    realtime,
+                    upd,
+                    "delegation_persist_failed",
+                    reason,
+                    taint,
+                    prefill,
+                )
+                .await;
+            }
         }
-        Err(err) => {
-            let reason =
-                format!("af start 시도 표지를 영속하지 못해 af start를 부르지 않았습니다: {err}");
-            let upd = fail_pending("delegation_persist_failed", reason.clone());
-            return fail_delegation(
-                db,
-                realtime,
-                upd,
-                "delegation_persist_failed",
-                reason,
-                taint,
-                prefill,
-            )
-            .await;
+    } else {
+        match run_db(db, move |d| {
+            d.begin_af_delegation_start_attempt(&delegation_id_for_marker)
+        })
+        .await
+        {
+            Ok(state) => state,
+            Err(DbError::Conflict {
+                code: "af_delegation_not_pending",
+                ..
+            }) => {
+                return AfDelegationOutcome::FallbackPrefill {
+                    fallback_reason_code: "af_delegation_not_pending",
+                    reason: "이미 제출이 진행되었거나 끝난 위임이라 af start를 부르지 않았습니다."
+                        .to_string(),
+                    tainted: taint,
+                    prefill,
+                };
+            }
+            Err(err) => {
+                let reason = format!(
+                    "af start 시도 표지를 영속하지 못해 af start를 부르지 않았습니다: {err}"
+                );
+                let upd = fail_pending("delegation_persist_failed", reason.clone());
+                return fail_delegation(
+                    db,
+                    realtime,
+                    upd,
+                    "delegation_persist_failed",
+                    reason,
+                    taint,
+                    prefill,
+                )
+                .await;
+            }
         }
     };
     let not_called = |code: &'static str| {
@@ -1228,9 +1585,9 @@ async fn submit_persisted_delegation(
     };
 
     let origin_bot_id = match &origin {
-        DelegationOrigin::Room { bot_id, .. } | DelegationOrigin::Bot { bot_id, .. } => {
-            bot_id.clone()
-        }
+        DelegationOrigin::Room { bot_id, .. }
+        | DelegationOrigin::Bot { bot_id, .. }
+        | DelegationOrigin::Workflow { bot_id, .. } => bot_id.clone(),
     };
     let deleg_host_mode = realtime.current_host_mode();
     let deleg_data_dir = data_dir.to_path_buf();
@@ -1375,7 +1732,15 @@ async fn submit_persisted_delegation(
     let start_out = match invoke_res {
         Ok(out) if out.timed_out => {
             let reason = "af start 호출 시간이 초과되어 코딩 세션 프리필로 전환합니다.".to_string();
-            let upd = fail_pending("unknown", reason.clone());
+            let upd = fail_or_needs_you(
+                uncertain_status,
+                if is_workflow {
+                    "af_start_timeout"
+                } else {
+                    "unknown"
+                },
+                reason.clone(),
+            );
             return fail_delegation(
                 db,
                 realtime,
@@ -1398,7 +1763,7 @@ async fn submit_persisted_delegation(
         Err(err) => {
             let detail = redact_sensitive_text_untruncated(&err.message);
             let reason = format!("af 실행에 실패해 코딩 세션 프리필로 전환합니다: {detail}");
-            let upd = fail_pending("unknown", detail);
+            let upd = fail_or_needs_you(uncertain_status, "unknown", detail);
             return fail_delegation(db, realtime, upd, err.code, reason, taint, prefill).await;
         }
     };
@@ -1406,7 +1771,15 @@ async fn submit_persisted_delegation(
     let Some(start_meta) = parse_af_start_output(&start_out.stdout) else {
         let reason =
             "af start 응답에서 실행 ID를 확인할 수 없어 코딩 세션 프리필로 전환합니다.".to_string();
-        let upd = fail_pending("unknown", reason.clone());
+        let upd = fail_or_needs_you(
+            uncertain_status,
+            if is_workflow {
+                "af_run_id_missing"
+            } else {
+                "unknown"
+            },
+            reason.clone(),
+        );
         return fail_delegation(
             db,
             realtime,
@@ -1439,9 +1812,46 @@ async fn submit_persisted_delegation(
         tamper_verdict_sha256: None,
         receipt_json: Some(running_receipt),
     };
-    let record = match run_db(db, move |d| d.update_af_delegation_status(&running_upd)).await {
-        Ok((rec, _)) => rec,
-        Err(_) => pending_record,
+    let record = if is_workflow {
+        let mut saved = None;
+        for attempt_idx in 0..FINALIZE_DB_ATTEMPTS {
+            let upd = running_upd.clone();
+            match run_db(db, move |d| d.update_af_delegation_status(&upd)).await {
+                Ok((rec, _)) => {
+                    saved = Some(rec);
+                    break;
+                }
+                Err(_) if attempt_idx + 1 < FINALIZE_DB_ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt_idx + 1)))
+                        .await;
+                }
+                Err(_) => break,
+            }
+        }
+        let Some(rec) = saved else {
+            let reason = "af start 이후 실행 ID를 영속하지 못해 확인이 필요합니다.".to_string();
+            let upd = fail_or_needs_you(
+                AF_DELEGATION_STATUS_NEEDS_YOU,
+                "af_run_id_persist_failed",
+                reason.clone(),
+            );
+            return fail_delegation(
+                db,
+                realtime,
+                upd,
+                "af_run_id_persist_failed",
+                reason,
+                taint,
+                prefill,
+            )
+            .await;
+        };
+        rec
+    } else {
+        match run_db(db, move |d| d.update_af_delegation_status(&running_upd)).await {
+            Ok((rec, _)) => rec,
+            Err(_) => pending_record,
+        }
     };
     sync_db_events_and_notify(db, realtime).await;
 
@@ -1667,6 +2077,30 @@ fn reconstruct_delegation_origin(rec: &af_desk_db::AfDelegationRecord) -> Delega
                 bot_id: rec.bot_id.clone(),
             };
         }
+        if kind == "workflow"
+            && let Some(wf_run_id) = receipt
+                .get("originWorkflowRunId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(handoff_id) = receipt
+                .get("originHandoffId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return DelegationOrigin::Workflow {
+                bot_id: receipt
+                    .get("originBotId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&rec.bot_id)
+                    .to_string(),
+                workflow_run_id: wf_run_id.to_string(),
+                handoff_id: handoff_id.to_string(),
+            };
+        }
         if kind == "bot" {
             return DelegationOrigin::Bot {
                 bot_id: receipt
@@ -1743,10 +2177,6 @@ pub fn resume_active_af_delegations_on_boot(
     data_dir: PathBuf,
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) -> usize {
-    let active = match db.list_active_af_delegations_for_resume() {
-        Ok(list) => list,
-        Err(_) => return 0,
-    };
     if let Ok(pending) = db.list_af_delegations_pending_abort() {
         for rec in pending {
             tokio::spawn(retry_pending_abort_on_boot(
@@ -1757,7 +2187,159 @@ pub fn resume_active_af_delegations_on_boot(
             ));
         }
     }
+    let recoverable_wf = db
+        .list_recoverable_workflow_af_delegations()
+        .unwrap_or_default();
+    let wf_ids: HashSet<String> = recoverable_wf
+        .iter()
+        .map(|r| r.delegation_id.clone())
+        .collect();
+    let active: Vec<AfDelegationRecord> = db
+        .list_active_af_delegations_for_resume()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rec| !wf_ids.contains(&rec.delegation_id) && !is_workflow_origin(rec))
+        .collect();
+
     let mut resumed = 0usize;
+    for (idx, rec) in recoverable_wf.into_iter().enumerate() {
+        let origin = reconstruct_delegation_origin(&rec);
+        let af_run_id = rec
+            .af_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let Some(af_run_id) = af_run_id else {
+            let submit_state = db.get_af_delegation_submit_state(&rec.delegation_id).ok();
+            let attempted = submit_state.as_ref().is_some_and(|s| s.start_attempted);
+            let start_body = submit_state
+                .and_then(|s| s.submit_json)
+                .and_then(|j| j.get("startBody").cloned());
+            let db = Arc::clone(&db);
+            let realtime = Arc::clone(&realtime);
+            let data_dir = data_dir.clone();
+            let shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut shutdown_rx = shutdown_rx;
+                if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                    return;
+                }
+                if attempted {
+                    lookup_and_bind_workflow_af_run_or_needs_you(
+                        &db,
+                        &realtime,
+                        &data_dir,
+                        rec,
+                        origin,
+                        shutdown_rx,
+                    )
+                    .await;
+                } else if let Some(start_body) = start_body {
+                    resubmit_pending_delegation(
+                        &db,
+                        &realtime,
+                        &data_dir,
+                        rec,
+                        origin,
+                        start_body,
+                        shutdown_rx,
+                    )
+                    .await;
+                } else {
+                    mark_workflow_delegation_needs_you(
+                        &db,
+                        &realtime,
+                        &rec,
+                        &origin,
+                        "interrupted_before_af_start_confirmed",
+                    )
+                    .await;
+                }
+            });
+            resumed += 1;
+            continue;
+        };
+        let project = match db.get_project(&rec.repo_id) {
+            Ok(p) if Path::new(&p.path).is_dir() => p,
+            _ => {
+                let db = Arc::clone(&db);
+                let realtime = Arc::clone(&realtime);
+                let mut shutdown_rx = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                        return;
+                    }
+                    mark_workflow_delegation_needs_you(
+                        &db,
+                        &realtime,
+                        &rec,
+                        &origin,
+                        "project_path_unavailable",
+                    )
+                    .await;
+                });
+                continue;
+            }
+        };
+        let initial_branch = rec
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("branch").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let initial_worktree = rec
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("worktree").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let stagger = Duration::from_millis((idx as u64).saturating_mul(250));
+        spawn_af_delegation_poller_with_delay(
+            AfDelegationPollContext {
+                db: Arc::clone(&db),
+                realtime: Arc::clone(&realtime),
+                data_dir: data_dir.clone(),
+                project_id: project.id,
+                project_name: project.name,
+                project_path: PathBuf::from(&project.path),
+                delegation_id: rec.delegation_id,
+                request_id: rec.request_id,
+                af_run_id,
+                initial_status: rec.status,
+                initial_branch,
+                initial_worktree,
+                origin,
+                shutdown_rx: shutdown_rx.clone(),
+            },
+            stagger,
+        );
+        resumed += 1;
+    }
+
+    if let Ok(awaiting_resume) = db.list_workflows_awaiting_verified_step_resume() {
+        for (wf_run_id, expected_state_seq) in awaiting_resume {
+            let db = Arc::clone(&db);
+            let realtime = Arc::clone(&realtime);
+            let mut shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                    return;
+                }
+                resume_workflow_after_verified_delegation_safe(
+                    &db,
+                    &realtime,
+                    &wf_run_id,
+                    expected_state_seq,
+                )
+                .await;
+            });
+            resumed += 1;
+        }
+    }
+
     for (idx, rec) in active.into_iter().enumerate() {
         let origin = reconstruct_delegation_origin(&rec);
         let af_run_id = rec
@@ -1866,6 +2448,414 @@ pub fn resume_active_af_delegations_on_boot(
         resumed += 1;
     }
     resumed
+}
+
+async fn mark_workflow_delegation_needs_you(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    rec: &AfDelegationRecord,
+    origin: &DelegationOrigin,
+    reason: &'static str,
+) {
+    let upd = UpdateAfDelegationStatusInput {
+        delegation_id: rec.delegation_id.clone(),
+        status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
+        af_run_id: rec.af_run_id.clone(),
+        run_done_event_sha256: None,
+        tamper_verdict_sha256: None,
+        receipt_json: Some(merge_origin_into_receipt(
+            json!({
+                "reason": reason,
+                "projectId": rec.repo_id,
+                "verificationPending": false,
+            }),
+            origin,
+        )),
+    };
+    let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+    sync_db_events_and_notify(db, realtime).await;
+}
+
+async fn lookup_and_bind_workflow_af_run_or_needs_you(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    rec: AfDelegationRecord,
+    origin: DelegationOrigin,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+) {
+    let repo_id = rec.repo_id.clone();
+    let project = match run_db(db, move |d| d.get_project(&repo_id)).await {
+        Ok(p) if Path::new(&p.path).is_dir() => p,
+        _ => {
+            mark_workflow_delegation_needs_you(
+                db,
+                realtime,
+                &rec,
+                &origin,
+                "project_path_unavailable",
+            )
+            .await;
+            return;
+        }
+    };
+    let project_path = PathBuf::from(&project.path);
+    let argv = vec![
+        "status".to_string(),
+        "--project".to_string(),
+        project.id.clone(),
+        "--board".to_string(),
+    ];
+    let out = invoke_af_with_options(AfInvokeOptions {
+        home_dir: data_dir,
+        cwd: &project_path,
+        argv: &argv,
+        kind: AfCallKind::Read,
+        human: false,
+        timeout_override: Some(SUMMARY_READ_TIMEOUT),
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: None,
+    })
+    .await;
+    let origin_str = delegation_core_origin(&rec.step_id);
+    let found_run_id = out
+        .ok()
+        .filter(|res| !res.timed_out && res.code == Some(0))
+        .and_then(|res| {
+            parse_board_run_id_for_request_or_origin(
+                &res.stdout,
+                &project.id,
+                &rec.request_id,
+                &origin_str,
+            )
+        });
+    let Some(af_run_id) = found_run_id else {
+        mark_workflow_delegation_needs_you(
+            db,
+            realtime,
+            &rec,
+            &origin,
+            "af_run_id_lookup_unresolved",
+        )
+        .await;
+        return;
+    };
+    let running_upd = UpdateAfDelegationStatusInput {
+        delegation_id: rec.delegation_id.clone(),
+        status: AF_DELEGATION_STATUS_RUNNING.to_string(),
+        af_run_id: Some(af_run_id.clone()),
+        run_done_event_sha256: None,
+        tamper_verdict_sha256: None,
+        receipt_json: Some(merge_origin_into_receipt(
+            json!({
+                "afRunId": af_run_id,
+                "origin": origin_str,
+                "projectId": project.id,
+                "projectName": project.name,
+                "tainted": rec.taint != 0,
+            }),
+            &origin,
+        )),
+    };
+    let updated = match run_db(db, move |d| d.update_af_delegation_status(&running_upd)).await {
+        Ok((record, _)) => record,
+        Err(_) => {
+            mark_workflow_delegation_needs_you(
+                db,
+                realtime,
+                &rec,
+                &origin,
+                "af_run_id_persist_failed",
+            )
+            .await;
+            return;
+        }
+    };
+    sync_db_events_and_notify(db, realtime).await;
+    spawn_af_delegation_poller_with_delay(
+        AfDelegationPollContext {
+            db: Arc::clone(db),
+            realtime: Arc::clone(realtime),
+            data_dir: data_dir.to_path_buf(),
+            project_id: project.id,
+            project_name: project.name,
+            project_path,
+            delegation_id: updated.delegation_id,
+            request_id: updated.request_id,
+            af_run_id,
+            initial_status: updated.status,
+            initial_branch: None,
+            initial_worktree: None,
+            origin,
+            shutdown_rx,
+        },
+        Duration::ZERO,
+    );
+}
+
+async fn close_orphaned_workflow_delegation(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    delegation_id: &str,
+    af_run_id: Option<&str>,
+    target_status: &str,
+    origin: &DelegationOrigin,
+    reason: &'static str,
+) {
+    let did_check = delegation_id.to_string();
+    let should_close = if target_status == AF_DELEGATION_STATUS_CANCELLED {
+        run_db(db, move |d| {
+            d.with_conn(|conn| {
+                let row: Option<(String, String, String, i64, i64, i64, i64)> = conn
+                    .query_row(
+                        "SELECT r.status, r.definition_sha256, l.definition_sha256, \
+                                l.generation, \
+                                COALESCE((SELECT MAX(h.generation) FROM workflow_handoffs AS h \
+                                          WHERE h.workflow_run_id = l.workflow_run_id \
+                                            AND h.step_index = l.step_index), 0), \
+                                r.current_step_index, l.step_index \
+                         FROM workflow_af_delegations AS l \
+                         JOIN workflow_runs AS r ON r.workflow_run_id = l.workflow_run_id \
+                         WHERE l.delegation_id = ?1 LIMIT 1",
+                        [did_check.as_str()],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                            ))
+                        },
+                    )
+                    .ok();
+                let Some((
+                    run_status,
+                    run_def_sha,
+                    link_def_sha,
+                    link_gen,
+                    latest_gen,
+                    cur_step_idx,
+                    link_step_idx,
+                )) = row
+                else {
+                    return Ok(false);
+                };
+                let is_terminal =
+                    matches!(run_status.as_str(), "CANCELLED" | "FAILED" | "SUCCEEDED");
+                let is_superseded = run_def_sha != link_def_sha
+                    || link_gen < latest_gen
+                    || cur_step_idx != link_step_idx;
+                Ok(is_terminal || (run_status == "RUNNING" && is_superseded))
+            })
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        true
+    };
+    if !should_close {
+        return;
+    }
+    let did = delegation_id.to_string();
+    let existing_receipt = run_db(db, move |d| d.get_af_delegation(&did))
+        .await
+        .ok()
+        .and_then(|rec| rec.receipt_json)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut receipt = Value::Object(existing_receipt);
+    if let Some(map) = receipt.as_object_mut() {
+        map.insert("verificationPending".to_string(), Value::Bool(false));
+        map.insert("reason".to_string(), Value::String(reason.to_string()));
+        if target_status == AF_DELEGATION_STATUS_CANCELLED {
+            map.insert(
+                "terminalStatus".to_string(),
+                Value::String("cancelled".to_string()),
+            );
+        }
+        if let Some(rid) = af_run_id.filter(|s| !s.trim().is_empty()) {
+            map.insert("afRunId".to_string(), Value::String(rid.to_string()));
+        }
+    }
+    let receipt = merge_origin_into_receipt(receipt, origin);
+    let upd = UpdateAfDelegationStatusInput {
+        delegation_id: delegation_id.to_string(),
+        status: target_status.to_string(),
+        af_run_id: af_run_id.map(ToString::to_string),
+        run_done_event_sha256: None,
+        tamper_verdict_sha256: None,
+        receipt_json: Some(receipt),
+    };
+    let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+    sync_db_events_and_notify(db, realtime).await;
+}
+
+async fn mark_workflow_run_needs_you_on_resume_failure(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    workflow_run_id: &str,
+    expected_state_seq: i64,
+    reason: &'static str,
+) {
+    let wf_rid = workflow_run_id.to_string();
+    let _ = run_db(db, move |d| {
+        let now = af_desk_db::write::now_millis();
+        d.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE workflow_runs \
+                 SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?3 \
+                 WHERE workflow_run_id = ?1 AND status = 'RUNNING' AND state_seq = ?2",
+                (wf_rid.as_str(), expected_state_seq, now),
+            )?;
+            if changed == 1 {
+                af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "workflow.run.needs_you",
+                    &json!({
+                        "workflowRunId": wf_rid,
+                        "reason": reason,
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+    })
+    .await;
+    sync_db_events_and_notify(db, realtime).await;
+}
+
+async fn resume_workflow_after_verified_delegation_safe(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    workflow_run_id: &str,
+    expected_state_seq: i64,
+) {
+    let wf_rid = workflow_run_id.to_string();
+    let precheck = run_db(db, move |d| {
+        let trace = d.list_workflow_steps(&wf_rid)?;
+        let Some(run) = trace.get("workflowRun") else {
+            return Ok(None);
+        };
+        if run.get("status").and_then(Value::as_str) != Some("RUNNING") {
+            return Ok(None);
+        }
+        if run.get("stateSeq").and_then(Value::as_i64) != Some(expected_state_seq) {
+            return Ok(None);
+        }
+        let Some(bot_id) = run.get("botId").and_then(Value::as_str) else {
+            return Ok(Some("workflow_state_conflict"));
+        };
+        let Some(wf_id) = run.get("workflowId").and_then(Value::as_str) else {
+            return Ok(Some("workflow_state_conflict"));
+        };
+        let pinned_sha = run.get("definitionSha256").and_then(Value::as_str);
+        let pinned_ver = run.get("definitionVersion").and_then(Value::as_i64);
+        let Some(cur_idx) = run
+            .get("currentStepIndex")
+            .and_then(Value::as_i64)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return Ok(Some("workflow_state_conflict"));
+        };
+        let def = match d.get_bot_workflow_definition(bot_id, wf_id) {
+            Ok(v) => v,
+            Err(DbError::NotFound { .. }) => return Ok(Some("definition_changed")),
+            Err(err) => return Err(err),
+        };
+        if pinned_sha
+            .is_some_and(|sha| def.get("definitionSha256").and_then(Value::as_str) != Some(sha))
+            || pinned_ver.is_some_and(|ver| def.get("version").and_then(Value::as_i64) != Some(ver))
+        {
+            return Ok(Some("definition_changed"));
+        }
+        let next_kind = def
+            .pointer("/definition/steps")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(cur_idx))
+            .and_then(|step| step.get("kind"))
+            .and_then(Value::as_str);
+        let Some(kind) = next_kind else {
+            return Ok(Some("definition_changed"));
+        };
+        let delegation_available = matches!(
+            crate::capability::capability_state(
+                crate::capability::Capability::BotsWorkflowHandoffSteps,
+                &crate::capability::ProbeCtx::default(),
+            ),
+            crate::capability::State::Available
+        );
+        if !workflow_step_executable(kind, delegation_available) {
+            return Ok(Some("workflow_step_unavailable"));
+        }
+        Ok(None)
+    })
+    .await;
+    match precheck {
+        Ok(Some(reason)) => {
+            mark_workflow_run_needs_you_on_resume_failure(
+                db,
+                realtime,
+                workflow_run_id,
+                expected_state_seq,
+                reason,
+            )
+            .await;
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            mark_workflow_run_needs_you_on_resume_failure(
+                db,
+                realtime,
+                workflow_run_id,
+                expected_state_seq,
+                resume_error_code(&err),
+            )
+            .await;
+            return;
+        }
+    }
+    let wf_rid = workflow_run_id.to_string();
+    match run_db(db, move |d| {
+        d.resume_workflow_after_verified_delegation(&wf_rid, expected_state_seq)
+    })
+    .await
+    {
+        Ok(_) => {
+            sync_db_events_and_notify(db, realtime).await;
+        }
+        Err(DbError::Conflict {
+            code: "workflow_state_conflict",
+            ..
+        }) => {
+            sync_db_events_and_notify(db, realtime).await;
+        }
+        Err(err) => {
+            mark_workflow_run_needs_you_on_resume_failure(
+                db,
+                realtime,
+                workflow_run_id,
+                expected_state_seq,
+                resume_error_code(&err),
+            )
+            .await;
+        }
+    }
+}
+
+fn resume_error_code(err: &DbError) -> &'static str {
+    match err {
+        DbError::Conflict { code, .. }
+        | DbError::Forbidden { code, .. }
+        | DbError::NotFound { code, .. }
+        | DbError::InvalidInput { code, .. } => code,
+        _ => "workflow_resume_failed",
+    }
 }
 
 async fn fail_unconfirmed_delegation(
@@ -2068,6 +3058,39 @@ pub async fn poll_af_delegation_until_terminal(
         {
             return;
         }
+        if let DelegationOrigin::Workflow {
+            ref workflow_run_id,
+            ..
+        } = ctx.origin
+        {
+            let wf_rid = workflow_run_id.clone();
+            let wf_status = run_db(&ctx.db, move |d| {
+                Ok(d.list_workflow_steps(&wf_rid).ok().and_then(|v| {
+                    v.pointer("/workflowRun/status")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                }))
+            })
+            .await
+            .ok()
+            .flatten();
+            if matches!(
+                wf_status.as_deref(),
+                Some("CANCELLED" | "FAILED" | "SUCCEEDED")
+            ) {
+                close_orphaned_workflow_delegation(
+                    &ctx.db,
+                    &ctx.realtime,
+                    &ctx.delegation_id,
+                    Some(&ctx.af_run_id),
+                    AF_DELEGATION_STATUS_CANCELLED,
+                    &ctx.origin,
+                    "workflow_terminal",
+                )
+                .await;
+                return;
+            }
+        }
 
         if run_db(&ctx.db, |d| d.is_estop_active())
             .await
@@ -2167,10 +3190,35 @@ pub async fn poll_af_delegation_until_terminal(
                         if worktree.is_none() {
                             worktree = ctx.initial_worktree.clone();
                         }
+                        if matches!(ctx.origin, DelegationOrigin::Workflow { .. }) {
+                            let pending_receipt = merge_origin_into_receipt(
+                                json!({
+                                    "afRunId": ctx.af_run_id,
+                                    "verificationPending": true,
+                                    "projectId": ctx.project_id,
+                                    "projectName": ctx.project_name,
+                                    "branch": branch,
+                                    "worktree": worktree,
+                                }),
+                                &ctx.origin,
+                            );
+                            let upd = UpdateAfDelegationStatusInput {
+                                delegation_id: ctx.delegation_id.clone(),
+                                status: last_non_terminal.clone(),
+                                af_run_id: Some(ctx.af_run_id.clone()),
+                                run_done_event_sha256: None,
+                                tamper_verdict_sha256: None,
+                                receipt_json: Some(pending_receipt),
+                            };
+                            let _ =
+                                run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await;
+                            sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
+                        }
                         match verify_finished_run(&ctx, run_done_budget, &mut run_done_cursor).await
                         {
                             DoneVerdict::Verified {
                                 summary_sha,
+                                run_done_line,
                                 run_done_event_sha256,
                                 scope_exec_output_json,
                                 base_oid,
@@ -2224,6 +3272,7 @@ pub async fn poll_af_delegation_until_terminal(
                                                 run_done_event_sha256: Some(run_done_event_sha256),
                                                 tamper_verdict_sha256: verdict_sha256,
                                                 seal: None,
+                                                workflow_evidence: None,
                                             },
                                             receipt,
                                             &final_status,
@@ -2236,6 +3285,7 @@ pub async fn poll_af_delegation_until_terminal(
                                     } => (verdict, base_commit, step_id),
                                 };
                                 let tamper_verdict_sha256 = verdict.result_sha256().to_string();
+                                let tamper_verdict_json = verdict.canonical_json();
                                 let receipt_fields = match AfRunReceipt::build(
                                     &step_id,
                                     &ctx.af_run_id,
@@ -2270,6 +3320,7 @@ pub async fn poll_af_delegation_until_terminal(
                                                 run_done_event_sha256: Some(run_done_event_sha256),
                                                 tamper_verdict_sha256: Some(tamper_verdict_sha256),
                                                 seal: None,
+                                                workflow_evidence: None,
                                             },
                                             receipt,
                                             &final_status,
@@ -2287,6 +3338,7 @@ pub async fn poll_af_delegation_until_terminal(
                                         "terminalStatus": "done",
                                         "runDoneVerified": true,
                                         "tamperPassed": true,
+                                        "verificationPending": false,
                                         "projectId": ctx.project_id,
                                         "projectName": ctx.project_name,
                                         "branch": branch,
@@ -2309,6 +3361,11 @@ pub async fn poll_af_delegation_until_terminal(
                                         run_done_event_sha256: Some(run_done_event_sha256),
                                         tamper_verdict_sha256: Some(tamper_verdict_sha256),
                                         seal: Some(receipt_fields.to_seal()),
+                                        workflow_evidence: Some((
+                                            run_done_line,
+                                            scope_exec_output_json,
+                                            tamper_verdict_json,
+                                        )),
                                     },
                                     receipt,
                                     &final_status,
@@ -2430,30 +3487,58 @@ pub async fn poll_af_delegation_until_terminal(
             && unobservable_since.is_some_and(|since| since.elapsed() >= max_wait)
             && consecutive_unobservable >= MAX_CONSECUTIVE_UNOBSERVABLE_POLLS
         {
-            let final_status = PolledAfRunStatus::Failed {
-                reason: Some(last_unobservable_reason.to_string()),
-                branch: ctx.initial_branch.clone(),
-                worktree: ctx.initial_worktree.clone(),
-            };
-            let receipt = merge_origin_into_receipt(
-                json!({
-                    "afRunId": ctx.af_run_id,
-                    "terminalStatus": "failed",
-                    "reason": last_unobservable_reason,
-                    "projectId": ctx.project_id,
-                    "projectName": ctx.project_name,
-                    "branch": ctx.initial_branch,
-                    "worktree": ctx.initial_worktree,
-                }),
-                &ctx.origin,
-            );
-            settle!(finalize_delegation(
-                &ctx,
-                AF_DELEGATION_STATUS_FAILED,
-                Finalization::default(),
-                receipt,
-                &final_status,
-            ).await, 'poll);
+            if matches!(ctx.origin, DelegationOrigin::Workflow { .. }) {
+                if last_non_terminal != AF_DELEGATION_STATUS_NEEDS_YOU {
+                    last_non_terminal = AF_DELEGATION_STATUS_NEEDS_YOU.to_string();
+                    let receipt = merge_origin_into_receipt(
+                        json!({
+                            "afRunId": ctx.af_run_id,
+                            "reason": last_unobservable_reason,
+                            "verificationPending": false,
+                            "projectId": ctx.project_id,
+                            "projectName": ctx.project_name,
+                            "branch": ctx.initial_branch,
+                            "worktree": ctx.initial_worktree,
+                        }),
+                        &ctx.origin,
+                    );
+                    let upd = UpdateAfDelegationStatusInput {
+                        delegation_id: ctx.delegation_id.clone(),
+                        status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
+                        af_run_id: Some(ctx.af_run_id.clone()),
+                        run_done_event_sha256: None,
+                        tamper_verdict_sha256: None,
+                        receipt_json: Some(receipt),
+                    };
+                    let _ = run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await;
+                    sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
+                }
+            } else {
+                let final_status = PolledAfRunStatus::Failed {
+                    reason: Some(last_unobservable_reason.to_string()),
+                    branch: ctx.initial_branch.clone(),
+                    worktree: ctx.initial_worktree.clone(),
+                };
+                let receipt = merge_origin_into_receipt(
+                    json!({
+                        "afRunId": ctx.af_run_id,
+                        "terminalStatus": "failed",
+                        "reason": last_unobservable_reason,
+                        "projectId": ctx.project_id,
+                        "projectName": ctx.project_name,
+                        "branch": ctx.initial_branch,
+                        "worktree": ctx.initial_worktree,
+                    }),
+                    &ctx.origin,
+                );
+                settle!(finalize_delegation(
+                    &ctx,
+                    AF_DELEGATION_STATUS_FAILED,
+                    Finalization::default(),
+                    receipt,
+                    &final_status,
+                ).await, 'poll);
+            }
         }
 
         let next_sleep = if last_non_terminal != AF_DELEGATION_STATUS_NEEDS_YOU
@@ -2498,6 +3583,7 @@ struct Finalization {
     run_done_event_sha256: Option<String>,
     tamper_verdict_sha256: Option<String>,
     seal: Option<AfRunSeal>,
+    workflow_evidence: Option<(String, String, String)>,
 }
 
 enum TamperCondition {
@@ -2589,6 +3675,7 @@ async fn finalize_delegation(
         run_done_event_sha256,
         tamper_verdict_sha256,
         seal,
+        workflow_evidence,
     } = finalization;
     let completion = seal.map(|seal| AfDelegationCompletion {
         delegation_id: ctx.delegation_id.clone(),
@@ -2603,30 +3690,110 @@ async fn finalize_delegation(
         tamper_verdict_sha256,
         receipt_json: Some(receipt),
     };
+    let is_workflow = matches!(ctx.origin, DelegationOrigin::Workflow { .. });
     let mut transitioned = None;
+    let mut pending_workflow_resume: Option<(String, i64)> = None;
     for attempt in 0..FINALIZE_DB_ATTEMPTS {
         if attempt > 0 && poll_interrupted(ctx).await {
             return FinalizeOutcome::Interrupted;
         }
-        let result = match completion.clone() {
-            Some(completion) => {
-                run_db(&ctx.db, move |d| {
-                    d.complete_af_delegation_verified(&completion)
-                })
-                .await
+        if is_workflow
+            && let Some(completion_val) = completion.clone()
+            && let Some((run_done_line, summary_verify_json, tamper_verdict_json)) =
+                workflow_evidence.clone()
+        {
+            let evidence = WorkflowAfCompletionEvidence {
+                completion: completion_val,
+                run_done_line,
+                summary_verify_json,
+                tamper_verdict_json,
+            };
+            match run_db(&ctx.db, move |d| {
+                d.complete_workflow_af_delegation_verified(&evidence)
+            })
+            .await
+            {
+                Ok((_, advance)) => {
+                    match advance {
+                        WorkflowDelegationAdvance::Advanced {
+                            workflow_run_id,
+                            state_seq,
+                        } => {
+                            pending_workflow_resume = Some((workflow_run_id, state_seq));
+                        }
+                        WorkflowDelegationAdvance::Ignored => {
+                            close_orphaned_workflow_delegation(
+                                &ctx.db,
+                                &ctx.realtime,
+                                &ctx.delegation_id,
+                                Some(&ctx.af_run_id),
+                                AF_DELEGATION_STATUS_CANCELLED,
+                                &ctx.origin,
+                                "workflow_terminal_or_superseded",
+                            )
+                            .await;
+                            return FinalizeOutcome::Settled;
+                        }
+                        WorkflowDelegationAdvance::NeedsYou => {
+                            close_orphaned_workflow_delegation(
+                                &ctx.db,
+                                &ctx.realtime,
+                                &ctx.delegation_id,
+                                Some(&ctx.af_run_id),
+                                AF_DELEGATION_STATUS_NEEDS_YOU,
+                                &ctx.origin,
+                                "definition_changed",
+                            )
+                            .await;
+                            return FinalizeOutcome::Settled;
+                        }
+                        WorkflowDelegationAdvance::Unlinked
+                        | WorkflowDelegationAdvance::Succeeded
+                        | WorkflowDelegationAdvance::Failed => {}
+                    }
+                    transitioned = Some(true);
+                    break;
+                }
+                Err(DbError::NotFound { .. }) => return FinalizeOutcome::Gone,
+                Err(DbError::Conflict {
+                    code: "workflow_needs_you",
+                    ..
+                }) => {
+                    close_orphaned_workflow_delegation(
+                        &ctx.db,
+                        &ctx.realtime,
+                        &ctx.delegation_id,
+                        Some(&ctx.af_run_id),
+                        AF_DELEGATION_STATUS_NEEDS_YOU,
+                        &ctx.origin,
+                        "workflow_needs_you",
+                    )
+                    .await;
+                    return FinalizeOutcome::Settled;
+                }
+                Err(_) => {}
             }
-            None => {
-                let upd = upd.clone();
-                run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await
+        } else {
+            let result = match completion.clone() {
+                Some(completion) => {
+                    run_db(&ctx.db, move |d| {
+                        d.complete_af_delegation_verified(&completion)
+                    })
+                    .await
+                }
+                None => {
+                    let upd = upd.clone();
+                    run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await
+                }
+            };
+            match result {
+                Ok((_, changed)) => {
+                    transitioned = Some(changed);
+                    break;
+                }
+                Err(DbError::NotFound { .. }) => return FinalizeOutcome::Gone,
+                Err(_) => {}
             }
-        };
-        match result {
-            Ok((_, changed)) => {
-                transitioned = Some(changed);
-                break;
-            }
-            Err(DbError::NotFound { .. }) => return FinalizeOutcome::Gone,
-            Err(_) => {}
         }
         if attempt + 1 < FINALIZE_DB_ATTEMPTS {
             tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt + 1))).await;
@@ -2638,43 +3805,55 @@ async fn finalize_delegation(
         Some(true) => {}
     }
 
-    let summary_text =
-        redact_sensitive_text_untruncated(&format_korean_delegation_completion_summary(
-            &ctx.af_run_id,
-            &ctx.project_name,
-            terminal_status,
-        ));
-    match &ctx.origin {
-        DelegationOrigin::Room { room_id, .. } => {
-            let rid = room_id.clone();
-            let text = summary_text.clone();
-            let _ = run_db(&ctx.db, move |d| {
-                d.append_p4_room_notice_message(&rid, &text, Some("af-core"))
-            })
-            .await;
-        }
-        DelegationOrigin::Bot {
-            bot_id,
-            conversation_id,
-        } => {
-            let bid = bot_id.clone();
-            let cid = conversation_id.clone();
-            let text = summary_text.clone();
-            let af_run = ctx.af_run_id.clone();
-            let pid = ctx.project_id.clone();
-            let _ = run_db(&ctx.db, move |d| {
-                d.append_bot_chat_notice_message(
-                    &bid,
-                    cid.as_deref(),
-                    &text,
-                    Some(&af_run),
-                    Some(&pid),
-                )
-            })
-            .await;
+    if !is_workflow {
+        let summary_text =
+            redact_sensitive_text_untruncated(&format_korean_delegation_completion_summary(
+                &ctx.af_run_id,
+                &ctx.project_name,
+                terminal_status,
+            ));
+        match &ctx.origin {
+            DelegationOrigin::Room { room_id, .. } => {
+                let rid = room_id.clone();
+                let text = summary_text.clone();
+                let _ = run_db(&ctx.db, move |d| {
+                    d.append_p4_room_notice_message(&rid, &text, Some("af-core"))
+                })
+                .await;
+            }
+            DelegationOrigin::Bot {
+                bot_id,
+                conversation_id,
+            } => {
+                let bid = bot_id.clone();
+                let cid = conversation_id.clone();
+                let text = summary_text.clone();
+                let af_run = ctx.af_run_id.clone();
+                let pid = ctx.project_id.clone();
+                let _ = run_db(&ctx.db, move |d| {
+                    d.append_bot_chat_notice_message(
+                        &bid,
+                        cid.as_deref(),
+                        &text,
+                        Some(&af_run),
+                        Some(&pid),
+                    )
+                })
+                .await;
+            }
+            DelegationOrigin::Workflow { .. } => {}
         }
     }
     sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
+    if let Some((workflow_run_id, state_seq)) = pending_workflow_resume {
+        resume_workflow_after_verified_delegation_safe(
+            &ctx.db,
+            &ctx.realtime,
+            &workflow_run_id,
+            state_seq,
+        )
+        .await;
+    }
     FinalizeOutcome::Settled
 }
 
@@ -3064,6 +4243,110 @@ mod tests {
         assert_eq!(parse_resume_after_seq("resume --after-seq1000"), None);
         assert_eq!(parse_resume_after_seq("--after-seq 1000abc"), None);
         assert_eq!(parse_resume_after_seq("--after-seq1000 7"), None);
+    }
+
+    #[test]
+    fn parse_af_summary_rejects_duplicate_nested_keys_and_identity_mismatch() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let dup_nested =
+            format!(r#"{{"summary":{{"sha":"{sha}","verify":[],"verify":{{"bad":true}}}}}}"#);
+        assert!(parse_af_summary(&dup_nested, Some("repo-1"), Some("af-1")).is_none());
+        let dup_top = format!(
+            r#"{{"project":"repo-other","project":"repo-1","summary":{{"sha":"{sha}","verify":[]}}}}"#
+        );
+        assert!(parse_af_summary(&dup_top, Some("repo-1"), Some("af-1")).is_none());
+        let wrong_project = json!({
+            "project": "repo-other",
+            "run": "af-1",
+            "summary": { "sha": sha, "verify": [] }
+        })
+        .to_string();
+        assert!(parse_af_summary(&wrong_project, Some("repo-1"), Some("af-1")).is_none());
+        let wrong_run = json!({
+            "project": "repo-1",
+            "run": "af-other",
+            "summary": { "sha": sha, "verify": [] }
+        })
+        .to_string();
+        assert!(parse_af_summary(&wrong_run, Some("repo-1"), Some("af-1")).is_none());
+        let matching = json!({
+            "project": { "id": "repo-1" },
+            "run": "af-1",
+            "summary": { "sha": sha, "verify": [] }
+        })
+        .to_string();
+        assert_eq!(
+            parse_af_summary(&matching, Some("repo-1"), Some("af-1"))
+                .map(|s| s.sha)
+                .as_deref(),
+            Some(sha)
+        );
+    }
+
+    #[test]
+    fn parse_board_run_id_matches_request_and_origin_strictly() {
+        let board = json!({
+            "schema": "af-board/1",
+            "project": { "id": "repo-1" },
+            "runs": [
+                {
+                    "run": "af-run-found",
+                    "request_id": "req-1",
+                    "origin": "bot:step-1"
+                }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            parse_board_run_id_for_request_or_origin(&board, "repo-1", "req-1", "bot:step-1")
+                .as_deref(),
+            Some("af-run-found")
+        );
+        assert_eq!(
+            parse_board_run_id_for_request_or_origin(&board, "repo-other", "req-1", "bot:step-1"),
+            None
+        );
+        assert_eq!(
+            parse_board_run_id_for_request_or_origin(&board, "repo-1", "req-1", "bot:other"),
+            None
+        );
+        assert_eq!(
+            parse_board_run_id_for_request_or_origin(&board, "repo-1", "req-other", "bot:step-1"),
+            None
+        );
+    }
+
+    #[test]
+    fn workflow_step_executable_keeps_ai_and_review_closed() {
+        assert!(workflow_step_executable("ask_owner", false));
+        assert!(workflow_step_executable("delegate_af", true));
+        assert!(!workflow_step_executable("delegate_af", false));
+        assert!(!workflow_step_executable("ai", true));
+        assert!(!workflow_step_executable("review", true));
+    }
+
+    #[test]
+    fn reconstruct_origin_restores_workflow_origin() {
+        let mut rec = legacy_record("wf:wfr-1:af_delegate_1", "bot:af_delegate_1");
+        rec.receipt_json = Some(json!({
+            "originKind": "workflow",
+            "originBotId": "bot-wf",
+            "originWorkflowRunId": "wfr-1",
+            "originHandoffId": "hoff-1",
+            "origin": "bot:af_delegate_1"
+        }));
+        match reconstruct_delegation_origin(&rec) {
+            DelegationOrigin::Workflow {
+                bot_id,
+                workflow_run_id,
+                handoff_id,
+            } => {
+                assert_eq!(bot_id, "bot-wf");
+                assert_eq!(workflow_run_id, "wfr-1");
+                assert_eq!(handoff_id, "hoff-1");
+            }
+            other => panic!("expected workflow origin, got {other:?}"),
+        }
     }
 
     struct TempDelegationDb {

@@ -34,6 +34,50 @@ fn ro_err(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
     })
 }
 
+pub(crate) fn include_delegation_from_query(raw_query: Option<&str>) -> bool {
+    let Some(raw) = raw_query else {
+        return false;
+    };
+    raw.split('&').any(|pair| {
+        let mut parts = pair.splitn(2, '=');
+        matches!(parts.next(), Some("includeDelegation"))
+            && matches!(parts.next(), Some("1" | "true"))
+    })
+}
+
+fn strip_delegation_from_run_obj(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("delegation");
+        obj.remove("verifiedStepIndexes");
+    }
+}
+
+pub(crate) fn strip_delegation_fields(val: &mut Value, include_delegation: bool) {
+    if include_delegation {
+        return;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(run) = obj.get_mut("workflowRun") {
+        strip_delegation_from_run_obj(run);
+    }
+    if let Some(list) = obj.get_mut("workflows").and_then(Value::as_array_mut) {
+        for item in list {
+            strip_delegation_from_run_obj(item);
+        }
+    }
+    if let Some(list) = obj.get_mut("items").and_then(Value::as_array_mut) {
+        for item in list {
+            strip_delegation_from_run_obj(item);
+        }
+    }
+    if obj.contains_key("workflowRunId") {
+        obj.remove("delegation");
+        obj.remove("verifiedStepIndexes");
+    }
+}
+
 async fn reply(
     ctx: &Batch3Context<'_>,
     st: StatusCode,
@@ -41,7 +85,8 @@ async fn reply(
     res: Result<Value, DbError>,
 ) -> Response<Full<Bytes>> {
     match res {
-        Ok(p) => {
+        Ok(mut p) => {
+            strip_delegation_fields(&mut p, include_delegation_from_query(ctx.raw_query));
             if notify {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
@@ -312,11 +357,29 @@ pub async fn handle_bot_workflows_subroute(
                 },
             );
         });
-        if def["definition"]["steps"]
-            .as_array()
-            .is_some_and(|steps| steps.iter().any(|s| s["kind"] == "connector_read"))
-        {
-            return Some(personal::execute(ctx, def, body).await);
+        let delegation_available = matches!(
+            crate::capability::capability_state(
+                crate::capability::Capability::BotsWorkflowHandoffSteps,
+                &crate::capability::ProbeCtx::default(),
+            ),
+            crate::capability::State::Available
+        );
+        if let Some(steps) = def["definition"]["steps"].as_array() {
+            if steps.iter().any(|s| s["kind"] == "connector_read") {
+                return Some(personal::execute(ctx, def, body).await);
+            }
+            if let Some(blocked_kind) = steps.iter().filter_map(|s| s["kind"].as_str()).find(|k| {
+                !crate::features::af_cli::delegation::workflow_step_executable(
+                    k,
+                    delegation_available,
+                )
+            }) {
+                return Some(ctx.err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "workflow_step_unavailable",
+                    &format!("Workflow step kind `{blocked_kind}` is not available yet"),
+                ));
+            }
         }
         if is_executable_delegate_af_request(&def, &body)
             && let crate::capability::State::Unavailable(reason) =
@@ -333,7 +396,7 @@ pub async fn handle_bot_workflows_subroute(
             ));
         }
         let r = run_db(ctx.db, move |db| {
-            db.start_bot_workflow_run(&bid, &wf_id, &body)
+            db.start_bot_workflow_run_with_delegate_af(&bid, &wf_id, &body)
         })
         .await;
         return Some(reply(ctx, StatusCode::CREATED, true, r).await);
@@ -508,10 +571,125 @@ pub async fn handle_workflow_handoff_complete(
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
         return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
     }
+    let approved = out["approved"].as_bool().unwrap_or(false);
+    let requested_generation = out.get("generation").and_then(Value::as_i64);
+    let rid_lookup = rid.clone();
+    let hid_lookup = hid.clone();
+    let handoff_meta = run_db(ctx.db, move |db| {
+        let trace = match db.list_workflow_steps(&rid_lookup) {
+            Ok(v) => v,
+            Err(DbError::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let bot_id = trace
+            .pointer("/workflowRun/botId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let handoff = trace
+            .get("handoffs")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find(|h| {
+                    h.get("handoffId").and_then(Value::as_str) == Some(hid_lookup.as_str())
+                })
+            });
+        let Some(handoff) = handoff else {
+            return Ok(None);
+        };
+        let kind = handoff
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let generation = handoff.get("generation").and_then(Value::as_i64);
+        let repo_id = handoff
+            .pointer("/goal/repoId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let task_summary = handoff
+            .pointer("/goal/taskSummary")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        Ok(Some((bot_id, kind, generation, repo_id, task_summary)))
+    })
+    .await;
+    let handoff_meta = match handoff_meta {
+        Ok(meta) => meta,
+        Err(e) => return db_error_response(e, &ctx.as_batch1()),
+    };
+    if approved
+        && let Some((bot_id_opt, Some(kind), handoff_gen_opt, repo_opt, task_opt)) = handoff_meta
+    {
+        let delegation_available = matches!(
+            crate::capability::capability_state(
+                crate::capability::Capability::BotsWorkflowHandoffSteps,
+                &crate::capability::ProbeCtx::default(),
+            ),
+            crate::capability::State::Available
+        );
+        if !crate::features::af_cli::delegation::workflow_step_executable(
+            &kind,
+            delegation_available,
+        ) {
+            return ctx.err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "workflow_step_unavailable",
+                &format!("Workflow step kind `{kind}` is not available yet"),
+            );
+        }
+        if kind == "delegate_af" {
+            let Some(bot_id) = bot_id_opt else {
+                return ctx.err(
+                    StatusCode::CONFLICT,
+                    "workflow_state_conflict",
+                    "Workflow run missing botId",
+                );
+            };
+            let Some(handoff_gen) = handoff_gen_opt else {
+                return ctx.err(
+                    StatusCode::CONFLICT,
+                    "workflow_state_conflict",
+                    "Workflow handoff missing generation",
+                );
+            };
+            let Some(repo_id) = repo_opt.filter(|s| !s.trim().is_empty()) else {
+                return ctx.err(
+                    StatusCode::CONFLICT,
+                    "handoff_stale_step",
+                    "Workflow handoff missing repoId",
+                );
+            };
+            let Some(task_summary) = task_opt.filter(|s| !s.trim().is_empty()) else {
+                return ctx.err(
+                    StatusCode::CONFLICT,
+                    "handoff_stale_step",
+                    "Workflow handoff missing taskSummary",
+                );
+            };
+            let generation = requested_generation.unwrap_or(handoff_gen);
+            let res =
+                crate::features::af_cli::delegation::approve_and_spawn_workflow_af_delegation(
+                    ctx.db,
+                    ctx.realtime,
+                    ctx.data_dir,
+                    crate::features::af_cli::delegation::WorkflowDelegationApproveRequest {
+                        workflow_run_id: rid,
+                        handoff_id: hid,
+                        generation,
+                        bot_id,
+                        repo_id,
+                        task_summary,
+                        actor: ctx.actor.to_string(),
+                    },
+                    ctx.state.subscribe_shutdown(),
+                )
+                .await;
+            return reply(ctx, StatusCode::OK, false, res).await;
+        }
+    }
     let shadow_rid = rid.clone();
     let shadow_hid = hid.clone();
     let r = run_db(ctx.db, move |db| {
-        db.complete_workflow_handoff_and_advance(&rid, &hid, &out)
+        db.complete_workflow_handoff_and_advance_with_delegate_af(&rid, &hid, &out)
     })
     .await;
     if r.is_ok() {

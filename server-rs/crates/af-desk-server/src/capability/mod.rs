@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bots_workflow_handoff_steps_is_disabled_and_unrouted() {
+    async fn bots_workflow_handoff_steps_is_available_and_unrouted() {
         use http_body_util::BodyExt;
 
         let row = rows()
@@ -730,7 +730,7 @@ mod tests {
         assert!(row.routes.is_empty());
         assert_eq!(
             capability_state(Capability::BotsWorkflowHandoffSteps, &ProbeCtx::default()),
-            State::Unavailable(Reason::Disabled)
+            State::Available
         );
         assert_eq!(
             match_route(&Method::POST, "/api/bots/b1/workflows/w1/run").map(|r| r.capability),
