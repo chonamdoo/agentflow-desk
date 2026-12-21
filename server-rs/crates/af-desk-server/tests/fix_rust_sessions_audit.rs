@@ -99,10 +99,11 @@ fn init_git_repo(dir: &Path) {
     run_git_sync(dir, &["commit", "-m", "init"]);
 }
 
-async fn http_req(
+async fn http_req_with_token(
     port: u16,
     method: Method,
     path: &str,
+    token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
@@ -118,8 +119,10 @@ async fn http_req(
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        .header("host", format!("127.0.0.1:{port}"));
+    if let Some(tok) = token {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
     let payload = match body {
         Some(val) => {
             builder = builder.header("content-type", "application/json");
@@ -140,6 +143,15 @@ async fn http_req(
         .to_bytes();
     let json = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     (status, json)
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    http_req_with_token(port, method, path, Some(TEST_TOKEN), body).await
 }
 
 async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningServer {
@@ -2557,9 +2569,122 @@ async fn manual_removal_error_precedence_and_safety_gates() {
     assert_eq!(st_get_done, StatusCode::CONFLICT);
     assert_eq!(body_get_done["error"]["code"], "worktree_removed");
     let (st_post_done, body_post_done) =
-        http_req(port, Method::POST, &endpoint, Some(valid_body)).await;
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
     assert_eq!(st_post_done, StatusCode::CONFLICT);
     assert_eq!(body_post_done["error"]["code"], "worktree_removed");
+
+    let (st_unarch_after, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/unarchive"),
+        None,
+    )
+    .await;
+    assert_eq!(st_unarch_after, StatusCode::OK);
+    let (st_get_unarch_done, body_get_unarch_done) =
+        http_req(port, Method::GET, &endpoint, None).await;
+    assert_eq!(st_get_unarch_done, StatusCode::CONFLICT);
+    assert_eq!(body_get_unarch_done["error"]["code"], "worktree_removed");
+    let (st_post_unarch_done, body_post_unarch_done) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body)).await;
+    assert_eq!(st_post_unarch_done, StatusCode::CONFLICT);
+    assert_eq!(body_post_unarch_done["error"]["code"], "worktree_removed");
+
+    let wt_detached = root.join("wt-detached-local");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_detached.to_str().expect("wt detached"),
+            "HEAD",
+        ],
+    );
+    fs::write(wt_detached.join("detached.txt"), "keep local commit\n").expect("detached file");
+    run_git_sync(&wt_detached, &["add", "detached.txt"]);
+    run_git_sync(&wt_detached, &["commit", "-m", "detached commit"]);
+    let detached_sha = git_stdout_sync(&wt_detached, &["rev-parse", "HEAD"]);
+    let (st_det_sess, det_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": wt_detached.display().to_string(),
+            "worktreePath": wt_detached.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_det_sess, StatusCode::CREATED);
+    let det_sid = det_sess["sessionId"].as_str().expect("det sid");
+    let _ = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{det_sid}/archive"),
+        None,
+    )
+    .await;
+    let det_ep = format!("/api/sessions/{det_sid}/worktree-removal");
+    let (st_det_get, det_target) = http_req(port, Method::GET, &det_ep, None).await;
+    assert_eq!(st_det_get, StatusCode::OK, "{det_target}");
+    let det_post_body = json!({
+        "sessionId": det_sid,
+        "projectId": project_id,
+        "worktreePath": det_target["worktreePath"],
+        "expectedFingerprint": det_target["expectedFingerprint"],
+        "confirm": true
+    });
+    let (st_det_post, det_post_err) =
+        http_req(port, Method::POST, &det_ep, Some(det_post_body.clone())).await;
+    assert_eq!(st_det_post, StatusCode::CONFLICT, "{det_post_err}");
+    assert_eq!(det_post_err["error"]["code"], "worktree_unsafe");
+    assert!(wt_detached.join("detached.txt").exists());
+    assert_eq!(
+        git_stdout_sync(&wt_detached, &["rev-parse", "HEAD"]),
+        detached_sha
+    );
+
+    let (st_pair, pair) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair, StatusCode::OK, "{pair}");
+    let pair_code = pair["code"].as_str().expect("pair code");
+    let (st_ex, ex) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        None,
+        Some(json!({
+            "code": pair_code,
+            "deviceName": "Test Mobile",
+            "host": format!("127.0.0.1:{port}")
+        })),
+    )
+    .await;
+    assert_eq!(st_ex, StatusCode::OK, "{ex}");
+    let mobile_token = ex["sessionToken"].as_str().expect("mobile token");
+    let (st_mob_get, mob_get_err) =
+        http_req_with_token(port, Method::GET, &det_ep, Some(mobile_token), None).await;
+    assert_eq!(st_mob_get, StatusCode::FORBIDDEN, "{mob_get_err}");
+    assert_eq!(mob_get_err["error"]["code"], "owner_required");
+    let (st_mob_post, mob_post_err) = http_req_with_token(
+        port,
+        Method::POST,
+        &det_ep,
+        Some(mobile_token),
+        Some(det_post_body),
+    )
+    .await;
+    assert_eq!(st_mob_post, StatusCode::FORBIDDEN, "{mob_post_err}");
+    assert_eq!(mob_post_err["error"]["code"], "owner_required");
+    assert!(wt_detached.join("detached.txt").exists());
 
     let wt_missing = root.join("wt-missing");
     let (st_ms, ms) = http_req(

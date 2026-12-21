@@ -2567,6 +2567,46 @@ async fn verify_worktree_removal(
             "The worktree contains submodules or its index could not be read, so it was kept",
         ));
     }
+    if git_stdout(canon_wt, &["symbolic-ref", "-q", "HEAD"])
+        .await
+        .map_err(still_running)?
+        .is_none()
+    {
+        let Some(head_raw) = git_stdout(canon_wt, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await
+            .map_err(still_running)?
+        else {
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "unsafe_worktree",
+                "Could not verify the detached HEAD commit before removal, so the worktree was kept",
+            ));
+        };
+        let head_oid = String::from_utf8_lossy(&head_raw).trim().to_string();
+        if head_oid.is_empty() {
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "unsafe_worktree",
+                "Could not verify the detached HEAD commit before removal, so the worktree was kept",
+            ));
+        }
+        let Some(unpreserved) = git_stdout(
+            canon_wt,
+            &["rev-list", &head_oid, "--not", "--exclude=HEAD", "--all"],
+        )
+        .await
+        .map_err(still_running)?
+        else {
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "unsafe_worktree",
+                "Could not verify whether detached HEAD commits are preserved by a ref, so the worktree was kept",
+            ));
+        };
+        if !unpreserved.iter().all(u8::is_ascii_whitespace) {
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "unsafe_worktree",
+                "The worktree has detached HEAD commits not reachable from any ref, so it was kept",
+            ));
+        }
+    }
     match git_stdout(
         canon_wt,
         &[

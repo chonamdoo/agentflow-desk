@@ -170,18 +170,18 @@ async fn handle_get_session_worktree_removal(
             )));
         }
         session.validate_wire_role()?;
-        if session.archived_at.is_none() {
-            return Ok(Err((
-                StatusCode::CONFLICT,
-                "session_not_archived",
-                "Archive the session before removing its worktree",
-            )));
-        }
         if session.worktree_removed_at.is_some() {
             return Ok(Err((
                 StatusCode::CONFLICT,
                 "worktree_removed",
                 "Worktree has already been removed",
+            )));
+        }
+        if session.archived_at.is_none() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "session_not_archived",
+                "Archive the session before removing its worktree",
             )));
         }
         let Some(wt_path) = session
@@ -287,18 +287,18 @@ async fn handle_post_session_worktree_removal(
             )));
         }
         session.validate_wire_role()?;
-        if session.archived_at.is_none() {
-            return Ok(Err((
-                StatusCode::CONFLICT,
-                "session_not_archived",
-                "Archive the session before removing its worktree",
-            )));
-        }
         if session.worktree_removed_at.is_some() {
             return Ok(Err((
                 StatusCode::CONFLICT,
                 "worktree_removed",
                 "Worktree has already been removed",
+            )));
+        }
+        if session.archived_at.is_none() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "session_not_archived",
+                "Archive the session before removing its worktree",
             )));
         }
         let Some(wt_path) = session
