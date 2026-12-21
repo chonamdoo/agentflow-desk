@@ -25,6 +25,41 @@ async function assertTabs(tabs, frame, width, height, key) {
   return bounds;
 }
 
+async function openInputTools(frame) {
+  await frame.getByRole("button",{name:"입력 도구",exact:true}).click();
+  const dialog = frame.getByRole("dialog",{name:"입력 도구",exact:true});
+  await dialog.waitFor({state:"visible"});
+  return dialog;
+}
+
+async function checkInputToolsRegression(page, device, theme) {
+  await page.setViewportSize({width:360,height:740});
+  const dStartKey = ["d-start",device,theme,"360-tools"].join("-");
+  const dStartFrame = await preview(page,device,theme,"d-start");
+  const dStartTools = await openInputTools(dStartFrame);
+  await dStartTools.getByRole("button",{name:"프로젝트에서 시작",exact:true}).click();
+  const picker = dStartFrame.getByRole("dialog",{name:"프로젝트 찾기",exact:true});
+  await picker.waitFor({state:"visible"});
+  await picker.getByRole("searchbox",{name:"프로젝트 검색",exact:true}).waitFor({state:"visible"});
+  await picker.getByRole("button",{name:"atlas-api",exact:true}).waitFor({state:"visible"});
+  console.log(dStartKey,"pass");
+
+  const baseHomeKey = ["base-home",device,theme,"360-tools"].join("-");
+  const baseHomeFrame = await preview(page,device,theme,"base-home");
+  const baseHomeTools = await openInputTools(baseHomeFrame);
+  const more = baseHomeTools.locator("summary",{hasText:"추가 작업"}).first();
+  await more.waitFor({state:"visible"});
+  await more.click();
+  const newWork = baseHomeTools.getByRole("button",{name:"새 작업",exact:true});
+  await newWork.waitFor({state:"visible"});
+  assert(await newWork.isEnabled(),baseHomeKey+" 새 작업 enabled");
+  await baseHomeTools.getByRole("button",{name:"봇 고르기 · 만들기",exact:true}).click();
+  const botModal = baseHomeFrame.getByRole("dialog",{name:"봇 고르기",exact:true});
+  await botModal.waitFor({state:"visible"});
+  await botModal.getByRole("heading",{name:"봇 고르기",exact:true}).waitFor({state:"visible"});
+  console.log(baseHomeKey,"pass");
+}
+
 async function check(device, theme) {
   const page = await browser.newPage({ offline:true, reducedMotion:"reduce" });
   page.setDefaultTimeout(4000);
@@ -40,6 +75,7 @@ async function check(device, theme) {
       let suppState;
       if (id === "supp-composer") {
         const recKey = [id,device,theme,"recording-320"].join("-");
+        assert.deepEqual(page.viewportSize(),{width:320,height:568},recKey+" viewport");
         await assertTabs(tabs,frame,320,568,recKey);
         suppState = await cancelRecordingFixture(frame,recKey);
         const composer = frame.locator(".af-entry:visible").first();
@@ -118,6 +154,7 @@ async function check(device, theme) {
         if(id === "flow-test")assert.equal(await field.inputValue(),"한글 초안 유지");
       }
     }
+    if(device !== "Web")await checkInputToolsRegression(page,device,theme);
   } finally { await page.close(); }
 }
 
