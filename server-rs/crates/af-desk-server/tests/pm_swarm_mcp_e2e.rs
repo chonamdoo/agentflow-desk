@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -8,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
+use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use af_desk_server::mcp_contract::validate_codemode_tool_descriptor;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -105,7 +107,23 @@ scenario_file = os.path.join(log, "scenario")
 scenario = open(scenario_file).read().strip() if os.path.exists(scenario_file) else ""
 ctx_file = os.path.join(log, "ctx.json")
 ctx = json.load(open(ctx_file)) if os.path.exists(ctx_file) else {}
-record = {"argv": argv, "servers": sorted(servers), "pm": None, "ro": None, "scenario": scenario}
+provider_sid = ("codex-pm-%d" if "exec" in argv else "claude-pm-%d") % os.getpid()
+resume_sid = None
+for i, arg in enumerate(argv):
+    if arg in ("--resume", "resume") and i + 1 < len(argv):
+        resume_sid = argv[i + 1]
+        break
+stdin_prompt = sys.stdin.read() if "acp" not in argv and "exec" in argv and "-" in argv else ""
+record = {
+    "argv": argv,
+    "servers": sorted(servers),
+    "pm": None,
+    "ro": None,
+    "scenario": scenario,
+    "provider_session_id": provider_sid,
+    "resume_session_id": resume_sid,
+    "stdin_prompt": stdin_prompt,
+}
 
 def rpc(name, method, params=None, rid=1):
     srv = servers[name]
@@ -214,14 +232,13 @@ with open(tmp_path, "w") as f:
     json.dump(record, f)
 os.replace(tmp_path, call_path)
 if "exec" in argv:
-    print(json.dumps({"type":"thread.started","thread_id":"codex-pm"}))
+    print(json.dumps({"type":"thread.started","thread_id":provider_sid}))
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))
     print(json.dumps({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}))
     sys.exit(0)
-sid = "claude-pm-%d" % os.getpid()
-print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}))
-print(json.dumps({"type": "assistant", "message": {"id": "m" + sid, "content": [{"type": "text", "text": "ok"}]}}))
-print(json.dumps({"type": "result", "subtype": "success", "session_id": sid, "result": "ok"}))
+print(json.dumps({"type": "system", "subtype": "init", "session_id": provider_sid}))
+print(json.dumps({"type": "assistant", "message": {"id": "m" + provider_sid, "content": [{"type": "text", "text": "ok"}]}}))
+print(json.dumps({"type": "result", "subtype": "success", "session_id": provider_sid, "result": "ok"}))
 "#;
 
 fn fake_af_script(root: &Path) -> String {
@@ -324,6 +341,19 @@ impl Drop for Fx {
     }
 }
 
+fn redact_api_payload(payload: &Value) -> String {
+    let code = payload["error"]["code"]
+        .as_str()
+        .or_else(|| payload["code"].as_str())
+        .unwrap_or("none");
+    let status = payload["session"]["status"]
+        .as_str()
+        .or_else(|| payload["status"].as_str())
+        .unwrap_or("none");
+    let turns = payload["turns"].as_array().map_or(0, Vec::len);
+    format!("error_code={code} status={status} turns={turns}")
+}
+
 fn acp_report(detail: &Value) -> Value {
     let text = detail["items"]
         .as_array()
@@ -335,7 +365,7 @@ fn acp_report(detail: &Value) -> Value {
                 .as_str()
                 .filter(|_| i["item"]["kind"] == "assistant_message")
         })
-        .unwrap_or_else(|| panic!("missing ACP reply: {}", detail["turns"]));
+        .unwrap_or_else(|| panic!("missing ACP reply: {}", redact_api_payload(detail)));
     serde_json::from_str(text).unwrap()
 }
 
@@ -347,44 +377,85 @@ struct Seeded {
 }
 
 #[derive(Clone, Copy)]
-enum TurnTarget<'a> {
-    TurnId {
-        session_id: &'a str,
-        turn_id: &'a str,
-    },
-    TurnIndex {
-        session_id: &'a str,
-        turn_index: usize,
-    },
+enum TurnSelector<'a> {
+    TurnId(&'a str),
+    TurnIndex(usize),
+}
+
+#[derive(Clone, Copy)]
+struct TurnTarget<'a> {
+    session_id: &'a str,
+    selector: TurnSelector<'a>,
+    prompt: &'a str,
+    prior_records: Option<&'a BTreeSet<String>>,
 }
 
 impl<'a> TurnTarget<'a> {
-    fn turn_id(session_id: &'a str, turn_id: &'a str) -> Self {
-        Self::TurnId {
+    fn turn_id(session_id: &'a str, turn_id: &'a str, prompt: &'a str) -> Self {
+        Self {
             session_id,
-            turn_id,
+            selector: TurnSelector::TurnId(turn_id),
+            prompt,
+            prior_records: None,
         }
     }
 
-    fn turn_index(session_id: &'a str, turn_index: usize) -> Self {
-        Self::TurnIndex {
+    fn turn_index(session_id: &'a str, turn_index: usize, prompt: &'a str) -> Self {
+        Self {
             session_id,
-            turn_index,
+            selector: TurnSelector::TurnIndex(turn_index),
+            prompt,
+            prior_records: None,
         }
+    }
+
+    fn after_snapshot(mut self, prior_records: &'a BTreeSet<String>) -> Self {
+        self.prior_records = Some(prior_records);
+        self
     }
 
     fn session_id(self) -> &'a str {
-        match self {
-            Self::TurnId { session_id, .. } | Self::TurnIndex { session_id, .. } => session_id,
-        }
+        self.session_id
     }
+}
+
+fn extract_record_prompt(record: &Value) -> Option<&str> {
+    let args = record["argv"].as_array()?;
+    let raw = if let Some(idx) = args.iter().position(|a| a.as_str() == Some("-p")) {
+        args.get(idx + 1).and_then(Value::as_str)?
+    } else if args.iter().any(|a| a.as_str() == Some("exec")) {
+        let last = args.last().and_then(Value::as_str)?;
+        if last == "-" {
+            record["stdin_prompt"].as_str()?
+        } else {
+            last
+        }
+    } else {
+        return None;
+    };
+    let unwrapped = raw
+        .rsplit_once("\n[User Message]\n")
+        .map(|(_, msg)| msg)
+        .or_else(|| raw.strip_prefix("[User Message]\n"))
+        .unwrap_or(raw);
+    Some(unwrapped.trim())
+}
+
+fn record_matches_prompt(record: &Value, prompt: &str) -> bool {
+    !prompt.is_empty() && extract_record_prompt(record) == Some(prompt.trim())
+}
+
+fn detail_resume_token(detail: &Value) -> Option<&str> {
+    detail["session"]["resumeToken"]
+        .as_str()
+        .filter(|s| !s.is_empty())
 }
 
 fn turn_failure_code(detail: &Value, target: TurnTarget<'_>) -> Option<String> {
     let turns = detail["turns"].as_array()?;
-    let turn = match target {
-        TurnTarget::TurnId { turn_id, .. } => turns.iter().find(|t| t["id"] == turn_id)?,
-        TurnTarget::TurnIndex { turn_index, .. } => turns.get(turn_index)?,
+    let turn = match target.selector {
+        TurnSelector::TurnId(turn_id) => turns.iter().find(|t| t["id"] == turn_id)?,
+        TurnSelector::TurnIndex(turn_index) => turns.get(turn_index)?,
     };
     match turn["status"].as_str()? {
         "failed" => Some(
@@ -395,6 +466,7 @@ fn turn_failure_code(detail: &Value, target: TurnTarget<'_>) -> Option<String> {
                 .to_string(),
         ),
         "cancelled" => Some("cancelled".to_string()),
+        "interrupted" => Some("interrupted".to_string()),
         _ => None,
     }
 }
@@ -406,6 +478,58 @@ impl Fx {
 
     fn db(&self) -> DeskDb {
         DeskDb::open(&self.sub("data").join("agentflow.db"), None).expect("db")
+    }
+
+    fn readonly_conn(&self) -> Connection {
+        let conn = Connection::open_with_flags(
+            self.sub("data").join("agentflow.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("readonly db");
+        conn.busy_timeout(Duration::from_millis(5000))
+            .expect("readonly busy_timeout");
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .expect("readonly query_only");
+        conn
+    }
+
+    fn set_estop_direct(&self, enabled: bool) {
+        let mut conn = Connection::open_with_flags(
+            self.sub("data").join("agentflow.db"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .expect("rw db");
+        conn.busy_timeout(Duration::from_millis(5000))
+            .expect("rw busy_timeout");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("estop tx");
+        let current_epoch = tx
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop_epoch' LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .expect("read estop_epoch")
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let next_epoch = current_epoch + 1;
+        let now = chrono::Utc::now().timestamp_millis();
+        let val = if enabled { "true" } else { "false" };
+        tx.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', ?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![val, now],
+        )
+        .expect("write estop");
+        tx.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', ?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![next_epoch.to_string(), now],
+        )
+        .expect("write estop_epoch");
+        tx.commit().expect("commit estop");
     }
 
     async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
@@ -578,7 +702,7 @@ impl Fx {
                 Some(json!({ "name": name, "path": path.display().to_string() })),
             )
             .await;
-        assert_eq!(st, StatusCode::CREATED, "{out}");
+        assert_eq!(st, StatusCode::CREATED, "{}", redact_api_payload(&out));
         out["project"]["id"].as_str().unwrap().to_string()
     }
 
@@ -595,7 +719,7 @@ impl Fx {
                 })),
             )
             .await;
-        assert_eq!(st, StatusCode::CREATED, "{out}");
+        assert_eq!(st, StatusCode::CREATED, "{}", redact_api_payload(&out));
         out["sessionId"].as_str().unwrap().to_string()
     }
 
@@ -653,8 +777,13 @@ impl Fx {
                 Some(json!({"provider":provider})),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{role}");
-        assert_eq!(role["session"]["provider"], provider, "{role}");
+        assert_eq!(status, StatusCode::OK, "{}", redact_api_payload(&role));
+        assert_eq!(
+            role["session"]["provider"],
+            provider,
+            "{}",
+            redact_api_payload(&role)
+        );
         let (st, resp) = self
             .api(
                 Method::POST,
@@ -667,10 +796,13 @@ impl Fx {
                 })),
             )
             .await;
-        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&resp));
         let pm_session = resp["sessionId"].as_str().expect("pm session").to_string();
         let boot = self.wait_idle(&pm_session, 1).await;
-        if let Some(err_code) = turn_failure_code(&boot, TurnTarget::turn_index(&pm_session, 0)) {
+        if let Some(err_code) = turn_failure_code(
+            &boot,
+            TurnTarget::turn_index(&pm_session, 0, "bootstrap the PM session"),
+        ) {
             panic!(
                 "turn failed before matching record: scenario=bootstrap step=seed error_code={err_code}"
             );
@@ -732,20 +864,62 @@ impl Fx {
         turn_failure_code(&detail, target)
     }
 
+    fn db_session_resume_token(&self, session_id: &str) -> Option<String> {
+        self.readonly_conn()
+            .query_row(
+                "SELECT resume_token FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .expect("read session resume_token")
+            .flatten()
+            .filter(|s| !s.is_empty())
+    }
+
+    fn record_matches_session(
+        &self,
+        record: &Value,
+        session_id: &str,
+        detail: Option<&Value>,
+    ) -> bool {
+        let api_token = detail.and_then(detail_resume_token);
+        let candidates = [
+            record["provider_session_id"]
+                .as_str()
+                .filter(|s| !s.is_empty()),
+            record["resume_session_id"]
+                .as_str()
+                .filter(|s| !s.is_empty()),
+        ];
+        if candidates
+            .into_iter()
+            .flatten()
+            .any(|pid| api_token == Some(pid))
+        {
+            return true;
+        }
+        let db_token = self.db_session_resume_token(session_id);
+        candidates
+            .into_iter()
+            .flatten()
+            .any(|pid| db_token.as_deref() == Some(pid))
+    }
+
     async fn wait_idle(&self, sid: &str, min_turns: usize) -> Value {
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 let (st, detail) = self
                     .api(Method::GET, &format!("/api/sessions/{sid}"), None)
                     .await;
-                assert_eq!(st, StatusCode::OK, "{detail}");
+                assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&detail));
                 let turns_arr = detail["turns"].as_array();
                 let turns = turns_arr.map_or(0, Vec::len);
                 let all_settled = turns_arr.is_some_and(|ts| {
                     ts.iter().all(|t| {
                         matches!(
                             t["status"].as_str(),
-                            Some("completed" | "failed" | "cancelled")
+                            Some("completed" | "failed" | "cancelled" | "interrupted")
                         )
                     })
                 });
@@ -759,17 +933,51 @@ impl Fx {
         .expect("session idle")
     }
 
-    fn records(&self) -> Vec<Value> {
+    fn record_entries(&self) -> Vec<(String, Value)> {
         let mut out = Vec::new();
         for entry in fs::read_dir(self.sub("logs")).expect("logs").flatten() {
-            if entry.file_name().to_string_lossy().starts_with("call-")
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("call-")
                 && let Ok(raw) = fs::read_to_string(entry.path())
                 && let Ok(value) = serde_json::from_str::<Value>(&raw)
             {
-                out.push(value);
+                out.push((name, value));
             }
         }
         out
+    }
+
+    fn record_filenames(&self) -> BTreeSet<String> {
+        self.record_entries()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    fn records(&self) -> Vec<Value> {
+        self.record_entries()
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    fn find_matching_record<F: Fn(&Value) -> bool>(
+        &self,
+        target: TurnTarget<'_>,
+        detail: Option<&Value>,
+        pred: &F,
+    ) -> Option<Value> {
+        self.record_entries()
+            .into_iter()
+            .find(|(name, r)| {
+                target
+                    .prior_records
+                    .is_none_or(|prior| !prior.contains(name))
+                    && record_matches_prompt(r, target.prompt)
+                    && self.record_matches_session(r, target.session_id(), detail)
+                    && pred(r)
+            })
+            .map(|(_, r)| r)
     }
 
     async fn try_wait_record<F: Fn(&Value) -> bool>(
@@ -781,11 +989,22 @@ impl Fx {
     ) -> Result<Value, String> {
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                if let Some(found) = self.records().into_iter().find(|r| pred(r)) {
+                let detail = self
+                    .try_api(
+                        Method::GET,
+                        &format!("/api/sessions/{}", target.session_id()),
+                        None,
+                    )
+                    .await
+                    .and_then(|(st, d)| (st == StatusCode::OK).then_some(d));
+                if let Some(found) = self.find_matching_record(target, detail.as_ref(), &pred) {
                     return Ok(found);
                 }
-                if let Some(err_code) = self.target_turn_failure(target).await {
-                    if let Some(found) = self.records().into_iter().find(|r| pred(r)) {
+                if let Some(err_code) = detail
+                    .as_ref()
+                    .and_then(|d| turn_failure_code(d, target))
+                {
+                    if let Some(found) = self.find_matching_record(target, detail.as_ref(), &pred) {
                         return Ok(found);
                     }
                     return Err(format!(
@@ -849,6 +1068,7 @@ impl Fx {
     async fn pm_turn(&self, seeded: &Seeded, scenario: &str, text: &str) -> Value {
         self.set_scenario(scenario);
         self.clear_records();
+        let prior_records = self.record_filenames();
         let prev = self.session_turn_count(&seeded.pm_session).await;
         let (st, out) = self
             .api(
@@ -857,13 +1077,14 @@ impl Fx {
                 Some(json!({ "text": text })),
             )
             .await;
-        assert_eq!(st, StatusCode::OK, "{out}");
+        assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
         let turn_id = out["turnId"].as_str().expect("turnId");
         if seeded.provider == "agy" {
             let detail = self.wait_idle(&seeded.pm_session, prev + 1).await;
-            if let Some(err_code) =
-                turn_failure_code(&detail, TurnTarget::turn_id(&seeded.pm_session, turn_id))
-            {
+            if let Some(err_code) = turn_failure_code(
+                &detail,
+                TurnTarget::turn_id(&seeded.pm_session, turn_id, text),
+            ) {
                 panic!(
                     "turn failed before matching record: scenario={scenario} step=acp reply error_code={err_code}"
                 );
@@ -872,7 +1093,8 @@ impl Fx {
         }
         let record = self
             .wait_record(
-                TurnTarget::turn_id(&seeded.pm_session, turn_id),
+                TurnTarget::turn_id(&seeded.pm_session, turn_id, text)
+                    .after_snapshot(&prior_records),
                 scenario,
                 "pm record",
                 |r| !r["pm"].is_null(),
@@ -937,6 +1159,7 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
     let fx = Fx::start("full", &[]).await;
     let seeded = fx.seed().await;
     let same_prev = fx.session_turn_count(&seeded.same_session).await;
+    let same_prior_records = fx.record_filenames();
     let record = fx.pm_turn(&seeded, "full", "run the full tool tour").await;
 
     let argv = record["argv"].as_array().expect("argv");
@@ -1012,16 +1235,6 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
     assert!(starts[0].contains("--host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d"));
     assert!(starts[0].contains("--provider claude"), "{}", starts[0]);
     assert_eq!(fx.af_start_env_lines(), vec!["unset".to_string()]);
-    let slices = fx
-        .db()
-        .list_pm_swarm_slices(&seeded.project_id)
-        .expect("slices");
-    let started = slices
-        .iter()
-        .find(|s| s.slice_id == slice_id)
-        .expect("started slice");
-    assert_eq!(started.af_run_id.as_deref(), Some("af-run-pm-1"));
-    assert_eq!(started.state.as_str(), "submitted");
 
     let message = assert_ok_envelope(
         pm_entry(&record, "message_session"),
@@ -1038,16 +1251,11 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
     );
     let delivered_turn = fx
         .wait_record(
-            TurnTarget::turn_index(&seeded.same_session, same_prev),
+            TurnTarget::turn_index(&seeded.same_session, same_prev, "hello from the PM")
+                .after_snapshot(&same_prior_records),
             "full",
             "delivered session turn",
-            |r| {
-                r["pm"].is_null()
-                    && r["argv"].as_array().is_some_and(|a| {
-                        a.iter()
-                            .any(|x| x.as_str().is_some_and(|t| t.contains("hello from the PM")))
-                    })
-            },
+            |r| r["pm"].is_null(),
         )
         .await;
     assert!(
@@ -1056,7 +1264,17 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
             .is_some_and(|s| s.iter().any(|n| n == "afdesk_pm")),
         "{delivered_turn}"
     );
+    fx.wait_idle(&seeded.same_session, same_prev + 1).await;
     let db = fx.db();
+    let slices = db
+        .list_pm_swarm_slices(&seeded.project_id)
+        .expect("slices");
+    let started = slices
+        .iter()
+        .find(|s| s.slice_id == slice_id)
+        .expect("started slice");
+    assert_eq!(started.af_run_id.as_deref(), Some("af-run-pm-1"));
+    assert_eq!(started.state.as_str(), "submitted");
     let delivered: Vec<(String, Option<String>)> = db
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -1120,6 +1338,7 @@ async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
     let seeded = fx.seed().await;
     fx.set_scenario("estop");
     fx.clear_records();
+    let prior_records = fx.record_filenames();
     let (st, out) = fx
         .api(
             Method::POST,
@@ -1127,25 +1346,27 @@ async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
             Some(json!({ "text": "start a worker" })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
     let turn_id = out["turnId"].as_str().expect("turnId");
     fx.wait_signal_file(
-        TurnTarget::turn_id(&seeded.pm_session, turn_id),
+        TurnTarget::turn_id(&seeded.pm_session, turn_id, "start a worker"),
         "estop",
         "fake claude ready",
         &fx.sub("logs").join("ready"),
     )
     .await;
-    fx.db().set_estop(true).expect("set estop directly");
+    fx.set_estop_direct(true);
     fs::write(fx.sub("logs").join("go"), "1").expect("go");
     let record = fx
         .wait_record(
-            TurnTarget::turn_id(&seeded.pm_session, turn_id),
+            TurnTarget::turn_id(&seeded.pm_session, turn_id, "start a worker")
+                .after_snapshot(&prior_records),
             "estop",
             "pm record",
             |r| !r["pm"].is_null(),
         )
         .await;
+    fx.wait_idle(&seeded.pm_session, 2).await;
     let code = error_code(pm_entry(&record, "start_after_estop")).expect("start must be refused");
     assert!(
         code == "estop_active" || code == "estop_epoch_changed",
@@ -1169,15 +1390,16 @@ async fn user_message_queued_behind_a_running_pm_turn_keeps_afdesk_pm_after_the_
     let (st, out) = fx
         .api(Method::POST, &path, Some(json!({ "text": "first" })))
         .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
     let first_turn_id = out["turnId"].as_str().expect("first turnId");
     fx.wait_signal_file(
-        TurnTarget::turn_id(&seeded.pm_session, first_turn_id),
+        TurnTarget::turn_id(&seeded.pm_session, first_turn_id, "first"),
         "queued",
         "first turn running",
         &fx.sub("logs").join("ready"),
     )
     .await;
+    let prior_records = fx.record_filenames();
     let (st, queued) = fx
         .api(
             Method::POST,
@@ -1185,12 +1407,13 @@ async fn user_message_queued_behind_a_running_pm_turn_keeps_afdesk_pm_after_the_
             Some(json!({ "text": "start a worker" })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{queued}");
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&queued));
     let queued_turn_id = queued["turnId"].as_str().expect("queued turnId");
     fs::write(fx.sub("logs").join("go"), "1").expect("go");
     let record = fx
         .wait_record(
-            TurnTarget::turn_id(&seeded.pm_session, queued_turn_id),
+            TurnTarget::turn_id(&seeded.pm_session, queued_turn_id, "start a worker")
+                .after_snapshot(&prior_records),
             "queued",
             "queued turn record",
             |r| {
@@ -1216,6 +1439,7 @@ async fn estop_set_after_start_preparation_still_means_zero_af_starts() {
     let seeded = fx.seed().await;
     fx.set_scenario("estop_late");
     fx.clear_records();
+    let prior_records = fx.record_filenames();
     let (st, out) = fx
         .api(
             Method::POST,
@@ -1223,25 +1447,27 @@ async fn estop_set_after_start_preparation_still_means_zero_af_starts() {
             Some(json!({ "text": "start a worker" })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
     let turn_id = out["turnId"].as_str().expect("turnId");
     fx.wait_signal_file(
-        TurnTarget::turn_id(&seeded.pm_session, turn_id),
+        TurnTarget::turn_id(&seeded.pm_session, turn_id, "start a worker"),
         "estop_late",
         "host id lookup",
         &fx.sub("logs").join("host-ready"),
     )
     .await;
-    fx.db().set_estop(true).expect("set estop directly");
+    fx.set_estop_direct(true);
     fs::write(fx.sub("logs").join("host-go"), "1").expect("go");
     let record = fx
         .wait_record(
-            TurnTarget::turn_id(&seeded.pm_session, turn_id),
+            TurnTarget::turn_id(&seeded.pm_session, turn_id, "start a worker")
+                .after_snapshot(&prior_records),
             "estop_late",
             "pm record",
             |r| !r["pm"].is_null(),
         )
         .await;
+    fx.wait_idle(&seeded.pm_session, 2).await;
     let code = error_code(pm_entry(&record, "start_late_estop")).expect("start must fail");
     assert!(
         code == "estop_active" || code == "estop_epoch_changed",
@@ -1281,6 +1507,7 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
     let seeded = fx.seed().await;
     fx.set_scenario("boff");
     fx.clear_records();
+    let prior_records = fx.record_filenames();
     let (st, out) = fx
         .api(
             Method::POST,
@@ -1288,11 +1515,12 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
             Some(json!({ "text": "plain turn" })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
     let turn_id = out["turnId"].as_str().expect("turnId");
     let record = fx
         .wait_record(
-            TurnTarget::turn_id(&seeded.pm_session, turn_id),
+            TurnTarget::turn_id(&seeded.pm_session, turn_id, "plain turn")
+                .after_snapshot(&prior_records),
             "boff",
             "pm turn record",
             |r| {
@@ -1313,7 +1541,7 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
     assert!(joined.contains("mcp__afdesk_ro__"), "{joined}");
     assert!(!joined.contains("afdesk_pm"), "{joined}");
 
-    fx.db().set_estop(true).expect("set estop directly");
+    fx.set_estop_direct(true);
     fx.clear_records();
     let (st, refused) = fx
         .api(
@@ -1322,8 +1550,18 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
             Some(json!({ "text": "turn under estop" })),
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
-    assert_eq!(refused["error"]["code"], "estop_active", "{refused}");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "{}",
+        redact_api_payload(&refused)
+    );
+    assert_eq!(
+        refused["error"]["code"],
+        "estop_active",
+        "{}",
+        redact_api_payload(&refused)
+    );
     let (st, home) = fx
         .api(
             Method::POST,
@@ -1336,7 +1574,7 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{home}");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{}", redact_api_payload(&home));
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(fx.records().is_empty(), "no provider spawn under estop");
     assert!(fx.af_start_lines().is_empty());
@@ -1665,7 +1903,7 @@ async fn sandboxed_agy_parents_call_live_pm_and_home_tools() {
             Some(json!({"text":"exercise the PM tools"})),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(status, StatusCode::OK, "{}", redact_api_payload(&response));
     let record = acp_report(&fx.wait_idle(&seeded.pm_session, 2).await);
     validate_pm_contracts(&record);
     for label in ["status", "digest", "plan", "start", "message_session"] {
@@ -1683,7 +1921,7 @@ async fn sandboxed_agy_parents_call_live_pm_and_home_tools() {
             Some(json!({"provider":"agy"})),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{role}");
+    assert_eq!(status, StatusCode::OK, "{}", redact_api_payload(&role));
     let (status, home) = fx
         .api(
             Method::POST,
@@ -1691,7 +1929,7 @@ async fn sandboxed_agy_parents_call_live_pm_and_home_tools() {
             Some(json!({"text":"Request project status"})),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{home}");
+    assert_eq!(status, StatusCode::OK, "{}", redact_api_payload(&home));
     let record = acp_report(&fx.wait_idle(home["sessionId"].as_str().unwrap(), 1).await);
     let tools = record["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
@@ -1727,7 +1965,6 @@ async fn claude_auth_status_probe_distinguishes_logged_in_logged_out_and_malform
         !boot_probes.is_empty() && boot_probes.iter().all(|m| m == "logged_in"),
         "{boot_probes:?}"
     );
-    assert!(fx.records().is_empty());
 
     for (min_turns, mode, scenario, prompt, expected_code) in [
         (
@@ -1749,6 +1986,7 @@ async fn claude_auth_status_probe_distinguishes_logged_in_logged_out_and_malform
         fx.set_scenario("concurrent");
         fx.clear_records();
         fx.clear_auth_probes();
+        let prior_records = fx.record_filenames();
         let (st, out) = fx
             .api(
                 Method::POST,
@@ -1756,12 +1994,13 @@ async fn claude_auth_status_probe_distinguishes_logged_in_logged_out_and_malform
                 Some(json!({ "text": prompt })),
             )
             .await;
-        assert_eq!(st, StatusCode::OK, "{out}");
+        assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
         let turn_id = out["turnId"].as_str().expect("turnId");
         let started = tokio::time::Instant::now();
         let err = fx
             .try_wait_record(
-                TurnTarget::turn_id(&seeded.pm_session, turn_id),
+                TurnTarget::turn_id(&seeded.pm_session, turn_id, prompt)
+                    .after_snapshot(&prior_records),
                 scenario,
                 "pm record",
                 |r| !r["pm"].is_null(),
@@ -1775,15 +2014,27 @@ async fn claude_auth_status_probe_distinguishes_logged_in_logged_out_and_malform
                 && err.contains(&format!("error_code={expected_code}")),
             "{err}"
         );
+        let settled = fx.wait_idle(&seeded.pm_session, min_turns).await;
+        let failed_turn = settled["turns"]
+            .as_array()
+            .and_then(|turns| turns.iter().find(|t| t["id"] == turn_id))
+            .expect("failed turn");
+        let turn_error = failed_turn["error"].to_string();
+        let stderr = fs::read_to_string(fx.sub("server.stderr")).unwrap_or_default();
+        let redacted_detail = redact_api_payload(&settled);
+        let redacted_out = redact_api_payload(&out);
         for forbidden in [
             TEST_TOKEN,
             "acct-pm-e2e-synthetic",
             "org-pm-e2e-synthetic",
             prompt,
         ] {
-            assert!(!err.contains(forbidden), "{err}");
+            assert!(!err.contains(forbidden));
+            assert!(!turn_error.contains(forbidden));
+            assert!(!stderr.contains(forbidden));
+            assert!(!redacted_detail.contains(forbidden));
+            assert!(!redacted_out.contains(forbidden));
         }
-        fx.wait_idle(&seeded.pm_session, min_turns).await;
         let probes = fx.auth_probes();
         assert!(
             !probes.is_empty() && probes.iter().all(|m| m == mode),
@@ -1815,20 +2066,40 @@ async fn wait_record_ignores_earlier_failure_on_delivered_session() {
     let seeded = fx.seed().await;
 
     fx.set_auth_mode("logged_out");
+    let fail_prompt = "trigger earlier failure on target session";
+    let fail_prior_records = fx.record_filenames();
     let (st, out) = fx
         .api(
             Method::POST,
             &format!("/api/sessions/{}/messages", seeded.same_session),
-            Some(json!({ "text": "trigger earlier failure on target session" })),
+            Some(json!({ "text": fail_prompt })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
     let failed_turn_id = out["turnId"].as_str().expect("failed turnId");
+    let started = tokio::time::Instant::now();
+    let indexed_err = fx
+        .try_wait_record(
+            TurnTarget::turn_index(&seeded.same_session, 0, fail_prompt)
+                .after_snapshot(&fail_prior_records),
+            "delivered_after_fail",
+            "indexed turn failure",
+            |r| r["pm"].is_null(),
+        )
+        .await
+        .expect_err("failed indexed turn must fail before matching record");
+    assert!(started.elapsed() < TIMEOUT);
+    assert!(
+        indexed_err.contains("scenario=delivered_after_fail")
+            && indexed_err.contains("step=indexed turn failure")
+            && indexed_err.contains("error_code=account_login_required"),
+        "{indexed_err}"
+    );
     let failed_detail = fx.wait_idle(&seeded.same_session, 1).await;
     assert_eq!(
         turn_failure_code(
             &failed_detail,
-            TurnTarget::turn_id(&seeded.same_session, failed_turn_id),
+            TurnTarget::turn_id(&seeded.same_session, failed_turn_id, fail_prompt),
         )
         .as_deref(),
         Some("account_login_required")
@@ -1837,6 +2108,22 @@ async fn wait_record_ignores_earlier_failure_on_delivered_session() {
     fx.set_auth_mode("logged_in");
     let same_prev = fx.session_turn_count(&seeded.same_session).await;
     assert_eq!(same_prev, 1);
+    assert_eq!(
+        fx.target_turn_failure(TurnTarget::turn_index(&seeded.same_session, 0, fail_prompt))
+            .await
+            .as_deref(),
+        Some("account_login_required")
+    );
+    assert_eq!(
+        fx.target_turn_failure(TurnTarget::turn_index(
+            &seeded.same_session,
+            same_prev,
+            "hello from the PM",
+        ))
+        .await,
+        None
+    );
+    let same_prior_records = fx.record_filenames();
     let record = fx
         .pm_turn(&seeded, "full", "deliver after earlier session failure")
         .await;
@@ -1848,16 +2135,11 @@ async fn wait_record_ignores_earlier_failure_on_delivered_session() {
 
     let delivered_turn = fx
         .wait_record(
-            TurnTarget::turn_index(&seeded.same_session, same_prev),
+            TurnTarget::turn_index(&seeded.same_session, same_prev, "hello from the PM")
+                .after_snapshot(&same_prior_records),
             "full",
             "delivered session turn",
-            |r| {
-                r["pm"].is_null()
-                    && r["argv"].as_array().is_some_and(|a| {
-                        a.iter()
-                            .any(|x| x.as_str().is_some_and(|t| t.contains("hello from the PM")))
-                    })
-            },
+            |r| r["pm"].is_null(),
         )
         .await;
     assert!(
@@ -1868,4 +2150,113 @@ async fn wait_record_ignores_earlier_failure_on_delivered_session() {
     );
     let settled = fx.wait_idle(&seeded.same_session, same_prev + 1).await;
     assert_eq!(settled["turns"][same_prev]["status"], "completed");
+}
+
+#[tokio::test]
+async fn wait_record_rejects_stale_records_from_other_sessions_and_earlier_turns() {
+    let fx = Fx::start("stale-records", &[]).await;
+    let seeded = fx.seed().await;
+
+    let repeated_prompt = "repeated pm turn prompt";
+    let first = fx.pm_turn(&seeded, "stage4", repeated_prompt).await;
+    assert_eq!(fx.records().len(), 1);
+
+    let prior_before_fail = fx.record_filenames();
+    fx.set_auth_mode("logged_out");
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.pm_session),
+            Some(json!({ "text": repeated_prompt })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
+    let failed_turn_id = out["turnId"].as_str().expect("failed turnId");
+    let started = tokio::time::Instant::now();
+    let err = fx
+        .try_wait_record(
+            TurnTarget::turn_id(&seeded.pm_session, failed_turn_id, repeated_prompt)
+                .after_snapshot(&prior_before_fail),
+            "stale_fail",
+            "pm record",
+            |r| !r["pm"].is_null(),
+        )
+        .await
+        .expect_err("stale record must not satisfy failing turn with identical prompt");
+    assert!(started.elapsed() < TIMEOUT);
+    assert!(
+        err.contains("scenario=stale_fail")
+            && err.contains("step=pm record")
+            && err.contains("error_code=account_login_required"),
+        "{err}"
+    );
+    let pm_after_fail = fx.wait_idle(&seeded.pm_session, 3).await;
+    assert_eq!(fx.records().len(), 1);
+    assert!(fx.af_start_lines().is_empty());
+
+    fx.set_auth_mode("logged_in");
+    let prior_before_other = fx.record_filenames();
+    let (st, other_out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.same_session),
+            Some(json!({ "text": repeated_prompt })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&other_out));
+    let other_turn_id = other_out["turnId"].as_str().expect("other turnId");
+    let other_record = fx
+        .wait_record(
+            TurnTarget::turn_id(&seeded.same_session, other_turn_id, repeated_prompt)
+                .after_snapshot(&prior_before_other),
+            "other_session",
+            "other session record",
+            |r| r["pm"].is_null(),
+        )
+        .await;
+    fx.wait_idle(&seeded.same_session, 1).await;
+    assert_ne!(
+        other_record["provider_session_id"],
+        first["provider_session_id"]
+    );
+    assert_eq!(fx.records().len(), 2);
+    assert!(
+        fx.find_matching_record(
+            TurnTarget::turn_id(&seeded.pm_session, failed_turn_id, repeated_prompt)
+                .after_snapshot(&prior_before_fail),
+            Some(&pm_after_fail),
+            &|_| true,
+        )
+        .is_none()
+    );
+
+    fx.set_scenario("budget");
+    let prior_before_second = fx.record_filenames();
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.pm_session),
+            Some(json!({ "text": repeated_prompt })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
+    let second_turn_id = out["turnId"].as_str().expect("second turnId");
+    let second = fx
+        .wait_record(
+            TurnTarget::turn_id(&seeded.pm_session, second_turn_id, repeated_prompt)
+                .after_snapshot(&prior_before_second),
+            "budget",
+            "pm record",
+            |r| !r["pm"].is_null(),
+        )
+        .await;
+    assert_ne!(second["provider_session_id"], first["provider_session_id"]);
+    assert_ne!(
+        second["provider_session_id"],
+        other_record["provider_session_id"]
+    );
+    assert_eq!(second["scenario"], "budget");
+    assert_eq!(fx.records().len(), 3);
+    fx.wait_idle(&seeded.pm_session, 4).await;
+    assert!(fx.af_start_lines().is_empty());
 }
