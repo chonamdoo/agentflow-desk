@@ -220,6 +220,61 @@ test("a real approval holds one editable queue until delivery", async ({ page },
   }
 });
 
+test("reload keeps the interrupted input but not the queued input that never ran", async ({
+  page,
+}, info) => {
+  test.setTimeout(90_000);
+  const { setup, api, model, url, hits, close } = await sessionFixture(page);
+  try {
+    const projectId = await setup();
+    const { sessionId } = await api<{ sessionId: string }>("/sessions", {
+      projectId,
+      ...model,
+      role: "worker",
+      autonomy: "supervised",
+      workKey: `e2e:drop-${Date.now()}`,
+      purpose: "Verify queued interruption",
+      input: { text: "AFX-LIVEHOLD" },
+    });
+    const path = `/sessions/${sessionId}`;
+    await page.goto(url + path);
+    await expect.poll(hits, { timeout: 10_000 }).toEqual(["LIVEHOLD"]);
+    const transcript = page.getByTestId("transcript-scroll");
+    const delivered = transcript.getByText("AFX-LIVEHOLD", { exact: true });
+    const dropped = transcript.getByText("AFX-DROPPED", { exact: true });
+    await expect(delivered).toBeVisible();
+    expect((await send(page, "DROPPED")).sessionId).toBe(sessionId);
+    const rows = page.getByTestId("queued-message");
+    await expect(rows).toContainText("AFX-DROPPED");
+    await expect(dropped).toHaveCount(0);
+    await api(`${path}/interrupt`, {});
+    await expect(rows).toHaveCount(0);
+    await expect(delivered).toBeVisible();
+    await expect(dropped).toHaveCount(0);
+    await page.reload();
+    await expect(delivered).toBeVisible();
+    await expect(dropped).toHaveCount(0);
+    await expect(rows).toHaveCount(0);
+    const snapshot = await api<{
+      turns: { status: string }[];
+      items: { item: { kind: string; status: string; input?: { text: string } } }[];
+    }>(`${path}/snapshot`);
+    expect(snapshot.turns.map((t) => t.status)).toEqual(["interrupted", "interrupted"]);
+    expect(
+      snapshot.items
+        .filter(({ item }) => item.kind === "user_message")
+        .map(({ item }) => [item.input?.text, item.status]),
+    ).toEqual([
+      ["AFX-LIVEHOLD", "completed"],
+      ["AFX-DROPPED", "cancelled"],
+    ]);
+    expect(hits()).toEqual(["LIVEHOLD"]);
+    await page.screenshot({ path: info.outputPath("interrupted-reload.png") });
+  } finally {
+    await close();
+  }
+});
+
 for (const role of ["PM", "HOME"]) {
   test(`${role} shows the next user message while the current turn is held`, async ({
     page,
