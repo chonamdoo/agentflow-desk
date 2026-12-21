@@ -102,12 +102,12 @@ function resolveWorkflowRunDisplay(
     case "CANCELLED":
       return { tone: "refusal", label: `CANCELLED · ${t("bots.workflows.status.cancelled")}` };
     case "FAILED":
-      if (run.delegation) {
+      if (activeDelegation) {
         return {
           tone: "failed",
           label: `FAILED · ${t("bots.workflows.status.delegationFailed")}`,
-          afRunId: run.delegation.afRunId,
-          reason: run.delegation.reason,
+          afRunId: activeDelegation.afRunId,
+          reason: activeDelegation.reason,
         };
       }
       return { tone: "failed", label: "FAILED" };
@@ -115,8 +115,8 @@ function resolveWorkflowRunDisplay(
       return {
         tone: "needs",
         label: `NEEDS_YOU · ${t("bots.workflows.status.needsYou")}`,
-        afRunId: run.delegation?.afRunId,
-        reason: run.delegation?.reason,
+        afRunId: activeDelegation?.afRunId,
+        reason: activeDelegation?.reason,
       };
     case "WAITING_HANDOFF":
       return {
@@ -195,7 +195,7 @@ function resolveWorkflowRunDisplay(
           const allVerified = delegateStepIndexes.every((idx) => verifiedSet.has(idx));
           return allVerified
             ? { tone: "done", label: `SUCCEEDED · ${t("bots.workflows.status.verifiedSucceeded")}` }
-            : { tone: "needs", label: "기록상 완료 · 코딩 검증 미확인" };
+            : { tone: "needs", label: t("bots.workflows.status.legacyUnverifiedSucceeded") };
         }
       }
       const matchedDef = findMatchingDefinition(run, definitions);
@@ -209,7 +209,7 @@ function resolveWorkflowRunDisplay(
             defDelegateIndexes.every((idx) => verifiedSet.has(idx));
           return allVerified
             ? { tone: "done", label: `SUCCEEDED · ${t("bots.workflows.status.verifiedSucceeded")}` }
-            : { tone: "needs", label: "기록상 완료 · 코딩 검증 미확인" };
+            : { tone: "needs", label: t("bots.workflows.status.legacyUnverifiedSucceeded") };
         }
         return { tone: "done", label: "SUCCEEDED" };
       }
@@ -826,6 +826,7 @@ function SingleBotWorkflowBuilder({
 
   const inspectRun = async (runId: string, opts?: { readonly preserveError?: boolean }) => {
     const seq = ++startedInspect.current;
+    const runsSnapshotAtStart = startedRunsLoad.current;
     try {
       const details = await getBotWorkflowRunSteps(runId);
       if (!mounted.current || seq < appliedInspect.current) return;
@@ -836,11 +837,14 @@ function SingleBotWorkflowBuilder({
       setInspectedRunStatus(details.workflowRun?.status ?? null);
       setInspectedSteps(details.steps);
       setInspectedHandoffs(details.handoffs);
-      if (details.workflowRun) {
+      if (details.workflowRun && appliedRunsLoad.current <= runsSnapshotAtStart) {
         setRuns((prev) =>
           prev.some((r) => r.workflowRunId === details.workflowRun.workflowRunId)
             ? prev.map((r) =>
-                r.workflowRunId === details.workflowRun.workflowRunId ? details.workflowRun : r,
+                r.workflowRunId === details.workflowRun.workflowRunId &&
+                details.workflowRun.updatedAt >= r.updatedAt
+                  ? details.workflowRun
+                  : r,
               )
             : prev,
         );
@@ -891,6 +895,9 @@ function SingleBotWorkflowBuilder({
           if (mounted.current && runsLoad >= appliedRunsLoad.current) {
             appliedRunsLoad.current = runsLoad;
             setRuns(Array.isArray(runList) ? runList : []);
+            if (runsLoad === startedRunsLoad.current) {
+              setLoadFailed(false);
+            }
           }
         } catch {
           if (runsLoad === startedRunsLoad.current && mounted.current) {
@@ -1189,7 +1196,6 @@ function SingleBotWorkflowBuilder({
       const res = await completeBotWorkflowHandoff(runId, handoff.handoffId, payload);
       if (res?.workflowRun) {
         setInspectedRun(res.workflowRun);
-        setInspectedRunStatus(res.workflowRun.status ?? null);
         setRuns((prev) =>
           prev.some((r) => r.workflowRunId === res.workflowRun.workflowRunId)
             ? prev.map((r) =>

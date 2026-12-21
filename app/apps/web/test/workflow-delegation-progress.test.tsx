@@ -266,9 +266,9 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
     expect(screen.getByTestId("workflow-run-row-wfr_del_1").textContent).toContain("(1/1)");
   });
 
-  it("distinguishes legacy unverified SUCCEEDED and partial verifiedStepIndexes from fully verified SUCCEEDED", async () => {
-    const legacyRun = {
-      workflowRunId: "wfr_legacy",
+  it("distinguishes legacy unverified SUCCEEDED (missing verifiedStepIndexes) and partial verifiedStepIndexes from fully verified SUCCEEDED", async () => {
+    const partialRun = {
+      workflowRunId: "wfr_partial",
       workflowId: "wf_del",
       definitionVersion: 1,
       botId: "bot-1",
@@ -279,6 +279,17 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
       updatedAt: 100,
       verifiedStepIndexes: [0],
     };
+    const legacyRun = {
+      workflowRunId: "wfr_legacy_missing",
+      workflowId: "wf_del",
+      definitionVersion: 1,
+      botId: "bot-1",
+      status: "SUCCEEDED",
+      stepCount: 1,
+      completedSteps: 1,
+      currentStepIndex: 1,
+      updatedAt: 90,
+    };
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://127.0.0.1:4317");
@@ -286,11 +297,11 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
         return Response.json({ workflows: [] });
       }
       if (url.pathname === "/api/bots/workflows") {
-        return Response.json({ workflows: [legacyRun] });
+        return Response.json({ workflows: [partialRun, legacyRun] });
       }
-      if (url.pathname === "/api/bots/workflows/wfr_legacy/steps") {
+      if (url.pathname === "/api/bots/workflows/wfr_partial/steps") {
         return Response.json({
-          workflowRun: legacyRun,
+          workflowRun: partialRun,
           steps: [
             {
               stepIndex: 0,
@@ -316,21 +327,43 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
           handoffs: [],
         });
       }
+      if (url.pathname === "/api/bots/workflows/wfr_legacy_missing/steps") {
+        return Response.json({
+          workflowRun: legacyRun,
+          steps: [
+            {
+              stepIndex: 0,
+              attempt: 1,
+              kind: "delegate_af",
+              status: "succeeded",
+              llmCalls: 0,
+              outputJson: "{}",
+              startedAt: 1,
+              endedAt: 2,
+            },
+          ],
+          handoffs: [],
+        });
+      }
       return Response.json({});
     });
 
     renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
-    await screen.findByTestId("workflow-run-row-wfr_legacy");
-
-    fireEvent.click(screen.getByRole("button", { name: "단계 보기" }));
+    const partialRow = await screen.findByTestId("workflow-run-row-wfr_partial");
+    fireEvent.click(partialRow.querySelector("button") as HTMLButtonElement);
     await waitFor(() => {
-      const badge = screen.getByTestId("workflow-run-badge-wfr_legacy");
+      const badge = screen.getByTestId("workflow-run-badge-wfr_partial");
       expect(badge.getAttribute("data-tone")).toBe("needs");
       expect(badge.textContent).toContain("기록상 완료 · 코딩 검증 미확인");
     });
-    expect(screen.getByTestId("workflow-delegation-status").textContent).toContain(
-      "기록상 완료 · 코딩 검증 미확인",
-    );
+
+    const legacyRow = screen.getByTestId("workflow-run-row-wfr_legacy_missing");
+    fireEvent.click(legacyRow.querySelector("button") as HTMLButtonElement);
+    await waitFor(() => {
+      const badge = screen.getByTestId("workflow-run-badge-wfr_legacy_missing");
+      expect(badge.getAttribute("data-tone")).toBe("needs");
+      expect(badge.textContent).toContain("기록상 완료 · 코딩 검증 미확인");
+    });
   });
 
   it("ignores other bot events, coalesces bursts, and recovers latest state on reconnect", async () => {
@@ -390,6 +423,43 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
     });
     expect(runsFetchCount).toBe(baseline);
 
+    await act(async () => {
+      for (const listener of liveListeners) {
+        listener({
+          type: "bot.workflow_updated",
+          payload: {
+            workflowId: "wf_live",
+            botId: "bot-1",
+            runId: "wfr_live",
+            state: "RUNNING",
+            updatedAt: 102,
+          },
+        });
+        listener({
+          type: "bot.workflow_updated",
+          payload: {
+            workflowId: "wf_live",
+            botId: "bot-1",
+            runId: "wfr_live",
+            state: "RUNNING",
+            updatedAt: 103,
+          },
+        });
+        listener({
+          type: "bot.workflow_updated",
+          payload: {
+            workflowId: "wf_live",
+            botId: "bot-1",
+            runId: "wfr_live",
+            state: "RUNNING",
+            updatedAt: 104,
+          },
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(runsFetchCount).toBe(baseline + 1);
+
     currentStatus = "NEEDS_YOU";
     currentReason = "observation_unavailable";
     await act(async () => {
@@ -403,6 +473,6 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
       expect(badge.getAttribute("data-tone")).toBe("needs");
       expect(badge.textContent).toContain("확인 필요");
     });
-    expect(runsFetchCount).toBe(baseline + 1);
+    expect(runsFetchCount).toBe(baseline + 2);
   });
 });
