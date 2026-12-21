@@ -21,9 +21,10 @@ import { useAutomationActions } from "@/components/automations/use-automation-ac
 import { SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
 import { automationKeys, useAutomation } from "@/lib/automations";
 import { localTimezone } from "@/lib/cron";
+import { useI18n } from "@/lib/i18n";
 import { useProject, useSnapshotData } from "@/lib/queries";
 import { PageHeader } from "./page-header";
 
@@ -43,6 +44,7 @@ export function AutomationPage({
   projectId: string;
   automationId: string;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const project = useProject(projectId);
@@ -53,6 +55,11 @@ export function AutomationPage({
   const { data: item, isLoading, error } = useAutomation(automationId);
   const actions = useAutomationActions(projectId);
   const [draft, setDraft] = useState<AutomationDraft | null>(null);
+  const [precheckError, setPrecheckError] = useState<string | null>(null);
+  const handleDraftChange = (next: AutomationDraft) => {
+    setPrecheckError(null);
+    setDraft(next);
+  };
   const savedAt = item?.automation.updatedAt;
   const loadedVersionRef = useRef<string | null>(null);
   useEffect(() => {
@@ -64,13 +71,27 @@ export function AutomationPage({
   }, [item, automationId]);
 
   const save = useMutation({
-    mutationFn: (d: AutomationDraft) =>
-      client.automations.update(automationId, toUpdateRequest(d, projectId)),
+    mutationFn: async (d: AutomationDraft) => {
+      const req = toUpdateRequest(d, projectId);
+      await client.automations.validateArgs({
+        ...(req as Record<string, unknown>),
+        ...(req.guards?.quietHours ? { quietHours: req.guards.quietHours } : {}),
+      });
+      return client.automations.update(automationId, req);
+    },
     onSuccess: () => {
+      setPrecheckError(null);
       toast.success("Automation saved");
       void queryClient.invalidateQueries({ queryKey: automationKeys.all });
     },
-    onError: (e) => toast.error("Couldn't save", { description: e.message }),
+    onError: (e) => {
+      if (e instanceof ApiRequestError && e.code === "invalid_datetime") {
+        setPrecheckError(t("automations.precheck.invalid"));
+      } else {
+        setPrecheckError(e.message);
+      }
+      toast.error("Couldn't save", { description: e.message });
+    },
   });
 
   const savedAutomation = item?.automation;
@@ -164,13 +185,27 @@ export function AutomationPage({
             )}
             <AutomationForm
               draft={draft}
-              onChange={setDraft}
+              onChange={handleDraftChange}
               disabled={readOnly}
               projectTimezone={tz}
               defaultAutonomy={defaultAutonomy}
               docKey={`${a.id}:${savedAt}`}
               defaultWorkKey={`automation:${a.templateId ?? "name"}`}
             />
+            {save.isPending && (
+              <p className="text-2xs text-muted-foreground" role="status">
+                {t("automations.precheck.pending")}
+              </p>
+            )}
+            {precheckError && (
+              <p
+                className="text-2xs text-[var(--failed)]"
+                role="alert"
+                data-testid="automation-precheck-error"
+              >
+                {precheckError}
+              </p>
+            )}
           </div>
           <aside className="space-y-4">
             <ScheduleCard item={item} projectId={projectId} actions={actions} />

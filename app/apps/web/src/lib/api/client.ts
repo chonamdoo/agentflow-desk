@@ -107,6 +107,7 @@ import type { ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
 import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
+import type { DecisionMetricsApi } from "./decision-metrics-api";
 import type { FactoryApi } from "./factory-api";
 import type {
   AgentConfigApi,
@@ -438,6 +439,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   readonly incidents: IncidentsApi;
   readonly qa: QaApi;
   readonly studios: StudiosApi;
+  readonly decisionMetrics: DecisionMetricsApi;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;

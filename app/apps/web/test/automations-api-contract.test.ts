@@ -3,6 +3,8 @@ import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import { httpAutomationsApi } from "@/lib/api/automations-api";
 import type { Fetcher } from "@/lib/api/http";
+import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { inboxItems } from "@/lib/api/mock/fixtures/sessions";
 import { automationKeys, invalidateAutomations } from "@/lib/automations";
 
 const SERVER_LIST_ITEM = {
@@ -202,5 +204,137 @@ describe("httpAutomationsApi contract alignment (#1176)", () => {
     invalidateAutomations(qc, parsed);
     expect(spy).toHaveBeenCalledWith({ queryKey: automationKeys.all });
     expect(spy).toHaveBeenCalledWith({ queryKey: ["project-status"] });
+  });
+
+  it("validates precheck args and all 4 triage/report wire outcomes strictly", async () => {
+    const calls: { path: string; body: unknown }[] = [];
+    const sampleSession = makeSession({
+      id: "sess-1",
+      role: "agent",
+      status: "running",
+      provider: "claude",
+      purpose: "Fix bug",
+      workKey: "issue:42",
+      projectId: "p-1",
+    });
+    const sampleInboxItem = {
+      ...inboxItems[0],
+      id: "inbox-1",
+      projectId: "p-1",
+    };
+    let nextTriageResponse: unknown = { status: "recorded" };
+    const http: Fetcher = {
+      get: async <T>(_path: string, parse: (v: unknown) => T) => parse(SERVER_LIST_ITEM),
+      post: async <T>(path: string, body: unknown, parse: (v: unknown) => T) => {
+        calls.push({ path, body });
+        if (path === "/automations/precheck/validate-args") {
+          return parse({ ok: true });
+        }
+        if (path === "/automations/triage/report") {
+          return parse(nextTriageResponse);
+        }
+        return parse(SERVER_LIST_ITEM);
+      },
+      call: async <T>(_method: string, _path: string, _body?: unknown, parse?: (v: unknown) => T) =>
+        (parse ? parse(SERVER_LIST_ITEM) : undefined) as T,
+      raw: async () => new Response(null, { status: 200 }),
+    };
+
+    const api = httpAutomationsApi(http);
+
+    const precheck = await api.validateArgs({
+      trigger: { type: "cron", expression: "0 9 * * 1-5" },
+    });
+    expect(precheck).toEqual({ ok: true });
+
+    const recorded = await api.reportTriage({
+      projectId: "p-1",
+      issueNumber: 42,
+      decision: "needs_info",
+      summary: "Missing repro steps",
+    });
+    expect(recorded).toEqual({ status: "recorded" });
+
+    nextTriageResponse = {
+      status: "inbox",
+      workKey: "issue:42",
+      item: sampleInboxItem,
+      seq: 7,
+    };
+    const inbox = await api.reportTriage({
+      projectId: "p-1",
+      issueNumber: 42,
+      title: "Issue #42",
+      decision: "ready",
+      summary: "Ready to triage",
+      policyAllowStart: false,
+    });
+    expect(inbox.status).toBe("inbox");
+    if (inbox.status === "inbox") {
+      expect(inbox.item.id).toBe("inbox-1");
+    }
+
+    nextTriageResponse = {
+      status: "already_running",
+      workKey: "issue:42",
+      existing: sampleSession,
+      settledCount: 1,
+      seq: 8,
+    };
+    const alreadyRunning = await api.reportTriage({
+      projectId: "p-1",
+      issueNumber: 42,
+      decision: "ready",
+      summary: "Already running",
+    });
+    expect(alreadyRunning.status).toBe("already_running");
+    if (alreadyRunning.status === "already_running") {
+      expect(alreadyRunning.existing.id).toBe("sess-1");
+    }
+
+    nextTriageResponse = {
+      status: "started",
+      workKey: "issue:42",
+      session: sampleSession,
+      start: {
+        status: "started",
+        sessionId: "sess-1",
+        session: sampleSession,
+      },
+      seq: 9,
+    };
+    const started = await api.reportTriage({
+      projectId: "p-1",
+      issueNumber: 42,
+      decision: "ready",
+      summary: "Start immediately",
+      policyAllowStart: true,
+    });
+    expect(started.status).toBe("started");
+    if (started.status === "started") {
+      expect(started.session.id).toBe("sess-1");
+    }
+
+    nextTriageResponse = { status: "inbox" };
+    await expect(
+      api.reportTriage({
+        projectId: "p-1",
+        issueNumber: 42,
+        decision: "ready",
+        summary: "Missing wire fields",
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      api.reportTriage({
+        projectId: "",
+        issueNumber: 0,
+        decision: "ready",
+        summary: "",
+      }),
+    ).rejects.toThrow();
+
+    expect(calls[0]?.path).toBe("/automations/precheck/validate-args");
+    expect(calls[1]?.path).toBe("/automations/triage/report");
   });
 });

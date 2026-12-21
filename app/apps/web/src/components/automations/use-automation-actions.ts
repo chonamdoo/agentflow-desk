@@ -92,8 +92,14 @@ export function useAutomationActions(projectId: string) {
   };
 
   const run = useMutation({
-    mutationFn: (v: { id: string; name: string; conflict?: ConflictDecision }) =>
-      client.automations.run(v.id, { projectId, conflict: v.conflict }),
+    mutationFn: async (v: { id: string; name: string; conflict?: ConflictDecision }) => {
+      const current = await client.automations.get(v.id);
+      await client.automations.validateArgs({
+        projectId,
+        trigger: current.automation.trigger,
+      });
+      return client.automations.run(v.id, { projectId, conflict: v.conflict });
+    },
     onSuccess: (res, v) => onRun(res, v),
     onError: fail("Couldn't run the automation"),
   });

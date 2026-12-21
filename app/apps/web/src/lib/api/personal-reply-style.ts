@@ -105,7 +105,7 @@ export async function openPersonalContext(signal: AbortSignal) {
       checkSession();
     }
   }
-  async function request(path: string, method = "GET", body?: object) {
+  async function fetchPersonal(path: string, method = "GET", body?: object) {
     checkSession();
     const res = await fetch(`${serverOrigin}/api/personal-assist/${path}`, {
       signal: sessionController.signal,
@@ -118,6 +118,10 @@ export async function openPersonalContext(signal: AbortSignal) {
         : {}),
     });
     checkSession();
+    return res;
+  }
+  async function request(path: string, method = "GET", body?: object) {
+    const res = await fetchPersonal(path, method, body);
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
         reportPersonalAssistAccessLost(res.status === 403);
@@ -167,8 +171,10 @@ export async function openPersonalContext(signal: AbortSignal) {
     if (style.accountId !== accountId) throw new StyleSessionEnded("Account changed");
     return style;
   }
-  return { context, request, verify, checkSession, readStyle, dispose };
+  return { context, request, fetchPersonal, readJson, verify, checkSession, readStyle, dispose };
 }
+
+export type PersonalContextSession = Awaited<ReturnType<typeof openPersonalContext>>;
 
 export async function openPersonalStyle(signal: AbortSignal) {
   const { context, request, verify, readStyle: read } = await openPersonalContext(signal);

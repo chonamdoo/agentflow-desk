@@ -308,6 +308,12 @@ export function mockAutomationsApi(world: MockWorld): AutomationsApi {
       world.emitDomain({ type: "inbox.updated", sessionId: null, payload: { item: closed } });
       return { item: closed, start: null };
     },
+    async validateArgs() {
+      return { ok: true as const };
+    },
+    async reportTriage() {
+      return { status: "recorded" as const };
+    },
     ...mockSharingApi({
       find,
       all: (projectId) =>

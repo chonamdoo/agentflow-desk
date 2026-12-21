@@ -87,6 +87,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
+import { httpDecisionMetricsApi } from "./decision-metrics-api";
 import { httpFactoryApi } from "./factory-api";
 import { ApiRequestError, capabilityDetails, createFetcher, type Fetcher } from "./http";
 import {
@@ -633,6 +634,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     incidents: httpIncidentsApi(http),
     qa: httpQaApi(http, origin),
     studios: httpStudiosApi(http),
+    decisionMetrics: httpDecisionMetricsApi(http),
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),

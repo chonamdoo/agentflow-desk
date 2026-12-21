@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
+import { TriageReportDialog } from "./triage-report-dialog";
 
 export function OriginBadges({ item }: { item: AutomationListItem }) {
   const by = item.automation.createdBy;
@@ -87,6 +88,7 @@ export function DetailActions({
   });
   return (
     <>
+      <TriageReportDialog projectId={projectId} />
       <Button
         size="sm"
         variant={item.readOnly ? "action" : "ghost"}

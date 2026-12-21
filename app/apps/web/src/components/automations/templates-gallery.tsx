@@ -126,8 +126,15 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
       .map((i) => i.automation.templateId),
   );
   const add = useMutation({
-    mutationFn: (v: { template: AutomationTemplate; enable: boolean }) =>
-      client.automations.create({ templateId: v.template.id, projectId, enabled: v.enable }),
+    mutationFn: async (v: { template: AutomationTemplate; enable: boolean }) => {
+      await client.automations.validateArgs({
+        projectId,
+        trigger: v.template.trigger,
+        guards: v.template.guards,
+        ...(v.template.guards.quietHours ? { quietHours: v.template.guards.quietHours } : {}),
+      });
+      return client.automations.create({ templateId: v.template.id, projectId, enabled: v.enable });
+    },
     onSuccess: (item, v) => {
       refresh();
       toast.success(`${v.template.name} added${v.enable ? " and on" : ""}`, {
