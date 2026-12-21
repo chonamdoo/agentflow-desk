@@ -11,7 +11,7 @@ use af_review_gate::{
     sha256_hex,
     submission::parse_submission_json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -23,7 +23,15 @@ use std::{
 const USAGE: &str = "verify-change [--round N] --plan <base-ref> | verify-change [--round N] [--managed] <base-ref> <project> <run> <left.json> <right.json>";
 const MANAGED_EXECUTION_SCHEMA: &str = "af-local-review-execution/1";
 const MAX_MANAGED_INPUT_BYTES: usize = 64 * 1024;
+const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXECUTION_ATTEMPTS: u8 = 2;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryEnvelope {
+    payload: String,
+    signature: String,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +60,8 @@ struct ManagedExecution {
     history_revision: u64,
     #[serde(rename = "historyDigest")]
     history_digest: String,
+    #[serde(rename = "historyPath")]
+    history_path: Option<String>,
     reviewers: [ManagedReviewer; 2],
 }
 
@@ -155,6 +165,92 @@ fn read_managed_input(reader: impl Read) -> Result<ManagedExecution, String> {
         return Err("invalid_managed_execution".into());
     }
     serde_json::from_slice(&buf).map_err(|_| "invalid_managed_execution".into())
+}
+
+fn resolve_managed_history_path(
+    managed: &ManagedExecution,
+    root: &Path,
+) -> Result<PathBuf, String> {
+    let path = if let Some(raw) = managed.history_path.as_deref() {
+        let p = PathBuf::from(raw);
+        if raw.is_empty() || !p.is_absolute() {
+            return Err("invalid_history_path".into());
+        }
+        p
+    } else {
+        let home = env::var_os("HOME").ok_or("missing_history_directory")?;
+        let home_path = PathBuf::from(home);
+        if !home_path.is_absolute() {
+            return Err("missing_history_directory".into());
+        }
+        home_path
+            .join(".local")
+            .join("state")
+            .join("agent-flow")
+            .join("afdesk")
+            .join(sha256_hex(managed.project.as_bytes()))
+            .join(format!("pr-{}.json", managed.number))
+    };
+    let meta = path.symlink_metadata().map_err(|_| "missing_history")?;
+    if !meta.is_file() || meta.len() > MAX_HISTORY_BYTES as u64 {
+        return Err("invalid_history".into());
+    }
+    let canonical = path.canonicalize().map_err(|_| "invalid_history")?;
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| "invalid_working_directory")?;
+    if canonical.starts_with(canonical_root) {
+        return Err("invalid_history_path".into());
+    }
+    Ok(canonical)
+}
+
+fn verify_managed_history_file(
+    managed: &ManagedExecution,
+    root: &Path,
+    drift_err: &str,
+) -> Result<(), String> {
+    let path = resolve_managed_history_path(managed, root)?;
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .and_then(|f| {
+            f.take((MAX_HISTORY_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| "unreadable_history")?;
+    if bytes.len() > MAX_HISTORY_BYTES {
+        return Err("oversized_history".into());
+    }
+    let envelope: HistoryEnvelope =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid_history")?;
+    let actual_digest = serde_json::to_vec(&envelope)
+        .map(|buf| sha256_hex(&buf))
+        .map_err(|_| "invalid_history")?;
+    let payload: Value = serde_json::from_str(&envelope.payload).map_err(|_| "invalid_history")?;
+    if payload.get("number").and_then(Value::as_u64) != Some(managed.number)
+        || payload.get("project").and_then(Value::as_str) != Some(managed.project.as_str())
+    {
+        return Err("invalid_history".into());
+    }
+    let Some(last_round) = payload
+        .get("rounds")
+        .and_then(Value::as_array)
+        .and_then(|rounds| rounds.last())
+    else {
+        return Err("invalid_history".into());
+    };
+    if last_round.get("generation").and_then(Value::as_u64) != Some(managed.generation) {
+        return Err("managed_generation_mismatch".into());
+    }
+    if last_round.get("round").and_then(Value::as_u64) != Some(u64::from(managed.round)) {
+        return Err("managed_round_mismatch".into());
+    }
+    if payload.get("revision").and_then(Value::as_u64) != Some(managed.history_revision)
+        || actual_digest != managed.history_digest
+    {
+        return Err(drift_err.into());
+    }
+    Ok(())
 }
 
 fn validate_managed_execution(
@@ -394,6 +490,7 @@ fn verify_with_managed(
             &m,
             [&left_raw, &right_raw],
         )?;
+        verify_managed_history_file(binding, root, "managed_history_mismatch")?;
     }
     let pair = review_pair(&m, [&left_raw, &right_raw])?;
     let suites = regressions(root, &head)?;
@@ -450,8 +547,9 @@ fn verify_with_managed(
     {
         return Err("checkout_changed".into());
     }
-    if managed.is_some() {
+    if let Some(binding) = managed {
         recheck_managed()?;
+        verify_managed_history_file(binding, root, "history_changed")?;
     }
     tmp.persist(&path).map_err(|_| "cannot_publish_receipt")?;
     let mut result = json!({
@@ -507,6 +605,7 @@ fn execute(args: &[String]) -> Result<Value, String> {
             } else {
                 None
             };
+            let binding_ref = binding.as_ref();
             verify_with_managed(
                 VerifyParams {
                     root: &root,
@@ -515,11 +614,14 @@ fn execute(args: &[String]) -> Result<Value, String> {
                     ),
                     args,
                     round,
-                    managed: binding.as_ref(),
+                    managed: binding_ref,
                     target_dir: env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
                 },
                 &mut ProcessCommandRunner,
-                &|| Ok(()),
+                &|| match binding_ref {
+                    Some(b) => verify_managed_history_file(b, &root, "history_changed"),
+                    None => Ok(()),
+                },
             )
         }
     }
@@ -695,6 +797,37 @@ mod tests {
             (p.to_str().unwrap().to_owned(), sha256_hex(body.as_bytes()))
         }
 
+        fn write_history_file(
+            &self,
+            name: &str,
+            round: u8,
+            generation: u64,
+            revision: u64,
+        ) -> (String, String) {
+            let payload = json!({
+                "schema": "af-local-review-history/2",
+                "number": 7,
+                "project": "desk",
+                "repo": "org/desk",
+                "branch": "main",
+                "revision": revision,
+                "rounds": [{
+                    "round": round,
+                    "generation": generation,
+                }],
+            })
+            .to_string();
+            let env = HistoryEnvelope {
+                payload,
+                signature: "fixture-sig".into(),
+            };
+            let bytes = serde_json::to_vec(&env).unwrap();
+            let digest = sha256_hex(&bytes);
+            let path = self.dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            (path.to_str().unwrap().to_owned(), digest)
+        }
+
         fn managed(
             &self,
             m: &ReviewManifest,
@@ -703,6 +836,8 @@ mod tests {
             digest_a: &str,
             digest_b: &str,
         ) -> ManagedExecution {
+            let (history_path, history_digest) =
+                self.write_history_file("history.json", m.round, 1, 4);
             ManagedExecution {
                 schema: MANAGED_EXECUTION_SCHEMA.into(),
                 number: 7,
@@ -714,7 +849,8 @@ mod tests {
                 manifest: m.canonical_sha256(),
                 generation: 1,
                 history_revision: 4,
-                history_digest: "e".repeat(64),
+                history_digest,
+                history_path: Some(history_path),
                 reviewers: [
                     ManagedReviewer {
                         slot: 0,
@@ -862,7 +998,7 @@ mod tests {
         assert_eq!(out["round"], 1);
         assert_eq!(out["generation"], 1);
         assert_eq!(out["history_revision"], 4);
-        assert_eq!(out["history_digest"], "e".repeat(64));
+        assert_eq!(out["history_digest"], binding.history_digest);
         assert!(calls.get() > 0);
     }
 
@@ -1005,6 +1141,30 @@ mod tests {
             "managed_target_mismatch"
         );
         assert_eq!(calls.get(), 0);
+
+        let mut stale_gen = h.managed(&m, 1, 1, &da, &db);
+        let (advanced_path, _) = h.write_history_file("history-gen2.json", 1, 2, 5);
+        stale_gen.history_path = Some(advanced_path);
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a, &b],
+                    round: 1,
+                    managed: Some(&stale_gen),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "managed_generation_mismatch"
+        );
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]
@@ -1093,20 +1253,99 @@ mod tests {
         )
         .unwrap();
         assert!(path.exists());
+        let (mutated_path, _) = h.write_history_file("history-mut.json", 1, 1, 5);
+        let mut drifted = binding;
+        drifted.history_path = Some(mutated_path);
         let err = verify_with_managed(
             VerifyParams {
                 root: &h.root,
                 dir: &h.dir,
                 args: [&h.base, "desk", "r", &a, &b],
                 round: 1,
-                managed: Some(&binding),
+                managed: Some(&drifted),
                 target_dir: Some(h.target_dir.clone()),
             },
             &mut Fixture {
                 mode: "success",
                 calls: &calls,
             },
-            &|| Err("history_changed".into()),
+            &|| verify_managed_history_file(&drifted, &h.root, "history_changed"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "managed_history_mismatch");
+        assert!(!path.exists());
+
+        let missing = h.managed(&m, 1, 1, &da, &db);
+        fs::remove_file(missing.history_path.as_deref().unwrap()).unwrap();
+        let err = verify_with_managed(
+            VerifyParams {
+                root: &h.root,
+                dir: &h.dir,
+                args: [&h.base, "desk", "r", &a, &b],
+                round: 1,
+                managed: Some(&missing),
+                target_dir: Some(h.target_dir.clone()),
+            },
+            &mut Fixture {
+                mode: "success",
+                calls: &calls,
+            },
+            &|| verify_managed_history_file(&missing, &h.root, "history_changed"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "missing_history");
+        assert!(!path.exists());
+
+        struct MutatingRunner<'a> {
+            target: PathBuf,
+            calls: &'a Cell<usize>,
+        }
+        impl CommandRunner for MutatingRunner<'_> {
+            fn run(&mut self, spec: &CommandSpec) -> Result<CommandOutput, String> {
+                self.calls.set(self.calls.get() + 1);
+                if spec.id.starts_with("journey:") {
+                    let payload = json!({
+                        "schema": "af-local-review-history/2",
+                        "number": 7,
+                        "project": "desk",
+                        "repo": "org/desk",
+                        "branch": "main",
+                        "revision": 5,
+                        "rounds": [{"round": 1, "generation": 1}],
+                    })
+                    .to_string();
+                    let env = HistoryEnvelope {
+                        payload,
+                        signature: "fixture-sig".into(),
+                    };
+                    fs::write(&self.target, serde_json::to_vec(&env).unwrap()).unwrap();
+                }
+                let stdout =
+                    json!({"t0":"pass","reports":[{"id":"smoke","stepsExecuted":2}]}).to_string();
+                Ok(CommandOutput {
+                    stdout,
+                    stderr: String::new(),
+                    exit_code: 0,
+                    terminated_by_signal: None,
+                })
+            }
+        }
+        let mid_binding = h.managed(&m, 1, 1, &da, &db);
+        let mid_path = PathBuf::from(mid_binding.history_path.as_deref().unwrap());
+        let err = verify_with_managed(
+            VerifyParams {
+                root: &h.root,
+                dir: &h.dir,
+                args: [&h.base, "desk", "r", &a, &b],
+                round: 1,
+                managed: Some(&mid_binding),
+                target_dir: Some(h.target_dir.clone()),
+            },
+            &mut MutatingRunner {
+                target: mid_path,
+                calls: &calls,
+            },
+            &|| verify_managed_history_file(&mid_binding, &h.root, "history_changed"),
         )
         .unwrap_err();
         assert_eq!(err, "history_changed");

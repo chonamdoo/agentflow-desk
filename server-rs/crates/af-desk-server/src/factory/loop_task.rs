@@ -2871,11 +2871,15 @@ impl FactorySupervisor {
         ctx: &mut PassWorkCtx<'_>,
         row: &mut FactoryItemStateRow,
     ) -> Result<Option<PassReport>, String> {
-        let StageData::Ready { pr, head_sha, .. } = &row.state.data else {
+        let StageData::Ready {
+            run, pr, head_sha, ..
+        } = &row.state.data
+        else {
             return Ok(None);
         };
         let pr_number = pr.number;
         let current_head = head_sha.clone();
+        let run_id = run.clone();
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(Some(report));
         }
@@ -2887,6 +2891,66 @@ impl FactorySupervisor {
                 .await?
         {
             ctx.progress.head_moves = ctx.progress.head_moves.saturating_add(1);
+            return Ok(None);
+        }
+
+        let Some(pr_snap) = ctx.observed_prs.get(&pr_number) else {
+            return Ok(None);
+        };
+        if pr_snap.state != PrState::Open {
+            return Ok(None);
+        }
+        let scoped = self
+            .data_dir
+            .join("verified-projects")
+            .join(af_review_gate::sha256_hex(ctx.project_id.as_bytes()));
+        let enabled = !matches!(
+            scoped.symlink_metadata(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if enabled {
+            let check = match af_review_gate::readiness::Target::new(
+                ctx.project_id,
+                &run_id,
+                &current_head,
+            ) {
+                Ok(target) if pr_snap.head_sha == current_head => {
+                    Self::check_readiness(
+                        scoped,
+                        ctx.project_ref.repo_path.clone(),
+                        target,
+                        Some(super::signed_readiness::Observation {
+                            repo: match ctx.gh_repo {
+                                GhRepoState::Ready(repo) => repo.to_string(),
+                                _ => String::new(),
+                            },
+                            pr: pr_number,
+                            base: pr_snap.base.clone(),
+                            now: ctx.now,
+                            history_dir: super::signed_readiness::resolve_project_history_dir(
+                                ctx.project_id,
+                                self.history_root.as_deref(),
+                            ),
+                        }),
+                    )
+                    .await
+                }
+                _ => Err("invalid_target"),
+            };
+            if let Err(reason) = check {
+                record_error(
+                    ctx.last_error,
+                    format!("factory_readiness: PR {pr_number} {reason}"),
+                );
+                self.apply_row_event(
+                    ctx,
+                    row,
+                    ItemEvent::Rereview {
+                        board_check: af_factory_core::BoardRunCheck::Unchecked,
+                    },
+                )
+                .await?;
+            }
         }
         Ok(None)
     }
@@ -7114,7 +7178,8 @@ mod tests {
             )],
         );
 
-        for (rev, round) in [
+        let repo_dir = PathBuf::from(h.db.get_project(&h.project_id).unwrap().path);
+        for (rev, round, expected_err) in [
             (
                 3,
                 make_v2_round(
@@ -7142,9 +7207,10 @@ mod tests {
                         "timeout",
                     )],
                 ),
+                "incomplete_round",
             ),
-            (4, exhausted),
-            (5, stale),
+            (4, exhausted, "infra_human_review_required"),
+            (5, stale, "stale_history_authorization"),
         ] {
             write_v2_history_and_checkpoint(
                 &signer,
@@ -7157,6 +7223,17 @@ mod tests {
                 rev,
                 vec![round],
                 true,
+            );
+            let obs = super::super::signed_readiness::Observation {
+                repo: repo_slug.clone(),
+                pr: 701,
+                base: Some(("main".to_string(), sha_base.clone())),
+                now: h.clock.now(),
+                history_dir: Some(history_dir.clone()),
+            };
+            assert_eq!(
+                obs.check(&signed_dir, &repo_dir, &target),
+                Err(expected_err)
             );
             let blocked = sup_db
                 .run_pass(&h.project_id, PassTrigger::Tick)
@@ -7232,6 +7309,61 @@ mod tests {
             h.db.get_open_factory_inbox_kind(&h.project_id, "signed-701")
                 .unwrap(),
             Some(InboxKind::ReadyToMerge)
+        );
+        let revoked = make_v2_round(
+            1,
+            &sha_head,
+            &sha_base,
+            &manifest_sha,
+            "verification_failed",
+            None,
+            None,
+            vec![ok_attempt(
+                1,
+                "s1",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "approve",
+            )],
+            vec![ok_attempt(
+                1,
+                "s2",
+                &sha_head,
+                &sha_base,
+                &manifest_sha,
+                "approve",
+            )],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            &signed_dir,
+            &history_dir,
+            &h.project_id,
+            &repo_slug,
+            "main",
+            701,
+            7,
+            vec![revoked],
+            true,
+        );
+        let reverted = sup_db
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(reverted.ready_items, 0);
+        assert_eq!(
+            h.db.get_factory_item_state(&h.project_id, "signed-701")
+                .unwrap()
+                .unwrap()
+                .state
+                .stage(),
+            ItemStage::Verifying
+        );
+        assert_eq!(
+            h.db.get_open_factory_inbox_kind(&h.project_id, "signed-701")
+                .unwrap(),
+            None
         );
     }
 
