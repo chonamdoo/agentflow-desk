@@ -543,13 +543,23 @@ async fn capture_stage_frame(
         "capture_stage_frame({stage}): expected {expected_bytes} BGRA bytes for {w}x{h}, got {}",
         bytes.len()
     );
-    assert!(
-        bytes.iter().any(|&b| b != 0),
-        "capture_stage_frame({stage}): captured {w}x{h} frame is all zeros"
-    );
+    let mut first_rgb: Option<[u8; 3]> = None;
+    let mut has_distinct_rgb = false;
     for pixel in bytes.chunks_exact_mut(4) {
         pixel.swap(0, 2);
+        if !has_distinct_rgb && pixel[3] != 0 {
+            let rgb = [pixel[0], pixel[1], pixel[2]];
+            match first_rgb {
+                None => first_rgb = Some(rgb),
+                Some(first) if first != rgb => has_distinct_rgb = true,
+                Some(_) => {}
+            }
+        }
     }
+    assert!(
+        has_distinct_rgb,
+        "capture_stage_frame({stage}): captured {w}x{h} frame has fewer than two distinct nontransparent RGB pixels"
+    );
     let out_path = folder.join(format!("{stage}.png"));
     image::save_buffer(&out_path, &bytes, w, h, image::ColorType::Rgba8).unwrap_or_else(|err| {
         panic!(
