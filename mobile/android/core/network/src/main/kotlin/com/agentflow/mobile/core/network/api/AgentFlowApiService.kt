@@ -632,6 +632,7 @@ interface AgentFlowApiService {
         @Query("botId") botId: String? = null,
         @Query("status") status: String? = null,
         @Query("limit") limit: Int? = null,
+        @Query("includeDelegation") includeDelegation: Int = 1,
     ): Response<WorkflowRunsResponseDto>
 
     @GET("/api/bots/{botId}/workflows")
@@ -642,6 +643,7 @@ interface AgentFlowApiService {
     @GET("/api/bots/workflows/{runId}/steps")
     suspend fun getWorkflowRunSteps(
         @Path("runId") runId: String,
+        @Query("includeDelegation") includeDelegation: Int = 1,
     ): Response<WorkflowRunStepsResponseDto>
 
     @POST("/api/bots/workflows/{runId}/handoffs/{handoffId}/complete")
@@ -649,6 +651,7 @@ interface AgentFlowApiService {
         @Path("runId") runId: String,
         @Path("handoffId") handoffId: String,
         @Body request: CompleteWorkflowHandoffRequestDto,
+        @Query("includeDelegation") includeDelegation: Int = 1,
     ): Response<CompleteWorkflowHandoffResponseDto>
 
     @GET("/api/connectors")

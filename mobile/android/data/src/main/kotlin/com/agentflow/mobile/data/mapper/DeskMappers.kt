@@ -91,6 +91,7 @@ import com.agentflow.mobile.core.model.TemplateTriggerSummary
 import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.WaitingKind
+import com.agentflow.mobile.core.model.WorkflowDelegationProgress
 import com.agentflow.mobile.core.model.WorkflowHandoffSummary
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
@@ -358,6 +359,24 @@ object DeskMappers {
         currentStepIndex = dto.currentStepIndex,
         pendingHandoff = pendingHandoff,
         updatedAtEpochMs = normalizeEpochMs(dto.updatedAt),
+        delegation = dto.delegation?.let { progress ->
+            val stepIndex = progress.stepIndex
+            val generation = progress.generation
+            val delegationStatus = progress.delegationStatus?.takeIf { text -> text.isNotBlank() }
+            if (stepIndex != null && generation != null && delegationStatus != null) {
+                WorkflowDelegationProgress(
+                    stepIndex = stepIndex,
+                    generation = generation,
+                    delegationStatus = delegationStatus,
+                    afRunId = progress.afRunId?.takeIf { id -> id.isNotBlank() },
+                    verificationPending = progress.verificationPending,
+                    reason = progress.reason?.takeIf { text -> text.isNotBlank() },
+                )
+            } else {
+                null
+            }
+        },
+        verifiedStepIndexes = dto.verifiedStepIndexes,
     )
 
     fun mapConnectorHealth(dto: ExternalConnectorStatusDto): ConnectorHealthSummary = ConnectorHealthSummary(

@@ -1508,7 +1508,7 @@ private fun BotThreadHeader(
 }
 
 @Composable
-private fun WorkflowRunCard(
+internal fun WorkflowRunCard(
     run: WorkflowRunSummary,
     canResolve: Boolean,
     isBusy: Boolean,
@@ -1535,7 +1535,7 @@ private fun WorkflowRunCard(
                     color = tokens.fg3,
                 )
             }
-            StatusPill(run.status.labelKo, run.status.tone)
+            StatusPill(workflowRunProgressLabel(run), run.status.tone)
         }
         Box(
             modifier = Modifier

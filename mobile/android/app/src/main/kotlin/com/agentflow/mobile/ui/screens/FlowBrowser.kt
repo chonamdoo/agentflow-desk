@@ -35,11 +35,66 @@ import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.WorkflowStepKindRecord
 import com.agentflow.mobile.domain.repository.BotFlow
 import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.serialization.json.JsonPrimitive
+
+internal fun workflowRunProgressLabel(
+    run: WorkflowRunSummary,
+    steps: List<WorkflowStepKindRecord>? = null,
+): String {
+    val activeDelegation = run.delegation?.takeIf { it.stepIndex == run.currentStepIndex }
+    return when (run.status) {
+        WorkflowRunStatus.CANCELLED -> "취소됨"
+        WorkflowRunStatus.FAILED -> if (activeDelegation != null) "코딩 위임 실패" else run.status.labelKo
+        WorkflowRunStatus.NEEDS_YOU -> "확인 필요"
+        WorkflowRunStatus.WAITING_HANDOFF -> "승인 대기"
+        WorkflowRunStatus.RUNNING -> when {
+            activeDelegation == null -> "실행 중"
+            activeDelegation.verificationPending -> "코딩 완료 검증 대기"
+            else -> when (activeDelegation.delegationStatus.trim().uppercase()) {
+                "PENDING" -> "코딩 위임 제출 준비"
+                "SUBMITTED", "RUNNING" -> "코딩 실행 중"
+                "NEEDS_YOU" -> "확인 필요"
+                else -> "실행 중"
+            }
+        }
+        WorkflowRunStatus.SUCCEEDED -> {
+            val verified = run.verifiedStepIndexes
+            val delegation = run.delegation
+            if (verified == null) {
+                run.status.labelKo
+            } else if (verified.isEmpty() || run.stepCount <= 0 || verified.any { it !in 0 until run.stepCount }) {
+                "기록상 완료 · 코딩 검증 미확인"
+            } else {
+                val verifiedSet = verified.toSet()
+                val delegationVerified = delegation == null || delegation.stepIndex in verifiedSet
+                if (!delegationVerified) {
+                    "기록상 완료 · 코딩 검증 미확인"
+                } else if (steps != null) {
+                    val delegateSteps = steps.filter {
+                        it.kind.equals("delegate_af", ignoreCase = true) &&
+                            it.status.equals("succeeded", ignoreCase = true)
+                    }
+                    if (delegateSteps.isNotEmpty() && delegateSteps.all { it.stepIndex in verifiedSet }) {
+                        "코딩 검증 완료"
+                    } else {
+                        "기록상 완료 · 코딩 검증 미확인"
+                    }
+                } else if (verifiedSet.size == run.stepCount) {
+                    "코딩 검증 완료"
+                } else {
+                    "기록상 완료 · 코딩 검증 미확인"
+                }
+            }
+        }
+        WorkflowRunStatus.PENDING -> run.status.labelKo
+    }
+}
 
 internal data class FlowDraft(
     val name: String = "기본 작업 흐름",
@@ -152,7 +207,7 @@ internal fun FlowBrowser(
                     items(runs?.getOrNull().orEmpty()) { run ->
                         DsCard {
                             Text(run.displayTitle)
-                            Text((bots.firstOrNull { it.botId == run.botId }?.displayName ?: run.botId) + " · " + run.status.labelKo)
+                            Text((bots.firstOrNull { it.botId == run.botId }?.displayName ?: run.botId) + " · " + workflowRunProgressLabel(run))
                             Text("완료한 단계 " + run.completedSteps + " / " + run.stepCount)
                         }
                     }
