@@ -32,7 +32,7 @@ export function RunnerDiagnosticsSection() {
       <div className="space-y-[var(--s3u)] p-[var(--s4u)]">
         <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
           <div className="flex items-center gap-[var(--s2u)] text-xs">
-            <span className="text-[var(--fg3)]">Live connection:</span>
+            <span className="text-[var(--fg3)]">{t("settings.diagnostics.liveConnection")}:</span>
             <span
               className="badge"
               data-testid="runner-live-status"

@@ -1,5 +1,7 @@
 import { RunnerRecord } from "@codeden/contracts";
 import { z } from "zod";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { ApiRequestError, capabilityDetails, type Fetcher } from "./http";
 
 const ActiveEnvWireSchema = z.object({
@@ -134,10 +136,19 @@ export function sanitizeActiveEnvResponse(raw: unknown): SafeActiveEnv {
   };
 }
 
+interface OriginRunnerStatusOptions {
+  readonly signal?: AbortSignal;
+  readonly onUnauthorized?: (code: string) => void;
+  readonly onAuthLoss?: (status: 401 | 403) => void;
+}
+
 export async function fetchOriginRunnerStatus(
   origin: string,
-  signal?: AbortSignal,
+  opts: AbortSignal | OriginRunnerStatusOptions = {},
 ): Promise<RunnerStatusResponse> {
+  const options: OriginRunnerStatusOptions = opts instanceof AbortSignal ? { signal: opts } : opts;
+  const { signal, onUnauthorized, onAuthLoss } = options;
+  const epoch = getComposerDraftAuthEpoch();
   let res: Response;
   try {
     res = await fetch(`${origin}/runner/status`, {
@@ -151,11 +162,24 @@ export async function fetchOriginRunnerStatus(
     throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
   }
   if (!res.ok) {
+    let lockedEpoch: number | undefined;
+    if (res.status === 401 && epoch === getComposerDraftAuthEpoch()) {
+      useConnectionStore.getState().setAuth("unauthorized");
+      lockedEpoch = getComposerDraftAuthEpoch();
+      onAuthLoss?.(401);
+    }
     const payload = (await res.json().catch(() => null)) as {
       error?: string | { code?: string; message?: string };
     } | null;
     const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
     const errMessage = typeof payload?.error === "string" ? payload.error : payload?.error?.message;
+    if (
+      onUnauthorized &&
+      lockedEpoch === getComposerDraftAuthEpoch() &&
+      useConnectionStore.getState().auth === "unauthorized"
+    ) {
+      onUnauthorized(errCode ?? "unauthorized");
+    }
     throw new ApiRequestError(
       res.status,
       errCode ?? (res.status === 404 ? "not_found" : "http_error"),
@@ -171,6 +195,10 @@ export function httpDiagnosticsApi(
   http: Fetcher,
   origin: string,
   probeTicketedWs: (signal?: AbortSignal) => Promise<WsTicketProbeResult>,
+  authCallbacks?: {
+    readonly onUnauthorized?: (code: string) => void;
+    readonly onAuthLoss?: (status: 401 | 403) => void;
+  },
 ): DiagnosticsApi {
   return {
     getActiveEnvSummary(query = {}, opts) {
@@ -184,7 +212,11 @@ export function httpDiagnosticsApi(
       return http.get("/providers/contracts", ProviderContractsResponseSchema.parse, opts);
     },
     getRunnerStatus(opts) {
-      return fetchOriginRunnerStatus(origin, opts?.signal);
+      return fetchOriginRunnerStatus(origin, {
+        signal: opts?.signal,
+        onUnauthorized: authCallbacks?.onUnauthorized,
+        onAuthLoss: authCallbacks?.onAuthLoss,
+      });
     },
     probeTicketedWs(opts) {
       return probeTicketedWs(opts?.signal);

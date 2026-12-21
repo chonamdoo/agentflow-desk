@@ -635,4 +635,5 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.diagnostics.yes": "예",
   "settings.diagnostics.no": "아니오",
   "settings.diagnostics.defaultTransport": "기본 스킬 전달 방식",
+  "settings.diagnostics.liveConnection": "실시간 연결",
 };

@@ -637,8 +637,17 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     qa: httpQaApi(http, origin),
     studios: httpStudiosApi(http),
     decisionMetrics: httpDecisionMetricsApi(http),
-    diagnostics: httpDiagnosticsApi(http, origin, (signal) =>
-      probeTicketedRealtimeConnection(origin, signal),
+    diagnostics: httpDiagnosticsApi(
+      http,
+      origin,
+      (signal) => probeTicketedRealtimeConnection(origin, signal),
+      {
+        onUnauthorized: opts.onUnauthorized,
+        onAuthLoss: () => {
+          liveSocket.clearConnectionId();
+          useTranscriptsStore.getState().clearSubagentControls();
+        },
+      },
     ),
 
     browser: httpBrowserApi(http, wsBase),

@@ -1208,4 +1208,13 @@ export const enPages = {
   "qa.inspector.refreshDevices": "Refresh devices",
   "qa.inspector.elementAction": "Run element action",
   "qa.inspector.notRunDone": "Device inspection does not mark af run done or QA PASS.",
+  "qa.inspector.baselineCaptured": "Baseline captured: {size} · {count} nodes",
+  "qa.inspector.invalidPackage": "Enter a valid Android package name (e.g. com.example.app).",
+  "qa.inspector.error.elementNotFound": "No matching UI element found (element_not_found).",
+  "qa.inspector.error.baselineNotFound":
+    "No baseline captured yet. Capture a baseline first (baseline_not_found).",
+  "qa.inspector.error.ambiguousSelector":
+    "Selector matched multiple elements. Narrow the selector (ambiguous_selector).",
+  "qa.inspector.error.elementDisabled": "Target element is disabled (element_disabled).",
+  "qa.inspector.error.timeout": "Device inspection timed out (qa_timeout).",
 } as const;

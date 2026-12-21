@@ -635,4 +635,5 @@ export const enSettings = {
   "settings.diagnostics.yes": "Yes",
   "settings.diagnostics.no": "No",
   "settings.diagnostics.defaultTransport": "Default skill transport",
+  "settings.diagnostics.liveConnection": "Live connection",
 } as const;

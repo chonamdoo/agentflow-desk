@@ -1202,4 +1202,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "qa.inspector.refreshDevices": "장치 새로고침",
   "qa.inspector.elementAction": "요소 동작 실행",
   "qa.inspector.notRunDone": "장치 검사는 af run 완료나 QA 통과 판정을 대신하지 않습니다.",
+  "qa.inspector.baselineCaptured": "기준 화면 저장됨: {size} · 요소 {count}개",
+  "qa.inspector.invalidPackage": "유효한 Android 패키지 이름을 입력하세요 (예: com.example.app).",
+  "qa.inspector.error.elementNotFound": "일치하는 화면 요소를 찾지 못했습니다 (element_not_found).",
+  "qa.inspector.error.baselineNotFound":
+    "저장된 기준 화면이 없습니다. 먼저 기준 화면을 저장하세요 (baseline_not_found).",
+  "qa.inspector.error.ambiguousSelector":
+    "선택자가 여러 요소에 일치합니다. 선택 조건을 좁혀 주세요 (ambiguous_selector).",
+  "qa.inspector.error.elementDisabled":
+    "요소가 비활성화되어 있어 동작할 수 없습니다 (element_disabled).",
+  "qa.inspector.error.timeout": "장치 응답 시간이 초과되었습니다 (qa_timeout).",
 };

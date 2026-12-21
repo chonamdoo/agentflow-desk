@@ -5,6 +5,7 @@ import {
   sanitizeActiveEnvResponse,
 } from "@/lib/api/diagnostics-api";
 import { ApiRequestError, createFetcher } from "@/lib/api/http";
+import { useConnectionStore } from "@/stores/connection";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -229,5 +230,24 @@ describe("diagnostics-api", () => {
     await expect(fetchOriginRunnerStatus("http://127.0.0.1:4318")).rejects.toBeInstanceOf(
       ApiRequestError,
     );
+  });
+
+  it("triggers 401 auth-loss handling in fetchOriginRunnerStatus matching createFetcher", async () => {
+    useConnectionStore.getState().setAuth("ok");
+    const onUnauthorized = vi.fn();
+    const onAuthLoss = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({ error: { code: "sign_in_required", message: "Sign in required" } }, 401),
+      ),
+    );
+    await expect(
+      fetchOriginRunnerStatus("http://127.0.0.1:4318", { onUnauthorized, onAuthLoss }),
+    ).rejects.toMatchObject({ status: 401, code: "sign_in_required" });
+    expect(useConnectionStore.getState().auth).toBe("unauthorized");
+    expect(onAuthLoss).toHaveBeenCalledWith(401);
+    expect(onUnauthorized).toHaveBeenCalledWith("sign_in_required");
+    useConnectionStore.getState().setAuth("ok");
   });
 });

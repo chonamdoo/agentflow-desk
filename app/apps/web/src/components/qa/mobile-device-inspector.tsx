@@ -1,6 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Activity, Camera, GitCompare, Layers, Play, RefreshCw, ShieldAlert } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
@@ -19,31 +19,28 @@ import {
   type UiSelector,
 } from "@/lib/api/mobile-qa-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, type MessageParams, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { canMutateQaSession, formatBytes, type QaSessionScope } from "./qa-helpers";
 
 type ElementActionKind = ElementActionRequest["action"];
+type TranslateFn = (key: MessageKey, params?: MessageParams) => string;
 
 function isDeviceRunning(device: MobileDevice): boolean {
   const lower = device.state.trim().toLowerCase();
   return lower === "booted" || lower === "device" || lower === "online" || lower === "running";
 }
 
-function formatInspectorError(err: unknown): string {
+function formatInspectorError(err: unknown, t: TranslateFn): string {
   if (err instanceof ApiRequestError) {
-    if (err.code === "element_not_found")
-      return "일치하는 화면 요소를 찾지 못했습니다 (element_not_found).";
-    if (err.code === "baseline_not_found")
-      return "저장된 기준 화면이 없습니다. 먼저 기준 화면을 저장하세요 (baseline_not_found).";
-    if (err.code === "ambiguous_selector")
-      return "선택자가 여러 요소에 일치합니다. 선택 조건을 좁혀 주세요 (ambiguous_selector).";
-    if (err.code === "element_disabled")
-      return "요소가 비활성화되어 있어 동작할 수 없습니다 (element_disabled).";
+    if (err.code === "element_not_found") return t("qa.inspector.error.elementNotFound");
+    if (err.code === "baseline_not_found") return t("qa.inspector.error.baselineNotFound");
+    if (err.code === "ambiguous_selector") return t("qa.inspector.error.ambiguousSelector");
+    if (err.code === "element_disabled") return t("qa.inspector.error.elementDisabled");
     if (err.code === "capability_unavailable") {
       return err.capabilityReason ? `${err.message} (${err.capabilityReason})` : err.message;
     }
-    if (err.code === "qa_timeout") return "장치 응답 시간이 초과되었습니다 (qa_timeout).";
+    if (err.code === "qa_timeout") return t("qa.inspector.error.timeout");
     return err.message;
   }
   return err instanceof Error ? err.message : String(err);
@@ -82,28 +79,6 @@ export function MobileDeviceInspector({
   const [frameStats, setFrameStats] = useState<MobileFrameStatsResponse | null>(null);
   const [inspectorError, setInspectorError] = useState<string | null>(null);
 
-  const [scopeTracker, setScopeTracker] = useState({
-    projectId,
-    afRun,
-    selectedDeviceKey,
-  });
-
-  if (
-    scopeTracker.projectId !== projectId ||
-    scopeTracker.afRun !== afRun ||
-    scopeTracker.selectedDeviceKey !== selectedDeviceKey
-  ) {
-    setScopeTracker({ projectId, afRun, selectedDeviceKey });
-    setHierarchy(null);
-    setSelector({});
-    setInputText("");
-    setActionResult(null);
-    setBaseline(null);
-    setCompareResult(null);
-    setFrameStats(null);
-    setInspectorError(null);
-  }
-
   const devicesQuery = useQuery({
     queryKey: ["qa", "mobile", "devices", projectId, afRun] as const,
     queryFn: ({ signal }) => client.qa.mobile.listMobileDevices({ signal }),
@@ -115,6 +90,38 @@ export function MobileDeviceInspector({
   const devices = devicesQuery.data?.devices ?? [];
   const activeDevice =
     devices.find((d) => `${d.platform}:${d.deviceId}` === selectedDeviceKey) ?? devices[0] ?? null;
+  const activeDeviceKey = activeDevice ? `${activeDevice.platform}:${activeDevice.deviceId}` : "";
+
+  const [scopeTracker, setScopeTracker] = useState({
+    projectId,
+    afRun,
+    activeDeviceKey,
+    generation: 0,
+  });
+  const scopeGenRef = useRef(0);
+
+  if (
+    scopeTracker.projectId !== projectId ||
+    scopeTracker.afRun !== afRun ||
+    scopeTracker.activeDeviceKey !== activeDeviceKey
+  ) {
+    const nextGen = scopeTracker.generation + 1;
+    scopeGenRef.current = nextGen;
+    setScopeTracker({ projectId, afRun, activeDeviceKey, generation: nextGen });
+    setHierarchy(null);
+    setSelector({});
+    setInputText("");
+    setLaunchPackage("");
+    setLaunchActivity("");
+    setFramePackage("");
+    setActionResult(null);
+    setBaseline(null);
+    setCompareResult(null);
+    setFrameStats(null);
+    setInspectorError(null);
+  } else {
+    scopeGenRef.current = scopeTracker.generation;
+  }
 
   const isIosBlocked = activeDevice?.platform === "ios";
   const isAndroidStopped =
@@ -123,81 +130,115 @@ export function MobileDeviceInspector({
     mobileToolingAvailable && activeDevice !== null && !isIosBlocked && !isAndroidStopped;
 
   const hierarchyMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (gen: number) => {
       if (!activeDevice || !inspectionAllowed) {
         throw new Error("Device inspection is blocked");
       }
-      return client.qa.mobile.getMobileHierarchy(activeDevice.platform, activeDevice.deviceId);
+      const data = await client.qa.mobile.getMobileHierarchy(
+        activeDevice.platform,
+        activeDevice.deviceId,
+      );
+      return { gen, data };
     },
-    onSuccess: (data) => {
+    onSuccess: ({ gen, data }) => {
+      if (gen !== scopeGenRef.current) return;
       setInspectorError(null);
       setHierarchy(data);
     },
-    onError: (err) => setInspectorError(formatInspectorError(err)),
+    onError: (err, gen) => {
+      if (gen !== scopeGenRef.current) return;
+      setInspectorError(formatInspectorError(err, t));
+    },
   });
 
   const elementActionMutation = useMutation({
-    mutationFn: async (request: ElementActionRequest) => {
+    mutationFn: async ({ gen, request }: { gen: number; request: ElementActionRequest }) => {
       if (!activeDevice || !inspectionAllowed || !canMutate) {
         throw new Error("Device mutation is blocked");
       }
-      return client.qa.mobile.performMobileElementAction(
+      const data = await client.qa.mobile.performMobileElementAction(
         activeDevice.platform,
         activeDevice.deviceId,
         request,
       );
+      return { gen, data };
     },
-    onSuccess: (data) => {
+    onSuccess: ({ gen, data }) => {
+      if (gen !== scopeGenRef.current) return;
       setInspectorError(null);
       setActionResult(data);
     },
-    onError: (err) => setInspectorError(formatInspectorError(err)),
+    onError: (err, vars) => {
+      if (vars.gen !== scopeGenRef.current) return;
+      setInspectorError(formatInspectorError(err, t));
+    },
   });
 
   const baselineMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (gen: number) => {
       if (!activeDevice || !inspectionAllowed || !canMutate) {
         throw new Error("Device baseline capture is blocked");
       }
-      return client.qa.mobile.captureMobileBaseline(activeDevice.platform, activeDevice.deviceId);
+      const data = await client.qa.mobile.captureMobileBaseline(
+        activeDevice.platform,
+        activeDevice.deviceId,
+      );
+      return { gen, data };
     },
-    onSuccess: (data) => {
+    onSuccess: ({ gen, data }) => {
+      if (gen !== scopeGenRef.current) return;
       setInspectorError(null);
       setBaseline(data);
     },
-    onError: (err) => setInspectorError(formatInspectorError(err)),
+    onError: (err, gen) => {
+      if (gen !== scopeGenRef.current) return;
+      setInspectorError(formatInspectorError(err, t));
+    },
   });
 
   const compareMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (gen: number) => {
       if (!activeDevice || !inspectionAllowed || !canMutate) {
         throw new Error("Device comparison is blocked");
       }
-      return client.qa.mobile.compareMobileBaseline(activeDevice.platform, activeDevice.deviceId);
+      const data = await client.qa.mobile.compareMobileBaseline(
+        activeDevice.platform,
+        activeDevice.deviceId,
+      );
+      return { gen, data };
     },
-    onSuccess: (data) => {
+    onSuccess: ({ gen, data }) => {
+      if (gen !== scopeGenRef.current) return;
       setInspectorError(null);
       setCompareResult(data);
     },
-    onError: (err) => setInspectorError(formatInspectorError(err)),
+    onError: (err, gen) => {
+      if (gen !== scopeGenRef.current) return;
+      setInspectorError(formatInspectorError(err, t));
+    },
   });
 
   const framestatsMutation = useMutation({
-    mutationFn: async (pkg: string) => {
+    mutationFn: async ({ gen, pkg }: { gen: number; pkg: string }) => {
       if (!activeDevice || !inspectionAllowed) {
         throw new Error("Device framestats inspection is blocked");
       }
-      return client.qa.mobile.getMobileFrameStats(
+      const data = await client.qa.mobile.getMobileFrameStats(
         activeDevice.platform,
         activeDevice.deviceId,
         pkg,
       );
+      return { gen, data };
     },
-    onSuccess: (data) => {
+    onSuccess: ({ gen, data }) => {
+      if (gen !== scopeGenRef.current) return;
       setInspectorError(null);
       setFrameStats(data);
     },
-    onError: (err) => setInspectorError(formatInspectorError(err)),
+    onError: (err, vars) => {
+      if (vars.gen !== scopeGenRef.current) return;
+      setInspectorError(formatInspectorError(err, t));
+    },
   });
 
   const busy =
@@ -273,18 +314,18 @@ export function MobileDeviceInspector({
       return;
     }
     setInspectorError(null);
-    elementActionMutation.mutate(parsed.data);
+    elementActionMutation.mutate({ gen: scopeGenRef.current, request: parsed.data });
   };
 
   const handleFetchFramestats = () => {
     if (!inspectionAllowed || busy) return;
     const trimmed = framePackage.trim();
     if (!isValidAndroidPackage(trimmed)) {
-      setInspectorError("유효한 Android 패키지 이름을 입력하세요 (예: com.example.app).");
+      setInspectorError(t("qa.inspector.invalidPackage"));
       return;
     }
     setInspectorError(null);
-    framestatsMutation.mutate(trimmed);
+    framestatsMutation.mutate({ gen: scopeGenRef.current, pkg: trimmed });
   };
 
   if (!mobileToolingAvailable) {
@@ -394,7 +435,7 @@ export function MobileDeviceInspector({
               variant="outline"
               data-testid="mobile-inspector-hierarchy-btn"
               disabled={!inspectionAllowed || busy}
-              onClick={() => hierarchyMutation.mutate()}
+              onClick={() => hierarchyMutation.mutate(scopeGenRef.current)}
             >
               <Layers className="mr-1.5 size-3.5" />
               {t("qa.inspector.hierarchy")}
@@ -405,7 +446,7 @@ export function MobileDeviceInspector({
               variant="outline"
               data-testid="mobile-inspector-baseline-btn"
               disabled={!inspectionAllowed || !canMutate || busy}
-              onClick={() => baselineMutation.mutate()}
+              onClick={() => baselineMutation.mutate(scopeGenRef.current)}
             >
               <Camera className="mr-1.5 size-3.5" />
               {t("qa.inspector.baseline")}
@@ -416,7 +457,7 @@ export function MobileDeviceInspector({
               variant="outline"
               data-testid="mobile-inspector-compare-btn"
               disabled={!inspectionAllowed || !canMutate || busy}
-              onClick={() => compareMutation.mutate()}
+              onClick={() => compareMutation.mutate(scopeGenRef.current)}
             >
               <GitCompare className="mr-1.5 size-3.5" />
               {t("qa.inspector.compare")}
@@ -604,8 +645,10 @@ export function MobileDeviceInspector({
               className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/40 p-[var(--s3u)] text-xs"
               data-testid="mobile-inspector-baseline-result"
             >
-              Baseline captured: {formatBytes(baseline.screenshotBytes)} · {baseline.nodeCount}{" "}
-              nodes
+              {t("qa.inspector.baselineCaptured", {
+                size: formatBytes(baseline.screenshotBytes),
+                count: baseline.nodeCount,
+              })}
             </div>
           )}
 
