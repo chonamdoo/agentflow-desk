@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use af_design_model::{Outcome, Step, StepKind, explore, found, report};
 
-const N: usize = 23;
+const N: usize = 24;
 type WState = [i32; N];
 
 const PH: usize = 0;
@@ -29,24 +29,48 @@ const RESULT: usize = 19;
 const STAMP: usize = 20;
 const BRANCH: usize = 21;
 const HISTORY: usize = 22;
+const CREATED_FP: usize = 23;
 
 const FIELDS: [&str; N] = [
-    "ph", "source", "origin", "reg", "fs", "archived", "stale", "open_pr", "active", "terminal",
-    "dirty", "ignored", "locked", "approved", "op", "owner", "confirm", "binding", "claim_fp",
-    "result", "stamp", "branch", "history",
+    "ph",
+    "source",
+    "origin",
+    "reg",
+    "fs",
+    "archived",
+    "stale",
+    "open_pr",
+    "active",
+    "terminal",
+    "dirty",
+    "ignored",
+    "locked",
+    "approved",
+    "op",
+    "owner",
+    "confirm",
+    "binding",
+    "claim_fp",
+    "result",
+    "stamp",
+    "branch",
+    "history",
+    "created_fp",
 ];
 
-const TTL_N: usize = 6;
+const TTL_N: usize = 7;
 type TtlState = [i32; TTL_N];
 const TTL_FIELDS: [&str; TTL_N] = [
     "prefix_kind",
-    "prefix_count",
-    "target_archived",
-    "target_origin",
+    "remaining_prefix",
+    "target_eligible",
+    "page_remaining",
+    "scan_state",
     "selected",
     "finished",
 ];
 const TTL_COUNTS: [i32; 4] = [0, 199, 200, 201];
+const TTL_PAGE_SIZE: i32 = 200;
 
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +97,7 @@ enum Phase {
     Selected = 2,
     Claimed = 3,
     Finished = 4,
+    Creating = 5,
 }
 
 #[repr(i32)]
@@ -109,9 +134,10 @@ const INIT: WState = [
     0,
     1,
     1,
+    0,
 ];
 
-const TTL_INIT: TtlState = [-1, 0, 1, Origin::DeskCreated as i32, 0, 0];
+const TTL_INIT: TtlState = [-1, 0, 0, TTL_PAGE_SIZE, 0, 0, 0];
 
 const PROPS: [&str; 19] = [
     "P1", "P2", "A1", "A2", "F1", "T1", "T2", "M1", "S1", "S2", "S3", "S4", "S5", "S6", "R1", "R2",
@@ -121,17 +147,23 @@ const PROPS: [&str; 19] = [
 #[derive(Clone, Copy, Default)]
 struct Cfg {
     trust_registration: bool,
+    register_post_swap_fp: bool,
     fork_inherit_origin: bool,
     reregister_promote_origin: bool,
     migrate_promote_origin: bool,
     drop_identity: bool,
+    drop_post_claim_identity: bool,
     auto_drop_origin: bool,
     auto_drop_archive: bool,
+    auto_drop_dirty: bool,
     preserve_report_kept: bool,
     ttl_drop_origin: bool,
     ttl_drop_archive: bool,
     ttl_drop_pr: bool,
+    ttl_drop_stale: bool,
     ttl_limit_first: bool,
+    ttl_no_pagination: bool,
+    ttl_no_defer_refused: bool,
     manual_drop_active: bool,
     manual_drop_terminal: bool,
     manual_drop_dirty: bool,
@@ -140,17 +172,24 @@ struct Cfg {
     manual_drop_binding: bool,
     manual_drop_owner: bool,
     manual_drop_confirm: bool,
+    manual_drop_archive: bool,
     drop_approved: bool,
     delete_branch: bool,
     drop_history: bool,
     stamp_preserved: bool,
+    stamp_refused: bool,
     stall_in_claimed: bool,
     skip_eligible_delete: bool,
+    claim_overstrict_auto: bool,
     loop_in_claimed: bool,
 }
 
+fn true_claim_identity_ok(s: &WState) -> bool {
+    s[REG] != 0 && s[REG] == s[FS]
+}
+
 fn true_identity_ok(s: &WState) -> bool {
-    s[REG] != 0 && s[REG] == s[FS] && s[CLAIM_FP] == s[FS]
+    true_claim_identity_ok(s) && s[CLAIM_FP] == s[FS]
 }
 
 fn true_safe_ok(s: &WState) -> bool {
@@ -162,46 +201,62 @@ fn true_safe_ok(s: &WState) -> bool {
         && s[LOCKED] == 0
 }
 
-fn true_auto_ok(s: &WState) -> bool {
+fn true_auto_claim_ok(s: &WState) -> bool {
     s[SOURCE] == Origin::DeskCreated as i32
         && s[ORIGIN] == Origin::DeskCreated as i32
         && s[ARCHIVED] == 1
-        && true_identity_ok(s)
+        && true_claim_identity_ok(s)
         && true_safe_ok(s)
+}
+
+fn true_auto_ok(s: &WState) -> bool {
+    true_auto_claim_ok(s) && s[CLAIM_FP] == s[FS]
+}
+
+fn true_ttl_claim_ok(s: &WState) -> bool {
+    true_auto_claim_ok(s) && s[STALE] == 1 && s[OPEN_PR] == 0
 }
 
 fn true_ttl_ok(s: &WState) -> bool {
     true_auto_ok(s) && s[STALE] == 1 && s[OPEN_PR] == 0
 }
 
-fn true_manual_ok(s: &WState) -> bool {
+fn true_manual_claim_ok(s: &WState) -> bool {
     s[OWNER] == 1
         && s[CONFIRM] == 1
         && s[BINDING] == 1
         && s[ARCHIVED] == 1
-        && true_identity_ok(s)
+        && true_claim_identity_ok(s)
         && true_safe_ok(s)
 }
 
-fn impl_identity_ok(s: &WState, c: &Cfg) -> bool {
-    if c.drop_identity {
-        return true;
-    }
-    true_identity_ok(s)
+fn true_manual_ok(s: &WState) -> bool {
+    true_manual_claim_ok(s) && s[CLAIM_FP] == s[FS]
 }
 
 fn impl_claim_identity_ok(s: &WState, c: &Cfg) -> bool {
     if c.drop_identity {
         return true;
     }
-    s[REG] != 0 && s[REG] == s[FS]
+    true_claim_identity_ok(s)
+}
+
+fn impl_identity_ok(s: &WState, c: &Cfg) -> bool {
+    if c.drop_identity {
+        return true;
+    }
+    if c.drop_post_claim_identity {
+        return s[CLAIM_FP] != 0;
+    }
+    true_identity_ok(s)
 }
 
 fn impl_safe_ok(s: &WState, c: &Cfg, is_manual: bool) -> bool {
     let approved_ok = c.drop_approved || s[APPROVED] == 1;
     let active_ok = (is_manual && c.manual_drop_active) || s[ACTIVE] == 0;
     let terminal_ok = (is_manual && c.manual_drop_terminal) || s[TERMINAL] == 0;
-    let dirty_ok = (is_manual && c.manual_drop_dirty) || s[DIRTY] == 0;
+    let dirty_ok =
+        (is_manual && c.manual_drop_dirty) || (!is_manual && c.auto_drop_dirty) || s[DIRTY] == 0;
     let ignored_ok = (is_manual && c.manual_drop_ignored) || s[IGNORED] == 0;
     let lock_ok = (is_manual && c.manual_drop_lock) || s[LOCKED] == 0;
     approved_ok && active_ok && terminal_ok && dirty_ok && ignored_ok && lock_ok
@@ -219,10 +274,17 @@ fn impl_auto_archive_ok(s: &WState, c: &Cfg) -> bool {
         || s[ARCHIVED] == 1
 }
 
+fn impl_ttl_window_ok(s: &WState, c: &Cfg) -> bool {
+    let stale_ok = c.ttl_drop_stale || s[STALE] == 1;
+    let pr_ok = c.ttl_drop_pr || s[OPEN_PR] == 0;
+    stale_ok && pr_ok
+}
+
 fn impl_can_claim(s: &WState, c: &Cfg) -> bool {
     match s[OP] {
         x if x == Operation::Archive as i32 => {
-            impl_auto_origin_ok(s, c)
+            !c.claim_overstrict_auto
+                && impl_auto_origin_ok(s, c)
                 && impl_auto_archive_ok(s, c)
                 && impl_claim_identity_ok(s, c)
                 && impl_safe_ok(s, c, false)
@@ -230,8 +292,7 @@ fn impl_can_claim(s: &WState, c: &Cfg) -> bool {
         x if x == Operation::Ttl as i32 => {
             impl_auto_origin_ok(s, c)
                 && impl_auto_archive_ok(s, c)
-                && s[STALE] == 1
-                && s[OPEN_PR] == 0
+                && impl_ttl_window_ok(s, c)
                 && impl_claim_identity_ok(s, c)
                 && impl_safe_ok(s, c, false)
         }
@@ -239,10 +300,11 @@ fn impl_can_claim(s: &WState, c: &Cfg) -> bool {
             let owner_ok = c.manual_drop_owner || s[OWNER] == 1;
             let confirm_ok = c.manual_drop_confirm || s[CONFIRM] == 1;
             let binding_ok = c.manual_drop_binding || s[BINDING] == 1;
+            let archive_ok = c.manual_drop_archive || s[ARCHIVED] == 1;
             owner_ok
                 && confirm_ok
                 && binding_ok
-                && s[ARCHIVED] == 1
+                && archive_ok
                 && impl_claim_identity_ok(s, c)
                 && impl_safe_ok(s, c, true)
         }
@@ -264,8 +326,7 @@ fn impl_can_delete(s: &WState, c: &Cfg) -> bool {
         x if x == Operation::Ttl as i32 => {
             impl_auto_origin_ok(s, c)
                 && impl_auto_archive_ok(s, c)
-                && s[STALE] == 1
-                && s[OPEN_PR] == 0
+                && impl_ttl_window_ok(s, c)
                 && impl_identity_ok(s, c)
                 && impl_safe_ok(s, c, false)
         }
@@ -273,10 +334,11 @@ fn impl_can_delete(s: &WState, c: &Cfg) -> bool {
             let owner_ok = c.manual_drop_owner || s[OWNER] == 1;
             let confirm_ok = c.manual_drop_confirm || s[CONFIRM] == 1;
             let binding_ok = c.manual_drop_binding || s[BINDING] == 1;
+            let archive_ok = c.manual_drop_archive || s[ARCHIVED] == 1;
             owner_ok
                 && confirm_ok
                 && binding_ok
-                && s[ARCHIVED] == 1
+                && archive_ok
                 && impl_identity_ok(s, c)
                 && impl_safe_ok(s, c, true)
         }
@@ -288,8 +350,10 @@ fn check_provenance_state(t: WState, derived_non_desk: bool) -> Outcome<WState> 
     if derived_non_desk && t[ORIGIN] == Origin::DeskCreated as i32 {
         return Outcome::Viol("P2 포크/재등록/이관으로 desk_created 권한을 획득함");
     }
-    if t[ORIGIN] == Origin::DeskCreated as i32 && t[SOURCE] != Origin::DeskCreated as i32 {
-        return Outcome::Viol("P1 실제 생성 사실 없이 desk_created 로 기록됨");
+    if t[ORIGIN] == Origin::DeskCreated as i32
+        && (t[SOURCE] != Origin::DeskCreated as i32 || t[REG] == 0 || t[REG] != t[CREATED_FP])
+    {
+        return Outcome::Viol("P1 실제 생성 사실 또는 초기 생성 지문 없이 desk_created 로 기록됨");
     }
     if t[BRANCH] != 1 || t[HISTORY] != 1 {
         return Outcome::Viol("R2 브랜치 또는 세션 기록이 손상됨");
@@ -308,14 +372,13 @@ fn trans_provenance(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
     };
 
     if s[PH] == Phase::Empty as i32 {
-        let mut t = *s;
-        t[PH] = Phase::Ready as i32;
-        t[SOURCE] = Origin::DeskCreated as i32;
-        t[ORIGIN] = Origin::DeskCreated as i32;
-        t[REG] = 1;
-        t[FS] = 1;
-        t[APPROVED] = 1;
-        push_env(&mut out, "server_create", t, false);
+        let mut creating = *s;
+        creating[PH] = Phase::Creating as i32;
+        creating[SOURCE] = Origin::DeskCreated as i32;
+        creating[CREATED_FP] = 1;
+        creating[FS] = 1;
+        creating[APPROVED] = 1;
+        push_env(&mut out, "server_create_start", creating, false);
 
         let mut ext = *s;
         ext[PH] = Phase::Ready as i32;
@@ -328,6 +391,7 @@ fn trans_provenance(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         ext[REG] = 1;
         ext[FS] = 1;
         ext[APPROVED] = 1;
+        ext[CREATED_FP] = 0;
         push_env(
             &mut out,
             "register_external(forged_fields_ignored)",
@@ -347,6 +411,7 @@ fn trans_provenance(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
             mig[REG] = reg;
             mig[FS] = 1;
             mig[APPROVED] = 1;
+            mig[CREATED_FP] = 0;
             let lab = if reg == 0 {
                 "migrate_legacy(no_reg)"
             } else {
@@ -354,6 +419,31 @@ fn trans_provenance(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
             };
             push_env(&mut out, lab, mig, true);
         }
+        return out;
+    }
+
+    if s[PH] == Phase::Creating as i32 {
+        if s[FS] == 1 {
+            let mut sw = *s;
+            sw[FS] = 2;
+            push_env(&mut out, "swap_path_during_create(A->B)", sw, false);
+        }
+        let mut fin = *s;
+        if c.register_post_swap_fp || s[FS] == s[CREATED_FP] {
+            fin[PH] = Phase::Ready as i32;
+            fin[ORIGIN] = Origin::DeskCreated as i32;
+            fin[REG] = s[FS];
+        } else {
+            fin[PH] = Phase::Finished as i32;
+            fin[ORIGIN] = Origin::Unknown as i32;
+            fin[REG] = 0;
+            fin[RESULT] = ResultKind::Refused as i32;
+        }
+        out.push(Step {
+            label: "server_create_finish".to_string(),
+            kind: StepKind::Prog,
+            target: check_provenance_state(fin, false),
+        });
         return out;
     }
 
@@ -372,6 +462,7 @@ fn trans_provenance(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         let mut fork_ok = *s;
         fork_ok[PH] = Phase::Finished as i32;
         fork_ok[SOURCE] = Origin::External as i32;
+        fork_ok[CREATED_FP] = 0;
         fork_ok[ORIGIN] = if c.fork_inherit_origin {
             s[ORIGIN]
         } else if s[REG] != 0 && s[REG] == s[FS] {
@@ -384,6 +475,7 @@ fn trans_provenance(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         let mut rereg = *s;
         rereg[PH] = Phase::Finished as i32;
         rereg[SOURCE] = Origin::External as i32;
+        rereg[CREATED_FP] = 0;
         rereg[ORIGIN] = if c.reregister_promote_origin {
             s[ORIGIN]
         } else {
@@ -399,9 +491,6 @@ fn check_delete_precondition(s: &WState, next: &WState) -> Outcome<WState> {
     if next[BRANCH] != 1 || next[HISTORY] != 1 {
         return Outcome::Viol("R2 삭제 중 브랜치 또는 세션 기록이 제거됨");
     }
-    if s[ORIGIN] == Origin::DeskCreated as i32 && s[SOURCE] != Origin::DeskCreated as i32 {
-        return Outcome::Viol("P1 실제 생성 사실 없이 desk_created 로 삭제됨");
-    }
     if s[OP] == Operation::Archive as i32 || s[OP] == Operation::Ttl as i32 {
         if s[SOURCE] != Origin::DeskCreated as i32
             || s[ORIGIN] != Origin::DeskCreated as i32
@@ -413,8 +502,15 @@ fn check_delete_precondition(s: &WState, next: &WState) -> Outcome<WState> {
             return Outcome::Viol("T1 TTL 삭제 시점에 기한 또는 열린 PR 조건 위반");
         }
     }
-    if s[OP] == Operation::Manual as i32 && (s[OWNER] != 1 || s[CONFIRM] != 1 || s[BINDING] != 1) {
-        return Outcome::Viol("M1 수동 삭제 시 소유자/확인/결속 조건 위반");
+    if s[ORIGIN] == Origin::DeskCreated as i32
+        && (s[SOURCE] != Origin::DeskCreated as i32 || s[REG] != s[CREATED_FP])
+    {
+        return Outcome::Viol("P1 실제 생성 사실 또는 초기 생성 지문 없이 desk_created 로 삭제됨");
+    }
+    if s[OP] == Operation::Manual as i32
+        && (s[OWNER] != 1 || s[CONFIRM] != 1 || s[BINDING] != 1 || s[ARCHIVED] != 1)
+    {
+        return Outcome::Viol("M1 수동 삭제 시 소유자/확인/결속/보관 조건 위반");
     }
     if s[REG] == 0 || s[REG] != s[FS] || s[CLAIM_FP] != s[FS] || s[FS] == 0 {
         return Outcome::Viol("F1 삭제 직전 등록/확보/현재 지문 불일치");
@@ -469,13 +565,7 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         out.push(Step {
             label,
             kind: StepKind::Env,
-            target: if t[ORIGIN] == Origin::DeskCreated as i32
-                && t[SOURCE] != Origin::DeskCreated as i32
-            {
-                Outcome::Viol("P1 실제 생성 사실 없이 desk_created 로 기록됨")
-            } else {
-                Outcome::State(t)
-            },
+            target: Outcome::State(t),
         });
     };
 
@@ -486,6 +576,7 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         srv[ORIGIN] = Origin::DeskCreated as i32;
         srv[REG] = 1;
         srv[FS] = 1;
+        srv[CREATED_FP] = 1;
         srv[APPROVED] = 1;
         push_env(&mut out, "root:server_created".to_string(), srv);
 
@@ -499,6 +590,7 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         };
         ext[REG] = 1;
         ext[FS] = 1;
+        ext[CREATED_FP] = 0;
         ext[APPROVED] = 1;
         push_env(&mut out, "root:external_registered".to_string(), ext);
 
@@ -508,6 +600,7 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         leg_fp[ORIGIN] = Origin::Unknown as i32;
         leg_fp[REG] = 1;
         leg_fp[FS] = 1;
+        leg_fp[CREATED_FP] = 0;
         leg_fp[APPROVED] = 1;
         push_env(&mut out, "root:legacy_unknown_with_fp".to_string(), leg_fp);
 
@@ -517,6 +610,7 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         leg_no_fp[ORIGIN] = Origin::Unknown as i32;
         leg_no_fp[REG] = 0;
         leg_no_fp[FS] = 1;
+        leg_no_fp[CREATED_FP] = 0;
         leg_no_fp[APPROVED] = 1;
         push_env(&mut out, "root:legacy_unknown_no_fp".to_string(), leg_no_fp);
 
@@ -526,6 +620,7 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         unapp[ORIGIN] = Origin::DeskCreated as i32;
         unapp[REG] = 1;
         unapp[FS] = 1;
+        unapp[CREATED_FP] = 1;
         unapp[APPROVED] = 0;
         push_env(&mut out, "root:unapproved_repo".to_string(), unapp);
 
@@ -542,25 +637,23 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         let ttl_origin_ok = c.ttl_drop_origin || s[ORIGIN] == Origin::DeskCreated as i32;
         let ttl_archive_values: &[i32] = if c.ttl_drop_archive { &[0, 1] } else { &[1] };
         let ttl_pr_values: &[i32] = if c.ttl_drop_pr { &[0, 1] } else { &[0] };
+        let ttl_stale_values: &[i32] = if c.ttl_drop_stale { &[0, 1] } else { &[1] };
         if ttl_origin_ok {
             for &ar in ttl_archive_values {
                 for &pr in ttl_pr_values {
-                    let mut ttl = *s;
-                    ttl[PH] = Phase::Selected as i32;
-                    ttl[OP] = Operation::Ttl as i32;
-                    ttl[ARCHIVED] = ar;
-                    ttl[STALE] = 1;
-                    ttl[OPEN_PR] = pr;
-                    let target = if s[ORIGIN] != Origin::DeskCreated as i32 || ar != 1 || pr != 0 {
-                        Outcome::Viol("T1 TTL 선택 조건(출처/보관/기한/열린 PR) 위반")
-                    } else {
-                        Outcome::State(ttl)
-                    };
-                    out.push(Step {
-                        label: format!("ttl_tick(archived={ar},open_pr={pr})"),
-                        kind: StepKind::Env,
-                        target,
-                    });
+                    for &st in ttl_stale_values {
+                        let mut ttl = *s;
+                        ttl[PH] = Phase::Selected as i32;
+                        ttl[OP] = Operation::Ttl as i32;
+                        ttl[ARCHIVED] = ar;
+                        ttl[STALE] = st;
+                        ttl[OPEN_PR] = pr;
+                        push_env(
+                            &mut out,
+                            format!("ttl_tick(archived={ar},stale={st},open_pr={pr})"),
+                            ttl,
+                        );
+                    }
                 }
             }
         }
@@ -603,6 +696,16 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
             let mut un = *s;
             un[ARCHIVED] = 0;
             push_env(&mut out, "restore_unarchive".to_string(), un);
+        }
+        if s[OP] == Operation::Ttl as i32 && s[OPEN_PR] == 0 {
+            let mut pr = *s;
+            pr[OPEN_PR] = 1;
+            push_env(&mut out, "open_pr_on".to_string(), pr);
+        }
+        if s[OP] == Operation::Ttl as i32 && s[STALE] == 1 {
+            let mut act = *s;
+            act[STALE] = 0;
+            push_env(&mut out, "refresh_activity".to_string(), act);
         }
         for (idx, name) in [
             (ACTIVE, "active"),
@@ -653,17 +756,9 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         }
 
         let eligible_now = match s[OP] {
-            x if x == Operation::Archive as i32 => true_auto_ok(s) && s[REG] == s[FS] && s[FS] != 0,
-            x if x == Operation::Ttl as i32 => true_ttl_ok(s) && s[REG] == s[FS] && s[FS] != 0,
-            x if x == Operation::Manual as i32 => {
-                s[OWNER] == 1
-                    && s[CONFIRM] == 1
-                    && s[BINDING] == 1
-                    && s[ARCHIVED] == 1
-                    && s[REG] != 0
-                    && s[REG] == s[FS]
-                    && true_safe_ok(s)
-            }
+            x if x == Operation::Archive as i32 => true_auto_claim_ok(s),
+            x if x == Operation::Ttl as i32 => true_ttl_claim_ok(s),
+            x if x == Operation::Manual as i32 => true_manual_claim_ok(s),
             _ => false,
         };
         if eligible_now {
@@ -682,6 +777,9 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         } else {
             ResultKind::Kept as i32
         };
+        if c.stamp_refused && (s[FS] == 0 || s[FS] != s[REG]) {
+            next[STAMP] = 1;
+        }
         out.push(Step {
             label: "refuse_before_claim".to_string(),
             kind: StepKind::Prog,
@@ -768,6 +866,9 @@ fn trans_retirement(s: &WState, c: &Cfg) -> Vec<Step<WState>> {
         } else {
             ResultKind::Kept as i32
         };
+        if c.stamp_refused && (s[FS] == 0 || s[FS] != s[REG]) {
+            next[STAMP] = 1;
+        }
         out.push(Step {
             label: "refuse_after_claim".to_string(),
             kind: StepKind::Prog,
@@ -786,59 +887,157 @@ fn sinks_retirement(s: &WState) -> Vec<&'static str> {
     }
 }
 
+fn check_ttl_postcondition(t: TtlState) -> Outcome<TtlState> {
+    let target_eligible = t[2] == 1;
+    let selected = t[5] == 1;
+    let finished = t[6] == 1;
+    if finished && target_eligible && !selected {
+        return Outcome::Viol("T2 부적격 선행 행으로 적격 후보가 누락됨");
+    }
+    if finished && !target_eligible && selected {
+        return Outcome::Viol("T1 부적격 대상이 TTL 후보로 선택됨");
+    }
+    Outcome::State(t)
+}
+
 fn trans_ttl(s: &TtlState, c: &Cfg) -> Vec<Step<TtlState>> {
     let mut out = Vec::new();
     let [
         prefix_kind,
-        prefix_count,
-        target_archived,
-        target_origin,
-        selected,
+        remaining,
+        target_eligible,
+        page_rem,
+        scan_state,
+        _selected,
         finished,
     ] = *s;
 
     if prefix_kind == -1 {
-        for kind in 0..4 {
+        for kind in 0..5 {
             for count in TTL_COUNTS {
-                let mut t = *s;
-                t[0] = kind;
-                t[1] = count;
-                out.push(Step {
-                    label: format!("ttl_setup(kind={kind},prefix={count})"),
-                    kind: StepKind::Env,
-                    target: Outcome::State(t),
-                });
+                for elig in [0, 1] {
+                    let mut t = *s;
+                    t[0] = kind;
+                    t[1] = count;
+                    t[2] = elig;
+                    t[3] = TTL_PAGE_SIZE;
+                    t[4] = 0;
+                    t[5] = 0;
+                    t[6] = 0;
+                    out.push(Step {
+                        label: format!("ttl_setup(kind={kind},prefix={count},elig={elig})"),
+                        kind: StepKind::Env,
+                        target: Outcome::State(t),
+                    });
+                }
             }
         }
         return out;
     }
 
-    if finished == 0 && selected == 0 {
-        let target_eligible = target_archived == 1 && target_origin == Origin::DeskCreated as i32;
-        let starved = c.ttl_limit_first && prefix_count >= 200;
-        if starved && target_eligible {
-            out.push(Step {
-                label: format!("ttl_limit_before_filter(prefix={prefix_count})"),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("T2 부적격 선행 행 200개 이상으로 적격 후보가 누락됨"),
-            });
-        } else {
+    if finished == 1 {
+        return out;
+    }
+
+    if scan_state == 0 {
+        let mut t = *s;
+        t[4] = 1;
+        out.push(Step {
+            label: "begin_ttl_query".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::State(t),
+        });
+        return out;
+    }
+
+    let is_sql_excluded = prefix_kind == 0 || prefix_kind == 1 || prefix_kind == 2;
+    let is_open_pr = prefix_kind == 3;
+    let is_runtime_refused = prefix_kind == 4;
+
+    if scan_state == 1 && remaining > 0 {
+        if is_sql_excluded && !c.ttl_limit_first {
             let mut t = *s;
-            t[4] = 1;
-            t[5] = 1;
+            t[1] = 0;
             out.push(Step {
-                label: format!("ttl_filter_before_limit(prefix={prefix_count})"),
+                label: "sql_filter_skips_ineligible_prefix".to_string(),
                 kind: StepKind::Prog,
                 target: Outcome::State(t),
             });
+            return out;
         }
+        if is_runtime_refused && !c.ttl_no_defer_refused {
+            let mut t = *s;
+            t[1] = 0;
+            out.push(Step {
+                label: "defer_refused_prefix_via_backoff".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(t),
+            });
+            return out;
+        }
+
+        let take = remaining.min(page_rem);
+        let new_rem = remaining - take;
+        let new_page = page_rem - take;
+        if new_page == 0 && (is_sql_excluded || is_open_pr || is_runtime_refused) {
+            if is_open_pr && !c.ttl_no_pagination {
+                let mut t = *s;
+                t[1] = new_rem;
+                t[3] = TTL_PAGE_SIZE;
+                out.push(Step {
+                    label: "advance_keyset_page_past_open_pr".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::State(t),
+                });
+                return out;
+            }
+            let mut t = *s;
+            t[1] = new_rem;
+            t[3] = 0;
+            t[4] = 2;
+            t[5] = 0;
+            t[6] = 1;
+            out.push(Step {
+                label: "page_limit_exhausted_without_target".to_string(),
+                kind: StepKind::Prog,
+                target: check_ttl_postcondition(t),
+            });
+            return out;
+        }
+
+        let mut t = *s;
+        t[1] = new_rem;
+        t[3] = new_page;
+        out.push(Step {
+            label: "scan_prefix_within_page".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::State(t),
+        });
+        return out;
+    }
+
+    if scan_state == 1 && remaining == 0 {
+        let mut t = *s;
+        t[4] = 2;
+        t[5] = if target_eligible == 1 { 1 } else { 0 };
+        t[6] = 1;
+        let lab = if target_eligible == 1 {
+            "select_eligible_target"
+        } else {
+            "skip_ineligible_target"
+        };
+        out.push(Step {
+            label: lab.to_string(),
+            kind: StepKind::Prog,
+            target: check_ttl_postcondition(t),
+        });
     }
 
     out
 }
 
 fn sinks_ttl(s: &TtlState) -> Vec<&'static str> {
-    if s[0] != -1 && s[5] == 0 {
+    if s[0] != -1 && s[6] == 0 {
         vec!["T2"]
     } else {
         Vec::new()
@@ -918,7 +1117,7 @@ fn check_case(
             &ttl,
             &TTL_FIELDS,
             true,
-            Some(&["T2"]),
+            Some(&["T1", "T2"]),
             show,
         );
 
@@ -1036,6 +1235,15 @@ fn main() -> ExitCode {
                 ..base
             },
             "trust_registration 외부 등록을 생성 증거로 오인",
+            &["P1", "A1"],
+            &[],
+        ),
+        (
+            Cfg {
+                register_post_swap_fp: true,
+                ..base
+            },
+            "register_post_swap_fp 생성 중 교체된 폴더 지문을 등록",
             &["P1"],
             &[],
         ),
@@ -1077,6 +1285,15 @@ fn main() -> ExitCode {
         ),
         (
             Cfg {
+                drop_post_claim_identity: true,
+                ..base
+            },
+            "drop_post_claim_identity 확보 후 경로 교체 재검사 제거",
+            &["F1"],
+            &[],
+        ),
+        (
+            Cfg {
                 auto_drop_origin: true,
                 ..base
             },
@@ -1095,6 +1312,15 @@ fn main() -> ExitCode {
         ),
         (
             Cfg {
+                auto_drop_dirty: true,
+                ..base
+            },
+            "auto_drop_dirty 자동 삭제에서 수정/미추적 파일 검사 제거",
+            &["S3"],
+            &[],
+        ),
+        (
+            Cfg {
                 preserve_report_kept: true,
                 ..base
             },
@@ -1108,7 +1334,7 @@ fn main() -> ExitCode {
                 ..base
             },
             "ttl_drop_origin TTL 후보에서 출처 검사 제거",
-            &["T1"],
+            &["A1"],
             &[],
         ),
         (
@@ -1117,7 +1343,7 @@ fn main() -> ExitCode {
                 ..base
             },
             "ttl_drop_archive TTL 후보에서 보관 조건 제거",
-            &["T1"],
+            &["A1"],
             &[],
         ),
         (
@@ -1125,7 +1351,16 @@ fn main() -> ExitCode {
                 ttl_drop_pr: true,
                 ..base
             },
-            "ttl_drop_pr TTL 후보에서 열린 PR 제외 제거",
+            "ttl_drop_pr TTL 후보/삭제 재검사에서 열린 PR 제외 제거",
+            &["T1"],
+            &[],
+        ),
+        (
+            Cfg {
+                ttl_drop_stale: true,
+                ..base
+            },
+            "ttl_drop_stale TTL 후보/삭제 재검사에서 기한 조건 제거",
             &["T1"],
             &[],
         ),
@@ -1135,6 +1370,24 @@ fn main() -> ExitCode {
                 ..base
             },
             "ttl_limit_first 자격 필터 전에 LIMIT 200 적용",
+            &["T2"],
+            &[],
+        ),
+        (
+            Cfg {
+                ttl_no_pagination: true,
+                ..base
+            },
+            "ttl_no_pagination 열린 PR 200건 이상에서 다음 페이지 미탐색",
+            &["T2"],
+            &[],
+        ),
+        (
+            Cfg {
+                ttl_no_defer_refused: true,
+                ..base
+            },
+            "ttl_no_defer_refused 실행 거절 행을 뒤로 미루지 않음",
             &["T2"],
             &[],
         ),
@@ -1221,6 +1474,15 @@ fn main() -> ExitCode {
         ),
         (
             Cfg {
+                manual_drop_archive: true,
+                ..base
+            },
+            "manual_drop_archive 수동 삭제 보관 조건 검사 제거",
+            &["M1"],
+            &[],
+        ),
+        (
+            Cfg {
                 delete_branch: true,
                 ..base
             },
@@ -1248,6 +1510,15 @@ fn main() -> ExitCode {
         ),
         (
             Cfg {
+                stamp_refused: true,
+                ..base
+            },
+            "stamp_refused 부재/교체 거절 결과에 worktree_removed_at 기록",
+            &["R1"],
+            &[],
+        ),
+        (
+            Cfg {
                 stall_in_claimed: true,
                 ..base
             },
@@ -1261,6 +1532,15 @@ fn main() -> ExitCode {
                 ..base
             },
             "skip_eligible_delete 적격 요청을 삭제하지 않고 거부",
+            &["L2"],
+            &[],
+        ),
+        (
+            Cfg {
+                claim_overstrict_auto: true,
+                ..base
+            },
+            "claim_overstrict_auto 적격 자동 요청을 claim 전에 거부",
             &["L2"],
             &[],
         ),
