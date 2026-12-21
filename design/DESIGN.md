@@ -1758,6 +1758,7 @@ M0에서 바뀐 패키지는 `SPEC/M0.md` §9의 표에 따로 적었다(K3, K4,
 
 | 날짜 | 이슈 | 무엇을 | 모델 | 닿는 패키지 |
 |---|---|---|---|---|
+| 2026-12-22 | #2328 (#2323) | 일반 워크플로 `delegate_af`의 승인과 완료를 분리한다(`CONTRACTS.md` §26.2·§28, `P4-BOT-PLATFORM.md` §2.2). 미연결 실행을 차단하고 정의·상태 무결성과 봇 연결 출처를 검사한다. 동일 실행의 `DONE_VERIFIED`와 유효 봉인 확인 후에만 단계를 완료하며 `RUNNING`과 선택적 진행 정보로 기존 클라이언트 호환성을 유지한다. | `delegation_model` 확장(모델 16b: 286상태·340전이·반례 0·도달 가능성 10/10·변이 24/24·성질 7/7, 기존 모델 16 보존 23/23), `abort_model`·`gates_model` 회귀 확인 | `af-desk-db`, `af-desk-server`, `app/packages/contracts`, `app/apps/web`, `mobile/android`, `mobile/ios` |
 | 2026-12-22 | #2324 (#2323) | `CONTRACTS.md` §49 신설. 워크트리 생성 출처를 등록 지문과 분리했다. 외부·출처 불명 폴더의 자동 삭제를 금지하고, TTL keyset 페이지·거절 백오프·unarchive 거절·이동 격리 재검증·소유자 확인·공통 안전 검사를 정했다. | `worktree_retirement_model` (`provenance` 27상태·43전이, `retirement` 23,425상태·60,916전이, `ttl_order` 101상태·126전이, 반례 0, 도달 가능성 4/4, 변이 36/36, 성질 19/19). `abort_model`·`gates_model` 반례 0 | #2325 DB · #2326 서버 · #2327 공용 계약과 웹 |
 | 2026-12-20 | [#2070](https://github.com/chonamdoo/agentflow-desk/issues/2070) | §3.4와 ADR-0002 C-2에 AGY 관리 워커 활성화 조건을 기록했다. 현재 두 공급자 제한을 유지한다. | 공급자 선택은 `abort_model`과 `gates_model`의 검사 범위 밖이다. 두 모델의 출력은 기존과 같다. | 코어 실행기·Desk 관리 작업 |
 | 2026-12-20 | #2064 (#2006) | 자료 조회 허용과 연결 관리를 분리하고 계정 전환 시 늦은 응답을 폐기한다. §26.10·§28. | [개인 계정 모델](model/personal_access.md) 관리 상태 58400개·전이 312848개, 반례 0건, 변이 12개 검출 | PA08 |

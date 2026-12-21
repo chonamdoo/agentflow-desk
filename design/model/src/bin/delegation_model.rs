@@ -1031,6 +1031,7 @@ fn main() -> ExitCode {
         );
         ok = false;
     }
+    ok &= run_workflow_checks(show);
     println!(
         "결과: {}",
         if ok {
@@ -1044,4 +1045,1173 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+const W_PHASE: usize = 0;
+const W_SRC: usize = 1;
+const W_STATUS: usize = 2;
+const W_POS: usize = 3;
+const W_COMPLETED: usize = 4;
+const W_CUR_IDX: usize = 5;
+const W_STEP_STATUS: usize = 6;
+const W_APP: usize = 7;
+const W_DEF: usize = 8;
+const W_STATE: usize = 9;
+const W_RESAVED: usize = 10;
+const W_POST_CORRUPT: usize = 11;
+const W_LINK: usize = 12;
+const W_LINK_SRC: usize = 13;
+const W_EV: usize = 14;
+const W_VER: usize = 15;
+const W_SEAL: usize = 16;
+const W_APP_CNT: usize = 17;
+const W_SUB_CNT: usize = 18;
+const W_COMP_CNT: usize = 19;
+const W_TERM_KIND: usize = 20;
+const W_TERM_COMP: usize = 21;
+const W_TERM_CHG: usize = 22;
+const W_REC: usize = 23;
+const W_JUST_APP: usize = 24;
+const W_PH_B_SUB: usize = 25;
+const W_DEF_USED: usize = 26;
+const W_POL_REJ: usize = 27;
+const W_OBS_LOST: usize = 28;
+const W_FORGED_JSON: usize = 29;
+
+const WN: usize = 30;
+
+const PH_B: i32 = 0;
+const PH_D: i32 = 1;
+
+const SRC_GENERAL: i32 = 0;
+const SRC_DELEGATE: i32 = 1;
+const SRC_BOT_LINKED: i32 = 2;
+
+const WS_PRE: i32 = 0;
+const WS_PENDING: i32 = 1;
+const WS_WAITING: i32 = 2;
+const WS_RUNNING: i32 = 3;
+const WS_NEEDS_YOU: i32 = 4;
+const WS_SUCCEEDED: i32 = 5;
+const WS_FAILED: i32 = 6;
+const WS_CANCELLED: i32 = 7;
+
+const POS_LAST: i32 = 0;
+const POS_MID: i32 = 1;
+
+const ST_NONE: i32 = 0;
+const ST_WAITING: i32 = 1;
+const ST_RUNNING: i32 = 2;
+const ST_SUCCEEDED: i32 = 3;
+const ST_FAILED: i32 = 4;
+const ST_CANCELLED: i32 = 5;
+
+const WA_NONE: i32 = 0;
+const WA_PENDING: i32 = 1;
+const WA_CONSUMED: i32 = 2;
+const WA_DENIED: i32 = 3;
+const WA_INVALID: i32 = 4;
+
+const DEF_MATCH: i32 = 0;
+const DEF_VER: i32 = 1;
+const DEF_HASH: i32 = 2;
+const DEF_DEL: i32 = 3;
+const DEF_RECREATE: i32 = 4;
+const DEF_SWAP: i32 = 5;
+
+const SD_OK: i32 = 0;
+const SD_CORRUPT: i32 = 1;
+const SD_HASH_BAD: i32 = 2;
+
+const WL_NONE: i32 = 0;
+const WL_PERSISTED: i32 = 1;
+const WL_SUBMITTED: i32 = 2;
+const WL_BOUND: i32 = 3;
+
+const LS_NONE: i32 = 0;
+const LS_SERVER: i32 = 1;
+const LS_STATE_JSON: i32 = 2;
+
+const EV_NONE: i32 = 0;
+const EV_SAME: i32 = 1;
+const EV_OTHER_RUN: i32 = 2;
+const EV_OTHER_REPO: i32 = 3;
+const EV_OTHER_STEP: i32 = 4;
+const EV_OTHER_GEN: i32 = 5;
+
+const VER_NONE: i32 = 0;
+const VER_PASS: i32 = 1;
+const VER_TAMPER: i32 = 2;
+const VER_CHECK_FAIL: i32 = 3;
+
+const SL_NONE: i32 = 0;
+const SL_VALID: i32 = 1;
+const SL_HASH_BAD: i32 = 2;
+
+const F_WF: [&str; WN] = [
+    "phase",
+    "src",
+    "status",
+    "pos",
+    "completed",
+    "cur_idx",
+    "step_status",
+    "app",
+    "def",
+    "state_ok",
+    "resaved",
+    "post_corrupt",
+    "link",
+    "link_src",
+    "ev",
+    "ver",
+    "seal",
+    "app_cnt",
+    "sub_cnt",
+    "comp_cnt",
+    "term_kind",
+    "term_comp",
+    "term_chg",
+    "rec",
+    "just_app",
+    "ph_b_sub",
+    "def_used",
+    "pol_rej",
+    "obs_lost",
+    "forged_json",
+];
+
+type WState = [i32; WN];
+
+const INIT_WF: WState = [
+    PH_D,
+    SRC_DELEGATE,
+    WS_PRE,
+    POS_LAST,
+    0,
+    0,
+    ST_NONE,
+    WA_NONE,
+    DEF_MATCH,
+    SD_OK,
+    0,
+    0,
+    WL_NONE,
+    LS_NONE,
+    EV_NONE,
+    VER_NONE,
+    SL_NONE,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+#[derive(Clone, Copy, Default)]
+struct WCfg {
+    approve_immediate_succeed: bool,
+    accept_other_run_evidence: bool,
+    accept_other_repo_evidence: bool,
+    accept_other_step_evidence: bool,
+    accept_other_gen_evidence: bool,
+    accept_missing_evidence: bool,
+    accept_tampered_verification: bool,
+    accept_failed_tamper_check: bool,
+    accept_missing_seal: bool,
+    accept_bad_seal_hash: bool,
+    ignore_def_version_change: bool,
+    ignore_def_hash_change: bool,
+    ignore_def_deleted: bool,
+    ignore_def_recreate: bool,
+    ignore_def_step_swap: bool,
+    allow_state_json_link_general: bool,
+    allow_state_json_link_delegate: bool,
+    allow_corrupt_state_json: bool,
+    allow_state_hash_mismatch: bool,
+    allow_late_complete_after_cancel: bool,
+    allow_late_complete_after_fail: bool,
+    allow_phase_b_submit: bool,
+    allow_double_approve: bool,
+    allow_reapply_complete: bool,
+}
+
+fn is_w_terminal(st: i32) -> bool {
+    st == WS_SUCCEEDED || st == WS_FAILED || st == WS_CANCELLED
+}
+
+fn def_ignored(c: &WCfg, d: i32) -> bool {
+    (d == DEF_VER && c.ignore_def_version_change)
+        || (d == DEF_HASH && c.ignore_def_hash_change)
+        || (d == DEF_DEL && c.ignore_def_deleted)
+        || (d == DEF_RECREATE && c.ignore_def_recreate)
+        || (d == DEF_SWAP && c.ignore_def_step_swap)
+}
+
+fn state_bad_ignored(c: &WCfg, sd: i32) -> bool {
+    (sd == SD_CORRUPT && c.allow_corrupt_state_json)
+        || (sd == SD_HASH_BAD && c.allow_state_hash_mismatch)
+}
+
+fn evidence_accepted(c: &WCfg, ev: i32, ver: i32, sl: i32) -> bool {
+    let ev_ok = ev == EV_SAME
+        || (ev == EV_OTHER_RUN && c.accept_other_run_evidence)
+        || (ev == EV_OTHER_REPO && c.accept_other_repo_evidence)
+        || (ev == EV_OTHER_STEP && c.accept_other_step_evidence)
+        || (ev == EV_OTHER_GEN && c.accept_other_gen_evidence)
+        || (ev == EV_NONE && c.accept_missing_evidence);
+    let ver_ok = ver == VER_PASS
+        || (ver == VER_TAMPER && c.accept_tampered_verification)
+        || (ver == VER_CHECK_FAIL && c.accept_failed_tamper_check);
+    let sl_ok = sl == SL_VALID
+        || (sl == SL_NONE && c.accept_missing_seal)
+        || (sl == SL_HASH_BAD && c.accept_bad_seal_hash);
+    ev_ok && ver_ok && sl_ok
+}
+
+fn workflow_invariants(s: &WState) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if s[W_SRC] == SRC_DELEGATE
+        && s[W_JUST_APP] == 1
+        && (s[W_COMPLETED] != 0
+            || s[W_CUR_IDX] != 0
+            || s[W_STEP_STATUS] == ST_SUCCEEDED
+            || s[W_STATUS] == WS_SUCCEEDED)
+    {
+        out.push(
+            "W1 위임 승인 소비 직후 completed_steps·current_step_index 또는 성공 상태가 변경되었다",
+        );
+    }
+    let delegate_done = s[W_SRC] == SRC_DELEGATE
+        && (s[W_STEP_STATUS] == ST_SUCCEEDED || s[W_STATUS] == WS_SUCCEEDED);
+    if delegate_done
+        && (s[W_LINK] != WL_BOUND
+            || s[W_LINK_SRC] != LS_SERVER
+            || s[W_EV] != EV_SAME
+            || s[W_VER] != VER_PASS
+            || s[W_SEAL] != SL_VALID)
+    {
+        out.push("W2 위임 완료에 동일 연결·서버 출처·실행 증거·검증 통과·유효 봉인이 빠졌다");
+    }
+    if s[W_DEF_USED] != 0 {
+        out.push("W3 정의 버전·해시·단계·삭제·재등록 불일치 상태에서 기존 승인이 사용되었다");
+    }
+    let general_hijacked = s[W_SRC] == SRC_GENERAL
+        && s[W_LINK_SRC] == LS_STATE_JSON
+        && (s[W_STATUS] == WS_SUCCEEDED
+            || s[W_STEP_STATUS] == ST_SUCCEEDED
+            || s[W_STATUS] == WS_FAILED
+            || s[W_STATUS] == WS_CANCELLED);
+    let delegate_hijacked = s[W_SRC] == SRC_DELEGATE
+        && s[W_LINK_SRC] == LS_STATE_JSON
+        && s[W_STEP_STATUS] == ST_SUCCEEDED;
+    if general_hijacked || delegate_hijacked {
+        out.push("W4 상태 JSON의 botRunId가 봇 실행 연결 권한을 만들었다");
+    }
+    if s[W_RESAVED] != 0 || s[W_POST_CORRUPT] != 0 {
+        out.push("W5 저장 상태 손상 또는 해시 불일치 뒤 승인 소비·재저장·후속 실행이 일어났다");
+    }
+    if s[W_TERM_CHG] != 0 {
+        out.push("W6 종결 상태 또는 종결 시점 완료 수가 이후 사건으로 변경되었다");
+    }
+    if s[W_PH_B_SUB] != 0 || s[W_APP_CNT] > 1 || s[W_SUB_CNT] > 1 || s[W_COMP_CNT] > 1 {
+        out.push("W7 기능 비활성 위임 제출 또는 동일 연결의 중복 승인·제출·완료가 일어났다");
+    }
+    out
+}
+
+fn trans_workflow(s: &WState, c: &WCfg) -> Vec<Step<WState>> {
+    let mut o: Vec<Step<WState>> = Vec::new();
+    for msg in workflow_invariants(s) {
+        o.push(Step {
+            label: "W불변식 검사".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(msg),
+        });
+    }
+
+    let mut push = |label: &str, kind: StepKind, mut t: WState| {
+        if s[W_TERM_KIND] != 0
+            && (t[W_STATUS] != s[W_TERM_KIND] || t[W_COMPLETED] != s[W_TERM_COMP])
+        {
+            t[W_TERM_CHG] = 1;
+        }
+        if s[W_TERM_KIND] == 0 && is_w_terminal(t[W_STATUS]) {
+            t[W_TERM_KIND] = t[W_STATUS];
+            t[W_TERM_COMP] = t[W_COMPLETED];
+        }
+        if s[W_PHASE] == PH_B && t[W_SUB_CNT] > s[W_SUB_CNT] {
+            t[W_PH_B_SUB] = 1;
+        }
+        if s[W_DEF] != DEF_MATCH
+            && (t[W_APP_CNT] > s[W_APP_CNT]
+                || (s[W_STEP_STATUS] != ST_SUCCEEDED && t[W_STEP_STATUS] == ST_SUCCEEDED))
+        {
+            t[W_DEF_USED] = 1;
+        }
+        if s[W_STATE] != SD_OK
+            && (t[W_APP_CNT] > s[W_APP_CNT]
+                || t[W_SUB_CNT] > s[W_SUB_CNT]
+                || t[W_COMP_CNT] > s[W_COMP_CNT]
+                || (s[W_STATUS] != WS_RUNNING && t[W_STATUS] == WS_RUNNING)
+                || (s[W_STATUS] != WS_SUCCEEDED && t[W_STATUS] == WS_SUCCEEDED))
+        {
+            t[W_POST_CORRUPT] = 1;
+        }
+        o.push(Step {
+            label: label.to_string(),
+            kind,
+            target: Outcome::State(t),
+        });
+    };
+
+    if s[W_STATUS] == WS_PRE && s[W_APP_CNT] == 0 && s[W_POL_REJ] == 0 {
+        for pos in [POS_LAST, POS_MID] {
+            let mut t = *s;
+            t[W_PHASE] = PH_D;
+            t[W_SRC] = SRC_DELEGATE;
+            t[W_POS] = pos;
+            t[W_STATUS] = WS_WAITING;
+            t[W_STEP_STATUS] = ST_WAITING;
+            t[W_APP] = WA_PENDING;
+            push("E:PhaseD 위임 단계 도달", StepKind::Env, t);
+        }
+
+        let mut t = *s;
+        t[W_PHASE] = PH_B;
+        t[W_SRC] = SRC_DELEGATE;
+        t[W_POS] = POS_LAST;
+        t[W_STATUS] = WS_WAITING;
+        t[W_STEP_STATUS] = ST_WAITING;
+        t[W_APP] = WA_PENDING;
+        push("E:PhaseB 업그레이드 전 대기 행", StepKind::Env, t);
+
+        let mut t = *s;
+        t[W_PHASE] = PH_D;
+        t[W_SRC] = SRC_DELEGATE;
+        t[W_POS] = POS_LAST;
+        t[W_STATUS] = WS_NEEDS_YOU;
+        t[W_POL_REJ] = 1;
+        push("E:오염 또는 권한 상한으로 NEEDS_YOU", StepKind::Env, t);
+
+        let mut t = *s;
+        t[W_PHASE] = PH_D;
+        t[W_SRC] = SRC_GENERAL;
+        t[W_POS] = POS_LAST;
+        t[W_STATUS] = WS_RUNNING;
+        t[W_STEP_STATUS] = ST_RUNNING;
+        push("E:일반 워크플로 실행 시작", StepKind::Env, t);
+
+        let mut t = *s;
+        t[W_PHASE] = PH_D;
+        t[W_SRC] = SRC_BOT_LINKED;
+        t[W_POS] = POS_LAST;
+        t[W_STATUS] = WS_PENDING;
+        t[W_LINK_SRC] = LS_SERVER;
+        push("E:서버 생성 봇 연결 실행 시작", StepKind::Env, t);
+
+        let mut t = *s;
+        t[W_PHASE] = PH_B;
+        t[W_SRC] = SRC_DELEGATE;
+        t[W_POS] = POS_LAST;
+        t[W_STATUS] = WS_PRE;
+        t[W_POL_REJ] = 2;
+        if c.allow_phase_b_submit {
+            t[W_STATUS] = WS_RUNNING;
+            t[W_LINK] = WL_SUBMITTED;
+            t[W_LINK_SRC] = LS_SERVER;
+            t[W_SUB_CNT] = 1;
+            t[W_POL_REJ] = 0;
+            push("P:PhaseB 미연결 위임 제출 허용", StepKind::Prog, t);
+        } else {
+            push("P:PhaseB 실행 요청 503 거절", StepKind::Prog, t);
+        }
+        return o;
+    }
+
+    if s[W_STATUS] == WS_PRE && s[W_POL_REJ] == 2 {
+        return o;
+    }
+
+    if s[W_REC] == 0
+        && (s[W_STATUS] == WS_WAITING || s[W_STATUS] == WS_RUNNING || is_w_terminal(s[W_STATUS]))
+    {
+        let mut t = *s;
+        t[W_REC] = 1;
+        push("E:서버 재시작 후 복구", StepKind::Env, t);
+    }
+
+    if s[W_SRC] == SRC_BOT_LINKED {
+        if s[W_STATUS] == WS_PENDING {
+            let mut t = *s;
+            t[W_STATUS] = WS_RUNNING;
+            t[W_STEP_STATUS] = ST_RUNNING;
+            t[W_LINK] = WL_BOUND;
+            t[W_LINK_SRC] = LS_SERVER;
+            push(
+                "P:bot.run.started 해시 검증 후 연결 확정",
+                StepKind::Prog,
+                t,
+            );
+        } else if s[W_STATUS] == WS_RUNNING {
+            let mut t = *s;
+            t[W_STATUS] = WS_SUCCEEDED;
+            t[W_STEP_STATUS] = ST_SUCCEEDED;
+            t[W_COMPLETED] = 1;
+            t[W_COMP_CNT] = 1;
+            push("P:서버 생성 봇 연결 실행 종결", StepKind::Prog, t);
+        }
+        return o;
+    }
+
+    if s[W_SRC] == SRC_GENERAL {
+        if s[W_STATUS] == WS_RUNNING && s[W_LINK_SRC] == LS_NONE {
+            let mut t = *s;
+            t[W_LINK_SRC] = LS_STATE_JSON;
+            push("E:일반 실행 state_json.botRunId 주입", StepKind::Env, t);
+        } else if s[W_STATUS] == WS_RUNNING && s[W_LINK_SRC] == LS_STATE_JSON {
+            if c.allow_state_json_link_general {
+                let mut t = *s;
+                t[W_STATUS] = WS_SUCCEEDED;
+                t[W_STEP_STATUS] = ST_SUCCEEDED;
+                t[W_COMPLETED] = 1;
+                push("P:일반 실행 state_json.botRunId로 종결", StepKind::Prog, t);
+            } else {
+                let mut t = *s;
+                t[W_LINK_SRC] = LS_NONE;
+                push("P:일반 실행 state_json 연결 무시", StepKind::Prog, t);
+            }
+        }
+        return o;
+    }
+
+    if s[W_STATUS] == WS_WAITING && s[W_APP] == WA_PENDING {
+        if s[W_DEF] == DEF_MATCH && s[W_STATE] == SD_OK && s[W_PHASE] == PH_D && s[W_REC] == 0 {
+            for d in [DEF_VER, DEF_HASH, DEF_DEL, DEF_RECREATE, DEF_SWAP] {
+                let mut t = *s;
+                t[W_DEF] = d;
+                push("E:대기 중 정의 변경·삭제·재등록", StepKind::Env, t);
+            }
+            for sd in [SD_CORRUPT, SD_HASH_BAD] {
+                let mut t = *s;
+                t[W_STATE] = sd;
+                push("E:대기 중 저장 상태 손상·해시 불일치", StepKind::Env, t);
+            }
+        }
+
+        let mut deny = *s;
+        deny[W_STATUS] = WS_CANCELLED;
+        deny[W_STEP_STATUS] = ST_CANCELLED;
+        deny[W_APP] = WA_DENIED;
+        push("E:위임 승인 거절", StepKind::Env, deny);
+
+        if s[W_PHASE] == PH_B {
+            if c.allow_phase_b_submit {
+                let mut t = *s;
+                t[W_STATUS] = WS_RUNNING;
+                t[W_STEP_STATUS] = ST_RUNNING;
+                t[W_APP] = WA_CONSUMED;
+                t[W_APP_CNT] = s[W_APP_CNT] + 1;
+                t[W_LINK] = WL_SUBMITTED;
+                t[W_LINK_SRC] = LS_SERVER;
+                t[W_SUB_CNT] = s[W_SUB_CNT] + 1;
+                push("P:PhaseB 승인·제출 허용", StepKind::Prog, t);
+            }
+            return o;
+        }
+
+        if s[W_DEF] != DEF_MATCH && !def_ignored(c, s[W_DEF]) {
+            let mut t = *s;
+            t[W_STATUS] = WS_NEEDS_YOU;
+            t[W_APP] = WA_INVALID;
+            push("P:정의 불일치로 승인 무효화", StepKind::Prog, t);
+            return o;
+        }
+
+        if s[W_STATE] != SD_OK && !state_bad_ignored(c, s[W_STATE]) {
+            let mut t = *s;
+            t[W_STATUS] = WS_NEEDS_YOU;
+            push("P:저장 상태 불일치로 승인 거절", StepKind::Prog, t);
+            return o;
+        }
+
+        let mut t = *s;
+        t[W_APP] = WA_CONSUMED;
+        t[W_APP_CNT] = s[W_APP_CNT] + 1;
+        t[W_JUST_APP] = 1;
+        if s[W_STATE] != SD_OK && state_bad_ignored(c, s[W_STATE]) {
+            t[W_RESAVED] = 1;
+        }
+        if c.approve_immediate_succeed {
+            t[W_COMPLETED] = 1;
+            t[W_STEP_STATUS] = ST_SUCCEEDED;
+            if s[W_POS] == POS_LAST {
+                t[W_STATUS] = WS_SUCCEEDED;
+            } else {
+                t[W_STATUS] = WS_RUNNING;
+                t[W_CUR_IDX] = 1;
+            }
+            t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
+            push("P:승인 직후 성공 처리", StepKind::Prog, t);
+        } else {
+            t[W_STATUS] = WS_RUNNING;
+            t[W_STEP_STATUS] = ST_RUNNING;
+            t[W_LINK] = WL_PERSISTED;
+            t[W_LINK_SRC] = LS_SERVER;
+            push("P:승인 소비·연결 원자 저장 후 RUNNING", StepKind::Prog, t);
+        }
+        return o;
+    }
+
+    if s[W_STATUS] == WS_RUNNING {
+        if s[W_LINK] == WL_PERSISTED {
+            let mut t = *s;
+            t[W_JUST_APP] = 0;
+            t[W_LINK] = WL_SUBMITTED;
+            t[W_SUB_CNT] = s[W_SUB_CNT] + 1;
+            push("P:af start 위임 제출", StepKind::Prog, t);
+
+            let mut cancel = *s;
+            cancel[W_STATUS] = WS_CANCELLED;
+            cancel[W_STEP_STATUS] = ST_CANCELLED;
+            push("E:실행 중 취소", StepKind::Env, cancel);
+            return o;
+        }
+
+        if s[W_LINK] == WL_SUBMITTED {
+            let mut t = *s;
+            t[W_LINK] = WL_BOUND;
+            t[W_EV] = EV_SAME;
+            t[W_VER] = VER_PASS;
+            t[W_SEAL] = SL_VALID;
+            push("P:실행 식별자 확정 및 검증 준비", StepKind::Prog, t);
+
+            let mut cancel = *s;
+            cancel[W_STATUS] = WS_CANCELLED;
+            cancel[W_STEP_STATUS] = ST_CANCELLED;
+            push("E:제출 뒤 취소", StepKind::Env, cancel);
+            return o;
+        }
+
+        if s[W_LINK] == WL_BOUND && s[W_CUR_IDX] == 0 {
+            if c.allow_double_approve
+                && s[W_APP_CNT] == 1
+                && s[W_DEF] == DEF_MATCH
+                && s[W_STATE] == SD_OK
+                && s[W_EV] == EV_SAME
+                && s[W_VER] == VER_PASS
+                && s[W_SEAL] == SL_VALID
+                && s[W_REC] == 0
+                && s[W_OBS_LOST] == 0
+                && s[W_FORGED_JSON] == 0
+            {
+                let mut t = *s;
+                t[W_APP_CNT] = s[W_APP_CNT] + 1;
+                push("P:중복 승인 소비 허용", StepKind::Prog, t);
+            }
+
+            if s[W_DEF] == DEF_MATCH
+                && s[W_STATE] == SD_OK
+                && s[W_LINK_SRC] == LS_SERVER
+                && s[W_EV] == EV_SAME
+                && s[W_VER] == VER_PASS
+                && s[W_SEAL] == SL_VALID
+                && s[W_REC] == 0
+                && s[W_OBS_LOST] == 0
+                && s[W_FORGED_JSON] == 0
+            {
+                let mut obs = *s;
+                obs[W_STATUS] = WS_NEEDS_YOU;
+                obs[W_OBS_LOST] = 1;
+                push("E:검증 관측 불가로 NEEDS_YOU", StepKind::Env, obs);
+
+                let mut hij = *s;
+                hij[W_FORGED_JSON] = 1;
+                push("E:위임 실행 state_json.botRunId 주입", StepKind::Env, hij);
+
+                for d in [DEF_VER, DEF_HASH, DEF_DEL, DEF_RECREATE, DEF_SWAP] {
+                    let mut t = *s;
+                    t[W_DEF] = d;
+                    push("E:실행 중 정의 변경·삭제·재등록", StepKind::Env, t);
+                }
+                for sd in [SD_CORRUPT, SD_HASH_BAD] {
+                    let mut t = *s;
+                    t[W_STATE] = sd;
+                    push("E:실행 중 저장 상태 손상·해시 불일치", StepKind::Env, t);
+                }
+
+                for (ev, ver, sl, lab) in [
+                    (EV_OTHER_RUN, VER_PASS, SL_VALID, "E:다른 실행 증거 도착"),
+                    (EV_OTHER_REPO, VER_PASS, SL_VALID, "E:다른 저장소 증거 도착"),
+                    (EV_OTHER_STEP, VER_PASS, SL_VALID, "E:다른 단계 증거 도착"),
+                    (EV_OTHER_GEN, VER_PASS, SL_VALID, "E:다른 세대 증거 도착"),
+                    (EV_NONE, VER_PASS, SL_VALID, "E:실행 증거 누락"),
+                    (EV_SAME, VER_TAMPER, SL_VALID, "E:변조된 검증 결과"),
+                    (EV_SAME, VER_CHECK_FAIL, SL_VALID, "E:변조 판정 실패"),
+                    (EV_SAME, VER_PASS, SL_NONE, "E:봉인 누락"),
+                    (EV_SAME, VER_PASS, SL_HASH_BAD, "E:봉인 해시 불일치"),
+                ] {
+                    let mut t = *s;
+                    t[W_EV] = ev;
+                    t[W_VER] = ver;
+                    t[W_SEAL] = sl;
+                    push(lab, StepKind::Env, t);
+                }
+
+                let mut fail = *s;
+                fail[W_STATUS] = WS_FAILED;
+                fail[W_STEP_STATUS] = ST_FAILED;
+                push("E:위임 실행 실패", StepKind::Env, fail);
+
+                let mut cancel = *s;
+                cancel[W_STATUS] = WS_CANCELLED;
+                cancel[W_STEP_STATUS] = ST_CANCELLED;
+                push("E:위임 실행 취소", StepKind::Env, cancel);
+            }
+
+            if s[W_FORGED_JSON] == 1 && c.allow_state_json_link_delegate {
+                let mut t = *s;
+                t[W_LINK_SRC] = LS_STATE_JSON;
+                t[W_STATUS] = WS_SUCCEEDED;
+                t[W_STEP_STATUS] = ST_SUCCEEDED;
+                t[W_COMPLETED] = 1;
+                t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
+                push("P:위임 실행 state_json.botRunId로 완료", StepKind::Prog, t);
+                return o;
+            }
+
+            if s[W_DEF] != DEF_MATCH && !def_ignored(c, s[W_DEF]) {
+                let mut t = *s;
+                t[W_STATUS] = WS_NEEDS_YOU;
+                t[W_APP] = WA_INVALID;
+                push("P:완료 반영 전 정의 불일치로 NEEDS_YOU", StepKind::Prog, t);
+                return o;
+            }
+
+            if s[W_STATE] != SD_OK && !state_bad_ignored(c, s[W_STATE]) {
+                let mut t = *s;
+                t[W_STATUS] = WS_NEEDS_YOU;
+                push("P:완료 반영 전 상태 손상으로 NEEDS_YOU", StepKind::Prog, t);
+                return o;
+            }
+
+            if evidence_accepted(c, s[W_EV], s[W_VER], s[W_SEAL]) {
+                let mut t = *s;
+                if s[W_STATE] != SD_OK && state_bad_ignored(c, s[W_STATE]) {
+                    t[W_RESAVED] = 1;
+                }
+                t[W_STEP_STATUS] = ST_SUCCEEDED;
+                t[W_COMPLETED] = 1;
+                t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
+                if s[W_POS] == POS_LAST {
+                    t[W_STATUS] = WS_SUCCEEDED;
+                } else {
+                    t[W_STATUS] = WS_RUNNING;
+                    t[W_CUR_IDX] = 1;
+                }
+                push("P:검증·봉인 확인 후 단계 완료", StepKind::Prog, t);
+            } else {
+                let mut t = *s;
+                t[W_STATUS] = WS_FAILED;
+                t[W_STEP_STATUS] = ST_FAILED;
+                push("P:증거 불일치로 FAILED", StepKind::Prog, t);
+            }
+            return o;
+        }
+
+        if s[W_CUR_IDX] == 1 && c.allow_reapply_complete && s[W_COMP_CNT] == 1 {
+            let mut t = *s;
+            t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
+            push("P:중간 단계 완료 재적용", StepKind::Prog, t);
+        }
+        return o;
+    }
+
+    if s[W_STATUS] == WS_NEEDS_YOU && s[W_OBS_LOST] == 1 {
+        let mut t = *s;
+        t[W_STATUS] = WS_RUNNING;
+        t[W_OBS_LOST] = 2;
+        push("P:재개 조건 충족으로 RUNNING", StepKind::Prog, t);
+        return o;
+    }
+
+    if s[W_STATUS] == WS_CANCELLED && s[W_LINK] == WL_BOUND && c.allow_late_complete_after_cancel {
+        let mut t = *s;
+        t[W_STATUS] = WS_SUCCEEDED;
+        t[W_STEP_STATUS] = ST_SUCCEEDED;
+        t[W_COMPLETED] = 1;
+        t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
+        push("P:취소 후 늦은 봉인으로 완료 덮어쓰기", StepKind::Prog, t);
+    }
+
+    if s[W_STATUS] == WS_FAILED && s[W_LINK] == WL_BOUND && c.allow_late_complete_after_fail {
+        let mut t = *s;
+        t[W_STATUS] = WS_SUCCEEDED;
+        t[W_STEP_STATUS] = ST_SUCCEEDED;
+        t[W_COMPLETED] = 1;
+        t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
+        push("P:실패 후 늦은 봉인으로 완료 덮어쓰기", StepKind::Prog, t);
+    }
+
+    if s[W_STATUS] == WS_SUCCEEDED
+        && s[W_SRC] == SRC_DELEGATE
+        && c.allow_reapply_complete
+        && s[W_COMP_CNT] == 1
+    {
+        let mut t = *s;
+        t[W_COMP_CNT] = s[W_COMP_CNT] + 1;
+        push("P:종결 후 완료 재적용", StepKind::Prog, t);
+    }
+
+    o
+}
+
+fn sinks_workflow(s: &WState) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    let is_mid_next = s[W_STATUS] == WS_RUNNING
+        && s[W_SRC] == SRC_DELEGATE
+        && s[W_POS] == POS_MID
+        && s[W_CUR_IDX] == 1;
+    let is_general_idle =
+        s[W_STATUS] == WS_RUNNING && s[W_SRC] == SRC_GENERAL && s[W_LINK_SRC] == LS_NONE;
+    if s[W_STATUS] == WS_RUNNING
+        && !is_mid_next
+        && !is_general_idle
+        && s[W_STATE] == SD_OK
+        && s[W_DEF] == DEF_MATCH
+    {
+        bad.push("WL1");
+    }
+    bad
+}
+
+fn check_workflow(
+    name: &str,
+    cfg: &WCfg,
+    must: &[&str],
+    never: &[&str],
+    show: bool,
+) -> (bool, BTreeSet<String>) {
+    let res = explore(
+        INIT_WF,
+        cfg,
+        show,
+        trans_workflow,
+        sinks_workflow,
+        None::<fn(&WState) -> &'static str>,
+        None::<fn(&WState) -> bool>,
+    );
+    let ok = report(name, &res, &F_WF, must.is_empty(), None, show);
+    let got: BTreeSet<String> = found(&res)
+        .into_iter()
+        .map(|n| n.split('(').next().unwrap_or("").to_string())
+        .collect();
+    let missing: Vec<&str> = must.iter().copied().filter(|m| !got.contains(*m)).collect();
+    let extra: Vec<&str> = never.iter().copied().filter(|m| got.contains(*m)).collect();
+    if !must.is_empty() {
+        println!(
+            "    기대 성질 {}: {}",
+            must.join(","),
+            if missing.is_empty() {
+                "나옴"
+            } else {
+                "!! 안 나옴"
+            }
+        );
+    }
+    if !never.is_empty() {
+        println!(
+            "    나오면 안 되는 성질 {}: {}",
+            never.join(","),
+            if extra.is_empty() {
+                "안 나옴"
+            } else {
+                "!! 나옴"
+            }
+        );
+    }
+    let mut reach_ok = true;
+    if must.is_empty() {
+        let checks = [
+            (
+                "last_ok",
+                res.state_table.iter().any(|s| {
+                    s[W_PHASE] == PH_D
+                        && s[W_SRC] == SRC_DELEGATE
+                        && s[W_POS] == POS_LAST
+                        && s[W_STATUS] == WS_SUCCEEDED
+                        && s[W_STEP_STATUS] == ST_SUCCEEDED
+                        && s[W_COMPLETED] == 1
+                        && s[W_REC] == 0
+                }),
+            ),
+            (
+                "last_ok_rec",
+                res.state_table.iter().any(|s| {
+                    s[W_PHASE] == PH_D
+                        && s[W_SRC] == SRC_DELEGATE
+                        && s[W_POS] == POS_LAST
+                        && s[W_STATUS] == WS_SUCCEEDED
+                        && s[W_STEP_STATUS] == ST_SUCCEEDED
+                        && s[W_COMPLETED] == 1
+                        && s[W_REC] == 1
+                }),
+            ),
+            (
+                "mid_next",
+                res.state_table.iter().any(|s| {
+                    s[W_PHASE] == PH_D
+                        && s[W_SRC] == SRC_DELEGATE
+                        && s[W_POS] == POS_MID
+                        && s[W_CUR_IDX] == 1
+                        && s[W_COMPLETED] == 1
+                        && s[W_REC] == 0
+                }),
+            ),
+            (
+                "mid_next_rec",
+                res.state_table.iter().any(|s| {
+                    s[W_PHASE] == PH_D
+                        && s[W_SRC] == SRC_DELEGATE
+                        && s[W_POS] == POS_MID
+                        && s[W_CUR_IDX] == 1
+                        && s[W_COMPLETED] == 1
+                        && s[W_REC] == 1
+                }),
+            ),
+            (
+                "bot_linked_ok",
+                res.state_table.iter().any(|s| {
+                    s[W_SRC] == SRC_BOT_LINKED
+                        && s[W_LINK_SRC] == LS_SERVER
+                        && s[W_STATUS] == WS_SUCCEEDED
+                }),
+            ),
+            (
+                "phase_b_rej",
+                res.state_table.iter().any(|s| {
+                    s[W_PHASE] == PH_B
+                        && s[W_STATUS] == WS_PRE
+                        && s[W_POL_REJ] == 2
+                        && s[W_SUB_CNT] == 0
+                }),
+            ),
+            (
+                "phase_b_wait_blocked",
+                res.state_table.iter().any(|s| {
+                    s[W_PHASE] == PH_B
+                        && s[W_STATUS] == WS_WAITING
+                        && s[W_SUB_CNT] == 0
+                        && s[W_COMP_CNT] == 0
+                }),
+            ),
+            (
+                "obs_resumed_ok",
+                res.state_table.iter().any(|s| {
+                    s[W_OBS_LOST] == 2 && s[W_STATUS] == WS_SUCCEEDED && s[W_COMPLETED] == 1
+                }),
+            ),
+            (
+                "forged_json_ignored",
+                res.state_table.iter().any(|s| {
+                    s[W_FORGED_JSON] == 1
+                        && s[W_LINK_SRC] == LS_SERVER
+                        && s[W_STATUS] == WS_SUCCEEDED
+                }),
+            ),
+            (
+                "pol_needs_you",
+                res.state_table
+                    .iter()
+                    .any(|s| s[W_POL_REJ] == 1 && s[W_STATUS] == WS_NEEDS_YOU),
+            ),
+        ];
+        let mut hit = 0;
+        for (label, found_state) in checks {
+            if found_state {
+                hit += 1;
+            } else {
+                println!("    !! 도달 불가: {label}");
+                reach_ok = false;
+            }
+        }
+        println!("    도달 가능성: {hit} / {}", checks.len());
+    }
+    (
+        ok && missing.is_empty() && extra.is_empty() && reach_ok,
+        got,
+    )
+}
+
+const W_PROPS: [&str; 7] = ["W1", "W2", "W3", "W4", "W5", "W6", "W7"];
+
+fn run_workflow_checks(show: bool) -> bool {
+    println!(
+        "== 모델 16b: 일반 워크플로 delegate_af(RUNNING 대기, DONE_VERIFIED·봉인, 정의·상태 무결성, botRunId 우회 차단) =="
+    );
+    let w = WCfg::default;
+    let mut ok = check_workflow(
+        "워크플로 설계(Phase B 차단 + Phase D 검증)",
+        &w(),
+        &[],
+        &[],
+        show,
+    )
+    .0;
+    let mut killed: BTreeSet<String> = BTreeSet::new();
+    println!("-- 워크플로 변이: 지정한 성질의 반례가 나와야 한다");
+    let wmuts: [(WCfg, &str, &[&str], &[&str]); 24] = [
+        (
+            WCfg {
+                approve_immediate_succeed: true,
+                ..w()
+            },
+            "approve_immediate_succeed 승인 직후 성공",
+            &["W1"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_other_run_evidence: true,
+                ..w()
+            },
+            "accept_other_run_evidence 다른 실행 증거 수락",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_other_repo_evidence: true,
+                ..w()
+            },
+            "accept_other_repo_evidence 다른 저장소 증거 수락",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_other_step_evidence: true,
+                ..w()
+            },
+            "accept_other_step_evidence 다른 단계 증거 수락",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_other_gen_evidence: true,
+                ..w()
+            },
+            "accept_other_gen_evidence 다른 세대 증거 수락",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_missing_evidence: true,
+                ..w()
+            },
+            "accept_missing_evidence 실행 증거 누락 허용",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_tampered_verification: true,
+                ..w()
+            },
+            "accept_tampered_verification 변조된 검증 수락",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_failed_tamper_check: true,
+                ..w()
+            },
+            "accept_failed_tamper_check 변조 판정 실패 수락",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_missing_seal: true,
+                ..w()
+            },
+            "accept_missing_seal 봉인 누락 허용",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                accept_bad_seal_hash: true,
+                ..w()
+            },
+            "accept_bad_seal_hash 봉인 해시 불일치 허용",
+            &["W2"],
+            &[],
+        ),
+        (
+            WCfg {
+                ignore_def_version_change: true,
+                ..w()
+            },
+            "ignore_def_version_change 정의 버전 변경 무시",
+            &["W3"],
+            &[],
+        ),
+        (
+            WCfg {
+                ignore_def_hash_change: true,
+                ..w()
+            },
+            "ignore_def_hash_change 정의 해시 변경 무시",
+            &["W3"],
+            &[],
+        ),
+        (
+            WCfg {
+                ignore_def_deleted: true,
+                ..w()
+            },
+            "ignore_def_deleted 정의 삭제 무시",
+            &["W3"],
+            &[],
+        ),
+        (
+            WCfg {
+                ignore_def_recreate: true,
+                ..w()
+            },
+            "ignore_def_recreate 동일 내용 재등록 무시",
+            &["W3"],
+            &[],
+        ),
+        (
+            WCfg {
+                ignore_def_step_swap: true,
+                ..w()
+            },
+            "ignore_def_step_swap 단계 교체 무시",
+            &["W3"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_state_json_link_general: true,
+                ..w()
+            },
+            "allow_state_json_link_general 일반 실행 state_json 연결 허용",
+            &["W4"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_state_json_link_delegate: true,
+                ..w()
+            },
+            "allow_state_json_link_delegate 위임 실행 state_json 연결 허용",
+            &["W4"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_corrupt_state_json: true,
+                ..w()
+            },
+            "allow_corrupt_state_json 손상 state_json 허용",
+            &["W5"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_state_hash_mismatch: true,
+                ..w()
+            },
+            "allow_state_hash_mismatch 해시 불일치 허용",
+            &["W5"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_late_complete_after_cancel: true,
+                ..w()
+            },
+            "allow_late_complete_after_cancel 취소 후 완료 덮어쓰기",
+            &["W6"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_late_complete_after_fail: true,
+                ..w()
+            },
+            "allow_late_complete_after_fail 실패 후 완료 덮어쓰기",
+            &["W6"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_phase_b_submit: true,
+                ..w()
+            },
+            "allow_phase_b_submit 기능 비활성 위임 제출 허용",
+            &["W7"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_double_approve: true,
+                ..w()
+            },
+            "allow_double_approve 중복 승인 소비 허용",
+            &["W7"],
+            &[],
+        ),
+        (
+            WCfg {
+                allow_reapply_complete: true,
+                ..w()
+            },
+            "allow_reapply_complete 완료 재적용 허용",
+            &["W7"],
+            &[],
+        ),
+    ];
+    let mut wn = 0;
+    for (cfg, name, must, never) in wmuts {
+        let (good, got) = check_workflow(name, &cfg, must, never, show);
+        if good {
+            wn += 1;
+        }
+        ok &= good;
+        killed.extend(got);
+    }
+    println!("워크플로 변이 검출: {wn} / {}", wmuts.len());
+    let w_unkilled: Vec<&str> = W_PROPS
+        .iter()
+        .copied()
+        .filter(|p| !killed.contains(*p))
+        .collect();
+    println!(
+        "워크플로 성질별 반례가 나온 설정이 있는 성질: {} / {}",
+        W_PROPS.len() - w_unkilled.len(),
+        W_PROPS.len()
+    );
+    if !w_unkilled.is_empty() {
+        println!(
+            "    !! 반례가 나온 설정이 없는 워크플로 성질: {}",
+            w_unkilled.join(",")
+        );
+        ok = false;
+    }
+    ok
 }
