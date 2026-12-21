@@ -376,3 +376,74 @@ test("narrow coarse-pointer /new avoids automatic keyboard on load and route swi
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("coarse-pointer /new reload with typed draft or stale focus marker does not autofocus", async ({
+  browser,
+}) => {
+  const server = await startE2eServer({ legacyFixture: true });
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  const sessionPosts: string[] = [];
+
+  try {
+    await srvApi(server, "POST", "/setup/complete", {});
+    const { project } = await srvApi<{ project: { id: string } }>(server, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    page.on("request", (req) => {
+      if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(req.url())) {
+        sessionPosts.push(req.url());
+      }
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${project.id}/new`, { waitUntil: "networkidle" });
+
+    const root = page.getByTestId("new-session");
+    await expect(root).toBeVisible();
+    const input = root.locator("textarea").first();
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    const rawDraft = "재로딩 초안 유지   ";
+    await input.tap();
+    await input.fill(rawDraft);
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(rawDraft);
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(root).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    await page.evaluate((projectId) => {
+      window.sessionStorage.setItem(
+        "agentflow.composer-focus",
+        JSON.stringify({ key: `new:${projectId}`, path: window.location.pathname }),
+      );
+    }, project.id);
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(root).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    expect(sessionPosts).toEqual([]);
+  } finally {
+    await context.close();
+    await server.stop();
+  }
+});
