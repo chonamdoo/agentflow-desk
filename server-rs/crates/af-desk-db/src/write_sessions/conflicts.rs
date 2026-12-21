@@ -1097,8 +1097,14 @@ impl DeskDb {
                     }
                 }
             }
-            let (session, mut seq) =
-                create_session_on_conn_with_git_refs(tx, input, self.data_dir(), &refs, initiator)?;
+            let (session, mut seq) = create_session_on_conn_with_git_refs(
+                tx,
+                input,
+                self.data_dir(),
+                &refs,
+                initiator,
+                None,
+            )?;
             if !initial_turn {
                 if let Some(force) = force {
                     seq = finish_force(tx, force, &session.id)?.unwrap_or(seq);

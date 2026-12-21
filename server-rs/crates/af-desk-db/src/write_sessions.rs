@@ -16,7 +16,7 @@ use crate::read::{
 };
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::worktree_claims::{
-    ensure_paths_not_retiring, ensure_session_worktree_available_on_conn,
+    CreatedWorktree, ensure_paths_not_retiring, ensure_session_worktree_available_on_conn,
     record_worktree_identity_on_conn, worktree_was_replaced_on_conn,
 };
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
@@ -1868,7 +1868,14 @@ pub(crate) fn create_session_on_conn_with_data_dir(
     data_dir: Option<&Path>,
     initiator: UsageInitiatorKind,
 ) -> Result<(SessionRecord, i64), DbError> {
-    create_session_on_conn_with_git_refs(tx, input, data_dir, &SessionGitRefs::default(), initiator)
+    create_session_on_conn_with_git_refs(
+        tx,
+        input,
+        data_dir,
+        &SessionGitRefs::default(),
+        initiator,
+        None,
+    )
 }
 
 fn create_session_on_conn_with_git_refs(
@@ -1877,6 +1884,7 @@ fn create_session_on_conn_with_git_refs(
     data_dir: Option<&Path>,
     git_refs: &SessionGitRefs<'_>,
     initiator: UsageInitiatorKind,
+    created: Option<&CreatedWorktree>,
 ) -> Result<(SessionRecord, i64), DbError> {
     let id = match input
         .get("id")
@@ -2214,13 +2222,22 @@ fn create_session_on_conn_with_git_refs(
     let now = now_iso();
     let workspace = requested_worktree.as_deref().unwrap_or(&cwd);
     ensure_paths_not_retiring(&[workspace, &cwd])?;
-    record_worktree_identity_on_conn(tx, &id, workspace, forked_from.as_deref(), &now)?;
+    let (worktree_origin, _recorded_fp) = record_worktree_identity_on_conn(
+        tx,
+        &id,
+        project_id.as_deref(),
+        requested_worktree.as_deref(),
+        workspace,
+        forked_from.as_deref(),
+        &now,
+        created,
+    )?;
 
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
          purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta, initiator_kind) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta, initiator_kind, worktree_origin) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             id,
             project_id,
@@ -2247,7 +2264,8 @@ fn create_session_on_conn_with_git_refs(
             account_id,
             issue_json,
             start_meta_json,
-            initiator_kind.as_str()
+            initiator_kind.as_str(),
+            worktree_origin.as_str()
         ],
     )?;
     tx.execute(
@@ -2410,6 +2428,7 @@ impl DeskDb {
                     data_dir.as_deref(),
                     &git_refs,
                     initiator,
+                    None,
                 )
             })
         })
@@ -2435,6 +2454,34 @@ impl DeskDb {
                     data_dir.as_deref(),
                     &git_refs,
                     initiator,
+                    None,
+                )
+            })
+        })
+    }
+
+    pub fn create_derived_session_with_worktree(
+        &self,
+        input: &Value,
+        branch: Option<&str>,
+        base_branch: Option<&str>,
+        initiator: UsageInitiatorKind,
+        created: &CreatedWorktree,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        let git_refs = SessionGitRefs {
+            branch,
+            base_branch,
+        };
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                create_session_on_conn_with_git_refs(
+                    tx,
+                    input,
+                    data_dir.as_deref(),
+                    &git_refs,
+                    initiator,
+                    Some(created),
                 )
             })
         })
@@ -2804,16 +2851,21 @@ impl DeskDb {
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
                 let status = if archived { "archived" } else { "idle" };
-                let mut detached_at = None;
                 if !archived {
                     ensure_session_worktree_available_on_conn(tx, &sid)?;
-                    detached_at = worktree_was_replaced_on_conn(tx, &current)?.then_some(&now);
+                    if worktree_was_replaced_on_conn(tx, &current)? {
+                        return Err(DbError::Conflict {
+                            code: "worktree_identity_mismatch",
+                            message: "The worktree directory was replaced; refusing to reattach session".to_string(),
+                        });
+                    }
                 }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
                      status = ?4, updated_at = ?5, \
-                     worktree_removed_at = COALESCE(worktree_removed_at, ?6) WHERE id = ?1",
-                    params![sid, archived_val, ended_val, status, now, detached_at],
+                     worktree_retire_state = CASE WHEN ?6 = 0 AND worktree_retire_state = 'pending' THEN 'idle' ELSE worktree_retire_state END \
+                     WHERE id = ?1",
+                    params![sid, archived_val, ended_val, status, now, i64::from(archived)],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
                 let updated_val = serialize_session_record_value(&updated)?;
@@ -2837,29 +2889,73 @@ impl DeskDb {
         &self,
         cutoff_iso: &str,
     ) -> Result<Vec<(String, Option<String>, String)>, DbError> {
+        const PAGE_SIZE: usize = 200;
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, worktree_path, pr FROM sessions \
-                 WHERE worktree_removed_at IS NULL \
-                   AND TRIM(COALESCE(worktree_path, '')) != '' \
-                   AND updated_at <= ?1 \
-                   AND COALESCE(LOWER(status), '') NOT IN ('running', 'queued', 'starting') \
-                 ORDER BY updated_at ASC LIMIT 200",
+                "SELECT s.id, s.project_id, s.worktree_path, s.updated_at, s.pr \
+                 FROM sessions AS s \
+                 WHERE s.worktree_origin = 'desk_created' \
+                   AND s.archived_at IS NOT NULL \
+                   AND s.worktree_removed_at IS NULL \
+                   AND s.worktree_retire_state = 'idle' \
+                   AND s.project_id IS NOT NULL \
+                   AND TRIM(COALESCE(s.worktree_path, '')) <> '' \
+                   AND TRIM(COALESCE(s.af_run, '')) = '' \
+                   AND s.id NOT GLOB 'af:*' \
+                   AND s.updated_at <= ?1 \
+                   AND LOWER(s.status) NOT IN ('running', 'queued', 'starting', 'waiting') \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM turns AS t \
+                       WHERE t.session_id = s.id \
+                         AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
+                   ) \
+                   AND (?2 IS NULL OR (s.updated_at, s.id) > (?2, ?3)) \
+                 ORDER BY s.updated_at ASC, s.id ASC \
+                 LIMIT 200",
             )?;
-            let rows = stmt.query_map(params![cutoff_iso], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            })?;
             let mut candidates = Vec::new();
-            for row in rows {
-                let (id, project_id, wt_path, pr_raw) = row?;
-                if !has_open_pull_request(pr_raw.as_deref()) {
-                    candidates.push((id, project_id, wt_path));
+            let mut last_updated: Option<String> = None;
+            let mut last_id: Option<String> = None;
+            while candidates.len() < PAGE_SIZE {
+                let page: Vec<(String, Option<String>, String, String, Option<String>)> = stmt
+                    .query_map(
+                        params![cutoff_iso, last_updated.as_deref(), last_id.as_deref()],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                            ))
+                        },
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let fetched = page.len();
+                let Some((_, _, _, page_last_updated, page_last_id)) = page.last().map(|r| {
+                    (
+                        r.0.clone(),
+                        r.1.clone(),
+                        r.2.clone(),
+                        r.3.clone(),
+                        r.0.clone(),
+                    )
+                }) else {
+                    break;
+                };
+                for (id, project_id, wt_path, _updated_at, pr_raw) in page {
+                    if !has_open_pull_request(pr_raw.as_deref()) {
+                        candidates.push((id, project_id, wt_path));
+                        if candidates.len() >= PAGE_SIZE {
+                            break;
+                        }
+                    }
                 }
+                if fetched < PAGE_SIZE {
+                    break;
+                }
+                last_updated = Some(page_last_updated);
+                last_id = Some(page_last_id);
             }
             Ok(candidates)
         })
