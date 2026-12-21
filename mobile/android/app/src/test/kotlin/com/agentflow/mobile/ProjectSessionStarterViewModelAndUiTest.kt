@@ -159,7 +159,7 @@ class ProjectSessionStarterViewModelAndUiTest {
         private val projectIdBySession: Map<String, String> = mapOf("sess-1" to "proj-1", "sess-2" to "proj-2"),
         private val statusBySession: Map<String, String> = emptyMap(),
         private val messagesBySession: Map<String, ImmutableList<ProjectSessionMessage>> = emptyMap(),
-    ) : ProjectSessionRepository {
+    ) : TestProjectSessionRepository {
         val sentMessages = mutableListOf<Pair<String, String>>()
 
         override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(

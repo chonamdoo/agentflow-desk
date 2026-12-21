@@ -560,34 +560,6 @@ class BotLiveViewModel @Inject constructor(
     private val deskRealtime: DeskRealtimeRepository,
 ) : ViewModel() {
 
-    constructor(
-        observeBotLiveRun: ObserveBotLiveRunUseCase,
-        genUi: GenUiRepository,
-        botChat: BotChatRepository,
-        botBrowser: BotBrowserRepository,
-        botOperations: BotOperationsRepository,
-    ) : this(
-        observeBotLiveRun = observeBotLiveRun,
-        genUi = genUi,
-        botChat = botChat,
-        botBrowser = botBrowser,
-        botOperations = botOperations,
-        deskRealtime = NoOpDeskRealtimeRepository,
-    )
-
-    constructor(
-        observeBotLiveRun: ObserveBotLiveRunUseCase,
-        genUi: GenUiRepository,
-        botChat: BotChatRepository,
-    ) : this(
-        observeBotLiveRun = observeBotLiveRun,
-        genUi = genUi,
-        botChat = botChat,
-        botBrowser = NoOpBotBrowserRepository,
-        botOperations = NoOpBotOperationsRepository,
-        deskRealtime = NoOpDeskRealtimeRepository,
-    )
-
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
 
@@ -2225,32 +2197,6 @@ class BotLiveViewModel @Inject constructor(
         const val FALLBACK_EXPECT_PENDING_POLLS = 6
         const val GEN_UI_RECOVERY_INITIAL_DELAY_MS = 250L
         const val GEN_UI_RECOVERY_MAX_DELAY_MS = 30_000L
-    }
-
-    private object NoOpDeskRealtimeRepository : DeskRealtimeRepository {
-        override fun observeEvents(): Flow<DeskRealtimeEvent> = kotlinx.coroutines.flow.emptyFlow()
-    }
-
-    private object NoOpBotBrowserRepository : BotBrowserRepository {
-        override suspend fun loadScreenshot(botId: String, artifactId: String): Result<ByteArray> =
-            Result.failure(UnsupportedOperationException())
-        override suspend fun resolveWall(botId: String, action: String, runId: String?): Result<Unit> =
-            Result.failure(UnsupportedOperationException())
-    }
-
-    private object NoOpBotOperationsRepository : BotOperationsRepository {
-        override suspend fun loadBotDetail(botId: String): Result<BotDetailSummary> =
-            Result.failure(UnsupportedOperationException())
-        override suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary> =
-            Result.failure(UnsupportedOperationException())
-        override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean): Result<BotRoutineSummary> =
-            Result.failure(UnsupportedOperationException())
-        override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?): Result<WorkflowRunSummary> =
-            Result.failure(UnsupportedOperationException())
-        override suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>> =
-            Result.failure(UnsupportedOperationException())
-        override suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>> =
-            Result.failure(UnsupportedOperationException())
     }
 }
 

@@ -54,7 +54,7 @@ class ProjectSessionViewModelTest {
             ProjectSessionMessage("m1", BotChatRole.USER, "하잉"),
             ProjectSessionMessage("m2", BotChatRole.ASSISTANT, "안녕하세요"),
         )
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
                 ProjectSessionDetail(
                     session = ProjectSessionSummary(
@@ -97,7 +97,7 @@ class ProjectSessionViewModelTest {
     @Test
     fun sendMessagePreservesNewDraftTypedWhileWaitingAndIgnoresOtherSessionDraft() = runTest(testDispatcher) {
         val gate = CompletableDeferred<Result<String>>()
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
                 ProjectSessionDetail(
                     session = ProjectSessionSummary(
@@ -130,7 +130,7 @@ class ProjectSessionViewModelTest {
 
         val gateTwo = CompletableDeferred<Result<String>>()
         val vmSwitch = ProjectSessionViewModel(
-            object : ProjectSessionRepository {
+            object : TestProjectSessionRepository {
                 override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
                     repo.loadSession(sessionId)
 
@@ -163,7 +163,7 @@ class ProjectSessionViewModelTest {
         var currentStatus = "running"
         val messages = mutableListOf(ProjectSessionMessage("m1", BotChatRole.USER, "시작"))
         var loadCount = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loadCount += 1
                 return Result.success(
@@ -237,7 +237,7 @@ class ProjectSessionViewModelTest {
     fun pollingUpdatesLinkedCardStateFromWorkingToPrOpenWhenResolved() = runTest(testDispatcher) {
         var resolvedCardState: CardState? = CardState.WORKING
         var pollIndex = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 pollIndex += 1
                 return Result.success(
@@ -291,7 +291,7 @@ class ProjectSessionViewModelTest {
         val firstGate = CompletableDeferred<Result<String>>()
         val secondGate = CompletableDeferred<Result<String>>()
         var sendCount = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
                 ProjectSessionDetail(
                     session = ProjectSessionSummary(
@@ -355,7 +355,7 @@ class ProjectSessionViewModelTest {
             ProjectSessionMessage("655d8bfc-167d-4bac-b6ac-bb60026b6307", BotChatRole.USER, "아"),
         )
         var loadCount = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loadCount += 1
                 return Result.success(
@@ -425,7 +425,7 @@ class ProjectSessionViewModelTest {
         val messages = mutableListOf(
             ProjectSessionMessage("655d8bfc-167d-4bac-b6ac-bb60026b6307", BotChatRole.USER, "아"),
         )
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
                 ProjectSessionDetail(
                     session = ProjectSessionSummary(
@@ -481,7 +481,7 @@ class ProjectSessionViewModelTest {
             ProjectSessionMessage("4628b85a-1c3d-417e-a422-902c72c2bdf2", BotChatRole.ASSISTANT, "최신 답변"),
         ).toImmutableList()
         var callIndex = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 callIndex += 1
                 return when (callIndex) {
@@ -552,7 +552,7 @@ class ProjectSessionViewModelTest {
         val realtimeRepo = object : DeskRealtimeRepository {
             override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
         }
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
                 ProjectSessionDetail(
                     session = ProjectSessionSummary(sessionId, "299774561c21", "하잉", "idle"),
@@ -610,7 +610,7 @@ class ProjectSessionViewModelTest {
         }
         var loads = 0
         var status = "idle"
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loads++
                 return Result.success(
@@ -714,7 +714,7 @@ class ProjectSessionViewModelTest {
     fun cancelledSupersededLoadDoesNotFlashErrorAndSameSessionKeepsLoadedStatus() = runTest(testDispatcher) {
         val firstGate = CompletableDeferred<Result<ProjectSessionDetail>>()
         var calls = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 calls += 1
                 return if (calls == 1) {
@@ -771,7 +771,7 @@ class ProjectSessionViewModelTest {
         val messages = mutableListOf(ProjectSessionMessage("m1", BotChatRole.USER, "아"))
         var loadCalls = 0
         var interruptCalls = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loadCalls += 1
                 if (shouldFail) return Result.failure(IllegalStateException("tailscale transient"))
@@ -851,7 +851,7 @@ class ProjectSessionViewModelTest {
         var status = "running"
         var loads = 0
         val interrupted = mutableListOf<String>()
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loads++
                 return Result.success(
@@ -911,7 +911,7 @@ class ProjectSessionViewModelTest {
     fun cancelledInterruptReleasesOnlyItsOwnTurnAndAllowsNextInterrupt() = runTest(testDispatcher) {
         var status = "running"
         val requests = mutableListOf<CompletableDeferred<Result<String>>>()
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String) = Result.success(
                 ProjectSessionDetail(
                     session = ProjectSessionSummary(sessionId, "project", "대화", status),
@@ -985,7 +985,7 @@ class ProjectSessionViewModelTest {
         val staleIdlePollGate = CompletableDeferred<Result<ProjectSessionDetail>>()
         val sendGate = CompletableDeferred<Result<String>>()
         var loadCall = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loadCall += 1
                 return when (loadCall) {
@@ -1097,7 +1097,7 @@ class ProjectSessionViewModelTest {
     @Test
     fun persistentPollFailuresSurfaceErrorAtThresholdAndClearOnRecovery() = runTest(testDispatcher) {
         var shouldFail = false
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
                 if (shouldFail) {
                     Result.failure(IllegalStateException("연결이 끊겼습니다"))
@@ -1148,7 +1148,7 @@ class ProjectSessionViewModelTest {
         messages: List<ProjectSessionMessage>,
         sent: MutableList<String>,
         result: suspend () -> Result<String>,
-    ) = object : ProjectSessionRepository {
+    ) = object : TestProjectSessionRepository {
         override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
             ProjectSessionDetail(
                 session = ProjectSessionSummary(sessionId = sessionId, projectId = "p", title = "t", status = status),
@@ -1272,7 +1272,7 @@ class ProjectSessionViewModelTest {
     @Test
     fun sendMessageIoFailureSetsConnectionLostAndRecoveryRefreshClearsIt() = runTest(testDispatcher) {
         var failSend = true
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
                 ProjectSessionDetail(
                     session = ProjectSessionSummary(

@@ -227,6 +227,14 @@ class GenUi1121RealServerAvdVisualTest {
                 override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
                 override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                     Result.success(BotChatSendResult())
+                override suspend fun stopConversation(botId: String, conversationId: String): Result<Unit> =
+                    error("Unexpected stopConversation")
+                override suspend fun toggleBotMcpInstall(
+                    installId: String,
+                    botId: String,
+                    enabled: Boolean,
+                ): Result<com.agentflow.mobile.core.model.McpInstallSummary> =
+                    error("Unexpected toggleBotMcpInstall")
             }
             val opsRepo = object : BotOperationsRepository {
                 override suspend fun loadBotDetail(botId: String) = Result.success(BotDetailSummary(bot = bot))
@@ -238,6 +246,29 @@ class GenUi1121RealServerAvdVisualTest {
                 override suspend fun loadTemplates() =
                     Result.success(emptyList<BotTemplateCategory>() to emptyList<BotTemplateSummary>())
                 override suspend fun loadConnectors() = Result.success(emptyList<ConnectorHealthSummary>())
+                override suspend fun deleteBot(botId: String): Result<Unit> = error("Unexpected deleteBot")
+                override suspend fun loadScheduleCalendar(tzOffsetMinutes: Int): Result<com.agentflow.mobile.core.model.ScheduleCalendarSnapshot> =
+                    error("Unexpected loadScheduleCalendar")
+                override suspend fun parseNaturalLanguageSchedule(
+                    text: String,
+                    tzOffsetMinutes: Int,
+                ): Result<com.agentflow.mobile.core.model.ParsedScheduleDraft> =
+                    error("Unexpected parseNaturalLanguageSchedule")
+                override suspend fun createRoutine(
+                    botId: String,
+                    spec: com.agentflow.mobile.core.model.RoutineWriteSpec,
+                ): Result<BotRoutineSummary> = error("Unexpected createRoutine")
+                override suspend fun updateRoutine(
+                    botId: String,
+                    routineId: String,
+                    spec: com.agentflow.mobile.core.model.RoutineWriteSpec,
+                ): Result<BotRoutineSummary> = error("Unexpected updateRoutine")
+                override suspend fun deleteRoutine(botId: String, routineId: String): Result<Unit> =
+                    error("Unexpected deleteRoutine")
+                override suspend fun runRoutineNow(botId: String, routineId: String): Result<String> =
+                    error("Unexpected runRoutineNow")
+                override suspend fun setBotExecutionMode(botId: String, executionMode: String): Result<BotSummary> =
+                    error("Unexpected setBotExecutionMode")
             }
             return BotLiveViewModel(
                 observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
@@ -250,6 +281,10 @@ class GenUi1121RealServerAvdVisualTest {
                         Result.failure<Unit>(UnsupportedOperationException())
                 },
                 botOperations = opsRepo,
+                deskRealtime = object : com.agentflow.mobile.domain.repository.DeskRealtimeRepository {
+                    override fun observeEvents(): Flow<com.agentflow.mobile.core.model.DeskRealtimeEvent> =
+                        kotlinx.coroutines.flow.emptyFlow()
+                },
             )
         }
 

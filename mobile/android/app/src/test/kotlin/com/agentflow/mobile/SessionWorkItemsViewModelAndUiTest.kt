@@ -127,7 +127,7 @@ class SessionWorkItemsViewModelAndUiTest {
         override fun observeEvents(): Flow<DeskRealtimeEvent> = events
     }
 
-    private class FakeSessionRepo : ProjectSessionRepository {
+    private class FakeSessionRepo : TestProjectSessionRepository {
         override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
             ProjectSessionDetail(
                 session = ProjectSessionSummary(

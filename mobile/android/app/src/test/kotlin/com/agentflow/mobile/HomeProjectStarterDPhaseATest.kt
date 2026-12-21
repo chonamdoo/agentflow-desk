@@ -759,7 +759,7 @@ class HomeProjectStarterDPhaseATest {
         Dispatchers.setMain(dispatcher)
         try {
             val sentCalls = mutableListOf<String>()
-            val quickRepo = object : QuickInstructionRepository {
+            val quickRepo = object : TestQuickInstructionRepository {
                 override suspend fun resolveSession(): Result<ProjectSessionSummary> =
                     Result.success(ProjectSessionSummary("sess-home", "", "홈", "idle"))
 
@@ -795,7 +795,7 @@ class HomeProjectStarterDPhaseATest {
             assertEquals("홈 초안", briefingVm.state.value.input)
             assertEquals("att-h", briefingVm.state.value.attachments.single().id)
 
-            val sessionRepo = object : ProjectSessionRepository {
+            val sessionRepo = object : TestProjectSessionRepository {
                 override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
                     Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "p1", sessionId, "idle")))
 
@@ -834,7 +834,7 @@ class HomeProjectStarterDPhaseATest {
                     override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
                         Result.failure<GenUiSubmission>(UnsupportedOperationException())
                 },
-                botChat = object : BotChatRepository {
+                botChat = object : TestBotChatRepository {
                     override suspend fun loadMessages(botId: String, conversationId: String?) =
                         Result.success(BotChatThread())
 
@@ -846,6 +846,9 @@ class HomeProjectStarterDPhaseATest {
                     ): Result<BotChatSendResult> =
                         Result.success(BotChatSendResult(conversationId = conversationId ?: "conv-1"))
                 },
+                botBrowser = UnusedBotBrowserRepository,
+                botOperations = UnusedBotOperationsRepository,
+                deskRealtime = UnusedDeskRealtimeRepository,
             )
             val botA = BotSummary(
                 botId = "bot-a",
@@ -974,7 +977,7 @@ class HomeProjectStarterDPhaseATest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         try {
-            val quickRepo = object : QuickInstructionRepository {
+            val quickRepo = object : TestQuickInstructionRepository {
                 override suspend fun resolveSession(): Result<ProjectSessionSummary> =
                     Result.success(ProjectSessionSummary("sess-home", "", "홈", "idle"))
 
@@ -1001,7 +1004,7 @@ class HomeProjectStarterDPhaseATest {
             assertTrue(briefingVm.state.value.undoByTarget.isEmpty())
             assertEquals(null, briefingVm.state.value.selectedProjectId)
 
-            val sessionRepo = object : ProjectSessionRepository {
+            val sessionRepo = object : TestProjectSessionRepository {
                 override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
                     Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "p1", sessionId, "idle")))
 
@@ -1036,7 +1039,7 @@ class HomeProjectStarterDPhaseATest {
                     override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
                         Result.failure<GenUiSubmission>(UnsupportedOperationException())
                 },
-                botChat = object : BotChatRepository {
+                botChat = object : TestBotChatRepository {
                     override suspend fun loadMessages(botId: String, conversationId: String?) =
                         Result.success(BotChatThread())
 
@@ -1048,6 +1051,9 @@ class HomeProjectStarterDPhaseATest {
                     ): Result<BotChatSendResult> =
                         Result.success(BotChatSendResult(conversationId = conversationId ?: "conv-1"))
                 },
+                botBrowser = UnusedBotBrowserRepository,
+                botOperations = UnusedBotOperationsRepository,
+                deskRealtime = UnusedDeskRealtimeRepository,
             )
             val botA = BotSummary(
                 botId = "bot-a",
@@ -1154,7 +1160,7 @@ class HomeProjectStarterDPhaseATest {
         Dispatchers.setMain(dispatcher)
         try {
             val pendingResults = ArrayDeque<CompletableDeferred<Result<String>>>()
-            val sessionRepo = object : ProjectSessionRepository {
+            val sessionRepo = object : TestProjectSessionRepository {
                 override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
                     Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "p1", sessionId, "idle")))
 

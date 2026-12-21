@@ -63,7 +63,7 @@ class SchedulesViewModelAndReducerTest {
     fun schedulesViewModelReparsesEditedTextAndHonorsManualDeepDrillOffToggle() = runTest {
         val parsedTexts = mutableListOf<String>()
         var submittedSpec: RoutineWriteSpec? = null
-        val repo = object : BotOperationsRepository {
+        val repo = object : TestBotOperationsRepository {
             override suspend fun loadBotDetail(botId: String) =
                 Result.failure<com.agentflow.mobile.core.model.BotDetailSummary>(UnsupportedOperationException())
             override suspend fun toggleBotPaused(botId: String, paused: Boolean) =

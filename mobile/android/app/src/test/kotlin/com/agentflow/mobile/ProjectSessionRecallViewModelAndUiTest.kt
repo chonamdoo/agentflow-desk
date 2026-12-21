@@ -161,7 +161,7 @@ class ProjectSessionRecallViewModelAndUiTest {
         private val projectId: String = "proj-1",
         private val initialMessages: List<ProjectSessionMessage> = emptyList(),
         var sendHandler: suspend (RecordedSend) -> Result<String> = { Result.success("running") },
-    ) : ProjectSessionRepository {
+    ) : TestProjectSessionRepository {
         val sentCalls = mutableListOf<RecordedSend>()
 
         override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
@@ -475,38 +475,93 @@ class ProjectSessionRecallViewModelAndUiTest {
     }
 
     @Test
-    fun defaultProjectSessionRepositoryFailsClosedOnRecallArguments() = runTest(testDispatcher) {
-        val plainRepo = object : ProjectSessionRepository {
-            var legacySendCalls = 0
-            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
-                Result.failure(UnsupportedOperationException())
+    fun recallArgumentsRouteToSevenArgSendWithoutCallingLegacyThreeArgAndPropagateFailure() = runTest(testDispatcher) {
+        val hostRepo = FakeHostRepo(testHost())
+        var legacySendCalls = 0
+        val recordedCalls = mutableListOf<RecordedSend>()
+        var failNext = false
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(
+                        sessionId = sessionId,
+                        projectId = "proj-1",
+                        title = "테스트 대화",
+                        status = "idle",
+                    ),
+                    messages = persistentListOf(),
+                ),
+            )
             override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> {
                 legacySendCalls += 1
                 return Result.success("ok")
             }
+            override suspend fun sendMessage(
+                sessionId: String,
+                text: String,
+                selection: ChatModelOption?,
+                attachments: List<ChatAttachmentDraft>,
+                quoteRefs: List<QuoteRef>,
+                excludeMemoryIds: List<String>,
+                clientMessageId: String?,
+            ): Result<String> {
+                recordedCalls.add(RecordedSend(sessionId, text, quoteRefs, excludeMemoryIds, clientMessageId))
+                return if (failNext) {
+                    Result.failure(IllegalStateException("recall send failed"))
+                } else {
+                    Result.success("running")
+                }
+            }
         }
-        val quoteFailure = plainRepo.sendMessage(
-            sessionId = "sess-1",
-            text = "hi",
-            selection = null,
-            attachments = emptyList(),
-            quoteRefs = listOf(QuoteRef("s", "i", 1L, shaA)),
-            excludeMemoryIds = emptyList(),
-            clientMessageId = null,
+        val src = sampleSource()
+        val mem = sampleMemory("mem-1")
+        val recallRepo = FakeRecallRepo(
+            sources = mutableMapOf(src.id to src),
+            memories = mutableListOf(mem),
+            plannedMemoryIds = mutableListOf(mem.memoryId),
         )
-        assertTrue(quoteFailure.exceptionOrNull() is UnsupportedOperationException)
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            hostRepository = hostRepo,
+            sessionExpiry = SessionExpiry(),
+            recallRepository = recallRepo,
+        )
+        vm.openSession("sess-1")
+        runCurrent()
 
-        val excludeFailure = plainRepo.sendMessage(
-            sessionId = "sess-1",
-            text = "hi",
-            selection = null,
-            attachments = emptyList(),
-            quoteRefs = emptyList(),
-            excludeMemoryIds = listOf("mem-1"),
-            clientMessageId = null,
-        )
-        assertTrue(excludeFailure.exceptionOrNull() is UnsupportedOperationException)
-        assertEquals(0, plainRepo.legacySendCalls)
+        vm.attachQuoteFromSource(src)
+        vm.editInput("quoted message")
+        vm.sendMessage()
+        runCurrent()
+
+        assertEquals(1, recordedCalls.size)
+        assertEquals(listOf(src.quoteRef), recordedCalls[0].quoteRefs)
+        assertTrue(recordedCalls[0].excludeMemoryIds.isEmpty())
+        assertTrue(!recordedCalls[0].clientMessageId.isNullOrBlank())
+        assertEquals(0, legacySendCalls)
+
+        vm.toggleExcludeMemoryForSend("mem-1")
+        vm.editInput("excluded message")
+        vm.sendMessage()
+        runCurrent()
+
+        assertEquals(2, recordedCalls.size)
+        assertEquals(listOf("mem-1"), recordedCalls[1].excludeMemoryIds)
+        assertTrue(!recordedCalls[1].clientMessageId.isNullOrBlank())
+        assertEquals(0, legacySendCalls)
+
+        failNext = true
+        vm.toggleExcludeMemoryForSend("mem-1")
+        vm.editInput("failing message")
+        vm.sendMessage()
+        runCurrent()
+
+        assertEquals(3, recordedCalls.size)
+        assertEquals("recall send failed", vm.state.value.errorMessage)
+        assertEquals(0, legacySendCalls)
+
+        vm.closeSession("sess-1")
+        runCurrent()
     }
 
     @Test

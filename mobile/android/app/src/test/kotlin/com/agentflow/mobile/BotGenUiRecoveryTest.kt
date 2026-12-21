@@ -143,12 +143,19 @@ class BotGenUiRecoveryTest {
         val streams = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = stream
         }
-        val chat = object : BotChatRepository {
+        val chat = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        BotLiveViewModel(ObserveBotLiveRunUseCase(streams), genUi, chat)
+        BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streams),
+            genUi = genUi,
+            botChat = chat,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
+        )
     }
 
     private val ambiguous =

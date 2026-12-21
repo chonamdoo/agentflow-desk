@@ -1079,6 +1079,7 @@ class MobileParityViewModelsAndWorkingCardTest {
             botChat = FakeBotChatRepo,
             botBrowser = FakeBotBrowserRepo,
             botOperations = ops,
+            deskRealtime = UnusedDeskRealtimeRepository,
         )
         liveVm.attach(botB)
         runCurrent()
@@ -1161,7 +1162,7 @@ class MobileParityViewModelsAndWorkingCardTest {
             Result.failure<GenUiSubmission>(UnsupportedOperationException())
     }
 
-    private object FakeBotChatRepo : BotChatRepository {
+    private object FakeBotChatRepo : TestBotChatRepository {
         override suspend fun loadMessages(botId: String, conversationId: String?) =
             Result.success(com.agentflow.mobile.core.model.BotChatThread())
         override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
@@ -1175,7 +1176,7 @@ class MobileParityViewModelsAndWorkingCardTest {
             Result.success(Unit)
     }
 
-    private open class FakeBotOpsRepo : BotOperationsRepository {
+    private open class FakeBotOpsRepo : TestBotOperationsRepository {
         override suspend fun loadBotDetail(botId: String) =
             Result.failure<BotDetailSummary>(UnsupportedOperationException())
         override suspend fun toggleBotPaused(botId: String, paused: Boolean) =
