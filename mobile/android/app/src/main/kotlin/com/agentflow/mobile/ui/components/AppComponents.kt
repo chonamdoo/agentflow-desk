@@ -60,6 +60,7 @@ fun ScreenList(
     bottomPadding: Dp = AgentFlowSpacing.s8u,
     applyImePadding: Boolean = true,
     state: LazyListState = rememberLazyListState(),
+    horizontalPadding: Dp = AgentFlowSpacing.s4u,
     content: LazyListScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -70,8 +71,8 @@ fun ScreenList(
             .background(tokens.bg)
             .let { if (applyImePadding) it.imePadding() else it },
         contentPadding = PaddingValues(
-            start = AgentFlowSpacing.s4u,
-            end = AgentFlowSpacing.s4u,
+            start = horizontalPadding,
+            end = horizontalPadding,
             top = AgentFlowSpacing.s1u,
             bottom = bottomPadding,
         ),

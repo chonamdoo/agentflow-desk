@@ -108,7 +108,7 @@ fun SchedulesScreen(
     var pendingDelete by remember { mutableStateOf<BotRoutineSummary?>(null) }
     var pendingRun by remember { mutableStateOf<BotRoutineSummary?>(null) }
 
-    ScreenList(modifier = modifier.testTag("schedules-screen")) {
+    ScreenList(modifier = modifier.testTag("schedules-screen"), horizontalPadding = AgentFlowSpacing.s2u) {
         item(key = "back", contentType = "header") {
             BackHeader(
                 onBack = onBack,
@@ -130,7 +130,7 @@ fun SchedulesScreen(
             val activeCount = state.routines.count { !it.paused }
             ScreenTitle(
                 text = "예약 스케줄",
-                subtitle = "활성 ${activeCount}건 · 전체 ${state.routines.size}건 · ${state.timezone}",
+                subtitle = "활성 ${activeCount}건 · 전체 ${state.routines.size}건",
             )
         }
         if (hostMode == HostMode.BOOT_HOLD) {
@@ -149,6 +149,11 @@ fun SchedulesScreen(
                     body = state.errorMessage,
                     tone = NoticeTone.WARN,
                 )
+            }
+        }
+        if (!state.isLoading && state.errorMessage == null) {
+            item(key = "calendar", contentType = "calendar") {
+                ScheduleCalendar(nowMs, state.timezone, state.upcoming)
             }
         }
         if (showControls && bots.isNotEmpty()) {
