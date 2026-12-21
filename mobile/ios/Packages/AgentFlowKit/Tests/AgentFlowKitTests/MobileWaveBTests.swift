@@ -188,6 +188,112 @@ final class MobileWaveBTests: XCTestCase {
     }
 
     @MainActor
+    func testResumeRecoveryOutcomeFailsClosedOnMissingNullFalseAndSessionMismatch() async throws {
+        let cases: [(String, Bool, String, Bool)] = [
+            ("{}", false, "sess-1", false),
+            (#"{"ok":null}"#, false, "sess-1", false),
+            (#"{"ok":false,"sessionId":"sess-1"}"#, false, "sess-1", false),
+            (#"{"ok":true}"#, true, "sess-1", false),
+            (#"{"ok":true,"alreadyQueued":true}"#, true, "sess-1", true),
+            (#"{"ok":true,"sessionId":"sess-other"}"#, true, "sess-other", false)
+        ]
+
+        for (raw, expectedOk, expectedSessionId, expectedQueued) in cases {
+            let dto = try JSONDecoder().decode(ResumeRecoveryResponseDTO.self, from: Data(raw.utf8))
+            let mapped = DtoMapper.mapResumeRecoveryOutcome(dto, fallbackSessionId: "sess-1")
+            XCTAssertEqual(mapped.ok, expectedOk, raw)
+            XCTAssertEqual(mapped.sessionId, expectedSessionId, raw)
+            XCTAssertEqual(mapped.alreadyQueued, expectedQueued, raw)
+        }
+
+        let sessionSummary = ResumableSessionSummary(id: "sess-1", title: "중단된 대화", status: "interrupted")
+        let reducer = BotsReducer()
+        let loaded = reducer.reduce(state: BotsState(), intent: .resumableSessionsLoaded([sessionSummary])).state
+        let resuming = reducer.reduce(state: loaded, intent: .resumeSessionRecovery(sessionId: "sess-1")).state
+        let failedOutcome = ResumeRecoveryOutcome(ok: false, sessionId: "sess-1", alreadyQueued: false, turnId: nil)
+        let reducedFailure = reducer.reduce(state: resuming, intent: .sessionRecoveryResumed(failedOutcome))
+        XCTAssertEqual(reducedFailure.state.resumableSessions.map(\.id), ["sess-1"])
+        XCTAssertFalse(reducedFailure.state.resumableBusySessionIds.contains("sess-1"))
+        XCTAssertNil(reducedFailure.state.resumableNotice)
+        XCTAssertNotNil(reducedFailure.state.resumableError)
+        XCTAssertTrue(reducedFailure.effects.isEmpty)
+
+        let (botRepo, _, _) = try await Self.makeRepos(scope: .standard)
+        for payload in ["{}", #"{"ok":null}"#, #"{"ok":false,"sessionId":"sess-1"}"#, #"{"ok":true,"sessionId":"sess-other"}"#] {
+            WaveBMockURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, Data(payload.utf8))
+            }
+            var dispatched: [BotsIntent] = []
+            await AppStores.handlePostResumeRecoveryEffect(
+                sessionId: "sess-1",
+                botRepo: botRepo,
+                notifyIfUnauthorized: { _ in },
+                dispatch: { dispatched.append($0) }
+            )
+            guard dispatched.count == 1,
+                  case .sessionRecoveryFailed(let failedId, _) = dispatched[0] else {
+                return XCTFail("Expected sessionRecoveryFailed for \(payload), got \(dispatched)")
+            }
+            XCTAssertEqual(failedId, "sess-1")
+        }
+
+        WaveBMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"ok":true,"alreadyQueued":true}"#.utf8))
+        }
+        var okDispatched: [BotsIntent] = []
+        await AppStores.handlePostResumeRecoveryEffect(
+            sessionId: "sess-1",
+            botRepo: botRepo,
+            notifyIfUnauthorized: { _ in },
+            dispatch: { okDispatched.append($0) }
+        )
+        XCTAssertEqual(
+            okDispatched,
+            [.sessionRecoveryResumed(ResumeRecoveryOutcome(ok: true, sessionId: "sess-1", alreadyQueued: true, turnId: nil))]
+        )
+
+        var readonlyDispatched: [BotsIntent] = []
+        WaveBMockURLProtocol.configure { _ in throw URLError(.badURL) }
+        await AppStores.handlePostResumeRecoveryEffect(
+            sessionId: "sess-1",
+            scope: .readonly,
+            botRepo: botRepo,
+            notifyIfUnauthorized: { _ in },
+            dispatch: { readonlyDispatched.append($0) }
+        )
+        XCTAssertTrue(WaveBMockURLProtocol.requests().isEmpty)
+        guard readonlyDispatched.count == 1,
+              case .sessionRecoveryFailed(let roSessionId, _) = readonlyDispatched[0] else {
+            return XCTFail("Expected sessionRecoveryFailed for readonly scope, got \(readonlyDispatched)")
+        }
+        XCTAssertEqual(roSessionId, "sess-1")
+
+        var recoveryChecks = 0
+        var midFlightDispatched: [BotsIntent] = []
+        WaveBMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"ok":true,"sessionId":"sess-1"}"#.utf8))
+        }
+        await AppStores.handlePostResumeRecoveryEffect(
+            sessionId: "sess-1",
+            scope: .standard,
+            botRepo: botRepo,
+            isCurrent: {
+                recoveryChecks += 1
+                return recoveryChecks == 1
+            },
+            notifyIfUnauthorized: { _ in },
+            dispatch: { midFlightDispatched.append($0) }
+        )
+        XCTAssertTrue(midFlightDispatched.isEmpty)
+    }
+
+    @MainActor
     func testO2AndO3ViewsConstructCleanly() {
         let banner = ResumableSessionsBanner(
             sessions: [ResumableSessionSummary(id: "sess-1", title: "중단된 대화", status: "interrupted")],

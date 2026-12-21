@@ -1147,6 +1147,39 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         return DtoMapper.mapBotChatThread(response, fallbackBotId: botId)
     }
 
+    public func stopBotConversation(
+        botId: String,
+        conversationId: String
+    ) async throws {
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_forbidden",
+                message: "읽기 전용 기기에서는 대화 답변을 멈출 수 없습니다."
+            )
+        }
+        guard !botId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !conversationId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DomainError.invalidInput("Invalid bot conversation identifier.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedConversation = try encodedSegment(conversationId, field: "conversationId")
+        let response: BotConversationStopResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/conversations/\(encodedConversation)/stop",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        guard response.ok,
+              response.botId.utf8.elementsEqual(botId.utf8),
+              response.conversationId.utf8.elementsEqual(conversationId.utf8) else {
+            throw DomainError.serverRefused(
+                code: "invalid_stop_response",
+                message: "중단 요청 응답을 확인하지 못했습니다."
+            )
+        }
+    }
+
     public func fetchRunDiff(runId: String) async throws -> [DiffFile] {
         let (profile, token) = try await activeContext()
         let encodedRun = try encodedSegment(runId, field: "runId")

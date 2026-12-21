@@ -31,6 +31,10 @@ public enum BotMessageMergePolicy {
         isFinal(event.phase) || (event.phase == .pending && event.isFinal == true)
     }
 
+    public static func isTerminalMessage(_ message: BotChatMessage) -> Bool {
+        isFinal(message.phase) || (message.phase == .pending && message.isFinal == true)
+    }
+
     public static func resolveTarget(
         activeBotId: String?,
         activeConversationId: String?,

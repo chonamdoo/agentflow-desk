@@ -346,6 +346,10 @@ public struct BotsState: Sendable, Equatable {
     public var chatLoadGenerationByBotId: [String: Int]
     public var fetchingChatBotIds: Set<String> = []
     public var chatMessagesErrorByBotId: [String: String]
+    public var botStopGeneration: Int = 0
+    public var nextBotStopRequestId: Int = 0
+    public var conversationStops: [BotStopKey: BotStopRecord] = [:]
+    public var liveStopTargets: [String: BotStopTarget] = [:]
     public var handoffDraftsByBotId: [String: String]
     public var draftsByBotId: [String: ComposerDraftSnapshot]
     public var pendingSubmissionsByBotId: [String: PendingComposerSubmission]
@@ -565,6 +569,11 @@ public enum BotsIntent: Sendable, Equatable {
     case loadBotMessages(botId: String, conversationId: String? = nil)
     case botMessagesLoaded(botId: String, requestedConversationId: String? = nil, generation: Int? = nil, thread: BotChatThread)
     case botMessagesFailed(botId: String, requestedConversationId: String? = nil, generation: Int? = nil, message: String, isNotFound: Bool = false)
+    case observeBotStopTarget(BotStopTarget)
+    case stopBotConversation(BotStopTarget)
+    case botConversationStopAccepted(key: BotStopKey, requestId: Int)
+    case botConversationStopFailed(key: BotStopKey, requestId: Int, message: String)
+    case botConversationTerminal(BotChatMessageEvent)
     case deleteBot(botId: String)
     case botDeleted(botId: String)
     case botDeleteFailed(botId: String, message: String)
@@ -633,6 +642,7 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchBotIntegrations(botId: String)
     case fetchBotAutomations(botId: String)
     case fetchBotMessages(botId: String, conversationId: String? = nil, generation: Int = 0)
+    case postBotConversationStop(key: BotStopKey, requestId: Int)
     case deleteBot(botId: String)
     case createRoom(
         name: String,
@@ -1142,6 +1152,12 @@ public struct BotsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.postResumeRecovery(sessionId: sessionId)])
 
         case .sessionRecoveryResumed(let outcome):
+            guard outcome.ok else {
+                next.resumableBusySessionIds.remove(outcome.sessionId)
+                next.resumableNotice = nil
+                next.resumableError = "세션 재개 요청을 확인하지 못했습니다."
+                return ReduceResult(state: next)
+            }
             next.resumableBusySessionIds.remove(outcome.sessionId)
             next.resumableSessions.removeAll { $0.id == outcome.sessionId }
             next.resumableError = nil
@@ -1160,44 +1176,86 @@ public struct BotsReducer: MviReducer {
             next.resumableError = nil
             return ReduceResult(state: next)
 
+        case .loadMcpPreview,
+             .mcpPreviewLoaded,
+             .mcpPreviewFailed,
+             .loadBotIntegrations,
+             .botIntegrationsLoaded,
+             .botIntegrationsFailed,
+             .loadBotAutomations,
+             .botAutomationsLoaded,
+             .botAutomationsFailed,
+             .selectBotConversation,
+             .loadBotMessages,
+             .botMessagesLoaded,
+             .botMessagesFailed,
+             .observeBotStopTarget,
+             .stopBotConversation,
+             .botConversationStopAccepted,
+             .botConversationStopFailed,
+             .botConversationTerminal,
+             .deleteBot,
+             .botDeleted,
+             .botDeleteFailed,
+             .clearDeletedBotNotice,
+             .createRoom,
+             .roomCreated,
+             .roomUpserted,
+             .roomCreationFailed,
+             .clearRoomCreationNotice:
+            let effects = Self.reduceBotSecondaryIntent(&next, intent: intent)
+            return ReduceResult(state: next, effects: effects)
+
+        case .resetForConnectionChange:
+            var reset = BotsState()
+            reset.botStopGeneration = next.botStopGeneration &+ 1
+            return ReduceResult(state: reset)
+        }
+    }
+
+    private static func reduceBotSecondaryIntent(
+        _ next: inout BotsState,
+        intent: BotsIntent
+    ) -> [BotsEffect] {
+        switch intent {
         case .loadMcpPreview(let projectId, let botId):
             next.mcpPreviewError = nil
-            return ReduceResult(state: next, effects: [.fetchMcpPreview(projectId: projectId, botId: botId)])
+            return [.fetchMcpPreview(projectId: projectId, botId: botId)]
 
         case .mcpPreviewLoaded(let botId, let servers):
             next.mcpPreviewByBotId[botId] = servers
             next.mcpPreviewError = nil
-            return ReduceResult(state: next)
+            return []
 
         case .mcpPreviewFailed(let message):
             next.mcpPreviewError = message
-            return ReduceResult(state: next)
+            return []
 
         case .loadBotIntegrations(let botId):
             next.botIntegrationsError = nil
-            return ReduceResult(state: next, effects: [.fetchBotIntegrations(botId: botId)])
+            return [.fetchBotIntegrations(botId: botId)]
 
         case .botIntegrationsLoaded(let botId, let items):
             next.botIntegrationsByBotId[botId] = items
             next.botIntegrationsError = nil
-            return ReduceResult(state: next)
+            return []
 
         case .botIntegrationsFailed(let message):
             next.botIntegrationsError = message
-            return ReduceResult(state: next)
+            return []
 
         case .loadBotAutomations(let botId):
             next.automationsError = nil
-            return ReduceResult(state: next, effects: [.fetchBotAutomations(botId: botId)])
+            return [.fetchBotAutomations(botId: botId)]
 
         case .botAutomationsLoaded(let botId, let items):
             next.automationsByBotId[botId] = items
             next.automationsError = nil
-            return ReduceResult(state: next)
+            return []
 
         case .botAutomationsFailed(let message):
             next.automationsError = message
-            return ReduceResult(state: next)
+            return []
 
         case .selectBotConversation(let botId, let conversationId):
             let normalized = BotMessageMergePolicy.normalizedId(conversationId)
@@ -1208,8 +1266,14 @@ public struct BotsReducer: MviReducer {
                 next.chatConversationIdByBotId[botId] = normalized
                 next.chatMessagesByBotId[botId] = []
                 next.chatMessagesErrorByBotId[botId] = nil
+                if let live = next.liveStopTargets[botId] {
+                    let matchesNext = normalized.map { Self.matchesIdentifier(live.conversationId, $0) } ?? false
+                    if !matchesNext {
+                        next.liveStopTargets[botId] = nil
+                    }
+                }
             }
-            return ReduceResult(state: next)
+            return []
 
         case .loadBotMessages(let botId, let conversationId):
             let explicitConv = BotMessageMergePolicy.normalizedId(conversationId)
@@ -1227,14 +1291,11 @@ public struct BotsReducer: MviReducer {
                 next.detailError = nil
                 next.detailErrorBotId = nil
             }
-            return ReduceResult(
-                state: next,
-                effects: [.fetchBotMessages(botId: botId, conversationId: targetConv, generation: generation)]
-            )
+            return [.fetchBotMessages(botId: botId, conversationId: targetConv, generation: generation)]
 
         case .botMessagesLoaded(let botId, let requestedConversationId, let generation, let thread):
             if let generation, generation != next.chatLoadGenerationByBotId[botId] {
-                return ReduceResult(state: next)
+                return []
             }
             next.fetchingChatBotIds.remove(botId)
             let activeBotId = next.selectedBotId ?? botId
@@ -1246,7 +1307,7 @@ public struct BotsReducer: MviReducer {
                 response: thread,
                 existingMessages: next.chatMessagesByBotId[botId] ?? []
             ) else {
-                return ReduceResult(state: next)
+                return []
             }
             next.chatMessagesErrorByBotId[botId] = nil
             if next.detailErrorBotId == botId {
@@ -1255,20 +1316,21 @@ public struct BotsReducer: MviReducer {
             }
             next.chatConversationIdByBotId[botId] = merged.conversationId
             next.chatMessagesByBotId[botId] = merged.messages
-            return ReduceResult(state: next)
+            Self.clearTerminalStops(in: &next, botId: botId, messages: merged.messages)
+            return []
 
         case .botMessagesFailed(let botId, let requestedConversationId, let generation, let message, let isNotFound):
             if let generation, generation != next.chatLoadGenerationByBotId[botId] {
-                return ReduceResult(state: next)
+                return []
             }
             next.fetchingChatBotIds.remove(botId)
             if let selectedBotId = next.selectedBotId, selectedBotId != botId {
-                return ReduceResult(state: next)
+                return []
             }
             let activeConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[botId])
             let reqConv = BotMessageMergePolicy.normalizedId(requestedConversationId)
             if reqConv != nil && activeConv != nil && reqConv != activeConv {
-                return ReduceResult(state: next)
+                return []
             }
             next.chatMessagesErrorByBotId[botId] = message
             if isNotFound {
@@ -1283,15 +1345,30 @@ public struct BotsReducer: MviReducer {
                 next.detailError = message
                 next.detailErrorBotId = botId
             }
-            return ReduceResult(state: next)
+            return []
+
+        case .observeBotStopTarget(let target):
+            return Self.reduceObserveBotStopTarget(&next, target: target)
+
+        case .stopBotConversation(let target):
+            return Self.reduceStopBotConversation(&next, target: target)
+
+        case .botConversationStopAccepted(let key, let requestId):
+            return Self.reduceBotConversationStopAccepted(&next, key: key, requestId: requestId)
+
+        case .botConversationStopFailed(let key, let requestId, let message):
+            return Self.reduceBotConversationStopFailed(&next, key: key, requestId: requestId, message: message)
+
+        case .botConversationTerminal(let event):
+            return Self.reduceBotConversationTerminal(&next, event: event)
 
         case .deleteBot(let botId):
             guard !next.deletingBotIds.contains(botId) else {
-                return ReduceResult(state: next)
+                return []
             }
             next.deletingBotIds.insert(botId)
             next.botDeleteError = nil
-            return ReduceResult(state: next, effects: [.deleteBot(botId: botId)])
+            return [.deleteBot(botId: botId)]
 
         case .botDeleted(let botId):
             next.deletingBotIds.remove(botId)
@@ -1314,6 +1391,10 @@ public struct BotsReducer: MviReducer {
             next.chatMessagesErrorByBotId[botId] = nil
             next.draftsByBotId[botId] = nil
             next.pendingSubmissionsByBotId[botId] = nil
+            next.liveStopTargets[botId] = nil
+            next.conversationStops = next.conversationStops.filter {
+                !Self.matchesIdentifier($0.key.target.botId, botId)
+            }
             if next.detailErrorBotId == botId {
                 next.detailError = nil
                 next.detailErrorBotId = nil
@@ -1325,38 +1406,35 @@ public struct BotsReducer: MviReducer {
                 next.diffFiles = []
             }
             next.lastDeletedBotId = botId
-            return ReduceResult(state: next)
+            return []
 
         case .botDeleteFailed(let botId, let message):
             next.deletingBotIds.remove(botId)
             next.botDeleteError = message
-            return ReduceResult(state: next)
+            return []
 
         case .clearDeletedBotNotice:
             next.lastDeletedBotId = nil
             next.botDeleteError = nil
-            return ReduceResult(state: next)
+            return []
 
         case .createRoom(let name, let mode, let botIds, let maxHops, let coordinatorBotId, let starterPrompt):
             guard !next.isCreatingRoom else {
-                return ReduceResult(state: next)
+                return []
             }
             next.isCreatingRoom = true
             next.roomActionError = nil
             next.lastCreatedRoom = nil
-            return ReduceResult(
-                state: next,
-                effects: [
-                    .createRoom(
-                        name: name,
-                        mode: mode,
-                        botIds: botIds,
-                        maxHops: maxHops,
-                        coordinatorBotId: coordinatorBotId,
-                        starterPrompt: starterPrompt
-                    )
-                ]
-            )
+            return [
+                .createRoom(
+                    name: name,
+                    mode: mode,
+                    botIds: botIds,
+                    maxHops: maxHops,
+                    coordinatorBotId: coordinatorBotId,
+                    starterPrompt: starterPrompt
+                )
+            ]
 
         case .roomCreated(let room):
             next.isCreatingRoom = false
@@ -1367,7 +1445,7 @@ public struct BotsReducer: MviReducer {
                 next.rooms.insert(room, at: 0)
             }
             next.lastCreatedRoom = room
-            return ReduceResult(state: next)
+            return []
 
         case .roomUpserted(let room):
             if let idx = next.rooms.firstIndex(where: { $0.id == room.id }) {
@@ -1375,20 +1453,209 @@ public struct BotsReducer: MviReducer {
             } else {
                 next.rooms.insert(room, at: 0)
             }
-            return ReduceResult(state: next)
+            return []
 
         case .roomCreationFailed(let message):
             next.isCreatingRoom = false
             next.roomActionError = message
-            return ReduceResult(state: next)
+            return []
 
         case .clearRoomCreationNotice:
             next.lastCreatedRoom = nil
             next.roomActionError = nil
-            return ReduceResult(state: next)
+            return []
 
-        case .resetForConnectionChange:
-            return ReduceResult(state: BotsState())
+        default:
+            return []
+        }
+    }
+
+    private static func matchesIdentifier(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    private static func normalizedStopTarget(_ target: BotStopTarget) -> BotStopTarget? {
+        guard let botId = BotMessageMergePolicy.normalizedId(target.botId),
+              let conversationId = BotMessageMergePolicy.normalizedId(target.conversationId),
+              let messageId = BotMessageMergePolicy.normalizedId(target.messageId) else {
+            return nil
+        }
+        return BotStopTarget(botId: botId, conversationId: conversationId, messageId: messageId)
+    }
+
+    private static func reduceObserveBotStopTarget(
+        _ next: inout BotsState,
+        target: BotStopTarget
+    ) -> [BotsEffect] {
+        guard let normalizedTarget = normalizedStopTarget(target) else {
+            return []
+        }
+        if let activeConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[normalizedTarget.botId]),
+           !matchesIdentifier(activeConv, normalizedTarget.conversationId) {
+            return []
+        }
+        if let existing = next.chatMessagesByBotId[normalizedTarget.botId]?.first(where: {
+            matchesIdentifier($0.conversationId, normalizedTarget.conversationId)
+                && matchesIdentifier($0.messageId, normalizedTarget.messageId)
+        }),
+           BotMessageMergePolicy.isTerminalMessage(existing) {
+            clearStopRecord(
+                in: &next,
+                botId: normalizedTarget.botId,
+                conversationId: normalizedTarget.conversationId,
+                messageId: normalizedTarget.messageId
+            )
+            return []
+        }
+        next.liveStopTargets[normalizedTarget.botId] = normalizedTarget
+        return []
+    }
+
+    private static func reduceStopBotConversation(
+        _ next: inout BotsState,
+        target: BotStopTarget
+    ) -> [BotsEffect] {
+        guard let normalizedTarget = normalizedStopTarget(target) else {
+            return []
+        }
+        if let activeConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[normalizedTarget.botId]),
+           !matchesIdentifier(activeConv, normalizedTarget.conversationId) {
+            return []
+        }
+        let existingMessage = (next.chatMessagesByBotId[normalizedTarget.botId] ?? []).first {
+            matchesIdentifier($0.conversationId, normalizedTarget.conversationId)
+                && matchesIdentifier($0.messageId, normalizedTarget.messageId)
+        }
+        if let existingMessage, BotMessageMergePolicy.isTerminalMessage(existingMessage) {
+            clearStopRecord(
+                in: &next,
+                botId: normalizedTarget.botId,
+                conversationId: normalizedTarget.conversationId,
+                messageId: normalizedTarget.messageId
+            )
+            return []
+        }
+        let matchesLiveTarget = next.liveStopTargets[normalizedTarget.botId].map {
+            matchesIdentifier($0.botId, normalizedTarget.botId)
+                && matchesIdentifier($0.conversationId, normalizedTarget.conversationId)
+                && matchesIdentifier($0.messageId, normalizedTarget.messageId)
+        } ?? false
+        let hasActiveMessage = existingMessage.map {
+            $0.role == .assistant && $0.phase.isInProgress && !BotMessageMergePolicy.isTerminalMessage($0)
+        } ?? false
+        guard matchesLiveTarget || hasActiveMessage else {
+            return []
+        }
+        let key = BotStopKey(generation: next.botStopGeneration, target: normalizedTarget)
+        if let existing = next.conversationStops[key], existing.phase.isInProgress {
+            return []
+        }
+        next.nextBotStopRequestId &+= 1
+        let requestId = next.nextBotStopRequestId
+        next.conversationStops[key] = BotStopRecord(requestId: requestId, phase: .inFlight)
+        return [.postBotConversationStop(key: key, requestId: requestId)]
+    }
+
+    private static func reduceBotConversationStopAccepted(
+        _ next: inout BotsState,
+        key: BotStopKey,
+        requestId: Int
+    ) -> [BotsEffect] {
+        guard key.generation == next.botStopGeneration,
+              let existing = next.conversationStops[key],
+              existing.requestId == requestId else {
+            return []
+        }
+        next.conversationStops[key] = BotStopRecord(requestId: requestId, phase: .requested)
+        let matchesSelectedBot = next.selectedBotId.map {
+            matchesIdentifier($0, key.target.botId)
+        } ?? true
+        let matchesActiveConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[key.target.botId]).map {
+            matchesIdentifier($0, key.target.conversationId)
+        } ?? false
+        guard matchesSelectedBot && matchesActiveConv else {
+            return []
+        }
+        let generation = (next.chatLoadGenerationByBotId[key.target.botId] ?? 0) + 1
+        next.chatLoadGenerationByBotId[key.target.botId] = generation
+        next.fetchingChatBotIds.insert(key.target.botId)
+        return [
+            .fetchBotMessages(
+                botId: key.target.botId,
+                conversationId: key.target.conversationId,
+                generation: generation
+            )
+        ]
+    }
+
+    private static func reduceBotConversationStopFailed(
+        _ next: inout BotsState,
+        key: BotStopKey,
+        requestId: Int,
+        message: String
+    ) -> [BotsEffect] {
+        guard key.generation == next.botStopGeneration,
+              let existing = next.conversationStops[key],
+              existing.requestId == requestId else {
+            return []
+        }
+        next.conversationStops[key] = BotStopRecord(requestId: requestId, phase: .unconfirmed(message))
+        return []
+    }
+
+    private static func reduceBotConversationTerminal(
+        _ next: inout BotsState,
+        event: BotChatMessageEvent
+    ) -> [BotsEffect] {
+        guard BotMessageMergePolicy.isTerminalEvent(event),
+              let botId = BotMessageMergePolicy.normalizedId(event.botId),
+              let conversationId = BotMessageMergePolicy.normalizedId(event.conversationId),
+              let messageId = BotMessageMergePolicy.normalizedId(event.messageId) else {
+            return []
+        }
+        clearStopRecord(
+            in: &next,
+            botId: botId,
+            conversationId: conversationId,
+            messageId: messageId
+        )
+        return []
+    }
+
+    private static func clearStopRecord(
+        in state: inout BotsState,
+        botId: String,
+        conversationId: String,
+        messageId: String
+    ) {
+        state.conversationStops = state.conversationStops.filter { entry in
+            !(matchesIdentifier(entry.key.target.botId, botId)
+                && matchesIdentifier(entry.key.target.conversationId, conversationId)
+                && matchesIdentifier(entry.key.target.messageId, messageId))
+        }
+        if let live = state.liveStopTargets[botId],
+           matchesIdentifier(live.conversationId, conversationId),
+           matchesIdentifier(live.messageId, messageId) {
+            state.liveStopTargets[botId] = nil
+        }
+    }
+
+    private static func clearTerminalStops(
+        in state: inout BotsState,
+        botId: String,
+        messages: [BotChatMessage]
+    ) {
+        for message in messages where BotMessageMergePolicy.isTerminalMessage(message) {
+            guard let messageId = BotMessageMergePolicy.normalizedId(message.messageId),
+                  let conversationId = BotMessageMergePolicy.normalizedId(message.conversationId) else {
+                continue
+            }
+            clearStopRecord(
+                in: &state,
+                botId: botId,
+                conversationId: conversationId,
+                messageId: messageId
+            )
         }
     }
 

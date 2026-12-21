@@ -160,6 +160,7 @@ public protocol BotRepository: Sendable {
     func fetchBotIntegrations(botId: String) async throws -> [BotIntegrationItem]
     func fetchBotAutomations(botId: String, limit: Int?) async throws -> [BotAutomationSummary]
     func fetchBotMessages(botId: String, conversationId: String?) async throws -> BotChatThread
+    func stopBotConversation(botId: String, conversationId: String) async throws
     func deleteBot(botId: String) async throws
     func fetchRoomDetail(roomId: String) async throws -> RoomSummary
     func fetchRoomMessagesPage(roomId: String, beforeSeq: String?, limit: Int) async throws -> RoomMessagesPage?
@@ -279,6 +280,16 @@ public extension BotRepository {
             model: model,
             attachments: attachments,
             deepDrill: deepDrill
+        )
+    }
+
+    func stopBotConversation(
+        botId: String,
+        conversationId: String
+    ) async throws {
+        throw DomainError.serverRefused(
+            code: "conversation_stop_unavailable",
+            message: "이 대화의 답변을 멈출 수 없습니다."
         )
     }
 

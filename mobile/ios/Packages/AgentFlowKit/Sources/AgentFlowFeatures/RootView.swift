@@ -377,7 +377,11 @@ public struct RootView: View {
         }
         .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
             stores.resetRoomConnection()
+            stores.resetBotConnection()
             stores.syncConnectionBoundary()
+            if stores.connection.state.activeProfile != nil {
+                stores.bots.send(.load)
+            }
         }
         .onChange(of: stores.connection.state.activeProfile) { old, new in
             stores.syncConnectionBoundary()
@@ -706,6 +710,17 @@ public struct RootView: View {
                 },
                 onToggleBotState: { nextActive in
                     stores.bots.send(.toggleBotState(botId: botId, active: nextActive))
+                },
+                conversationStops: stores.bots.state.conversationStops,
+                botStopGeneration: stores.bots.state.botStopGeneration,
+                onObserveBotStopTarget: { target in
+                    stores.bots.send(.observeBotStopTarget(target))
+                },
+                onStopConversation: { target in
+                    stores.bots.send(.stopBotConversation(target))
+                },
+                onBotConversationTerminal: { event in
+                    stores.bots.send(.botConversationTerminal(event))
                 },
                 onDeleteBot: {
                     stores.bots.send(.deleteBot(botId: botId))
