@@ -1497,6 +1497,21 @@ internal fun RoomWorkspaceFooter(
     }
 }
 
+internal fun resolveRoomMentionCandidates(
+    participants: List<RoomParticipantInfo>,
+    mentionQuery: String?,
+): List<RoomParticipantInfo> {
+    if (mentionQuery == null) return emptyList()
+    val query = mentionQuery.trim().lowercase()
+    if (query.isEmpty()) return participants
+    return participants.filter {
+        it.displayName.lowercase().contains(query) ||
+            it.displayName.filterNot(Char::isWhitespace).lowercase().contains(query) ||
+            it.handle.lowercase().contains(query) ||
+            it.botId.lowercase().contains(query)
+    }
+}
+
 @Composable
 private fun RoomComposerBar(
     roomKey: String,
@@ -1532,20 +1547,7 @@ private fun RoomComposerBar(
     )
     val mentionQuery = remember(input) { RoomThreadReducer.extractAtMentionQuery(input) }
     val mentionCandidates = remember(participants, mentionQuery) {
-        if (mentionQuery == null) {
-            participants
-        } else {
-            val q = mentionQuery.trim().lowercase()
-            if (q.isEmpty()) {
-                participants
-            } else {
-                participants.filter {
-                    it.displayName.lowercase().contains(q) ||
-                        it.handle.lowercase().contains(q) ||
-                        it.botId.lowercase().contains(q)
-                }
-            }
-        }
+        resolveRoomMentionCandidates(participants, mentionQuery)
     }
     Column(modifier = Modifier.fillMaxWidth()) {
         if (isRunning) {
@@ -1582,7 +1584,7 @@ private fun RoomComposerBar(
             mentionCandidates.forEach { candidate ->
                 FilterPill(
                     label = "@${candidate.displayName}",
-                    selected = mentionQuery != null,
+                    selected = true,
                     onClick = { onInsertMention(candidate.handle) },
                 )
             }

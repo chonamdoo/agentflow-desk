@@ -676,10 +676,14 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     };
 
     renderWithClient(<HomePage />, client, { withRouter: true });
-    await screen.findByTestId("home-d-guide");
+    await screen.findByTestId("home-starter-writing");
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
+    const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/pm" } });
     const targetSelect = await screen.findByTestId("home-project-target-select");
     fireEvent.change(targetSelect, { target: { value: "p-notes" } });
+    expect(box.value).toBe("");
 
     await screen.findByTestId("home-materials-select-mat-event-plan");
     fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
@@ -916,10 +920,14 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     };
 
     renderWithClient(<HomePage />, client, { withRouter: true });
-    await screen.findByTestId("home-d-guide");
+    await screen.findByTestId("home-starter-writing");
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
+    const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/pm" } });
     const targetSelect = await screen.findByTestId("home-project-target-select");
     fireEvent.change(targetSelect, { target: { value: "p-notes" } });
+    expect(box.value).toBe("");
     await screen.findByTestId("home-materials-select-mat-event-plan");
     fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
 
@@ -1027,20 +1035,28 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     };
 
     renderWithClient(<HomePage />, client, { withRouter: true });
-    await screen.findByTestId("home-d-guide");
+    await screen.findByTestId("home-starter-writing");
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
+    const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/pm" } });
     const targetSelect = await screen.findByTestId("home-project-target-select");
     fireEvent.change(targetSelect, { target: { value: projectA.id } });
+    expect(box.value).toBe("");
     await screen.findByTestId("home-materials-select-mat-event-plan");
     fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
 
     fireEvent.change(targetSelect, { target: { value: "" } });
+    expect(screen.getByTestId("home-project-target-picker").getAttribute("data-selected")).toBe(
+      "false",
+    );
     fireEvent.click(screen.getByRole("button", { name: "전송" }));
     const untargetedBlocked = await screen.findByTestId("home-material-send-blocked");
     expect(untargetedBlocked.getAttribute("data-error-code")).toBe("route_unsupported");
     expect(sendRole).not.toHaveBeenCalled();
 
     fireEvent.change(targetSelect, { target: { value: projectA.id } });
+    expect(box.value).toContain("가을 행사 기획안");
     fireEvent.click(screen.getByRole("button", { name: "전송" }));
     const confirmBtn = await screen.findByTestId(`home-project-candidate-${projectA.id}`);
     fireEvent.click(confirmBtn);
@@ -1057,6 +1073,9 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       expect(confirmHomeProjectRequest).toHaveBeenCalledTimes(1);
     });
     expect(confirmHomeProjectRequest.mock.calls[0]?.[1]).not.toHaveProperty("materialRef");
+
+    fireEvent.click(screen.getByTestId("home-project-target-clear"));
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
   });
 
   it("issues a fresh clientMessageId on room send after unlinking materialRef following a retryable failure", async () => {
@@ -1260,8 +1279,15 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     };
 
     renderWithClient(<HomePage />, client, { withRouter: true });
+    const textarea = (await screen.findByRole("combobox", {
+      name: "메시지",
+    })) as HTMLTextAreaElement;
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+
+    fireEvent.change(textarea, { target: { value: "/pm" } });
     const targetSelect = await screen.findByTestId("home-project-target-select");
     fireEvent.change(targetSelect, { target: { value: "p-notes" } });
+    expect(textarea.value).toBe("");
     expect(getDraft(useComposerStore.getState(), orchSession.id).recipient?.id).toBe("p-notes");
 
     await screen.findByTestId("home-materials-select-mat-event-plan");
@@ -1270,11 +1296,6 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       "가을 행사 기획안",
     );
 
-    const textarea = await waitFor(() => {
-      const el = document.querySelector("textarea");
-      if (!el) throw new Error("expected Home existing orchestrator composer textarea");
-      return el;
-    });
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => {
       expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1);

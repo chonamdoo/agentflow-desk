@@ -438,11 +438,16 @@ impl ThreadPane {
                 .focus(move |style| style.border_color(rgb(palette.ring)))
         });
         match action {
-            Action::Start => button.child(icon_svg(
-                IconName::Mic,
-                component_size::ICON_LG,
-                rgb(palette.fg).into(),
-            )),
+            Action::Start => button
+                .border_1()
+                .border_color(Hsla::transparent_black())
+                .hover(move |style| style.bg(rgb(palette.s2)))
+                .focus(move |style| style.border_color(rgb(palette.ring)))
+                .child(icon_svg(
+                    IconName::Mic,
+                    component_size::ICON_LG,
+                    rgb(palette.fg).into(),
+                )),
             Action::Cancel => button.child(icon_svg(IconName::Close, voice::ICON, fg)),
             Action::Draft => button.child(
                 div()

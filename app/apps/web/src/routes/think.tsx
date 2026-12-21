@@ -1,12 +1,12 @@
 import { type EverydayLens, isEverydaySession, type SessionMode } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ArrowUp, Lightbulb, Sparkles } from "lucide-react";
+import { Lightbulb, Sparkles } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
+import { ComposerSubmitButton } from "@/components/composer/composer-frame";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
-import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { EVERYDAY_LENS_OPTIONS, EVERYDAY_MODE_OPTIONS, everydayLensLabel } from "@/lib/everyday";
 import { useI18n } from "@/lib/i18n";
@@ -172,15 +172,12 @@ export function ThinkPage() {
               <span className="text-2xs text-[var(--fg3,var(--muted-foreground))]">
                 {t("think.workspaceNote")}
               </span>
-              <Button
-                size="sm"
+              <ComposerSubmitButton
                 onClick={submit}
                 disabled={!prompt.trim() || start.isPending}
                 data-testid="everyday-start-button"
-                className="gap-1.5 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-              >
-                {t("think.start")} <ArrowUp className="size-3.5" />
-              </Button>
+                aria-label={t("think.start")}
+              />
             </div>
           </div>
 

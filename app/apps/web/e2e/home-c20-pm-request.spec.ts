@@ -128,14 +128,17 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
 
     await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("orchestrator-readonly-badge")).toBeVisible();
+    await expect(page.getByTestId("home-starter-writing")).toBeVisible();
 
     const sameQuestion = "C20 동일 질문 상태 브리핑 확인";
+    const box = page.locator("textarea").first();
+    await expect(box).toBeVisible();
+    await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
+    await box.fill("/pm");
     const select = page.getByTestId("home-project-target-select");
     await expect(select).toBeVisible();
     await select.selectOption(projectA.id);
-
-    const box = page.locator("textarea").first();
-    await expect(box).toBeVisible();
+    await expect(box).toHaveValue("");
     await box.fill(sameQuestion);
 
     const [resA] = await Promise.all([
@@ -349,11 +352,15 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
       await roPage.goto(`http://${readonlySession.boundHost}/`, {
         waitUntil: "domcontentloaded",
       });
+      await expect(roPage.getByTestId("home-starter-writing")).toBeVisible();
+      const roBox = roPage.locator("textarea").first();
+      await expect(roBox).toBeVisible();
+      await expect(roPage.getByTestId("home-project-target-picker")).toHaveCount(0);
+      await roBox.fill("/pm");
       const roSelect = roPage.getByTestId("home-project-target-select");
       await expect(roSelect).toBeVisible();
       await roSelect.selectOption(projectA.id);
-      const roBox = roPage.locator("textarea").first();
-      await expect(roBox).toBeVisible();
+      await expect(roBox).toHaveValue("");
       await roBox.fill("읽기 전용 UI 요청");
       const [roUiRes] = await Promise.all([
         roPage.waitForResponse((res) =>
@@ -400,6 +407,7 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
     await page.goto(`${new URL(server.launchUrl).origin}/`, { waitUntil: "domcontentloaded" });
     const homeSelect = page.getByTestId("home-project-target-select");
     await expect(homeSelect).toBeVisible();
+    await expect(homeSelect).toHaveValue(projectB.id);
     await homeSelect.selectOption(projectA.id);
     const homeBox = page.locator("textarea").first();
     await expect(homeBox).toBeVisible();

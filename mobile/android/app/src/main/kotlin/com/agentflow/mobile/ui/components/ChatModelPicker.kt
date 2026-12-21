@@ -154,6 +154,7 @@ internal fun ChatModelPicker(
     onLoad: suspend (String) -> Result<List<ChatModelOption>>,
     onSelect: (ChatModelOption?) -> Unit,
     modifier: Modifier = Modifier,
+    showEffortChip: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     var open by remember(threadId) { mutableStateOf(false) }
@@ -163,7 +164,25 @@ internal fun ChatModelPicker(
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
 
     BoxWithConstraints(modifier) {
-        val showEffort = maxWidth >= AgentFlowComponentSize.controlMd * 3 + AgentFlowSpacing.s3u
+        val showEffort = showEffortChip && maxWidth >= AgentFlowComponentSize.controlMd * 3 + AgentFlowSpacing.s3u
+        val displayLabel = if (!showEffortChip && selected != null && maxWidth < 180.dp) {
+            val effortSuffix = selected.effort?.takeIf { it.isNotBlank() }?.let { " · ${formatEffortLabelKo(it)}" }
+            val withoutEffort = if (effortSuffix != null) labelText.removeSuffix(effortSuffix).ifBlank { labelText } else labelText
+            val providerPrefix = "${formatProviderDisplayName(selected.provider, selected.providerLabel)} "
+            if (withoutEffort.startsWith(providerPrefix, ignoreCase = true)) {
+                val remainder = withoutEffort.substring(providerPrefix.length).trim()
+                val versionBody = remainder.trimStart('v', 'V')
+                if (remainder.any { it.isLetter() } && versionBody.any { !it.isDigit() && it !in "._-" }) {
+                    remainder
+                } else {
+                    withoutEffort
+                }
+            } else {
+                withoutEffort
+            }
+        } else {
+            labelText
+        }
         val actionLabel = if (!showEffort && !selected?.efforts.isNullOrEmpty()) {
             "모델 및 추론 강도 선택, ${formatEffortLabelKo(selected?.effort)}"
         } else {
@@ -174,7 +193,8 @@ internal fun ChatModelPicker(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ComposerPickerChip(
-                label = labelText,
+                label = displayLabel,
+                accessibleLabel = labelText,
                 actionLabel = actionLabel,
                 enabled = chipEnabled,
                 background = androidx.compose.ui.graphics.Color.Transparent,

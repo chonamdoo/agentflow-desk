@@ -1,5 +1,5 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
-import { Ellipsis } from "lucide-react";
+import { Paperclip, Plus, SlidersHorizontal } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -12,9 +12,15 @@ import {
   useRef,
   useState,
 } from "react";
-import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { hasOpenModalDialog, isSafelyFocusable } from "@/lib/focus-safety";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
@@ -90,9 +96,9 @@ export function ComposerBox({
   projectStart = false,
   combobox,
   menu,
+  aboveBox,
   pinnedBanner,
-  beforeAttach,
-  attachText,
+  hasOverflow = false,
   options,
   actions,
   footer,
@@ -113,9 +119,9 @@ export function ComposerBox({
   projectStart?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
+  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
-  attachText?: string;
-  beforeAttach?: ReactNode;
+  hasOverflow?: boolean;
   options?: ReactNode;
   actions?: ReactNode;
   footer?: ReactNode;
@@ -217,14 +223,38 @@ export function ComposerBox({
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
   const [expandedDraft, setExpandedDraft] = useState<string | null>(null);
-  const more = expandedDraft === draftKey;
-  const observeToggle = useCallback((button: HTMLButtonElement | null) => {
-    if (!button || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (!button.getClientRects().length) setExpandedDraft(null);
+  const [narrow, setNarrow] = useState(false);
+  const more = hasOverflow && narrow && expandedDraft === draftKey;
+  const bindBoxRef = useCallback((node: HTMLFieldSetElement | null) => {
+    box.current = node;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const dock = node.closest<HTMLElement>(".message-dock") ?? node;
+    const measureContentWidth = (el: HTMLElement) => {
+      const rectWidth = el.getBoundingClientRect().width;
+      if (rectWidth <= 0) return 0;
+      const style = window.getComputedStyle(el);
+      const horizontal =
+        (Number.parseFloat(style.paddingLeft) || 0) +
+        (Number.parseFloat(style.paddingRight) || 0) +
+        (Number.parseFloat(style.borderLeftWidth) || 0) +
+        (Number.parseFloat(style.borderRightWidth) || 0);
+      return Math.max(0, rectWidth - horizontal);
+    };
+    const update = (width: number) => {
+      const next = width > 0 && width <= 556;
+      setNarrow(next);
+      if (!next) setExpandedDraft(null);
+    };
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? measureContentWidth(dock);
+      update(width);
     });
-    observer.observe(button);
-    return () => observer.disconnect();
+    observer.observe(dock);
+    update(measureContentWidth(dock));
+    return () => {
+      observer.disconnect();
+      if (box.current === node) box.current = null;
+    };
   }, []);
   const [dragging, setDragging] = useState(false);
   // Toasts are lifted clear of the box (its Send, Stop and pickers) wherever they would cover it.
@@ -243,36 +273,6 @@ export function ComposerBox({
     }
   }, [focusToken, ref]);
 
-  const invoke = (key: "@" | "/") => {
-    const field = ref.current;
-    if (
-      !field ||
-      composingRef.current ||
-      epoch !== getComposerDraftAuthEpoch() ||
-      draftsLocked(useConnectionStore.getState())
-    )
-      return;
-    const text = field.value;
-    const before = text.trimEnd();
-    const next =
-      key === "/"
-        ? text.startsWith("/")
-          ? text
-          : text
-            ? `/ ${text}`
-            : "/"
-        : /(^|\s)@$/.test(text)
-          ? text
-          : `${text}${text && text === before ? " " : ""}@`;
-    const caret = key === "/" ? 1 : next.length;
-    flushSync(() => {
-      if (next !== text) setText(draftKey, next);
-      onCaret?.(caret);
-      onOpenSuggestions?.();
-    });
-    field.focus({ preventScroll: true });
-    field.setSelectionRange(caret, caret);
-  };
   const attach = async (files: File[]) => {
     const connection = useConnectionStore.getState();
     if (files.length === 0 || draftsLocked(connection)) return;
@@ -302,16 +302,6 @@ export function ComposerBox({
     void attach(Array.from(e.dataTransfer.files));
   };
 
-  const shortcuts = onCaret && onOpenSuggestions && (
-    <div className="message-shortcuts">
-      <button type="button" onClick={() => invoke("@")}>
-        <strong>@</strong> {t("composer.mention")}
-      </button>
-      <button type="button" onClick={() => invoke("/")}>
-        <strong>/</strong> {t("composer.skillsGroup")}
-      </button>
-    </div>
-  );
   const voice = (
     <div
       className="message-voice"
@@ -324,6 +314,7 @@ export function ComposerBox({
     <div className="message-dock voice-composer">
       <div className="relative">
         {!activeVoice && menu}
+        {aboveBox ? <div className="message-above">{aboveBox}</div> : null}
         {pinnedBanner ? (
           <div
             data-testid="composer-pinned-banner"
@@ -333,7 +324,7 @@ export function ComposerBox({
           </div>
         ) : null}
         <ComposerFrame
-          ref={box}
+          ref={bindBoxRef}
           disabled={locked}
           aria-label={t("composer.boxAria")}
           onDragOver={(e) => {
@@ -429,7 +420,6 @@ export function ComposerBox({
             className="message-responsive"
             data-expanded={more}
           >
-            {!projectStart && shortcuts}
             <input
               ref={fileInput}
               type="file"
@@ -441,32 +431,42 @@ export function ComposerBox({
                 void attach(picked);
               }}
             />
-            {beforeAttach}
-            <ComposerAttachButton
-              aria-label={attachText}
-              text={attachText}
-              onClick={() => fileInput.current?.click()}
-            />
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              ref={expandedDraft !== null ? observeToggle : undefined}
-              className="message-more"
-              aria-label={t("thread.more")}
-              aria-expanded={more}
-              onClick={() => setExpandedDraft(more ? null : draftKey)}
-            >
-              <Ellipsis aria-hidden="true" />
-            </Button>
+            {hasOverflow && narrow ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="message-attach"
+                    aria-label={t("composer.inputTools")}
+                  >
+                    <Plus aria-hidden="true" className="size-[var(--sz-icon-lg)]" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent side="top" align="start">
+                  <DropdownMenuItem onSelect={() => fileInput.current?.click()}>
+                    <Paperclip aria-hidden="true" />
+                    {t("composer.attachAria")}
+                  </DropdownMenuItem>
+                  <DropdownMenuCheckboxItem
+                    checked={more}
+                    onCheckedChange={(checked) => setExpandedDraft(checked ? draftKey : null)}
+                  >
+                    <SlidersHorizontal aria-hidden="true" />
+                    {t("thread.more")}
+                  </DropdownMenuCheckboxItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <ComposerAttachButton onClick={() => fileInput.current?.click()} />
+            )}
             {options}
             <div className="message-send">
               {actions && <div className="message-actions">{actions}</div>}
-              {!projectStart && voice}
+              {voice}
               {children}
             </div>
-            {projectStart && shortcuts}
-            {projectStart && voice}
           </ComposerToolbar>
         </ComposerFrame>
         {footer && <div className="message-footer">{footer}</div>}

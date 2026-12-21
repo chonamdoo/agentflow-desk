@@ -14,7 +14,7 @@ import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/querie
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
-import { ComposerContext } from "./context-window";
+import { ComposerContext, ContextWindow } from "./context-window";
 import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
@@ -140,6 +140,7 @@ export function SessionOptions({
   });
   const update = useMutation({
     scope,
+    mutationKey: ["session-options", session.id],
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
     onSuccess: (updated, patch) => {
       applySession(queryClient, updated);
@@ -189,6 +190,7 @@ export function SessionOptions({
       )}
       <ModelPicker
         providers={providers}
+        align={roleChat ? "end" : "start"}
         lockedProvider={session.provider}
         handoff={
           session.role === "agent" && !isEverydaySession(session)
@@ -203,17 +205,27 @@ export function SessionOptions({
         // The orchestrator and PMs can't be handed off: their provider is the role's setting.
         switchHint={roleChat ? roleSwitchHint(role) : undefined}
         footer={
-          !roleChat || providers.length < 2
+          !roleChat
             ? undefined
             : (close) => (
-                <PickerFooterAction
-                  note={`${session.role === "orchestrator" ? "The orchestrator" : "Project managers"} can run on another provider.`}
-                  action="Change provider"
-                  onClick={() => {
-                    close();
-                    void navigate({ to: "/settings/$section", params: { section: "providers" } });
-                  }}
-                />
+                <div className="flex w-full flex-col gap-(--s2u) px-(--s2u) py-(--s1u)">
+                  <ContextWindow key={session.id} session={session} />
+                  {providers.length >= 2 && (
+                    <div className="border-t border-border pt-(--s1_5u)">
+                      <PickerFooterAction
+                        note={`${session.role === "orchestrator" ? "The orchestrator" : "Project managers"} can run on another provider.`}
+                        action="Change provider"
+                        onClick={() => {
+                          close();
+                          void navigate({
+                            to: "/settings/$section",
+                            params: { section: "providers" },
+                          });
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
               )
         }
         value={{
@@ -223,9 +235,15 @@ export function SessionOptions({
           effort: session.effort,
         }}
         sessionAccount={{
-          disabled: running || sending || account.isPending,
+          disabled: running || sending || account.isPending || update.isPending,
           select: (id) => {
-            if (!running && !sending && !account.isPending && id !== (session.accountId ?? null))
+            if (
+              !running &&
+              !sending &&
+              !account.isPending &&
+              !update.isPending &&
+              id !== (session.accountId ?? null)
+            )
               account.mutate(id);
           },
         }}
@@ -237,7 +255,7 @@ export function SessionOptions({
           if (patch.model !== undefined || patch.effort !== undefined) save(patch);
         }}
       />
-      <ComposerContext key={session.id} session={session} />
+      {!roleChat && <ComposerContext key={session.id} session={session} />}
     </>
   );
 }

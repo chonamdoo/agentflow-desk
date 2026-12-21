@@ -21,10 +21,6 @@
       min-height: var(--sz-control-lg);
       min-width: var(--sz-control-lg);
     }
-
-    .message-shortcuts button {
-      min-height: var(--sz-control-lg);
-    }
   }
 }
 
@@ -38,6 +34,19 @@
     .button-field,
     .set-list .set-rows > button,
     .set-exit {
+      min-height: var(--sz-control-lg);
+    }
+
+    .home-target-control {
+      min-width: var(--sz-control-lg);
+      min-height: var(--sz-control-lg);
+      padding: 0 var(--s3_5u);
+    }
+
+    .home-target-clear {
+      width: var(--sz-control-lg);
+      height: var(--sz-control-lg);
+      min-width: var(--sz-control-lg);
       min-height: var(--sz-control-lg);
     }
   }

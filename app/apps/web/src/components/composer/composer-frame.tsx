@@ -1,5 +1,5 @@
-import { Plus } from "lucide-react";
-import { type ComponentProps, useRef, useState } from "react";
+import { ArrowUp, Plus } from "lucide-react";
+import { type ComponentProps, type ReactNode, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
@@ -22,11 +22,9 @@ export function ComposerForm({ children, className, ...props }: ComponentProps<"
 }
 
 export function ComposerAttachButton({
-  text,
   "aria-label": label,
   ...props
 }: Pick<ComponentProps<"button">, "aria-label" | "disabled" | "onClick"> & {
-  text?: string;
   "data-testid"?: string;
 }) {
   const { t } = useI18n();
@@ -54,7 +52,6 @@ export function ComposerAttachButton({
             {...props}
           >
             <Plus aria-hidden="true" className="size-[var(--sz-icon-lg)]" />
-            {text && <span>{text}</span>}
           </Button>
         </TooltipTrigger>
         <TooltipContent side="top" align="start" sideOffset={offset}>
@@ -62,5 +59,33 @@ export function ComposerAttachButton({
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
+  );
+}
+
+export function ComposerSubmitButton({
+  "aria-label": label,
+  className,
+  icon,
+  type = "button",
+  ...props
+}: Pick<ComponentProps<"button">, "aria-label" | "className" | "disabled" | "onClick" | "type"> & {
+  icon?: ReactNode;
+  "data-testid"?: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <Button
+      type={type}
+      size="icon-sm"
+      data-composer-submit=""
+      className={cn(
+        "rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90",
+        className,
+      )}
+      aria-label={label ?? t("role.send")}
+      {...props}
+    >
+      {icon ?? <ArrowUp aria-hidden="true" />}
+    </Button>
   );
 }

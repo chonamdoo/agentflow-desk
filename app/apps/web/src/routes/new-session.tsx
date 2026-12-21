@@ -456,6 +456,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </div>
           ) : null
         }
+        hasOverflowOptions={resolved.provider !== null}
         sending={start.sending || blockKind !== null}
         onSend={handleSend}
       />

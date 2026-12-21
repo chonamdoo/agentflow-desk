@@ -1,11 +1,13 @@
 import { SessionSnapshot } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
 import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
+import { ThinkPage } from "@/routes/think";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
@@ -75,6 +77,7 @@ function pasteImage(target: HTMLElement) {
 
 beforeEach(() => {
   useComposerStore.setState({ drafts: {} });
+  useLocaleStore.setState({ language: "en" });
   speech.last = null;
 });
 
@@ -279,5 +282,242 @@ describe("RoleChat before the role session exists", () => {
       expect(state?.items["i-live-1"]?.item.kind).toBe("user_message");
     });
     expect(screen.queryByText("Couldn't load this session")).toBeNull();
+  });
+
+  it("renders shared icon-only + and ↑ actions with real model picker and footer controls across Home, PM start, focused PM start, ongoing role chat, and Think (#2241)", async () => {
+    const assertSharedIconActions = (
+      container: HTMLElement,
+      {
+        attachName,
+        submitName,
+        expectModel = false,
+        expectStandaloneContext = false,
+      }: {
+        attachName: string;
+        submitName: string;
+        expectModel?: boolean;
+        expectStandaloneContext?: boolean;
+      },
+    ) => {
+      const tools = container.querySelector(".message-tools");
+      expect(tools).toBeTruthy();
+      const attach = tools?.querySelector("button.message-attach") as HTMLButtonElement | null;
+      const submit = tools?.querySelector(
+        "button[data-composer-submit]",
+      ) as HTMLButtonElement | null;
+      expect(attach).toBeTruthy();
+      expect(submit).toBeTruthy();
+      expect(attach?.getAttribute("aria-label")).toBe(attachName);
+      expect(attach?.textContent).toBe("");
+      expect(attach?.querySelector("svg")).toBeTruthy();
+      expect(attach?.querySelector("span")).toBeNull();
+      expect(submit?.getAttribute("aria-label")).toBe(submitName);
+      expect(submit?.textContent).toBe("");
+      expect(submit?.querySelector("svg")).toBeTruthy();
+      const dock = container.querySelector(".message-dock");
+      expect(dock).toBeTruthy();
+      expect(container.querySelector(".message-submit-label")).toBeNull();
+      expect(container.querySelector(".pm-permission")).toBeNull();
+      expect(container.querySelector(".pm-provider")).toBeNull();
+      expect(container.querySelector(".pm-options")).toBeNull();
+      expect(dock?.textContent).not.toMatch(/Read-only|읽기 전용/);
+      expect(tools?.querySelector(".message-more")).toBeNull();
+      expect(tools?.querySelector('a[href="/settings/providers"]')).toBeNull();
+      expect(tools?.querySelector('[data-composer-picker="context"]') !== null).toBe(
+        expectStandaloneContext,
+      );
+      if (expectModel) {
+        expect(tools?.querySelectorAll('button[data-composer-picker="model"]')).toHaveLength(1);
+        expect(tools?.querySelector(".message-voice button")).toBeTruthy();
+        expect(tools?.querySelector("a")).toBeNull();
+      }
+      const firstAction = tools?.querySelector("button, a");
+      expect(firstAction).toBe(attach);
+    };
+
+    const homeEmpty = renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+      freshInstall(),
+      { withRouter: true },
+    );
+    await waitFor(() =>
+      expect(
+        (
+          homeEmpty.container.querySelector(
+            'button[data-composer-picker="model"]',
+          ) as HTMLButtonElement | null
+        )?.disabled,
+      ).toBe(false),
+    );
+    assertSharedIconActions(homeEmpty.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectModel: true,
+    });
+    homeEmpty.unmount();
+
+    const pmStart = renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" empty={() => null} />,
+      freshInstall(),
+      { withRouter: true },
+    );
+    await screen.findByText("Storefront · Chat");
+    const pmStartModel = pmStart.container.querySelector(
+      'button[data-composer-picker="model"]',
+    ) as HTMLButtonElement;
+    await waitFor(() => expect(pmStartModel.disabled).toBe(false));
+    assertSharedIconActions(pmStart.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectModel: true,
+    });
+    fireEvent.click(pmStartModel);
+    const pmStartPicker = await screen.findByTestId("model-picker");
+    expect(within(pmStartPicker).getByRole("button", { name: "Settings" })).toBeTruthy();
+    pmStart.unmount();
+
+    const pmFocused = renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" focusedStart empty={() => null} />,
+      freshInstall(),
+      { withRouter: true },
+    );
+    const pmFocusedModel = (await waitFor(() => {
+      const btn = pmFocused.container.querySelector(
+        'button[data-composer-picker="model"]',
+      ) as HTMLButtonElement | null;
+      expect(btn).toBeTruthy();
+      expect(btn?.disabled).toBe(false);
+      return btn;
+    })) as HTMLButtonElement;
+    assertSharedIconActions(pmFocused.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectModel: true,
+    });
+    fireEvent.click(pmFocusedModel);
+    const pmFocusedPicker = await screen.findByTestId("model-picker");
+    expect(within(pmFocusedPicker).getByRole("button", { name: "Settings" })).toBeTruthy();
+    fireEvent.keyDown(pmFocusedPicker, { key: "Escape" });
+    const focusedSubmit = pmFocused.container.querySelector(
+      "button[data-composer-submit]",
+    ) as HTMLButtonElement;
+    expect(focusedSubmit.disabled).toBe(true);
+    act(() => {
+      useComposerStore
+        .getState()
+        .setText(roleDraftKey("pm", "p-storefront"), "Check release scope");
+    });
+    expect(focusedSubmit.disabled).toBe(false);
+    pmFocused.unmount();
+
+    const baseClient = createMockClient();
+    const homeOngoing = renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+      baseClient,
+      { withRouter: true },
+    );
+    const homeOngoingModel = await waitFor(() => {
+      expect(homeOngoing.container.querySelector('[data-composer-surface="home"]')).toBeTruthy();
+      const btn = homeOngoing.container.querySelector(
+        'button[data-composer-picker="model"]',
+      ) as HTMLButtonElement | null;
+      expect(btn).toBeTruthy();
+      expect(btn?.disabled).toBe(false);
+      return btn as HTMLButtonElement;
+    });
+    assertSharedIconActions(homeOngoing.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectModel: true,
+    });
+    expect(homeOngoingModel.getAttribute("title")).toContain("Claude Code Opus");
+    fireEvent.click(homeOngoingModel);
+    const homeOngoingPicker = await screen.findByTestId("model-picker");
+    expect(homeOngoingPicker.querySelector('[data-composer-picker="context"]')).toBeNull();
+    expect(within(homeOngoingPicker).getByRole("heading", { name: "Context window" })).toBeTruthy();
+    const homeReading = within(homeOngoingPicker).getByTestId("context-window-reading");
+    expect(homeReading.textContent).toBe("—");
+    expect(homeReading.getAttribute("title")).toBe("Not reported by the provider yet");
+    const homeCost = await within(homeOngoingPicker).findByTestId("details-cost");
+    expect(homeCost.textContent).toContain("$1.84");
+    expect(homeCost.getAttribute("title")).toContain("API-equivalent cost");
+    const homeTotals = await within(homeOngoingPicker).findByTestId("details-total-tokens");
+    expect(homeTotals.textContent).toContain("754k tok");
+    expect(homeTotals.getAttribute("title")).toContain("input");
+    expect(within(homeOngoingPicker).getByTestId("compact-now")).toBeTruthy();
+    expect(within(homeOngoingPicker).getByRole("button", { name: "Change provider" })).toBeTruthy();
+    homeOngoing.unmount();
+
+    const pmOngoing = renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" empty={() => null} />,
+      baseClient,
+      { withRouter: true },
+    );
+    const pmOngoingModel = await waitFor(() => {
+      expect(pmOngoing.container.querySelector('[data-composer-surface="session"]')).toBeTruthy();
+      const btn = pmOngoing.container.querySelector(
+        'button[data-composer-picker="model"]',
+      ) as HTMLButtonElement | null;
+      expect(btn).toBeTruthy();
+      expect(btn?.disabled).toBe(false);
+      return btn as HTMLButtonElement;
+    });
+    assertSharedIconActions(pmOngoing.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectModel: true,
+    });
+    expect(pmOngoingModel.getAttribute("title")).toContain("Claude Code Opus");
+    fireEvent.click(pmOngoingModel);
+    const pmOngoingPicker = await screen.findByTestId("model-picker");
+    expect(pmOngoingPicker.querySelector('[data-composer-picker="context"]')).toBeNull();
+    expect(within(pmOngoingPicker).getByRole("heading", { name: "Context window" })).toBeTruthy();
+    const pmReading = within(pmOngoingPicker).getByTestId("context-window-reading");
+    expect(pmReading.textContent).toBe("—");
+    expect(pmReading.getAttribute("title")).toBe("Not reported by the provider yet");
+    const pmCost = await within(pmOngoingPicker).findByTestId("details-cost");
+    expect(pmCost.textContent).toContain("$1.84");
+    expect(pmCost.getAttribute("title")).toContain("API-equivalent cost");
+    const pmTotals = await within(pmOngoingPicker).findByTestId("details-total-tokens");
+    expect(pmTotals.textContent).toContain("754k tok");
+    expect(pmTotals.getAttribute("title")).toContain("input");
+    expect(within(pmOngoingPicker).getByTestId("compact-now")).toBeTruthy();
+    expect(within(pmOngoingPicker).getByRole("button", { name: "Change provider" })).toBeTruthy();
+    pmOngoing.unmount();
+
+    const steerable = renderWithClient(
+      <Composer
+        draftKey="steer-overflow-test"
+        source={{ kind: "project", projectId: "p-storefront", provider: null }}
+        placeholder="Message"
+        options={null}
+        running
+        canSteer
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      freshInstall(),
+    );
+    act(() => {
+      useComposerStore.getState().setText("steer-overflow-test", "follow-up");
+    });
+    assertSharedIconActions(steerable.container, {
+      attachName: "Attach files",
+      submitName: "Queue message",
+    });
+    steerable.unmount();
+
+    const think = renderWithClient(<ThinkPage />, freshInstall(), { withRouter: true });
+    const thinkSubmit = (await screen.findByTestId("everyday-start-button")) as HTMLButtonElement;
+    expect(thinkSubmit.hasAttribute("data-composer-submit")).toBe(true);
+    expect(thinkSubmit.textContent).toBe("");
+    expect(thinkSubmit.querySelector("svg")).toBeTruthy();
+    expect(thinkSubmit.getAttribute("aria-label")).toBeTruthy();
+    expect(thinkSubmit.disabled).toBe(true);
+    fireEvent.change(screen.getByTestId("everyday-prompt-input"), {
+      target: { value: "Outline the product plan" },
+    });
+    expect(thinkSubmit.disabled).toBe(false);
+    think.unmount();
   });
 });

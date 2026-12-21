@@ -1,5 +1,12 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { useComposerStore } from "@/stores/composer";
+import {
+  type Dispatch,
+  type SetStateAction,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { applyTrigger } from "./trigger";
 import { type SuggestionSource, useSuggestions } from "./use-suggestions";
 
@@ -7,7 +14,15 @@ export function useComposerSuggestions(draftKey: string, text: string, source: S
   const { setText } = useComposerStore.getState();
   const ref = useRef<HTMLTextAreaElement>(null);
   const pendingCaretRef = useRef<{ draftKey: string; text: string; caret: number } | null>(null);
-  const [caret, setCaret] = useState(0);
+  const [caret, setCaretState] = useState(0);
+  const setCaret: Dispatch<SetStateAction<number>> = useCallback(
+    (nextCaret) => {
+      const pending = pendingCaretRef.current;
+      if (pending && pending.draftKey === draftKey) return;
+      setCaretState(nextCaret);
+    },
+    [draftKey],
+  );
   const suggestions = useSuggestions(source, text, caret);
 
   useLayoutEffect(() => {
@@ -29,8 +44,12 @@ export function useComposerSuggestions(draftKey: string, text: string, source: S
     } else {
       pendingCaretRef.current = { draftKey, ...next };
       setText(draftKey, next.text);
+      if (getDraft(useComposerStore.getState(), draftKey).text !== next.text) {
+        pendingCaretRef.current = null;
+        return;
+      }
     }
-    setCaret(next.caret);
+    setCaretState(next.caret);
   };
 
   return { ref, setCaret, suggestions, pick };

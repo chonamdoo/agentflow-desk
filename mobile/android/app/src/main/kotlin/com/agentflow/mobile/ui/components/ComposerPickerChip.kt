@@ -45,6 +45,7 @@ internal fun ComposerPickerChip(
     background: Color,
     modifier: Modifier = Modifier,
     highlighted: Boolean = false,
+    accessibleLabel: String = label,
     onClick: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -61,7 +62,7 @@ internal fun ComposerPickerChip(
     Box(
         modifier = modifier
             .sizeIn(minWidth = target, minHeight = target)
-            .semantics { contentDescription = "$actionLabel, $label" }
+            .semantics { contentDescription = "$actionLabel, $accessibleLabel" }
             .clip(shape)
             .clickable(
                 enabled = enabled,

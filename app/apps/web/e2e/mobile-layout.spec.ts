@@ -139,7 +139,7 @@ for (const size of SIZES) {
 
       for (const name of [
         /^(Toggle right panel|오른쪽 패널 토글)$/,
-        /^(Attach files|파일 첨부)$/,
+        size.name === "phone" ? /^(Input tools|입력 도구)$/ : /^(Attach files|파일 첨부)$/,
       ]) {
         const btnBox = await page.getByRole("button", { name }).boundingBox();
         expect(
@@ -291,10 +291,16 @@ function overlapArea(a: Box, b: Box): number {
 
 async function permissionToggle(page: Page) {
   const trigger = page.getByRole("button", { name: /^(Permissions|권한)$/ });
-  const more = page.locator(".message-more");
-  await expect.poll(async () => (await trigger.isVisible()) || (await more.isVisible())).toBe(true);
-  if (!(await trigger.isVisible()) && (await more.isVisible())) {
-    await more.click();
+  const inputTools = page
+    .locator(".message-tools")
+    .getByRole("button", { name: /^(Input tools|입력 도구)$/ });
+  await expect(page.locator(".message-more")).toHaveCount(0);
+  await expect
+    .poll(async () => (await trigger.isVisible()) || (await inputTools.isVisible()))
+    .toBe(true);
+  if (!(await trigger.isVisible()) && (await inputTools.isVisible())) {
+    await inputTools.click();
+    await page.getByRole("menuitemcheckbox", { name: /^(More|더보기)$/, checked: false }).click();
     await expect(trigger).toBeVisible();
   }
   const supervised = /^(Supervised|승인 후 실행)(?:\s|$)/;

@@ -972,8 +972,8 @@ fn verify_thread_composer_surface(
 
     let input_left = px_f(input_bounds.origin.x);
     let input_right = right_of(input_bounds);
-    let expected_left = px_f(card.origin.x) + 1.0 + space::S3_5U;
-    let expected_right = right_of(card) - 1.0 - space::S3_5U;
+    let expected_left = px_f(card.origin.x) + 1.0 + space::S4U;
+    let expected_right = right_of(card) - 1.0 - space::S4U;
     if (input_left - expected_left).abs() > EPS || (input_right - expected_right).abs() > EPS {
         failures.push(format!(
             "{tag}: input_bounds [{input_left:.2}..{input_right:.2}] != expected [{expected_left:.2}..{expected_right:.2}]"
@@ -1139,7 +1139,7 @@ fn verify_thread_composer_surface(
         px_f(final_card.size.height),
         px_f(final_card.origin.x),
         px_f(final_card.origin.y),
-        space::S3_5U,
+        space::S4U,
         input_right - space::S0_5U,
     );
 }

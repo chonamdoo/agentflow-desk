@@ -2,6 +2,7 @@ use crate::theme::dim;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,8 @@ use unicode_width::UnicodeWidthChar;
 use crate::icons::{IconName, icon_svg};
 use crate::ime::{offset_from_utf16, utf16_len};
 use crate::theme::{
-    ThemePalette, border, component_size, composer_layout as layout, radius, space, type_scale,
+    ThemePalette, border, component_size, composer_layout as layout, primary_action_style, radius,
+    space, type_scale,
 };
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
@@ -1983,7 +1985,7 @@ impl ComposerLayout {
     pub fn tools(
         self,
         button: impl IntoElement,
-        extras: Div,
+        extras: Option<Div>,
         folded: bool,
         open: bool,
         palette: &'static ThemePalette,
@@ -1998,15 +2000,16 @@ impl ComposerLayout {
             .gap(px(layout::ACTION_GAP))
             .child(button);
         if !folded {
-            return (strip.child(extras), None);
+            return (strip.children(extras), None);
         }
         let tray = open.then(|| {
+            let content = extras.unwrap_or_else(|| self.extras(true));
             div()
                 .w_full()
                 .min_w_0()
                 .px(px(layout::INSET))
                 .pb(px(space::S1U))
-                .child(extras.when_some(pick, |d, pick| {
+                .child(content.when_some(pick, |d, pick| {
                     d.child(
                         div()
                             .id("composer-pick-file")
@@ -2616,11 +2619,20 @@ pub(crate) fn render_attach_button(
             Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg })),
         ));
     if !disabled {
+        let on_click = Rc::new(on_click);
+        let on_key = Rc::clone(&on_click);
         btn = btn
+            .focusable()
             .tab_index(0)
             .focus(|s| s.border_color(rgb(palette.ring)))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(palette.s3)))
+            .on_key_down(move |event, window, cx| {
+                if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    on_key(window, cx);
+                }
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -2629,6 +2641,99 @@ pub(crate) fn render_attach_button(
             });
     }
     btn
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComposerSendButtonColors {
+    pub bg: Rgba,
+    pub fg: Rgba,
+    pub border: Option<Rgba>,
+}
+
+impl ComposerSendButtonColors {
+    pub fn primary(palette: &ThemePalette, enabled: bool) -> Self {
+        let (bg, fg) = primary_action_style(palette, enabled);
+        Self {
+            bg,
+            fg,
+            border: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComposerSendButton {
+    pub id: &'static str,
+    pub colors: ComposerSendButtonColors,
+    pub icon: IconName,
+    pub tooltip: &'static str,
+}
+
+impl ComposerSendButton {
+    pub fn standard(id: &'static str, palette: &ThemePalette, enabled: bool) -> Self {
+        Self {
+            id,
+            colors: ComposerSendButtonColors::primary(palette, enabled),
+            icon: IconName::ArrowUp,
+            tooltip: "메시지 보내기",
+        }
+    }
+
+    pub fn with_icon(mut self, icon: IconName) -> Self {
+        self.icon = icon;
+        self
+    }
+
+    pub fn with_colors(mut self, colors: ComposerSendButtonColors) -> Self {
+        self.colors = colors;
+        self
+    }
+
+    pub fn with_tooltip(mut self, tooltip: &'static str) -> Self {
+        self.tooltip = tooltip;
+        self
+    }
+}
+
+pub(crate) fn render_composer_send_button(
+    spec: ComposerSendButton,
+    layout: ComposerLayout,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let on_click = Rc::new(on_click);
+    let on_key = Rc::clone(&on_click);
+    let tooltip = crate::ui_components::build_room_hint_tooltip(spec.tooltip, palette);
+    let icon = icon_svg(
+        spec.icon,
+        component_size::ICON_LG,
+        Hsla::from(spec.colors.fg),
+    );
+    layout
+        .submit()
+        .id(spec.id)
+        .focusable()
+        .tab_index(0)
+        .focus(|s| s.border_1().border_color(rgb(palette.ring)))
+        .bg(spec.colors.bg)
+        .when_some(spec.colors.border, |el, border_color| {
+            el.border_1().border_color(border_color)
+        })
+        .hover(|s| s.shadow(palette.lift_2()))
+        .active(|s| s.shadow(palette.lift_1()))
+        .shadow(palette.lift_1())
+        .cursor_pointer()
+        .tooltip(tooltip)
+        .on_key_down(move |event, window, cx| {
+            if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                on_key(window, cx);
+            }
+        })
+        .on_click(move |_, window, cx| {
+            on_click(window, cx);
+        })
+        .child(icon)
 }
 
 #[cfg(test)]
@@ -2722,6 +2827,78 @@ mod tests {
                 assert_eq!(style.background, Some(background.into()));
                 assert_eq!(style.text.as_ref().unwrap().color, Some(text.into()));
             }
+        }
+    }
+
+    #[test]
+    fn composer_send_button_shares_geometry_colors_and_overrides() {
+        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
+            for width in [780., 358.] {
+                let layout = ComposerLayout::for_width(width);
+                let expected_size = gpui::Length::Definite(px(layout.button()).into());
+                for enabled in [false, true] {
+                    let (expected_bg, expected_fg) = primary_action_style(palette, enabled);
+                    for id in ["thread-send-btn", "room-submit-btn", "bots-run-submit-btn"] {
+                        let spec = ComposerSendButton::standard(id, palette, enabled);
+                        assert_eq!(spec.icon, IconName::ArrowUp);
+                        assert_eq!(spec.tooltip, "메시지 보내기");
+                        assert_eq!(
+                            spec.colors,
+                            ComposerSendButtonColors {
+                                bg: expected_bg,
+                                fg: expected_fg,
+                                border: None,
+                            }
+                        );
+                        let mut btn = render_composer_send_button(spec, layout, palette, |_, _| {});
+                        assert_eq!(composer_probe_id(&btn), Some(id));
+                        let style = btn.style();
+                        assert_eq!(style.size.width, Some(expected_size));
+                        assert_eq!(style.size.height, Some(expected_size));
+                        assert_eq!(
+                            style.corner_radii.top_left,
+                            Some(gpui::AbsoluteLength::Pixels(px(radius::LG)))
+                        );
+                        assert_eq!(style.display, Some(gpui::Display::Flex));
+                        assert_eq!(style.align_items, Some(gpui::AlignItems::Center));
+                        assert_eq!(style.justify_content, Some(gpui::JustifyContent::Center));
+                        assert_eq!(style.background, Some(expected_bg.into()));
+                        assert_eq!(style.border_color, None);
+                    }
+                }
+            }
+
+            let lookup_spec = ComposerSendButton::standard("thread-send-btn", palette, true)
+                .with_icon(IconName::Search)
+                .with_tooltip("조회");
+            assert_eq!(lookup_spec.icon, IconName::Search);
+            assert_eq!(lookup_spec.tooltip, "조회");
+            let lookup_btn = render_composer_send_button(
+                lookup_spec,
+                ComposerLayout::for_width(780.),
+                palette,
+                |_, _| {},
+            );
+            assert_eq!(composer_probe_id(&lookup_btn), Some("thread-send-btn"));
+
+            let (danger_fg, danger_bg, danger_border) = crate::theme::danger_pill_colors(palette);
+            let danger_spec = ComposerSendButton::standard("room-submit-btn", palette, false)
+                .with_colors(ComposerSendButtonColors {
+                    bg: danger_bg,
+                    fg: danger_fg,
+                    border: Some(danger_border),
+                })
+                .with_tooltip("멈추고 새 지시 보내기 (진행 중인 응답 즉시 중단)");
+            let mut danger_btn = render_composer_send_button(
+                danger_spec,
+                ComposerLayout::for_width(780.),
+                palette,
+                |_, _| {},
+            );
+            assert_eq!(composer_probe_id(&danger_btn), Some("room-submit-btn"));
+            let danger_style = danger_btn.style();
+            assert_eq!(danger_style.background, Some(danger_bg.into()));
+            assert_eq!(danger_style.border_color, Some(danger_border.into()));
         }
     }
 
