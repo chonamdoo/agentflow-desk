@@ -48,8 +48,10 @@ enum WorkflowAction {
 
 func workflowRunProgressLabel(_ run: WorkflowRunSummary) -> String {
     switch run.status {
-    case .cancelled, .failed, .pending:
+    case .cancelled, .pending:
         return run.status.labelKo
+    case .failed:
+        return run.delegation != nil ? "코딩 위임 실패" : run.status.labelKo
     case .needsYou:
         return "확인 필요"
     case .waitingHandoff:
@@ -66,14 +68,20 @@ func workflowRunProgressLabel(_ run: WorkflowRunSummary) -> String {
             return "코딩 위임 제출 준비"
         case "SUBMITTED", "RUNNING":
             return "코딩 실행 중"
+        case "NEEDS_YOU":
+            return "확인 필요"
+        case "FAILED":
+            return "코딩 위임 실패"
+        case "CANCELLED":
+            return "취소됨"
         default:
             return run.status.labelKo
         }
     case .succeeded:
-        if let verified = run.verifiedStepIndexes, !verified.isEmpty {
-            return "코딩 검증 완료"
+        guard let verified = run.verifiedStepIndexes else {
+            return run.status.labelKo
         }
-        return "기록상 완료 · 코딩 검증 미확인"
+        return verified.isEmpty ? "기록상 완료 · 코딩 검증 미확인" : "코딩 검증 완료"
     }
 }
 

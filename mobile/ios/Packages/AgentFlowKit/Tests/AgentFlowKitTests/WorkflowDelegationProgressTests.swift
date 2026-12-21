@@ -250,7 +250,7 @@ final class WorkflowDelegationProgressTests: XCTestCase {
     }
 
     func testLegacySuccessHasNoVerificationClaim() throws {
-        let data = Data("""
+        let plainData = Data("""
         {
           "workflowRunId": "wfr_old_done",
           "workflowId": "wf_1",
@@ -262,14 +262,36 @@ final class WorkflowDelegationProgressTests: XCTestCase {
         }
         """.utf8)
 
-        let dto = try JSONDecoder().decode(WorkflowRunDTO.self, from: data)
-        let run = DtoMapper.mapWorkflowRun(dto)
+        let plainDto = try JSONDecoder().decode(WorkflowRunDTO.self, from: plainData)
+        let plainRun = DtoMapper.mapWorkflowRun(plainDto)
 
-        XCTAssertEqual(run.status, .succeeded)
-        XCTAssertNil(run.verifiedStepIndexes)
-        let label = workflowRunProgressLabel(run)
-        XCTAssertEqual(label, "기록상 완료 · 코딩 검증 미확인")
-        XCTAssertNotEqual(label, "코딩 검증 완료")
+        XCTAssertEqual(plainRun.status, .succeeded)
+        XCTAssertNil(plainRun.verifiedStepIndexes)
+        let plainLabel = workflowRunProgressLabel(plainRun)
+        XCTAssertEqual(plainLabel, "완료")
+        XCTAssertNotEqual(plainLabel, "코딩 검증 완료")
+
+        let emptyVerifiedData = Data("""
+        {
+          "workflowRunId": "wfr_unverified_done",
+          "workflowId": "wf_1",
+          "botId": "bot_1",
+          "status": "SUCCEEDED",
+          "stepCount": 2,
+          "completedSteps": 2,
+          "currentStepIndex": 1,
+          "verifiedStepIndexes": []
+        }
+        """.utf8)
+
+        let emptyVerifiedDto = try JSONDecoder().decode(WorkflowRunDTO.self, from: emptyVerifiedData)
+        let emptyVerifiedRun = DtoMapper.mapWorkflowRun(emptyVerifiedDto)
+
+        XCTAssertEqual(emptyVerifiedRun.status, .succeeded)
+        XCTAssertEqual(emptyVerifiedRun.verifiedStepIndexes, [])
+        let emptyVerifiedLabel = workflowRunProgressLabel(emptyVerifiedRun)
+        XCTAssertEqual(emptyVerifiedLabel, "기록상 완료 · 코딩 검증 미확인")
+        XCTAssertNotEqual(emptyVerifiedLabel, "코딩 검증 완료")
     }
 
     func testMultipleVerifiedDelegationSteps() throws {
@@ -348,6 +370,65 @@ final class WorkflowDelegationProgressTests: XCTestCase {
             )
         )
         XCTAssertEqual(workflowRunProgressLabel(staleStepDelegation), "실행 중")
+
+        let nestedNeedsYou = WorkflowRunSummary(
+            workflowRunId: "wfr_nested_needs",
+            workflowId: "wf_1",
+            botId: "bot_1",
+            status: .running,
+            stepCount: 3,
+            completedSteps: 0,
+            currentStepIndex: 0,
+            delegation: WorkflowDelegationProgress(stepIndex: 0, generation: 1, delegationStatus: "NEEDS_YOU")
+        )
+        XCTAssertEqual(workflowRunProgressLabel(nestedNeedsYou), "확인 필요")
+
+        let nestedFailed = WorkflowRunSummary(
+            workflowRunId: "wfr_nested_failed",
+            workflowId: "wf_1",
+            botId: "bot_1",
+            status: .running,
+            stepCount: 3,
+            completedSteps: 0,
+            currentStepIndex: 0,
+            delegation: WorkflowDelegationProgress(stepIndex: 0, generation: 1, delegationStatus: "FAILED")
+        )
+        XCTAssertEqual(workflowRunProgressLabel(nestedFailed), "코딩 위임 실패")
+
+        let nestedCancelled = WorkflowRunSummary(
+            workflowRunId: "wfr_nested_cancelled",
+            workflowId: "wf_1",
+            botId: "bot_1",
+            status: .running,
+            stepCount: 3,
+            completedSteps: 0,
+            currentStepIndex: 0,
+            delegation: WorkflowDelegationProgress(stepIndex: 0, generation: 1, delegationStatus: "CANCELLED")
+        )
+        XCTAssertEqual(workflowRunProgressLabel(nestedCancelled), "취소됨")
+
+        let topLevelDelegationFailed = WorkflowRunSummary(
+            workflowRunId: "wfr_top_failed",
+            workflowId: "wf_1",
+            botId: "bot_1",
+            status: .failed,
+            stepCount: 3,
+            completedSteps: 0,
+            currentStepIndex: 0,
+            delegation: WorkflowDelegationProgress(stepIndex: 0, generation: 1, delegationStatus: "FAILED")
+        )
+        XCTAssertEqual(workflowRunProgressLabel(topLevelDelegationFailed), "코딩 위임 실패")
+
+        let plainFailed = WorkflowRunSummary(
+            workflowRunId: "wfr_plain_failed",
+            workflowId: "wf_1",
+            botId: "bot_1",
+            status: .failed,
+            stepCount: 3,
+            completedSteps: 0,
+            currentStepIndex: 0
+        )
+        XCTAssertEqual(workflowRunProgressLabel(plainFailed), "실패")
     }
 
     func testRunHistoryRejectsForeignBot() async throws {

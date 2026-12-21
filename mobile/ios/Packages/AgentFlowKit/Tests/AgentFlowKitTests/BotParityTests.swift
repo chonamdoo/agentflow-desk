@@ -264,6 +264,9 @@ final class BotParityTests: XCTestCase {
                 """
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             } else if path == "/api/bots/workflows/wfr_1/handoffs/ho_1/complete" {
+                let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+                let queryMap = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+                XCTAssertEqual(queryMap["includeDelegation"], "1")
                 let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
                 let output = try XCTUnwrap(body["output"] as? [String: Any])
                 XCTAssertEqual(output["decision"] as? String, "approve")

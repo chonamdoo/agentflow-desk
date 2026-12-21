@@ -1029,6 +1029,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         let response: CompleteHandoffResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/workflows/\(encodedRun)/handoffs/\(encodedHandoff)/complete",
+            queryItems: [URLQueryItem(name: "includeDelegation", value: "1")],
             body: CompleteHandoffRequestDTO(output: output),
             bearerToken: token
         )
