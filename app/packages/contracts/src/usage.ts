@@ -542,6 +542,8 @@ export const ProviderHeadroomCandidate = z
     limitingRemainingPercent: z.number().min(0).max(100).nullable(),
     limitingResetsAt: Timestamp.nullable(),
     limitingUsedPercentAt: Timestamp.nullable(),
+    earliestResetsAt: Timestamp.nullable(),
+    authGeneration: z.int().nonnegative().nullable(),
     validity: UsageValidity,
   })
   .superRefine((value, ctx) => {
@@ -595,6 +597,19 @@ export const ProviderHeadroomCandidate = z
           message: "eligible candidate requires limitingUsedPercentAt",
         });
       }
+      if (value.authGeneration === null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["authGeneration"],
+          message: "eligible candidate requires authGeneration",
+        });
+      } else if (value.authGeneration < 1) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["authGeneration"],
+          message: "eligible candidate must have authGeneration >= 1",
+        });
+      }
     } else if (value.reason === null) {
       ctx.addIssue({
         code: "custom",
@@ -615,6 +630,7 @@ export const NewTaskHeadroom = z
   .superRefine((value, ctx) => {
     const seenProviders = new Set<string>();
     const eligibleProviders = new Set<string>();
+    const eligibleScores: Array<{ provider: string; remaining: number }> = [];
     for (let i = 0; i < value.candidates.length; i += 1) {
       const candidate = value.candidates[i];
       if (!candidate) continue;
@@ -628,10 +644,24 @@ export const NewTaskHeadroom = z
       } else {
         seenProviders.add(normalized);
       }
-      if (candidate.eligibility === "eligible") {
+      if (candidate.eligibility === "eligible" && candidate.limitingRemainingPercent !== null) {
         eligibleProviders.add(normalized);
+        eligibleScores.push({
+          provider: normalized,
+          remaining: candidate.limitingRemainingPercent,
+        });
       }
     }
+
+    let maxRemaining = Number.NEGATIVE_INFINITY;
+    for (const score of eligibleScores) {
+      if (score.remaining > maxRemaining) {
+        maxRemaining = score.remaining;
+      }
+    }
+    const topProviders = eligibleScores
+      .filter((score) => score.remaining === maxRemaining)
+      .map((score) => score.provider);
 
     if (value.state === "recommended") {
       if (eligibleProviders.size < 2) {
@@ -639,6 +669,13 @@ export const NewTaskHeadroom = z
           code: "custom",
           path: ["candidates"],
           message: "recommended headroom requires at least two eligible providers",
+        });
+      }
+      if (topProviders.length !== 1) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["candidates"],
+          message: "recommended headroom requires a unique highest limitingRemainingPercent",
         });
       }
       if (value.recommendedProvider === null) {
@@ -655,7 +692,44 @@ export const NewTaskHeadroom = z
             path: ["recommendedProvider"],
             message: `recommendedProvider is not an eligible candidate: ${normalizedRecommended}`,
           });
+        } else if (topProviders.length === 1 && topProviders[0] !== normalizedRecommended) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["recommendedProvider"],
+            message: `recommendedProvider does not have the highest limitingRemainingPercent: ${normalizedRecommended}`,
+          });
         }
+      }
+    } else if (value.state === "tie") {
+      if (value.recommendedProvider !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["recommendedProvider"],
+          message: "recommendedProvider must be null unless state is recommended",
+        });
+      }
+      if (eligibleProviders.size < 2 || topProviders.length < 2) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["candidates"],
+          message:
+            "tie headroom requires at least two eligible providers tied for the highest limitingRemainingPercent",
+        });
+      }
+    } else if (value.state === "insufficient_data") {
+      if (value.recommendedProvider !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["recommendedProvider"],
+          message: "recommendedProvider must be null unless state is recommended",
+        });
+      }
+      if (eligibleProviders.size >= 2) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["candidates"],
+          message: "insufficient_data headroom must have fewer than two eligible providers",
+        });
       }
     } else if (value.recommendedProvider !== null) {
       ctx.addIssue({

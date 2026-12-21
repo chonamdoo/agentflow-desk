@@ -541,6 +541,36 @@ describe("usage contracts", () => {
         limitingRemainingPercent: 60,
         limitingResetsAt: "2026-12-25T09:00:00Z",
         limitingUsedPercentAt: "2026-12-22T09:59:45Z",
+        earliestResetsAt: "2026-12-22T14:00:00Z",
+        authGeneration: 2,
+        validity: "fresh",
+      }).success,
+    ).toBe(false);
+    expect(
+      ProviderHeadroomCandidate.safeParse({
+        provider: "codex",
+        eligibility: "eligible",
+        reason: null,
+        limitingWindowId: "weekly",
+        limitingRemainingPercent: 60,
+        limitingResetsAt: "2026-12-25T09:00:00Z",
+        limitingUsedPercentAt: "2026-12-22T09:59:45Z",
+        earliestResetsAt: "2026-12-22T14:00:00Z",
+        authGeneration: null,
+        validity: "fresh",
+      }).success,
+    ).toBe(false);
+    expect(
+      ProviderHeadroomCandidate.safeParse({
+        provider: "codex",
+        eligibility: "eligible",
+        reason: null,
+        limitingWindowId: "weekly",
+        limitingRemainingPercent: 60,
+        limitingResetsAt: "2026-12-25T09:00:00Z",
+        limitingUsedPercentAt: "2026-12-22T09:59:45Z",
+        earliestResetsAt: "2026-12-22T14:00:00Z",
+        authGeneration: 0,
         validity: "fresh",
       }).success,
     ).toBe(false);
@@ -553,7 +583,23 @@ describe("usage contracts", () => {
         limitingRemainingPercent: null,
         limitingResetsAt: null,
         limitingUsedPercentAt: null,
+        earliestResetsAt: null,
+        authGeneration: 1,
         validity: "unavailable",
+      }).success,
+    ).toBe(false);
+    expect(
+      ProviderHeadroomCandidate.safeParse({
+        provider: "agy",
+        eligibility: "blocked",
+        reason: "usage_stale",
+        limitingWindowId: null,
+        limitingRemainingPercent: null,
+        limitingResetsAt: null,
+        limitingUsedPercentAt: null,
+        earliestResetsAt: null,
+        authGeneration: -1,
+        validity: "stale",
       }).success,
     ).toBe(false);
   });
