@@ -3894,5 +3894,139 @@ async fn workflow_resume_failure_transitions_to_needs_you() {
     let needs_you = wait_workflow_status(&h, &run_id, "NEEDS_YOU").await;
     assert_eq!(needs_you["workflowRun"]["completedSteps"], 1);
     assert_eq!(needs_you["workflowRun"]["verifiedStepIndexes"], json!([0]));
+    let event_reason: String = db
+        .with_conn(|conn| {
+            let payload: String = conn.query_row(
+                "SELECT payload FROM events \
+                 WHERE type = 'workflow.run.needs_you' \
+                   AND json_extract(payload, '$.workflowRunId') = ?1 \
+                 ORDER BY seq DESC LIMIT 1",
+                [run_id.as_str()],
+                |r| r.get(0),
+            )?;
+            let val: Value = serde_json::from_str(&payload).expect("parse needs_you event");
+            Ok(val["reason"].as_str().unwrap_or("").to_string())
+        })
+        .expect("query needs_you event");
+    assert_eq!(event_reason, "stale_policy_epoch");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_needs_you_pending_delegation_survives_boot_recovery() {
+    let h = TestHarness::start("del-ny-boot", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-ny-boot").await;
+    let (repo, head) = h.init_git_repo("repo-ny-boot");
+    h.register_project("proj-wf-ny-boot", "WF NY Boot", &repo)
+        .await;
+    h.install_fake_af(&make_controllable_fake_af(
+        &h.root,
+        "af-run-ny-boot-1",
+        "af-run-ny-boot-1",
+        &head,
+        &head,
+    ));
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([{
+            "kind": "delegate_af",
+            "stepName": "implement",
+            "repoId": "proj-wf-ny-boot",
+            "taskSummary": "Survive needs_you boot",
+            "outputKey": "af_out"
+        }]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_step_id = "af_delegate_ny_boot".to_string();
+    let del_run_id = format!("wf:{run_id}:{del_step_id}");
+    let req_id = af_protocol::af_delegation_request_id(&del_run_id, &del_step_id);
+    let db = h.open_db();
+    let started_del = db
+        .approve_workflow_af_delegation(&WorkflowAfDelegationInput {
+            workflow_run_id: run_id.clone(),
+            handoff_id: hid.clone(),
+            generation: 1,
+            actor: "owner".to_string(),
+            create: CreateAfDelegationInput {
+                delegation_id: None,
+                request_id: req_id.clone(),
+                bot_id: bot_id.clone(),
+                run_id: del_run_id,
+                step_id: del_step_id.clone(),
+                repo_id: "proj-wf-ny-boot".to_string(),
+                task: "Survive needs_you boot".to_string(),
+                taint: false,
+                af_run_id: None,
+                status: AF_DELEGATION_STATUS_PENDING.to_string(),
+                receipt_json: Some(json!({
+                    "originKind": "workflow",
+                    "originBotId": bot_id,
+                    "originWorkflowRunId": run_id,
+                    "originHandoffId": hid,
+                    "origin": format!("bot:{del_step_id}"),
+                    "projectId": "proj-wf-ny-boot",
+                    "projectName": "WF NY Boot",
+                })),
+            },
+            submit_json: json!({
+                "startBody": {
+                    "project": "proj-wf-ny-boot",
+                    "requestId": req_id,
+                    "origin": format!("bot:{del_step_id}"),
+                    "title": "Survive needs_you boot",
+                    "task": "Survive needs_you boot",
+                    "managed": true
+                }
+            }),
+        })
+        .expect("seed pending delegation");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'NEEDS_YOU', state_seq = state_seq + 1 WHERE workflow_run_id = ?1",
+            [run_id.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("mark workflow NEEDS_YOU");
+    drop(db);
+
+    let h = h.restart(HostMode::Normal).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (st, trace) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run_id}/steps?includeDelegation=1"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{trace}");
+    assert_eq!(
+        trace["workflowRun"]["status"], "NEEDS_YOU",
+        "NEEDS_YOU workflow must not be auto-cancelled on boot recovery: {trace}"
+    );
+    assert_eq!(trace["workflowRun"]["completedSteps"], 0);
+    assert_eq!(count_lines(&h.root.join("af-start.log")), 0);
+    let db = h.open_db();
+    let del = db
+        .get_af_delegation(&started_del.delegation.delegation_id)
+        .expect("get delegation");
+    assert_eq!(del.status, AF_DELEGATION_STATUS_PENDING);
     h.shutdown().await;
 }

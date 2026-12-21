@@ -2603,6 +2603,63 @@ async fn close_orphaned_workflow_delegation(
     origin: &DelegationOrigin,
     reason: &'static str,
 ) {
+    let did_check = delegation_id.to_string();
+    let should_close = if target_status == AF_DELEGATION_STATUS_CANCELLED {
+        run_db(db, move |d| {
+            d.with_conn(|conn| {
+                let row: Option<(String, String, String, i64, i64, i64, i64)> = conn
+                    .query_row(
+                        "SELECT r.status, r.definition_sha256, l.definition_sha256, \
+                                l.generation, \
+                                COALESCE((SELECT MAX(h.generation) FROM workflow_handoffs AS h \
+                                          WHERE h.workflow_run_id = l.workflow_run_id \
+                                            AND h.step_index = l.step_index), 0), \
+                                r.current_step_index, l.step_index \
+                         FROM workflow_af_delegations AS l \
+                         JOIN workflow_runs AS r ON r.workflow_run_id = l.workflow_run_id \
+                         WHERE l.delegation_id = ?1 LIMIT 1",
+                        [did_check.as_str()],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                            ))
+                        },
+                    )
+                    .ok();
+                let Some((
+                    run_status,
+                    run_def_sha,
+                    link_def_sha,
+                    link_gen,
+                    latest_gen,
+                    cur_step_idx,
+                    link_step_idx,
+                )) = row
+                else {
+                    return Ok(false);
+                };
+                let is_terminal =
+                    matches!(run_status.as_str(), "CANCELLED" | "FAILED" | "SUCCEEDED");
+                let is_superseded = run_def_sha != link_def_sha
+                    || link_gen < latest_gen
+                    || cur_step_idx != link_step_idx;
+                Ok(is_terminal || (run_status == "RUNNING" && is_superseded))
+            })
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        true
+    };
+    if !should_close {
+        return;
+    }
     let did = delegation_id.to_string();
     let existing_receipt = run_db(db, move |d| d.get_af_delegation(&did))
         .await
@@ -2652,11 +2709,7 @@ async fn mark_workflow_run_needs_you_on_resume_failure(
                 "UPDATE workflow_runs \
                  SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?3 \
                  WHERE workflow_run_id = ?1 AND status = 'RUNNING' AND state_seq = ?2",
-                [
-                    wf_rid.as_str(),
-                    &expected_state_seq.to_string(),
-                    &now.to_string(),
-                ],
+                (wf_rid.as_str(), expected_state_seq, now),
             )?;
             if changed == 1 {
                 af_desk_db::write::append_event_on_conn(
