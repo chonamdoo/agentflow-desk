@@ -54,12 +54,12 @@ function isEligibleForChain(item: ProviderAccountWithStatus): boolean {
 
 function formatQuotaBadge(
   item: ProviderAccountWithStatus | undefined,
-  windows: readonly RateLimitWindow[],
+  _windows: readonly RateLimitWindow[],
   isBOff: boolean,
 ): { text: string; tone: "failed" | "needs" | "idle" } | null {
   if (isBOff) return null;
   if (!item) return { text: "잔여량 미확인", tone: "idle" };
-  const summary = accountQuotaSummary(item, windows);
+  const summary = accountQuotaSummary(item);
   if (summary.isLimited) return { text: "한도 도달", tone: "failed" };
   if (summary.remainingPercent !== null) {
     return {

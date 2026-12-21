@@ -473,6 +473,12 @@ function summarizeProviderQuotas(
     });
   }
   const byAccount = new Map<string, RateLimitWindow>();
+  const rankWindow = (w: RateLimitWindow): number => {
+    const rem = remainingLimit(w);
+    if (rem !== null) return rem;
+    if (w.status === "limited" || w.status === "restricted") return -1;
+    return Infinity;
+  };
   for (const w of windows) {
     if (!currentLimit(w, now)) continue;
     const key = w.accountId ?? `default:${w.provider}`;
@@ -481,7 +487,7 @@ function summarizeProviderQuotas(
       byAccount.set(key, w);
       continue;
     }
-    if ((remainingLimit(w) ?? Infinity) < (remainingLimit(prev) ?? Infinity)) {
+    if (rankWindow(w) < rankWindow(prev)) {
       byAccount.set(key, w);
     }
   }
@@ -798,7 +804,10 @@ export function AmbientStatusFooter({
             return quotas.map((quota) => {
               const firstForProvider = !seenProviders.has(quota.provider);
               seenProviders.add(quota.provider);
-              const isOut = quota.status === "limited" || quota.remainingPercent === 0;
+              const isOut =
+                quota.status === "limited" ||
+                quota.status === "restricted" ||
+                quota.remainingPercent === 0;
               const isWarn =
                 !isOut &&
                 (quota.status === "warning" ||

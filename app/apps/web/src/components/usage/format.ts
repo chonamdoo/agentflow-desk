@@ -199,5 +199,8 @@ export function remainingLimit(window?: RateLimitWindow) {
   }
   const used = window.usedPercent;
   if (used == null || !Number.isFinite(used)) return null;
+  if ((window.status === "limited" || window.status === "restricted") && used < 100) {
+    return null;
+  }
   return Math.max(0, Math.min(100, 100 - Math.round(used)));
 }

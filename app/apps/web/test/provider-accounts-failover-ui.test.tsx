@@ -750,7 +750,7 @@ describe("Multi-account & session settings UI (#1989)", () => {
       ],
     };
 
-    const pairedSummary = accountQuotaSummary(pairedAccount, [], nowMs);
+    const pairedSummary = accountQuotaSummary(pairedAccount, nowMs);
     expect(pairedSummary.remainingPercent).toBe(10);
     expect(pairedSummary.limitingWindowId).toBe("weekly");
     expect(pairedSummary.limitingResetsAt).toBe("2026-12-22T23:00:00.000Z");
@@ -772,7 +772,7 @@ describe("Multi-account & session settings UI (#1989)", () => {
       earliestResetsAt: null,
       authGeneration: 1,
     };
-    const restrictedSummary = accountQuotaSummary(restrictedUnmeasured, [], nowMs);
+    const restrictedSummary = accountQuotaSummary(restrictedUnmeasured, nowMs);
     expect(restrictedSummary.remainingPercent).toBeNull();
     expect(restrictedSummary.isLimited).toBe(true);
     expect(restrictedSummary.isRestricted).toBe(true);
@@ -792,7 +792,7 @@ describe("Multi-account & session settings UI (#1989)", () => {
       earliestResetsAt: null,
       authGeneration: 1,
     };
-    const staleSummary = accountQuotaSummary(staleAccount, [], nowMs);
+    const staleSummary = accountQuotaSummary(staleAccount, nowMs);
     expect(staleSummary.isStaleOrExpired).toBe(true);
     expect(staleSummary.remainingPercent).toBeNull();
     expect(staleSummary.limitingUsedPercentAt).toBe("2026-12-22T06:10:00.000Z");
@@ -802,11 +802,54 @@ describe("Multi-account & session settings UI (#1989)", () => {
       worstRemainingPercent: 42,
       resetsAt: "2026-12-22T18:00:00.000Z",
     });
-    const legacySummary = accountQuotaSummary(legacyAccount, [], nowMs);
+    const legacySummary = accountQuotaSummary(legacyAccount, nowMs);
     expect(legacySummary.remainingPercent).toBe(42);
     expect(legacySummary.hasPairedLimitingSummary).toBe(false);
     expect(legacySummary.limitingResetsAt).toBeNull();
     expect(legacySummary.limitingWindowId).toBeNull();
+
+    const atomicAccount = makeAccount("cx-atomic", "codex", 5, {
+      alias: "계정 E",
+      worstRemainingPercent: 10,
+      resetsAt: null,
+    });
+    atomicAccount.status.quotaSnapshot = {
+      ...atomicAccount.status.quotaSnapshot,
+      limitingWindowId: "weekly",
+      limitingRemainingPercent: 10,
+      limitingResetsAt: null,
+      limitingUsedPercentAt: null,
+      earliestResetsAt: null,
+      authGeneration: 2,
+    };
+    atomicAccount.status.usage = {
+      dataSource: "official_cli",
+      fetchedAt: "2026-12-22T09:00:00.000Z",
+      nextFetchAllowedAt: "2026-12-22T09:01:00.000Z",
+      resetsAt: "2026-12-22T18:00:00.000Z",
+      validity: "fresh",
+      unavailableReason: null,
+      limitingWindowId: "5h",
+      limitingRemainingPercent: 80,
+      limitingResetsAt: "2026-12-22T18:00:00.000Z",
+      limitingUsedPercentAt: "2026-12-22T09:00:00.000Z",
+      earliestResetsAt: "2026-12-22T18:00:00.000Z",
+      authGeneration: 1,
+    };
+    const atomicSummary = accountQuotaSummary(atomicAccount, nowMs);
+    expect(atomicSummary.limitingWindowId).toBe("weekly");
+    expect(atomicSummary.remainingPercent).toBe(10);
+    expect(atomicSummary.limitingResetsAt).toBeNull();
+    expect(atomicSummary.limitingUsedPercentAt).toBeNull();
+
+    const limitedWithStalePct = makeAccount("cx-limited-stale", "codex", 6, {
+      alias: "계정 F",
+      worstRemainingPercent: 80,
+      quotaStatus: "limited",
+    });
+    const limitedStaleSummary = accountQuotaSummary(limitedWithStalePct, nowMs);
+    expect(limitedStaleSummary.isLimited).toBe(true);
+    expect(limitedStaleSummary.remainingPercent).toBeNull();
 
     const accounts = [pairedAccount, restrictedUnmeasured, staleAccount, legacyAccount];
     const client = createMockClient();

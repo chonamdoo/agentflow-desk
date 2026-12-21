@@ -362,7 +362,9 @@ function ServiceButton({
                                 <span>{period}</span>
                                 <b>
                                   {pct === null
-                                    ? t("subscriptions.unknown")
+                                    ? w.status === "limited" || w.status === "restricted"
+                                      ? t("subscriptions.limited")
+                                      : t("subscriptions.unknown")
                                     : t("subscriptions.remaining", { pct })}
                                 </b>
                               </div>

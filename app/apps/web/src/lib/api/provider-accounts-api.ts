@@ -294,11 +294,21 @@ export function classifyAccountRecovery(
     item.status.quotaSnapshot.status === "limited" ||
     item.status.quotaSnapshot.status === "restricted"
   ) {
-    const resetsAt =
-      item.status.quotaSnapshot.limitingResetsAt ??
-      item.status.usage?.limitingResetsAt ??
-      item.status.usage?.resetsAt ??
-      item.status.quotaSnapshot.resetsAt;
+    const snap = item.status.quotaSnapshot;
+    const usage = item.status.usage;
+    const snapHasPaired =
+      snap.limitingWindowId !== undefined ||
+      snap.limitingRemainingPercent !== undefined ||
+      snap.limitingResetsAt !== undefined;
+    const usageHasPaired =
+      usage?.limitingWindowId !== undefined ||
+      usage?.limitingRemainingPercent !== undefined ||
+      usage?.limitingResetsAt !== undefined;
+    const resetsAt = snapHasPaired
+      ? (snap.limitingResetsAt ?? null)
+      : usageHasPaired
+        ? (usage?.limitingResetsAt ?? null)
+        : (snap.resetsAt ?? usage?.resetsAt ?? null);
     return {
       kind: "limit_exhausted",
       dedupeKey,
@@ -743,7 +753,6 @@ function isWindowExpired(resetsAt: string | null, nowMs: number): boolean {
 
 export function accountQuotaSummary(
   item: ProviderAccountWithStatus,
-  _windows: readonly RateLimitWindow[] = [],
   nowMs = Date.now(),
 ): AccountQuotaSummary {
   const signedOut =
@@ -767,23 +776,22 @@ export function accountQuotaSummary(
 
   const snap = item.status.quotaSnapshot;
   const usage = item.status.usage;
-  const hasPairedLimitingSummary =
+  const snapHasPaired =
     snap.limitingWindowId !== undefined ||
     snap.limitingRemainingPercent !== undefined ||
-    snap.limitingResetsAt !== undefined ||
+    snap.limitingResetsAt !== undefined;
+  const usageHasPaired =
     usage?.limitingWindowId !== undefined ||
     usage?.limitingRemainingPercent !== undefined ||
     usage?.limitingResetsAt !== undefined;
+  const pairedSource = snapHasPaired ? snap : usageHasPaired ? usage : null;
+  const hasPairedLimitingSummary = pairedSource !== null;
 
-  const rawLimitingWindowId = snap.limitingWindowId ?? usage?.limitingWindowId ?? null;
-  const rawLimitingRemaining =
-    snap.limitingRemainingPercent !== undefined
-      ? snap.limitingRemainingPercent
-      : (usage?.limitingRemainingPercent ?? null);
-  const rawLimitingResetsAt = snap.limitingResetsAt ?? usage?.limitingResetsAt ?? null;
-  const rawLimitingUsedPercentAt =
-    snap.limitingUsedPercentAt ?? usage?.limitingUsedPercentAt ?? null;
-  const rawEarliestResetsAt = snap.earliestResetsAt ?? usage?.earliestResetsAt ?? null;
+  const rawLimitingWindowId = pairedSource?.limitingWindowId ?? null;
+  const rawLimitingRemaining = pairedSource?.limitingRemainingPercent ?? null;
+  const rawLimitingResetsAt = pairedSource?.limitingResetsAt ?? null;
+  const rawLimitingUsedPercentAt = pairedSource?.limitingUsedPercentAt ?? null;
+  const rawEarliestResetsAt = pairedSource?.earliestResetsAt ?? null;
 
   const snapStatus = snap.status;
   const validity = usage?.validity;
@@ -815,10 +823,11 @@ export function accountQuotaSummary(
   const isLimited = snapStatus === "limited" || isRestricted;
 
   if (hasPairedLimitingSummary) {
-    const remainingPercent =
+    const parsedRemaining =
       typeof rawLimitingRemaining === "number" && Number.isFinite(rawLimitingRemaining)
         ? Math.max(0, Math.min(100, Math.round(rawLimitingRemaining)))
         : null;
+    const remainingPercent = isLimited && parsedRemaining !== 0 ? null : parsedRemaining;
     return {
       remainingPercent,
       isLimited,
@@ -832,10 +841,11 @@ export function accountQuotaSummary(
     };
   }
 
-  const legacyRemaining =
+  const parsedLegacy =
     typeof snap.worstRemainingPercent === "number" && Number.isFinite(snap.worstRemainingPercent)
       ? Math.max(0, Math.min(100, Math.round(snap.worstRemainingPercent)))
       : null;
+  const legacyRemaining = isLimited && parsedLegacy !== 0 ? null : parsedLegacy;
 
   return {
     remainingPercent: legacyRemaining,
@@ -869,7 +879,7 @@ export function isEligibleForAccountFailover(
 
 export function sortBackupCandidates(
   candidates: readonly ProviderAccountWithStatus[],
-  windows: readonly RateLimitWindow[],
+  _windows: readonly RateLimitWindow[],
   isBOff: boolean,
   nowMs = Date.now(),
 ): ProviderAccountWithStatus[] {
@@ -880,8 +890,8 @@ export function sortBackupCandidates(
     );
   }
   return copy.sort((a, b) => {
-    const qa = accountQuotaSummary(a, windows, nowMs);
-    const qb = accountQuotaSummary(b, windows, nowMs);
+    const qa = accountQuotaSummary(a, nowMs);
+    const qb = accountQuotaSummary(b, nowMs);
     if (qa.isLimited !== qb.isLimited) return qa.isLimited ? 1 : -1;
     const scoreA = qa.remainingPercent ?? -1;
     const scoreB = qb.remainingPercent ?? -1;

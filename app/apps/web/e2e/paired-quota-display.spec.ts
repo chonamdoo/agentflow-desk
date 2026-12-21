@@ -164,10 +164,12 @@ test("PR 08 paired quota display on real af-desk-server without route mocking", 
 
     const restrictedRow = page.getByTestId(`provider-account-row-${restrictedId}`);
     await expect(restrictedRow).toBeVisible();
+    await expect(restrictedRow).toContainText(/구독 한도에 도달했어요|사용 제한 중/);
     await expect(restrictedRow).not.toContainText("0%");
 
     const staleRow = page.getByTestId(`provider-account-row-${staleId}`);
     await expect(staleRow).toBeVisible();
+    await expect(staleRow).toContainText(/사용량 정보가 오래되었습니다|정보 미제공/);
     await expect(staleRow).not.toContainText("45%");
 
     await page.setViewportSize({ width: 390, height: 844 });

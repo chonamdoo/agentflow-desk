@@ -498,19 +498,18 @@ export function ModelPicker({
                     typeof rawPct === "number" && Number.isFinite(rawPct)
                       ? Math.max(0, Math.min(100, Math.round(rawPct)))
                       : null;
-                  const limited =
-                    !isStaleOrExpired &&
-                    (snap.status === "limited" || snap.status === "restricted");
+                  const restricted = !isStaleOrExpired && snap.status === "restricted";
+                  const limited = !isStaleOrExpired && (snap.status === "limited" || restricted);
                   return (
                     <option key={entry.account.id} value={entry.account.id}>
                       {displayName}
-                      {limited && pct === null
-                        ? " (한도 도달)"
+                      {limited && pct !== 0
+                        ? restricted
+                          ? " (사용 제한)"
+                          : " (한도 도달)"
                         : pct !== null
                           ? ` (${pct}%)`
-                          : limited
-                            ? " (한도 도달)"
-                            : ""}
+                          : ""}
                     </option>
                   );
                 })}

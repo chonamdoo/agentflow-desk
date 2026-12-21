@@ -1391,4 +1391,34 @@ describe("Sidebar subscription limits", () => {
     });
     expect(claudeBtn.getAttribute("aria-label")).not.toContain("0%");
   });
+
+  it("prioritizes unmeasured restricted window over healthy 80% window in AmbientStatusFooter fallback", async () => {
+    const { client } = await fixture();
+    const futureReset = new Date(Date.now() + 3_600_000).toISOString();
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({
+      windows: [
+        reading("5h", 20, {
+          provider: "codex",
+          accountId: "cx-1",
+          accountLabel: "Work",
+          status: "ok",
+          resetsAt: futureReset,
+        }),
+        reading("weekly", null, {
+          provider: "codex",
+          accountId: "cx-1",
+          accountLabel: "Work",
+          status: "restricted",
+          resetsAt: futureReset,
+        }),
+      ],
+      warnPercent: 85,
+      billing: { codex: "subscription" },
+    });
+
+    renderWithClient(<AmbientStatusFooter enableLiveQuota />, client, { withRouter: true });
+    const footer = await screen.findByTestId("statusbar-quota-codex");
+    expect(footer.textContent).toContain("weekly");
+    expect(footer.textContent).not.toContain("80%");
+  });
 });
