@@ -157,6 +157,7 @@ public final class PersonalDeviceStore {
     public private(set) var statusBanner: String?
     public private(set) var errorBanner: String?
     public private(set) var scenePhase: PersonalScenePhase = .active
+    public private(set) var estopActive: Bool
     public private(set) var trackedWebSessionId: String?
 
     public var isSceneActive: Bool { scenePhase == .active }
@@ -178,12 +179,14 @@ public final class PersonalDeviceStore {
         client: any PersonalDeviceClientProtocol,
         calendarProvider: any PersonalCalendarBusyProviding = EventKitCalendarBusyProvider(),
         biometrics: any BiometricAuthenticator = LocalBiometricAuthenticator(),
+        estopActive: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.boundary = boundary
         self.client = client
         self.calendarProvider = calendarProvider
         self.biometrics = biometrics
+        self.estopActive = estopActive
         self.now = now
         let initialAuth = calendarProvider.authorizationState()
         self.calendarAuth = initialAuth
@@ -198,11 +201,17 @@ public final class PersonalDeviceStore {
         boundary.isStandardVerified && (scenePhase == .active || (scenePhase == .inactive && isBiometricPromptActive))
     }
 
+    public func observeEstop(_ active: Bool) {
+        guard estopActive != active else { return }
+        estopActive = active
+    }
+
     public func canExecuteAction(_ action: PersonalActionRecord) -> Bool {
         Wave3ParityPolicy.canExecutePersonalAction(
             scope: boundary.scope,
             capabilities: capabilities,
             action: action,
+            estopActive: estopActive,
             now: now()
         ) && (scenePhase == .active || (scenePhase == .inactive && isBiometricPromptActive))
     }
@@ -211,7 +220,8 @@ public final class PersonalDeviceStore {
         Wave3ParityPolicy.canReconcilePersonalAction(
             scope: boundary.scope,
             capabilities: capabilities,
-            action: action
+            action: action,
+            estopActive: estopActive
         ) && scenePhase == .active
     }
 
@@ -246,7 +256,7 @@ public final class PersonalDeviceStore {
     public var actionsSlice: PersonalActionsSlice {
         PersonalActionsSlice(
             canApprove: canPerformMutations,
-            canExecute: canPerformMutations && capabilities.schemaVerified && capabilities.assistAction == .available,
+            canExecute: !estopActive && canPerformMutations && capabilities.schemaVerified && capabilities.assistAction == .available,
             actions: actions,
             busyActionId: busyActionId
         )

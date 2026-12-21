@@ -257,20 +257,36 @@ struct ProjectWorkspace: View {
     }
 }
 
+enum SessionArchiveOutcomeHandler {
+    static func handle(
+        _ outcome: SessionArchiveOutcome,
+        onNotice: (String) -> Void,
+        reload: () -> Void
+    ) {
+        if outcome.worktree.status.isPreserved {
+            onNotice(outcome.worktree.message ?? outcome.worktree.status.localizedLabelKo)
+        }
+        reload()
+    }
+}
+
 struct SessionActions: View {
     let session: ProjectSessionSummary
     let connection: ConnectionStore
+    var onArchiveNotice: ((String) -> Void)? = nil
     let reload: @MainActor @Sendable () -> Void
     @State private var action = WorkspaceAction()
     @State private var title = ""
     @State private var renaming = false
     @State private var confirming = false
     @State private var archiveNotice: String?
+    @State private var archivedLocally = false
 
     var body: some View {
+        let effectivelyArchived = session.isArchived || archivedLocally
         if connection.state.canEditWorkspace {
             HStack {
-                if !session.isArchived {
+                if !effectivelyArchived {
                     Button("이름 변경") { title = session.title; renaming = true }
                         .alert("대화 이름 변경", isPresented: $renaming) {
                             TextField("대화 이름", text: $title)
@@ -283,9 +299,9 @@ struct SessionActions: View {
                 }
                 Spacer()
                 if action.busy { ProgressView() }
-                if session.isArchived {
+                if effectivelyArchived && session.isArchived {
                     Button("복원") { archive(false) }
-                } else {
+                } else if !effectivelyArchived {
                     Button("보관") { confirming = true }
                         .disabled(session.isActiveTurn)
                         .confirmationDialog("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming, titleVisibility: .visible) {
@@ -309,11 +325,20 @@ struct SessionActions: View {
         action.runResult(connection, operation: { [session] in
             try await $0.setArchivedOutcome(value, session: session)
         }, success: { outcome in
-            if outcome.worktree.status.isPreserved {
-                archiveNotice = outcome.worktree.message ?? outcome.worktree.status.localizedLabelKo
-            } else {
-                reload()
+            if value {
+                archivedLocally = true
             }
+            SessionArchiveOutcomeHandler.handle(
+                outcome,
+                onNotice: { message in
+                    if let onArchiveNotice {
+                        onArchiveNotice(message)
+                    } else {
+                        archiveNotice = message
+                    }
+                },
+                reload: reload
+            )
         })
     }
 }
@@ -325,16 +350,24 @@ private struct ArchivedSessions: View {
     @State private var sessions: [ProjectSessionSummary]?
     @State private var revision = 0
     @State private var failure: String?
+    @State private var archiveNotice: String?
 
     var body: some View {
         VStack(alignment: .leading) {
+            if let archiveNotice {
+                InlineNotice(tone: .needs, icon: "folder", title: "보관 결과", detail: archiveNotice)
+            }
             if let failure {
                 EmptyStateCard(title: "보관함을 불러오지 못했습니다", detail: failure, actionTitle: "다시 불러오기") { revision += 1 }
             } else if let sessions {
                 if sessions.isEmpty { Text("보관한 대화가 없습니다.") }
                 ForEach(sessions) { session in
                     Text(session.title).font(.headline)
-                    SessionActions(session: session, connection: connection) { revision += 1; store.send(.load) }
+                    SessionActions(
+                        session: session,
+                        connection: connection,
+                        onArchiveNotice: { archiveNotice = $0 }
+                    ) { revision += 1; store.send(.load) }
                     Divider()
                 }
             } else { ProgressView("보관함 불러오는 중") }

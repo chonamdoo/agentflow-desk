@@ -29,6 +29,7 @@ public struct EvidenceListView: View {
     @State private var choosing = false
     @State private var searching = false
     @State private var searchQuery = ""
+    @State private var archiveNotice: String?
     @FocusState private var searchFocused: Bool
 
     public init(
@@ -117,6 +118,10 @@ public struct EvidenceListView: View {
             choosing = false
             searching = false
             searchQuery = ""
+            archiveNotice = nil
+        }
+        .onChange(of: selectedProjectId) { _, _ in
+            archiveNotice = nil
         }
     }
 
@@ -347,6 +352,14 @@ public struct EvidenceListView: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .agentFlowCard()
                                 }
+                                if let archiveNotice, page == .overview {
+                                    InlineNotice(
+                                        tone: .needs,
+                                        icon: "folder",
+                                        title: "보관 결과",
+                                        detail: archiveNotice
+                                    )
+                                }
                                 ForEach(page == .overview ? project.sessions : []) { session in
                                     Button {
                                         onOpenSession?(session, project)
@@ -376,7 +389,11 @@ public struct EvidenceListView: View {
                                     }
                                     .buttonStyle(TactileCardButtonStyle())
                                     if let projects {
-                                        SessionActions(session: session, connection: connection) { projects.send(.load) }
+                                        SessionActions(
+                                            session: session,
+                                            connection: connection,
+                                            onArchiveNotice: { archiveNotice = $0 }
+                                        ) { projects.send(.load) }
                                     }
                                 }
                                 ForEach(projectRuns) { card in

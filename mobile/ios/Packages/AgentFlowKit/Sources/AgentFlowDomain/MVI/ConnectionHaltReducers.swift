@@ -61,6 +61,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var devicesError: String?
     public var errorMessage: String?
     public var requiresRepair: Bool
+    public var isSigningOut: Bool
 
     public init(
         profiles: [RemoteHostProfile] = [],
@@ -87,7 +88,8 @@ public struct ConnectionState: Sendable, Equatable {
         hostEnvironment: HostEnvironmentState = .idle,
         devicesError: String? = nil,
         errorMessage: String? = nil,
-        requiresRepair: Bool = false
+        requiresRepair: Bool = false,
+        isSigningOut: Bool = false
     ) {
         self.profiles = profiles
         self.activeProfileId = activeProfileId
@@ -109,6 +111,7 @@ public struct ConnectionState: Sendable, Equatable {
         self.devicesError = devicesError
         self.errorMessage = errorMessage
         self.requiresRepair = requiresRepair
+        self.isSigningOut = isSigningOut
     }
 
     public var shouldPollInForeground: Bool {
@@ -508,11 +511,13 @@ public struct ConnectionReducer: MviReducer {
         case .sessionUnauthorized:
             next.requiresRepair = true
             next.isCheckingHealth = false
+            next.isSigningOut = false
             next.health = nil
             next.errorMessage = "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요."
             return ReduceResult(state: next)
 
         case .devicesFailed(let message):
+            next.isSigningOut = false
             next.devicesError = message
             return ReduceResult(state: next)
 
@@ -522,7 +527,8 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next, effects: [.disconnectCurrent(profileId: active.id)])
 
         case .signOutThisDevice:
-            guard let active = next.activeProfile else { return ReduceResult(state: next) }
+            guard let active = next.activeProfile, !next.isSigningOut else { return ReduceResult(state: next) }
+            next.isSigningOut = true
             next.devicesError = nil
             return ReduceResult(state: next, effects: [.signOutCurrent(profileId: active.id)])
 
@@ -534,6 +540,7 @@ public struct ConnectionReducer: MviReducer {
             next.serverPush = nil
             next.pushRegistration = .notRegistered
             next.requiresRepair = false
+            next.isSigningOut = false
             return ReduceResult(state: next)
         }
     }

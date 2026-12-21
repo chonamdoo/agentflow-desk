@@ -878,6 +878,7 @@ public struct RootView: View {
                 bots: stores.bots,
                 projects: stores.projects,
                 accountFailover: stores.accountFailover,
+                estopActive: stores.halt.state.estop.active,
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },
                 onOpenUsage: { router.push(.usage) },
@@ -894,7 +895,10 @@ public struct RootView: View {
             )
                 .onAppear { stores.bots.send(.loadConnectors) }
         case .personalDevice:
-            SettingsPersonalDeviceGate(connection: stores.connection)
+            SettingsPersonalDeviceGate(
+                connection: stores.connection,
+                estopActive: stores.halt.state.estop.active
+            )
         case .appUpdates:
             AppUpdateView(
                 store: stores.appUpdates,

@@ -394,6 +394,34 @@ final class SignOutClientTests: XCTestCase {
         }
         XCTAssertEqual(fixture.api.connectionIdStore.connectionId(for: fixture.host.baseURL), "conn-keep")
     }
+
+    func testConnectionReducerBlocksDuplicateSignOutWhileInFlightAndResets() throws {
+        let host = RemoteHostProfile(
+            id: "desk-so",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")),
+            scope: .readonly
+        )
+        let reducer = ConnectionReducer()
+        let initial = ConnectionState(profiles: [host], activeProfileId: host.id)
+        let first = reducer.reduce(state: initial, intent: .signOutThisDevice)
+        XCTAssertTrue(first.state.isSigningOut)
+        XCTAssertEqual(first.effects, [.signOutCurrent(profileId: host.id)])
+
+        let duplicate = reducer.reduce(state: first.state, intent: .signOutThisDevice)
+        XCTAssertTrue(duplicate.state.isSigningOut)
+        XCTAssertTrue(duplicate.effects.isEmpty)
+
+        let failed = reducer.reduce(state: first.state, intent: .devicesFailed("boom"))
+        XCTAssertFalse(failed.state.isSigningOut)
+
+        let unauthorized = reducer.reduce(state: first.state, intent: .sessionUnauthorized)
+        XCTAssertFalse(unauthorized.state.isSigningOut)
+
+        let done = reducer.reduce(state: first.state, intent: .disconnected(host.id))
+        XCTAssertFalse(done.state.isSigningOut)
+        XCTAssertNil(done.state.activeProfile)
+    }
 }
 
 final class SessionArchiveClientTests: XCTestCase {
@@ -445,6 +473,49 @@ final class SessionArchiveClientTests: XCTestCase {
         XCTAssertFalse(unarchived.session.isArchived)
         XCTAssertEqual(unarchived.worktree.status, .none)
         XCTAssertEqual(Wave3StubURLProtocol.requests.last?.path, "/api/sessions/s1/unarchive")
+    }
+
+    func testPreservedWorktreeArchiveAlwaysReloadsAndSurfacesNotice() {
+        let session = ProjectSessionSummary(
+            id: "s1",
+            projectId: "p1",
+            title: "Session 1",
+            status: "idle",
+            archivedAt: "2026-12-21T12:00:00Z"
+        )
+        let preserved = SessionArchiveOutcome(
+            session: session,
+            worktree: SessionWorktreeOutcome(
+                status: .keptChanges,
+                rawStatus: "kept_changes",
+                message: "Uncommitted changes preserved"
+            ),
+            seq: 44
+        )
+        var notices: [String] = []
+        var reloadCount = 0
+        SessionArchiveOutcomeHandler.handle(
+            preserved,
+            onNotice: { notices.append($0) },
+            reload: { reloadCount += 1 }
+        )
+        XCTAssertEqual(notices, ["Uncommitted changes preserved"])
+        XCTAssertEqual(reloadCount, 1)
+
+        let clean = SessionArchiveOutcome(
+            session: session,
+            worktree: SessionWorktreeOutcome(status: .removed, rawStatus: "removed", message: nil),
+            seq: 45
+        )
+        notices = []
+        reloadCount = 0
+        SessionArchiveOutcomeHandler.handle(
+            clean,
+            onNotice: { notices.append($0) },
+            reload: { reloadCount += 1 }
+        )
+        XCTAssertTrue(notices.isEmpty)
+        XCTAssertEqual(reloadCount, 1)
     }
 }
 

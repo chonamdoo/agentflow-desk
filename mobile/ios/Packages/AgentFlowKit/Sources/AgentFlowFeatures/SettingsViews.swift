@@ -202,6 +202,7 @@ public struct SettingsView: View {
     private let bots: BotsStore?
     private let projects: ProjectsStore?
     private let accountFailover: AccountFailoverStore?
+    private let estopActive: Bool
     private let reviewConfigClient: (any ReviewConfigClientProtocol)?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let mcpInstalls: [McpInstallSummary]
@@ -241,6 +242,7 @@ public struct SettingsView: View {
         bots: BotsStore? = nil,
         projects: ProjectsStore? = nil,
         accountFailover: AccountFailoverStore? = nil,
+        estopActive: Bool = false,
         reviewConfigClient: (any ReviewConfigClientProtocol)? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         mcpInstalls: [McpInstallSummary] = [],
@@ -259,6 +261,7 @@ public struct SettingsView: View {
         self.bots = bots
         self.projects = projects
         self.accountFailover = accountFailover
+        self.estopActive = estopActive
         self.reviewConfigClient = reviewConfigClient
         self.recallClient = recallClient
         self.mcpInstalls = mcpInstalls
@@ -349,7 +352,7 @@ public struct SettingsView: View {
                     )
                 }
                 if page == .personalDevice {
-                    SettingsPersonalDeviceGate(connection: connection)
+                    SettingsPersonalDeviceGate(connection: connection, estopActive: estopActive)
                 }
                 if page == .flow, let controls {
                     WorkflowDirectory(connection: connection, bots: bots?.state.bots ?? [], router: controls.router) {

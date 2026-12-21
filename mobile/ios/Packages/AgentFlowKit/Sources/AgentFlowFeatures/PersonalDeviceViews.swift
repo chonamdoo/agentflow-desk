@@ -879,15 +879,18 @@ private struct PersonalActionReviewSheet: View {
 
 struct SettingsPersonalDeviceGate: View {
     let connection: ConnectionStore
+    let estopActive: Bool
     let clientOverride: (any PersonalDeviceClientProtocol)?
     @State private var store: PersonalDeviceStore?
     @State private var storeBoundary: PersonalDeviceBoundaryKey?
 
     init(
         connection: ConnectionStore,
+        estopActive: Bool = false,
         clientOverride: (any PersonalDeviceClientProtocol)? = nil
     ) {
         self.connection = connection
+        self.estopActive = estopActive
         self.clientOverride = clientOverride
     }
 
@@ -906,10 +909,14 @@ struct SettingsPersonalDeviceGate: View {
                 )
             }
         }
+        .onChange(of: estopActive, initial: true) { _, next in
+            store?.observeEstop(next)
+        }
         .task(id: currentBoundary) {
             let boundary = currentBoundary
             if let existing = store {
                 existing.observeConnection(connection.state)
+                existing.observeEstop(estopActive)
             }
             guard let client = clientOverride ?? connection.state.workspace?.personalDeviceClient() else {
                 store = nil
@@ -917,7 +924,7 @@ struct SettingsPersonalDeviceGate: View {
                 return
             }
             if store == nil || storeBoundary != boundary {
-                let created = PersonalDeviceStore(boundary: boundary, client: client)
+                let created = PersonalDeviceStore(boundary: boundary, client: client, estopActive: estopActive)
                 store = created
                 storeBoundary = boundary
                 await created.refreshOverview()

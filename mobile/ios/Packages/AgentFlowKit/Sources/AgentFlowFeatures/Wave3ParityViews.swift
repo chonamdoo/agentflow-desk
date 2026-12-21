@@ -445,18 +445,24 @@ struct SettingsSignOutGate: View {
 
     var body: some View {
         let hasProfile = connection.state.activeProfile != nil
+        let isSigningOut = connection.state.isSigningOut
         if Wave3ParityPolicy.canSignOut(hasActiveProfile: hasProfile) {
             let palette = AgentFlowPalette.resolved(for: colorScheme)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                Button("현재 호스트 로그아웃") { confirmingSignOut = true }
-                    .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .accessibilityIdentifier("settings-sign-out-button")
+                Button(isSigningOut ? "로그아웃 중..." : "현재 호스트 로그아웃") {
+                    guard !isSigningOut else { return }
+                    confirmingSignOut = true
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(isSigningOut)
+                .accessibilityIdentifier("settings-sign-out-button")
                 Text("서버 세션과 푸시 등록을 정리한 뒤 이 기기의 로컬 연결 정보를 지웁니다. 읽기 전용 연결에서도 실행할 수 있습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
             .confirmationDialog("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut, titleVisibility: .visible) {
                 Button("로그아웃", role: .destructive) {
+                    guard !connection.state.isSigningOut else { return }
                     connection.send(.signOutThisDevice)
                 }
                 Button("취소", role: .cancel) {}

@@ -289,4 +289,64 @@ final class Wave3PermissionTests: XCTestCase {
         }
         XCTAssertTrue(Wave3StubURLProtocol.requests.isEmpty)
     }
+
+    @MainActor
+    func testPersonalDeviceStoreBlocksExecuteAndReconcileDuringEstop() async throws {
+        struct NoopCalendarProvider: PersonalCalendarBusyProviding {
+            func authorizationState() -> PersonalCalendarAuthorizationState { .notDetermined }
+            func requestAccess() async -> PersonalCalendarAuthorizationState { .denied }
+            func availableCalendars() -> [PersonalCalendarDescriptor] { [] }
+            func fetchBusyIntervals(calendarIds: Set<String>, scope: PersonalCalendarBusyScope) throws -> [PersonalBusyInterval] { [] }
+        }
+        let fixture = try await Wave3TestHarness.makeFixture(scope: .standard, hostId: "host-estop")
+        let action = makeSampleAction()
+        let uncertain = makeSampleAction(state: .outcomeUncertain, rawState: "outcome_uncertain")
+        let snapshotJSON = """
+        {
+          "capabilities": {
+            "schema": 1,
+            "items": {
+              "personal_assist.action": { "state": "available" }
+            }
+          }
+        }
+        """
+        let actionsJSON = "{\"actions\":[\(makeActionSummaryJSON(state: "pending_approval", outcomeCode: "approved")),\(makeActionSummaryJSON(actionId: "act_2", effectId: "eff_2", state: "outcome_uncertain", outcomeCode: "dispatch_timeout"))]}"
+        Wave3StubURLProtocol.install { req, _ in
+            if req.url?.path == "/api/snapshot" { return (200, Data(snapshotJSON.utf8)) }
+            if req.url?.path == "/api/connectors" { return (200, Data("{\"connectors\":[]}".utf8)) }
+            if req.url?.path == "/api/personal-connections/actions" { return (200, Data(actionsJSON.utf8)) }
+            return (500, Data("{\"error\":{\"code\":\"unexpected\"}}".utf8))
+        }
+        let boundary = PersonalDeviceBoundaryKey(
+            profileId: fixture.host.id,
+            environmentId: fixture.host.environmentId,
+            baseURL: fixture.host.baseURL.absoluteString,
+            scope: .standard,
+            pairedGeneration: 0,
+            requiresRepair: false
+        )
+        let store = PersonalDeviceStore(
+            boundary: boundary,
+            client: fixture.personal,
+            calendarProvider: NoopCalendarProvider(),
+            estopActive: false,
+            now: { Date(timeIntervalSince1970: 1766318500) }
+        )
+        await store.refreshOverview()
+        XCTAssertTrue(store.actionsSlice.canExecute)
+        XCTAssertTrue(store.canExecuteAction(action))
+        XCTAssertTrue(store.canReconcileAction(uncertain))
+
+        store.observeEstop(true)
+        XCTAssertFalse(store.actionsSlice.canExecute)
+        XCTAssertFalse(store.canExecuteAction(action))
+        XCTAssertFalse(store.canReconcileAction(uncertain))
+
+        let requestCountBefore = Wave3StubURLProtocol.requests.count
+        await store.executeAction(action)
+        await store.reconcileAction(uncertain, providerResultId: nil)
+        XCTAssertEqual(Wave3StubURLProtocol.requests.count, requestCountBefore)
+        XCTAssertNotNil(store.errorBanner)
+    }
 }
