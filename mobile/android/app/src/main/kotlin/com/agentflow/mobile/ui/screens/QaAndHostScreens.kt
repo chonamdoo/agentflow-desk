@@ -70,6 +70,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.DesktopConnectionState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.MobileScope
@@ -270,7 +271,7 @@ fun HostModeDetailScreen(
     pendingQaCount: Int = 0,
     onOpenApprovals: (() -> Unit)? = null,
     onOpenQaList: (() -> Unit)? = null,
-    desktopConnected: Boolean = status?.desktopConnected ?: true,
+    desktopConnectionState: DesktopConnectionState = status?.desktopConnectionState ?: DesktopConnectionState.UNKNOWN,
 ) {
     val tokens = AgentFlowTokens.colors
     val mode = status?.mode ?: HostMode.NORMAL
@@ -422,23 +423,44 @@ fun HostModeDetailScreen(
                 }
             }
             HostMode.NORMAL -> {
-                if (RemoteAlivePolicy.shouldShow(mode, desktopConnected)) {
-                    item {
-                        RemoteAlivePanel(
-                            qaNodeOnline = qaNodeOnline,
-                            pendingApprovalCount = pendingApprovalCount,
-                            pendingQaCount = pendingQaCount,
-                            onOpenApprovals = onOpenApprovals,
-                            onOpenQaList = onOpenQaList,
-                        )
+                when {
+                    status == null -> {
+                        item {
+                            NoticeBox(
+                                title = "연결 상태 미확인",
+                                body = "호스트 연결 상태를 아직 확인하지 못했습니다.",
+                                icon = DsIcons.Info,
+                            )
+                        }
                     }
-                } else {
-                    item {
-                        NoticeBox(
-                            title = "정상 동작 중",
-                            body = "원격 VM 호스트가 정상 모드로 실행 중입니다.",
-                            icon = DsIcons.CheckCircle,
-                        )
+                    RemoteAlivePolicy.shouldShow(mode, desktopConnectionState) -> {
+                        item {
+                            RemoteAlivePanel(
+                                qaNodeOnline = qaNodeOnline,
+                                pendingApprovalCount = pendingApprovalCount,
+                                pendingQaCount = pendingQaCount,
+                                onOpenApprovals = onOpenApprovals,
+                                onOpenQaList = onOpenQaList,
+                            )
+                        }
+                    }
+                    desktopConnectionState == DesktopConnectionState.CONNECTED -> {
+                        item {
+                            NoticeBox(
+                                title = "정상 동작 중",
+                                body = "원격 VM 호스트가 정상 모드로 실행 중입니다.",
+                                icon = DsIcons.CheckCircle,
+                            )
+                        }
+                    }
+                    else -> {
+                        item {
+                            NoticeBox(
+                                title = "데스크톱 연결 상태 미확인",
+                                body = "원격 VM 호스트는 정상 모드이지만 데스크톱 연결 여부는 아직 확인되지 않았습니다.",
+                                icon = DsIcons.Info,
+                            )
+                        }
                     }
                 }
             }

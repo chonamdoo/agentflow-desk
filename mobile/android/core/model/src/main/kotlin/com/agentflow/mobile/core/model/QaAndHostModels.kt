@@ -52,6 +52,21 @@ enum class HostMode(
     }
 }
 
+@Serializable
+enum class DesktopConnectionState {
+    CONNECTED,
+    DISCONNECTED,
+    UNKNOWN;
+
+    companion object {
+        fun fromNullable(connected: Boolean?): DesktopConnectionState = when (connected) {
+            true -> CONNECTED
+            false -> DISCONNECTED
+            null -> UNKNOWN
+        }
+    }
+}
+
 @Immutable
 @Serializable
 data class HostStatus(
@@ -59,8 +74,11 @@ data class HostStatus(
     val headlessHost: Boolean = false,
     val canResume: Boolean = false,
     val instanceId: String = "",
-    val desktopConnected: Boolean = true,
+    val desktopConnectionState: DesktopConnectionState = DesktopConnectionState.UNKNOWN,
 ) {
+    val desktopConnected: Boolean
+        get() = desktopConnectionState == DesktopConnectionState.CONNECTED
+
     fun canUserResume(scope: String?): Boolean =
         mode == HostMode.BOOT_HOLD && canResume && MobileScope.isMobileOwner(scope)
 }
@@ -792,10 +810,10 @@ data class RemoteAliveSummary(
 
 object RemoteAlivePolicy {
     fun shouldShow(status: HostStatus?): Boolean =
-        status != null && shouldShow(status.mode, status.desktopConnected)
+        status != null && shouldShow(status.mode, status.desktopConnectionState)
 
-    fun shouldShow(mode: HostMode, desktopConnected: Boolean): Boolean =
-        mode == HostMode.NORMAL && !desktopConnected
+    fun shouldShow(mode: HostMode, connectionState: DesktopConnectionState): Boolean =
+        mode == HostMode.NORMAL && connectionState == DesktopConnectionState.DISCONNECTED
 
     fun build(qaNodeOnline: Boolean? = true): RemoteAliveSummary {
         val nodeAlive = qaNodeOnline != false

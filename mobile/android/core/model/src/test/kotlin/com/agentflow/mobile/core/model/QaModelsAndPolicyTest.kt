@@ -451,9 +451,36 @@ class QaModelsAndPolicyTest {
 
     @Test
     fun remoteAlivePolicyBuildsFourChannelStatusesAndTunnelGuard() {
-        assertFalse(RemoteAlivePolicy.shouldShow(HostStatus(mode = HostMode.NORMAL, desktopConnected = true)))
-        assertTrue(RemoteAlivePolicy.shouldShow(HostStatus(mode = HostMode.NORMAL, desktopConnected = false)))
-        assertFalse(RemoteAlivePolicy.shouldShow(HostStatus(mode = HostMode.BOOT_HOLD, desktopConnected = false)))
+        val defaultStatus = HostStatus()
+        assertFalse(defaultStatus.desktopConnected)
+        assertEquals(DesktopConnectionState.UNKNOWN, defaultStatus.desktopConnectionState)
+        assertFalse(RemoteAlivePolicy.shouldShow(defaultStatus))
+        val connected = HostStatus(
+            mode = HostMode.NORMAL,
+            desktopConnectionState = DesktopConnectionState.CONNECTED,
+        )
+        assertTrue(connected.desktopConnected)
+        assertFalse(RemoteAlivePolicy.shouldShow(connected))
+        val disconnected = HostStatus(
+            mode = HostMode.NORMAL,
+            desktopConnectionState = DesktopConnectionState.DISCONNECTED,
+        )
+        assertFalse(disconnected.desktopConnected)
+        assertTrue(RemoteAlivePolicy.shouldShow(disconnected))
+        val unknown = HostStatus(
+            mode = HostMode.NORMAL,
+            desktopConnectionState = DesktopConnectionState.UNKNOWN,
+        )
+        assertFalse(unknown.desktopConnected)
+        assertFalse(RemoteAlivePolicy.shouldShow(unknown))
+        assertFalse(
+            RemoteAlivePolicy.shouldShow(
+                HostStatus(
+                    mode = HostMode.BOOT_HOLD,
+                    desktopConnectionState = DesktopConnectionState.DISCONNECTED,
+                ),
+            ),
+        )
         assertFalse(RemoteAlivePolicy.shouldShow(null))
 
         val online = RemoteAlivePolicy.build(qaNodeOnline = true)

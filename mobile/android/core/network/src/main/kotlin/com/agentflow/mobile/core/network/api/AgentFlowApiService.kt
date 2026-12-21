@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotConversationStopResponseDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
 import com.agentflow.mobile.core.network.dto.BotPinnedSkillsDto
@@ -453,6 +454,14 @@ interface AgentFlowApiService {
         @Path("botId") botId: String,
         @Body request: BotChatSendRequestDto,
     ): Response<BotChatSendResponseDto>
+
+    @POST("/api/bots/{botId}/conversations/{conversationId}/stop")
+    suspend fun stopBotConversation(
+        @Path("botId") botId: String,
+        @Path("conversationId") conversationId: String,
+        @Tag binding: HostBinding,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<BotConversationStopResponseDto>
 
     @POST("/api/bots/{botId}/runs")
     suspend fun startBotRun(

@@ -33,6 +33,7 @@ import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody
@@ -1222,5 +1223,150 @@ class HostFeatureRepositoriesTest {
             assertEquals(1, thread.messages[1].toolEvents.size)
             assertEquals(com.agentflow.mobile.core.model.BotMessagePhase.DONE, thread.messages[1].phase)
         }
+    }
+
+    @Test
+    fun stopConversationUsesEncodedConversationEndpointAndValidatesResponseWithoutPatchFallback() = runTest {
+        MockWebServer().use { server ->
+            val json = NetworkModule.provideJson()
+            val hosts = FakeHostRepository()
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = baseUrl, scope = "mobile:standard")
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply {
+                update(baseUrl, "test-token", host.id, host.pairedAtEpochMs)
+            }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val repo = BotChatRepositoryImpl(hosts, api, registry)
+
+            val botId = "bot a%1?x#y"
+            val convId = "conv b%2?z#w"
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"ok":true,"botId":"$botId","conversationId":"$convId"}"""),
+            )
+
+            assertTrue(repo.stopConversation(botId, convId).isSuccess)
+            val request = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertEquals("POST", request.method)
+            assertEquals(
+                "/api/bots/bot%20a%251%3Fx%23y/conversations/conv%20b%252%3Fz%23w/stop",
+                request.requestUrl?.encodedPath,
+            )
+            assertEquals("{}", request.body.readUtf8())
+            assertEquals(1, server.requestCount)
+
+            val invalidCases = listOf(
+                MockResponse().setResponseCode(403).setBody("""{"error":{"code":"mobile_forbidden","message":"denied"}}"""),
+                MockResponse().setResponseCode(404).setBody("""{"error":{"code":"conversation_not_found","message":"missing"}}"""),
+                MockResponse().setResponseCode(405).setBody("""{"error":{"code":"method_not_allowed","message":"nope"}}"""),
+                MockResponse().setResponseCode(500).setBody("""{"error":{"code":"internal","message":"boom"}}"""),
+                MockResponse().setResponseCode(200).setBody("""{"ok":false,"botId":"bot-1","conversationId":"conv-1"}"""),
+                MockResponse().setResponseCode(200).setBody("""{"ok":true,"botId":"other","conversationId":"conv-1"}"""),
+                MockResponse().setResponseCode(200).setBody("""{"ok":true,"botId":"bot-1","conversationId":"other"}"""),
+                MockResponse().setResponseCode(200).setBody("""{"ok":true}"""),
+            )
+            for (mockResponse in invalidCases) {
+                server.enqueue(mockResponse.setHeader("Content-Type", "application/json"))
+                val failure = repo.stopConversation("bot-1", "conv-1")
+                assertTrue(failure.isFailure)
+                val recorded = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                assertEquals("POST", recorded.method)
+                assertEquals("/api/bots/bot-1/conversations/conv-1/stop", recorded.requestUrl?.encodedPath)
+            }
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(401)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"error":{"code":"unauthorized","message":"expired"}}"""),
+            )
+            val unauthorized = repo.stopConversation("bot-1", "conv-1")
+            assertTrue(unauthorized.exceptionOrNull() is UnauthorizedSessionException)
+            checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+
+            val countBeforeReject = server.requestCount
+            assertTrue(repo.stopConversation("", "conv-1").isFailure)
+            assertTrue(repo.stopConversation("bot-1", ".").isFailure)
+            assertTrue(repo.stopConversation("bot-1", "..").isFailure)
+            assertTrue(repo.stopConversation("bot/1", "conv-1").isFailure)
+            assertTrue(repo.stopConversation("bot-1", "conv/1").isFailure)
+
+            val readonlyRepo = BotChatRepositoryImpl(
+                FakeHostRepository().apply {
+                    activeProfile.value = host.copy(scope = "mobile:readonly")
+                },
+                api,
+                registry,
+            )
+            assertTrue(readonlyRepo.stopConversation("bot-1", "conv-1").isFailure)
+            assertTrue(BotChatRepositoryImpl(hosts, api).stopConversation("bot-1", "conv-1").isFailure)
+            assertEquals(countBeforeReject, server.requestCount)
+        }
+    }
+
+    @Test
+    fun stopConversationRejectsWhenHostBindingChangesBeforeDispatch() = runTest {
+        MockWebServer().use { serverA ->
+            MockWebServer().use { serverB ->
+                val json = NetworkModule.provideJson()
+                val hosts = FakeHostRepository()
+                val baseA = serverA.url("/").toString().trimEnd('/')
+                val baseB = serverB.url("/").toString().trimEnd('/')
+                val hostA = requireNotNull(hosts.activeProfile.value).copy(
+                    id = "host-a",
+                    baseUrl = baseA,
+                    scope = "mobile:standard",
+                )
+                hosts.activeProfile.value = hostA
+                val registry = ActiveHostRegistry().apply {
+                    update(baseA, "token-a", hostA.id, hostA.pairedAtEpochMs)
+                }
+                val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+                val repo = BotChatRepositoryImpl(hosts, api, registry)
+
+                registry.update(baseB, "token-b", "host-b", hostA.pairedAtEpochMs + 1L)
+                val result = repo.stopConversation("bot-1", "conv-1")
+                assertTrue(result.isFailure)
+                assertEquals(0, serverA.requestCount)
+                assertEquals(0, serverB.requestCount)
+            }
+        }
+    }
+
+    @Test
+    fun stopConversationRejectsWhenScopeDowngradesMidFlight() = runTest {
+        val hosts = FakeHostRepository()
+        val host = requireNotNull(hosts.activeProfile.value).copy(
+            id = "host-a",
+            baseUrl = "https://example.test",
+            scope = "mobile:standard",
+        )
+        hosts.activeProfile.value = host
+        val registry = ActiveHostRegistry().apply {
+            update(host.baseUrl, "token-a", host.id, host.pairedAtEpochMs)
+        }
+        val api = object : StubApiService() {
+            override suspend fun stopBotConversation(
+                botId: String,
+                conversationId: String,
+                binding: HostBinding,
+                body: com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto,
+            ): Response<com.agentflow.mobile.core.network.dto.BotConversationStopResponseDto> {
+                hosts.activeProfile.value = host.copy(scope = "mobile:readonly")
+                return Response.success(
+                    com.agentflow.mobile.core.network.dto.BotConversationStopResponseDto(
+                        ok = true,
+                        botId = botId,
+                        conversationId = conversationId,
+                    ),
+                )
+            }
+        }
+        val repo = BotChatRepositoryImpl(hosts, api, registry)
+        assertTrue(repo.stopConversation("bot-1", "conv-1").isFailure)
     }
 }

@@ -1,8 +1,10 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.DesktopConnectionState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.RemoteAlivePolicy
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaBlockedReason
 import com.agentflow.mobile.core.model.QaJobState
@@ -97,6 +99,8 @@ class QaAndHostRepositoryTest {
         val status = ownerRepo.fetchStatus().getOrThrow()
         assertEquals(HostMode.BOOT_HOLD, status.mode)
         assertTrue(status.canResume)
+        assertFalse(status.desktopConnected)
+        assertEquals(DesktopConnectionState.UNKNOWN, status.desktopConnectionState)
         assertTrue(status.canUserResume("mobile:standard"))
         assertFalse(status.canUserResume("mobile:readonly"))
 
@@ -119,6 +123,52 @@ class QaAndHostRepositoryTest {
         val quarantineResult = HostModeRepositoryImpl(hostRepoWithScope("mobile:standard"), forbiddenApi).resume()
         assertTrue(quarantineResult.isFailure)
         assertTrue(quarantineResult.exceptionOrNull()!!.message!!.contains("host_resume_forbidden"))
+    }
+
+    @Test
+    fun hostStatusMapperDistinguishesTrueFalseNullAndOmittedDesktopConnected() {
+        val json = Json { ignoreUnknownKeys = true }
+        val omitted = DeskMappers.mapHostStatus(
+            json.decodeFromString<HostStatusDto>(
+                """{"mode":"normal","headlessHost":true,"canResume":false,"instanceId":"inst-omitted"}""",
+            ),
+        )
+        assertFalse(omitted.desktopConnected)
+        assertEquals(DesktopConnectionState.UNKNOWN, omitted.desktopConnectionState)
+        assertEquals(HostMode.NORMAL, omitted.mode)
+        assertTrue(omitted.headlessHost)
+        assertFalse(omitted.canResume)
+        assertEquals("inst-omitted", omitted.instanceId)
+        assertFalse(RemoteAlivePolicy.shouldShow(omitted))
+
+        val explicitNull = DeskMappers.mapHostStatus(
+            json.decodeFromString<HostStatusDto>(
+                """{"mode":"normal","headlessHost":false,"canResume":false,"instanceId":"inst-null","desktopConnected":null}""",
+            ),
+        )
+        assertFalse(explicitNull.desktopConnected)
+        assertEquals(DesktopConnectionState.UNKNOWN, explicitNull.desktopConnectionState)
+        assertFalse(explicitNull.headlessHost)
+        assertEquals("inst-null", explicitNull.instanceId)
+        assertFalse(RemoteAlivePolicy.shouldShow(explicitNull))
+
+        val explicitFalse = DeskMappers.mapHostStatus(
+            json.decodeFromString<HostStatusDto>(
+                """{"mode":"normal","headlessHost":true,"canResume":false,"instanceId":"inst-false","desktopConnected":false}""",
+            ),
+        )
+        assertFalse(explicitFalse.desktopConnected)
+        assertEquals(DesktopConnectionState.DISCONNECTED, explicitFalse.desktopConnectionState)
+        assertTrue(RemoteAlivePolicy.shouldShow(explicitFalse))
+
+        val explicitTrue = DeskMappers.mapHostStatus(
+            json.decodeFromString<HostStatusDto>(
+                """{"mode":"normal","headlessHost":true,"canResume":false,"instanceId":"inst-true","desktopConnected":true}""",
+            ),
+        )
+        assertTrue(explicitTrue.desktopConnected)
+        assertEquals(DesktopConnectionState.CONNECTED, explicitTrue.desktopConnectionState)
+        assertFalse(RemoteAlivePolicy.shouldShow(explicitTrue))
     }
 
     @Test

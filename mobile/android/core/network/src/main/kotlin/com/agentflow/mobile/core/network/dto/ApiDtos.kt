@@ -1240,6 +1240,13 @@ data class BotChatSendResponseDto(
 )
 
 @Serializable
+data class BotConversationStopResponseDto(
+    val ok: Boolean,
+    val botId: String,
+    val conversationId: String,
+)
+
+@Serializable
 data class BotRunPromptRequestDto(
     val prompt: String,
 )

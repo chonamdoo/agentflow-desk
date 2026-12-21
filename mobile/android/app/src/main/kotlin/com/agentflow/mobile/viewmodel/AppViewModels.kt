@@ -118,6 +118,7 @@ import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalLifecycleState
+import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
@@ -140,6 +141,10 @@ import kotlinx.coroutines.isActive
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
 import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.BotStopPhase
+import com.agentflow.mobile.domain.mvi.BotStopState
+import com.agentflow.mobile.domain.mvi.BotStopTarget
+import com.agentflow.mobile.domain.mvi.isValidBotStopSegment
 import com.agentflow.mobile.domain.mvi.ConnectionReducer
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
@@ -758,6 +763,184 @@ class BotLiveViewModel @Inject constructor(
     private val stagedHandoffDrafts = mutableMapOf<String, String>()
     private val draftsByBotId = mutableMapOf<String, ComposerDraftSnapshot>()
     private val sendingBotIds = mutableSetOf<String>()
+    private data class BotStopKey(
+        val connectionGeneration: Long,
+        val target: BotStopTarget,
+    )
+
+    private data class BotStopRecord(
+        val requestId: Long,
+        val state: BotStopState,
+    )
+
+    private val stopsByTurn = mutableMapOf<BotStopKey, BotStopRecord>()
+    private val stopJobs = mutableMapOf<BotStopKey, Job>()
+    private val liveProgressMessageIds = mutableMapOf<Pair<String, String>, String>()
+    private var nextStopRequestId = 0L
+
+    private fun isFinalBotMessage(message: BotChatMessage): Boolean =
+        message.phase.isFinal || message.isFinal == true
+
+    private fun isActivePendingAssistantMessage(message: BotChatMessage): Boolean =
+        message.role == BotChatRole.ASSISTANT &&
+            !isFinalBotMessage(message) &&
+            (message.phase.isActiveProgress || (!message.phase.isFinal && message.isFinal == false))
+
+    private fun resolveStopTarget(state: BotLiveUiState): BotStopTarget? {
+        val botId = state.bot?.botId ?: return null
+        val conversationId = state.conversationId ?: return null
+        if (!isValidBotStopSegment(botId) || !isValidBotStopSegment(conversationId)) return null
+        val terminalIds = state.streamState.terminalMessageIds
+        val liveMessageId = liveProgressMessageIds[botId to conversationId]
+        if (liveMessageId != null &&
+            liveMessageId.isNotBlank() &&
+            liveMessageId !in terminalIds &&
+            state.chatMessages.none { it.messageId == liveMessageId && isFinalBotMessage(it) }
+        ) {
+            return BotStopTarget(botId = botId, conversationId = conversationId, messageId = liveMessageId)
+        }
+        val pendingChatMessage = state.chatMessages.lastOrNull { message ->
+            message.conversationId == conversationId &&
+                message.messageId.isNotBlank() &&
+                message.messageId !in terminalIds &&
+                isActivePendingAssistantMessage(message)
+        }
+        return pendingChatMessage?.let {
+            BotStopTarget(
+                botId = botId,
+                conversationId = conversationId,
+                messageId = it.messageId,
+            )
+        }
+    }
+
+    private fun projectConversationStop() {
+        val current = mutableState.value
+        val activeTarget = resolveStopTarget(current)
+        val stopState = activeTarget?.let { target ->
+            stopsByTurn[BotStopKey(connectionGeneration, target)]?.state
+        }
+        if (current.activeStopTarget != activeTarget || current.conversationStop != stopState) {
+            mutableState.value = current.copy(
+                activeStopTarget = activeTarget,
+                conversationStop = stopState,
+            )
+        }
+    }
+
+    private fun recordConversationTerminal(
+        botId: String,
+        conversationId: String,
+        messageId: String,
+    ) {
+        val key = BotStopKey(
+            connectionGeneration = connectionGeneration,
+            target = BotStopTarget(
+                botId = botId,
+                conversationId = conversationId,
+                messageId = messageId,
+            ),
+        )
+        stopsByTurn.remove(key)
+        val scope = botId to conversationId
+        if (liveProgressMessageIds[scope] == messageId) {
+            liveProgressMessageIds.remove(scope)
+        }
+    }
+
+    private fun reconcileConversationStops(
+        botId: String,
+        conversationId: String,
+        messages: List<BotChatMessage>,
+    ) {
+        val activeIds = mutableSetOf<String>()
+        for (message in messages) {
+            if (message.role == BotChatRole.ASSISTANT && message.messageId.isNotBlank()) {
+                if (isFinalBotMessage(message)) {
+                    recordConversationTerminal(botId, conversationId, message.messageId)
+                } else if (isActivePendingAssistantMessage(message)) {
+                    activeIds += message.messageId
+                }
+            }
+        }
+        val iterator = stopsByTurn.entries.iterator()
+        while (iterator.hasNext()) {
+            val (key, record) = iterator.next()
+            if (key.connectionGeneration == connectionGeneration &&
+                key.target.botId == botId &&
+                key.target.conversationId == conversationId &&
+                !record.state.phase.isInProgress &&
+                key.target.messageId !in activeIds
+            ) {
+                iterator.remove()
+            }
+        }
+    }
+
+    fun stopConversation(target: BotStopTarget) {
+        val current = mutableState.value
+        if (current.bot?.botId != target.botId) return
+        if (current.conversationId != target.conversationId) return
+        if (!isValidBotStopSegment(target.botId) ||
+            !isValidBotStopSegment(target.conversationId) ||
+            target.messageId.isBlank()
+        ) {
+            return
+        }
+        val activeTarget = resolveStopTarget(current)
+        val matchingPending = current.chatMessages.any { message ->
+            message.conversationId == target.conversationId &&
+                message.messageId == target.messageId &&
+                isActivePendingAssistantMessage(message)
+        }
+        if (activeTarget != target && !matchingPending) return
+        val connGen = connectionGeneration
+        val key = BotStopKey(connGen, target)
+        val existing = stopsByTurn[key]
+        if (existing != null && existing.state.phase.isInProgress) return
+        if (stopJobs[key]?.isActive == true) return
+        val requestId = ++nextStopRequestId
+        stopsByTurn[key] = BotStopRecord(
+            requestId = requestId,
+            state = BotStopState(target = target, phase = BotStopPhase.IN_FLIGHT),
+        )
+        projectConversationStop()
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch {
+            try {
+                val result = botChat.stopConversation(target.botId, target.conversationId)
+                if (connGen != connectionGeneration) return@launch
+                val existing = stopsByTurn[key]
+                if (existing == null || existing.requestId != requestId) return@launch
+                result.onSuccess {
+                    stopsByTurn[key] = BotStopRecord(
+                        requestId = requestId,
+                        state = BotStopState(target = target, phase = BotStopPhase.REQUESTED),
+                    )
+                }.onFailure { error ->
+                    val message = error.message ?: "답변 중지 요청을 확인하지 못했습니다"
+                    stopsByTurn[key] = BotStopRecord(
+                        requestId = requestId,
+                        state = BotStopState(
+                            target = target,
+                            phase = BotStopPhase.UNCONFIRMED,
+                            error = message,
+                        ),
+                    )
+                    val shown = mutableState.value
+                    if (shown.bot?.botId == target.botId && shown.conversationId == target.conversationId) {
+                        effectChannel.trySend(message)
+                    }
+                }
+                projectConversationStop()
+            } finally {
+                if (stopJobs[key] === launchedJob) {
+                    stopJobs.remove(key)
+                }
+            }
+        }
+        stopJobs[key] = launchedJob
+    }
 
     fun resetConnection() {
         isThreadVisible = false
@@ -794,6 +977,10 @@ class BotLiveViewModel @Inject constructor(
         replyRefreshJob = null
         refreshedReplies.clear()
         pendingReplies.clear()
+        stopJobs.values.forEach { it.cancel() }
+        stopJobs.clear()
+        stopsByTurn.clear()
+        liveProgressMessageIds.clear()
         stagedHandoffDrafts.clear()
         draftsByBotId.clear()
         sendingBotIds.clear()
@@ -863,6 +1050,7 @@ class BotLiveViewModel @Inject constructor(
 
         if (sameBot && sameRun && !streamDisconnected) {
             mutableState.value = BotLiveReducer.reduce(current, BotLiveUiIntent.BotLoaded(bot)).state
+            projectConversationStop()
             if (stagedPrompt != null && mutableComposerState.value.input.isBlank()) {
                 mutableComposerState.value = mutableComposerState.value.copy(input = stagedPrompt)
             }
@@ -901,6 +1089,7 @@ class BotLiveViewModel @Inject constructor(
                 genUiHold = genUi.currentHold(thread),
                 isLoadingHistory = true,
             )
+            projectConversationStop()
             val initialDeepDrill = bot.slug.trim().lowercase().let { slug ->
                 slug == "deep-drill" || slug.startsWith("deep-drill-")
             }
@@ -958,6 +1147,7 @@ class BotLiveViewModel @Inject constructor(
                 streamState = AgUiStreamState(),
                 isLiveAttached = false,
             )
+            projectConversationStop()
             if (stagedPrompt != null && mutableComposerState.value.input.isBlank()) {
                 mutableComposerState.value = mutableComposerState.value.copy(input = stagedPrompt)
             }
@@ -974,6 +1164,7 @@ class BotLiveViewModel @Inject constructor(
                     mutableState.value,
                     BotLiveUiIntent.StreamUpdated(signal),
                 ).state
+                projectConversationStop()
                 genUi.holdUnverifiedCards(thread, signal, before, mutableState.value.streamState.activities)
                 val isLive = signal == AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE)
                 if (isLive && genUi.currentHold(thread).needsRead) {
@@ -1281,6 +1472,10 @@ class BotLiveViewModel @Inject constructor(
                     request = requestBinding,
                 ),
             ).state
+            if (targetConvId != null) {
+                reconcileConversationStops(botId, targetConvId, scopedMessages)
+            }
+            projectConversationStop()
             rebuildGenUiBlocks(botId, mutableState.value.bot?.displayName.orEmpty())
             outcome = HistoryLoadOutcome.APPLIED
             syncPendingReplyPolling(botId)
@@ -1447,6 +1642,12 @@ class BotLiveViewModel @Inject constructor(
                 if (eventConvId.isEmpty()) return
                 val activeConversation = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
                 if (activeConversation != null && eventConvId != activeConversation) return
+                if (event.botId == botId &&
+                    event.messageId.isNotBlank() &&
+                    event.messageId !in mutableState.value.streamState.terminalMessageIds
+                ) {
+                    liveProgressMessageIds[botId to eventConvId] = event.messageId
+                }
                 BotLiveUiIntent.ProgressEventReceived(
                     AgUiEvent.BotChatProgress(
                         botId = event.botId,
@@ -1465,13 +1666,16 @@ class BotLiveViewModel @Inject constructor(
                 if (event.botId != botId || event.messageId.isBlank() || eventConvId.isEmpty()) return
                 val activeConversation = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
                 if (activeConversation != null && eventConvId != activeConversation) return
-                if (event.phase == BotMessagePhase.UNKNOWN || event.phase == BotMessagePhase.PENDING) return
-                if (event.phase.isFinal) {
+                val isTerminalSignal = event.phase.isFinal || event.isFinal == true
+                if (isTerminalSignal) {
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.TerminalMessageRecorded(event.messageId, eventConvId),
                     ).state
+                    recordConversationTerminal(botId, eventConvId, event.messageId)
+                    projectConversationStop()
                 }
+                if (event.phase == BotMessagePhase.UNKNOWN || event.phase == BotMessagePhase.PENDING) return
                 refreshReply(botId, event)
                 return
             }
@@ -1493,6 +1697,7 @@ class BotLiveViewModel @Inject constructor(
             else -> return
         }
         mutableState.value = BotLiveReducer.reduce(mutableState.value, intent).state
+        projectConversationStop()
     }
 
     fun reconnectIfDisconnected() {
@@ -1616,6 +1821,11 @@ class BotLiveViewModel @Inject constructor(
                             appended = appended,
                         ),
                     ).state
+                    val resolvedConvId = incomingConvId ?: currentConvId
+                    if (resolvedConvId != null) {
+                        reconcileConversationStops(botId, resolvedConvId, appended)
+                    }
+                    projectConversationStop()
                     mutableComposerState.value = BotChatComposerReducer.sent(
                         state = mutableComposerState.value,
                         sentInput = trimmed,

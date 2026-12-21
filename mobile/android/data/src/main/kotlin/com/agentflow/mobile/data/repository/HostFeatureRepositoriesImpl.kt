@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.core.model.BiometricSigning
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
+import com.agentflow.mobile.domain.mvi.isValidBotStopSegment
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.BiometricKeyRepository
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
@@ -394,7 +395,68 @@ class BiometricKeyRepositoryImpl @Inject constructor(
 class BotChatRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
+    private val registry: ActiveHostRegistry?,
 ) : BotChatRepository {
+
+    constructor(
+        hostRepository: HostConnectionRepository,
+        api: AgentFlowApiService,
+    ) : this(hostRepository, api, null)
+
+    private fun matchingBinding(host: HostProfile): HostBinding {
+        val endpoint = (registry ?: throw HostNotConnectedException()).snapshot()?.takeIf {
+            it.hostId == host.id && it.baseUrl == host.baseUrl && it.pairedAtEpochMs == host.pairedAtEpochMs
+        }
+        return endpoint?.binding ?: throw HostNotConnectedException()
+    }
+
+    override suspend fun stopConversation(
+        botId: String,
+        conversationId: String,
+    ): Result<Unit> = try {
+        val host = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(host.scope)) {
+            throw SecurityException("거부 — 보기만 권한으로는 답변을 멈출 수 없습니다 (mobile_forbidden)")
+        }
+        require(isValidBotStopSegment(botId)) { "유효한 봇 식별자가 필요합니다" }
+        require(isValidBotStopSegment(conversationId)) { "유효한 대화 식별자가 필요합니다" }
+        val binding = matchingBinding(host)
+        val response = api.stopBotConversation(
+            botId = botId,
+            conversationId = conversationId,
+            binding = binding,
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 403) {
+            val error = parseApiError(response.errorBody()?.string())
+            throw SecurityException(stopFailure(response.code(), error?.code, error?.message))
+        }
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val error = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(stopFailure(response.code(), error?.code, error?.message))
+        }
+        if (!body.ok || body.botId != botId || body.conversationId != conversationId) {
+            throw IllegalStateException("답변 중지 응답이 현재 대화와 일치하지 않습니다")
+        }
+        val postHost = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (postHost.id != host.id ||
+            postHost.baseUrl != host.baseUrl ||
+            postHost.pairedAtEpochMs != host.pairedAtEpochMs ||
+            !MobileScope.isMobileOwner(postHost.scope)
+        ) {
+            throw HostNotConnectedException()
+        }
+        val postBinding = matchingBinding(postHost)
+        if (postBinding !== binding) {
+            throw HostNotConnectedException()
+        }
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
 
     override suspend fun loadModels(botId: String) = runCatching {
         hostRepository.requireActiveHost()
@@ -540,6 +602,15 @@ class BotChatRepositoryImpl @Inject constructor(
         "invalid_datetime" -> mapInvalidDateTimeError(code, serverMessage) ?: "날짜 또는 시각이 올바르지 않습니다"
         else -> serverMessage?.takeIf { it.isNotBlank() }
             ?: if (code != null) "메시지를 보내지 못했습니다 (HTTP $httpCode · $code)" else "메시지를 보내지 못했습니다 (HTTP $httpCode)"
+    }
+
+    private fun stopFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
+        "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" -> "거부 — 보기만 권한으로는 변경할 수 없습니다"
+        "E_ESTOP" -> "전체 봇 멈춤 중이라 답변을 멈출 수 없습니다"
+        "bot_not_found" -> "이 봇을 찾을 수 없습니다"
+        "conversation_not_found" -> "이 대화를 찾을 수 없습니다"
+        else -> serverMessage?.takeIf { it.isNotBlank() }
+            ?: if (code != null) "답변 중지 요청에 실패했습니다 (HTTP $httpCode · $code)" else "답변 중지 요청에 실패했습니다 (HTTP $httpCode)"
     }
 
     override suspend fun loadMcpPreview(projectId: String?, botId: String?): Result<List<McpPreviewServer>> =
