@@ -1,11 +1,14 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{BTreeMap, HashSet};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 use crate::channel_pairings::ct_eq_hex_64;
 use crate::connectors::millis_to_iso_utc;
 use crate::migrate::{DbError, DeskDb};
+use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::read_bots::get_bot_on_conn;
-use crate::write::{append_event_on_conn, now_iso, now_millis, with_write_tx};
+use crate::write::{append_event_on_conn, new_uuid, now_iso, now_millis, with_write_tx};
 
 #[derive(Debug, Clone)]
 pub struct BotApprovalCardsResult {
@@ -36,6 +39,40 @@ pub struct AttachPendingApprovalMetaInput<'a> {
     pub target: Option<&'a str>,
     pub question_options: &'a [String],
     pub prompt: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateLiveSessionQuestionInput<'a> {
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub request_id: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub questions: &'a [Value],
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSessionQuestionCreated {
+    pub inbox_id: String,
+    pub item_id: String,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsumeLiveSessionQuestionInput<'a> {
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub request_id: &'a str,
+    pub inbox_id: &'a str,
+    pub item_id: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsumedLiveSessionQuestion {
+    Answered(BTreeMap<String, Vec<String>>),
+    Cancelled,
+    Expired(Option<String>),
+    Unavailable,
 }
 
 fn parse_string_array_json(raw: Option<&str>) -> Vec<String> {
@@ -715,36 +752,13 @@ impl DeskDb {
         request_id: &str,
         response_payload: &Value,
     ) -> Result<Value, DbError> {
-        let sid = session_id.trim();
-        let req_id = request_id.trim();
-        if sid.is_empty() || req_id.is_empty() {
-            return Err(DbError::InvalidInput {
-                code: "invalid_request",
-                message: "session_id and requestId must be non-empty".to_string(),
-            });
-        }
-        let kind = response_payload
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if !matches!(kind, "approval" | "answer" | "cancel") {
-            return Err(DbError::InvalidInput {
-                code: "invalid_runtime_response",
-                message: "response.kind must be approval, answer, or cancel".to_string(),
-            });
-        }
-        let target_status = match kind {
-            "cancel" => "dismissed",
-            "approval"
-                if response_payload.get("decision").and_then(Value::as_str) == Some("deny") =>
-            {
-                "dismissed"
-            }
-            _ => "resolved",
-        };
+        let sid = validate_request_identifier(session_id, "session_id")?;
+        let req_id = validate_request_identifier(request_id, "requestId")?;
+        let validated = parse_runtime_response(response_payload)?;
+        let target_status = validated.target_status();
+        let canonical_response = validated.to_canonical_json();
+        let res_str = serde_json::to_string(&canonical_response)?;
         let now = now_iso();
-        let res_str = serde_json::to_string(response_payload)?;
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -768,13 +782,287 @@ impl DeskDb {
                     });
                 }
 
+                struct InboxRequestRow {
+                    id: String,
+                    kind: String,
+                    status: String,
+                    item_id: Option<String>,
+                    resolution: Option<String>,
+                }
+
+                let mut stmt = tx.prepare(
+                    "SELECT id, kind, status, item_id, resolution \
+                     FROM inbox_items \
+                     WHERE session_id = ?1 AND request_id = ?2 \
+                     ORDER BY created_at ASC, id ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![sid, req_id], |r| {
+                        Ok(InboxRequestRow {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            status: r.get(2)?,
+                            item_id: r.get(3)?,
+                            resolution: r.get(4)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                if rows.is_empty() {
+                    return Err(DbError::NotFound {
+                        code: "request_not_found",
+                        message: format!("Session request {req_id} not found"),
+                    });
+                }
+                if let Some(af_row) = rows.iter().find(|r| r.id.starts_with("af:")) {
+                    return Err(DbError::Conflict {
+                        code: "af_inbox_read_only",
+                        message: format!(
+                            "Inbox item {} is managed by af and read-only",
+                            af_row.id
+                        ),
+                    });
+                }
+                let open_rows: Vec<&InboxRequestRow> =
+                    rows.iter().filter(|r| r.status == "open").collect();
+                if open_rows.len() > 1 {
+                    return Err(DbError::Conflict {
+                        code: "ambiguous_session_request",
+                        message: format!("Multiple open inbox items match request {req_id}"),
+                    });
+                }
+
+                let row = if let Some(open_row) = open_rows.first() {
+                    *open_row
+                } else {
+                    rows.last().expect("non-empty rows")
+                };
+                match row.kind.as_str() {
+                    "question" => {
+                        if !matches!(
+                            validated,
+                            ValidatedRuntimeResponse::Answer { .. }
+                                | ValidatedRuntimeResponse::Cancel
+                        ) {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_runtime_response",
+                                message: "question request requires answer or cancel response"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    "approval" => {
+                        if !matches!(
+                            validated,
+                            ValidatedRuntimeResponse::Approval { .. }
+                                | ValidatedRuntimeResponse::Cancel
+                        ) {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_runtime_response",
+                                message: "approval request requires approval or cancel response"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    other => {
+                        return Err(DbError::Conflict {
+                            code: "unsupported_inbox_kind",
+                            message: format!(
+                                "Inbox item {} of kind '{other}' cannot be settled via session respond",
+                                row.id
+                            ),
+                        });
+                    }
+                }
+
+                let linked_question_item = if row.kind == "question"
+                    && let Some(item_id) = row.item_id.as_deref()
+                {
+                    let item_row: Option<(String, String, String, String, String)> = tx
+                        .query_row(
+                            "SELECT kind, status, thread_id, turn_id, data FROM items \
+                             WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                            params![sid, item_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        )
+                        .optional()?;
+                    let Some((item_kind, item_status, item_thread_id, item_turn_id, raw_data)) =
+                        item_row
+                    else {
+                        return Err(DbError::Conflict {
+                            code: "question_item_missing",
+                            message: format!("Linked question item {item_id} not found"),
+                        });
+                    };
+                    if item_kind != "user_question" {
+                        return Err(DbError::Conflict {
+                            code: "unsupported_inbox_kind",
+                            message: format!(
+                                "Linked item {item_id} of kind '{item_kind}' is not a user_question"
+                            ),
+                        });
+                    }
+                    let item_data: Value = serde_json::from_str(&raw_data)?;
+                    if let Some(item_req_id) = item_data.get("requestId").and_then(Value::as_str)
+                        && item_req_id != req_id
+                    {
+                        return Err(DbError::Conflict {
+                            code: "request_id_mismatch",
+                            message: "Linked question item requestId does not match requestId"
+                                .to_string(),
+                        });
+                    }
+                    if let ValidatedRuntimeResponse::Answer { ref answers } = validated {
+                        let Some(questions) =
+                            item_data.get("questions").and_then(Value::as_array)
+                        else {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_question_schema",
+                                message: "Linked question item is missing questions schema"
+                                    .to_string(),
+                            });
+                        };
+                        validate_answers_against_questions(answers, questions)?;
+                    }
+                    Some((
+                        item_id.to_string(),
+                        item_status,
+                        item_thread_id,
+                        item_turn_id,
+                        item_data,
+                    ))
+                } else {
+                    None
+                };
+
+                if row.status != "open" {
+                    let stored_matches = row
+                        .resolution
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|val| parse_runtime_response(&val).ok())
+                        .is_some_and(|stored| stored.to_canonical_json() == canonical_response);
+                    if row.status == target_status && stored_matches {
+                        let existing_seq: i64 = tx
+                            .query_row(
+                                "SELECT seq FROM events \
+                                 WHERE session_id = ?1 AND type = 'session.request.responded' \
+                                   AND json_extract(payload, '$.requestId') = ?2 \
+                                 ORDER BY seq DESC LIMIT 1",
+                                params![sid, req_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .unwrap_or(0);
+                        return Ok(json!({
+                            "ok": true,
+                            "seq": existing_seq,
+                            "sessionId": sid,
+                            "requestId": req_id,
+                            "status": row.status,
+                            "settledInboxCount": 0,
+                            "idempotentReplay": true,
+                            "runtimeResumed": false,
+                        }));
+                    }
+                    return Err(DbError::Conflict {
+                        code: "request_already_settled",
+                        message: format!(
+                            "Session request {req_id} was already settled with a different response"
+                        ),
+                    });
+                }
+
+                if let Some((ref item_id, ref item_status, _, ref item_turn_id, _)) =
+                    linked_question_item
+                {
+                    if item_status != "in_progress" {
+                        return Err(DbError::Conflict {
+                            code: "request_already_settled",
+                            message: format!(
+                                "Linked question item {item_id} is no longer in progress"
+                            ),
+                        });
+                    }
+                    let turn_status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                            params![sid, item_turn_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if !matches!(turn_status.as_deref(), Some("running" | "starting")) {
+                        return Err(DbError::Conflict {
+                            code: "turn_not_active",
+                            message: format!("Turn {item_turn_id} is no longer active"),
+                        });
+                    }
+                }
+
                 let updated = tx.execute(
                     "UPDATE inbox_items \
                      SET status = ?3, resolution = ?4, resolved_at = ?5, updated_at = ?5 \
-                     WHERE session_id = ?1 AND request_id = ?2 AND status = 'open' \
+                     WHERE id = ?1 AND session_id = ?2 AND status = 'open' \
                        AND id NOT LIKE 'af:%'",
-                    params![sid, req_id, target_status, res_str, now],
+                    params![row.id, sid, target_status, res_str, now],
                 )?;
+                if updated != 1 {
+                    return Err(DbError::Conflict {
+                        code: "request_already_settled",
+                        message: format!("Session request {req_id} could not be settled"),
+                    });
+                }
+
+                if let Some((item_id, _, item_thread_id, item_turn_id, mut item_data)) =
+                    linked_question_item
+                {
+                    let item_status = if matches!(validated, ValidatedRuntimeResponse::Cancel) {
+                        "cancelled"
+                    } else {
+                        "completed"
+                    };
+                    if let Some(obj) = item_data.as_object_mut() {
+                        obj.insert("status".to_string(), Value::String(item_status.to_string()));
+                        obj.insert("response".to_string(), canonical_response.clone());
+                        if let ValidatedRuntimeResponse::Answer { ref answers } = validated {
+                            obj.insert("answers".to_string(), json!(answers));
+                        }
+                    }
+                    let updated_item_data = serde_json::to_string(&item_data)?;
+                    tx.execute(
+                        "UPDATE items \
+                         SET status = ?3, data = ?4, updated_at = ?5 \
+                         WHERE session_id = ?1 AND id = ?2 AND kind = 'user_question'",
+                        params![sid, item_id, item_status, updated_item_data, now],
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        Some(sid),
+                        "agent.item.completed",
+                        &json!({
+                            "type": "item.completed",
+                            "sessionId": sid,
+                            "threadId": item_thread_id,
+                            "turnId": item_turn_id,
+                            "item": item_data,
+                        }),
+                    )?;
+                }
+
+                if let Ok(updated_inbox) = get_inbox_item_on_conn(tx, &row.id) {
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "inbox.updated",
+                        &json!({
+                            "id": row.id,
+                            "status": target_status,
+                            "item": updated_inbox,
+                        }),
+                    )?;
+                }
+
                 let seq = append_event_on_conn(
                     tx,
                     Some(sid),
@@ -782,8 +1070,11 @@ impl DeskDb {
                     &json!({
                         "sessionId": sid,
                         "requestId": req_id,
-                        "response": response_payload,
+                        "inboxId": row.id,
+                        "itemId": row.item_id,
+                        "response": canonical_response,
                         "settledInboxCount": updated,
+                        "runtimeResumed": false,
                     }),
                 )?;
                 Ok(json!({
@@ -793,8 +1084,1085 @@ impl DeskDb {
                     "requestId": req_id,
                     "status": target_status,
                     "settledInboxCount": updated,
+                    "idempotentReplay": false,
+                    "runtimeResumed": false,
                 }))
             })
         })
     }
+
+    pub fn create_live_session_user_question_unless_estopped(
+        &self,
+        input: &CreateLiveSessionQuestionInput<'_>,
+    ) -> Result<(LiveSessionQuestionCreated, i64), DbError> {
+        let sid = validate_request_identifier(input.session_id, "session_id")?;
+        let tid = validate_request_identifier(input.turn_id, "turn_id")?;
+        let req_id = validate_request_identifier(input.request_id, "requestId")?;
+        validate_question_schema(input.questions)?;
+        let title = input.title.trim();
+        let body = input.body.trim();
+        if title.is_empty() || body.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_schema",
+                message: "Question title and body must be non-empty".to_string(),
+            });
+        }
+        let now = now_iso();
+        let item_id = format!("item-uq-{}", new_uuid());
+        let inbox_id = format!("inb-uq-{}", new_uuid());
+
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let estop_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let estop_active = estop_raw
+            .as_deref()
+            .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+        let created_estop_epoch = crate::write_bots::estop_epoch_on_conn(&tx)?;
+        let session = get_session_on_conn(&tx, sid)?;
+        if !session.is_af_bound() && estop_active {
+            return Err(DbError::Forbidden {
+                code: "estop_active",
+                message: "Emergency stop is active; new user questions are blocked".to_string(),
+            });
+        }
+        if session.archived_at.is_some() {
+            return Err(DbError::Conflict {
+                code: "session_archived",
+                message: format!("Session {sid} is archived"),
+            });
+        }
+        if session.provider != "claude" {
+            return Err(DbError::Conflict {
+                code: "unsupported_provider",
+                message: "Live user questions are only supported for Claude sessions".to_string(),
+            });
+        }
+
+        let turn_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT thread_id, status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![sid, tid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((thread_id, turn_status)) = turn_row else {
+            return Err(DbError::NotFound {
+                code: "turn_not_found",
+                message: format!("Turn {tid} not found for session {sid}"),
+            });
+        };
+        if !matches!(turn_status.as_str(), "running" | "starting") {
+            return Err(DbError::Conflict {
+                code: "turn_not_active",
+                message: format!("Turn {tid} is not active"),
+            });
+        }
+
+        let existing_inbox: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM inbox_items WHERE session_id = ?1 AND request_id = ?2 LIMIT 1",
+                params![sid, req_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_inbox.is_some() {
+            return Err(DbError::Conflict {
+                code: "duplicate_session_request",
+                message: format!("Session request {req_id} already exists"),
+            });
+        }
+        let existing_item: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM items \
+                 WHERE session_id = ?1 AND kind = 'user_question' \
+                   AND json_extract(data, '$.requestId') = ?2 LIMIT 1",
+                params![sid, req_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_item.is_some() {
+            return Err(DbError::Conflict {
+                code: "duplicate_session_request",
+                message: format!("Question item for request {req_id} already exists"),
+            });
+        }
+
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+            [sid],
+            |r| r.get(0),
+        )?;
+        let item_json = json!({
+            "id": item_id,
+            "kind": "user_question",
+            "status": "in_progress",
+            "requestId": req_id,
+            "questions": input.questions,
+        });
+        let item_data_str = serde_json::to_string(&item_json)?;
+        tx.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'user_question', 'in_progress', ?6, ?7, ?7)",
+            params![sid, item_id, thread_id, tid, next_pos, item_data_str, now],
+        )?;
+        tx.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at) \
+             VALUES (?1, 'question', 'open', 'high', 'needs_you', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
+            params![
+                inbox_id,
+                title,
+                body,
+                session.project_id,
+                sid,
+                thread_id,
+                item_id,
+                req_id,
+                now
+            ],
+        )?;
+        let inbox_item = get_inbox_item_on_conn(&tx, &inbox_id)?;
+        append_event_on_conn(
+            &tx,
+            Some(sid),
+            "agent.item.started",
+            &json!({
+                "type": "item.started",
+                "sessionId": sid,
+                "threadId": thread_id,
+                "turnId": tid,
+                "item": item_json,
+            }),
+        )?;
+        append_event_on_conn(&tx, None, "inbox.created", &json!({ "item": inbox_item }))?;
+        tx.commit()?;
+        Ok((
+            LiveSessionQuestionCreated {
+                inbox_id,
+                item_id,
+                thread_id,
+            },
+            created_estop_epoch,
+        ))
+    }
+
+    pub fn consume_settled_live_session_question(
+        &self,
+        input: &ConsumeLiveSessionQuestionInput<'_>,
+    ) -> Result<ConsumedLiveSessionQuestion, DbError> {
+        let sid = validate_request_identifier(input.session_id, "session_id")?;
+        let tid = validate_request_identifier(input.turn_id, "turn_id")?;
+        let req_id = validate_request_identifier(input.request_id, "requestId")?;
+        let inbox_id = validate_request_identifier(input.inbox_id, "inbox_id")?;
+        let item_id = validate_request_identifier(input.item_id, "item_id")?;
+        let now = now_iso();
+
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let session = match get_session_on_conn(&tx, sid) {
+            Ok(s) => s,
+            Err(_) => return Ok(ConsumedLiveSessionQuestion::Unavailable),
+        };
+        if session.archived_at.is_some() {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        }
+        let turn_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![sid, tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !matches!(turn_status.as_deref(), Some("running" | "starting")) {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        }
+
+        let inbox_row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT status, resolution FROM inbox_items \
+                 WHERE id = ?1 AND session_id = ?2 AND request_id = ?3 \
+                   AND item_id = ?4 AND kind = 'question' AND id NOT LIKE 'af:%' LIMIT 1",
+                params![inbox_id, sid, req_id, item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((inbox_status, raw_resolution)) = inbox_row else {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        };
+        if inbox_status == "dismissed" {
+            let res_val = raw_resolution
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let kind = res_val
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str);
+            return match kind {
+                Some("cancel") => Ok(ConsumedLiveSessionQuestion::Cancelled),
+                Some("expired") => {
+                    let reason = res_val
+                        .as_ref()
+                        .and_then(|v| v.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    Ok(ConsumedLiveSessionQuestion::Expired(reason))
+                }
+                _ => Ok(ConsumedLiveSessionQuestion::Unavailable),
+            };
+        }
+        if inbox_status != "resolved" {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        }
+
+        let item_raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM items \
+                 WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND kind = 'user_question' LIMIT 1",
+                params![sid, item_id, tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw_item_data) = item_raw else {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        };
+        let mut item_data: Value = serde_json::from_str(&raw_item_data)?;
+        if item_data.get("requestId").and_then(Value::as_str) != Some(req_id) {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        }
+        if item_data.get("providerConsumedAt").is_some() {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        }
+
+        let Some(res_val) = raw_resolution
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        };
+        let ValidatedRuntimeResponse::Answer { answers } = parse_runtime_response(&res_val)? else {
+            return Ok(ConsumedLiveSessionQuestion::Cancelled);
+        };
+        let Some(questions) = item_data.get("questions").and_then(Value::as_array) else {
+            return Ok(ConsumedLiveSessionQuestion::Unavailable);
+        };
+        validate_answers_against_questions(&answers, questions)?;
+
+        if let Some(obj) = item_data.as_object_mut() {
+            obj.insert("providerConsumedAt".to_string(), Value::String(now.clone()));
+        }
+        let updated_item_data = serde_json::to_string(&item_data)?;
+        tx.execute(
+            "UPDATE items SET data = ?4, updated_at = ?5 \
+             WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND kind = 'user_question'",
+            params![sid, item_id, tid, updated_item_data, now],
+        )?;
+        tx.commit()?;
+        Ok(ConsumedLiveSessionQuestion::Answered(answers))
+    }
+
+    pub fn expire_live_session_questions(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        request_id: Option<&str>,
+        reason: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let sid = session_id.trim();
+        let tid = turn_id.trim();
+        if sid.is_empty() || tid.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let rows = if let Some(req_id) = request_id {
+            let mut stmt = tx.prepare(
+                "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
+                        items.thread_id, inbox_items.request_id, items.data \
+                 FROM inbox_items \
+                 INNER JOIN items \
+                   ON items.session_id = inbox_items.session_id \
+                  AND items.id = inbox_items.item_id \
+                 WHERE inbox_items.session_id = ?1 \
+                   AND inbox_items.kind = 'question' \
+                   AND inbox_items.status = 'open' \
+                   AND inbox_items.id NOT LIKE 'af:%' \
+                   AND inbox_items.request_id = ?3 \
+                   AND items.turn_id = ?2 \
+                   AND items.kind = 'user_question' \
+                   AND items.status = 'in_progress' \
+                 ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
+            )?;
+            let mapped = stmt
+                .query_map(params![sid, tid, req_id], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
+                        items.thread_id, inbox_items.request_id, items.data \
+                 FROM inbox_items \
+                 INNER JOIN items \
+                   ON items.session_id = inbox_items.session_id \
+                  AND items.id = inbox_items.item_id \
+                 WHERE inbox_items.session_id = ?1 \
+                   AND inbox_items.kind = 'question' \
+                   AND inbox_items.status = 'open' \
+                   AND inbox_items.id NOT LIKE 'af:%' \
+                   AND inbox_items.request_id IS NOT NULL \
+                   AND items.turn_id = ?2 \
+                   AND items.kind = 'user_question' \
+                   AND items.status = 'in_progress' \
+                 ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
+            )?;
+            let mapped = stmt
+                .query_map(params![sid, tid], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        let expired_req_ids = expire_open_live_question_rows_on_tx(&tx, rows, reason)?;
+        tx.commit()?;
+        Ok(expired_req_ids)
+    }
+
+    pub fn expire_orphaned_live_session_questions_on_boot(
+        &self,
+        reason: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
+                        items.thread_id, inbox_items.request_id, items.data \
+                 FROM inbox_items \
+                 INNER JOIN items \
+                   ON items.session_id = inbox_items.session_id \
+                  AND items.id = inbox_items.item_id \
+                 WHERE inbox_items.kind = 'question' \
+                   AND inbox_items.status = 'open' \
+                   AND inbox_items.id NOT LIKE 'af:%' \
+                   AND inbox_items.request_id IS NOT NULL \
+                   AND items.kind = 'user_question' \
+                   AND items.status = 'in_progress' \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM turns \
+                       WHERE turns.session_id = items.session_id \
+                         AND turns.id = items.turn_id \
+                         AND turns.status IN ('running', 'starting') \
+                   ) \
+                 ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
+            )?;
+            let mapped = stmt
+                .query_map([], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        let expired_req_ids = expire_open_live_question_rows_on_tx(&tx, rows, reason)?;
+        tx.commit()?;
+        Ok(expired_req_ids)
+    }
+}
+
+struct OpenLiveQuestionRow {
+    session_id: String,
+    turn_id: String,
+    inbox_id: String,
+    item_id: String,
+    thread_id: String,
+    request_id: String,
+    raw_data: String,
+}
+
+fn map_open_live_question_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenLiveQuestionRow> {
+    Ok(OpenLiveQuestionRow {
+        session_id: r.get(0)?,
+        turn_id: r.get(1)?,
+        inbox_id: r.get(2)?,
+        item_id: r.get(3)?,
+        thread_id: r.get(4)?,
+        request_id: r.get(5)?,
+        raw_data: r.get(6)?,
+    })
+}
+
+fn expire_open_live_question_rows_on_tx(
+    tx: &Connection,
+    rows: Vec<OpenLiveQuestionRow>,
+    reason: &str,
+) -> Result<Vec<String>, DbError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = now_iso();
+    let resolution_str = serde_json::to_string(&json!({
+        "kind": "expired",
+        "reason": reason,
+    }))?;
+    let mut expired_req_ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        let updated = tx.execute(
+            "UPDATE inbox_items \
+             SET status = 'dismissed', resolution = ?3, resolved_at = ?4, updated_at = ?4 \
+             WHERE id = ?1 AND session_id = ?2 AND status = 'open' AND id NOT LIKE 'af:%'",
+            params![row.inbox_id, row.session_id, resolution_str, now],
+        )?;
+        if updated != 1 {
+            continue;
+        }
+        let mut item_data: Value =
+            serde_json::from_str(&row.raw_data).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = item_data.as_object_mut() {
+            obj.insert("status".to_string(), Value::String("cancelled".to_string()));
+        }
+        let updated_item_data = serde_json::to_string(&item_data)?;
+        tx.execute(
+            "UPDATE items SET status = 'cancelled', data = ?3, updated_at = ?4 \
+             WHERE session_id = ?1 AND id = ?2 AND kind = 'user_question'",
+            params![row.session_id, row.item_id, updated_item_data, now],
+        )?;
+        append_event_on_conn(
+            tx,
+            Some(&row.session_id),
+            "agent.item.completed",
+            &json!({
+                "type": "item.completed",
+                "sessionId": row.session_id,
+                "threadId": row.thread_id,
+                "turnId": row.turn_id,
+                "item": item_data,
+            }),
+        )?;
+        if let Ok(updated_inbox) = get_inbox_item_on_conn(tx, &row.inbox_id) {
+            append_event_on_conn(
+                tx,
+                None,
+                "inbox.updated",
+                &json!({
+                    "id": row.inbox_id,
+                    "status": "dismissed",
+                    "item": updated_inbox,
+                }),
+            )?;
+        }
+        expired_req_ids.push(row.request_id);
+    }
+    Ok(expired_req_ids)
+}
+
+const MAX_SESSION_REQUEST_ID_LEN: usize = 256;
+const MAX_ANSWER_KEY_LEN: usize = 128;
+const MAX_ANSWER_VALUE_BYTES: usize = 32_768;
+const MAX_ANSWER_KEYS: usize = 64;
+const MAX_ANSWER_VALUES_PER_KEY: usize = 64;
+
+enum ValidatedRuntimeResponse {
+    Approval {
+        decision: String,
+        message: Option<String>,
+        decided_by: Option<String>,
+    },
+    Answer {
+        answers: BTreeMap<String, Vec<String>>,
+    },
+    Cancel,
+}
+
+impl ValidatedRuntimeResponse {
+    fn target_status(&self) -> &'static str {
+        match self {
+            Self::Cancel => "dismissed",
+            Self::Approval { decision, .. } if decision == "deny" => "dismissed",
+            _ => "resolved",
+        }
+    }
+
+    fn to_canonical_json(&self) -> Value {
+        match self {
+            Self::Cancel => json!({ "kind": "cancel" }),
+            Self::Answer { answers } => json!({
+                "kind": "answer",
+                "answers": answers,
+            }),
+            Self::Approval {
+                decision,
+                message,
+                decided_by,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("kind".to_string(), Value::String("approval".to_string()));
+                map.insert("decision".to_string(), Value::String(decision.clone()));
+                if let Some(msg) = message {
+                    map.insert("message".to_string(), Value::String(msg.clone()));
+                }
+                if let Some(by) = decided_by {
+                    map.insert("decidedBy".to_string(), Value::String(by.clone()));
+                }
+                Value::Object(map)
+            }
+        }
+    }
+}
+
+fn validate_request_identifier<'a>(raw: &'a str, field: &str) -> Result<&'a str, DbError> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.len() > MAX_SESSION_REQUEST_ID_LEN
+        || raw.chars().any(char::is_control)
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_request",
+            message: format!("{field} must be a valid non-empty identifier"),
+        });
+    }
+    Ok(raw)
+}
+
+fn parse_runtime_response(response_payload: &Value) -> Result<ValidatedRuntimeResponse, DbError> {
+    let Some(obj) = response_payload.as_object() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_runtime_response",
+            message: "response must be an object".to_string(),
+        });
+    };
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "cancel" => Ok(ValidatedRuntimeResponse::Cancel),
+        "approval" => {
+            let Some(decision) = obj.get("decision").and_then(Value::as_str) else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_runtime_response",
+                    message: "approval response requires decision".to_string(),
+                });
+            };
+            if !matches!(decision, "allow_once" | "allow_session" | "deny") {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_runtime_response",
+                    message: "approval decision must be allow_once, allow_session, or deny"
+                        .to_string(),
+                });
+            }
+            let message = match obj.get("message") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_runtime_response",
+                        message: "approval message must be a string".to_string(),
+                    });
+                }
+            };
+            let decided_by = match obj.get("decidedBy") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if matches!(s.as_str(), "user" | "policy" | "pm") => {
+                    Some(s.clone())
+                }
+                _ => {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_runtime_response",
+                        message: "approval decidedBy must be user, policy, or pm".to_string(),
+                    });
+                }
+            };
+            Ok(ValidatedRuntimeResponse::Approval {
+                decision: decision.to_string(),
+                message,
+                decided_by,
+            })
+        }
+        "answer" => {
+            let Some(answers_obj) = obj.get("answers").and_then(Value::as_object) else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_answer",
+                    message: "answer response requires a non-empty answers object".to_string(),
+                });
+            };
+            if answers_obj.is_empty() || answers_obj.len() > MAX_ANSWER_KEYS {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_answer",
+                    message: "answers must contain between 1 and 64 keys".to_string(),
+                });
+            }
+            let mut answers = BTreeMap::new();
+            for (key, raw_vals) in answers_obj {
+                if key.is_empty()
+                    || key != key.trim()
+                    || key.len() > MAX_ANSWER_KEY_LEN
+                    || key.chars().any(char::is_control)
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_question_answer",
+                        message: "answer key must be a valid non-empty identifier".to_string(),
+                    });
+                }
+                let Some(arr) = raw_vals.as_array() else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_question_answer",
+                        message: format!("answers.{key} must be a non-empty array of strings"),
+                    });
+                };
+                if arr.is_empty() || arr.len() > MAX_ANSWER_VALUES_PER_KEY {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_question_answer",
+                        message: format!("answers.{key} must contain between 1 and 64 entries"),
+                    });
+                }
+                let mut vals = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_question_answer",
+                            message: format!("answers.{key} entries must be strings"),
+                        });
+                    };
+                    if s.trim().is_empty() || s.contains('\0') || s.len() > MAX_ANSWER_VALUE_BYTES {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_question_answer",
+                            message: format!(
+                                "answers.{key} entries must be non-empty valid strings"
+                            ),
+                        });
+                    }
+                    vals.push(s.to_string());
+                }
+                answers.insert(key.clone(), vals);
+            }
+            Ok(ValidatedRuntimeResponse::Answer { answers })
+        }
+        _ => Err(DbError::InvalidInput {
+            code: "invalid_runtime_response",
+            message: "response.kind must be approval, answer, or cancel".to_string(),
+        }),
+    }
+}
+
+pub(crate) struct ValidatedQuestionRule {
+    pub(crate) key: String,
+    pub(crate) valid_option_ids: HashSet<String>,
+    pub(crate) allow_free_text: bool,
+    pub(crate) multi_select: bool,
+}
+
+pub(crate) fn validate_question_schema(
+    questions: &[Value],
+) -> Result<Vec<ValidatedQuestionRule>, DbError> {
+    if questions.is_empty() || questions.len() > MAX_ANSWER_KEYS {
+        return Err(DbError::InvalidInput {
+            code: "invalid_question_schema",
+            message: "Question item must define between 1 and 64 questions".to_string(),
+        });
+    }
+    let mut expected_keys = HashSet::with_capacity(questions.len());
+    let mut rules = Vec::with_capacity(questions.len());
+    for q in questions {
+        let Some(q_obj) = q.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_schema",
+                message: "Each question definition must be an object".to_string(),
+            });
+        };
+        let Some(raw_key) = q_obj
+            .get("id")
+            .or_else(|| q_obj.get("key"))
+            .and_then(Value::as_str)
+        else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_schema",
+                message: "Each question definition must have a non-empty id or key".to_string(),
+            });
+        };
+        if raw_key.is_empty()
+            || raw_key != raw_key.trim()
+            || raw_key.len() > MAX_ANSWER_KEY_LEN
+            || raw_key.chars().any(char::is_control)
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_schema",
+                message: "Each question id must be a valid non-empty identifier".to_string(),
+            });
+        }
+        if !expected_keys.insert(raw_key.to_string()) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_schema",
+                message: format!("Duplicate question key '{raw_key}' in schema"),
+            });
+        }
+        if let Some(q_text) = q_obj.get("question") {
+            let Some(s) = q_text.as_str() else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_schema",
+                    message: format!("Question '{raw_key}' prompt must be a string"),
+                });
+            };
+            if s.trim().is_empty() || s.contains('\0') || s.len() > MAX_ANSWER_VALUE_BYTES {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_schema",
+                    message: format!(
+                        "Question '{raw_key}' prompt must be a valid non-empty string"
+                    ),
+                });
+            }
+        }
+        if let Some(hdr) = q_obj.get("header")
+            && !hdr.is_null()
+            && !hdr
+                .as_str()
+                .is_some_and(|s| !s.contains('\0') && s.len() <= MAX_ANSWER_VALUE_BYTES)
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_schema",
+                message: format!("Question '{raw_key}' header must be a valid string"),
+            });
+        }
+
+        let mut valid_option_ids = HashSet::new();
+        match q_obj.get("options") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(options)) => {
+                if options.len() > MAX_ANSWER_VALUES_PER_KEY {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_question_schema",
+                        message: format!("Question '{raw_key}' exceeds maximum option count"),
+                    });
+                }
+                for opt in options {
+                    match opt {
+                        Value::String(s) => {
+                            if s.is_empty()
+                                || s != s.trim()
+                                || s.len() > MAX_ANSWER_KEY_LEN
+                                || s.chars().any(char::is_control)
+                            {
+                                return Err(DbError::InvalidInput {
+                                    code: "invalid_question_schema",
+                                    message: format!(
+                                        "Question '{raw_key}' contains an invalid option string"
+                                    ),
+                                });
+                            }
+                            if !valid_option_ids.insert(s.clone()) {
+                                return Err(DbError::InvalidInput {
+                                    code: "invalid_question_schema",
+                                    message: format!(
+                                        "Duplicate option identifier in question '{raw_key}'"
+                                    ),
+                                });
+                            }
+                        }
+                        Value::Object(o) => {
+                            let opt_id = match o.get("id") {
+                                None | Some(Value::Null) => None,
+                                Some(Value::String(s)) => {
+                                    if s.is_empty()
+                                        || s != s.trim()
+                                        || s.len() > MAX_ANSWER_KEY_LEN
+                                        || s.chars().any(char::is_control)
+                                    {
+                                        return Err(DbError::InvalidInput {
+                                            code: "invalid_question_schema",
+                                            message: format!(
+                                                "Question '{raw_key}' contains an invalid option id"
+                                            ),
+                                        });
+                                    }
+                                    Some(s.as_str())
+                                }
+                                Some(_) => {
+                                    return Err(DbError::InvalidInput {
+                                        code: "invalid_question_schema",
+                                        message: format!(
+                                            "Question '{raw_key}' option id must be a string"
+                                        ),
+                                    });
+                                }
+                            };
+                            let opt_label = match o.get("label") {
+                                None | Some(Value::Null) => None,
+                                Some(Value::String(s)) => {
+                                    if s.trim().is_empty()
+                                        || s.contains('\0')
+                                        || s.len() > MAX_ANSWER_VALUE_BYTES
+                                    {
+                                        return Err(DbError::InvalidInput {
+                                            code: "invalid_question_schema",
+                                            message: format!(
+                                                "Question '{raw_key}' option label must be non-empty"
+                                            ),
+                                        });
+                                    }
+                                    Some(s.as_str())
+                                }
+                                Some(_) => {
+                                    return Err(DbError::InvalidInput {
+                                        code: "invalid_question_schema",
+                                        message: format!(
+                                            "Question '{raw_key}' option label must be a string"
+                                        ),
+                                    });
+                                }
+                            };
+                            if let Some(desc) = o.get("description")
+                                && !desc.is_null()
+                                && !desc.as_str().is_some_and(|s| {
+                                    !s.contains('\0') && s.len() <= MAX_ANSWER_VALUE_BYTES
+                                })
+                            {
+                                return Err(DbError::InvalidInput {
+                                    code: "invalid_question_schema",
+                                    message: format!(
+                                        "Question '{raw_key}' option description must be a string"
+                                    ),
+                                });
+                            }
+                            let Some(effective_id) = opt_id.or(opt_label) else {
+                                return Err(DbError::InvalidInput {
+                                    code: "invalid_question_schema",
+                                    message: format!(
+                                        "Question '{raw_key}' option must specify id or label"
+                                    ),
+                                });
+                            };
+                            if !valid_option_ids.insert(effective_id.to_string()) {
+                                return Err(DbError::InvalidInput {
+                                    code: "invalid_question_schema",
+                                    message: format!(
+                                        "Duplicate option identifier in question '{raw_key}'"
+                                    ),
+                                });
+                            }
+                        }
+                        _ => {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_question_schema",
+                                message: format!(
+                                    "Question '{raw_key}' options must be objects or strings"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_schema",
+                    message: format!("Question '{raw_key}' options must be an array"),
+                });
+            }
+        }
+
+        let multi_select = match q_obj.get("multiSelect") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_schema",
+                    message: format!("Question '{raw_key}' multiSelect must be a boolean"),
+                });
+            }
+        };
+        let allow_free_text = match q_obj.get("allowFreeText") {
+            Some(Value::Bool(b)) => *b,
+            None | Some(Value::Null) => {
+                match q_obj.get("allowCustom").or_else(|| q_obj.get("allowOther")) {
+                    Some(Value::Bool(b)) => *b,
+                    None | Some(Value::Null) => valid_option_ids.is_empty(),
+                    Some(_) => {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_question_schema",
+                            message: format!(
+                                "Question '{raw_key}' allowFreeText must be a boolean"
+                            ),
+                        });
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_schema",
+                    message: format!("Question '{raw_key}' allowFreeText must be a boolean"),
+                });
+            }
+        };
+        if !allow_free_text && valid_option_ids.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_schema",
+                message: format!(
+                    "Question '{raw_key}' must define options or enable allowFreeText"
+                ),
+            });
+        }
+        rules.push(ValidatedQuestionRule {
+            key: raw_key.to_string(),
+            valid_option_ids,
+            allow_free_text,
+            multi_select,
+        });
+    }
+    Ok(rules)
+}
+
+pub(crate) fn canonicalize_hydrated_questions(
+    questions: &[Value],
+    fallback_prompt: Option<&str>,
+) -> Option<Vec<Value>> {
+    let rules = validate_question_schema(questions).ok()?;
+    let single_fallback = if questions.len() == 1 {
+        fallback_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= MAX_ANSWER_VALUE_BYTES)
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(questions.len());
+    for (raw_q, rule) in questions.iter().zip(rules.iter()) {
+        let q_obj = raw_q.as_object()?;
+        let header = q_obj
+            .get("header")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let prompt = q_obj
+            .get("question")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| header.clone())
+            .or_else(|| single_fallback.map(ToString::to_string))
+            .unwrap_or_else(|| rule.key.clone());
+
+        let mut canonical_options = Vec::new();
+        if let Some(options) = q_obj.get("options").and_then(Value::as_array) {
+            for opt in options {
+                match opt {
+                    Value::String(s) => {
+                        let mut o = serde_json::Map::new();
+                        o.insert("id".to_string(), Value::String(s.clone()));
+                        o.insert("label".to_string(), Value::String(s.clone()));
+                        canonical_options.push(Value::Object(o));
+                    }
+                    Value::Object(o) => {
+                        let opt_id = o.get("id").and_then(Value::as_str);
+                        let opt_label = o.get("label").and_then(Value::as_str);
+                        let effective_id = opt_id.or(opt_label)?;
+                        if effective_id.is_empty()
+                            || effective_id != effective_id.trim()
+                            || effective_id.len() > MAX_ANSWER_KEY_LEN
+                            || effective_id.chars().any(char::is_control)
+                        {
+                            return None;
+                        }
+                        let effective_label = opt_label.or(opt_id)?;
+                        if effective_label.trim().is_empty()
+                            || effective_label.contains('\0')
+                            || effective_label.len() > MAX_ANSWER_VALUE_BYTES
+                        {
+                            return None;
+                        }
+                        let mut opt_map = serde_json::Map::new();
+                        opt_map.insert("id".to_string(), Value::String(effective_id.to_string()));
+                        opt_map.insert(
+                            "label".to_string(),
+                            Value::String(effective_label.to_string()),
+                        );
+                        if let Some(desc) = o
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            opt_map.insert(
+                                "description".to_string(),
+                                Value::String(desc.to_string()),
+                            );
+                        }
+                        canonical_options.push(Value::Object(opt_map));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        let mut map = serde_json::Map::new();
+        map.insert("id".to_string(), Value::String(rule.key.clone()));
+        if let Some(hdr) = header {
+            map.insert("header".to_string(), Value::String(hdr));
+        }
+        map.insert("question".to_string(), Value::String(prompt));
+        map.insert("options".to_string(), Value::Array(canonical_options));
+        map.insert("multiSelect".to_string(), Value::Bool(rule.multi_select));
+        map.insert(
+            "allowFreeText".to_string(),
+            Value::Bool(rule.allow_free_text),
+        );
+        out.push(Value::Object(map));
+    }
+    Some(out)
+}
+
+fn validate_answers_against_questions(
+    answers: &BTreeMap<String, Vec<String>>,
+    questions: &[Value],
+) -> Result<(), DbError> {
+    let rules = validate_question_schema(questions)?;
+    let mut expected_keys = HashSet::with_capacity(rules.len());
+    for rule in &rules {
+        expected_keys.insert(rule.key.as_str());
+        let Some(submitted) = answers.get(&rule.key) else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_answer",
+                message: format!("Missing answer for question key '{}'", rule.key),
+            });
+        };
+        if !rule.multi_select && submitted.len() != 1 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_question_answer",
+                message: format!("Question key '{}' accepts exactly one answer", rule.key),
+            });
+        }
+        let mut seen_vals = HashSet::with_capacity(submitted.len());
+        for val in submitted {
+            if !seen_vals.insert(val.as_str()) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_answer",
+                    message: format!("Duplicate answer values for question key '{}'", rule.key),
+                });
+            }
+            if !rule.allow_free_text && !rule.valid_option_ids.contains(val.as_str()) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_question_answer",
+                    message: format!(
+                        "Answer for question key '{}' must match a valid option id",
+                        rule.key
+                    ),
+                });
+            }
+        }
+    }
+    if answers.len() != expected_keys.len() {
+        let extra = answers
+            .keys()
+            .find(|k| !expected_keys.contains(k.as_str()))
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        return Err(DbError::InvalidInput {
+            code: "invalid_question_answer",
+            message: format!("Unknown question answer key '{extra}'"),
+        });
+    }
+    Ok(())
 }

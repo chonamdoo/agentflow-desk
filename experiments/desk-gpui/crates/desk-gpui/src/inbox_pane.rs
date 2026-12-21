@@ -4,7 +4,7 @@ use crate::ui_components::{
     render_wrap_row_between_clamped,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{AfAttachRetryRequest, BotApprovalCard};
 use gpui::{
@@ -16,6 +16,10 @@ use gpui::{
 use crate::bots_pane::format_bot_approval_prompt;
 use crate::connections_pane::connector_kind_label;
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::session_question_card::{
+    SessionQuestionCardConfig, SessionQuestionDraftStore, SessionQuestionMeta,
+    SessionQuestionRespondError, SessionQuestionRespondHandler, render_session_question_card,
+};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
     badge_for_inbox_kind, danger_pill_colors, motion, primary_action_style, radius, space,
@@ -92,7 +96,7 @@ pub struct InboxItemView {
 
 impl InboxItemView {
     pub fn is_open(&self) -> bool {
-        self.status == "open"
+        self.status.trim().eq_ignore_ascii_case("open")
     }
 
     pub fn is_af_managed(&self) -> bool {
@@ -194,6 +198,9 @@ pub struct InboxPane {
     pub open_items: Vec<InboxItemView>,
     pub bot_approvals: Vec<BotApprovalCard>,
     pub selected_bot_question_options: HashMap<String, String>,
+    pub question_metas: HashMap<String, SessionQuestionMeta>,
+    pub malformed_question_ids: HashSet<String>,
+    pub question_drafts: SessionQuestionDraftStore,
     pub attach_retry: AttachRetryState,
     pub active_filter: InboxFilter,
     pub selected_item_id: Option<String>,
@@ -210,6 +217,7 @@ pub struct InboxPane {
     on_jump_session: JumpSessionHandler,
     on_decide_bot_approval: BotApprovalDecideHandler,
     on_answer_bot_question: BotQuestionAnswerHandler,
+    on_respond_question: SessionQuestionRespondHandler,
     on_attach_retry: AttachRetryHandler,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
@@ -228,6 +236,9 @@ impl InboxPane {
             open_items: Vec::new(),
             bot_approvals: Vec::new(),
             selected_bot_question_options: HashMap::new(),
+            question_metas: HashMap::new(),
+            malformed_question_ids: HashSet::new(),
+            question_drafts: SessionQuestionDraftStore::default(),
             attach_retry: AttachRetryState::default(),
             active_filter: InboxFilter::All,
             selected_item_id: None,
@@ -244,6 +255,7 @@ impl InboxPane {
             on_jump_session,
             on_decide_bot_approval,
             on_answer_bot_question: Arc::new(|_, _| {}),
+            on_respond_question: Arc::new(|_, _, _, _| Ok(())),
             on_attach_retry: Arc::new(|_, _| {}),
             layout_probe: None,
         }
@@ -257,6 +269,92 @@ impl InboxPane {
     pub fn with_bot_question_answer_handler(mut self, handler: BotQuestionAnswerHandler) -> Self {
         self.on_answer_bot_question = handler;
         self
+    }
+
+    pub fn with_question_respond_handler(mut self, handler: SessionQuestionRespondHandler) -> Self {
+        self.on_respond_question = handler;
+        self
+    }
+
+    pub fn with_shared_question_in_flight(
+        mut self,
+        in_flight: Arc<Mutex<HashSet<(String, String)>>>,
+    ) -> Self {
+        self.question_drafts = SessionQuestionDraftStore::with_shared_in_flight(in_flight);
+        self
+    }
+
+    pub fn set_question_metas(&mut self, metas: HashMap<String, SessionQuestionMeta>) {
+        self.question_metas = metas;
+        let open_refs: Vec<&SessionQuestionMeta> = self.question_metas.values().collect();
+        self.question_drafts.retain_open(&open_refs);
+    }
+
+    pub fn set_malformed_question_ids(&mut self, ids: HashSet<String>) {
+        self.malformed_question_ids = ids;
+    }
+
+    pub fn question_meta_for(&self, item: &InboxItemView) -> Option<&SessionQuestionMeta> {
+        if !item.is_open()
+            || item.is_af_managed()
+            || !item.kind.trim().eq_ignore_ascii_case("question")
+        {
+            return None;
+        }
+        self.question_metas.get(&item.id)
+    }
+
+    pub fn is_malformed_question(&self, item: &InboxItemView) -> bool {
+        item.is_open()
+            && !item.is_af_managed()
+            && item.kind.trim().eq_ignore_ascii_case("question")
+            && self.malformed_question_ids.contains(&item.id)
+    }
+
+    pub(crate) fn selected_detail_item(&self) -> Option<&InboxItemView> {
+        self.selected_item_id
+            .as_deref()
+            .and_then(|sel| self.open_items.iter().find(|it| it.id == sel))
+    }
+
+    pub(crate) fn has_selected_answerable_question_card(&self) -> bool {
+        if self.gate_blocked {
+            return false;
+        }
+        let Some(item) = self.selected_detail_item() else {
+            return false;
+        };
+        let Some(meta) = self.question_meta_for(item) else {
+            return false;
+        };
+        meta.verify_for_surface(None, None).is_ok()
+            && !self
+                .question_drafts
+                .is_in_flight(&meta.session_id, &meta.request_id)
+    }
+
+    pub fn finish_question_respond(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        result: &Result<desk_protocol::SessionRequestRespondReceipt, SessionQuestionRespondError>,
+    ) {
+        self.question_drafts
+            .finish_respond(session_id, request_id, result);
+        match result {
+            Ok(_) => {
+                self.error_message = None;
+                self.status_notice = self.question_drafts.status_notice.clone();
+            }
+            Err(err) => {
+                self.status_notice = None;
+                let has_matching_card = self
+                    .question_metas
+                    .values()
+                    .any(|meta| meta.session_id == session_id && meta.request_id == request_id);
+                self.error_message = err.fallback_pane_error(has_matching_card);
+            }
+        }
     }
 
     pub fn select_bot_question_option(
@@ -339,6 +437,8 @@ impl InboxPane {
             self.selected_item_id = None;
         }
         self.busy_item_id = None;
+        self.malformed_question_ids
+            .retain(|id| self.open_items.iter().any(|it| &it.id == id));
         self.attach_retry.retain_open(&self.open_items);
     }
 
@@ -629,10 +729,7 @@ impl Render for InboxPane {
             return root.child(header).child(render_empty_inbox(palette));
         }
 
-        let selected_detail = self
-            .selected_item_id
-            .as_deref()
-            .and_then(|sel| self.open_items.iter().find(|it| it.id == sel).cloned());
+        let selected_detail = self.selected_detail_item().cloned();
 
         let mut list_col = div()
             .flex_1()
@@ -895,12 +992,18 @@ fn render_inbox_detail(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> impl IntoElement {
+    let is_open = item.is_open();
     let is_busy = pane.is_item_busy(&item.id);
     let af_managed = item.is_af_managed();
+    let question_meta = pane.question_meta_for(&item).cloned();
+    let is_malformed_question = pane.is_malformed_question(&item) && question_meta.is_none();
+    let is_session_question = question_meta.is_some() || is_malformed_question;
     let attach_retry_target = pane.attach_retry_target_for(&item);
-    let can_attach_retry = attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide = item.can_approve_deny() && !is_busy && !pane.gate_blocked;
-    let can_dismiss = item.can_dismiss() && !is_busy && !pane.gate_blocked;
+    let can_attach_retry =
+        is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
+    let can_decide =
+        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
     let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
     let (action_bg, action_fg) = primary_action_style(palette, true);
@@ -1074,6 +1177,40 @@ fn render_inbox_detail(
             },
         )
         .child(question_and_preview)
+        .when(is_session_question, |d| {
+            if let Some(meta) = question_meta.as_ref() {
+                d.child(render_session_question_card(
+                    meta,
+                    pane,
+                    SessionQuestionCardConfig {
+                        surface: "inbox-detail",
+                        expected_session_id: None,
+                        transcript_item: None,
+                        gate_blocked: pane.gate_blocked,
+                        body_max_height_px: None,
+                        palette,
+                        draft_store: |p| &p.question_drafts,
+                        draft_store_mut: |p| &mut p.question_drafts,
+                        on_respond: pane.on_respond_question.clone(),
+                    },
+                    cx,
+                ))
+            } else {
+                d.child(
+                    div()
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("질문 스키마 또는 식별자가 불완전하여 제출할 수 없습니다."),
+                )
+            }
+        })
         .child(context_section)
         .child(
             div()
@@ -1307,13 +1444,19 @@ fn render_inbox_row(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> gpui::Stateful<gpui::Div> {
+    let is_open = item.is_open();
     let is_busy = pane.is_item_busy(&item.id);
     let is_selected = pane.selected_item_id.as_deref() == Some(item.id.as_str());
     let af_managed = item.is_af_managed();
+    let has_question_meta = pane.question_meta_for(&item).is_some();
+    let is_malformed_question = pane.is_malformed_question(&item) && !has_question_meta;
+    let is_session_question = has_question_meta || is_malformed_question;
     let attach_retry_target = pane.attach_retry_target_for(&item);
-    let can_attach_retry = attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide = item.can_approve_deny() && !is_busy && !pane.gate_blocked;
-    let can_dismiss = item.can_dismiss() && !is_busy && !pane.gate_blocked;
+    let can_attach_retry =
+        is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
+    let can_decide =
+        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let session_id = item.session_id.clone();
 
     let kind_spec = inbox_kind_spec(&item.kind);
@@ -1335,6 +1478,7 @@ fn render_inbox_row(
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
     let item_for_select = item.id.clone();
+    let item_for_open_question = item.id.clone();
     let item_for_approve = item.clone();
     let item_for_deny = item.clone();
     let item_for_retry = item.clone();
@@ -1513,6 +1657,39 @@ fn render_inbox_row(
                                                     .child("대화"),
                                             )
                                         })
+                                        .when(
+                                            has_question_meta && !is_busy && !pane.gate_blocked,
+                                            |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(("inbox-question-open", ix))
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .px(px(space::S2_5U))
+                                                        .py(px(space::S0_5U))
+                                                        .rounded(px(radius::SM))
+                                                        .bg(action_bg)
+                                                        .text_color(action_fg)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .shadow(palette.lift_1())
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.selected_item_id = Some(
+                                                                    item_for_open_question.clone(),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if is_selected {
+                                                            "답변 중"
+                                                        } else {
+                                                            "답변하기"
+                                                        }),
+                                                )
+                                            },
+                                        )
                                         .when(can_decide, |d| {
                                             d.child(
                                                 div()

@@ -162,6 +162,8 @@ pub struct InboxItem {
     pub resolved_at: Option<String>,
     #[serde(default)]
     pub resolution: Option<Value>,
+    #[serde(default)]
+    pub questions: Vec<crate::session_question::UserQuestionPrompt>,
 }
 
 impl InboxItem {

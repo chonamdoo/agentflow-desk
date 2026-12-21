@@ -490,6 +490,8 @@ impl ServerState {
                         "server_restarted",
                         &chrono::Utc::now().to_rfc3339(),
                     )?;
+                    let _ = opened
+                        .expire_orphaned_live_session_questions_on_boot("server_restarted")?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",

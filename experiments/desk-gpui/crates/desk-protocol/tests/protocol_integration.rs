@@ -2520,3 +2520,208 @@ async fn realtime_ws_hello_connection_id_binds_clears_on_disconnect_and_rebinds_
     handle_compat.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn session_question_respond_receipt_and_ws_reconciliation_contract() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..5 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(stream);
+            let mut content_length = 0usize;
+            let mut header_ok = true;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    header_ok = false;
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if !header_ok {
+                continue;
+            }
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
+                continue;
+            }
+            let mut stream = reader.into_inner();
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let req_id = parsed
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let kind = parsed
+                .get("response")
+                .and_then(|r| r.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (status, payload) = match (req_id, kind) {
+                ("req-q1", "answer") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "status": "resolved",
+                        "seq": 12,
+                        "sessionId": "sess-q",
+                        "requestId": "req-q1",
+                        "idempotentReplay": false,
+                        "settledInboxCount": 1,
+                        "runtimeResumed": false
+                    }),
+                ),
+                ("req-q2", "cancel") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "status": "dismissed",
+                        "seq": 13,
+                        "sessionId": "sess-q",
+                        "requestId": "req-q2",
+                        "idempotentReplay": true,
+                        "settledInboxCount": 0,
+                        "runtimeResumed": false
+                    }),
+                ),
+                ("req-conflict", _) => (
+                    409,
+                    json!({
+                        "error": {
+                            "code": "request_already_settled",
+                            "message": "already settled"
+                        }
+                    }),
+                ),
+                ("req-missing", _) => (
+                    404,
+                    json!({
+                        "error": {
+                            "code": "request_not_found",
+                            "message": "not found"
+                        }
+                    }),
+                ),
+                _ => (
+                    403,
+                    json!({
+                        "error": {
+                            "code": "forbidden",
+                            "message": "read-only actor"
+                        }
+                    }),
+                ),
+            };
+            let _ = write_http_response(&mut stream, status, &payload).await;
+        }
+    });
+
+    let cfg = DeskConfig::new(format!("http://{addr}"), TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+
+    let mut answers = std::collections::BTreeMap::new();
+    answers.insert("q0".to_string(), vec!["q0_o0".to_string()]);
+    let receipt = client
+        .respond_session_request_receipt("sess-q", "req-q1", RuntimeResponse::Answer { answers })
+        .await
+        .unwrap();
+    assert!(receipt.ok);
+    assert_eq!(receipt.status, InboxItemStatus::Resolved);
+    assert_eq!(receipt.seq, 12);
+    assert_eq!(receipt.settled_inbox_count, 1);
+    assert!(!receipt.idempotent_replay);
+    assert!(!receipt.runtime_resumed);
+
+    let cancel_receipt = client
+        .respond_session_request_receipt("sess-q", "req-q2", RuntimeResponse::Cancel)
+        .await
+        .unwrap();
+    assert_eq!(cancel_receipt.status, InboxItemStatus::Dismissed);
+    assert!(cancel_receipt.idempotent_replay);
+    assert_eq!(cancel_receipt.settled_inbox_count, 0);
+    assert!(!cancel_receipt.runtime_resumed);
+
+    let conflict_err = client
+        .respond_session_request_receipt("sess-q", "req-conflict", RuntimeResponse::Cancel)
+        .await
+        .unwrap_err();
+    assert!(conflict_err.is_request_already_settled());
+
+    let missing_err = client
+        .respond_session_request_receipt("sess-q", "req-missing", RuntimeResponse::Cancel)
+        .await
+        .unwrap_err();
+    assert!(missing_err.is_request_not_found());
+
+    let forbidden_err = client
+        .respond_session_request_receipt("sess-q", "req-ro", RuntimeResponse::Cancel)
+        .await
+        .unwrap_err();
+    assert!(forbidden_err.is_forbidden());
+
+    server.abort();
+
+    let mut snap: desk_protocol::Snapshot = serde_json::from_value(json!({
+        "seq": 10,
+        "runner": {
+            "state": "connected",
+            "providers": []
+        },
+        "inbox": [
+            {
+                "id": "inb-q1",
+                "kind": "question",
+                "status": "open",
+                "title": "설정 변경",
+                "sessionId": "sess-q",
+                "itemId": "item-q1",
+                "requestId": "req-q1",
+                "questions": [{
+                    "id": "q0",
+                    "question": "기존 설정을 유지할까요?",
+                    "options": [{ "id": "q0_o0", "label": "유지" }],
+                    "multiSelect": false,
+                    "allowFreeText": true
+                }]
+            },
+            {
+                "id": "af:proj:card-1",
+                "kind": "question",
+                "status": "open",
+                "title": "AF Managed",
+                "sessionId": "sess-q",
+                "requestId": "req-q1"
+            }
+        ]
+    }))
+    .unwrap();
+    let event = desk_protocol::RawEventEnvelope {
+        seq: 11,
+        event_type: "session.request.responded".to_string(),
+        session_id: Some("sess-q".to_string()),
+        payload: json!({
+            "sessionId": "sess-q",
+            "requestId": "req-q1",
+            "inboxId": "inb-q1",
+            "itemId": "item-q1",
+            "response": { "kind": "answer", "answers": { "q0": ["q0_o0"] } },
+            "settledInboxCount": 1,
+            "runtimeResumed": false
+        }),
+        ts: String::new(),
+    };
+    let applied = desk_protocol::apply_domain_event(&mut snap, &event);
+    assert_eq!(applied, desk_protocol::AppliedEvent::Applied);
+    assert_eq!(snap.inbox[0].status, InboxItemStatus::Resolved);
+    assert_eq!(snap.inbox[1].status, InboxItemStatus::Open);
+}

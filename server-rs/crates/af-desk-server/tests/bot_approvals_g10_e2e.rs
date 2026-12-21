@@ -1022,3 +1022,1257 @@ async fn personal_calendar_write_consent_and_management_e2e() {
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn session_question_validation_isolation_and_rights_e2e() {
+    let h = Harness::start("g10-session-q-val").await;
+    let p = h.port();
+    let db = h.db();
+
+    let (st, sess_a_resp) = req_json(
+        p,
+        "POST",
+        "/api/sessions",
+        Some(json!({
+            "title": "Question Validation Session A",
+            "provider": "claude",
+            "role": "agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_a_resp}");
+    let sid_a = sess_a_resp["session"]["id"].as_str().unwrap().to_string();
+
+    let (st, sess_b_resp) = req_json(
+        p,
+        "POST",
+        "/api/sessions",
+        Some(json!({
+            "title": "Question Validation Session B",
+            "provider": "claude",
+            "role": "agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_b_resp}");
+    let sid_b = sess_b_resp["session"]["id"].as_str().unwrap().to_string();
+
+    let q1_data = json!({
+        "id": "item-q-a1",
+        "kind": "user_question",
+        "requestId": "req-q-a1",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "config_mode",
+                "question": "기존 설정을 유지할까요?",
+                "options": [
+                    { "id": "keep", "label": "유지" },
+                    { "id": "change", "label": "변경" }
+                ],
+                "allowCustom": true
+            },
+            {
+                "id": "rollout_scope",
+                "question": "적용 범위는?",
+                "options": [
+                    { "id": "local", "label": "로컬" },
+                    { "id": "all", "label": "전체" }
+                ],
+                "allowCustom": false
+            }
+        ]
+    })
+    .to_string();
+
+    let q2_data = json!({
+        "id": "item-q-a2",
+        "kind": "user_question",
+        "requestId": "req-q-a2",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "confirm_mode",
+                "question": "두 번째 질문",
+                "options": [
+                    { "id": "keep", "label": "유지" },
+                    { "id": "change", "label": "변경" }
+                ],
+                "allowCustom": false
+            }
+        ]
+    })
+    .to_string();
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, 'th-q-a', '2026-12-07T00:00:00Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'tu-q-a', 'th-q-a', 'running', '2026-12-07T00:00:00Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-q-a1', 'th-q-a', 'tu-q-a', 1, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            af_desk_db::rusqlite::params![&sid_a, &q1_data],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-q-a2', 'th-q-a', 'tu-q-a', 2, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:01Z', '2026-12-07T00:00:01Z')",
+            af_desk_db::rusqlite::params![&sid_a, &q2_data],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-q-a1', 'question', 'open', 'high', 'needs_you', '설정 변경', '기존 설정을 유지할까요?', ?1, 'th-q-a', 'item-q-a1', 'req-q-a1', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-q-a2', 'question', 'open', 'high', 'needs_you', '두 번째 질문', '유지/변경', ?1, 'th-q-a', 'item-q-a2', 'req-q-a2', '2026-12-07T00:00:01Z', '2026-12-07T00:00:01Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, request_id, created_at, updated_at) \
+             VALUES ('af:proj:card-1', 'question', 'open', 'high', 'needs_you', 'AF Managed', 'Managed by af', ?1, 'req-af-1', '2026-12-07T00:00:02Z', '2026-12-07T00:00:02Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, request_id, created_at, updated_at) \
+             VALUES ('inb-appr-a1', 'approval', 'open', 'high', 'needs_you', 'Legacy Approval', 'Allow command', ?1, 'req-appr-a1', '2026-12-07T00:00:03Z', '2026-12-07T00:00:03Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, request_id, created_at, updated_at) \
+             VALUES ('inb-triage-a1', 'triage', 'open', 'normal', 'automation', 'Triage', 'Not a request', ?1, 'req-triage-a1', '2026-12-07T00:00:04Z', '2026-12-07T00:00:04Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, request_id, created_at, updated_at) \
+             VALUES ('inb-q-b1', 'question', 'open', 'high', 'needs_you', 'Other Session Q', 'Other session', ?1, 'req-q-b1', '2026-12-07T00:00:05Z', '2026-12-07T00:00:05Z')",
+            [&sid_b],
+        )?;
+        Ok(())
+    })
+    .expect("seed questions");
+
+    let respond_a = format!("/api/sessions/{sid_a}/respond");
+
+    let invalid_cases = [
+        (
+            json!({ "requestId": "", "response": { "kind": "answer", "answers": { "config_mode": ["keep"], "rollout_scope": ["local"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!({ "requestId": " req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": ["keep"], "rollout_scope": ["local"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!({ "requestId": "req\nq", "response": { "kind": "answer", "answers": { "config_mode": ["keep"], "rollout_scope": ["local"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": "not-an-object" }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": {} } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": [], "rollout_scope": ["local"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": ["   \n  "], "rollout_scope": ["local"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": ["keep"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": ["keep"], "rollout_scope": ["local"], "extra": ["x"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": ["keep"], "rollout_scope": ["직접 입력"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": ["keep"], "rollout_scope": ["로컬"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": ["keep"], "rollout_scope": ["staging"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "answer", "answers": { "config_mode": ["keep"], "rollout_scope": ["local", "all"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_question_answer",
+        ),
+        (
+            json!({ "requestId": "req-q-a1", "response": { "kind": "approval", "decision": "allow_once" } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_runtime_response",
+        ),
+        (
+            json!({ "requestId": "req-appr-a1", "response": { "kind": "answer", "answers": { "default": ["approve"] } } }),
+            StatusCode::BAD_REQUEST,
+            "invalid_runtime_response",
+        ),
+        (
+            json!({ "requestId": "req-q-b1", "response": { "kind": "answer", "answers": { "default": ["keep"] } } }),
+            StatusCode::NOT_FOUND,
+            "request_not_found",
+        ),
+        (
+            json!({ "requestId": "req-missing", "response": { "kind": "answer", "answers": { "default": ["keep"] } } }),
+            StatusCode::NOT_FOUND,
+            "request_not_found",
+        ),
+        (
+            json!({ "requestId": "req-af-1", "response": { "kind": "answer", "answers": { "default": ["keep"] } } }),
+            StatusCode::CONFLICT,
+            "af_inbox_read_only",
+        ),
+        (
+            json!({ "requestId": "req-triage-a1", "response": { "kind": "cancel" } }),
+            StatusCode::CONFLICT,
+            "unsupported_inbox_kind",
+        ),
+    ];
+
+    for (payload, expected_st, expected_code) in invalid_cases {
+        let (st, resp) = req_json(p, "POST", &respond_a, Some(payload.clone())).await;
+        assert_eq!(st, expected_st, "payload={payload} resp={resp}");
+        assert_eq!(
+            resp["error"]["code"], expected_code,
+            "payload={payload} resp={resp}"
+        );
+    }
+
+    let (st, pair_code) = req_json(
+        p,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(json!({ "allowLoopback": true, "scope": "mobile:readonly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pair_code}");
+    let (st, ro_auth) = send_raw(
+        p,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        &[],
+        Some(json!({
+            "code": pair_code["code"],
+            "env": pair_code["environmentId"],
+            "deviceId": "dev-ro-q-val",
+            "deviceName": "dev-ro-q-val",
+            "platform": "ios"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_auth}");
+    let ro_token = ro_auth["sessionToken"]
+        .as_str()
+        .or_else(|| ro_auth["accessToken"].as_str())
+        .or_else(|| ro_auth["token"].as_str())
+        .expect("ro token");
+
+    let (st, ro_resp) = send_raw(
+        p,
+        "POST",
+        &respond_a,
+        Some(ro_token),
+        &[],
+        Some(json!({
+            "requestId": "req-q-a1",
+            "response": {
+                "kind": "answer",
+                "answers": {
+                    "config_mode": ["keep"],
+                    "rollout_scope": ["local"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_resp}");
+
+    let responded_count_before: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'session.request.responded'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count events before");
+    assert_eq!(responded_count_before, 0);
+
+    let korean_multiline = "기존 설정 유지\n포트만 8080으로 변경";
+    let (st, ok_q1) = req_json(
+        p,
+        "POST",
+        &respond_a,
+        Some(json!({
+            "requestId": "req-q-a1",
+            "response": {
+                "kind": "answer",
+                "answers": {
+                    "config_mode": [korean_multiline],
+                    "rollout_scope": ["local"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_q1}");
+    assert_eq!(ok_q1["settledInboxCount"], 1);
+    assert_eq!(ok_q1["idempotentReplay"], false);
+    assert_eq!(ok_q1["runtimeResumed"], false);
+    assert_eq!(ok_q1["status"], "resolved");
+
+    db.with_conn(|conn| {
+        let (st_a1, res_a1): (String, String) = conn.query_row(
+            "SELECT status, resolution FROM inbox_items WHERE id = 'inb-q-a1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(st_a1, "resolved");
+        let parsed_res: Value = serde_json::from_str(&res_a1).expect("parse res");
+        assert_eq!(
+            parsed_res,
+            json!({
+                "kind": "answer",
+                "answers": {
+                    "config_mode": [korean_multiline],
+                    "rollout_scope": ["local"]
+                }
+            })
+        );
+
+        let (item_st, item_data): (String, String) = conn.query_row(
+            "SELECT status, data FROM items WHERE session_id = ?1 AND id = 'item-q-a1'",
+            [&sid_a],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(item_st, "completed");
+        let parsed_item: Value = serde_json::from_str(&item_data).expect("parse item");
+        assert_eq!(
+            parsed_item["answers"],
+            json!({
+                "config_mode": [korean_multiline],
+                "rollout_scope": ["local"]
+            })
+        );
+
+        let st_a2: String = conn.query_row(
+            "SELECT status FROM inbox_items WHERE id = 'inb-q-a2'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(st_a2, "open");
+
+        let st_b1: String = conn.query_row(
+            "SELECT status FROM inbox_items WHERE id = 'inb-q-b1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(st_b1, "open");
+
+        let st_af: String = conn.query_row(
+            "SELECT status FROM inbox_items WHERE id = 'af:proj:card-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(st_af, "open");
+        Ok(())
+    })
+    .expect("verify db state after q1");
+
+    let (st, ok_appr) = req_json(
+        p,
+        "POST",
+        &respond_a,
+        Some(json!({
+            "requestId": "req-appr-a1",
+            "response": {
+                "kind": "approval",
+                "decision": "allow_once",
+                "decidedBy": "user"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_appr}");
+    assert_eq!(ok_appr["settledInboxCount"], 1);
+    assert_eq!(ok_appr["status"], "resolved");
+
+    let (st, ok_cancel) = req_json(
+        p,
+        "POST",
+        &respond_a,
+        Some(json!({
+            "requestId": "req-q-a2",
+            "response": { "kind": "cancel" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_cancel}");
+    assert_eq!(ok_cancel["settledInboxCount"], 1);
+    assert_eq!(ok_cancel["status"], "dismissed");
+
+    let item_a2_status: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM items WHERE session_id = ?1 AND id = 'item-q-a2'",
+                [&sid_a],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read item-q-a2");
+    assert_eq!(item_a2_status, "cancelled");
+
+    let responded_count_after: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'session.request.responded'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count events after");
+    assert_eq!(responded_count_after, 3);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_question_idempotent_replay_conflict_and_concurrency_e2e() {
+    let h = Harness::start("g10-session-q-idem").await;
+    let p = h.port();
+    let db = h.db();
+
+    let (st, sess_resp) = req_json(
+        p,
+        "POST",
+        "/api/sessions",
+        Some(json!({
+            "title": "Question Idempotency Session",
+            "provider": "claude",
+            "role": "agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_resp}");
+    let sid = sess_resp["session"]["id"].as_str().unwrap().to_string();
+
+    let keep_item = json!({
+        "id": "item-keep",
+        "kind": "user_question",
+        "requestId": "req-keep",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "config_mode",
+                "question": "기존 설정을 유지할까요?",
+                "options": [
+                    { "id": "keep", "label": "유지" },
+                    { "id": "change", "label": "변경" }
+                ],
+                "allowCustom": false
+            }
+        ]
+    })
+    .to_string();
+    let change_item = json!({
+        "id": "item-change",
+        "kind": "user_question",
+        "requestId": "req-change",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "config_mode",
+                "question": "기존 설정을 유지할까요?",
+                "options": [
+                    { "id": "keep", "label": "유지" },
+                    { "id": "change", "label": "변경" }
+                ],
+                "allowCustom": false
+            }
+        ]
+    })
+    .to_string();
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, 'th-idem', '2026-12-07T00:00:00Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'tu-idem', 'th-idem', 'running', '2026-12-07T00:00:00Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-keep', 'th-idem', 'tu-idem', 1, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            af_desk_db::rusqlite::params![&sid, &keep_item],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-change', 'th-idem', 'tu-idem', 2, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:01Z', '2026-12-07T00:00:01Z')",
+            af_desk_db::rusqlite::params![&sid, &change_item],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-keep', 'question', 'open', 'high', 'needs_you', '설정 유지', '유지/변경', ?1, 'th-idem', 'item-keep', 'req-keep', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-change', 'question', 'open', 'high', 'needs_you', '설정 변경', '유지/변경', ?1, 'th-idem', 'item-change', 'req-change', '2026-12-07T00:00:01Z', '2026-12-07T00:00:01Z')",
+            [&sid],
+        )?;
+        Ok(())
+    })
+    .expect("seed idempotency questions");
+
+    let respond_path = format!("/api/sessions/{sid}/respond");
+    let keep_body = json!({
+        "requestId": "req-keep",
+        "response": {
+            "kind": "answer",
+            "answers": { "config_mode": ["keep"] }
+        }
+    });
+
+    let ((st1, resp1), (st2, resp2)) = tokio::join!(
+        req_json(p, "POST", &respond_path, Some(keep_body.clone())),
+        req_json(p, "POST", &respond_path, Some(keep_body.clone())),
+    );
+    assert_eq!(st1, StatusCode::OK, "{resp1}");
+    assert_eq!(st2, StatusCode::OK, "{resp2}");
+    let settled_sum =
+        resp1["settledInboxCount"].as_u64().unwrap() + resp2["settledInboxCount"].as_u64().unwrap();
+    assert_eq!(settled_sum, 1, "resp1={resp1} resp2={resp2}");
+    assert_ne!(
+        resp1["idempotentReplay"], resp2["idempotentReplay"],
+        "resp1={resp1} resp2={resp2}"
+    );
+    assert_eq!(resp1["seq"], resp2["seq"]);
+
+    let (st3, replay_resp) = req_json(p, "POST", &respond_path, Some(keep_body)).await;
+    assert_eq!(st3, StatusCode::OK, "{replay_resp}");
+    assert_eq!(replay_resp["settledInboxCount"], 0);
+    assert_eq!(replay_resp["idempotentReplay"], true);
+    assert_eq!(replay_resp["seq"], resp1["seq"]);
+
+    let (st_conflict, conflict_resp) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-keep",
+            "response": {
+                "kind": "answer",
+                "answers": { "config_mode": ["change"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT, "{conflict_resp}");
+    assert_eq!(conflict_resp["error"]["code"], "request_already_settled");
+
+    let (st_cancel_conflict, cancel_conflict) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-keep",
+            "response": { "kind": "cancel" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_cancel_conflict,
+        StatusCode::CONFLICT,
+        "{cancel_conflict}"
+    );
+    assert_eq!(cancel_conflict["error"]["code"], "request_already_settled");
+
+    let keep_event_count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events \
+                 WHERE session_id = ?1 AND type = 'session.request.responded' \
+                   AND json_extract(payload, '$.requestId') = 'req-keep'",
+                [&sid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count req-keep events");
+    assert_eq!(keep_event_count, 1);
+
+    let (st_change, change_resp) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-change",
+            "response": {
+                "kind": "answer",
+                "answers": { "config_mode": ["change"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_change, StatusCode::OK, "{change_resp}");
+    assert_eq!(change_resp["settledInboxCount"], 1);
+    assert_eq!(change_resp["idempotentReplay"], false);
+
+    db.with_conn(|conn| {
+        let keep_res: String = conn.query_row(
+            "SELECT resolution FROM inbox_items WHERE id = 'inb-keep'",
+            [],
+            |r| r.get(0),
+        )?;
+        let change_res: String = conn.query_row(
+            "SELECT resolution FROM inbox_items WHERE id = 'inb-change'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&keep_res).unwrap(),
+            json!({ "kind": "answer", "answers": { "config_mode": ["keep"] } })
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&change_res).unwrap(),
+            json!({ "kind": "answer", "answers": { "config_mode": ["change"] } })
+        );
+        Ok(())
+    })
+    .expect("verify preserved keep and change answers");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_question_allow_free_text_malformed_legacy_and_inbox_questions_e2e() {
+    let h = Harness::start("g10-session-q-contract").await;
+    let p = h.port();
+    let db = h.db();
+
+    let (st, sess_a_resp) = req_json(
+        p,
+        "POST",
+        "/api/sessions",
+        Some(json!({
+            "title": "Question Contract A",
+            "provider": "claude",
+            "role": "agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_a_resp}");
+    let sid_a = sess_a_resp["session"]["id"].as_str().unwrap().to_string();
+
+    let (st, sess_b_resp) = req_json(
+        p,
+        "POST",
+        "/api/sessions",
+        Some(json!({
+            "title": "Question Contract B",
+            "provider": "claude",
+            "role": "agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_b_resp}");
+    let sid_b = sess_b_resp["session"]["id"].as_str().unwrap().to_string();
+
+    let valid_contract_item = json!({
+        "id": "item-contract-valid",
+        "kind": "user_question",
+        "requestId": "req-contract-valid",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "q0",
+                "header": "Mode",
+                "question": "Keep existing config?",
+                "options": [
+                    { "id": "q0_o0", "label": "Keep", "description": "Keep current" },
+                    { "id": "q0_o1", "label": "Change" }
+                ],
+                "multiSelect": false,
+                "allowFreeText": false
+            },
+            {
+                "id": "q1",
+                "question": "Extra details?",
+                "options": [
+                    { "id": "q1_o0", "label": "None" }
+                ],
+                "multiSelect": false,
+                "allowFreeText": true
+            }
+        ]
+    })
+    .to_string();
+
+    let malformed_missing_qs = json!({
+        "id": "item-malformed-1",
+        "kind": "user_question",
+        "requestId": "req-malformed-1",
+        "status": "in_progress"
+    })
+    .to_string();
+
+    let malformed_dup_opt = json!({
+        "id": "item-malformed-2",
+        "kind": "user_question",
+        "requestId": "req-malformed-2",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "q0",
+                "question": "Dup opts",
+                "options": [
+                    { "id": "dup", "label": "One" },
+                    { "id": "dup", "label": "Two" }
+                ],
+                "allowFreeText": false
+            }
+        ]
+    })
+    .to_string();
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, 'th-c-a', '2026-12-07T00:00:00Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'tu-c-a', 'th-c-a', 'running', '2026-12-07T00:00:00Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-contract-valid', 'th-c-a', 'tu-c-a', 1, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            af_desk_db::rusqlite::params![&sid_a, &valid_contract_item],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-malformed-1', 'th-c-a', 'tu-c-a', 2, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:01Z', '2026-12-07T00:00:01Z')",
+            af_desk_db::rusqlite::params![&sid_a, &malformed_missing_qs],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-malformed-2', 'th-c-a', 'tu-c-a', 3, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:02Z', '2026-12-07T00:00:02Z')",
+            af_desk_db::rusqlite::params![&sid_a, &malformed_dup_opt],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-c-valid', 'question', 'open', 'high', 'needs_you', 'Mode', 'Keep existing config?', ?1, 'th-c-a', 'item-contract-valid', 'req-contract-valid', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-c-mal1', 'question', 'open', 'high', 'needs_you', 'Bad1', 'Missing schema', ?1, 'th-c-a', 'item-malformed-1', 'req-malformed-1', '2026-12-07T00:00:01Z', '2026-12-07T00:00:01Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-c-mal2', 'question', 'open', 'high', 'needs_you', 'Bad2', 'Dup opts', ?1, 'th-c-a', 'item-malformed-2', 'req-malformed-2', '2026-12-07T00:00:02Z', '2026-12-07T00:00:02Z')",
+            [&sid_a],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-c-cross', 'question', 'open', 'high', 'needs_you', 'Cross', 'Cross session item', ?1, 'item-contract-valid', 'req-contract-valid', '2026-12-07T00:00:03Z', '2026-12-07T00:00:03Z')",
+            [&sid_b],
+        )?;
+        Ok(())
+    })
+    .expect("seed contract items");
+
+    let (st_inbox, inbox_a) = req_json(
+        p,
+        "GET",
+        &format!("/api/inbox?status=open&sessionId={sid_a}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_inbox, StatusCode::OK, "{inbox_a}");
+    let list_a = inbox_a.as_array().expect("inbox array");
+    let valid_row = list_a
+        .iter()
+        .find(|r| r["id"] == "inb-c-valid")
+        .expect("inb-c-valid");
+    let qs = valid_row["questions"]
+        .as_array()
+        .expect("trusted questions on GET /api/inbox");
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[0]["id"], "q0");
+    assert_eq!(qs[0]["allowFreeText"], false);
+    assert_eq!(qs[1]["id"], "q1");
+    assert_eq!(qs[1]["allowFreeText"], true);
+
+    let mal1_row = list_a
+        .iter()
+        .find(|r| r["id"] == "inb-c-mal1")
+        .expect("inb-c-mal1");
+    assert!(mal1_row.get("questions").is_none());
+    let mal2_row = list_a
+        .iter()
+        .find(|r| r["id"] == "inb-c-mal2")
+        .expect("inb-c-mal2");
+    assert!(mal2_row.get("questions").is_none());
+
+    let (st_inbox_b, inbox_b) = req_json(
+        p,
+        "GET",
+        &format!("/api/inbox?status=open&sessionId={sid_b}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_inbox_b, StatusCode::OK, "{inbox_b}");
+    let cross_row = inbox_b
+        .as_array()
+        .expect("inbox b array")
+        .iter()
+        .find(|r| r["id"] == "inb-c-cross")
+        .expect("inb-c-cross");
+    assert!(cross_row.get("questions").is_none());
+
+    let respond_a = format!("/api/sessions/{sid_a}/respond");
+
+    let (st_m1, resp_m1) = req_json(
+        p,
+        "POST",
+        &respond_a,
+        Some(json!({
+            "requestId": "req-malformed-1",
+            "response": { "kind": "answer", "answers": { "q0": ["any"] } }
+        })),
+    )
+    .await;
+    assert_eq!(st_m1, StatusCode::BAD_REQUEST, "{resp_m1}");
+    assert_eq!(resp_m1["error"]["code"], "invalid_question_schema");
+
+    let (st_m2, resp_m2) = req_json(
+        p,
+        "POST",
+        &respond_a,
+        Some(json!({
+            "requestId": "req-malformed-2",
+            "response": { "kind": "answer", "answers": { "q0": ["dup"] } }
+        })),
+    )
+    .await;
+    assert_eq!(st_m2, StatusCode::BAD_REQUEST, "{resp_m2}");
+    assert_eq!(resp_m2["error"]["code"], "invalid_question_schema");
+
+    let (st_disallowed, resp_disallowed) = req_json(
+        p,
+        "POST",
+        &respond_a,
+        Some(json!({
+            "requestId": "req-contract-valid",
+            "response": {
+                "kind": "answer",
+                "answers": { "q0": ["free-text-not-allowed"], "q1": ["q1_o0"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_disallowed, StatusCode::BAD_REQUEST, "{resp_disallowed}");
+    assert_eq!(resp_disallowed["error"]["code"], "invalid_question_answer");
+
+    let (st_ok, resp_ok) = req_json(
+        p,
+        "POST",
+        &respond_a,
+        Some(json!({
+            "requestId": "req-contract-valid",
+            "response": {
+                "kind": "answer",
+                "answers": { "q0": ["q0_o1"], "q1": ["custom detail"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{resp_ok}");
+    assert_eq!(resp_ok["settledInboxCount"], 1);
+    assert_eq!(resp_ok["status"], "resolved");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_question_r1_hydration_liveness_retry_and_auth_e2e() {
+    let h = Harness::start("g10-session-q-r1").await;
+    let p = h.port();
+    let db = h.db();
+
+    let (st, sess_resp) = req_json(
+        p,
+        "POST",
+        "/api/sessions",
+        Some(json!({
+            "title": "Question R1 Session",
+            "provider": "claude",
+            "role": "agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_resp}");
+    let sid = sess_resp["session"]["id"].as_str().unwrap().to_string();
+
+    let legacy_shapes_item = json!({
+        "id": "item-r1-legacy",
+        "kind": "user_question",
+        "requestId": "req-r1-legacy",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "env",
+                "options": ["staging", "prod"]
+            },
+            {
+                "key": "target",
+                "header": "Target",
+                "options": [
+                    { "id": "only_id" },
+                    { "label": "only_label" }
+                ]
+            }
+        ]
+    })
+    .to_string();
+
+    let unsupported_label_item = json!({
+        "id": "item-r1-unsup",
+        "kind": "user_question",
+        "requestId": "req-r1-unsup",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "bad",
+                "question": "Bad label-only option?",
+                "options": [
+                    { "label": "bad\nlabel" }
+                ]
+            }
+        ]
+    })
+    .to_string();
+
+    let stale_turn_item = json!({
+        "id": "item-r1-stale-turn",
+        "kind": "user_question",
+        "requestId": "req-r1-stale-turn",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "mode",
+                "question": "Keep?",
+                "options": [{ "id": "keep", "label": "Keep" }],
+                "allowFreeText": false
+            }
+        ]
+    })
+    .to_string();
+
+    let finished_item = json!({
+        "id": "item-r1-finished",
+        "kind": "user_question",
+        "requestId": "req-r1-finished",
+        "status": "completed",
+        "questions": [
+            {
+                "id": "mode",
+                "question": "Keep?",
+                "options": [{ "id": "keep", "label": "Keep" }],
+                "allowFreeText": false
+            }
+        ]
+    })
+    .to_string();
+
+    let retry_item = json!({
+        "id": "item-r1-retry",
+        "kind": "user_question",
+        "requestId": "req-r1-retry",
+        "status": "in_progress",
+        "questions": [
+            {
+                "id": "mode",
+                "question": "Retry?",
+                "options": [{ "id": "keep", "label": "Keep" }],
+                "allowFreeText": false
+            }
+        ]
+    })
+    .to_string();
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, 'th-r1', '2026-12-07T00:00:00Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'tu-r1-active', 'th-r1', 'running', '2026-12-07T00:00:00Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES (?1, 'tu-r1-done', 'th-r1', 'completed', '2026-12-07T00:00:00Z', '2026-12-07T00:01:00Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-r1-legacy', 'th-r1', 'tu-r1-active', 1, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            af_desk_db::rusqlite::params![&sid, &legacy_shapes_item],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-r1-unsup', 'th-r1', 'tu-r1-active', 2, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:01Z', '2026-12-07T00:00:01Z')",
+            af_desk_db::rusqlite::params![&sid, &unsupported_label_item],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-r1-stale-turn', 'th-r1', 'tu-r1-done', 3, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:02Z', '2026-12-07T00:00:02Z')",
+            af_desk_db::rusqlite::params![&sid, &stale_turn_item],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-r1-finished', 'th-r1', 'tu-r1-active', 4, 'user_question', 'completed', ?2, '2026-12-07T00:00:03Z', '2026-12-07T00:00:03Z')",
+            af_desk_db::rusqlite::params![&sid, &finished_item],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'item-r1-retry', 'th-r1', 'tu-r1-active', 5, 'user_question', 'in_progress', ?2, '2026-12-07T00:00:04Z', '2026-12-07T00:00:04Z')",
+            af_desk_db::rusqlite::params![&sid, &retry_item],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-r1-legacy', 'question', 'open', 'high', 'needs_you', 'Legacy', 'Legacy body', ?1, 'th-r1', 'item-r1-legacy', 'req-r1-legacy', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-r1-unsup', 'question', 'open', 'high', 'needs_you', 'Unsup', 'Unsup body', ?1, 'th-r1', 'item-r1-unsup', 'req-r1-unsup', '2026-12-07T00:00:01Z', '2026-12-07T00:00:01Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-r1-stale-turn', 'question', 'open', 'high', 'needs_you', 'Stale Turn', 'Stale', ?1, 'th-r1', 'item-r1-stale-turn', 'req-r1-stale-turn', '2026-12-07T00:00:02Z', '2026-12-07T00:00:02Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-r1-finished', 'question', 'open', 'high', 'needs_you', 'Finished Item', 'Finished', ?1, 'th-r1', 'item-r1-finished', 'req-r1-finished', '2026-12-07T00:00:03Z', '2026-12-07T00:00:03Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, resolution, created_at, updated_at) \
+             VALUES ('inb-r1-retry-old', 'question', 'dismissed', 'high', 'needs_you', 'Retry Old', 'Old', ?1, 'th-r1', 'item-r1-retry', 'req-r1-retry', '{\"kind\":\"expired\",\"reason\":\"expired\"}', '2026-12-07T00:00:04Z', '2026-12-07T00:00:04Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, thread_id, item_id, request_id, created_at, updated_at) \
+             VALUES ('inb-r1-retry-open', 'question', 'open', 'high', 'needs_you', 'Retry Open', 'Open', ?1, 'th-r1', 'item-r1-retry', 'req-r1-retry', '2026-12-07T00:00:05Z', '2026-12-07T00:00:05Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, request_id, created_at, updated_at) \
+             VALUES ('inb-r1-ambig-1', 'question', 'open', 'high', 'needs_you', 'Ambig 1', 'A1', ?1, 'req-r1-ambig', '2026-12-07T00:00:06Z', '2026-12-07T00:00:06Z')",
+            [&sid],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, session_id, request_id, created_at, updated_at) \
+             VALUES ('inb-r1-ambig-2', 'question', 'open', 'high', 'needs_you', 'Ambig 2', 'A2', ?1, 'req-r1-ambig', '2026-12-07T00:00:07Z', '2026-12-07T00:00:07Z')",
+            [&sid],
+        )?;
+        Ok(())
+    })
+    .expect("seed r1 test rows");
+
+    let (st_inbox, inbox_list) = req_json(
+        p,
+        "GET",
+        &format!("/api/inbox?status=open&sessionId={sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_inbox, StatusCode::OK, "{inbox_list}");
+    let items = inbox_list.as_array().expect("inbox array");
+
+    let legacy_row = items
+        .iter()
+        .find(|r| r["id"] == "inb-r1-legacy")
+        .expect("inb-r1-legacy");
+    let legacy_qs = legacy_row["questions"]
+        .as_array()
+        .expect("canonicalized legacy questions");
+    assert_eq!(legacy_qs.len(), 2);
+    assert_eq!(legacy_qs[0]["id"], "env");
+    assert_eq!(legacy_qs[0]["question"], "env");
+    assert_eq!(legacy_qs[0]["allowFreeText"], false);
+    assert_eq!(legacy_qs[0]["options"][0]["id"], "staging");
+    assert_eq!(legacy_qs[0]["options"][0]["label"], "staging");
+    assert_eq!(legacy_qs[0]["options"][1]["id"], "prod");
+    assert_eq!(legacy_qs[0]["options"][1]["label"], "prod");
+    assert_eq!(legacy_qs[1]["id"], "target");
+    assert_eq!(legacy_qs[1]["question"], "Target");
+    assert_eq!(legacy_qs[1]["options"][0]["id"], "only_id");
+    assert_eq!(legacy_qs[1]["options"][0]["label"], "only_id");
+    assert_eq!(legacy_qs[1]["options"][1]["id"], "only_label");
+    assert_eq!(legacy_qs[1]["options"][1]["label"], "only_label");
+
+    for omitted_id in ["inb-r1-unsup", "inb-r1-stale-turn", "inb-r1-finished"] {
+        let row = items
+            .iter()
+            .find(|r| r["id"] == omitted_id)
+            .unwrap_or_else(|| panic!("missing {omitted_id}"));
+        assert!(
+            row.get("questions").is_none(),
+            "{omitted_id} should omit questions: {row}"
+        );
+    }
+
+    let respond_path = format!("/api/sessions/{sid}/respond");
+
+    let (st_strict, strict_resp) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-r1-legacy",
+            "response": {
+                "kind": "answer",
+                "answers": { "env": ["free text"], "target": ["only_id"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_strict, StatusCode::BAD_REQUEST, "{strict_resp}");
+    assert_eq!(strict_resp["error"]["code"], "invalid_question_answer");
+
+    let (st_stale, stale_resp) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-r1-stale-turn",
+            "response": {
+                "kind": "answer",
+                "answers": { "mode": ["keep"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::CONFLICT, "{stale_resp}");
+    assert_eq!(stale_resp["error"]["code"], "turn_not_active");
+
+    let (st_fin, fin_resp) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-r1-finished",
+            "response": {
+                "kind": "answer",
+                "answers": { "mode": ["keep"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_fin, StatusCode::CONFLICT, "{fin_resp}");
+    assert_eq!(fin_resp["error"]["code"], "request_already_settled");
+
+    let (st_ambig, ambig_resp) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-r1-ambig",
+            "response": {
+                "kind": "answer",
+                "answers": { "default": ["approve"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_ambig, StatusCode::CONFLICT, "{ambig_resp}");
+    assert_eq!(ambig_resp["error"]["code"], "ambiguous_session_request");
+
+    let responded_before: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'session.request.responded'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count events before retry");
+    assert_eq!(responded_before, 0);
+
+    let (st_retry, retry_resp) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-r1-retry",
+            "response": {
+                "kind": "answer",
+                "answers": { "mode": ["keep"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_retry, StatusCode::OK, "{retry_resp}");
+    assert_eq!(retry_resp["settledInboxCount"], 1);
+    assert_eq!(retry_resp["idempotentReplay"], false);
+
+    let (st_retry_replay, retry_replay_resp) = req_json(
+        p,
+        "POST",
+        &respond_path,
+        Some(json!({
+            "requestId": "req-r1-retry",
+            "response": {
+                "kind": "answer",
+                "answers": { "mode": ["keep"] }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_retry_replay, StatusCode::OK, "{retry_replay_resp}");
+    assert_eq!(retry_replay_resp["settledInboxCount"], 0);
+    assert_eq!(retry_replay_resp["idempotentReplay"], true);
+
+    h.shutdown().await;
+}

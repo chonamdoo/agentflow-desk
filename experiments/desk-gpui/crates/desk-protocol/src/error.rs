@@ -81,4 +81,52 @@ impl DeskError {
             Self::HttpStatus { status: 409, message } if message.contains("attach_loop_not_running")
         )
     }
+
+    pub fn api_error_code(&self) -> Option<String> {
+        let Self::HttpStatus { message, .. } = self else {
+            return None;
+        };
+        serde_json::from_str::<serde_json::Value>(message)
+            .ok()
+            .and_then(|body| {
+                body.get("error")
+                    .and_then(|e| e.get("code"))
+                    .or_else(|| body.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+            })
+    }
+
+    pub fn is_request_already_settled(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 409, .. })
+            && self
+                .api_error_code()
+                .as_deref()
+                .is_some_and(|c| c == "request_already_settled")
+    }
+
+    pub fn is_request_not_found(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 404, .. })
+            && self
+                .api_error_code()
+                .as_deref()
+                .is_some_and(|c| matches!(c, "request_not_found" | "session_not_found"))
+    }
+
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 403, .. })
+    }
+
+    pub fn is_invalid_question_answer(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 400, .. })
+            && self.api_error_code().as_deref().is_some_and(|c| {
+                matches!(
+                    c,
+                    "invalid_question_answer"
+                        | "invalid_runtime_response"
+                        | "invalid_question_schema"
+                        | "invalid_request"
+                )
+            })
+    }
 }

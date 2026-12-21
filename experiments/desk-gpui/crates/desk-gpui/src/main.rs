@@ -70,6 +70,7 @@ pub mod scenarios;
 pub(crate) mod schedule_pane;
 pub(crate) mod selectable_text;
 pub(crate) mod server_host;
+pub(crate) mod session_question_card;
 pub(crate) mod settings_code_review;
 pub(crate) mod settings_pane;
 mod setup_recovery;
@@ -2657,6 +2658,7 @@ pub struct DeskApp {
     project_home_drafts: project_home_starters::IsolatedDraftStore,
     thread_draft_origin: Option<thread_pane::chat_send::Origin>,
     _draft_owner_subscriptions: Vec<gpui::Subscription>,
+    _question_tab_entry_subscription: gpui::Subscription,
     pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
     pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
     pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
@@ -2674,6 +2676,13 @@ pub struct DeskApp {
     action_notice: Option<(String, bool)>,
     pending_bot_composer_prefill: Option<(String, String)>,
     pending_new_project_starter: Option<PendingProjectStarterPrefill>,
+    thread_pending_questions: Vec<crate::session_question_card::SessionQuestionMeta>,
+    thread_transcript_user_questions: Vec<desk_protocol::UserQuestionItemFields>,
+    thread_question_drafts: crate::session_question_card::SessionQuestionDraftStore,
+    thread_question_notice_session_id: Option<String>,
+    pending_question_respond_epochs: Arc<Mutex<HashMap<(String, String), u64>>>,
+    pending_question_respond_queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>,
+    shared_question_in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     pending_project_draft_prefill: Option<(String, String)>,
     project_tasks_scroll: ScrollHandle,
     home_starter_scroll: ScrollHandle,
@@ -4071,6 +4080,17 @@ impl DeskApp {
         let backend_for_dismiss = backend.clone();
         let backend_for_bot_decide = backend.clone();
         let backend_for_bot_answer = backend.clone();
+        let backend_for_question_respond = backend.clone();
+        let pending_question_respond_epochs: Arc<Mutex<HashMap<(String, String), u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_question_respond_queues: Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let shared_question_in_flight: Arc<Mutex<HashSet<(String, String)>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let inbox_question_epochs = pending_question_respond_epochs.clone();
+        let inbox_question_queues = pending_question_respond_queues.clone();
+        let inbox_question_in_flight = shared_question_in_flight.clone();
+        let inbox_question_connection = quota_connection_generation.clone();
         let backend_for_attach_retry = backend.clone();
         let jump_ui_tx = backend.ui_tx.clone();
         let inbox_decide_tx = backend.ui_tx.clone();
@@ -4109,6 +4129,34 @@ impl DeskApp {
                     card.card_id.clone(),
                 ));
                 backend_for_bot_answer.answer_bot_approval_card(card, selected_option);
+            }))
+            .with_shared_question_in_flight(inbox_question_in_flight)
+            .with_question_respond_handler(Arc::new(move |inbox_id, sid, req_id, response| {
+                let ui_gen = inbox_question_connection.load(Ordering::Acquire);
+                let live_gen = backend_for_question_respond.connection_generation();
+                if ui_gen != live_gen {
+                    return Err(
+                        "연결 상태가 변경되었습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요."
+                            .to_string(),
+                    );
+                }
+                inbox_question_epochs
+                    .lock()
+                    .expect("question_respond_epochs")
+                    .insert((sid.clone(), req_id.clone()), live_gen);
+                inbox_question_queues
+                    .lock()
+                    .expect("question_respond_queues")
+                    .entry((sid.clone(), req_id.clone()))
+                    .or_default()
+                    .push_back(live_gen);
+                backend_for_question_respond.respond_session_question(
+                    inbox_id,
+                    sid,
+                    req_id,
+                    response,
+                );
+                Ok(())
             }))
             .with_attach_retry_handler(Arc::new(move |item_id, target| {
                 backend_for_attach_retry.retry_af_attach(item_id, target);
@@ -5341,6 +5389,14 @@ impl DeskApp {
         let initial_generation = backend.connection_generation();
         backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
+        let owner_window = window.window_handle();
+        let question_tab_entry_subscription =
+            cx.observe_keystrokes(move |this, event, window, cx| {
+                if window.window_handle() != owner_window {
+                    return;
+                }
+                this.handle_unfocused_question_tab_entry(event, window, cx);
+            });
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5517,6 +5573,7 @@ impl DeskApp {
             project_home_drafts: project_home_starters::IsolatedDraftStore::new(),
             thread_draft_origin: None,
             _draft_owner_subscriptions: Vec::new(),
+            _question_tab_entry_subscription: question_tab_entry_subscription,
             pre_send_readiness_slot,
             pre_send_blocked_requests,
             pending_starter_prompt: None,
@@ -5534,6 +5591,16 @@ impl DeskApp {
             action_notice: None,
             pending_bot_composer_prefill: None,
             pending_new_project_starter: None,
+            thread_pending_questions: Vec::new(),
+            thread_transcript_user_questions: Vec::new(),
+            thread_question_drafts:
+                crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
+                    shared_question_in_flight.clone(),
+                ),
+            thread_question_notice_session_id: None,
+            pending_question_respond_epochs,
+            pending_question_respond_queues,
+            shared_question_in_flight,
             pending_project_draft_prefill: None,
             project_tasks_scroll: ScrollHandle::new(),
             home_starter_scroll: ScrollHandle::new(),
@@ -5860,6 +5927,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.clear_thread_questions();
         self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot(cx);
         self.sync_sidebar_projects(cx);
@@ -6313,17 +6381,340 @@ impl DeskApp {
         )
     }
 
+    fn set_thread_pending_questions(
+        &mut self,
+        questions: Vec<crate::session_question_card::SessionQuestionMeta>,
+    ) -> bool {
+        if self.thread_pending_questions == questions {
+            return false;
+        }
+        self.thread_pending_questions = questions;
+        let refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
+            self.thread_pending_questions.iter().collect();
+        self.thread_question_drafts.retain_open(&refs);
+        true
+    }
+
+    fn clear_thread_questions(&mut self) {
+        self.thread_pending_questions.clear();
+        self.thread_transcript_user_questions.clear();
+        self.thread_question_notice_session_id = None;
+        self.thread_question_drafts.status_notice = None;
+        let refs: Vec<&crate::session_question_card::SessionQuestionMeta> = Vec::new();
+        self.thread_question_drafts.retain_open(&refs);
+    }
+
+    fn finish_thread_question_respond(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        result: &Result<
+            desk_protocol::SessionRequestRespondReceipt,
+            crate::session_question_card::SessionQuestionRespondError,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.thread_question_drafts
+                .finish_respond(session_id, request_id, result);
+            match result {
+                Ok(_) => {
+                    self.thread_question_notice_session_id = Some(session_id.to_string());
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.error_message = None;
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.thread_question_notice_session_id = None;
+                    let has_matching_card = self.thread_pending_questions.iter().any(|meta| {
+                        meta.session_id == session_id && meta.request_id == request_id
+                    });
+                    let pane_error = err.fallback_pane_error(has_matching_card);
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.error_message = pane_error;
+                        cx.notify();
+                    });
+                }
+            }
+        } else {
+            let prev_notice = self.thread_question_drafts.status_notice.clone();
+            self.thread_question_drafts
+                .finish_respond(session_id, request_id, result);
+            self.thread_question_drafts.status_notice = prev_notice;
+            let refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
+                self.thread_pending_questions.iter().collect();
+            self.thread_question_drafts.retain_open(&refs);
+        }
+    }
+
+    fn has_active_thread_question_dock(&self) -> bool {
+        let Some(active_sid) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        if self
+            .thread_pending_questions
+            .iter()
+            .any(|meta| meta.session_id == active_sid)
+        {
+            return true;
+        }
+        self.thread_question_notice_session_id.as_deref() == Some(active_sid)
+            && self.thread_question_drafts.status_notice.is_some()
+    }
+
+    fn thread_question_dock_visible(&self) -> bool {
+        self.has_active_thread_question_dock()
+            && match self.center_mode {
+                CenterMode::Home => true,
+                CenterMode::Project => {
+                    self.project_tab == ProjectTab::Chat
+                        && !self
+                            .project_overview
+                            .as_ref()
+                            .is_some_and(|(id, _)| Some(id) == self.active_project_id.as_ref())
+                }
+                _ => false,
+            }
+    }
+
+    fn inbox_detail_question_card_visible(&self, cx: &App) -> bool {
+        self.center_mode == CenterMode::Confirm
+            && self
+                .inbox_pane
+                .read(cx)
+                .has_selected_answerable_question_card()
+    }
+
+    fn has_live_answerable_thread_question(&self, cx: &App) -> bool {
+        let Some(active_sid) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        let thread_visible = match self.center_mode {
+            CenterMode::Home => true,
+            CenterMode::Project => {
+                self.project_tab == ProjectTab::Chat
+                    && !self
+                        .project_overview
+                        .as_ref()
+                        .is_some_and(|(id, _)| Some(id) == self.active_project_id.as_ref())
+            }
+            _ => false,
+        };
+        if !thread_visible {
+            return false;
+        }
+        let pane = self.thread_pane.read(cx);
+        if pane.session_archived {
+            return false;
+        }
+        let expected_session_id = pane.session_id.as_deref().or(Some(active_sid));
+        self.thread_pending_questions
+            .iter()
+            .filter(|meta| meta.session_id == active_sid)
+            .any(|meta| {
+                let transcript_item = self
+                    .thread_transcript_user_questions
+                    .iter()
+                    .find(|t| t.id == meta.item_id);
+                meta.verify_for_surface(expected_session_id, transcript_item)
+                    .is_ok()
+                    && !self
+                        .thread_question_drafts
+                        .is_in_flight(&meta.session_id, &meta.request_id)
+            })
+    }
+
+    fn has_visible_live_answerable_question(&self, cx: &App) -> bool {
+        self.inbox_detail_question_card_visible(cx)
+            || self.has_live_answerable_thread_question(cx)
+    }
+
+    fn handle_unfocused_question_tab_entry(
+        &mut self,
+        event: &gpui::KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.action.is_some() || window.focused(cx).is_some() {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        if event.keystroke.key != "tab"
+            || mods.control
+            || mods.alt
+            || mods.platform
+            || self.root_modal_open()
+            || self.open_subscription.is_some()
+            || !self.has_visible_live_answerable_question(cx)
+        {
+            return;
+        }
+        if mods.shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        window.refresh();
+        cx.stop_propagation();
+    }
+
+    fn render_thread_question_dock(
+        &self,
+        palette: &'static ThemePalette,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let active_sid = self.active_session_id.as_deref()?;
+        let active_questions: Vec<_> = self
+            .thread_pending_questions
+            .iter()
+            .filter(|meta| meta.session_id == active_sid)
+            .cloned()
+            .collect();
+        let notice = (self.thread_question_notice_session_id.as_deref() == Some(active_sid))
+            .then(|| self.thread_question_drafts.status_notice.as_deref())
+            .flatten();
+        if active_questions.is_empty() && notice.is_none() {
+            return None;
+        }
+        let (expected_session_id, gate_blocked) = {
+            let pane = self.thread_pane.read(cx);
+            (
+                pane.session_id
+                    .clone()
+                    .or_else(|| self.active_session_id.clone()),
+                pane.session_archived,
+            )
+        };
+        let backend_for_question = self.backend.clone();
+        let session_slot_for_question = self.session_slot.clone();
+        let epochs_for_question = self.pending_question_respond_epochs.clone();
+        let queues_for_question = self.pending_question_respond_queues.clone();
+        let expected_gen = self.quota_connection_generation.load(Ordering::Acquire);
+        let expected_sid_for_cb = expected_session_id.clone();
+        let on_respond: crate::session_question_card::SessionQuestionRespondHandler =
+            Arc::new(move |inbox_id, sid, req_id, response| {
+                let live_gen = backend_for_question.connection_generation();
+                if live_gen != expected_gen {
+                    return Err(
+                        "연결 상태가 변경되었습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요."
+                            .to_string(),
+                    );
+                }
+                let live_sid = session_slot_for_question.lock().expect("sid").clone();
+                if live_sid.as_deref() != Some(sid.as_str())
+                    || expected_sid_for_cb.as_deref() != Some(sid.as_str())
+                {
+                    return Err(
+                        "현재 열린 대화 세션이 변경되어 응답을 전송할 수 없습니다.".to_string(),
+                    );
+                }
+                epochs_for_question
+                    .lock()
+                    .expect("question_respond_epochs")
+                    .insert((sid.clone(), req_id.clone()), live_gen);
+                queues_for_question
+                    .lock()
+                    .expect("question_respond_queues")
+                    .entry((sid.clone(), req_id.clone()))
+                    .or_default()
+                    .push_back(live_gen);
+                backend_for_question.respond_session_question(inbox_id, sid, req_id, response);
+                Ok(())
+            });
+
+        let mut inner = div()
+            .w_full()
+            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U));
+        if let Some(notice) = notice
+            && active_questions.is_empty()
+        {
+            inner = inner.child(
+                div()
+                    .id("session-question-status-thread")
+                    .w_full()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(notice.to_string()),
+            );
+        }
+        let body_max_height_px =
+            thread_question_body_max_height_px(viewport_height, active_questions.len());
+        for meta in active_questions {
+            let transcript_item = self
+                .thread_transcript_user_questions
+                .iter()
+                .find(|t| t.id == meta.item_id)
+                .cloned();
+            inner = inner.child(
+                crate::session_question_card::render_session_question_card(
+                    &meta,
+                    self,
+                    crate::session_question_card::SessionQuestionCardConfig {
+                        surface: "thread",
+                        expected_session_id: expected_session_id.clone(),
+                        transcript_item,
+                        gate_blocked,
+                        body_max_height_px: Some(body_max_height_px),
+                        palette,
+                        draft_store: |app| &app.thread_question_drafts,
+                        draft_store_mut: |app| &mut app.thread_question_drafts,
+                        on_respond: on_respond.clone(),
+                    },
+                    cx,
+                ),
+            );
+        }
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S4U))
+                .pt(px(space::S2U))
+                .pb(px(space::S2U))
+                .child(inner),
+        )
+    }
+
     fn sync_thread_pending_approvals(&mut self, cx: &mut Context<Self>) {
-        let matching = filter_session_pending_approvals(
-            &self.inbox_pane.read(cx).open_items,
-            self.active_session_id.as_deref(),
-        );
+        let (matching, matching_questions) = {
+            let inbox = self.inbox_pane.read(cx);
+            let approvals = filter_session_pending_approvals(
+                &inbox.open_items,
+                self.active_session_id.as_deref(),
+            );
+            let questions = filter_session_pending_questions(
+                &inbox.question_metas,
+                self.active_session_id.as_deref(),
+            );
+            (approvals, questions)
+        };
         self.thread_pane.update(cx, |pane, cx| {
             if pane.pending_approvals != matching {
                 pane.pending_approvals = matching;
                 cx.notify();
             }
         });
+        let mut app_changed = self.set_thread_pending_questions(matching_questions);
+        if self.thread_question_notice_session_id.as_deref() != self.active_session_id.as_deref() {
+            self.thread_question_notice_session_id = None;
+            self.thread_question_drafts.status_notice = None;
+            app_changed = true;
+        }
+        if app_changed {
+            cx.notify();
+        }
     }
 
     fn clear_active_session_surfaces(
@@ -6333,6 +6724,7 @@ impl DeskApp {
     ) {
         self.active_session_id = None;
         *session_slot.lock().expect("sid") = None;
+        self.clear_thread_questions();
         self.diff_file_count = 0;
         self.diff_manual_override = None;
         self.last_active_session_was_running = false;
@@ -7400,6 +7792,8 @@ impl DeskApp {
             pane.begin_session_load(sid);
             cx.notify();
         });
+        self.clear_thread_questions();
+        self.sync_thread_pending_approvals(cx);
         self.sync_thread_model_picker(cx);
         if SecondaryHydrationTracker::should_hydrate_diff_now(
             self.right_panel.diff_open,
@@ -8098,10 +8492,36 @@ impl DeskApp {
                 pane.reset_room_delivery(cx);
                 pane.release_connection_requests(cx);
             });
+            self.shared_question_in_flight
+                .lock()
+                .expect("question_in_flight")
+                .clear();
+            let shared_in_flight = self.shared_question_in_flight.clone();
             self.inbox_pane.update(cx, |pane, cx| {
                 pane.bot_action_busy = false;
+                pane.set_question_metas(HashMap::new());
+                pane.set_malformed_question_ids(HashSet::new());
+                pane.question_drafts =
+                    crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
+                        shared_in_flight.clone(),
+                    );
                 cx.notify();
             });
+            self.thread_pending_questions.clear();
+            self.thread_transcript_user_questions.clear();
+            self.thread_question_drafts =
+                crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
+                    shared_in_flight,
+                );
+            self.thread_question_notice_session_id = None;
+            self.pending_question_respond_epochs
+                .lock()
+                .expect("question_respond_epochs")
+                .clear();
+            self.pending_question_respond_queues
+                .lock()
+                .expect("question_respond_queues")
+                .clear();
             self.add_bot_modal.update(cx, |modal, cx| {
                 modal.state.submitting = false;
                 modal.state.import_state.committing = false;
@@ -9412,6 +9832,7 @@ impl DeskApp {
                         pane.begin_new_task_draft(project_name);
                         pane.set_composer_prefill(&starter_text, cx);
                     });
+                    self.clear_thread_questions();
                 } else {
                     match resolve_project_selection_target(
                         &self.projects,
@@ -9455,6 +9876,7 @@ impl DeskApp {
                                 pane.begin_new_task_draft(project_name);
                                 cx.notify();
                             });
+                            self.clear_thread_questions();
                         }
                         ProjectSelectionTarget::ShowTasksPrTab => {
                             self.project_tab = ProjectTab::TasksPr;
@@ -10050,6 +10472,7 @@ impl DeskApp {
                         let payload_provider = payload.provider;
                         let subagent_support = self.live_subagent_support_for(&payload_provider);
                         let subagents = payload.subagents;
+                        let user_questions = payload.user_questions;
                         let (pane_was_active, new_settled_turn_item) =
                             self.thread_pane.update(cx, |pane, cx| {
                                 let same_pane_session =
@@ -10088,6 +10511,10 @@ impl DeskApp {
                                 cx.notify();
                                 (pane_was_active, new_settled_turn_item)
                             });
+                        if self.thread_transcript_user_questions != user_questions {
+                            self.thread_transcript_user_questions = user_questions;
+                            cx.notify();
+                        }
                         if let Some(recovered) =
                             self.pending_auth_expired_sessions.remove(&session_id)
                             && settle_pending_auth_expired_session(
@@ -10269,6 +10696,61 @@ impl DeskApp {
                     self.sync_thread_pending_approvals(cx);
                 } else {
                     self.optimistically_remove_inbox_item(&item_id, cx);
+                }
+            }
+            BackendMsg::SessionQuestionRespondResult {
+                inbox_id: _,
+                session_id,
+                request_id,
+                result,
+            } => {
+                let key = (session_id.clone(), request_id.clone());
+                let (queued_epoch, has_more_queued) = {
+                    let mut queues = self
+                        .pending_question_respond_queues
+                        .lock()
+                        .expect("question_respond_queues");
+                    let popped = queues.get_mut(&key).and_then(VecDeque::pop_front);
+                    let remaining = queues.get(&key).is_some_and(|q| !q.is_empty());
+                    if !remaining {
+                        queues.remove(&key);
+                    }
+                    (popped, remaining)
+                };
+                let legacy_epoch = if !has_more_queued {
+                    self.pending_question_respond_epochs
+                        .lock()
+                        .expect("question_respond_epochs")
+                        .remove(&key)
+                } else {
+                    None
+                };
+                let expected_epoch = queued_epoch.or(legacy_epoch);
+                if expected_epoch != Some(generation) {
+                    return;
+                }
+                let should_refresh_thread = result.is_ok()
+                    || result
+                        .as_ref()
+                        .is_err_and(|err| err.is_already_settled || err.is_not_found);
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.finish_question_respond(&session_id, &request_id, &result);
+                    cx.notify();
+                });
+                self.finish_thread_question_respond(&session_id, &request_id, &result, cx);
+                if has_more_queued {
+                    self.shared_question_in_flight
+                        .lock()
+                        .expect("question_in_flight")
+                        .insert(key);
+                }
+                cx.notify();
+                if should_refresh_thread {
+                    if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.backend.request_thread(session_id, t_gen);
+                    }
+                    self.sync_thread_pending_approvals(cx);
                 }
             }
             BackendMsg::AttachRetryResult { item_id, result } => {
@@ -14963,6 +15445,22 @@ impl DeskApp {
             })
             .collect();
 
+        let mut question_metas: HashMap<String, crate::session_question_card::SessionQuestionMeta> =
+            HashMap::new();
+        let mut malformed_question_ids: HashSet<String> = HashSet::new();
+        for item in &state.inbox {
+            if let Some(meta) =
+                crate::session_question_card::SessionQuestionMeta::from_inbox_item(item)
+            {
+                question_metas.insert(item.id.clone(), meta);
+            } else if !item.is_af_managed()
+                && item.kind == desk_protocol::InboxItemKind::Question
+                && item.status == InboxItemStatus::Open
+                && (item.item_id.is_some() || !item.questions.is_empty())
+            {
+                malformed_question_ids.insert(item.id.clone());
+            }
+        }
         let attach_state_for_inbox = state
             .snapshot
             .as_ref()
@@ -15000,6 +15498,8 @@ impl DeskApp {
             .collect();
         let actionable_confirm_count = self.inbox_pane.update(cx, |pane, cx| {
             pane.set_items(inbox_views);
+            pane.set_question_metas(question_metas);
+            pane.set_malformed_question_ids(malformed_question_ids);
             pane.set_attach_retry_targets(attach_retry_targets);
             cx.notify();
             pane.actionable_count()
@@ -17726,7 +18226,8 @@ impl DeskApp {
             && thread.items.is_empty()
             && !thread.search_open
             && !thread.is_search_filtering()
-            && !thread.is_session_archived();
+            && !thread.is_session_archived()
+            && !self.has_active_thread_question_dock();
         empty_chat
             && match self.center_mode {
                 CenterMode::Home => !self.new_task_draft_mode,
@@ -17864,6 +18365,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         confirm_count: usize,
         workspace_width: f32,
+        viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut col = div()
@@ -18258,7 +18760,18 @@ impl DeskApp {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(self.thread_pane.clone()),
+                .when_some(
+                    self.render_thread_question_dock(palette, viewport_height, cx),
+                    |el, dock| el.child(dock),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(self.thread_pane.clone()),
+                ),
         )
     }
 
@@ -18673,6 +19186,7 @@ impl DeskApp {
         &self,
         palette: &'static ThemePalette,
         workspace_width: f32,
+        viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let project = self.active_project().cloned();
@@ -18890,15 +19404,36 @@ impl DeskApp {
                     }
                     chat_col = chat_col.child(target_bar);
                 }
-                chat_col.child(
-                    div()
-                        .w_full()
-                        .when(show_project_starters, |el| el.flex_shrink_0())
-                        .when(!show_project_starters, |el| {
-                            el.flex_1().min_h_0().flex().flex_col().overflow_hidden()
-                        })
-                        .child(self.thread_pane.clone()),
-                )
+                if show_project_starters {
+                    chat_col.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .child(self.thread_pane.clone()),
+                    )
+                } else {
+                    chat_col.child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .when_some(
+                                self.render_thread_question_dock(palette, viewport_height, cx),
+                                |el, dock| el.child(dock),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(self.thread_pane.clone()),
+                            ),
+                    )
+                }
             }
             (_, ProjectTab::TasksPr) => {
                 let project_id_for_tab = project
@@ -20897,6 +21432,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         confirm_count: usize,
         viewport_width: f32,
+        viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         self.home_mode_active_slot.store(
@@ -20913,9 +21449,13 @@ impl DeskApp {
             });
         }
         let center = match self.center_mode {
-            CenterMode::Home => {
-                self.render_home_body(palette, confirm_count, mode_workspace_width, cx)
-            }
+            CenterMode::Home => self.render_home_body(
+                palette,
+                confirm_count,
+                mode_workspace_width,
+                viewport_height,
+                cx,
+            ),
             CenterMode::Setup => {
                 let ui_tx = self.backend.ui_tx.clone();
                 render_setup_body(
@@ -20929,7 +21469,9 @@ impl DeskApp {
             }
             CenterMode::WorkspaceEmpty => self.render_workspace_empty_body(palette, cx),
             CenterMode::Confirm => render_fill_clip().child(self.inbox_pane.clone()),
-            CenterMode::Project => self.render_project_body(palette, mode_workspace_width, cx),
+            CenterMode::Project => {
+                self.render_project_body(palette, mode_workspace_width, viewport_height, cx)
+            }
             CenterMode::Bots => render_fill_clip().child(self.bots_pane.clone()),
             CenterMode::Connections => render_fill_clip().child(self.connections_pane.clone()),
             CenterMode::Schedule => render_fill_clip().child(self.schedule_pane.clone()),
@@ -22311,8 +22853,9 @@ impl Render for DeskApp {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();
-        self.settings_single_column = viewport_width <= dim::legacy::D720
-            || f32::from(window.viewport_size().height) <= dim::legacy::D540;
+        let viewport_height: f32 = window.viewport_size().height.into();
+        self.settings_single_column =
+            viewport_width <= dim::legacy::D720 || viewport_height <= dim::legacy::D540;
 
         let mut workspace_col = div()
             .relative()
@@ -22550,8 +23093,13 @@ impl Render for DeskApp {
             ));
         }
 
-        workspace_col =
-            workspace_col.child(self.render_mode_body(palette, confirm_count, viewport_width, cx));
+        workspace_col = workspace_col.child(self.render_mode_body(
+            palette,
+            confirm_count,
+            viewport_width,
+            viewport_height,
+            cx,
+        ));
         if self.show_target_switcher_menu {
             workspace_col = workspace_col.child(self.render_target_switcher_overlay(palette, cx));
         }
@@ -22601,6 +23149,8 @@ impl Render for DeskApp {
                             || this.settings_pane.read(cx).active_field.is_none());
                     if !settings
                         && !this.starter_surface_visible(cx)
+                        && !this.thread_question_dock_visible()
+                        && !this.inbox_detail_question_card_visible(cx)
                         && !this.subscription_focus.rail_focused(window)
                     {
                         return;
@@ -23385,6 +23935,34 @@ fn filter_session_pending_approvals(
         .collect()
 }
 
+fn thread_question_body_max_height_px(viewport_height: f32, card_count: usize) -> f32 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return 260.0;
+    }
+    let cards = card_count.max(1) as f32;
+    let dock_budget = (viewport_height - 260.0)
+        .max(viewport_height * 0.45)
+        .min(viewport_height * 0.58);
+    let dock_chrome = 16.0 + (cards - 1.0) * 8.0 + cards * 148.0;
+    ((dock_budget - dock_chrome) / cards).clamp(96.0, 440.0)
+}
+
+fn filter_session_pending_questions(
+    metas: &HashMap<String, crate::session_question_card::SessionQuestionMeta>,
+    active_session_id: Option<&str>,
+) -> Vec<crate::session_question_card::SessionQuestionMeta> {
+    let Some(sid) = active_session_id else {
+        return Vec::new();
+    };
+    let mut out: Vec<_> = metas
+        .values()
+        .filter(|meta| meta.session_id == sid)
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a.inbox_id.cmp(&b.inbox_id));
+    out
+}
+
 fn sidebar_task_sort_tier(task: &ProjectTaskItem) -> u8 {
     if task.is_card_state {
         match task.status_key.trim().to_ascii_uppercase().as_str() {
@@ -23966,6 +24544,38 @@ mod tests {
             .map(|i| i.id)
             .collect();
         assert_eq!(s2, vec!["a6"]);
+    }
+
+    #[test]
+    fn filters_session_pending_questions_to_active_session_only() {
+        let make = |inbox_id: &str, sid: &str| crate::session_question_card::SessionQuestionMeta {
+            inbox_id: inbox_id.to_string(),
+            session_id: sid.to_string(),
+            request_id: format!("req-{inbox_id}"),
+            item_id: format!("item-{inbox_id}"),
+            title: inbox_id.to_string(),
+            body: String::new(),
+            questions: Vec::new(),
+        };
+
+        let mut metas = HashMap::new();
+        metas.insert("q-b".to_string(), make("q-b", "s1"));
+        metas.insert("q-a".to_string(), make("q-a", "s1"));
+        metas.insert("q-c".to_string(), make("q-c", "s2"));
+
+        assert!(filter_session_pending_questions(&metas, None).is_empty());
+
+        let s1: Vec<String> = filter_session_pending_questions(&metas, Some("s1"))
+            .into_iter()
+            .map(|m| m.inbox_id)
+            .collect();
+        assert_eq!(s1, vec!["q-a", "q-b"]);
+
+        let s2: Vec<String> = filter_session_pending_questions(&metas, Some("s2"))
+            .into_iter()
+            .map(|m| m.inbox_id)
+            .collect();
+        assert_eq!(s2, vec!["q-c"]);
     }
 
     #[test]
@@ -27977,5 +28587,21 @@ mod tests {
                 .expect("claude row")
                 .needs_login
         );
+    }
+
+    #[test]
+    fn thread_question_body_max_height_scales_with_viewport_and_card_count() {
+        let short_single = thread_question_body_max_height_px(540.0, 1);
+        let desktop_single = thread_question_body_max_height_px(900.0, 1);
+        let desktop_two = thread_question_body_max_height_px(900.0, 2);
+        let tall_single = thread_question_body_max_height_px(1440.0, 1);
+
+        assert!((96.0..=160.0).contains(&short_single));
+        assert!((300.0..=440.0).contains(&desktop_single));
+        assert!(desktop_two < desktop_single);
+        assert!(desktop_two >= 96.0);
+        assert_eq!(tall_single, 440.0);
+        assert_eq!(thread_question_body_max_height_px(0.0, 1), 260.0);
+        assert_eq!(thread_question_body_max_height_px(f32::NAN, 1), 260.0);
     }
 }

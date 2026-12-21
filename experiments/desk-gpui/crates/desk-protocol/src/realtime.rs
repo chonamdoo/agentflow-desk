@@ -675,7 +675,11 @@ impl RealtimeLoop {
                         extra_notices.extend(classify_realtime_event_notices(raw));
                         if matches!(
                             raw.event_type.as_str(),
-                            "inbox.created" | "inbox.updated" | "inbox.retried" | "project.rekeyed"
+                            "inbox.created"
+                                | "inbox.updated"
+                                | "inbox.retried"
+                                | "project.rekeyed"
+                                | "session.request.responded"
                         ) {
                             inbox_changed = true;
                         }

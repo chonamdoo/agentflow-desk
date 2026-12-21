@@ -585,6 +585,7 @@ fn resolved_thread_loaded(
             project_id: None,
             last_user_prompt: None,
             subagents: None,
+            user_questions: Vec::new(),
         }),
     }
 }

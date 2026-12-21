@@ -93,6 +93,9 @@ pub mod room_status_meta_real_server_journey;
 #[cfg(unix)]
 #[path = "../search_reports_layout.rs"]
 pub mod search_reports_layout;
+#[cfg(unix)]
+#[path = "../session_question_answer_real_server_journey.rs"]
+pub mod session_question_answer_real_server_journey;
 #[path = "../settings_pane_layout.rs"]
 pub mod settings_pane_layout;
 #[path = "../setup_onboarding_layout.rs"]

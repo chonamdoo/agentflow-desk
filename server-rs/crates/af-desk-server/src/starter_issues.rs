@@ -472,6 +472,7 @@ mod tests {
             updated_at: "2026-12-13T03:05:00Z".to_string(),
             resolved_at: None,
             resolution: Some(json!({ "af": { "run": "r-1", "cardKey": "issue:a/b#1" } })),
+            questions: None,
         };
         let signals = collect_af_failure_signals(vec![
             mk("af:1", "attach_failed", "open"),

@@ -3155,7 +3155,39 @@ where
                                         && let Some(req) =
                                             crate::tool_approvals::parse_claude_can_use_tool_request(&val)
                                     {
-                                        if let Some(ctx) = tool_approval.clone() {
+                                        if req.tool_name
+                                            == crate::tool_approvals::CLAUDE_ASK_USER_QUESTION_TOOL
+                                        {
+                                            if let Some(ctx) = tool_approval.clone() {
+                                                let req_id = req.request_id;
+                                                let tool_input = req.tool_input;
+                                                pending_approvals.push(Box::pin(async move {
+                                                    let (updated_input, verdict) = ctx
+                                                        .request_user_question(
+                                                            &req_id,
+                                                            &tool_input,
+                                                            None,
+                                                        )
+                                                        .await;
+                                                    (req_id, updated_input, verdict)
+                                                }));
+                                            } else {
+                                                let deny = crate::tool_approvals::build_claude_control_response(
+                                                    &req.request_id,
+                                                    &Value::Null,
+                                                    &crate::tool_approvals::ToolApprovalVerdict::Deny {
+                                                        message: "Interactive user questions are not enabled for this session"
+                                                            .to_string(),
+                                                    },
+                                                );
+                                                if !write_stdin_line_checked(&mut child_stdin, &deny)
+                                                    .await
+                                                    && child_stdin.is_none()
+                                                {
+                                                    stdin_alive_guard.mark_dead();
+                                                }
+                                            }
+                                        } else if let Some(ctx) = tool_approval.clone() {
                                             let req_id = req.request_id;
                                             let tool_name = req.tool_name;
                                             let tool_input = req.tool_input;

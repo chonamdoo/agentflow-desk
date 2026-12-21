@@ -1268,6 +1268,45 @@ impl DeskClient {
         Ok(())
     }
 
+    pub async fn respond_session_request_receipt(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        response_payload: RuntimeResponse,
+    ) -> Result<crate::session_question::SessionRequestRespondReceipt, DeskError> {
+        crate::session_question::validate_session_question_identifier(session_id, "sessionId")
+            .map_err(|e| DeskError::InvalidConfig(e.to_string()))?;
+        crate::session_question::validate_session_question_identifier(request_id, "requestId")
+            .map_err(|e| DeskError::InvalidConfig(e.to_string()))?;
+        let url = self.session_url(session_id, "respond")?;
+        let body = RespondBody {
+            request_id,
+            response: &response_payload,
+        };
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let receipt: crate::session_question::SessionRequestRespondReceipt =
+            decode_json_response(response).await?;
+        if !receipt.ok
+            || receipt.session_id != session_id
+            || receipt.request_id != request_id
+            || !matches!(
+                receipt.status,
+                crate::inbox::InboxItemStatus::Resolved | crate::inbox::InboxItemStatus::Dismissed
+            )
+        {
+            return Err(DeskError::Protocol(
+                "invalid session request respond receipt".to_string(),
+            ));
+        }
+        Ok(receipt)
+    }
+
     /// Calls `POST /api/inbox/:id/resolve`, preserving exact server errors (e.g. `af:` guard).
     pub async fn resolve_inbox_item(
         &self,
