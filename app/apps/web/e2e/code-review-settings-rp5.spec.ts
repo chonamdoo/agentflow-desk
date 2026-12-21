@@ -15,8 +15,29 @@ function writeKitJson(repoPath: string, capabilities: string[], pinned: string[]
   );
 }
 
-function writeFakeProviderClis(binDir: string): string {
+function writeFakeProviderClis(binDir: string): { claudePath: string; codexPath: string } {
   mkdirSync(binDir, { recursive: true });
+  const claudeDiscoveryResponse = JSON.stringify({
+    type: "control_response",
+    response: {
+      subtype: "success",
+      request_id: "req_1",
+      response: {
+        models: [
+          {
+            value: "claude-opus-4-6",
+            displayName: "Claude Opus 4.6",
+            supportedEffortLevels: ["low", "medium", "high"],
+          },
+          {
+            value: "claude-sonnet-4-6",
+            displayName: "Claude Sonnet 4.6",
+            supportedEffortLevels: ["low", "medium", "high"],
+          },
+        ],
+      },
+    },
+  });
   const claudePath = join(binDir, "claude");
   writeFileSync(
     claudePath,
@@ -30,12 +51,32 @@ function writeFakeProviderClis(binDir: string): string {
       `  echo '{"loggedIn":true,"authMethod":"oauth","email":"rp5-stub@example.invalid"}'`,
       "  exit 0",
       "fi",
+      "read -r _line || true",
+      `printf '%s\\n' '${claudeDiscoveryResponse}'`,
       "exit 0",
       "",
     ].join("\n"),
     { mode: 0o755 },
   );
 
+  const codexDiscoveryResponse = JSON.stringify({
+    id: 2,
+    result: {
+      data: [
+        {
+          model: "gpt-5.4",
+          displayName: "GPT-5.4",
+          isDefault: true,
+          defaultReasoningEffort: "high",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low" },
+            { reasoningEffort: "medium" },
+            { reasoningEffort: "high" },
+          ],
+        },
+      ],
+    },
+  });
   const codexPath = join(binDir, "codex");
   writeFileSync(
     codexPath,
@@ -49,13 +90,45 @@ function writeFakeProviderClis(binDir: string): string {
       "  echo 'Logged in using ChatGPT'",
       "  exit 0",
       "fi",
+      'if [ "$1" = "app-server" ]; then',
+      "  while IFS= read -r line; do",
+      '    case "$line" in',
+      `      *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;`,
+      `      *'"method":"account/read"'*) echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}' ;;`,
+      `      *'"method":"model/list"'*) printf '%s\\n' '${codexDiscoveryResponse}'; exit 0 ;;`,
+      `      *) echo '{"id":3,"result":{}}' ;;`,
+      "    esac",
+      "  done",
+      "  exit 0",
+      "fi",
       "exit 0",
       "",
     ].join("\n"),
     { mode: 0o755 },
   );
 
-  return claudePath;
+  return { claudePath, codexPath };
+}
+
+function isolatedReviewProviderEnv(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const fakeBin = join(base, "fake-bin");
+  const { claudePath, codexPath } = writeFakeProviderClis(fakeBin);
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === "path" || key === "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY") {
+      continue;
+    }
+    out[key] = value;
+  }
+  return {
+    ...out,
+    PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
+    AFDESK_ISOLATED_BIN_DIR: fakeBin,
+    AFDESK_TEST_PROVIDER_BIN: claudePath,
+    AFDESK_TEST_DISCOVERY_BIN_CLAUDE: claudePath,
+    AFDESK_TEST_DISCOVERY_BIN_CODEX: codexPath,
+    AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent"),
+  };
 }
 
 function makeSecondRepo(parentDir: string, name: string): string {
@@ -81,20 +154,7 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
   }) => {
     const server = await startE2eServer({
       pinPath: true,
-      env: (base, env) => {
-        const fakeBin = join(base, "fake-bin");
-        const claudeBin = writeFakeProviderClis(fakeBin);
-        const out: NodeJS.ProcessEnv = {};
-        for (const [key, value] of Object.entries(env)) {
-          if (key.toLowerCase() !== "path") out[key] = value;
-        }
-        return {
-          ...out,
-          PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
-          AFDESK_ISOLATED_BIN_DIR: fakeBin,
-          AFDESK_TEST_PROVIDER_BIN: claudeBin,
-        };
-      },
+      env: isolatedReviewProviderEnv,
     });
     const reviewRequests: string[] = [];
     page.on("request", (req) => {
@@ -133,20 +193,7 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
   }) => {
     const server = await startE2eServer({
       pinPath: true,
-      env: (base, env) => {
-        const fakeBin = join(base, "fake-bin");
-        const claudeBin = writeFakeProviderClis(fakeBin);
-        const out: NodeJS.ProcessEnv = {};
-        for (const [key, value] of Object.entries(env)) {
-          if (key.toLowerCase() !== "path") out[key] = value;
-        }
-        return {
-          ...out,
-          PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
-          AFDESK_ISOLATED_BIN_DIR: fakeBin,
-          AFDESK_TEST_PROVIDER_BIN: claudeBin,
-        };
-      },
+      env: isolatedReviewProviderEnv,
     });
     const outDir = process.env.RP5_E2E_OUT_DIR;
     let proxy: LoopbackProxy | undefined;
