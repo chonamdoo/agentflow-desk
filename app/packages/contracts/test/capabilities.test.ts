@@ -199,4 +199,24 @@ describe("capability contract", () => {
     });
     expect(capabilityState(future, id)).toEqual(closed);
   });
+
+  it("keeps §28 closed reasons unchanged and fails closed for §50 opt-in capability ids", async () => {
+    const { CapabilityUnavailableReason } = await import("../src/capabilities");
+    expect(CapabilityUnavailableReason.options).toEqual([
+      "not_built",
+      "unsupported_platform",
+      "missing_dependency",
+      "disabled",
+    ]);
+    const closed = { state: "unavailable", reason: "not_built" };
+    const empty = Capabilities.parse({ schema: 1, items: {} });
+    for (const id of [
+      "bots.memory_restore_review",
+      "personal_assist.device_query",
+      "providers.multi_account_login",
+    ] as const) {
+      expect(capabilityState(empty, id)).toEqual(closed);
+      expect(capabilityState(undefined, id)).toEqual(closed);
+    }
+  });
 });
