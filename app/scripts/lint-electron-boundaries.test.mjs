@@ -307,6 +307,44 @@ describe("lint-electron-boundaries static AST analyzer", () => {
     const cliBadRef = runCli(["--root", appDir, "--diff", "--exec=evil"]);
     expect(cliBadRef.status).toBe(2);
     expect(cliBadRef.stderr).toContain("Invalid --diff base ref");
+
+    for (const [rel, content] of Object.entries(SSOT_DATA_FILES)) {
+      mkdirSync(dirname(join(repo, rel)), { recursive: true });
+      writeFileSync(join(repo, rel), content, "utf8");
+    }
+    const regularImporter = join(appDir, "apps/web/src/lib/regular-json.ts");
+    mkdirSync(dirname(regularImporter), { recursive: true });
+    writeFileSync(
+      regularImporter,
+      [
+        `import palette from "${PREVIEW_SPEC}" with { type: "json" };`,
+        `import shellMetrics from "${WEB_SHELL_SPEC}" with { type: "json" };`,
+        "export const metrics = [palette, shellMetrics];",
+      ].join("\n"),
+      "utf8",
+    );
+    symlinkSync(regularImporter, join(appDir, "apps/web/src/lib/linked-json.ts"));
+    const importerLinkRes = runCli(["--root", appDir, "--diff", "HEAD", "--json"]);
+    expect(importerLinkRes.status).toBe(1);
+    const importerLinkJson = JSON.parse(importerLinkRes.stdout);
+    expect(importerLinkJson.ok).toBe(false);
+    expect(importerLinkJson.scannedFiles).toBe(4);
+    expect(violationSummary(importerLinkJson.violations)).toEqual([
+      serverOrRunner("apps/web/src/lib/linked-json.ts", 1, PREVIEW_SPEC),
+      serverOrRunner("apps/web/src/lib/linked-json.ts", 2, WEB_SHELL_SPEC),
+      {
+        ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_NODE_BUILTIN,
+        file: "apps/web/src/tracked.ts",
+        line: 1,
+        specifier: "node:fs",
+      },
+      {
+        ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_ELECTRON,
+        file: "apps/web/src/untracked-new.ts",
+        line: 1,
+        specifier: "electron",
+      },
+    ]);
   });
 
   it("#2474: permits the three canonical SSOT JSON data imports only after a real file identity check", () => {
@@ -376,6 +414,23 @@ describe("lint-electron-boundaries static AST analyzer", () => {
       serverOrRunner(file, 12, NAMES_SPEC),
       serverOrRunner(file, 13, PREVIEW_SPEC),
     ]);
+  });
+
+  it("#2474: accepts the standard JSON import attribute but refuses deferred phase imports of canonical data", () => {
+    const file = "apps/web/src/lib/deferred.ts";
+    const root = createTempTree({
+      [`app/${file}`]: [
+        `import defer * as deferredPalette from "${PREVIEW_SPEC}";`,
+        `import shellMetrics from "${WEB_SHELL_SPEC}" with { type: "json" };`,
+        "export const used = [deferredPalette, shellMetrics];",
+      ].join("\n"),
+      ...SSOT_DATA_FILES,
+    });
+
+    const report = scanElectronBoundaries({ rootDir: join(root, "app") });
+    expect(report.ok).toBe(false);
+    expect(report.scannedFiles).toBe(1);
+    expect(violationSummary(report.violations)).toEqual([serverOrRunner(file, 1, PREVIEW_SPEC)]);
   });
 
   it("#2474: fails closed when a canonical data file is missing or is not plain JSON", () => {
