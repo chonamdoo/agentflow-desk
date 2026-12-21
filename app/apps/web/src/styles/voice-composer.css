@@ -243,7 +243,6 @@
   stroke-width: 1.9;
 }
 .voice-composer .message-voice[data-active="false"] {
-  display: contents;
   order: 0;
 }
 .voice-composer .message-voice button {
@@ -261,22 +260,6 @@
   outline-offset: var(--s0_5u);
 }
 @container writing (width <= 556px) {
-  .voice-composer .message-responsive[data-expanded="false"] {
-    gap: var(--s1u);
-    flex-wrap: nowrap;
-  }
-  .voice-composer .message-responsive[data-expanded="false"] .message-send {
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: var(--s1u);
-    flex-shrink: 0;
-  }
-  .voice-composer
-    .message-responsive[data-expanded="false"]:has(button[data-composer-picker="model"])
-    .message-send {
-    margin-left: 0;
-  }
   .voice-composer .message-responsive button[data-composer-picker="model"] {
     min-width: var(--voice-hit);
     overflow: hidden;
