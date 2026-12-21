@@ -81,6 +81,9 @@ pub use settings::{
     ReadAloudContent, ResponseStylePreset, UiLanguage,
 };
 pub use usage::{
-    AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow,
-    SessionCompactionPolicySummary, SessionContextUsageSummary,
+    AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, HeadroomEligibility,
+    HeadroomQueryMode, HeadroomReason, HeadroomState, LimitingWindowSummary, NewTaskHeadroom,
+    NewTaskHeadroomQuery, NewTaskHeadroomSelection, ProviderHeadroomCandidate,
+    RateLimitObservationSource, RateLimitWindowStatus, SessionCompactionPolicySummary,
+    SessionContextUsageSummary, UsageHeadroomValidationError, UsageValidity,
 };

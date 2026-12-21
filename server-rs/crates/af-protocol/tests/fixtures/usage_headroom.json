@@ -1,0 +1,865 @@
+{
+  "validLimitingWindowSummaries": [
+    {
+      "name": "paired_weekly_limiting",
+      "value": {
+        "limitingWindowId": "weekly",
+        "limitingRemainingPercent": 10,
+        "limitingResetsAt": "2026-12-22T23:00:00Z",
+        "limitingUsedPercentAt": "2026-12-22T17:42:00Z",
+        "earliestResetsAt": "2026-12-22T16:00:00Z",
+        "authGeneration": 2
+      }
+    },
+    {
+      "name": "measured_zero_percent",
+      "value": {
+        "limitingWindowId": "5h",
+        "limitingRemainingPercent": 0,
+        "limitingResetsAt": "2026-12-22T18:00:00Z",
+        "limitingUsedPercentAt": "2026-12-22T17:42:00Z",
+        "earliestResetsAt": "2026-12-22T18:00:00Z",
+        "authGeneration": 1
+      }
+    },
+    {
+      "name": "fractional_remaining_without_reset",
+      "value": {
+        "limitingWindowId": "weekly",
+        "limitingRemainingPercent": 14.5,
+        "limitingResetsAt": null,
+        "limitingUsedPercentAt": "2026-12-22T17:42:00+09:00",
+        "earliestResetsAt": null,
+        "authGeneration": 3
+      }
+    },
+    {
+      "name": "unmeasured_all_null",
+      "value": {
+        "limitingWindowId": null,
+        "limitingRemainingPercent": null,
+        "limitingResetsAt": null,
+        "limitingUsedPercentAt": null,
+        "earliestResetsAt": null,
+        "authGeneration": null
+      }
+    },
+    {
+      "name": "host_alias_generation_zero",
+      "value": {
+        "limitingWindowId": "5h",
+        "limitingRemainingPercent": 99.6,
+        "limitingResetsAt": "2026-12-22T18:00:00.250Z",
+        "limitingUsedPercentAt": "2026-12-22T17:42:00.125Z",
+        "earliestResetsAt": "2026-12-22T18:00:00.250Z",
+        "authGeneration": 0
+      }
+    }
+  ],
+  "invalidLimitingWindowSummaries": [
+    {
+      "name": "percent_over_100",
+      "expectedError": "invalid_percent",
+      "value": {
+        "limitingWindowId": "5h",
+        "limitingRemainingPercent": 100.1,
+        "limitingResetsAt": "2026-12-22T18:00:00Z",
+        "limitingUsedPercentAt": "2026-12-22T17:42:00Z",
+        "earliestResetsAt": "2026-12-22T18:00:00Z",
+        "authGeneration": 1
+      }
+    },
+    {
+      "name": "percent_negative",
+      "expectedError": "invalid_percent",
+      "value": {
+        "limitingWindowId": "5h",
+        "limitingRemainingPercent": -0.1,
+        "limitingResetsAt": "2026-12-22T18:00:00Z",
+        "limitingUsedPercentAt": "2026-12-22T17:42:00Z",
+        "earliestResetsAt": "2026-12-22T18:00:00Z",
+        "authGeneration": 1
+      }
+    },
+    {
+      "name": "window_id_without_percent",
+      "expectedError": "unexpected_limiting_field_without_remaining",
+      "value": {
+        "limitingWindowId": "5h",
+        "limitingRemainingPercent": null,
+        "limitingResetsAt": null,
+        "limitingUsedPercentAt": null,
+        "earliestResetsAt": null,
+        "authGeneration": 1
+      }
+    },
+    {
+      "name": "resets_at_without_percent",
+      "expectedError": "unexpected_limiting_field_without_remaining",
+      "value": {
+        "limitingWindowId": null,
+        "limitingRemainingPercent": null,
+        "limitingResetsAt": "2026-12-22T18:00:00Z",
+        "limitingUsedPercentAt": null,
+        "earliestResetsAt": null,
+        "authGeneration": 1
+      }
+    },
+    {
+      "name": "used_percent_at_without_percent",
+      "expectedError": "unexpected_limiting_field_without_remaining",
+      "value": {
+        "limitingWindowId": null,
+        "limitingRemainingPercent": null,
+        "limitingResetsAt": null,
+        "limitingUsedPercentAt": "2026-12-22T17:42:00Z",
+        "earliestResetsAt": null,
+        "authGeneration": 1
+      }
+    },
+    {
+      "name": "percent_without_window_id",
+      "expectedError": "missing_limiting_window_id",
+      "value": {
+        "limitingWindowId": null,
+        "limitingRemainingPercent": 45,
+        "limitingResetsAt": "2026-12-22T18:00:00Z",
+        "limitingUsedPercentAt": "2026-12-22T17:42:00Z",
+        "earliestResetsAt": "2026-12-22T18:00:00Z",
+        "authGeneration": 1
+      }
+    },
+    {
+      "name": "invalid_resets_at_timestamp",
+      "expectedError": "invalid_timestamp",
+      "value": {
+        "limitingWindowId": "5h",
+        "limitingRemainingPercent": 45,
+        "limitingResetsAt": "not-a-timestamp",
+        "limitingUsedPercentAt": "2026-12-22T17:42:00Z",
+        "earliestResetsAt": null,
+        "authGeneration": 1
+      }
+    },
+    {
+      "name": "negative_auth_generation",
+      "expectedError": "invalid_auth_generation",
+      "value": {
+        "limitingWindowId": "5h",
+        "limitingRemainingPercent": 45,
+        "limitingResetsAt": "2026-12-22T18:00:00Z",
+        "limitingUsedPercentAt": "2026-12-22T17:42:00Z",
+        "earliestResetsAt": "2026-12-22T18:00:00Z",
+        "authGeneration": -1
+      }
+    }
+  ],
+  "validHeadrooms": [
+    {
+      "name": "recommended_two_providers",
+      "value": {
+        "state": "recommended",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "codex",
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 3,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 22.5,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "claude",
+            "eligibility": "unknown",
+            "reason": "not_tracked",
+            "limitingWindowId": null,
+            "limitingRemainingPercent": null,
+            "limitingResetsAt": null,
+            "limitingUsedPercentAt": null,
+            "earliestResetsAt": null,
+            "authGeneration": 1,
+            "validity": "unavailable"
+          }
+        ]
+      }
+    },
+    {
+      "name": "insufficient_data_single_eligible",
+      "value": {
+        "state": "insufficient_data",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "blocked",
+            "reason": "identity_unverified",
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 80,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 0,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tie_equal_remaining",
+      "value": {
+        "state": "tie",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "unavailable_no_candidates",
+      "value": {
+        "state": "unavailable",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": []
+      }
+    }
+  ],
+  "invalidHeadrooms": [
+    {
+      "name": "recommended_with_only_one_eligible",
+      "expectedError": "recommended_requires_at_least_two_eligible",
+      "value": {
+        "state": "recommended",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "codex",
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "recommended_provider_missing_from_candidates",
+      "expectedError": "recommended_provider_not_eligible",
+      "value": {
+        "state": "recommended",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "claude",
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 40,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "recommended_provider_not_highest",
+      "expectedError": "recommended_provider_not_highest",
+      "value": {
+        "state": "recommended",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "agy",
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 22.5,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "recommended_when_top_tied",
+      "expectedError": "recommended_top_tied",
+      "value": {
+        "state": "recommended",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "codex",
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tie_without_tied_top",
+      "expectedError": "tie_requires_tied_top_providers",
+      "value": {
+        "state": "tie",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 30,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tie_with_single_eligible",
+      "expectedError": "tie_requires_tied_top_providers",
+      "value": {
+        "state": "tie",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "insufficient_data_with_two_eligible",
+      "expectedError": "insufficient_data_has_enough_eligible",
+      "value": {
+        "state": "insufficient_data",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 30,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "duplicate_provider_candidates",
+      "expectedError": "duplicate_provider",
+      "value": {
+        "state": "recommended",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "codex",
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 30,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "duplicate_normalized_provider_candidates",
+      "expectedError": "duplicate_provider",
+      "value": {
+        "state": "recommended",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "agy",
+        "candidates": [
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "antigravity",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 30,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "eligible_missing_reset_time",
+      "expectedError": "eligible_candidate_missing_field",
+      "value": {
+        "state": "recommended",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "codex",
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": null,
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": null,
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 30,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "eligible_missing_auth_generation",
+      "expectedError": "eligible_candidate_missing_field",
+      "value": {
+        "state": "insufficient_data",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": null,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "eligible_zero_auth_generation",
+      "expectedError": "invalid_auth_generation",
+      "value": {
+        "state": "insufficient_data",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 65,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 0,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "candidate_invalid_earliest_resets_at",
+      "expectedError": "invalid_timestamp",
+      "value": {
+        "state": "insufficient_data",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "blocked",
+            "reason": "usage_stale",
+            "limitingWindowId": null,
+            "limitingRemainingPercent": null,
+            "limitingResetsAt": null,
+            "limitingUsedPercentAt": null,
+            "earliestResetsAt": "not-a-timestamp",
+            "authGeneration": 1,
+            "validity": "stale"
+          }
+        ]
+      }
+    },
+    {
+      "name": "eligible_zero_remaining",
+      "expectedError": "eligible_candidate_not_positive_remaining",
+      "value": {
+        "state": "insufficient_data",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 0,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "eligible_stale_validity",
+      "expectedError": "eligible_candidate_invalid_validity",
+      "value": {
+        "state": "insufficient_data",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": null,
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 50,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "stale"
+          }
+        ]
+      }
+    },
+    {
+      "name": "non_recommended_with_recommended_provider",
+      "expectedError": "unexpected_recommended_provider",
+      "value": {
+        "state": "tie",
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "recommendedProvider": "codex",
+        "candidates": [
+          {
+            "provider": "codex",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "weekly",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-25T09:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+            "earliestResetsAt": "2026-12-22T14:00:00Z",
+            "authGeneration": 2,
+            "validity": "fresh"
+          },
+          {
+            "provider": "agy",
+            "eligibility": "eligible",
+            "reason": null,
+            "limitingWindowId": "5h",
+            "limitingRemainingPercent": 70,
+            "limitingResetsAt": "2026-12-22T15:00:00Z",
+            "limitingUsedPercentAt": "2026-12-22T09:58:00Z",
+            "earliestResetsAt": "2026-12-22T15:00:00Z",
+            "authGeneration": 1,
+            "validity": "fresh"
+          }
+        ]
+      }
+    },
+    {
+      "name": "invalid_evaluated_at",
+      "expectedError": "invalid_timestamp",
+      "value": {
+        "state": "unavailable",
+        "evaluatedAt": "2026-13-45T99:00:00Z",
+        "recommendedProvider": null,
+        "candidates": []
+      }
+    }
+  ],
+  "validHeadroomSelections": [
+    {
+      "name": "codex_weekly_selection",
+      "value": {
+        "provider": "codex",
+        "limitingWindowId": "weekly",
+        "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+        "authGeneration": 3,
+        "evaluatedAt": "2026-12-22T10:00:00Z"
+      }
+    }
+  ],
+  "invalidHeadroomSelections": [
+    {
+      "name": "forbidden_auto_switch_on_limit",
+      "expectedError": "deserialize_error",
+      "value": {
+        "provider": "codex",
+        "limitingWindowId": "weekly",
+        "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+        "authGeneration": 3,
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "autoSwitchOnLimit": true
+      }
+    },
+    {
+      "name": "forbidden_backup_account_ids",
+      "expectedError": "deserialize_error",
+      "value": {
+        "provider": "codex",
+        "limitingWindowId": "weekly",
+        "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+        "authGeneration": 3,
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "backupAccountIds": ["acc-2"]
+      }
+    },
+    {
+      "name": "forbidden_retry_prompt",
+      "expectedError": "deserialize_error",
+      "value": {
+        "provider": "codex",
+        "limitingWindowId": "weekly",
+        "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+        "authGeneration": 3,
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "retryPrompt": "continue"
+      }
+    },
+    {
+      "name": "forbidden_headroom_selection_confirmed",
+      "expectedError": "deserialize_error",
+      "value": {
+        "provider": "codex",
+        "limitingWindowId": "weekly",
+        "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+        "authGeneration": 3,
+        "evaluatedAt": "2026-12-22T10:00:00Z",
+        "headroomSelectionConfirmed": true
+      }
+    },
+    {
+      "name": "zero_auth_generation",
+      "expectedError": "invalid_auth_generation",
+      "value": {
+        "provider": "codex",
+        "limitingWindowId": "weekly",
+        "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+        "authGeneration": 0,
+        "evaluatedAt": "2026-12-22T10:00:00Z"
+      }
+    },
+    {
+      "name": "empty_provider",
+      "expectedError": "empty_field",
+      "value": {
+        "provider": "   ",
+        "limitingWindowId": "weekly",
+        "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+        "authGeneration": 3,
+        "evaluatedAt": "2026-12-22T10:00:00Z"
+      }
+    },
+    {
+      "name": "invalid_evaluated_at",
+      "expectedError": "invalid_timestamp",
+      "value": {
+        "provider": "codex",
+        "limitingWindowId": "weekly",
+        "limitingUsedPercentAt": "2026-12-22T09:59:45Z",
+        "authGeneration": 3,
+        "evaluatedAt": "invalid"
+      }
+    }
+  ]
+}
