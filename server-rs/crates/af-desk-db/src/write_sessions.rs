@@ -1838,12 +1838,20 @@ fn create_session_on_conn_with_git_refs(
     git_refs: &SessionGitRefs<'_>,
     initiator: UsageInitiatorKind,
 ) -> Result<(SessionRecord, i64), DbError> {
-    let id = input
+    let id = match input
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(new_uuid);
+    {
+        Some(raw) if raw.chars().count() > 200 => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_session_id",
+                message: "Session id must be 200 characters or fewer".to_string(),
+            });
+        }
+        Some(raw) => raw.to_string(),
+        None => new_uuid(),
+    };
     let raw_start_meta = input.get("startMeta").or_else(|| input.get("start_meta"));
     let parsed_session_mode = parse_create_session_mode(input, raw_start_meta)?;
     let parsed_lens = parse_create_everyday_lens(input, raw_start_meta)?;
@@ -3429,6 +3437,8 @@ impl DeskDb {
 
                 if let Some(initial) = &initial_conflict {
                     conflicts::check_initial_turn(tx, &sid, initial.owner, initial.force)?;
+                } else if session.status == "idle" {
+                    conflicts::check_initial_turn(tx, &sid, None, None)?;
                 }
 
                 let (should_queue, interrupt_queued) = match act.as_str() {

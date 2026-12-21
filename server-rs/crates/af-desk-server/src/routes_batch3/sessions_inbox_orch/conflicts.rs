@@ -1,6 +1,27 @@
 use crate::features::read_api::registry::Registry;
 use af_desk_db::{DbError, DeskDb, write_sessions::conflicts::Force};
+use serde::Deserialize;
 use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(tag = "resolution", rename_all = "lowercase", deny_unknown_fields)]
+enum ResolveConflictBody {
+    Skip {},
+    Force {
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        start: Option<Value>,
+    },
+    Wait {
+        #[serde(rename = "behindId", default)]
+        _behind_id: Option<String>,
+    },
+    Join {
+        #[serde(rename = "sessionId", default)]
+        _session_id: Option<String>,
+    },
+}
 
 pub(super) fn owner(actor: &str) -> Result<(), DbError> {
     if crate::oncall_repro::is_owner_approval_actor(actor) {
@@ -60,18 +81,31 @@ fn execution_options(start: &Value) -> Value {
 
 pub(super) fn decide(db: &DeskDb, id: &str, actor: &str, body: Value) -> Result<Decision, DbError> {
     owner(actor)?;
+    let parsed: ResolveConflictBody =
+        serde_json::from_value(body).map_err(|_| DbError::InvalidInput {
+            code: "invalid_conflict_resolution",
+            message: "Skip or supply a reason to start anyway.".into(),
+        })?;
     let record = db.session_conflict(id, actor)?;
-    let reason = match body["resolution"].as_str() {
-        Some("skip") => {
+    let (reason, start_override) = match parsed {
+        ResolveConflictBody::Skip {} => {
             return reply(db, db.skip_session_conflict(id, actor)?).map(Decision::Respond);
         }
-        Some("wait" | "join") => {
+        ResolveConflictBody::Wait { _behind_id } => {
+            let _ = _behind_id;
             return Err(DbError::Conflict {
                 code: "unsupported_conflict_resolution",
                 message: "Waiting and joining are not supported.".into(),
             });
         }
-        Some("force") => {
+        ResolveConflictBody::Join { _session_id } => {
+            let _ = _session_id;
+            return Err(DbError::Conflict {
+                code: "unsupported_conflict_resolution",
+                message: "Waiting and joining are not supported.".into(),
+            });
+        }
+        ResolveConflictBody::Force { reason, start } => {
             if record["supportedResolutions"]
                 .as_array()
                 .is_some_and(|allowed| !allowed.iter().any(|entry| entry == "force"))
@@ -81,18 +115,19 @@ pub(super) fn decide(db: &DeskDb, id: &str, actor: &str, body: Value) -> Result<
                     message: "Only skipping is supported for this historical conflict.".into(),
                 });
             }
-            body["reason"]
-                .as_str()
+            let reason = reason
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_conflict_resolution",
+                    message: "Skip or supply a reason to start anyway.".into(),
+                })?
+                .to_owned();
+            (reason, start)
         }
-        _ => None,
-    }
-    .ok_or_else(|| DbError::InvalidInput {
-        code: "invalid_conflict_resolution",
-        message: "Skip or supply a reason to start anyway.".into(),
-    })?;
-    let mut start = body.get("start").unwrap_or(&record["start"]).clone();
+    };
+    let mut start = start_override.as_ref().unwrap_or(&record["start"]).clone();
     let changed = || DbError::Conflict {
         code: "work_key_changed",
         message: "Start again to check the current project and work key.".into(),
@@ -662,6 +697,21 @@ mod tests {
                 .expect("sessions")
                 .len(),
             1
+        );
+
+        let (bad_field_status, bad_field_json) = harness
+            .call(
+                Method::POST,
+                &format!("/conflicts/{legacy_id}/resolve"),
+                None,
+                local_owner,
+                br#"{"resolution":"force","reason":"ok","strt":{}}"#,
+            )
+            .await;
+        assert_eq!(bad_field_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_field_json["error"]["code"],
+            "invalid_conflict_resolution"
         );
 
         let (skip_status, skip_json) = harness

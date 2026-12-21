@@ -6,6 +6,7 @@ import {
   ConflictDecision,
   ConflictResolution,
   ScheduledRun,
+  SessionWorkKey,
   StartedBy,
   WorkKey,
   WorkSummary,
@@ -361,7 +362,7 @@ export type RoleSessionsRef = z.infer<typeof RoleSessionsRef>;
 export const ConflictRecord = z.object({
   id: Id,
   projectId: Id.nullable(),
-  request: z.object({ purpose: z.string(), workKey: WorkKey, startedBy: StartedBy }),
+  request: z.object({ purpose: z.string(), workKey: SessionWorkKey, startedBy: StartedBy }),
   existing: z.array(WorkSummary).min(1),
   /** The original `StartSessionRequest`, retried with the decision. */
   start: JsonValue,
