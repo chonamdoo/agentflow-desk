@@ -51,6 +51,7 @@ TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를
 - `af.gc_run`(`POST /api/af/gc`)은 `missing_dependency`(503)다. af 코어의 워크트리 정리 규칙이 들어오기 전까지 닫는다(설계 U12′). 이 판정은 이 표에서만 한다. `features/af_cli/cli.rs`에는 따로 거절하는 분기를 두지 않는다.
 - 막지 않는 경로: `POST`/`DELETE /api/mobile/push-token`은 이미 `mobile.push`(`not_built`)가 막는다. 고정 `{"ok":true}`를 돌려주는 핸들러는 지금 닿지 않는다. `DELETE /api/mobile/biometric-key`는 실제로 키를 지우고(`delete_mobile_biometric_key`), `POST /api/auth/sign-in`은 서버에서 지워졌으므로 행이 필요 없다.
 - 실행 환경을 살피는 행: `qa.headless_browser`는 QA 브라우저 관리자가 실행 파일을 찾았는지, `qa.mobile_tooling`은 `adb`나 `xcrun`이 있는지, `oncall.repro`는 `AFDESK_B_OFF`를 본다. 셋 다 없거나 꺼져 있으면 각각 `missing_dependency`, `missing_dependency`, `disabled`다. `qa.ios_simulator_input`은 `not_built`다. 실행 중인 Android 가상 기기가 없을 때 같은 실행 중 조건은 snapshot에 미리 나타나지 않고 호출할 때 `qa.mobile_tooling`/`missing_dependency`로 거절된다.
+- `providers.cli_auto_update`: 현재 세 프로바이더 모두 `opt_in_auto_update=false`를 선언하며, 하나라도 `true`면 `available`, 아니면 `disabled`다(`CONTRACTS.md` §28·§32.4). 실행에는 프로바이더 지원, 소유자 옵트인(기본값 꺼짐), §32 요건이 필요하며 수동 `providers.cli_update`와는 별개다.
 - 본문이나 메모리 상태에 따라 갈리는 §1.4의 두 경로는 경로만 보는 관문으로 막을 수 없어 표에 넣지 않았다. 담당은 설계 F5다. 모르는 id로 부른 `POST /api/channels/pairings/confirm`은 404 `pairing_not_found`로 고친다. triage 보고의 `recorded` 응답도 F5가 고친다.
 
 **`agy` 1급 프로바이더 행 ([`ADR-0028`](0028-agy-first-class-provider-and-terms-boundary.md), `design/SPEC/notes/agy-integration-tos-2026-12.md` §7.3·§10 K14):** K14 개정은 `providers.agy.usage_probe`, `af.worker.agy`, `af.reviewer.agy` 세 행을 제안했다. 현재 계약(`CONTRACTS.md` §28)에서는 다음과 같이 정리한다.

@@ -683,14 +683,6 @@ impl ProviderUpdateManager {
         self.auto_ctx.set_probe_hook(hook);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_cli_auto_update_capability_override(
-        &self,
-        state: Option<crate::capability::State>,
-    ) {
-        self.auto_ctx.set_capability_override(state);
-    }
-
     pub fn begin_auth_flow(self: &Arc<Self>, provider: SupportedProvider) -> ProviderAuthFlowGuard {
         let mut guard = self
             .runtime

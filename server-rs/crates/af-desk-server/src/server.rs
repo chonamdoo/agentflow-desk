@@ -1604,16 +1604,6 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_test_cli_auto_update_capability(
-        &self,
-        state: Option<crate::capability::State>,
-    ) {
-        self.state
-            .provider_update
-            .set_cli_auto_update_capability_override(state);
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
     pub fn provider_update_manager(&self) -> Arc<crate::provider_update::ProviderUpdateManager> {
         Arc::clone(&self.state.provider_update)
     }

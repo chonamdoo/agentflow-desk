@@ -1785,7 +1785,6 @@ pub struct ProviderAutoUpdateContext {
     verification_epochs: VerificationEpochTracker,
     last_observed_wall_secs: AtomicI64,
     clock_anchor: Mutex<Option<(i64, u64)>>,
-    capability_override: Mutex<Option<crate::capability::State>>,
     #[cfg(any(test, feature = "test-support"))]
     opt_in_auto_update_override: Mutex<[Option<bool>; SupportedProvider::ALL.len()]>,
 }
@@ -1800,7 +1799,6 @@ impl Default for ProviderAutoUpdateContext {
             verification_epochs: VerificationEpochTracker::default(),
             last_observed_wall_secs: AtomicI64::new(0),
             clock_anchor: Mutex::new(None),
-            capability_override: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             opt_in_auto_update_override: Mutex::new([None; SupportedProvider::ALL.len()]),
         }
@@ -1934,20 +1932,14 @@ impl ProviderAutoUpdateContext {
     }
 
     pub fn capability_state(&self) -> crate::capability::State {
-        self.capability_override
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .unwrap_or(crate::capability::State::Unavailable(
-                crate::capability::Reason::Disabled,
-            ))
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_capability_override(&self, state: Option<crate::capability::State>) {
-        *self
-            .capability_override
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        if SupportedProvider::ALL
+            .iter()
+            .any(|&provider| self.opt_in_auto_update_supported(provider))
+        {
+            crate::capability::State::Available
+        } else {
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2488,5 +2480,23 @@ mod tests {
             .await;
         assert_eq!(res, None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capability_state_tracks_per_provider_opt_in_auto_update_support() {
+        let ctx = ProviderAutoUpdateContext::default();
+        assert_eq!(
+            ctx.capability_state(),
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        );
+
+        ctx.set_opt_in_auto_update_override(SupportedProvider::Codex, Some(true));
+        assert_eq!(ctx.capability_state(), crate::capability::State::Available);
+
+        ctx.set_opt_in_auto_update_override(SupportedProvider::Codex, None);
+        assert_eq!(
+            ctx.capability_state(),
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        );
     }
 }

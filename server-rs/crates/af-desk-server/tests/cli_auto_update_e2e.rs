@@ -12,7 +12,6 @@ use af_desk_db::DeskDb;
 use af_desk_db::session_tool_approvals::{
     CreateSessionToolApprovalInput, ToolApprovalRiskLevel, compute_tool_action_hash,
 };
-use af_desk_server::capability::State as CapabilityState;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::provider_update::{
     ActiveUpdateRecord, AutoUpdateTickOutcome, TestRegistryOverride,
@@ -27,9 +26,7 @@ use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::setup_status::SetupProbeEnv;
-use af_desk_server::test_support::{
-    set_test_cli_auto_update_capability, set_test_provider_update_registry,
-};
+use af_desk_server::test_support::set_test_provider_update_registry;
 use af_protocol::provider_cli_update::{
     ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus, ProviderCliUpdateCheckStatus,
     ProviderCliUpdateTrigger,
@@ -226,7 +223,7 @@ struct AutoUpdateFx {
     candidates: Arc<MapCandidateSource>,
     use_candidate_override: bool,
     probe_hook: Option<Arc<ControlledProbeHook>>,
-    enable_capability: bool,
+    simulate_provider_support: bool,
 }
 
 impl Drop for AutoUpdateFx {
@@ -236,16 +233,16 @@ impl Drop for AutoUpdateFx {
 }
 
 impl AutoUpdateFx {
-    async fn start(enable_capability: bool) -> Self {
-        Self::start_with_options(enable_capability, true, BASE_EPOCH).await
+    async fn start(simulate_provider_support: bool) -> Self {
+        Self::start_with_options(simulate_provider_support, true, BASE_EPOCH).await
     }
 
-    async fn start_real_lookup(enable_capability: bool, initial_epoch: i64) -> Self {
-        Self::start_with_options(enable_capability, false, initial_epoch).await
+    async fn start_real_lookup(simulate_provider_support: bool, initial_epoch: i64) -> Self {
+        Self::start_with_options(simulate_provider_support, false, initial_epoch).await
     }
 
     async fn start_with_options(
-        enable_capability: bool,
+        simulate_provider_support: bool,
         use_candidate_override: bool,
         initial_epoch: i64,
     ) -> Self {
@@ -269,7 +266,7 @@ impl AutoUpdateFx {
             candidates: Arc::new(MapCandidateSource::new()),
             use_candidate_override,
             probe_hook: None,
-            enable_capability,
+            simulate_provider_support,
         };
         fx.boot_server(HostMode::Normal).await;
         fx
@@ -330,8 +327,8 @@ impl AutoUpdateFx {
         if let Some(hook) = &self.probe_hook {
             mgr.set_post_update_probe_hook(Arc::clone(hook) as Arc<_>);
         }
-        if self.enable_capability {
-            set_test_cli_auto_update_capability(&srv, Some(CapabilityState::Available));
+        if self.simulate_provider_support {
+            mgr.set_opt_in_auto_update_override_for_test(SupportedProvider::Codex, Some(true));
         }
         self.srv = Some(srv);
     }
@@ -727,6 +724,12 @@ async fn default_off_capability_gate_validation_and_mobile_owner_enforcement() {
 #[tokio::test]
 async fn synthetic_clock_24h_soak_clock_regression_and_mid_timer_consent_revocation() {
     let fx = AutoUpdateFx::start(true).await;
+    let (snap_st, snap) = fx.req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_st, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["providers.cli_auto_update"]["state"],
+        "available"
+    );
     let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
 
     let published_secs = BASE_EPOCH;
