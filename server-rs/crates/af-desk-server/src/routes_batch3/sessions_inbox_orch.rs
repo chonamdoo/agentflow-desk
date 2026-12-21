@@ -43,12 +43,399 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
 use crate::worktree_identity::{WorktreeIdentity, WorktreeProbe};
 use crate::worktree_retirement::{
-    SessionWorktreeCleanup, WorktreeRemovalOutcome, WorktreeRetirement,
+    SessionCleanupIntent, SessionWorktreeCleanup, WorktreeRemovalOutcome, WorktreeRetirement,
 };
+use af_desk_db::worktree_claims::{WorktreeOrigin, expected_worktree_fingerprint};
 
 enum ArchivedWorktree {
     None,
-    Owned { path: String, probe: WorktreeProbe },
+    Skipped {
+        reason: &'static str,
+        message: &'static str,
+    },
+    DeskCreated {
+        path: String,
+        probe: WorktreeProbe,
+    },
+}
+
+struct ManualWorktreeRemovalBody {
+    session_id: String,
+    project_id: String,
+    worktree_path: String,
+    expected_fingerprint: String,
+}
+
+fn worktree_path_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn parse_manual_worktree_removal_body(raw: &[u8]) -> Result<ManualWorktreeRemovalBody, String> {
+    let value: Value =
+        serde_json::from_slice(raw).map_err(|err| format!("Invalid JSON body: {err}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "Request body must be a JSON object".to_string())?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "sessionId" | "projectId" | "worktreePath" | "expectedFingerprint" | "confirm"
+        ) {
+            return Err(format!("Unexpected field: {key}"));
+        }
+    }
+    if obj.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err("confirm must be true".to_string());
+    }
+    let req_str = |key: &str| -> Result<String, String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| format!("{key} must be a non-empty string"))
+    };
+    let expected_fingerprint = req_str("expectedFingerprint")?;
+    if expected_fingerprint.len() != 64
+        || !expected_fingerprint
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("expectedFingerprint must be a 64-character lowercase hex string".to_string());
+    }
+    Ok(ManualWorktreeRemovalBody {
+        session_id: req_str("sessionId")?,
+        project_id: req_str("projectId")?,
+        worktree_path: req_str("worktreePath")?,
+        expected_fingerprint,
+    })
+}
+
+fn check_worktree_entry_presence(
+    path: &str,
+) -> Result<(), (StatusCode, &'static str, &'static str)> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err((
+                StatusCode::NOT_FOUND,
+                "worktree_missing",
+                "Registered worktree directory does not exist",
+            ))
+        }
+        Err(_) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "worktree_inspection_failed",
+            "Could not inspect the registered worktree directory",
+        )),
+    }
+}
+
+async fn handle_get_session_worktree_removal(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+) -> Response<Full<Bytes>> {
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only an authenticated owner can inspect manual worktree removal",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let b1 = ctx.as_batch1();
+    let sid_c = sid.clone();
+    let res = run_db(ctx.db, move |db| {
+        let session = db.get_session(&sid_c)?;
+        if session.is_af_bound() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "af_worktree_forbidden",
+                "af-bound sessions are managed by af gc",
+            )));
+        }
+        session.validate_wire_role()?;
+        if session.worktree_removed_at.is_some() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_removed",
+                "Worktree has already been removed",
+            )));
+        }
+        if session.archived_at.is_none() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "session_not_archived",
+                "Archive the session before removing its worktree",
+            )));
+        }
+        let Some(wt_path) = session
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return Ok(Err((
+                StatusCode::NOT_FOUND,
+                "worktree_missing",
+                "Session has no registered worktree directory",
+            )));
+        };
+        let Some(project_id) = session
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return Ok(Err((
+                StatusCode::NOT_FOUND,
+                "worktree_missing",
+                "Session has no bound project for worktree removal",
+            )));
+        };
+        if let Err(err) = check_worktree_entry_presence(wt_path) {
+            return Ok(Err(err));
+        }
+        let Some(reg_fp) = db.get_session_worktree_identity(&sid_c, wt_path)? else {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_identity_unavailable",
+                "No registered worktree fingerprint is stored for this session",
+            )));
+        };
+        let Some(expected_fp) = expected_worktree_fingerprint(&sid_c, project_id, wt_path, &reg_fp)
+        else {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_identity_unavailable",
+                "Could not compute expected worktree fingerprint",
+            )));
+        };
+        let origin = db.get_session_worktree_origin(&sid_c)?;
+        Ok(Ok(json!({
+            "sessionId": sid_c,
+            "projectId": project_id,
+            "worktreePath": wt_path,
+            "origin": origin.as_str(),
+            "expectedFingerprint": expected_fp,
+        })))
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Ok(Err((status, code, msg))) => {
+            json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+async fn handle_post_session_worktree_removal(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+) -> Response<Full<Bytes>> {
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only an authenticated owner can remove a session worktree",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let req = match parse_manual_worktree_removal_body(ctx.body) {
+        Ok(req) => req,
+        Err(msg) => {
+            return json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_worktree_removal",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+    let session_lease = ctx.state.session_lock(&sid).lock_owned().await;
+    let b1 = ctx.as_batch1();
+    let sid_c = sid.clone();
+    let req_sid = req.session_id.clone();
+    let req_pid = req.project_id.clone();
+    let req_path = req.worktree_path.clone();
+    let req_fp = req.expected_fingerprint.clone();
+    let precheck = run_db(ctx.db, move |db| {
+        let session = db.get_session(&sid_c)?;
+        if session.is_af_bound() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "af_worktree_forbidden",
+                "af-bound sessions are managed by af gc",
+            )));
+        }
+        session.validate_wire_role()?;
+        if session.worktree_removed_at.is_some() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_removed",
+                "Worktree has already been removed",
+            )));
+        }
+        if session.archived_at.is_none() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "session_not_archived",
+                "Archive the session before removing its worktree",
+            )));
+        }
+        let Some(wt_path) = session
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return Ok(Err((
+                StatusCode::NOT_FOUND,
+                "worktree_missing",
+                "Session has no registered worktree directory",
+            )));
+        };
+        if let Err(err) = check_worktree_entry_presence(wt_path) {
+            return Ok(Err(err));
+        }
+        let Some(project_id) = session
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_binding_mismatch",
+                "Session has no bound project for worktree removal",
+            )));
+        };
+        if req_sid != sid_c
+            || req_pid != project_id
+            || worktree_path_key(&req_path) != worktree_path_key(wt_path)
+        {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_binding_mismatch",
+                "Worktree removal binding does not match the session record",
+            )));
+        }
+        let Some(reg_fp) = db.get_session_worktree_identity(&sid_c, wt_path)? else {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_identity_unavailable",
+                "No registered worktree fingerprint is stored for this session",
+            )));
+        };
+        let Some(expected_fp) = expected_worktree_fingerprint(&sid_c, project_id, wt_path, &reg_fp)
+        else {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_identity_unavailable",
+                "Could not compute expected worktree fingerprint",
+            )));
+        };
+        if !af_desk_db::channel_pairings::ct_eq_hex_64(&expected_fp, &req_fp) {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "worktree_identity_mismatch",
+                "Expected worktree confirmation fingerprint does not match",
+            )));
+        }
+        let registry = session_registry(db, &session)?;
+        let approved_repo = db
+            .get_project(project_id)
+            .ok()
+            .map(|p| PathBuf::from(p.path));
+        let probe = WorktreeIdentity::capture(Path::new(wt_path));
+        Ok(Ok((
+            project_id.to_string(),
+            wt_path.to_string(),
+            approved_repo,
+            probe,
+            registry,
+        )))
+    })
+    .await;
+    let (project_id, wt_path, approved_repo, probe, registry) = match precheck {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err((status, code, msg))) => {
+            return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+        }
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let cleanup = SessionWorktreeCleanup {
+        db: Arc::clone(ctx.db),
+        realtime: Some(Arc::clone(ctx.realtime)),
+        session_id: sid.clone(),
+        worktree_path: wt_path,
+        intent: SessionCleanupIntent::Manual {
+            project_id,
+            expected_fingerprint: req.expected_fingerprint,
+        },
+        retirement: WorktreeRetirement {
+            approved_repo_root: approved_repo,
+            probe,
+            lsp_manager: ctx.state.lsp_manager(),
+        },
+    }
+    .begin(Some(session_lease));
+    let result = match cleanup.await {
+        Ok(result) => result,
+        Err(err) => {
+            return json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worktree_removal_failed",
+                &format!("Worktree cleanup task stopped: {err}"),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    if result.outcome.is_removed()
+        && let Some(mut updated_session) = result.session
+    {
+        registry.session(&mut updated_session);
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "session": updated_session,
+                "worktree": {
+                    "status": "removed",
+                    "reason": null,
+                    "message": result.outcome.message,
+                }
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let (status, code) = result.outcome.manual_error_spec();
+    let msg = result
+        .outcome
+        .message
+        .as_deref()
+        .unwrap_or("Worktree could not be removed");
+    json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp)
 }
 
 fn extract_prompt_text(body: &Value) -> Option<String> {
@@ -3167,6 +3554,13 @@ pub async fn handle(
             if action == "side-chat" && *method == Method::POST {
                 return Some(handle_session_side_chat(ctx, sid).await);
             }
+            if action == "worktree-removal" {
+                return match *method {
+                    Method::GET => Some(handle_get_session_worktree_removal(ctx, sid).await),
+                    Method::POST => Some(handle_post_session_worktree_removal(ctx, sid).await),
+                    _ => None,
+                };
+            }
             if (action == "archive" || action == "unarchive") && *method == Method::POST {
                 let archive = action == "archive";
                 let session_lease = ctx.state.session_lock(&sid).lock_owned().await;
@@ -3181,11 +3575,15 @@ pub async fn handle(
                     Ok(registry) => registry,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                if archive {
+                let terminal_was_open = if archive {
+                    let had_open = ctx.realtime.pty_sessions.has_live_terminal(&sid);
                     cancel_active_turn(ctx.state, &sid);
                     ctx.state.clear_queued_turn_wakes(&sid);
                     ctx.realtime.pty_sessions.kill_for_session(&sid).await;
-                }
+                    had_open
+                } else {
+                    false
+                };
                 let sid_c = sid.clone();
                 let res = run_db(ctx.db, move |db| {
                     if archive {
@@ -3203,13 +3601,26 @@ pub async fn handle(
                         .map(str::trim)
                         .filter(|s| archive && !s.is_empty())
                     {
-                        Some(p) if session.worktree_removed_at.is_none() => {
-                            ArchivedWorktree::Owned {
+                        Some(_) if session.worktree_removed_at.is_some() => ArchivedWorktree::None,
+                        Some(_) if session.is_af_bound() => ArchivedWorktree::Skipped {
+                            reason: "unapproved_repository",
+                            message: "af-bound session worktrees are managed by af gc and were kept.",
+                        },
+                        Some(p) => match db.get_session_worktree_origin(&sid_c)? {
+                            WorktreeOrigin::DeskCreated => ArchivedWorktree::DeskCreated {
                                 path: p.to_string(),
                                 probe: WorktreeIdentity::capture(Path::new(p)),
-                            }
-                        }
-                        _ => ArchivedWorktree::None,
+                            },
+                            WorktreeOrigin::External => ArchivedWorktree::Skipped {
+                                reason: "external_origin",
+                                message: "This worktree was registered externally and was kept.",
+                            },
+                            WorktreeOrigin::Unknown => ArchivedWorktree::Skipped {
+                                reason: "unknown_origin",
+                                message: "This worktree was kept because its origin is unknown.",
+                            },
+                        },
+                        None => ArchivedWorktree::None,
                     };
                     Ok((session, seq, approved_repo, worktree))
                 })
@@ -3223,13 +3634,22 @@ pub async fn handle(
                 };
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
-                    ArchivedWorktree::Owned { path, probe } => {
+                    ArchivedWorktree::Skipped { reason, message } => {
+                        WorktreeRemovalOutcome::skipped_with_reason(reason, message)
+                    }
+                    ArchivedWorktree::DeskCreated { .. } if terminal_was_open => {
+                        WorktreeRemovalOutcome::kept_with_reason(
+                            "open_terminal",
+                            "A terminal was open when archiving started, so the worktree was kept",
+                        )
+                    }
+                    ArchivedWorktree::DeskCreated { path, probe } => {
                         let cleanup = SessionWorktreeCleanup {
                             db: Arc::clone(ctx.db),
                             realtime: Some(Arc::clone(ctx.realtime)),
                             session_id: sid.clone(),
                             worktree_path: path,
-                            stale_cutoff: None,
+                            intent: SessionCleanupIntent::Archive,
                             retirement: WorktreeRetirement {
                                 approved_repo_root: approved_repo,
                                 probe,

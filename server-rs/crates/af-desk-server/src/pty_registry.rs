@@ -902,13 +902,76 @@ mod tests {
     #[test]
     fn pty_launch_is_refused_while_its_worktree_is_claimed() {
         let folders = Folders::new();
+        let repo = folders.root.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        let run_git = |args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        run_git(&["init"]);
+        fs::write(repo.join("README.md"), "hi\n").expect("readme");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        fs::remove_file(&folders.alias).expect("remove alias");
+        fs::remove_dir_all(&folders.worktree).expect("remove wt");
+        run_git(&[
+            "worktree",
+            "add",
+            "--detach",
+            folders.worktree.to_str().expect("wt utf8"),
+            "HEAD",
+        ]);
+        fs::create_dir_all(&folders.nested).expect("nested");
+        std::os::unix::fs::symlink(&folders.worktree, &folders.alias).expect("alias");
+
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = DeskDb::open_in_memory(Some(&migrations)).expect("db");
-        let path = folders.worktree.display().to_string();
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "pty-claim",
+                "path": repo.display().to_string()
+            }))
+            .expect("project");
+        let canon = fs::canonicalize(&folders.worktree).expect("canon");
+        let meta = fs::symlink_metadata(&canon).expect("meta");
+        let fp = af_desk_db::worktree_claims::worktree_fingerprint(&canon, &meta).expect("fp");
+        let session_id = af_desk_db::write::new_uuid();
+        let path = canon.display().to_string();
+        let proof = af_desk_db::worktree_claims::CreatedWorktree {
+            session_id: session_id.clone(),
+            project_id: project.id.clone(),
+            path: path.clone(),
+            fingerprint: fp,
+        };
         let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": path, "worktreePath": path }),
+            .create_derived_session_with_worktree(
+                &json!({
+                    "id": session_id,
+                    "projectId": project.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": path,
+                    "worktreePath": path
+                }),
+                None,
+                None,
                 af_desk_db::UsageInitiatorKind::Unknown,
+                &proof,
             )
             .expect("session");
         db.set_session_archived(&session.id, true).expect("archive");

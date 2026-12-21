@@ -119,6 +119,15 @@ pub fn db_error_response(err: DbError, ctx: &Batch1Context<'_>) -> Response<Full
             ctx.csp_host,
             ctx.skip_csp,
         ),
+        DbError::Conflict { code, message } if code == "worktree_inspection_failed" => {
+            json_error_opts(
+                StatusCode::SERVICE_UNAVAILABLE,
+                code,
+                &message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
         DbError::Conflict { code, message } => json_error_opts(
             StatusCode::CONFLICT,
             code,

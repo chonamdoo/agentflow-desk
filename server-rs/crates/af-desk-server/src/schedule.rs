@@ -6,6 +6,7 @@ use std::time::Duration;
 use af_desk_db::DeskDb;
 use af_desk_db::UsageInitiatorKind;
 use af_desk_db::migrate::DbError;
+use af_desk_db::worktree_claims::WorktreeRetireState;
 use af_desk_db::write::now_millis;
 use af_desk_db::{read_automations_enabled, read_settings_json, read_worktrees_settings};
 use bytes::Bytes;
@@ -27,7 +28,9 @@ use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::worktree_identity::WorktreeIdentity;
-use crate::worktree_retirement::{SessionWorktreeCleanup, WorktreeRetirement};
+use crate::worktree_retirement::{
+    SessionCleanupIntent, SessionWorktreeCleanup, WorktreeRetirement,
+};
 
 const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
 const DEFAULT_CALENDAR_WINDOW_MS: i64 = 7 * 86_400_000;
@@ -3482,6 +3485,11 @@ pub async fn run_routine_scheduler_tick(
     }
 }
 
+fn worktree_sweep_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(tokio::sync::Mutex::default)
+}
+
 pub async fn run_worktree_cleanup_tick(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -3493,54 +3501,117 @@ pub async fn run_worktree_cleanup_tick(
     if !wt_cfg.cleanup {
         return 0;
     }
+    let _sweep_guard = worktree_sweep_lock().lock().await;
     let cutoff_ms = now_ms.saturating_sub((wt_cfg.after_days as i64).saturating_mul(86_400_000));
     let cutoff_iso = DateTime::<Utc>::from_timestamp_millis(cutoff_ms)
         .unwrap_or_else(Utc::now)
         .to_rfc3339();
-    let candidates = {
-        let cutoff = cutoff_iso.clone();
-        match run_db(db, move |d| {
-            d.list_stale_inactive_session_worktrees(&cutoff)
-        })
-        .await
-        {
-            Ok(list) => list,
-            Err(_) => return 0,
-        }
-    };
+    let cutoff = cutoff_iso.clone();
+    match run_db(db, move |d| d.begin_worktree_retirement_sweep(&cutoff)).await {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return 0,
+    }
     let mut removed = 0usize;
-    for (sid, project_id, wt_path) in candidates {
-        let wt_c = wt_path.clone();
-        let Ok((probe, approved_repo)) = run_db(db, move |d| {
-            let probe = WorktreeIdentity::capture(Path::new(wt_c.trim()));
-            let repo = project_id
-                .as_deref()
-                .and_then(|pid| d.get_project(pid).ok())
-                .map(|p| PathBuf::from(p.path));
-            Ok((probe, repo))
-        })
-        .await
-        else {
-            continue;
+    loop {
+        let pending = match run_db(db, |d| d.list_pending_worktree_retirements(200)).await {
+            Ok(list) if !list.is_empty() => list,
+            _ => break,
         };
-        let cleanup = SessionWorktreeCleanup {
-            db: Arc::clone(db),
-            realtime: realtime.clone(),
-            session_id: sid,
-            worktree_path: wt_path,
-            stale_cutoff: Some(cutoff_iso.clone()),
-            retirement: WorktreeRetirement {
-                approved_repo_root: approved_repo,
-                probe,
-                lsp_manager: lsp_manager.clone(),
-            },
-        }
-        .begin(None);
-        if cleanup
+        let mut progressed = false;
+        for item in pending {
+            if item.has_open_pr {
+                let sid = item.session_id;
+                let pid = item.project_id;
+                let wt_path = item.worktree_path;
+                if run_db(db, move |d| {
+                    d.complete_pending_worktree_retirement(
+                        &sid,
+                        &pid,
+                        &wt_path,
+                        WorktreeRetireState::Idle,
+                    )
+                })
+                .await
+                .is_ok_and(|done| done)
+                {
+                    progressed = true;
+                }
+                continue;
+            }
+            let sid = item.session_id;
+            let pid = item.project_id;
+            let wt_path = item.worktree_path;
+            let wt_c = wt_path.clone();
+            let pid_c = pid.clone();
+            let Ok((probe, approved_repo)) = run_db(db, move |d| {
+                let probe = WorktreeIdentity::capture(Path::new(wt_c.trim()));
+                let repo = d.get_project(&pid_c).ok().map(|p| PathBuf::from(p.path));
+                Ok((probe, repo))
+            })
             .await
-            .is_ok_and(|result| result.outcome.is_removed() && result.session.is_some())
-        {
-            removed += 1;
+            else {
+                if run_db(db, move |d| {
+                    d.complete_pending_worktree_retirement(
+                        &sid,
+                        &pid,
+                        &wt_path,
+                        WorktreeRetireState::Idle,
+                    )
+                })
+                .await
+                .is_ok_and(|done| done)
+                {
+                    progressed = true;
+                }
+                continue;
+            };
+            let sid_done = sid.clone();
+            let pid_done = pid.clone();
+            let wt_done = wt_path.clone();
+            let cleanup = SessionWorktreeCleanup {
+                db: Arc::clone(db),
+                realtime: realtime.clone(),
+                session_id: sid,
+                worktree_path: wt_path,
+                intent: SessionCleanupIntent::Ttl {
+                    cutoff: cutoff_iso.clone(),
+                },
+                retirement: WorktreeRetirement {
+                    approved_repo_root: approved_repo,
+                    probe,
+                    lsp_manager: lsp_manager.clone(),
+                },
+            }
+            .begin(None);
+            match cleanup.await {
+                Ok(result) if result.outcome.is_removed() && result.session.is_some() => {
+                    removed += 1;
+                    progressed = true;
+                }
+                Ok(_) | Err(_) => {
+                    let sid_check = sid_done.clone();
+                    let completed = run_db(db, move |d| {
+                        let done = d.complete_pending_worktree_retirement(
+                            &sid_done,
+                            &pid_done,
+                            &wt_done,
+                            WorktreeRetireState::Idle,
+                        )?;
+                        if done {
+                            return Ok(true);
+                        }
+                        Ok(d.get_session_worktree_retire_state(&sid_check)?
+                            != WorktreeRetireState::Pending)
+                    })
+                    .await;
+                    if completed.is_ok_and(|done| done) {
+                        progressed = true;
+                    }
+                }
+            }
+        }
+        if !progressed {
+            break;
         }
     }
     removed

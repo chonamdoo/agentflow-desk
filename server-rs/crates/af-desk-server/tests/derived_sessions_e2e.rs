@@ -2893,3 +2893,180 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn handoff_mints_desk_created_origin_and_archives_cleanly_preserving_branch() {
+    let harness = DerivedHarness::start("desk-origin").await;
+    harness.install_provider(SupportedProvider::Codex);
+    harness.install_provider(SupportedProvider::Claude);
+    init_git_repo(&harness.repo_dir);
+
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "desk-origin", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, sess) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "prepare handoff",
+                "cwd": harness.repo_dir,
+                "input": { "text": "prepare handoff" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let parent_sid = sess["sessionId"].as_str().expect("parent sid").to_string();
+    let _ = wait_for_session_idle(&harness, &parent_sid).await;
+    let _ = wait_for_checkpoint_count(&harness, &parent_sid, 2).await;
+
+    let (st, handoff) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "verify desk_created" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{handoff}");
+    let child_sid = handoff["sessionId"]
+        .as_str()
+        .expect("child sid")
+        .to_string();
+    let child = wait_for_session_idle(&harness, &child_sid).await;
+    let origin = harness
+        .server()
+        .state()
+        .db
+        .as_ref()
+        .expect("db")
+        .get_session_worktree_origin(&child_sid)
+        .expect("origin");
+    assert_eq!(
+        origin,
+        af_desk_db::worktree_claims::WorktreeOrigin::DeskCreated
+    );
+
+    let wt_path = PathBuf::from(child["worktreePath"].as_str().expect("worktree path"));
+    let branch = child["branch"].as_str().expect("branch").to_string();
+    assert!(wt_path.is_dir());
+    let branch_sha = run_git_sync(
+        &harness.repo_dir,
+        &["rev-parse", &format!("refs/heads/{branch}")],
+    );
+
+    let (st_arch, arch) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{child_sid}/archive"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_arch, StatusCode::OK, "{arch}");
+    assert_eq!(arch["worktree"]["status"], "removed", "{arch}");
+    assert!(arch["worktree"]["reason"].is_null(), "{arch}");
+    assert!(arch["session"]["worktreeRemovedAt"].is_string(), "{arch}");
+    assert!(!wt_path.exists());
+    assert_eq!(
+        run_git_sync(
+            &harness.repo_dir,
+            &["rev-parse", &format!("refs/heads/{branch}")],
+        ),
+        branch_sha
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn handoff_worktree_setup_failure_preserves_created_directory_and_branch() {
+    let harness = DerivedHarness::start("setup-fail").await;
+    harness.install_provider(SupportedProvider::Codex);
+    harness.install_provider(SupportedProvider::Claude);
+    init_git_repo(&harness.repo_dir);
+
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "setup-fail", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, sess) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "prepare corrupt checkpoint",
+                "cwd": harness.repo_dir,
+                "input": { "text": "prepare corrupt checkpoint" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let parent_sid = sess["sessionId"].as_str().expect("parent sid").to_string();
+    let _ = wait_for_session_idle(&harness, &parent_sid).await;
+    let cps = wait_for_checkpoint_count(&harness, &parent_sid, 2).await;
+    let latest_idx = cps.last().expect("latest cp")["index"]
+        .as_i64()
+        .expect("idx");
+
+    let before_worktrees = count_derived_worktrees(&harness.data_dir);
+    let before_branches = count_derived_branches(&harness.repo_dir);
+    harness
+        .server()
+        .state()
+        .db
+        .as_ref()
+        .expect("db")
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE checkpoints SET commit_sha = '0000000000000000000000000000000000000000' \
+                 WHERE session_id = ?1 AND idx = ?2",
+                af_desk_db::rusqlite::params![parent_sid, latest_idx],
+            )?;
+            Ok(())
+        })
+        .expect("corrupt checkpoint commit");
+
+    let (st_fail, fail_body) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/handoff"),
+            Some(json!({ "provider": "claude" })),
+        )
+        .await;
+    assert_eq!(st_fail, StatusCode::CONFLICT, "{fail_body}");
+    assert_eq!(fail_body["error"]["code"], "worktree_setup_failed");
+    assert_eq!(
+        count_derived_worktrees(&harness.data_dir),
+        before_worktrees + 1
+    );
+    assert_eq!(
+        count_derived_branches(&harness.repo_dir),
+        before_branches + 1
+    );
+
+    harness.shutdown().await;
+}

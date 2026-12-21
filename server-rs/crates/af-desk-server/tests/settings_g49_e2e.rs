@@ -567,45 +567,43 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
         }))
         .expect("create project");
 
-    let s_stale = db
-        .create_session(
+    let create_desk_wt_session = |wt_dir: &Path| {
+        let canon = fs::canonicalize(wt_dir).expect("canon wt");
+        let meta = fs::symlink_metadata(&canon).expect("wt meta");
+        let fp = af_desk_db::worktree_claims::worktree_fingerprint(&canon, &meta).expect("wt fp");
+        let sid = af_desk_db::write::new_uuid();
+        let proof = af_desk_db::worktree_claims::CreatedWorktree {
+            session_id: sid.clone(),
+            project_id: proj.id.clone(),
+            path: canon.display().to_string(),
+            fingerprint: fp,
+        };
+        db.create_derived_session_with_worktree(
             &json!({
+                "id": sid,
                 "projectId": proj.id,
                 "provider": SupportedProvider::Claude.id(),
                 "role": "agent",
-                "cwd": wt_stale.display().to_string(),
-                "worktreePath": wt_stale.display().to_string()
+                "cwd": canon.display().to_string(),
+                "worktreePath": canon.display().to_string()
             }),
+            None,
+            None,
             af_desk_db::UsageInitiatorKind::Unknown,
+            &proof,
         )
-        .expect("create stale")
-        .0;
-    let s_open_pr = db
-        .create_session(
-            &json!({
-                "projectId": proj.id,
-                "provider": SupportedProvider::Claude.id(),
-                "role": "agent",
-                "cwd": wt_open_pr.display().to_string(),
-                "worktreePath": wt_open_pr.display().to_string()
-            }),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .expect("create open pr")
-        .0;
-    let _s_recent = db
-        .create_session(
-            &json!({
-                "projectId": proj.id,
-                "provider": SupportedProvider::Claude.id(),
-                "role": "agent",
-                "cwd": wt_recent.display().to_string(),
-                "worktreePath": wt_recent.display().to_string()
-            }),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .expect("create recent")
-        .0;
+        .expect("create desk_created session")
+        .0
+    };
+    let s_stale = create_desk_wt_session(&wt_stale);
+    let s_open_pr = create_desk_wt_session(&wt_open_pr);
+    let s_recent = create_desk_wt_session(&wt_recent);
+    db.set_session_archived(&s_stale.id, true)
+        .expect("archive stale");
+    db.set_session_archived(&s_open_pr.id, true)
+        .expect("archive open pr");
+    db.set_session_archived(&s_recent.id, true)
+        .expect("archive recent");
 
     let stale_iso = (Utc::now() - chrono::Duration::days(5)).to_rfc3339();
     db.with_conn(|conn| {

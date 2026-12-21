@@ -1508,16 +1508,73 @@ mod unix_pty {
             use super::{PtyConnectMode, resolve_pty_connect_mode};
 
             let root = std::env::temp_dir().join(format!("af-pty-retire-{}", uuid::Uuid::new_v4()));
+            let repo = root.join("repo");
             let worktree = root.join("wt");
             let moved = root.join("moved");
-            std::fs::create_dir_all(&worktree).expect("worktree");
+            std::fs::create_dir_all(&repo).expect("repo");
+            let run_git = |args: &[&str]| {
+                let out = crate::git_env::git_std_command()
+                    .arg("-C")
+                    .arg(&repo)
+                    .args([
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                    ])
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "Test")
+                    .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                    .env("GIT_COMMITTER_NAME", "Test")
+                    .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                    .output()
+                    .expect("git");
+                assert!(out.status.success(), "git {args:?}: {out:?}");
+            };
+            run_git(&["init"]);
+            std::fs::write(repo.join("README.md"), "hi\n").expect("readme");
+            run_git(&["add", "."]);
+            run_git(&["commit", "-m", "init"]);
+            run_git(&[
+                "worktree",
+                "add",
+                "--detach",
+                worktree.to_str().expect("wt utf8"),
+                "HEAD",
+            ]);
             let migrations = af_desk_db::test_support::migrations_dir();
             let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
-            let path = worktree.display().to_string();
+            let (project, _) = db
+                .create_project(&json!({
+                    "name": "pty-retire",
+                    "path": repo.display().to_string()
+                }))
+                .expect("project");
+            let canon = std::fs::canonicalize(&worktree).expect("canon");
+            let meta = std::fs::symlink_metadata(&canon).expect("meta");
+            let fp = af_desk_db::worktree_claims::worktree_fingerprint(&canon, &meta).expect("fp");
+            let session_id = af_desk_db::write::new_uuid();
+            let path = canon.display().to_string();
+            let proof = af_desk_db::worktree_claims::CreatedWorktree {
+                session_id: session_id.clone(),
+                project_id: project.id.clone(),
+                path: path.clone(),
+                fingerprint: fp,
+            };
             let (session, _) = db
-                .create_session(
-                    &json!({ "provider": "claude", "cwd": path, "worktreePath": path }),
+                .create_derived_session_with_worktree(
+                    &json!({
+                        "id": session_id,
+                        "projectId": project.id,
+                        "role": "agent",
+                        "provider": "claude",
+                        "cwd": path,
+                        "worktreePath": path
+                    }),
+                    None,
+                    None,
                     af_desk_db::UsageInitiatorKind::Unknown,
+                    &proof,
                 )
                 .expect("session");
             db.set_session_archived(&session.id, true).expect("archive");

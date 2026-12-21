@@ -99,10 +99,11 @@ fn init_git_repo(dir: &Path) {
     run_git_sync(dir, &["commit", "-m", "init"]);
 }
 
-async fn http_req(
+async fn http_req_with_token(
     port: u16,
     method: Method,
     path: &str,
+    token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
@@ -118,8 +119,10 @@ async fn http_req(
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        .header("host", format!("127.0.0.1:{port}"));
+    if let Some(tok) = token {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
     let payload = match body {
         Some(val) => {
             builder = builder.header("content-type", "application/json");
@@ -140,6 +143,15 @@ async fn http_req(
         .to_bytes();
     let json = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     (status, json)
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    http_req_with_token(port, method, path, Some(TEST_TOKEN), body).await
 }
 
 async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningServer {
@@ -720,14 +732,15 @@ async fn repeated_archive_never_deletes_a_same_path_same_head_replacement() {
     let archive = format!("/api/sessions/{session_id}/archive");
     let (st_first, first) = http_req(port, Method::POST, &archive, None).await;
     assert_eq!(st_first, StatusCode::OK);
-    assert_eq!(first["worktree"]["status"], "removed", "{first}");
-    assert!(first["worktree"]["message"].is_null(), "{first}");
-    assert!(!worktree.exists());
+    assert_eq!(first["worktree"]["status"], "skipped_external", "{first}");
+    assert_eq!(first["worktree"]["reason"], "unknown_origin", "{first}");
+    assert!(first["session"]["worktreeRemovedAt"].is_null(), "{first}");
+    assert!(worktree.join("README.md").exists());
 
-    add_worktree();
     let (st_second, second) = http_req(port, Method::POST, &archive, None).await;
     assert_eq!(st_second, StatusCode::OK);
-    assert_eq!(second["worktree"]["status"], "none", "{second}");
+    assert_eq!(second["worktree"]["status"], "skipped_external", "{second}");
+    assert_eq!(second["worktree"]["reason"], "unknown_origin", "{second}");
     assert!(worktree.join("README.md").exists());
     srv.shutdown().await;
 }
@@ -795,13 +808,21 @@ async fn archive_preserves_legacy_and_replaced_worktrees() {
 
         assert_eq!(st_archive, StatusCode::OK);
         assert_eq!(
-            archived["worktree"]["status"], "kept_changes",
+            archived["worktree"]["status"], "skipped_external",
             "legacy={legacy}: {archived}"
         );
         assert_eq!(
+            archived["worktree"]["reason"],
+            if legacy {
+                "unknown_origin"
+            } else {
+                "external_origin"
+            },
+            "legacy={legacy}: {archived}"
+        );
+        assert!(
             archived["session"]["worktreeRemovedAt"].is_null(),
-            legacy,
-            "{archived}"
+            "legacy={legacy}: {archived}"
         );
         assert!(worktree.join("README.md").exists());
     }
@@ -834,21 +855,35 @@ async fn archive_preserves_hard_linked_and_open_handle_worktrees() {
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED);
-    let (st_sess, sess) = http_req(
-        port,
-        Method::POST,
-        "/api/sessions",
-        Some(json!({
-            "projectId": proj["project"]["id"],
-            "role": "worker",
+    let project_id = proj["project"]["id"].as_str().expect("project id");
+    let db =
+        DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let canon_wt = fs::canonicalize(&worktree).expect("canon wt");
+    let wt_meta = fs::symlink_metadata(&canon_wt).expect("wt meta");
+    let wt_fp =
+        af_desk_db::worktree_claims::worktree_fingerprint(&canon_wt, &wt_meta).expect("wt fp");
+    let session_id = af_desk_db::write::new_uuid();
+    let proof = af_desk_db::worktree_claims::CreatedWorktree {
+        session_id: session_id.clone(),
+        project_id: project_id.to_string(),
+        path: canon_wt.display().to_string(),
+        fingerprint: wt_fp,
+    };
+    db.create_derived_session_with_worktree(
+        &json!({
+            "id": session_id,
+            "projectId": project_id,
+            "role": "agent",
             "provider": "claude",
-            "cwd": worktree_str,
-            "worktreePath": worktree_str
-        })),
+            "cwd": canon_wt.display().to_string(),
+            "worktreePath": canon_wt.display().to_string()
+        }),
+        None,
+        None,
+        af_desk_db::UsageInitiatorKind::Unknown,
+        &proof,
     )
-    .await;
-    assert_eq!(st_sess, StatusCode::CREATED);
-    let session_id = sess["sessionId"].as_str().expect("session id");
+    .expect("create desk_created session");
     let archive = format!("/api/sessions/{session_id}/archive");
 
     let alias = root.join("shared-alias.txt");
@@ -999,7 +1034,8 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     )
     .await;
     assert_eq!(st_arch_alias, StatusCode::OK);
-    assert_eq!(arch_alias["worktree"]["status"], "kept_changes");
+    assert_eq!(arch_alias["worktree"]["status"], "skipped_external");
+    assert_eq!(arch_alias["worktree"]["reason"], "external_origin");
 
     let (st_arch2, arch2) = http_req(
         port,
@@ -1009,7 +1045,8 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     )
     .await;
     assert_eq!(st_arch2, StatusCode::OK);
-    assert_eq!(arch2["worktree"]["status"], "kept_changes");
+    assert_eq!(arch2["worktree"]["status"], "skipped_external");
+    assert_eq!(arch2["worktree"]["reason"], "external_origin");
     assert!(wt_shared.is_dir());
 
     let (st_arch1, arch1) = http_req(
@@ -1021,27 +1058,28 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     .await;
     assert_eq!(st_arch1, StatusCode::OK);
     assert_eq!(
-        arch1["worktree"]["status"], "removed",
-        "archiving last live session must remove clean worktree without leaking: {arch1}"
+        arch1["worktree"]["status"], "skipped_external",
+        "archiving external worktree must preserve it: {arch1}"
     );
-    assert!(!wt_shared.exists());
+    assert_eq!(arch1["worktree"]["reason"], "unknown_origin", "{arch1}");
+    assert!(wt_shared.exists());
     assert!(
         db.get_session(&s1_id)
-            .expect("s1 after removal")
+            .expect("s1 after archive")
             .worktree_removed_at
-            .is_some()
+            .is_none()
     );
     assert!(
         db.get_session(&s2_id)
-            .expect("archived s2 must also be marked worktree_removed_at")
+            .expect("archived s2 must not be marked worktree_removed_at")
             .worktree_removed_at
-            .is_some()
+            .is_none()
     );
     assert!(
         db.get_session(&alias_id)
-            .expect("symlink-aliased archived peer must also be marked worktree_removed_at")
+            .expect("symlink-aliased archived peer must not be marked worktree_removed_at")
             .worktree_removed_at
-            .is_some()
+            .is_none()
     );
 
     let (st_unarch2, _) = http_req(
@@ -1066,7 +1104,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     );
     assert_eq!(
         s2_files["root"].as_str(),
-        Some(repo.to_str().expect("repo str"))
+        Some(wt_shared.to_str().expect("wt_shared str"))
     );
 
     let wt_cwd = root.join("wt-cwd-shared");
@@ -1819,4 +1857,939 @@ async fn p2_5_queue_drain_retries_transient_db_errors_with_bounded_backoff() {
         exhausted_attempts.load(Ordering::SeqCst),
         backoffs.len() + 1
     );
+}
+
+fn git_stdout_sync(cwd: &Path, args: &[&str]) -> String {
+    let out = af_desk_server::git_env::git_std_command()
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+0000")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+0000")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn create_desk_session_with_wt(db: &DeskDb, project_id: &str, wt_dir: &Path) -> String {
+    let canon = fs::canonicalize(wt_dir).expect("canon wt");
+    let meta = fs::symlink_metadata(&canon).expect("wt meta");
+    let fp = af_desk_db::worktree_claims::worktree_fingerprint(&canon, &meta).expect("wt fp");
+    let sid = af_desk_db::write::new_uuid();
+    let wt_str = canon.display().to_string();
+    let proof = af_desk_db::worktree_claims::CreatedWorktree {
+        session_id: sid.clone(),
+        project_id: project_id.to_string(),
+        path: wt_str.clone(),
+        fingerprint: fp,
+    };
+    db.create_derived_session_with_worktree(
+        &json!({
+            "id": sid,
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": wt_str,
+            "worktreePath": wt_str
+        }),
+        None,
+        None,
+        af_desk_db::UsageInitiatorKind::Unknown,
+        &proof,
+    )
+    .expect("create desk_created session");
+    sid
+}
+
+#[tokio::test]
+async fn external_worktree_with_spoofed_fields_is_preserved_on_archive_with_branch() {
+    let tmp = TempDirGuard::new("ext-spoof");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+    let wt = root.join("wt-ext");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ext-keep",
+            wt.to_str().expect("wt"),
+        ],
+    );
+    let branch_sha = git_stdout_sync(&repo, &["rev-parse", "refs/heads/ext-keep"]);
+
+    let srv = spawn_test_server(root, None).await;
+    let port = srv.port();
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "ext-spoof", "path": repo.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = proj["project"]["id"].as_str().expect("project id");
+    let (st_sess, sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": wt.display().to_string(),
+            "worktreePath": wt.display().to_string(),
+            "owned": true,
+            "managed": true,
+            "origin": "desk_created",
+            "worktreeOrigin": "desk_created",
+            "worktree_origin": "desk_created",
+            "startMeta": { "origin": "desk_created", "owned": true },
+            "workspace": { "origin": "desk_created", "managed": true }
+        })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let sid = sess["sessionId"].as_str().expect("sid");
+
+    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("db");
+    assert_eq!(
+        db.get_session_worktree_origin(sid).expect("origin"),
+        af_desk_db::worktree_claims::WorktreeOrigin::External
+    );
+
+    let (st_arch, arch) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/archive"),
+        Some(json!({ "force": true })),
+    )
+    .await;
+    assert_eq!(st_arch, StatusCode::OK);
+    assert_eq!(arch["worktree"]["status"], "skipped_external", "{arch}");
+    assert_eq!(arch["worktree"]["reason"], "external_origin", "{arch}");
+    assert!(arch["session"]["worktreeRemovedAt"].is_null(), "{arch}");
+    assert!(wt.join("README.md").exists());
+    assert_eq!(
+        git_stdout_sync(&repo, &["rev-parse", "refs/heads/ext-keep"]),
+        branch_sha
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn desk_created_auto_delete_does_not_cascade_to_external_peer() {
+    let tmp = TempDirGuard::new("desk-peer");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+    let wt = root.join("wt-desk");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "desk-keep",
+            wt.to_str().expect("wt"),
+        ],
+    );
+    let branch_sha = git_stdout_sync(&repo, &["rev-parse", "refs/heads/desk-keep"]);
+
+    let srv = spawn_test_server(root, None).await;
+    let port = srv.port();
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "desk-peer", "path": repo.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = proj["project"]["id"].as_str().expect("project id");
+
+    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("db");
+    let desk_sid = create_desk_session_with_wt(&db, project_id, &wt);
+
+    let (st_peer, peer) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": wt.display().to_string(),
+            "worktreePath": wt.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_peer, StatusCode::CREATED);
+    let peer_sid = peer["sessionId"].as_str().expect("peer sid");
+    let (st_peer_arch, peer_arch) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{peer_sid}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(st_peer_arch, StatusCode::OK);
+    assert_eq!(peer_arch["worktree"]["status"], "skipped_external");
+    assert_eq!(peer_arch["worktree"]["reason"], "external_origin");
+
+    let (st_desk_arch, desk_arch) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{desk_sid}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(st_desk_arch, StatusCode::OK);
+    assert_eq!(desk_arch["worktree"]["status"], "removed", "{desk_arch}");
+    assert!(desk_arch["worktree"]["reason"].is_null(), "{desk_arch}");
+    assert!(!wt.exists());
+    assert!(
+        db.get_session(&desk_sid)
+            .expect("desk session")
+            .worktree_removed_at
+            .is_some()
+    );
+    assert!(
+        db.get_session(peer_sid)
+            .expect("peer session")
+            .worktree_removed_at
+            .is_none()
+    );
+    assert_eq!(
+        git_stdout_sync(&repo, &["rev-parse", "refs/heads/desk-keep"]),
+        branch_sha
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn ttl_sweep_drains_past_open_prs_and_preserves_external_and_unknown() {
+    let tmp = TempDirGuard::new("ttl-sweep");
+    let root = tmp.path();
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+
+    let db = Arc::new(
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("db"),
+    );
+    db.patch_settings_json(
+        &data_dir,
+        &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
+    )
+    .expect("enable cleanup");
+    let (proj, _) = db
+        .create_project(&json!({ "name": "sweep", "path": repo.display().to_string() }))
+        .expect("project");
+
+    let old_iso = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+    let newer_old_iso = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+    let mut pr_ids = Vec::new();
+    for i in 0..205 {
+        let wt = root.join(format!("wt-pr-{i}"));
+        run_git_sync(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt.to_str().expect("wt"),
+                "HEAD",
+            ],
+        );
+        let sid = create_desk_session_with_wt(&db, &proj.id, &wt);
+        db.set_session_archived(&sid, true).expect("archive pr");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?2, pr = '{\"number\":1,\"state\":\"open\"}' WHERE id = ?1",
+                af_desk_db::rusqlite::params![sid, old_iso],
+            )?;
+            Ok(())
+        })
+        .expect("backdate pr");
+        pr_ids.push((sid, wt));
+    }
+
+    let wt_ext = root.join("wt-ext");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_ext.to_str().expect("wt"),
+            "HEAD",
+        ],
+    );
+    let (ext_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": wt_ext.display().to_string(),
+                "worktreePath": wt_ext.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("ext session");
+    db.set_session_archived(&ext_sess.id, true)
+        .expect("archive ext");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![ext_sess.id, old_iso],
+        )?;
+        Ok(())
+    })
+    .expect("backdate ext");
+
+    let wt_unk = root.join("wt-unk");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_unk.to_str().expect("wt"),
+            "HEAD",
+        ],
+    );
+    let (unk_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": wt_unk.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("unk session");
+    db.set_session_archived(&unk_sess.id, true)
+        .expect("archive unk");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET worktree_path = ?2, updated_at = ?3 WHERE id = ?1",
+            af_desk_db::rusqlite::params![unk_sess.id, wt_unk.display().to_string(), old_iso],
+        )?;
+        Ok(())
+    })
+    .expect("backdate unk");
+
+    let wt_target = root.join("wt-target");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_target.to_str().expect("wt"),
+            "HEAD",
+        ],
+    );
+    let target_sid = create_desk_session_with_wt(&db, &proj.id, &wt_target);
+    db.set_session_archived(&target_sid, true)
+        .expect("archive target");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![target_sid, newer_old_iso],
+        )?;
+        Ok(())
+    })
+    .expect("backdate target");
+
+    let removed = af_desk_server::schedule::run_worktree_cleanup_tick(
+        &db,
+        &data_dir,
+        af_desk_db::write::now_millis(),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(removed, 1);
+    assert!(!wt_target.exists());
+    assert!(
+        db.get_session(&target_sid)
+            .expect("target")
+            .worktree_removed_at
+            .is_some()
+    );
+    assert!(wt_ext.exists());
+    assert!(
+        db.get_session(&ext_sess.id)
+            .expect("ext")
+            .worktree_removed_at
+            .is_none()
+    );
+    assert!(wt_unk.exists());
+    assert!(
+        db.get_session(&unk_sess.id)
+            .expect("unk")
+            .worktree_removed_at
+            .is_none()
+    );
+    for (sid, wt) in pr_ids {
+        assert!(wt.exists());
+        assert_eq!(
+            db.get_session_worktree_retire_state(&sid)
+                .expect("pr state"),
+            af_desk_db::worktree_claims::WorktreeRetireState::Idle
+        );
+    }
+}
+
+#[tokio::test]
+async fn manual_removal_error_precedence_and_safety_gates() {
+    let tmp = TempDirGuard::new("manual-api");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+    fs::write(repo.join(".gitignore"), "ignored.log\n").expect("gitignore");
+    run_git_sync(&repo, &["add", ".gitignore"]);
+    run_git_sync(&repo, &["commit", "-m", "gitignore"]);
+
+    let wt = root.join("wt-manual");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "manual-ext",
+            wt.to_str().expect("wt"),
+        ],
+    );
+    let branch_sha = git_stdout_sync(&repo, &["rev-parse", "refs/heads/manual-ext"]);
+
+    let srv = spawn_test_server(root, None).await;
+    let port = srv.port();
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "manual", "path": repo.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = proj["project"]["id"].as_str().expect("project id");
+
+    let (st_sess, sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": wt.display().to_string(),
+            "worktreePath": wt.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let sid = sess["sessionId"].as_str().expect("sid");
+    let endpoint = format!("/api/sessions/{sid}/worktree-removal");
+
+    let (st_nf, body_nf) = http_req(
+        port,
+        Method::GET,
+        "/api/sessions/does-not-exist/worktree-removal",
+        None,
+    )
+    .await;
+    assert_eq!(st_nf, StatusCode::NOT_FOUND);
+    assert_eq!(body_nf["error"]["code"], "session_not_found");
+
+    let (st_unarch, body_unarch) = http_req(port, Method::GET, &endpoint, None).await;
+    assert_eq!(st_unarch, StatusCode::CONFLICT);
+    assert_eq!(body_unarch["error"]["code"], "session_not_archived");
+
+    let (st_arch, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(st_arch, StatusCode::OK);
+
+    let (st_get, target) = http_req(port, Method::GET, &endpoint, None).await;
+    assert_eq!(st_get, StatusCode::OK, "{target}");
+    assert_eq!(target["origin"], "external");
+    let expected_fp = target["expectedFingerprint"]
+        .as_str()
+        .expect("expectedFingerprint");
+    assert_eq!(expected_fp.len(), 64);
+
+    let (st_extra, body_extra) = http_req(
+        port,
+        Method::POST,
+        &endpoint,
+        Some(json!({
+            "sessionId": sid,
+            "projectId": project_id,
+            "worktreePath": target["worktreePath"],
+            "expectedFingerprint": expected_fp,
+            "confirm": true,
+            "force": true
+        })),
+    )
+    .await;
+    assert_eq!(st_extra, StatusCode::BAD_REQUEST);
+    assert_eq!(body_extra["error"]["code"], "invalid_worktree_removal");
+
+    let (st_bind, body_bind) = http_req(
+        port,
+        Method::POST,
+        &endpoint,
+        Some(json!({
+            "sessionId": "other-session",
+            "projectId": project_id,
+            "worktreePath": target["worktreePath"],
+            "expectedFingerprint": expected_fp,
+            "confirm": true
+        })),
+    )
+    .await;
+    assert_eq!(st_bind, StatusCode::CONFLICT);
+    assert_eq!(body_bind["error"]["code"], "worktree_binding_mismatch");
+
+    let valid_body = json!({
+        "sessionId": sid,
+        "projectId": project_id,
+        "worktreePath": target["worktreePath"],
+        "expectedFingerprint": expected_fp,
+        "confirm": true
+    });
+
+    let (st_active_sess, active_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": wt.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_active_sess, StatusCode::CREATED);
+    let active_sid = active_sess["sessionId"].as_str().expect("active sid");
+    let (st_act, body_act) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_act, StatusCode::CONFLICT);
+    assert_eq!(body_act["error"]["code"], "worktree_active_session");
+    let _ = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{active_sid}/archive"),
+        None,
+    )
+    .await;
+
+    fs::write(wt.join("dirty.txt"), "dirty\n").expect("dirty");
+    let (st_dirty, body_dirty) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_dirty, StatusCode::CONFLICT);
+    assert_eq!(body_dirty["error"]["code"], "worktree_dirty_files");
+    fs::remove_file(wt.join("dirty.txt")).expect("clean dirty");
+
+    fs::write(wt.join("ignored.log"), "secret\n").expect("ignored");
+    let (st_ign, body_ign) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_ign, StatusCode::CONFLICT);
+    assert_eq!(body_ign["error"]["code"], "worktree_ignored_files");
+    fs::remove_file(wt.join("ignored.log")).expect("clean ignored");
+
+    run_git_sync(&repo, &["worktree", "lock", wt.to_str().expect("wt")]);
+    let (st_lock, body_lock) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_lock, StatusCode::CONFLICT);
+    assert_eq!(body_lock["error"]["code"], "worktree_git_locked");
+    run_git_sync(&repo, &["worktree", "unlock", wt.to_str().expect("wt")]);
+
+    let nested_wt = wt.join("nested-wt");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            nested_wt.to_str().expect("nested wt"),
+            "HEAD",
+        ],
+    );
+    let (st_unsafe, body_unsafe) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_unsafe, StatusCode::CONFLICT);
+    assert_eq!(body_unsafe["error"]["code"], "worktree_unsafe");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            nested_wt.to_str().expect("nested wt"),
+        ],
+    );
+
+    let open_handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(wt.join("README.md"))
+        .expect("open handle");
+    let (st_handle, body_handle) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_handle, StatusCode::CONFLICT);
+    assert_eq!(body_handle["error"]["code"], "worktree_open_handles");
+    drop(open_handle);
+
+    let other_repo = root.join("other-repo");
+    init_git_repo(&other_repo);
+    let wt_other = root.join("wt-other-repo");
+    run_git_sync(
+        &other_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_other.to_str().expect("wt other"),
+            "HEAD",
+        ],
+    );
+    let (st_other, other_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": wt_other.display().to_string(),
+            "worktreePath": wt_other.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_other, StatusCode::CREATED);
+    let other_sid = other_sess["sessionId"].as_str().expect("other sid");
+    let _ = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{other_sid}/archive"),
+        None,
+    )
+    .await;
+    let other_ep = format!("/api/sessions/{other_sid}/worktree-removal");
+    let (st_other_get, other_target) = http_req(port, Method::GET, &other_ep, None).await;
+    assert_eq!(st_other_get, StatusCode::OK, "{other_target}");
+    let (st_unapproved, body_unapproved) = http_req(
+        port,
+        Method::POST,
+        &other_ep,
+        Some(json!({
+            "sessionId": other_sid,
+            "projectId": project_id,
+            "worktreePath": other_target["worktreePath"],
+            "expectedFingerprint": other_target["expectedFingerprint"],
+            "confirm": true
+        })),
+    )
+    .await;
+    assert_eq!(st_unapproved, StatusCode::CONFLICT);
+    assert_eq!(
+        body_unapproved["error"]["code"],
+        "worktree_unapproved_repository"
+    );
+    assert!(wt_other.join("README.md").exists());
+
+    let moved = root.join("moved-orig");
+    let admin_dir = repo.join(".git/worktrees/wt-manual");
+    let saved_admin = root.join("saved-admin");
+    fs::rename(&wt, &moved).expect("move orig");
+    fs::rename(&admin_dir, &saved_admin).expect("save orig admin");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--force",
+            "--detach",
+            wt.to_str().expect("wt"),
+            "HEAD",
+        ],
+    );
+    let (st_swap, body_swap) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_swap, StatusCode::CONFLICT);
+    assert_eq!(body_swap["error"]["code"], "worktree_identity_mismatch");
+    run_git_sync(
+        &repo,
+        &["worktree", "remove", "--force", wt.to_str().expect("wt")],
+    );
+    fs::create_dir_all(repo.join(".git/worktrees")).expect("ensure worktrees admin parent");
+    fs::rename(&saved_admin, &admin_dir).expect("restore orig admin");
+    fs::rename(&moved, &wt).expect("restore orig");
+
+    let (st_ok, ok_body) = http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_ok, StatusCode::OK, "{ok_body}");
+    assert_eq!(ok_body["worktree"]["status"], "removed");
+    assert!(ok_body["worktree"]["reason"].is_null());
+    assert!(ok_body["session"]["worktreeRemovedAt"].is_string());
+    assert!(!wt.exists());
+    assert_eq!(
+        git_stdout_sync(&repo, &["rev-parse", "refs/heads/manual-ext"]),
+        branch_sha
+    );
+
+    let (st_get_done, body_get_done) = http_req(port, Method::GET, &endpoint, None).await;
+    assert_eq!(st_get_done, StatusCode::CONFLICT);
+    assert_eq!(body_get_done["error"]["code"], "worktree_removed");
+    let (st_post_done, body_post_done) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body.clone())).await;
+    assert_eq!(st_post_done, StatusCode::CONFLICT);
+    assert_eq!(body_post_done["error"]["code"], "worktree_removed");
+
+    let (st_unarch_after, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/unarchive"),
+        None,
+    )
+    .await;
+    assert_eq!(st_unarch_after, StatusCode::OK);
+    let (st_get_unarch_done, body_get_unarch_done) =
+        http_req(port, Method::GET, &endpoint, None).await;
+    assert_eq!(st_get_unarch_done, StatusCode::CONFLICT);
+    assert_eq!(body_get_unarch_done["error"]["code"], "worktree_removed");
+    let (st_post_unarch_done, body_post_unarch_done) =
+        http_req(port, Method::POST, &endpoint, Some(valid_body)).await;
+    assert_eq!(st_post_unarch_done, StatusCode::CONFLICT);
+    assert_eq!(body_post_unarch_done["error"]["code"], "worktree_removed");
+
+    let wt_detached = root.join("wt-detached-local");
+    run_git_sync(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_detached.to_str().expect("wt detached"),
+            "HEAD",
+        ],
+    );
+    fs::write(wt_detached.join("detached.txt"), "keep local commit\n").expect("detached file");
+    run_git_sync(&wt_detached, &["add", "detached.txt"]);
+    run_git_sync(&wt_detached, &["commit", "-m", "detached commit"]);
+    let detached_sha = git_stdout_sync(&wt_detached, &["rev-parse", "HEAD"]);
+    let (st_det_sess, det_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": wt_detached.display().to_string(),
+            "worktreePath": wt_detached.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_det_sess, StatusCode::CREATED);
+    let det_sid = det_sess["sessionId"].as_str().expect("det sid");
+    let _ = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{det_sid}/archive"),
+        None,
+    )
+    .await;
+    let det_ep = format!("/api/sessions/{det_sid}/worktree-removal");
+    let (st_det_get, det_target) = http_req(port, Method::GET, &det_ep, None).await;
+    assert_eq!(st_det_get, StatusCode::OK, "{det_target}");
+    let det_post_body = json!({
+        "sessionId": det_sid,
+        "projectId": project_id,
+        "worktreePath": det_target["worktreePath"],
+        "expectedFingerprint": det_target["expectedFingerprint"],
+        "confirm": true
+    });
+    let (st_det_post, det_post_err) =
+        http_req(port, Method::POST, &det_ep, Some(det_post_body.clone())).await;
+    assert_eq!(st_det_post, StatusCode::CONFLICT, "{det_post_err}");
+    assert_eq!(det_post_err["error"]["code"], "worktree_unsafe");
+    assert!(wt_detached.join("detached.txt").exists());
+    assert_eq!(
+        git_stdout_sync(&wt_detached, &["rev-parse", "HEAD"]),
+        detached_sha
+    );
+
+    let (st_pair, pair) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair, StatusCode::OK, "{pair}");
+    let pair_code = pair["code"].as_str().expect("pair code");
+    let (st_ex, ex) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        None,
+        Some(json!({
+            "code": pair_code,
+            "deviceName": "Test Mobile",
+            "host": format!("127.0.0.1:{port}")
+        })),
+    )
+    .await;
+    assert_eq!(st_ex, StatusCode::OK, "{ex}");
+    let mobile_token = ex["sessionToken"].as_str().expect("mobile token");
+    let (st_mob_get, mob_get_err) =
+        http_req_with_token(port, Method::GET, &det_ep, Some(mobile_token), None).await;
+    assert_eq!(st_mob_get, StatusCode::FORBIDDEN, "{mob_get_err}");
+    assert_eq!(mob_get_err["error"]["code"], "owner_required");
+    let (st_mob_post, mob_post_err) = http_req_with_token(
+        port,
+        Method::POST,
+        &det_ep,
+        Some(mobile_token),
+        Some(det_post_body),
+    )
+    .await;
+    assert_eq!(st_mob_post, StatusCode::FORBIDDEN, "{mob_post_err}");
+    assert_eq!(mob_post_err["error"]["code"], "owner_required");
+    assert!(wt_detached.join("detached.txt").exists());
+
+    let wt_missing = root.join("wt-missing");
+    let (st_ms, ms) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": repo.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_ms, StatusCode::CREATED);
+    let ms_id = ms["sessionId"].as_str().expect("ms id");
+    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![ms_id, wt_missing.display().to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("set missing wt");
+    db.set_session_archived(ms_id, true).expect("archive ms");
+    let (st_get_miss, body_get_miss) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{ms_id}/worktree-removal"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get_miss, StatusCode::NOT_FOUND);
+    assert_eq!(body_get_miss["error"]["code"], "worktree_missing");
+
+    let wt_noid = root.join("wt-noid");
+    fs::create_dir_all(&wt_noid).expect("wt noid");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![ms_id, wt_noid.display().to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("set noid wt");
+    let (st_get_noid, body_get_noid) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{ms_id}/worktree-removal"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get_noid, StatusCode::CONFLICT);
+    assert_eq!(
+        body_get_noid["error"]["code"],
+        "worktree_identity_unavailable"
+    );
+
+    let locked_parent = root.join("restricted-parent");
+    let restricted_wt = locked_parent.join("wt");
+    fs::create_dir_all(&restricted_wt).expect("restricted wt");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![ms_id, restricted_wt.display().to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("set restricted wt");
+    fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let is_inaccessible = fs::symlink_metadata(&restricted_wt)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if is_inaccessible {
+        let (st_get_err, body_get_err) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{ms_id}/worktree-removal"),
+            None,
+        )
+        .await;
+        assert_eq!(st_get_err, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_get_err["error"]["code"], "worktree_inspection_failed");
+    }
+    fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
+    let af_sid = "af:run-123:lead";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, worktree_path, af_run, archived_at, created_at, updated_at) \
+             VALUES (?1, ?2, 'agent', '{\"kind\":\"user\"}', 'af run', 'af:run-123', '{}', 'claude', 'supervised', 'done', ?3, ?3, 'run-123', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            af_desk_db::rusqlite::params![af_sid, project_id, wt_noid.display().to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("insert af session");
+    let (st_af_get, body_af_get) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{af_sid}/worktree-removal"),
+        None,
+    )
+    .await;
+    assert_eq!(st_af_get, StatusCode::CONFLICT);
+    assert_eq!(body_af_get["error"]["code"], "af_worktree_forbidden");
+
+    srv.shutdown().await;
 }

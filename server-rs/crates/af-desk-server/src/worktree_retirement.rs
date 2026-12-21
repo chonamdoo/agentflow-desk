@@ -10,8 +10,8 @@ use std::process::{Output, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use af_desk_db::worktree_claims::WorktreeRetirementClaim;
-use af_desk_db::{DeskDb, SessionRecord};
+use af_desk_db::worktree_claims::{RetirementIntent, WorktreeOrigin, WorktreeRetirementClaim};
+use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_skill_bundle::fs_no_follow::rename_no_replace;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -73,30 +73,44 @@ impl Drop for CleanupClaim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeRemovalOutcome {
     pub status: &'static str,
+    pub reason: Option<&'static str>,
     pub message: Option<String>,
     pub preserved_at: Option<PathBuf>,
 }
 
 impl WorktreeRemovalOutcome {
     pub fn none() -> Self {
-        Self::new("none", None)
+        Self::new("none", None, None)
+    }
+
+    pub fn none_with_reason(reason: &'static str) -> Self {
+        Self::new("none", Some(reason), None)
     }
 
     pub fn kept(message: impl Into<String>) -> Self {
-        Self::new("kept_changes", Some(message.into()))
+        Self::new("kept_changes", None, Some(message.into()))
+    }
+
+    pub fn kept_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::new("kept_changes", Some(reason), Some(message.into()))
     }
 
     pub fn failed(message: impl Into<String>) -> Self {
-        Self::new("failed", Some(message.into()))
+        Self::new("failed", None, Some(message.into()))
     }
 
-    fn skipped(message: &str) -> Self {
-        Self::new("skipped_external", Some(message.to_string()))
+    pub fn failed_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::new("failed", Some(reason), Some(message.into()))
     }
 
-    fn new(status: &'static str, message: Option<String>) -> Self {
+    pub fn skipped_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::new("skipped_external", Some(reason), Some(message.into()))
+    }
+
+    fn new(status: &'static str, reason: Option<&'static str>, message: Option<String>) -> Self {
         Self {
             status,
+            reason,
             message,
             preserved_at: None,
         }
@@ -109,9 +123,50 @@ impl WorktreeRemovalOutcome {
     pub fn to_json(&self) -> Value {
         json!({
             "status": self.status,
+            "reason": self.reason,
             "message": self.message,
         })
     }
+
+    pub fn manual_error_spec(&self) -> (http::StatusCode, &'static str) {
+        use http::StatusCode;
+        match self.reason {
+            Some("missing") => (StatusCode::NOT_FOUND, "worktree_missing"),
+            Some("already_removed") => (StatusCode::CONFLICT, "worktree_removed"),
+            Some("session_unarchived") => (StatusCode::CONFLICT, "session_not_archived"),
+            Some("path_changed") => (StatusCode::CONFLICT, "worktree_binding_mismatch"),
+            Some("identity_unavailable") => (StatusCode::CONFLICT, "worktree_identity_unavailable"),
+            Some("identity_mismatch") => (StatusCode::CONFLICT, "worktree_identity_mismatch"),
+            Some("active_session") => (StatusCode::CONFLICT, "worktree_active_session"),
+            Some("open_terminal") => (StatusCode::CONFLICT, "worktree_open_terminal"),
+            Some("dirty_files") => (StatusCode::CONFLICT, "worktree_dirty_files"),
+            Some("ignored_files") => (StatusCode::CONFLICT, "worktree_ignored_files"),
+            Some("git_locked") => (StatusCode::CONFLICT, "worktree_git_locked"),
+            Some("cleanup_busy") => (StatusCode::CONFLICT, "worktree_retiring"),
+            Some("open_handles") => (StatusCode::CONFLICT, "worktree_open_handles"),
+            Some("unapproved_repository") => {
+                (StatusCode::CONFLICT, "worktree_unapproved_repository")
+            }
+            Some("unsafe_worktree") => (StatusCode::CONFLICT, "worktree_unsafe"),
+            Some("inspection_failed") => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "worktree_inspection_failed",
+            ),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, "worktree_removal_failed"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionCleanupIntent {
+    Archive,
+    Ttl {
+        cutoff: String,
+    },
+    Manual {
+        project_id: String,
+        expected_fingerprint: String,
+    },
 }
 
 pub struct WorktreeRetirement {
@@ -125,13 +180,89 @@ pub struct SessionWorktreeCleanup {
     pub realtime: Option<Arc<Batch4State>>,
     pub session_id: String,
     pub worktree_path: String,
-    pub stale_cutoff: Option<String>,
+    pub intent: SessionCleanupIntent,
     pub retirement: WorktreeRetirement,
 }
 
 pub struct SessionWorktreeCleanupResult {
     pub outcome: WorktreeRemovalOutcome,
     pub session: Option<SessionRecord>,
+}
+
+fn outcome_from_claim_error(err: DbError) -> WorktreeRemovalOutcome {
+    match err {
+        DbError::Conflict {
+            code: "external_origin",
+            message,
+        } => WorktreeRemovalOutcome::skipped_with_reason("external_origin", message),
+        DbError::Conflict {
+            code: "unknown_origin",
+            message,
+        } => WorktreeRemovalOutcome::skipped_with_reason("unknown_origin", message),
+        DbError::Conflict {
+            code: "af_worktree_forbidden",
+            message,
+        } => WorktreeRemovalOutcome::skipped_with_reason("unapproved_repository", message),
+        DbError::Conflict {
+            code: "worktree_removed",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("already_removed", message),
+        DbError::Conflict {
+            code: "session_not_archived",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("session_unarchived", message),
+        DbError::Conflict {
+            code: "worktree_binding_mismatch",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("path_changed", message),
+        DbError::Conflict {
+            code: "worktree_identity_unavailable",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("identity_unavailable", message),
+        DbError::Conflict {
+            code: "worktree_identity_mismatch",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("identity_mismatch", message),
+        DbError::Conflict {
+            code: "worktree_active_session",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("active_session", message),
+        DbError::Conflict {
+            code: "worktree_retiring",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("cleanup_busy", message),
+        DbError::Conflict {
+            code: "worktree_inspection_failed",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("inspection_failed", message),
+        DbError::NotFound {
+            code: "worktree_missing",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("missing", message),
+        DbError::NotFound {
+            code: "session_not_found",
+            message,
+        } => WorktreeRemovalOutcome::kept_with_reason("path_changed", message),
+        other => WorktreeRemovalOutcome::kept_with_reason(
+            "inspection_failed",
+            format!("Could not confirm that the worktree is unused, so it was kept: {other}"),
+        ),
+    }
+}
+
+fn origin_preserved_outcome(origin: WorktreeOrigin) -> WorktreeRemovalOutcome {
+    match origin {
+        WorktreeOrigin::External => WorktreeRemovalOutcome::skipped_with_reason(
+            "external_origin",
+            "This worktree was registered externally and was kept.",
+        ),
+        WorktreeOrigin::Unknown | WorktreeOrigin::DeskCreated => {
+            WorktreeRemovalOutcome::skipped_with_reason(
+                "unknown_origin",
+                "This worktree was kept because its origin is unknown.",
+            )
+        }
+    }
 }
 
 async fn wait_for_detached<T>(work: JoinHandle<T>) -> T {
@@ -163,10 +294,86 @@ impl SessionWorktreeCleanup {
     }
 
     async fn run(self) -> SessionWorktreeCleanupResult {
+        let is_manual = matches!(self.intent, SessionCleanupIntent::Manual { .. });
+        if !is_manual {
+            let sid_origin = self.session_id.clone();
+            match run_db(&self.db, move |db| {
+                let session = db.get_session(&sid_origin)?;
+                let origin = db.get_session_worktree_origin(&sid_origin)?;
+                Ok((session, origin))
+            })
+            .await
+            {
+                Ok((session, _)) if session.is_af_bound() => {
+                    return SessionWorktreeCleanupResult {
+                        outcome: WorktreeRemovalOutcome::skipped_with_reason(
+                            "unapproved_repository",
+                            "af-bound session worktrees are managed by af gc and were kept.",
+                        ),
+                        session: None,
+                    };
+                }
+                Ok((session, _)) if session.worktree_removed_at.is_some() => {
+                    return SessionWorktreeCleanupResult {
+                        outcome: WorktreeRemovalOutcome::none_with_reason("already_removed"),
+                        session: None,
+                    };
+                }
+                Ok((_, origin)) if origin != WorktreeOrigin::DeskCreated => {
+                    return SessionWorktreeCleanupResult {
+                        outcome: origin_preserved_outcome(origin),
+                        session: None,
+                    };
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return SessionWorktreeCleanupResult {
+                        outcome: outcome_from_claim_error(err),
+                        session: None,
+                    };
+                }
+            }
+        }
         let original = match &self.retirement.probe {
             WorktreeProbe::Present(original) => Arc::clone(original),
             WorktreeProbe::Missing => {
-                let outcome = self.retirement.run_to_end().await;
+                if is_manual {
+                    let (session_id, path, intent) = (
+                        self.session_id.clone(),
+                        self.worktree_path.clone(),
+                        self.intent.clone(),
+                    );
+                    let err = run_db(&self.db, move |db| {
+                        let db_intent = match &intent {
+                            SessionCleanupIntent::Archive => RetirementIntent::Archive,
+                            SessionCleanupIntent::Ttl { cutoff } => {
+                                RetirementIntent::Ttl { cutoff }
+                            }
+                            SessionCleanupIntent::Manual {
+                                project_id,
+                                expected_fingerprint,
+                            } => RetirementIntent::Manual {
+                                project_id,
+                                expected_fingerprint,
+                            },
+                        };
+                        db.claim_worktree_retirement_for(&session_id, &path, db_intent)
+                            .map(|_| ())
+                    })
+                    .await;
+                    let outcome = match err {
+                        Err(db_err) => outcome_from_claim_error(db_err),
+                        Ok(()) => WorktreeRemovalOutcome::kept_with_reason(
+                            "missing",
+                            "Registered worktree directory does not exist",
+                        ),
+                    };
+                    return SessionWorktreeCleanupResult {
+                        outcome,
+                        session: None,
+                    };
+                }
+                let _ = self.retirement.run_to_end().await;
                 let (session_id, path) = (self.session_id, self.worktree_path);
                 let session = run_db(&self.db, move |db| {
                     db.record_absent_worktree(&session_id, &path)
@@ -174,60 +381,93 @@ impl SessionWorktreeCleanup {
                 .await
                 .ok()
                 .flatten();
-                return SessionWorktreeCleanupResult { outcome, session };
-            }
-            WorktreeProbe::Inaccessible(_) => {
                 return SessionWorktreeCleanupResult {
-                    outcome: self.retirement.run_to_end().await,
+                    outcome: WorktreeRemovalOutcome::none_with_reason("missing"),
+                    session,
+                };
+            }
+            WorktreeProbe::Inaccessible(reason) => {
+                return SessionWorktreeCleanupResult {
+                    outcome: WorktreeRemovalOutcome::kept_with_reason(
+                        "inspection_failed",
+                        format!("Could not access the worktree, so it was kept: {reason}"),
+                    ),
                     session: None,
                 };
             }
         };
         let Some(_cleanup) = CleanupClaim::acquire(&original) else {
             return SessionWorktreeCleanupResult {
-                outcome: WorktreeRemovalOutcome::kept(
+                outcome: WorktreeRemovalOutcome::kept_with_reason(
+                    "cleanup_busy",
                     "Another cleanup of this worktree is already running",
                 ),
                 session: None,
             };
         };
-        if original.is_displaced() {
+        if original.is_displaced() && !is_manual {
             return self.keep_replaced(None).await;
         }
-        let (session_id, path, cutoff) = (
+        let (session_id, path, intent) = (
             self.session_id.clone(),
             self.worktree_path.clone(),
-            self.stale_cutoff.clone(),
+            self.intent.clone(),
         );
         let claim = match run_db(&self.db, move |db| {
-            db.claim_worktree_retirement(&session_id, &path, cutoff.as_deref())
+            let db_intent = match &intent {
+                SessionCleanupIntent::Archive => RetirementIntent::Archive,
+                SessionCleanupIntent::Ttl { cutoff } => RetirementIntent::Ttl { cutoff },
+                SessionCleanupIntent::Manual {
+                    project_id,
+                    expected_fingerprint,
+                } => RetirementIntent::Manual {
+                    project_id,
+                    expected_fingerprint,
+                },
+            };
+            db.claim_worktree_retirement_for(&session_id, &path, db_intent)
         })
         .await
         {
-            Ok(Some(claim)) => claim,
-            Ok(None) => {
+            Ok(claim) => claim,
+            Err(DbError::Conflict {
+                code: "worktree_identity_mismatch",
+                message,
+            }) => {
+                if !is_manual {
+                    let (sid_r, path_r) = (self.session_id.clone(), self.worktree_path.clone());
+                    let session = run_db(&self.db, move |db| {
+                        db.record_replaced_worktree(&sid_r, &path_r, None)
+                    })
+                    .await
+                    .ok();
+                    return SessionWorktreeCleanupResult {
+                        outcome: WorktreeRemovalOutcome::kept_with_reason(
+                            "identity_mismatch",
+                            message,
+                        ),
+                        session,
+                    };
+                }
                 return SessionWorktreeCleanupResult {
-                    outcome: WorktreeRemovalOutcome::kept(
-                        "Another session or running work still uses this worktree, so it was kept",
-                    ),
+                    outcome: WorktreeRemovalOutcome::kept_with_reason("identity_mismatch", message),
                     session: None,
                 };
             }
             Err(err) => {
                 return SessionWorktreeCleanupResult {
-                    outcome: WorktreeRemovalOutcome::kept(format!(
-                        "Could not confirm that the worktree is unused, so it was kept: {err}"
-                    )),
+                    outcome: outcome_from_claim_error(err),
                     session: None,
                 };
             }
         };
-        match (&claim.recorded_identity, original.fingerprint()) {
-            (Some(recorded), Some(current)) if *recorded == current => {}
-            (Some(_), Some(_)) => return self.keep_replaced(Some(claim)).await,
-            _ => {
+        match original.fingerprint() {
+            Some(current) if current == claim.verified_fingerprint => {}
+            Some(_) => return self.keep_replaced(Some(claim)).await,
+            None => {
                 return SessionWorktreeCleanupResult {
-                    outcome: WorktreeRemovalOutcome::kept(
+                    outcome: WorktreeRemovalOutcome::kept_with_reason(
+                        "identity_unavailable",
                         "Could not prove that this is the session's original worktree, so it was kept",
                     ),
                     session: None,
@@ -244,7 +484,8 @@ impl SessionWorktreeCleanup {
         });
         if has_live_terminal {
             return SessionWorktreeCleanupResult {
-                outcome: WorktreeRemovalOutcome::kept(
+                outcome: WorktreeRemovalOutcome::kept_with_reason(
+                    "open_terminal",
                     "A terminal is still open for this worktree, so it was kept",
                 ),
                 session: None,
@@ -254,7 +495,8 @@ impl SessionWorktreeCleanup {
             crate::workspace_isolation::try_acquire_workspace_write_lease(original.path())
         else {
             return SessionWorktreeCleanupResult {
-                outcome: WorktreeRemovalOutcome::kept(
+                outcome: WorktreeRemovalOutcome::kept_with_reason(
+                    "cleanup_busy",
                     "Another workspace operation is running on this worktree, so it was kept",
                 ),
                 session: None,
@@ -262,7 +504,7 @@ impl SessionWorktreeCleanup {
         };
         let _fence = self.retirement.fence();
         let outcome = self.retirement.run_to_end().await;
-        let session = record_cleanup(
+        match record_cleanup(
             &self.db,
             self.session_id,
             self.worktree_path,
@@ -270,8 +512,16 @@ impl SessionWorktreeCleanup {
             original,
             &outcome,
         )
-        .await;
-        SessionWorktreeCleanupResult { outcome, session }
+        .await
+        {
+            Ok(session) => SessionWorktreeCleanupResult { outcome, session },
+            Err(err) => SessionWorktreeCleanupResult {
+                outcome: WorktreeRemovalOutcome::failed(format!(
+                    "The worktree was removed, but recording completion failed: {err}"
+                )),
+                session: None,
+            },
+        }
     }
 
     async fn keep_replaced(
@@ -285,7 +535,8 @@ impl SessionWorktreeCleanup {
         .await
         .ok();
         SessionWorktreeCleanupResult {
-            outcome: WorktreeRemovalOutcome::kept(
+            outcome: WorktreeRemovalOutcome::kept_with_reason(
+                "identity_mismatch",
                 "The worktree path no longer holds the session's original worktree, so it was kept",
             ),
             session,
@@ -300,26 +551,25 @@ async fn record_cleanup(
     claim: Option<WorktreeRetirementClaim>,
     original: Arc<WorktreeIdentity>,
     outcome: &WorktreeRemovalOutcome,
-) -> Option<SessionRecord> {
+) -> Result<Option<SessionRecord>, DbError> {
     if outcome.preserved_at.is_some() || !original.is_displaced() {
-        return None;
+        return Ok(None);
     }
-    let removed = outcome.is_removed();
-    run_db(db, move |db| {
-        let peer_ids = claim.as_ref().map(|c| c.peer_ids.as_slice()).unwrap_or(&[]);
-        if removed && original.binding() == PathBinding::Missing {
-            return db.mark_worktree_removed_for_path(&session_id, &worktree_path, peer_ids);
-        }
-        if removed {
-            for peer_id in peer_ids {
-                db.mark_session_worktree_removed(peer_id)?;
-            }
-            return db.mark_session_worktree_removed(&session_id);
-        }
-        db.record_replaced_worktree(&session_id, &worktree_path, claim.as_ref())
-    })
-    .await
-    .ok()
+    if outcome.is_removed() && original.binding() == PathBinding::Missing {
+        let Some(claim) = claim else {
+            return Ok(None);
+        };
+        let updated = run_db(db, move |db| db.finish_worktree_retirement(&claim)).await?;
+        return Ok(Some(updated));
+    }
+    if !outcome.is_removed() && original.binding() == PathBinding::Replaced {
+        return run_db(db, move |db| {
+            db.record_replaced_worktree(&session_id, &worktree_path, claim.as_ref())
+        })
+        .await
+        .map(Some);
+    }
+    Ok(None)
 }
 
 impl WorktreeRetirement {
@@ -346,9 +596,10 @@ impl WorktreeRetirement {
                 return WorktreeRemovalOutcome::none();
             }
             WorktreeProbe::Inaccessible(reason) => {
-                return WorktreeRemovalOutcome::kept(format!(
-                    "Could not access the worktree, so it was kept: {reason}"
-                ));
+                return WorktreeRemovalOutcome::kept_with_reason(
+                    "inspection_failed",
+                    format!("Could not access the worktree, so it was kept: {reason}"),
+                );
             }
             WorktreeProbe::Present(identity) => identity,
         };
@@ -356,9 +607,10 @@ impl WorktreeRetirement {
             && let Some(manager) = &self.lsp_manager
             && let Err(err) = manager.begin_retire_worktree(Arc::clone(&identity)).await
         {
-            return WorktreeRemovalOutcome::kept(format!(
-                "Could not stop the worktree's language servers, so it was kept: {err}"
-            ));
+            return WorktreeRemovalOutcome::kept_with_reason(
+                "cleanup_busy",
+                format!("Could not stop the worktree's language servers, so it was kept: {err}"),
+            );
         }
         match verify_worktree_removal(self.approved_repo_root.as_deref(), &identity).await {
             Ok(verified) => verified.remove().await,
@@ -386,7 +638,8 @@ impl VerifiedWorktreeRemoval {
     async fn remove(self) -> WorktreeRemovalOutcome {
         if self.worktree.binding() != PathBinding::Same || self.admin.binding() != PathBinding::Same
         {
-            return WorktreeRemovalOutcome::kept(
+            return WorktreeRemovalOutcome::kept_with_reason(
+                "identity_mismatch",
                 "The worktree path no longer points to the verified worktree, so it was kept",
             );
         }
@@ -398,7 +651,10 @@ impl VerifiedWorktreeRemoval {
             self.admin.path().to_path_buf(),
         ];
         if let Err(reason) = ensure_no_external_open_handles(&roots, &allowed_fds).await {
-            return WorktreeRemovalOutcome::kept(format!("{reason}, so it was kept"));
+            return WorktreeRemovalOutcome::kept_with_reason(
+                "open_handles",
+                format!("{reason}, so it was kept"),
+            );
         }
         match self.move_into_private().await {
             Ok(moved) => moved.finish().await,
@@ -409,7 +665,8 @@ impl VerifiedWorktreeRemoval {
     async fn move_into_private(self) -> Result<MovedWorktree, WorktreeRemovalOutcome> {
         let source = self.worktree.path().to_path_buf();
         let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
-            return Err(WorktreeRemovalOutcome::kept(
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "inspection_failed",
                 "The worktree has no parent folder, so it was kept",
             ));
         };
@@ -418,9 +675,10 @@ impl VerifiedWorktreeRemoval {
             .mode(0o700)
             .create(&private_path)
             .map_err(|err| {
-                WorktreeRemovalOutcome::kept(format!(
-                    "Could not prepare a private folder, so the worktree was kept: {err}"
-                ))
+                WorktreeRemovalOutcome::kept_with_reason(
+                    "inspection_failed",
+                    format!("Could not prepare a private folder, so the worktree was kept: {err}"),
+                )
             })?;
         let private = match WorktreeIdentity::capture(&private_path) {
             WorktreeProbe::Present(private)
@@ -430,7 +688,8 @@ impl VerifiedWorktreeRemoval {
             }
             _ => {
                 let _ = fs::remove_dir(&private_path);
-                return Err(WorktreeRemovalOutcome::kept(
+                return Err(WorktreeRemovalOutcome::kept_with_reason(
+                    "inspection_failed",
                     "Could not confirm a private folder on the same filesystem, so the worktree was kept",
                 ));
             }
@@ -456,9 +715,10 @@ impl VerifiedWorktreeRemoval {
             None => Ok(moved),
             Some(reason) if !entry_may_exist(&moved.path) => {
                 let _ = moved.discard_private();
-                Err(WorktreeRemovalOutcome::kept(format!(
-                    "Git could not move the worktree aside, so it was kept: {reason}"
-                )))
+                Err(WorktreeRemovalOutcome::kept_with_reason(
+                    "git_locked",
+                    format!("Git could not move the worktree aside, so it was kept: {reason}"),
+                ))
             }
             Some(reason) => Err(moved
                 .restore(&format!(
@@ -1063,7 +1323,7 @@ impl MovedWorktree {
         let notices: Vec<String> = registration.into_iter().chain(folder).collect();
         let message = (!notices.is_empty())
             .then(|| format!("The worktree was removed, but {}", notices.join("; ")));
-        WorktreeRemovalOutcome::new("removed", message)
+        WorktreeRemovalOutcome::new("removed", None, message)
     }
 
     fn finish_quarantined_admin(&self, quarantined: QuarantinedAdmin) -> Result<(), String> {
@@ -2000,9 +2260,10 @@ fn checked_output(result: io::Result<Output>) -> Result<Vec<u8>, CheckFailure> {
 }
 
 fn kept_while_git_runs(worktree: &Path, err: &io::Error) -> WorktreeRemovalOutcome {
-    let mut outcome = WorktreeRemovalOutcome::kept(format!(
-        "Git may still be checking the worktree, so it was kept: {err}"
-    ));
+    let mut outcome = WorktreeRemovalOutcome::kept_with_reason(
+        "git_locked",
+        format!("Git may still be checking the worktree, so it was kept: {err}"),
+    );
     outcome.preserved_at = Some(worktree.to_path_buf());
     outcome
 }
@@ -2210,18 +2471,21 @@ async fn verify_worktree_removal(
     worktree: &Arc<WorktreeIdentity>,
 ) -> Result<VerifiedWorktreeRemoval, WorktreeRemovalOutcome> {
     let Some(repo_root) = approved_repo_root.filter(|p| p.is_dir()) else {
-        return Err(WorktreeRemovalOutcome::skipped(
+        return Err(WorktreeRemovalOutcome::skipped_with_reason(
+            "unapproved_repository",
             "Skipped teardown for worktree without an approved project repository",
         ));
     };
     let Ok(canon_repo) = fs::canonicalize(repo_root) else {
-        return Err(WorktreeRemovalOutcome::skipped(
+        return Err(WorktreeRemovalOutcome::skipped_with_reason(
+            "unapproved_repository",
             "Skipped teardown because repository or worktree path could not be resolved",
         ));
     };
     let canon_wt = worktree.path();
     if canon_wt == canon_repo {
-        return Err(WorktreeRemovalOutcome::skipped(
+        return Err(WorktreeRemovalOutcome::skipped_with_reason(
+            "unapproved_repository",
             "Skipped teardown because worktree path points to the main repository root",
         ));
     }
@@ -2230,7 +2494,8 @@ async fn verify_worktree_removal(
         .map(|meta| meta.file_type().is_file())
         .unwrap_or(false);
     if !is_linked_gitfile {
-        return Err(WorktreeRemovalOutcome::skipped(
+        return Err(WorktreeRemovalOutcome::skipped_with_reason(
+            "unapproved_repository",
             "Skipped teardown because target is not a linked git worktree",
         ));
     }
@@ -2249,7 +2514,8 @@ async fn verify_worktree_removal(
             .await
             .map_err(still_running)?,
     ) else {
-        return Err(WorktreeRemovalOutcome::skipped(
+        return Err(WorktreeRemovalOutcome::skipped_with_reason(
+            "unapproved_repository",
             "Skipped teardown because git common directory could not be verified",
         ));
     };
@@ -2257,27 +2523,32 @@ async fn verify_worktree_removal(
         || wt_toplevel != canon_wt
         || admin_path.parent() != Some(repo_common.join("worktrees").as_path())
     {
-        return Err(WorktreeRemovalOutcome::skipped(
+        return Err(WorktreeRemovalOutcome::skipped_with_reason(
+            "unapproved_repository",
             "Skipped teardown because worktree belongs to an unapproved external repository",
         ));
     }
     let WorktreeProbe::Present(admin) = WorktreeIdentity::capture(&admin_path) else {
-        return Err(WorktreeRemovalOutcome::kept(
+        return Err(WorktreeRemovalOutcome::kept_with_reason(
+            "inspection_failed",
             "Could not confirm the git worktree registration, so the worktree was kept",
         ));
     };
     if !admin_points_to_worktree(admin.path(), &git_entry) {
-        return Err(WorktreeRemovalOutcome::kept(
+        return Err(WorktreeRemovalOutcome::kept_with_reason(
+            "identity_mismatch",
             "The git registration points to another worktree, so the worktree was kept",
         ));
     }
     if entry_may_exist(&admin.path().join("locked")) {
-        return Err(WorktreeRemovalOutcome::kept(
+        return Err(WorktreeRemovalOutcome::kept_with_reason(
+            "git_locked",
             "The git worktree is locked, so it was kept",
         ));
     }
     if contains_other_worktree(&repo_common, admin.path(), canon_wt).unwrap_or(true) {
-        return Err(WorktreeRemovalOutcome::kept(
+        return Err(WorktreeRemovalOutcome::kept_with_reason(
+            "unsafe_worktree",
             "The worktree contains another worktree or that could not be ruled out, so it was kept",
         ));
     }
@@ -2291,9 +2562,50 @@ async fn verify_worktree_removal(
                     .any(|line| line.starts_with(b"160000 "))
             });
     if has_submodules {
-        return Err(WorktreeRemovalOutcome::kept(
+        return Err(WorktreeRemovalOutcome::kept_with_reason(
+            "unsafe_worktree",
             "The worktree contains submodules or its index could not be read, so it was kept",
         ));
+    }
+    if git_stdout(canon_wt, &["symbolic-ref", "-q", "HEAD"])
+        .await
+        .map_err(still_running)?
+        .is_none()
+    {
+        let Some(head_raw) = git_stdout(canon_wt, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await
+            .map_err(still_running)?
+        else {
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "unsafe_worktree",
+                "Could not verify the detached HEAD commit before removal, so the worktree was kept",
+            ));
+        };
+        let head_oid = String::from_utf8_lossy(&head_raw).trim().to_string();
+        if head_oid.is_empty() {
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "unsafe_worktree",
+                "Could not verify the detached HEAD commit before removal, so the worktree was kept",
+            ));
+        }
+        let Some(unpreserved) = git_stdout(
+            canon_wt,
+            &["rev-list", &head_oid, "--not", "--exclude=HEAD", "--all"],
+        )
+        .await
+        .map_err(still_running)?
+        else {
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "unsafe_worktree",
+                "Could not verify whether detached HEAD commits are preserved by a ref, so the worktree was kept",
+            ));
+        };
+        if !unpreserved.iter().all(u8::is_ascii_whitespace) {
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "unsafe_worktree",
+                "The worktree has detached HEAD commits not reachable from any ref, so it was kept",
+            ));
+        }
     }
     match git_stdout(
         canon_wt,
@@ -2313,23 +2625,27 @@ async fn verify_worktree_removal(
                 .split(|byte| *byte == b'\n')
                 .all(|line| line.is_empty() || line.starts_with(b"!! ")) =>
         {
-            return Err(WorktreeRemovalOutcome::kept(
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "ignored_files",
                 "The worktree holds files that git ignores, so it was kept",
             ));
         }
         Some(_) => {
-            return Err(WorktreeRemovalOutcome::kept(
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "dirty_files",
                 "The worktree has uncommitted or untracked changes, so it was kept",
             ));
         }
         None => {
-            return Err(WorktreeRemovalOutcome::kept(
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
+                "inspection_failed",
                 "Could not confirm clean git status before removal, so the worktree was kept",
             ));
         }
     }
     if worktree.binding() != PathBinding::Same || admin.binding() != PathBinding::Same {
-        return Err(WorktreeRemovalOutcome::kept(
+        return Err(WorktreeRemovalOutcome::kept_with_reason(
+            "identity_mismatch",
             "The worktree was replaced during verification, so it was kept",
         ));
     }
@@ -2411,15 +2727,36 @@ mod tests {
         fn session_cleanup(&self) -> (SessionWorktreeCleanup, Arc<DeskDb>, String) {
             let migrations = af_desk_db::test_support::migrations_dir();
             let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
-            let worktree_path = self.worktree.display().to_string();
+            let (project, _) = db
+                .create_project(&json!({
+                    "name": "wt-fixture",
+                    "path": self.repo.display().to_string()
+                }))
+                .expect("create project");
+            let identity = self.identity();
+            let worktree_path = identity.path().display().to_string();
+            let fingerprint = identity.fingerprint().expect("fingerprint");
+            let session_id = af_desk_db::write::new_uuid();
+            let proof = af_desk_db::worktree_claims::CreatedWorktree {
+                session_id: session_id.clone(),
+                project_id: project.id.clone(),
+                path: worktree_path.clone(),
+                fingerprint,
+            };
             let (session, _) = db
-                .create_session(
+                .create_derived_session_with_worktree(
                     &json!({
+                        "id": session_id,
+                        "projectId": project.id,
+                        "role": "agent",
                         "provider": "claude",
                         "cwd": worktree_path,
                         "worktreePath": worktree_path
                     }),
+                    None,
+                    None,
                     af_desk_db::UsageInitiatorKind::Unknown,
+                    &proof,
                 )
                 .expect("create session");
             db.set_session_archived(&session.id, true).expect("archive");
@@ -2433,7 +2770,7 @@ mod tests {
                 session_id: session_id.to_string(),
                 realtime: None,
                 worktree_path: self.worktree.display().to_string(),
-                stale_cutoff: None,
+                intent: SessionCleanupIntent::Archive,
                 retirement: WorktreeRetirement {
                     approved_repo_root: Some(self.repo.clone()),
                     probe: WorktreeIdentity::capture(&self.worktree),
@@ -2563,11 +2900,17 @@ mod tests {
             .expect("cleanup task");
 
         assert_eq!(result.outcome.status, "kept_changes");
+        assert_eq!(result.outcome.reason, Some("identity_mismatch"));
         assert!(fixture.worktree.join("README.md").exists());
         assert!(
             result
                 .session
-                .is_some_and(|session| session.worktree_removed_at.is_some())
+                .is_some_and(|session| session.worktree_removed_at.is_none())
+        );
+        assert_eq!(
+            db.get_session_worktree_retire_state(&session_id)
+                .expect("retire state"),
+            af_desk_db::worktree_claims::WorktreeRetireState::Replaced
         );
     }
 
@@ -2596,6 +2939,7 @@ mod tests {
         let (_, db, session_id) = fixture.session_cleanup();
         fs::rename(&fixture.worktree, fixture.root.join("moved")).expect("move original");
         let realtime = Arc::new(Batch4State::default());
+        sync_db_events_and_notify(&db, &realtime).await;
         let mut events = realtime.subscribe();
         let mut cleanup = fixture.cleanup_for(&db, &session_id);
         cleanup.realtime = Some(realtime);
@@ -2603,13 +2947,23 @@ mod tests {
         let result = cleanup.begin(None).await.expect("cleanup task");
 
         assert_eq!(result.outcome.status, "none");
-        assert!(result.session.is_some());
+        assert_eq!(result.outcome.reason, Some("missing"));
+        assert!(
+            result
+                .session
+                .is_some_and(|session| session.worktree_removed_at.is_none())
+        );
+        assert_eq!(
+            db.get_session_worktree_retire_state(&session_id)
+                .expect("retire state"),
+            af_desk_db::worktree_claims::WorktreeRetireState::Missing
+        );
         let mut seen = Vec::new();
         while let Ok(event) = events.try_recv() {
             seen.push(event.event_type.clone());
         }
         assert!(
-            seen.iter().any(|kind| kind == "session.updated"),
+            !seen.iter().any(|kind| kind == "session.updated"),
             "{seen:?}"
         );
     }
@@ -3402,7 +3756,8 @@ mod tests {
             original,
             &outcome,
         )
-        .await;
+        .await
+        .expect("record cleanup");
 
         assert!(session.is_none());
         let stored = db.get_session(&session_id).expect("session");
@@ -3431,8 +3786,13 @@ mod tests {
         assert!(!result.outcome.is_removed(), "{:?}", result.outcome);
         assert!(fixture.worktree.join("README.md").exists());
         let removed_at = |id: &str| db.get_session(id).expect("session").worktree_removed_at;
-        assert!(removed_at(&session_id).is_some());
+        assert!(removed_at(&session_id).is_none());
         assert!(removed_at(&newcomer.id).is_none());
+        assert_eq!(
+            db.get_session_worktree_retire_state(&session_id)
+                .expect("retire state"),
+            af_desk_db::worktree_claims::WorktreeRetireState::Replaced
+        );
     }
 
     #[tokio::test]
@@ -3659,6 +4019,119 @@ mod tests {
             .expect("cleanup after lease release");
         assert!(finished.outcome.is_removed(), "{:?}", finished.outcome);
         assert!(!fixture.worktree.exists());
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_manual_refuses_open_terminal_without_killing_it() {
+        let fixture = Fixture::new();
+        let (_, db, session_id) = fixture.session_cleanup();
+        let session = db.get_session(&session_id).expect("session");
+        let project_id = session.project_id.expect("project id");
+        let wt_path = session.worktree_path.expect("worktree path");
+        let fp = db
+            .get_session_worktree_identity(&session_id, &wt_path)
+            .expect("identity query")
+            .expect("registered identity");
+        let expected_fp = af_desk_db::worktree_claims::expected_worktree_fingerprint(
+            &session_id,
+            &project_id,
+            &wt_path,
+            &fp,
+        )
+        .expect("expected fp");
+        let realtime = Arc::new(Batch4State::default());
+        let (entry, _state) = terminal(Some(session_id.clone()));
+        assert!(
+            realtime
+                .pty_sessions
+                .insert_entry("pty-manual".to_string(), entry)
+                .is_ok()
+        );
+        let result = SessionWorktreeCleanup {
+            db: Arc::clone(&db),
+            realtime: Some(Arc::clone(&realtime)),
+            session_id: session_id.clone(),
+            worktree_path: wt_path,
+            intent: SessionCleanupIntent::Manual {
+                project_id,
+                expected_fingerprint: expected_fp,
+            },
+            retirement: WorktreeRetirement {
+                approved_repo_root: Some(fixture.repo.clone()),
+                probe: WorktreeIdentity::capture(&fixture.worktree),
+                lsp_manager: None,
+            },
+        }
+        .begin(None)
+        .await
+        .expect("manual cleanup task");
+        assert_eq!(result.outcome.reason, Some("open_terminal"));
+        assert_eq!(
+            result.outcome.manual_error_spec(),
+            (http::StatusCode::CONFLICT, "worktree_open_terminal")
+        );
+        assert!(fixture.worktree.join("README.md").exists());
+        assert!(realtime.pty_sessions.has_live_terminal(&session_id));
+        assert!(
+            db.get_session(&session_id)
+                .expect("session after refuse")
+                .worktree_removed_at
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn worktree_retirement_manual_error_spec_maps_rejection_codes() {
+        for (reason, expected_status, expected_code) in [
+            (
+                "open_handles",
+                http::StatusCode::CONFLICT,
+                "worktree_open_handles",
+            ),
+            (
+                "unapproved_repository",
+                http::StatusCode::CONFLICT,
+                "worktree_unapproved_repository",
+            ),
+            (
+                "unsafe_worktree",
+                http::StatusCode::CONFLICT,
+                "worktree_unsafe",
+            ),
+            (
+                "git_locked",
+                http::StatusCode::CONFLICT,
+                "worktree_git_locked",
+            ),
+            (
+                "dirty_files",
+                http::StatusCode::CONFLICT,
+                "worktree_dirty_files",
+            ),
+            (
+                "ignored_files",
+                http::StatusCode::CONFLICT,
+                "worktree_ignored_files",
+            ),
+            ("missing", http::StatusCode::NOT_FOUND, "worktree_missing"),
+            (
+                "already_removed",
+                http::StatusCode::CONFLICT,
+                "worktree_removed",
+            ),
+            (
+                "inspection_failed",
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                "worktree_inspection_failed",
+            ),
+        ] {
+            let outcome = WorktreeRemovalOutcome::kept_with_reason(reason, "blocked");
+            assert_eq!(
+                outcome.manual_error_spec(),
+                (expected_status, expected_code),
+                "reason={reason}"
+            );
+        }
     }
 
     #[test]
