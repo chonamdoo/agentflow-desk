@@ -15,7 +15,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -41,9 +40,24 @@ internal fun pairingCameraAccess(
 internal fun Context.canScanPairingQr(): Boolean =
     ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
+internal class PairingCameraHistory(context: Context) {
+    private val preferences = context.getSharedPreferences("pairing_camera", Context.MODE_PRIVATE)
+
+    val denied: Boolean
+        get() = preferences.getBoolean("not_granted", false)
+
+    fun observe(granted: Boolean, result: Boolean? = null) {
+        when {
+            granted || result == true -> if (denied) preferences.edit().remove("not_granted").apply()
+            result == false && !denied -> preferences.edit().putBoolean("not_granted", true).apply()
+        }
+    }
+}
+
 internal class PairingCamera(
     val access: PairingCameraAccess,
     val settingsUnavailable: Boolean,
+    val openSettings: () -> Unit,
     val check: () -> Unit,
 )
 
@@ -52,22 +66,22 @@ internal fun rememberPairingCamera(): PairingCamera {
     val context = LocalContext.current
     val activity = LocalActivity.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var denied by rememberSaveable { mutableStateOf(false) }
+    val history = remember(context) { PairingCameraHistory(context.applicationContext) }
     var settingsUnavailable by remember { mutableStateOf(false) }
-    fun access() = pairingCameraAccess(
-        context.canScanPairingQr(),
-        denied,
+    fun access(granted: Boolean) = pairingCameraAccess(
+        granted,
+        history.denied,
         activity?.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) == true,
     )
-    var current by remember(context) { mutableStateOf(access()) }
-    fun refresh() {
-        current = access()
-        if (current == PairingCameraAccess.SCAN) denied = false
+    var current by remember(context) { mutableStateOf(access(context.canScanPairingQr())) }
+    fun refresh(result: Boolean? = null) {
+        val granted = context.canScanPairingQr()
+        history.observe(granted, result)
+        current = access(granted)
         if (current != PairingCameraAccess.SETTINGS) settingsUnavailable = false
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        result[Manifest.permission.CAMERA]?.let { denied = !it }
-        refresh()
+        refresh(result[Manifest.permission.CAMERA])
     }
     DisposableEffect(lifecycle, context) {
         val observer = LifecycleEventObserver { _, event ->
@@ -76,23 +90,21 @@ internal fun rememberPairingCamera(): PairingCamera {
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    return PairingCamera(current, settingsUnavailable) {
+    fun openSettings() {
         refresh()
-        when (current) {
-            PairingCameraAccess.SCAN -> Unit
-            PairingCameraAccess.FIRST_REQUEST, PairingCameraAccess.RETRY ->
-                permission.launch(arrayOf(Manifest.permission.CAMERA))
-            PairingCameraAccess.SETTINGS -> {
-                val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
-                settingsUnavailable = try {
-                    context.startActivity(details)
-                    false
-                } catch (_: ActivityNotFoundException) {
-                    true
-                } catch (_: SecurityException) {
-                    true
-                }
-            }
+        if (current != PairingCameraAccess.SETTINGS) return
+        val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+        settingsUnavailable = try {
+            context.startActivity(details)
+            false
+        } catch (_: ActivityNotFoundException) {
+            true
+        } catch (_: SecurityException) {
+            true
         }
+    }
+    return PairingCamera(current, settingsUnavailable, ::openSettings) {
+        refresh()
+        if (current != PairingCameraAccess.SCAN) permission.launch(arrayOf(Manifest.permission.CAMERA))
     }
 }

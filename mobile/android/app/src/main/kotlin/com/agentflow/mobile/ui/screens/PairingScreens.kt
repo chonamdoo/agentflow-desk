@@ -298,6 +298,9 @@ internal fun PairingEntryScreen(
                     }
                 }
                 connectionInfo()
+                if (camera.access == PairingCameraAccess.SETTINGS) {
+                    item { SecondaryActionButton("카메라 권한 확인", camera.check, Modifier.fillMaxWidth()) }
+                }
                 if (camera.settingsUnavailable) {
                     item { NoticeBox("앱 설정을 열 수 없습니다", "기기 설정에서 카메라 권한을 확인하세요.", tone = NoticeTone.WARN) }
                 }
@@ -310,7 +313,7 @@ internal fun PairingEntryScreen(
                 PrimaryActionButton("주소로 연결", { manual = true }, Modifier.fillMaxWidth())
                 SecondaryActionButton(
                     if (camera.access == PairingCameraAccess.SETTINGS) "카메라 설정 열기" else "카메라 권한 확인",
-                    camera.check,
+                    if (camera.access == PairingCameraAccess.SETTINGS) camera.openSettings else camera.check,
                     Modifier.fillMaxWidth(),
                 )
             }
