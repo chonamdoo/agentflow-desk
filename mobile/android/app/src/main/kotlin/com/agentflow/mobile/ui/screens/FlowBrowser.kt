@@ -48,7 +48,7 @@ internal fun workflowRunProgressLabel(
     val activeDelegation = run.delegation?.takeIf { it.stepIndex == run.currentStepIndex }
     return when (run.status) {
         WorkflowRunStatus.CANCELLED -> "취소됨"
-        WorkflowRunStatus.FAILED -> if (run.delegation != null) "코딩 위임 실패" else run.status.labelKo
+        WorkflowRunStatus.FAILED -> if (activeDelegation != null) "코딩 위임 실패" else run.status.labelKo
         WorkflowRunStatus.NEEDS_YOU -> "확인 필요"
         WorkflowRunStatus.WAITING_HANDOFF -> "승인 대기"
         WorkflowRunStatus.RUNNING -> when {
@@ -58,8 +58,6 @@ internal fun workflowRunProgressLabel(
                 "PENDING" -> "코딩 위임 제출 준비"
                 "SUBMITTED", "RUNNING" -> "코딩 실행 중"
                 "NEEDS_YOU" -> "확인 필요"
-                "FAILED" -> "코딩 위임 실패"
-                "CANCELLED" -> "취소됨"
                 else -> "실행 중"
             }
         }
@@ -67,11 +65,12 @@ internal fun workflowRunProgressLabel(
             val verified = run.verifiedStepIndexes
             val delegation = run.delegation
             when {
-                delegation != null && (verified == null || delegation.stepIndex !in verified) ->
-                    "기록상 완료 · 코딩 검증 미확인"
-                !verified.isNullOrEmpty() && verified.all { it >= 0 && (run.stepCount <= 0 || it < run.stepCount) } ->
+                verified == null -> run.status.labelKo
+                verified.isEmpty() -> "기록상 완료 · 코딩 검증 미확인"
+                run.stepCount > 0 && verified.all { it in 0 until run.stepCount } &&
+                    (delegation == null || delegation.stepIndex in verified) ->
                     "코딩 검증 완료"
-                else -> run.status.labelKo
+                else -> "기록상 완료 · 코딩 검증 미확인"
             }
         }
         WorkflowRunStatus.PENDING -> run.status.labelKo

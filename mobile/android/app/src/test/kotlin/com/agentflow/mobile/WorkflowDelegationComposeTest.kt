@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
@@ -149,11 +150,7 @@ class WorkflowDelegationComposeTest {
                 stepCount = 2,
                 completedSteps = 2,
                 currentStepIndex = 2,
-                delegation = WorkflowDelegationProgress(
-                    stepIndex = 1,
-                    generation = 1,
-                    delegationStatus = "RUNNING",
-                ),
+                delegation = null,
                 verifiedStepIndexes = emptyList(),
             ),
         )
@@ -188,5 +185,98 @@ class WorkflowDelegationComposeTest {
         compose.onNodeWithText("코딩 봇 · 확인 필요").assertExists()
         compose.onNodeWithText("코딩 봇 · 코딩 검증 완료").assertExists()
         compose.onNodeWithText("코딩 봇 · 기록상 완료 · 코딩 검증 미확인").assertExists()
+    }
+
+    @Test
+    fun workflowRunCardDistinguishesWaitingHandoffDelegationProgressNeedsYouAndVerifiedStates() {
+        val runs = listOf(
+            WorkflowRunSummary(
+                workflowRunId = "wfr_wait",
+                workflowId = "wf_wait",
+                botId = "bot_1",
+                name = "승인 카드",
+                status = WorkflowRunStatus.WAITING_HANDOFF,
+                stepCount = 3,
+                completedSteps = 1,
+                currentStepIndex = 1,
+            ),
+            WorkflowRunSummary(
+                workflowRunId = "wfr_verify",
+                workflowId = "wf_verify",
+                botId = "bot_1",
+                name = "검증 카드",
+                status = WorkflowRunStatus.RUNNING,
+                stepCount = 3,
+                completedSteps = 1,
+                currentStepIndex = 1,
+                delegation = WorkflowDelegationProgress(
+                    stepIndex = 1,
+                    generation = 1,
+                    delegationStatus = "RUNNING",
+                    afRunId = "af_run_2",
+                    verificationPending = true,
+                ),
+                verifiedStepIndexes = listOf(0),
+            ),
+            WorkflowRunSummary(
+                workflowRunId = "wfr_needs",
+                workflowId = "wf_needs",
+                botId = "bot_1",
+                name = "확인 카드",
+                status = WorkflowRunStatus.NEEDS_YOU,
+                stepCount = 3,
+                completedSteps = 1,
+                currentStepIndex = 1,
+            ),
+            WorkflowRunSummary(
+                workflowRunId = "wfr_verified",
+                workflowId = "wf_verified",
+                botId = "bot_1",
+                name = "완료 카드",
+                status = WorkflowRunStatus.SUCCEEDED,
+                stepCount = 2,
+                completedSteps = 2,
+                currentStepIndex = 2,
+                verifiedStepIndexes = listOf(1),
+            ),
+            WorkflowRunSummary(
+                workflowRunId = "wfr_unverified",
+                workflowId = "wf_unverified",
+                botId = "bot_1",
+                name = "미확인 카드",
+                status = WorkflowRunStatus.SUCCEEDED,
+                stepCount = 2,
+                completedSteps = 2,
+                currentStepIndex = 2,
+                verifiedStepIndexes = emptyList(),
+            ),
+        )
+
+        compose.setContent {
+            AgentFlowTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column {
+                        runs.forEach { run ->
+                            WorkflowRunCard(
+                                run = run,
+                                canResolve = false,
+                                isBusy = false,
+                                scope = "mobile:owner",
+                                estopActive = false,
+                                onApprove = {},
+                                onReject = {},
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        compose.waitForIdle()
+        compose.onNodeWithText("승인 대기").assertExists()
+        compose.onNodeWithText("코딩 완료 검증 대기").assertExists()
+        compose.onNodeWithText("확인 필요").assertExists()
+        compose.onNodeWithText("코딩 검증 완료").assertExists()
+        compose.onNodeWithText("기록상 완료 · 코딩 검증 미확인").assertExists()
     }
 }

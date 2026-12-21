@@ -1615,9 +1615,9 @@ data class ResolveBrowserWallResponseDto(
 
 @Serializable
 data class WorkflowDelegationProgressDto(
-    val stepIndex: Int,
-    val generation: Int,
-    val delegationStatus: String,
+    val stepIndex: Int? = null,
+    val generation: Int? = null,
+    val delegationStatus: String? = null,
     val afRunId: String? = null,
     val verificationPending: Boolean = false,
     val reason: String? = null,

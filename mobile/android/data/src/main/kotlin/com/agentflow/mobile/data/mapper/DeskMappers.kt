@@ -359,15 +359,22 @@ object DeskMappers {
         currentStepIndex = dto.currentStepIndex,
         pendingHandoff = pendingHandoff,
         updatedAtEpochMs = normalizeEpochMs(dto.updatedAt),
-        delegation = dto.delegation?.let {
-            WorkflowDelegationProgress(
-                stepIndex = it.stepIndex,
-                generation = it.generation,
-                delegationStatus = it.delegationStatus,
-                afRunId = it.afRunId?.takeIf { id -> id.isNotBlank() },
-                verificationPending = it.verificationPending,
-                reason = it.reason?.takeIf { text -> text.isNotBlank() },
-            )
+        delegation = dto.delegation?.let { progress ->
+            val stepIndex = progress.stepIndex
+            val generation = progress.generation
+            val delegationStatus = progress.delegationStatus?.takeIf { text -> text.isNotBlank() }
+            if (stepIndex != null && generation != null && delegationStatus != null) {
+                WorkflowDelegationProgress(
+                    stepIndex = stepIndex,
+                    generation = generation,
+                    delegationStatus = delegationStatus,
+                    afRunId = progress.afRunId?.takeIf { id -> id.isNotBlank() },
+                    verificationPending = progress.verificationPending,
+                    reason = progress.reason?.takeIf { text -> text.isNotBlank() },
+                )
+            } else {
+                null
+            }
         },
         verifiedStepIndexes = dto.verifiedStepIndexes,
     )

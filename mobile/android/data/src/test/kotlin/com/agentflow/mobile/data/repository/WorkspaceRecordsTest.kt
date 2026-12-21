@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.CommandEvent
@@ -9,6 +10,8 @@ import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
@@ -139,6 +142,34 @@ class WorkspaceRecordsTest {
             assertEquals("af_run_7", runs[1].delegation?.afRunId)
             assertEquals(true, runs[1].delegation?.verificationPending)
             assertEquals(listOf(0), runs[1].verifiedStepIndexes)
+        }
+    }
+
+    @Test
+    fun agentFlowApiServiceSendsIncludeDelegationQueryOnWorkflowEndpoints() = runBlocking {
+        MockWebServer().use { server ->
+            val current = host.copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = current
+            val registry = ActiveHostRegistry().apply { update(current.baseUrl, null, current.id, current.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            server.enqueue(MockResponse().setBody("""{"workflows":[]}"""))
+            server.enqueue(MockResponse().setBody("""{"steps":[],"handoffs":[]}"""))
+            server.enqueue(MockResponse().setBody("""{"workflowRun":{"workflowRunId":"wfr_1","status":"RUNNING"}}"""))
+
+            assertTrue(api.getWorkflowRuns(botId = "bot_1", limit = 20).isSuccessful)
+            assertTrue(api.getWorkflowRunSteps("wfr_1").isSuccessful)
+            assertTrue(
+                api.completeWorkflowHandoff(
+                    "wfr_1",
+                    "ho_1",
+                    CompleteWorkflowHandoffRequestDto(output = buildJsonObject { put("approved", true) }),
+                ).isSuccessful,
+            )
+
+            assertEquals("/api/bots/workflows?botId=bot_1&limit=20&includeDelegation=1", server.takeRequest().path)
+            assertEquals("/api/bots/workflows/wfr_1/steps?includeDelegation=1", server.takeRequest().path)
+            assertEquals("/api/bots/workflows/wfr_1/handoffs/ho_1/complete?includeDelegation=1", server.takeRequest().path)
         }
     }
 }

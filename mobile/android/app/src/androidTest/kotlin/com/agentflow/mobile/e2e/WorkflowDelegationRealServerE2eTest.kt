@@ -21,10 +21,14 @@ class WorkflowDelegationRealServerE2eTest {
     val compose = createEmptyComposeRule()
 
     @Test
-    fun flowBrowserLoadsRealServerWorkflowRunsWithoutParseFailure() {
+    fun flowBrowserLoadsRealServerWorkflowRunsAndDisplaysExpectedDelegationLabel() {
         val args = InstrumentationRegistry.getArguments()
-        val uri = requireNotNull(args.getString("afdesk_pair_uri")?.takeIf { it.isNotBlank() })
-        val expectedLabel = args.getString("afdesk_expected_label")?.takeIf { it.isNotBlank() }
+        val uri = requireNotNull(args.getString("afdesk_pair_uri")?.takeIf { it.isNotBlank() }) {
+            "Missing required instrumentation argument: afdesk_pair_uri"
+        }
+        val expectedLabel = requireNotNull(args.getString("afdesk_expected_label")?.takeIf { it.isNotBlank() }) {
+            "Missing required instrumentation argument: afdesk_expected_label"
+        }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri), instrumentation.targetContext, MainActivity::class.java)
 
@@ -51,10 +55,10 @@ class WorkflowDelegationRealServerE2eTest {
             compose.waitUntil(20_000L) {
                 !exists(hasText("불러오는 중"))
             }
+            compose.onNode(hasText("서버 응답을 확인할 수 없습니다", substring = true)).assertDoesNotExist()
             compose.onNodeWithText("목록 조회 실패").assertDoesNotExist()
-            if (expectedLabel != null) {
-                compose.onNode(hasText(expectedLabel, substring = true)).assertExists()
-            }
+            compose.onNodeWithText("아직 실행 기록이 없습니다").assertDoesNotExist()
+            compose.onNode(hasText(expectedLabel, substring = true)).assertExists()
         }
     }
 

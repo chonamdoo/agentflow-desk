@@ -233,17 +233,20 @@ class WorkflowDelegationProgressTest {
         )
         val unverifiedDelegationSuccess = legacySuccess.copy(
             workflowRunId = "wfr_unverified",
-            delegation = WorkflowDelegationProgress(
-                stepIndex = 1,
-                generation = 1,
-                delegationStatus = "RUNNING",
-            ),
+            delegation = null,
             verifiedStepIndexes = emptyList(),
+        )
+        val invalidBoundsSuccess = legacySuccess.copy(
+            workflowRunId = "wfr_oob",
+            stepCount = 0,
+            delegation = null,
+            verifiedStepIndexes = listOf(0),
         )
 
         assertEquals("완료", workflowRunProgressLabel(legacySuccess))
         assertFalse(workflowRunProgressLabel(legacySuccess).contains("검증 완료"))
         assertEquals("기록상 완료 · 코딩 검증 미확인", workflowRunProgressLabel(unverifiedDelegationSuccess))
+        assertEquals("기록상 완료 · 코딩 검증 미확인", workflowRunProgressLabel(invalidBoundsSuccess))
     }
 
     @Test
@@ -303,5 +306,78 @@ class WorkflowDelegationProgressTest {
         )
 
         assertEquals("실행 중", workflowRunProgressLabel(staleStep))
+    }
+
+    @Test
+    fun failedStepChecksActiveStepAndRunningPreservesTopLevelPrecedence() {
+        val failedActive = WorkflowRunSummary(
+            workflowRunId = "wfr_fail_active",
+            workflowId = "wf_1",
+            botId = "bot_1",
+            status = WorkflowRunStatus.FAILED,
+            stepCount = 2,
+            completedSteps = 1,
+            currentStepIndex = 1,
+            delegation = WorkflowDelegationProgress(
+                stepIndex = 1,
+                generation = 1,
+                delegationStatus = "FAILED",
+            ),
+        )
+        val failedStale = failedActive.copy(
+            workflowRunId = "wfr_fail_stale",
+            delegation = WorkflowDelegationProgress(
+                stepIndex = 0,
+                generation = 1,
+                delegationStatus = "FAILED",
+            ),
+        )
+        val runningNestedTerminal = WorkflowRunSummary(
+            workflowRunId = "wfr_run_nested_fail",
+            workflowId = "wf_1",
+            botId = "bot_1",
+            status = WorkflowRunStatus.RUNNING,
+            stepCount = 2,
+            completedSteps = 0,
+            currentStepIndex = 0,
+            delegation = WorkflowDelegationProgress(
+                stepIndex = 0,
+                generation = 1,
+                delegationStatus = "FAILED",
+            ),
+        )
+
+        assertEquals("코딩 위임 실패", workflowRunProgressLabel(failedActive))
+        assertEquals("실패", workflowRunProgressLabel(failedStale))
+        assertEquals("실행 중", workflowRunProgressLabel(runningNestedTerminal))
+    }
+
+    @Test
+    fun malformedDelegationBlockDropsOnlyBlockWithoutBreakingList() {
+        val raw = """
+            {
+              "workflows": [
+                {
+                  "workflowRunId": "wfr_partial",
+                  "workflowId": "wf_1",
+                  "botId": "bot_1",
+                  "status": "RUNNING",
+                  "stepCount": 2,
+                  "completedSteps": 0,
+                  "currentStepIndex": 0,
+                  "delegation": {
+                    "verificationPending": true
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val envelope = json.decodeFromString<WorkflowRunsResponseDto>(raw)
+        val run = DeskMappers.mapWorkflowRun(envelope.workflows.single())
+
+        assertEquals(WorkflowRunStatus.RUNNING, run.status)
+        assertNull(run.delegation)
+        assertEquals("실행 중", workflowRunProgressLabel(run))
     }
 }
