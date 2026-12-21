@@ -104,6 +104,7 @@ define_capability_ids!(
     PersonalAssistAction => "personal_assist.action",
     PersonalAssistReplyStyle => "personal_assist.reply_style",
     ProvidersMultiAccountLogin => "providers.multi_account_login",
+    SkillsSync => "skills.sync",
 );
 
 impl CapabilityId {

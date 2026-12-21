@@ -6,6 +6,7 @@ import {
   defaultSettings,
   Snapshot,
 } from "../src";
+import { CapabilityId } from "../src/capabilities";
 
 const baseSnapshot = {
   seq: 0,
@@ -96,6 +97,36 @@ describe("capability contract", () => {
       state: "unavailable",
       reason: "not_built",
     });
+  });
+
+  it("decodes skills.sync as registered, available, disabled, missing or unknown schema", () => {
+    const closed = { state: "unavailable", reason: "not_built" };
+    expect(CapabilityId.parse("skills.sync")).toBe("skills.sync");
+    expect(CapabilityId.options.filter((id) => id === "skills.sync")).toHaveLength(1);
+
+    const wire = (items: Record<string, unknown>) =>
+      JSON.parse(JSON.stringify({ ...baseSnapshot, capabilities: { schema: 1, items } }));
+
+    const on = Snapshot.parse(wire({ "skills.sync": { state: "available" } }));
+    expect(capabilityState(on.capabilities, "skills.sync")).toEqual({ state: "available" });
+
+    const disabledItem = { state: "unavailable", reason: "disabled" };
+    const off = Snapshot.parse(wire({ "skills.sync": disabledItem }));
+    expect(off.capabilities).toEqual({ schema: 1, items: { "skills.sync": disabledItem } });
+    expect(capabilityState(off.capabilities, "skills.sync")).toEqual(disabledItem);
+
+    const odd = Snapshot.parse(wire({ "skills.sync": { state: "syncing" } }));
+    expect(capabilityState(odd.capabilities, "skills.sync")).toEqual(closed);
+
+    const missing = Capabilities.parse({ schema: 1, items: {} });
+    expect(capabilityState(missing, "skills.sync")).toEqual(closed);
+    expect(capabilityState(undefined, "skills.sync")).toEqual(closed);
+
+    const future = Capabilities.parse({
+      schema: 2,
+      items: { "skills.sync": { state: "available" } },
+    });
+    expect(capabilityState(future, "skills.sync")).toEqual(closed);
   });
 
   it("parses the rejection envelope and refuses reasons outside the closed set", () => {
