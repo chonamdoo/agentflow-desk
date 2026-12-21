@@ -12,10 +12,16 @@ import { AfIncidentTrackingPanel } from "@/components/af/af-incident-tracking-pa
 import { Button } from "@/components/ui/button";
 import { Chip, DsIcon } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useSnapshotData } from "@/lib/queries";
 import { PageHeader } from "./page-header";
 
 export function IncidentsPage() {
   const client = useClient();
+  const publishCapabilityAvailable = useSnapshotData(
+    (s) => isCapabilityAvailable(s.capabilities, "af.incident_publish"),
+    false,
+  );
   const [overview, setOverview] = useState<AfIncidentsOverviewResponse | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<"draft" | "tracking">("draft");
@@ -60,6 +66,7 @@ export function IncidentsPage() {
     ? [...overview.drafts, ...overview.privateDrafts]
     : [];
   const selectedDraft = allDrafts.find((d) => d.draft_id === selectedId) ?? null;
+  const publishSupported = publishCapabilityAvailable && overview?.publishSupported === true;
 
   async function forwardDiagnostic(diagnosticDraftId: string) {
     setForwardingId(diagnosticDraftId);
@@ -108,8 +115,8 @@ export function IncidentsPage() {
         </div>
       )}
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-auto lg:grid-cols-[320px_minmax(0,1fr)]">
-        <aside className="flex min-h-0 flex-col gap-4 border-b border-line p-4 pb-12 scroll-pb-12 scroll-thin lg:overflow-y-auto lg:border-r lg:border-b-0">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin lg:grid lg:grid-cols-[320px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden lg:scroll-pb-0">
+        <aside className="flex min-w-0 shrink-0 flex-col gap-4 border-b border-line p-4 pb-6 lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0 lg:pb-12 lg:scroll-pb-12 lg:scroll-thin">
           <section className="space-y-2">
             <h2 className="caps px-1 text-3xs font-bold text-fg4">
               공유 가능 초안 ({overview?.drafts.length ?? 0})
@@ -249,7 +256,7 @@ export function IncidentsPage() {
           </section>
         </aside>
 
-        <main className="flex min-h-0 min-w-0 flex-col gap-4 overflow-y-auto p-5 pb-14 scroll-pb-14 scroll-thin sm:p-6 sm:pb-14">
+        <main className="flex min-w-0 shrink-0 flex-col gap-4 p-5 pb-[calc(var(--s8u)+var(--s2u))] sm:p-6 sm:pb-[calc(var(--s8u)+var(--s2u))] lg:min-h-0 lg:overflow-y-auto lg:scroll-pb-[calc(var(--s8u)+var(--s2u))] lg:scroll-thin">
           {!selectedDraft ? (
             <div className="well border-dashed p-8 text-center text-sm text-fg3">
               {loading ? "장애 초안을 불러오는 중…" : "왼쪽 목록에서 초안을 선택하세요."}
@@ -290,7 +297,7 @@ export function IncidentsPage() {
                   key={selectedDraft.draft_id}
                   draft={selectedDraft}
                   allShareableDrafts={overview.drafts}
-                  publishSupported={overview.publishSupported}
+                  publishSupported={publishSupported}
                   publishConfig={overview.publishConfig}
                   dispatchRecords={overview.dispatchLedger.records}
                   approval={overview.approvals[selectedDraft.draft_id] ?? null}
