@@ -324,7 +324,7 @@ impl ThreadPane {
             scope,
         )?;
         self.close_model_picker(cx);
-        self.composer_tools_open = false;
+        self.close_composer_tools();
         let token = session.token.clone();
         self.dictation = Some(session);
         cx.spawn(async move |this, cx| {

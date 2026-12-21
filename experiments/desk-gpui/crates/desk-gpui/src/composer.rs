@@ -2138,7 +2138,7 @@ impl ComposerLayout {
                             .filter(|_| display.stale || !self.percent),
                     ),
             )
-            .when(!self.full, |d| d.child("컨텍스트"))
+            .child("컨텍스트")
             .when(self.percent, |d| {
                 d.child(percent.map_or_else(|| "—".to_owned(), |p| format!("{p:.0}%")))
             })
@@ -2153,6 +2153,12 @@ pub(crate) fn context_toggle_hit(
 }
 
 pub(crate) type ContextToggleBounds = std::sync::Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>;
+
+pub(crate) fn clear_context_toggle_bounds(bounds: &ContextToggleBounds) {
+    if let Ok(mut guard) = bounds.lock() {
+        *guard = None;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionContextDisplayModel {

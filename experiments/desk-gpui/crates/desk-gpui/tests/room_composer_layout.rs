@@ -178,7 +178,7 @@ fn measure_room_tools(
     window: &mut Window,
     cx: &mut App,
     failures: &mut Vec<String>,
-) {
+) -> Option<Bounds<Pixels>> {
     let (width, height) = size;
     let paint = |window: &mut Window, cx: &mut App| {
         probe.lock().expect("probe").clear();
@@ -194,13 +194,15 @@ fn measure_room_tools(
             cx,
         );
     };
+    if let Ok(mut slot) = pane.read(cx).context_toggle_bounds.lock() {
+        *slot = None;
+    }
     for _ in 0..2 {
         paint(window, cx);
     }
     let map = probe.lock().expect("collapsed").clone();
     let card = map["bots-room-composer-card"];
-    let layout = crate::composer::ComposerLayout::for_width(px_f(card.size.width));
-    let folded = !layout.inline_tools || running;
+    let has_usage = pane.read(cx).usage_display().is_some();
     let tag = format!("room_toolbar@{width}/{running}");
     let attach = map["bots-room-attach-btn"];
     let model = map["bots-room-model-picker"];
@@ -213,15 +215,42 @@ fn measure_room_tools(
     }
     if attach.right() > model.left()
         || model.right() > send.left()
-        || folded == map.contains_key("bots-room-reply-picker")
+        || map.contains_key("bots-room-reply-picker")
     {
         failures.push(format!("{tag}: wrong compact actions"));
     }
-    if folded {
-        pane.update(cx, |pane, cx| pane.activate_composer_tools(true, cx));
-        paint(window, cx);
-        pane.update(cx, |pane, cx| pane.activate_composer_tools(true, cx));
+    if has_usage
+        && pane
+            .read(cx)
+            .context_toggle_bounds
+            .lock()
+            .expect("collapsed context bounds")
+            .is_some()
+    {
+        failures.push(format!(
+            "{tag}: context control must stay folded while tray is closed"
+        ));
     }
+    pane.update(cx, |pane, cx| pane.activate_composer_tools(true, cx));
+    paint(window, cx);
+    let open_context_bounds = *pane
+        .read(cx)
+        .context_toggle_bounds
+        .lock()
+        .expect("open context bounds");
+    pane.update(cx, |pane, cx| pane.activate_composer_tools(true, cx));
+    if pane
+        .read(cx)
+        .context_toggle_bounds
+        .lock()
+        .expect("closed context bounds")
+        .is_some()
+    {
+        failures.push(format!(
+            "{tag}: context control bounds must clear immediately after closing tray"
+        ));
+    }
+    open_context_bounds
 }
 
 fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
@@ -363,7 +392,7 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 bots_pane.update(cx, |pane, cx| {
                     pane.set_room_reply_target("room-ux-p2", target.clone(), cx);
                 });
-                measure_room_tools(
+                let open_context_bounds = measure_room_tools(
                     &bots_pane,
                     &probe,
                     (width, pane_h),
@@ -429,19 +458,16 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 check_inside(&tag, "attach_btn", attach, card, failures);
                 check_inside(&tag, "reply_picker", reply, card, failures);
                 check_inside(&tag, "model_picker", model, card, failures);
-                let usage = bots_pane
-                    .read(cx)
-                    .context_toggle_bounds
-                    .lock()
-                    .expect("context bounds")
-                    .expect("room usage retained after stale bot response");
+                if bots_pane.read(cx).usage_display().is_none() {
+                    failures.push(format!(
+                        "{tag}: room usage lost after stale bot response"
+                    ));
+                }
+                let usage =
+                    open_context_bounds.expect("room usage retained after stale bot response");
                 check_inside(&tag, "context", usage, card, failures);
-                if px_f(card.size.width) < crate::theme::composer_layout::FULL {
-                    if usage.bottom() > model.top() || rects_overlap(usage, reply) {
-                        failures.push(format!("{tag}: usage overlaps tray controls or toolbar"));
-                    }
-                } else if usage.left() < model.right() || usage.right() > send.left() {
-                    failures.push(format!("{tag}: expected model, context and send in order"));
+                if usage.bottom() > model.top() || rects_overlap(usage, reply) {
+                    failures.push(format!("{tag}: usage overlaps tray controls or toolbar"));
                 }
                 check_inside(&tag, "send_btn", send, card, failures);
                 check_inside(&tag, "workspace_footer", footer, pane_bounds, failures);
@@ -929,7 +955,7 @@ fn measure_running_room_composer_stop_and_send_matrix(
                     }
                     cx.notify();
                 });
-                measure_room_tools(
+                let open_context_bounds = measure_room_tools(
                     &bots_pane,
                     &probe,
                     (width, pane_h),
@@ -940,6 +966,11 @@ fn measure_running_room_composer_stop_and_send_matrix(
                 );
                 let map = probe.lock().expect("read probe").clone();
                 let tag = format!("room_running/{theme:?}/{draft_tag}@{width:.0}");
+                if open_context_bounds.is_some() {
+                    failures.push(format!(
+                        "{tag}: unexpected context bounds without room usage"
+                    ));
+                }
 
                 let card = map
                     .get("bots-room-composer-card")
@@ -1258,6 +1289,416 @@ fn verify_reply_composer_alignment_and_draft(
     }
 }
 
+fn verify_folded_context_controls_wide_and_narrow(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    use crate::thread_pane::PickerScope;
+
+    let usage_cases: [(&str, desk_protocol::SessionContextUsageSummary, bool); 4] = [
+        (
+            "unknown",
+            desk_protocol::SessionContextUsageSummary {
+                usage_status: "unknown".to_string(),
+                used_tokens: None,
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "zero",
+            desk_protocol::SessionContextUsageSummary {
+                usage_status: "observed".to_string(),
+                used_tokens: Some(0),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "measured",
+            desk_protocol::SessionContextUsageSummary {
+                usage_status: "observed".to_string(),
+                used_tokens: Some(12_000),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "stale",
+            desk_protocol::SessionContextUsageSummary {
+                usage_status: "observed".to_string(),
+                used_tokens: Some(12_000),
+                ..Default::default()
+            },
+            true,
+        ),
+    ];
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        for (width, height) in [(1440.0_f32, 900.0_f32), (400.0_f32, 840.0_f32)] {
+            let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+            let pane = cx.new(|cx| {
+                let mut tp =
+                    ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+                tp.theme_mode = theme;
+                tp.begin_session_load("sess-folded-context");
+                tp.set_items("sess-folded-context".into(), Vec::new());
+                tp.displayed_session_id = Some("sess-folded-context".into());
+                tp.session_status = "idle".into();
+                tp.set_model_picker_state(
+                    PickerScope::Session("sess-folded-context".to_string()),
+                    Some(sample_picker_providers()),
+                    None,
+                    false,
+                    cx,
+                );
+                tp.layout_probe = Some(Arc::clone(&probe));
+                tp
+            });
+            let paint_thread = |window: &mut Window, cx: &mut App| {
+                probe.lock().expect("clear thread probe").clear();
+                prepaint_sized(
+                    pane.clone().into_any_element(),
+                    width,
+                    height,
+                    window,
+                    cx,
+                );
+                probe.lock().expect("read thread probe").clone()
+            };
+
+            let _ = paint_thread(window, cx);
+            let base_map = paint_thread(window, cx);
+            let base_card = base_map
+                .get("thread-composer-card")
+                .copied()
+                .unwrap_or_default();
+            let base_actions = base_map
+                .get("thread-composer-actions")
+                .copied()
+                .unwrap_or_default();
+            let base_tag = format!("thread_folded_context/{theme:?}/none@{width:.0}");
+            check_inside(&base_tag, "actions", base_actions, base_card, failures);
+
+            pane.update(cx, |tp, cx| tp.activate_composer_tools(true, cx));
+            let empty_toggle_map = paint_thread(window, cx);
+            let empty_toggle_card = empty_toggle_map
+                .get("thread-composer-card")
+                .copied()
+                .unwrap_or_default();
+            if (px_f(empty_toggle_card.size.height) - px_f(base_card.size.height)).abs() > EPS {
+                failures.push(format!(
+                    "{base_tag}: empty context must not add a tray row (base={:.1}, toggled={:.1})",
+                    px_f(base_card.size.height),
+                    px_f(empty_toggle_card.size.height),
+                ));
+            }
+            pane.update(cx, |tp, cx| tp.activate_composer_tools(true, cx));
+
+            for (case_name, summary, stale) in &usage_cases {
+                let tag = format!("thread_folded_context/{theme:?}/{case_name}@{width:.0}");
+                pane.update(cx, |tp, cx| {
+                    tp.new_task_draft = false;
+                    tp.set_session_context_usage(
+                        summary.used_tokens.and_then(|v| u64::try_from(v).ok()),
+                        Some(summary.clone()),
+                        *stale,
+                        cx,
+                    );
+                });
+                let _ = paint_thread(window, cx);
+                let closed_map = paint_thread(window, cx);
+                let closed_card = closed_map
+                    .get("thread-composer-card")
+                    .copied()
+                    .unwrap_or_default();
+                let closed_hints = closed_map
+                    .get("thread-composer-hints")
+                    .copied()
+                    .unwrap_or_default();
+                let closed_actions = closed_map
+                    .get("thread-composer-actions")
+                    .copied()
+                    .unwrap_or_default();
+                let closed_send = closed_map
+                    .get("thread-send-btn")
+                    .copied()
+                    .unwrap_or_default();
+                check_inside(&tag, "hints", closed_hints, closed_card, failures);
+                check_inside(&tag, "actions", closed_actions, closed_card, failures);
+                check_inside(&tag, "send", closed_send, closed_card, failures);
+                if rects_overlap(closed_hints, closed_actions) {
+                    failures.push(format!("{tag}: hints overlap actions"));
+                }
+                if (px_f(closed_actions.size.width) - px_f(base_actions.size.width)).abs() > EPS {
+                    failures.push(format!(
+                        "{tag}: main action row width changed with context present (base={:.1}, got={:.1})",
+                        px_f(base_actions.size.width),
+                        px_f(closed_actions.size.width),
+                    ));
+                }
+                if (px_f(closed_card.size.height) - px_f(base_card.size.height)).abs() > EPS {
+                    failures.push(format!(
+                        "{tag}: collapsed card height changed with folded context (base={:.1}, got={:.1})",
+                        px_f(base_card.size.height),
+                        px_f(closed_card.size.height),
+                    ));
+                }
+
+                pane.update(cx, |tp, cx| tp.activate_composer_tools(true, cx));
+                let open_map = paint_thread(window, cx);
+                let open_card = open_map
+                    .get("thread-composer-card")
+                    .copied()
+                    .unwrap_or_default();
+                let open_actions = open_map
+                    .get("thread-composer-actions")
+                    .copied()
+                    .unwrap_or_default();
+                if px_f(open_card.size.height) <= px_f(closed_card.size.height) + EPS {
+                    failures.push(format!(
+                        "{tag}: folded tools tray did not open (closed={:.1}, open={:.1})",
+                        px_f(closed_card.size.height),
+                        px_f(open_card.size.height),
+                    ));
+                }
+                if (px_f(open_actions.size.width) - px_f(base_actions.size.width)).abs() > EPS {
+                    failures.push(format!(
+                        "{tag}: open tray changed main action row width (base={:.1}, got={:.1})",
+                        px_f(base_actions.size.width),
+                        px_f(open_actions.size.width),
+                    ));
+                }
+
+                pane.update(cx, |tp, cx| tp.activate_composer_tools(true, cx));
+                let reopened_closed_map = paint_thread(window, cx);
+                let reopened_closed_card = reopened_closed_map
+                    .get("thread-composer-card")
+                    .copied()
+                    .unwrap_or_default();
+                if (px_f(reopened_closed_card.size.height) - px_f(closed_card.size.height)).abs()
+                    > EPS
+                {
+                    failures.push(format!(
+                        "{tag}: closing tools tray did not restore card height (closed={:.1}, after={:.1})",
+                        px_f(closed_card.size.height),
+                        px_f(reopened_closed_card.size.height),
+                    ));
+                }
+            }
+
+            let home_tag = format!("thread_folded_context/{theme:?}/home_draft@{width:.0}");
+            pane.update(cx, |tp, cx| {
+                tp.new_task_draft = true;
+                cx.notify();
+            });
+            let _ = paint_thread(window, cx);
+            let home_map = paint_thread(window, cx);
+            let home_card = home_map
+                .get("thread-composer-card")
+                .copied()
+                .unwrap_or_default();
+            let home_actions = home_map
+                .get("thread-composer-actions")
+                .copied()
+                .unwrap_or_default();
+            if (px_f(home_actions.size.width) - px_f(base_actions.size.width)).abs() > EPS {
+                failures.push(format!(
+                    "{home_tag}: home draft main action row width changed (base={:.1}, got={:.1})",
+                    px_f(base_actions.size.width),
+                    px_f(home_actions.size.width),
+                ));
+            }
+            pane.update(cx, |tp, cx| tp.activate_composer_tools(true, cx));
+            let home_toggled_map = paint_thread(window, cx);
+            let home_toggled_card = home_toggled_map
+                .get("thread-composer-card")
+                .copied()
+                .unwrap_or_default();
+            if (px_f(home_toggled_card.size.height) - px_f(home_card.size.height)).abs() > EPS {
+                failures.push(format!(
+                    "{home_tag}: home draft must not open an empty context tray (base={:.1}, toggled={:.1})",
+                    px_f(home_card.size.height),
+                    px_f(home_toggled_card.size.height),
+                ));
+            }
+            pane.update(cx, |tp, cx| tp.activate_composer_tools(true, cx));
+        }
+
+        for (width, height) in [(1440.0_f32, 820.0_f32), (400.0_f32, 820.0_f32)] {
+            let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+            let bots_pane = cx.new(|cx| {
+                let mut pane = BotsPane::new(cx, noop_callbacks());
+                pane.set_theme(theme, cx);
+                pane.layout_probe = Some(Arc::clone(&probe));
+                let bot = BotListItemView {
+                    bot_id: "bot-folded-ctx".to_string(),
+                    slug: "bot-folded-ctx".to_string(),
+                    execution_mode: None,
+                    name: "컨텍스트 접힘 검증 봇".to_string(),
+                    role: "검증".to_string(),
+                    origin_template_id: None,
+                    conversation_id: None,
+                    avatar_seed: None,
+                    exec_host_id: None,
+                    state: "active".to_string(),
+                    autonomy_level: 1,
+                    approval_mode: None,
+                    write_mode: Some("workspace_write".to_string()),
+                    effective_write_scope: None,
+                    exec_tier: 1,
+                    policy_epoch: 1,
+                    soul_sha256: None,
+                    instructions_md: None,
+                    is_primary: true,
+                };
+                pane.set_bots(vec![bot], Some("bot-folded-ctx".to_string()), cx);
+                pane.set_picker_providers(sample_picker_providers(), cx);
+                pane
+            });
+            let paint_bot = |window: &mut Window, cx: &mut App| {
+                probe.lock().expect("clear bot probe").clear();
+                prepaint_sized(
+                    div()
+                        .w(px(width))
+                        .h(px(height))
+                        .child(bots_pane.clone())
+                        .into_any_element(),
+                    width,
+                    height,
+                    window,
+                    cx,
+                );
+                probe.lock().expect("read bot probe").clone()
+            };
+
+            let _ = paint_bot(window, cx);
+            let base_map = paint_bot(window, cx);
+            let base_actions = base_map
+                .get("bots-composer-actions")
+                .copied()
+                .unwrap_or_default();
+
+            bots_pane.update(cx, |pane, cx| {
+                pane.apply_usage_result_for_conversation(
+                    "bot:bot-folded-ctx",
+                    None,
+                    Some(desk_protocol::UsageSessionSummary {
+                        session_id: "bot:bot-folded-ctx".to_string(),
+                        context_usage: Some(desk_protocol::SessionContextUsageSummary {
+                            usage_status: "observed".to_string(),
+                            used_tokens: Some(8_400),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            });
+
+            if let Ok(mut slot) = bots_pane.read(cx).context_toggle_bounds.lock() {
+                *slot = None;
+            }
+            let _ = paint_bot(window, cx);
+            let closed_map = paint_bot(window, cx);
+            let tag = format!("bot_folded_context/{theme:?}@{width:.0}");
+            let closed_card = closed_map
+                .get("bots-composer-card")
+                .copied()
+                .unwrap_or_default();
+            let closed_hints = closed_map
+                .get("bots-composer-hints")
+                .copied()
+                .unwrap_or_default();
+            let closed_actions = closed_map
+                .get("bots-composer-actions")
+                .copied()
+                .unwrap_or_default();
+            check_inside(&tag, "hints", closed_hints, closed_card, failures);
+            check_inside(&tag, "actions", closed_actions, closed_card, failures);
+            if rects_overlap(closed_hints, closed_actions) {
+                failures.push(format!("{tag}: hints overlap actions"));
+            }
+            if bots_pane
+                .read(cx)
+                .context_toggle_bounds
+                .lock()
+                .expect("closed bot context bounds")
+                .is_some()
+            {
+                failures.push(format!(
+                    "{tag}: context control must stay folded while tray is closed"
+                ));
+            }
+            if (px_f(closed_actions.size.width) - px_f(base_actions.size.width)).abs() > EPS {
+                failures.push(format!(
+                    "{tag}: main action row width changed with context present (base={:.1}, got={:.1})",
+                    px_f(base_actions.size.width),
+                    px_f(closed_actions.size.width),
+                ));
+            }
+
+            bots_pane.update(cx, |pane, cx| pane.activate_composer_tools(true, cx));
+            let open_map = paint_bot(window, cx);
+            let open_card = open_map
+                .get("bots-composer-card")
+                .copied()
+                .unwrap_or_default();
+            let open_actions = open_map
+                .get("bots-composer-actions")
+                .copied()
+                .unwrap_or_default();
+            match bots_pane
+                .read(cx)
+                .context_toggle_bounds
+                .lock()
+                .expect("open bot context bounds")
+                .as_ref()
+                .copied()
+            {
+                Some(usage) => {
+                    check_inside(&tag, "context", usage, open_card, failures);
+                    if px_f(usage.bottom()) > px_f(open_actions.top()) + EPS {
+                        failures.push(format!(
+                            "{tag}: folded context control must stay above main action row"
+                        ));
+                    }
+                }
+                None => {
+                    failures.push(format!(
+                        "{tag}: context control missing when folded tools tray is open"
+                    ));
+                }
+            }
+            if (px_f(open_actions.size.width) - px_f(base_actions.size.width)).abs() > EPS {
+                failures.push(format!(
+                    "{tag}: open tray changed main action row width (base={:.1}, got={:.1})",
+                    px_f(base_actions.size.width),
+                    px_f(open_actions.size.width),
+                ));
+            }
+
+            bots_pane.update(cx, |pane, cx| pane.activate_composer_tools(true, cx));
+            if let Ok(mut slot) = bots_pane.read(cx).context_toggle_bounds.lock() {
+                *slot = None;
+            }
+            let _ = paint_bot(window, cx);
+            if bots_pane
+                .read(cx)
+                .context_toggle_bounds
+                .lock()
+                .expect("reclosed bot context bounds")
+                .is_some()
+            {
+                failures.push(format!(
+                    "{tag}: context control remained painted after closing tools tray"
+                ));
+            }
+        }
+    }
+}
+
 struct RoomComposerAuditRoot;
 
 impl Render for RoomComposerAuditRoot {
@@ -1272,6 +1713,7 @@ impl Render for RoomComposerAuditRoot {
                     measure_running_room_composer_stop_and_send_matrix(window, cx, &mut failures);
                     measure_room_reply_picker_popover_overflow(window, cx, &mut failures);
                     verify_reply_composer_alignment_and_draft(window, cx, &mut failures);
+                    verify_folded_context_controls_wide_and_narrow(window, cx, &mut failures);
                 }));
                 if outcome.is_err() {
                     eprintln!("FAIL: panic during room_composer_layout measurement");
