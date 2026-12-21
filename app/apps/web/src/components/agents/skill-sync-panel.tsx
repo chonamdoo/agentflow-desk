@@ -3,6 +3,8 @@ import { RefreshCw } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/design-system";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useSnapshotData } from "@/lib/queries";
 import {
   fetchSkillsSyncProposals,
   fetchSkillsSyncStatus,
@@ -134,7 +136,17 @@ function renderProposalsSection(proposalsState: SyncResourceState<SkillsSyncProp
   }
 }
 
-export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void }) {
+interface SkillSyncPanelProps {
+  readonly onSynced?: () => void;
+}
+
+export function SkillSyncPanel({ onSynced }: SkillSyncPanelProps) {
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  if (!isCapabilityAvailable(capabilities, "skills.sync")) return null;
+  return <SkillSyncPanelContent onSynced={onSynced} />;
+}
+
+function SkillSyncPanelContent({ onSynced }: SkillSyncPanelProps) {
   const [running, setRunning] = useState(false);
   const [runFeedback, setRunFeedback] = useState<{
     readonly tone: "ok" | "error";
@@ -149,6 +161,7 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
     queryKey: ["skills-sync-status"],
     queryFn: ({ signal }) => fetchSkillsSyncStatus(signal),
     retry: false,
+    gcTime: 0,
     refetchOnWindowFocus: true,
   });
 
@@ -156,6 +169,7 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
     queryKey: ["skills-sync-proposals"],
     queryFn: ({ signal }) => fetchSkillsSyncProposals(signal),
     retry: false,
+    gcTime: 0,
     refetchOnWindowFocus: true,
   });
 

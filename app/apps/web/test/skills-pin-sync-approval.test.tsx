@@ -1,13 +1,16 @@
 import {
   BotPinnedSkillsListResponseSchema,
+  CAPABILITIES_SCHEMA,
+  type CapabilityState,
   ImportBotSkillZipPayloadSchema,
   SkillsSyncProposalsResponseSchema,
   SkillsSyncRunResponseSchema,
   SkillsSyncStatusSchema,
+  type Snapshot,
 } from "@codeden/contracts";
 import { EditorView } from "@codemirror/view";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SkillsView } from "@/components/agents/memory-editor";
@@ -21,6 +24,7 @@ import { BotPinnedSkillsSection } from "@/components/bots/bot-pinned-skills-sect
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 import { renderWithClient } from "./utils";
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
@@ -47,10 +51,21 @@ function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
   };
 }
 
-function makeQueryWrapper(client = createMockClient()) {
+function makeQueryClient(snapshot?: Snapshot) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  if (snapshot) {
+    queryClient.setQueryData(snapshotKey, snapshot);
+  }
+  return queryClient;
+}
+
+function makeQueryWrapper(
+  client = createMockClient(),
+  snapshot?: Snapshot,
+  queryClient = makeQueryClient(snapshot),
+) {
   return ({ children }: { readonly children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>
       <ClientProvider client={client}>{children}</ClientProvider>
@@ -64,6 +79,124 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: { "content-type": "application/json" },
   });
 }
+
+const SKILLS_SYNC_CAPABILITY = "skills.sync";
+const SKILLS_SYNC_AVAILABLE: CapabilityState = { state: "available" };
+const SKILLS_SYNC_DISABLED: CapabilityState = { state: "unavailable", reason: "disabled" };
+const SKILLS_SYNC_NOT_BUILT: CapabilityState = { state: "unavailable", reason: "not_built" };
+
+function loadMockSnapshot(): Promise<Snapshot> {
+  return createMockClient().getSnapshot();
+}
+
+function withSkillsSync(
+  base: Snapshot,
+  entry: CapabilityState | undefined,
+  schema: number = CAPABILITIES_SCHEMA,
+): Snapshot {
+  const items = base.capabilities?.items ?? {};
+  const others = Object.fromEntries(
+    Object.entries(items).filter(([id]) => id !== SKILLS_SYNC_CAPABILITY),
+  );
+  return {
+    ...base,
+    capabilities: {
+      schema,
+      items: entry ? { ...others, [SKILLS_SYNC_CAPABILITY]: entry } : others,
+    },
+  };
+}
+
+function withoutCapabilities(base: Snapshot): Snapshot {
+  return Object.fromEntries(
+    Object.entries(base).filter(([key]) => key !== "capabilities"),
+  ) as unknown as Snapshot;
+}
+
+async function availableSkillsSyncSnapshot(): Promise<Snapshot> {
+  return withSkillsSync(await loadMockSnapshot(), SKILLS_SYNC_AVAILABLE);
+}
+
+function toUrl(input: RequestInfo | URL): string {
+  return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+}
+
+function isSkillsSyncUrl(url: string): boolean {
+  return url.includes("/api/skills/sync");
+}
+
+function stubFetch(handler: (url: string) => Promise<Response> | Response) {
+  const spy = vi.spyOn(globalThis, "fetch");
+  spy.mockImplementation(async (input) => handler(toUrl(input)));
+  return () => spy.mock.calls.map(([input]) => toUrl(input)).filter(isSkillsSyncUrl);
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function settle(turns = 5): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((done) => {
+      setTimeout(done, 0);
+    });
+  });
+  if (turns > 1) {
+    await settle(turns - 1);
+  }
+}
+
+function stubSkillList(client: ReturnType<typeof createMockClient>) {
+  return vi.spyOn(client.agentConfig, "list").mockResolvedValue({
+    files: [
+      {
+        root: "home",
+        path: ".claude/skills/triage/SKILL.md",
+        provider: "claude",
+        kind: "skill",
+        scope: "user",
+        name: "triage",
+        description: "Claude triage skill",
+        absolutePath: "/tmp/.claude/skills/triage/SKILL.md",
+        exists: true,
+        sizeBytes: 120,
+        modifiedAt: null,
+      },
+    ],
+    autoMemoryDir: null,
+  });
+}
+
+function expectSkillsSyncHidden() {
+  expect(screen.queryByTestId("skills-sync-panel")).toBeNull();
+  expect(screen.queryByTestId("skills-sync-refresh-btn")).toBeNull();
+  expect(screen.queryByTestId("skills-sync-run-btn")).toBeNull();
+  expect(screen.queryByTestId("skills-sync-feedback")).toBeNull();
+  expect(screen.queryByText("스킬 동기화")).toBeNull();
+}
+
+const READY_SYNC_STATUS = {
+  enabled: true,
+  server: null,
+  channel: "stable",
+  lastAcceptedRevision: 20,
+  lastSigner: "key-1",
+  lastSyncAt: "2026-12-13T06:00:00Z",
+  state: "ok",
+  reason: null,
+  lastError: null,
+  ttlMs: 60000,
+  trustedKeys: ["key-1"],
+  applied: [],
+  removed: [],
+  rejected: [],
+};
+
+const EMPTY_PROPOSALS = { channel: "stable", lastAcceptedRevision: 20, proposals: [] };
 
 afterEach(() => {
   cleanup();
@@ -216,7 +349,7 @@ describe("C32 counterexample 1: error state strictly separated from empty 0-coun
       return jsonResponse({}, 404);
     });
 
-    const Wrapper = makeQueryWrapper();
+    const Wrapper = makeQueryWrapper(undefined, await availableSkillsSyncSnapshot());
     render(
       <Wrapper>
         <SkillSyncPanel />
@@ -267,7 +400,7 @@ describe("C32 counterexample 1: error state strictly separated from empty 0-coun
       expect(parsed.code).toBe("invalid_proposals_payload");
     }
 
-    const Wrapper = makeQueryWrapper();
+    const Wrapper = makeQueryWrapper(undefined, await availableSkillsSyncSnapshot());
     render(
       <Wrapper>
         <SkillSyncPanel />
@@ -310,7 +443,7 @@ describe("C32 counterexample 1: error state strictly separated from empty 0-coun
       return jsonResponse({}, 404);
     });
 
-    const Wrapper = makeQueryWrapper();
+    const Wrapper = makeQueryWrapper(undefined, await availableSkillsSyncSnapshot());
     render(
       <Wrapper>
         <SkillSyncPanel />
@@ -396,7 +529,7 @@ describe("C32 counterexample 1: error state strictly separated from empty 0-coun
     expect(notRan.kind).toBe("error");
     if (notRan.kind === "error") expect(notRan.code).toBe("sync_not_executed");
 
-    const Wrapper = makeQueryWrapper();
+    const Wrapper = makeQueryWrapper(undefined, await availableSkillsSyncSnapshot());
     render(
       <Wrapper>
         <SkillSyncPanel onSynced={onSynced} />
@@ -696,7 +829,7 @@ describe("C32 PR #1063 R1 fixes (shared contracts, partial sync refresh, editor 
       expect(badSkills.code).toBe("invalid_skills_payload");
     }
 
-    const Wrapper = makeQueryWrapper();
+    const Wrapper = makeQueryWrapper(undefined, await availableSkillsSyncSnapshot());
     render(
       <Wrapper>
         <SkillSyncPanel />
@@ -746,7 +879,7 @@ describe("C32 PR #1063 R1 fixes (shared contracts, partial sync refresh, editor 
       return jsonResponse({}, 404);
     });
 
-    const Wrapper = makeQueryWrapper();
+    const Wrapper = makeQueryWrapper(undefined, await availableSkillsSyncSnapshot());
     render(
       <Wrapper>
         <SkillSyncPanel onSynced={onSynced} />
@@ -835,7 +968,7 @@ describe("C32 PR #1063 R1 fixes (shared contracts, partial sync refresh, editor 
             : "3".repeat(64),
     }));
 
-    const Wrapper = makeQueryWrapper(client);
+    const Wrapper = makeQueryWrapper(client, await availableSkillsSyncSnapshot());
     render(
       <Wrapper>
         <SkillsView projectId="p-storefront" />
@@ -889,5 +1022,303 @@ describe("C32 PR #1063 R1 fixes (shared contracts, partial sync refresh, editor 
       ).toBe("# Plan v3");
     });
     expect(screen.queryByTestId("config-file-disk-updated")).toBeNull();
+  });
+});
+
+describe("CL-10 skills.sync capability gate (#2351)", () => {
+  it("hides panel and issues zero sync requests while snapshot is still loading, then renders when available", async () => {
+    const getSyncRequests = stubFetch((url) => {
+      if (url.includes("/api/skills/sync/status")) return jsonResponse(READY_SYNC_STATUS);
+      if (url.includes("/api/skills/sync/proposals")) return jsonResponse(EMPTY_PROPOSALS);
+      return jsonResponse({}, 404);
+    });
+    const client = createMockClient();
+    const pendingSnapshot = deferred<Snapshot>();
+    vi.spyOn(client, "getSnapshot").mockReturnValue(pendingSnapshot.promise);
+
+    const Wrapper = makeQueryWrapper(client);
+    render(
+      <Wrapper>
+        <SkillSyncPanel />
+      </Wrapper>,
+    );
+
+    await settle();
+    expectSkillsSyncHidden();
+    expect(getSyncRequests()).toEqual([]);
+
+    pendingSnapshot.resolve(await availableSkillsSyncSnapshot());
+    expect(await screen.findByTestId("skills-sync-panel")).toBeTruthy();
+    expect(await screen.findByTestId("skills-sync-proposals-empty")).toBeTruthy();
+    expect(getSyncRequests().some((url) => url.includes("/api/skills/sync/status"))).toBe(true);
+    expect(getSyncRequests().some((url) => url.includes("/api/skills/sync/proposals"))).toBe(true);
+  });
+
+  it("hides panel with zero sync requests for missing, disabled, not_built, malformed, and unknown-schema snapshots", async () => {
+    const base = await loadMockSnapshot();
+    const malformedCapabilities = {
+      ...base,
+      capabilities: {
+        schema: CAPABILITIES_SCHEMA,
+        items: {
+          ...base.capabilities?.items,
+          [SKILLS_SYNC_CAPABILITY]: { state: "malformed" },
+        },
+      },
+    } as unknown as Snapshot;
+    const cases: ReadonlyArray<{ readonly label: string; readonly snapshot: Snapshot }> = [
+      { label: "missing capabilities", snapshot: withoutCapabilities(base) },
+      { label: "missing skills.sync item", snapshot: withSkillsSync(base, undefined) },
+      { label: "disabled", snapshot: withSkillsSync(base, SKILLS_SYNC_DISABLED) },
+      { label: "not_built", snapshot: withSkillsSync(base, SKILLS_SYNC_NOT_BUILT) },
+      { label: "malformed entry", snapshot: malformedCapabilities },
+      {
+        label: "unknown schema",
+        snapshot: withSkillsSync(base, SKILLS_SYNC_AVAILABLE, CAPABILITIES_SCHEMA + 1),
+      },
+    ];
+
+    for (const testCase of cases) {
+      const getSyncRequests = stubFetch(() => jsonResponse(READY_SYNC_STATUS));
+      const Wrapper = makeQueryWrapper(createMockClient(), testCase.snapshot);
+      render(
+        <Wrapper>
+          <SkillSyncPanel />
+        </Wrapper>,
+      );
+
+      await settle();
+      expectSkillsSyncHidden();
+      expect(getSyncRequests(), testCase.label).toEqual([]);
+      cleanup();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("keeps normal skills view working with zero sync requests when skills.sync is unavailable", async () => {
+    const getSyncRequests = stubFetch(() => jsonResponse(READY_SYNC_STATUS));
+    const client = createMockClient();
+    stubSkillList(client);
+    const readSpy = vi.spyOn(client.agentConfig, "read").mockResolvedValue({
+      root: "home",
+      path: ".claude/skills/triage/SKILL.md",
+      absolutePath: "/tmp/.claude/skills/triage/SKILL.md",
+      content: "# Triage\nCheck severity first",
+      exists: true,
+      sha256: "4".repeat(64),
+    });
+
+    const disabledSnapshot = withSkillsSync(await loadMockSnapshot(), SKILLS_SYNC_DISABLED);
+    const Wrapper = makeQueryWrapper(client, disabledSnapshot);
+    render(
+      <Wrapper>
+        <SkillsView projectId="p-storefront" />
+      </Wrapper>,
+    );
+
+    expect(await screen.findByText("triage")).toBeTruthy();
+    expect(screen.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeTruthy();
+    expectSkillsSyncHidden();
+
+    fireEvent.click(screen.getByRole("button", { name: /triage/ }));
+    await waitFor(() => {
+      expect(readSpy).toHaveBeenCalledTimes(1);
+    });
+    expectSkillsSyncHidden();
+    expect(getSyncRequests()).toEqual([]);
+  });
+
+  it("distinguishes compiled feature support from unconfigured runtime state", async () => {
+    const getSyncRequests = stubFetch((url) => {
+      if (url.includes("/api/skills/sync/status")) {
+        return jsonResponse({
+          ...READY_SYNC_STATUS,
+          enabled: false,
+          state: "disabled",
+          reason: "not_configured",
+        });
+      }
+      if (url.includes("/api/skills/sync/proposals")) {
+        return jsonResponse(EMPTY_PROPOSALS);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const Wrapper = makeQueryWrapper(createMockClient(), await availableSkillsSyncSnapshot());
+    render(
+      <Wrapper>
+        <SkillSyncPanel />
+      </Wrapper>,
+    );
+
+    expect(await screen.findByTestId("skills-sync-panel")).toBeTruthy();
+    expect(await screen.findByTestId("skills-sync-proposals-empty")).toBeTruthy();
+    expect(screen.getByTestId("skills-sync-state").textContent).toBe("disabled");
+    expect(screen.getByTestId("skills-sync-status-error").textContent).toContain("not_configured");
+    expect(getSyncRequests().some((url) => url.includes("/api/skills/sync/status"))).toBe(true);
+    expect(getSyncRequests().some((url) => url.includes("/api/skills/sync/proposals"))).toBe(true);
+  });
+
+  it("supports refresh, run feedback, onSynced, and error handling when skills.sync is available", async () => {
+    const onSynced = vi.fn();
+    let revision = 20;
+    let failRun = false;
+
+    const getSyncRequests = stubFetch((url) => {
+      if (url.includes("/api/skills/sync/status")) {
+        return jsonResponse({ ...READY_SYNC_STATUS, lastAcceptedRevision: revision });
+      }
+      if (url.includes("/api/skills/sync/proposals")) {
+        return jsonResponse({ ...EMPTY_PROPOSALS, lastAcceptedRevision: revision });
+      }
+      if (url.includes("/api/skills/sync/run")) {
+        if (failRun) {
+          return jsonResponse(
+            { error: { code: "sync_failed", message: "upstream unavailable" } },
+            500,
+          );
+        }
+        revision = 22;
+        return jsonResponse({
+          ran: true,
+          report: {
+            revision,
+            applied: ["triage@2.0"],
+            removed: [],
+            rejected: [],
+            fault: null,
+          },
+          status: { ...READY_SYNC_STATUS, lastAcceptedRevision: revision },
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const Wrapper = makeQueryWrapper(createMockClient(), await availableSkillsSyncSnapshot());
+    render(
+      <Wrapper>
+        <SkillSyncPanel onSynced={onSynced} />
+      </Wrapper>,
+    );
+
+    expect(await screen.findByText(/rev 20/)).toBeTruthy();
+    expect(await screen.findByTestId("skills-sync-proposals-empty")).toBeTruthy();
+
+    revision = 21;
+    fireEvent.click(screen.getByTestId("skills-sync-refresh-btn"));
+    expect(await screen.findByText(/rev 21/)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("skills-sync-run-btn"));
+    const okFeedback = await screen.findByTestId("skills-sync-feedback");
+    expect(okFeedback.textContent).toContain("동기화 완료");
+    expect(await screen.findByText(/rev 22/)).toBeTruthy();
+    expect(onSynced).toHaveBeenCalledTimes(1);
+
+    failRun = true;
+    fireEvent.click(screen.getByTestId("skills-sync-run-btn"));
+    await waitFor(() => {
+      const errFeedback = screen.getByTestId("skills-sync-feedback");
+      expect(errFeedback.getAttribute("role")).toBe("alert");
+      expect(errFeedback.textContent).toContain("HTTP 500");
+      expect(errFeedback.textContent).toContain("sync_failed");
+      expect(errFeedback.textContent).toContain("upstream unavailable");
+    });
+    expect(onSynced).toHaveBeenCalledTimes(1);
+    expect(getSyncRequests().filter((url) => url.includes("/api/skills/sync/run"))).toHaveLength(2);
+  });
+
+  it("drops late status and proposals responses when skills.sync switches off mid-flight", async () => {
+    const statusDeferred = deferred<Response>();
+    const proposalsDeferred = deferred<Response>();
+    const onSynced = vi.fn();
+
+    const getSyncRequests = stubFetch((url) => {
+      if (url.includes("/api/skills/sync/status")) return statusDeferred.promise;
+      if (url.includes("/api/skills/sync/proposals")) return proposalsDeferred.promise;
+      return jsonResponse({}, 404);
+    });
+
+    const base = await loadMockSnapshot();
+    const queryClient = makeQueryClient(withSkillsSync(base, SKILLS_SYNC_AVAILABLE));
+    const Wrapper = makeQueryWrapper(createMockClient(), undefined, queryClient);
+    render(
+      <Wrapper>
+        <SkillSyncPanel onSynced={onSynced} />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      const urls = getSyncRequests();
+      expect(urls.some((url) => url.includes("/api/skills/sync/status"))).toBe(true);
+      expect(urls.some((url) => url.includes("/api/skills/sync/proposals"))).toBe(true);
+    });
+    const requestsBeforeDisable = getSyncRequests().length;
+
+    act(() => {
+      queryClient.setQueryData(snapshotKey, withSkillsSync(base, SKILLS_SYNC_DISABLED));
+    });
+    await waitFor(expectSkillsSyncHidden);
+
+    statusDeferred.resolve(jsonResponse(READY_SYNC_STATUS));
+    proposalsDeferred.resolve(jsonResponse(EMPTY_PROPOSALS));
+    await settle();
+
+    expectSkillsSyncHidden();
+    expect(screen.queryByTestId("skills-sync-state")).toBeNull();
+    expect(screen.queryByTestId("skills-sync-proposals-empty")).toBeNull();
+    expect(getSyncRequests()).toHaveLength(requestsBeforeDisable);
+    expect(onSynced).not.toHaveBeenCalled();
+  });
+
+  it("drops late sync run completion and avoids refresh when skills.sync switches off mid-run", async () => {
+    const runDeferred = deferred<Response>();
+    const onSynced = vi.fn();
+
+    const getSyncRequests = stubFetch((url) => {
+      if (url.includes("/api/skills/sync/status")) return jsonResponse(READY_SYNC_STATUS);
+      if (url.includes("/api/skills/sync/proposals")) return jsonResponse(EMPTY_PROPOSALS);
+      if (url.includes("/api/skills/sync/run")) return runDeferred.promise;
+      return jsonResponse({}, 404);
+    });
+
+    const base = await loadMockSnapshot();
+    const queryClient = makeQueryClient(withSkillsSync(base, SKILLS_SYNC_AVAILABLE));
+    const Wrapper = makeQueryWrapper(createMockClient(), undefined, queryClient);
+    render(
+      <Wrapper>
+        <SkillSyncPanel onSynced={onSynced} />
+      </Wrapper>,
+    );
+
+    expect(await screen.findByTestId("skills-sync-proposals-empty")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("skills-sync-run-btn"));
+    await waitFor(() => {
+      expect(getSyncRequests().some((url) => url.includes("/api/skills/sync/run"))).toBe(true);
+    });
+    const requestsBeforeDisable = getSyncRequests().length;
+
+    act(() => {
+      queryClient.setQueryData(snapshotKey, withSkillsSync(base, SKILLS_SYNC_DISABLED));
+    });
+    await waitFor(expectSkillsSyncHidden);
+
+    runDeferred.resolve(
+      jsonResponse({
+        ran: true,
+        report: {
+          revision: 21,
+          applied: ["triage@2.0"],
+          removed: [],
+          rejected: [],
+          fault: null,
+        },
+        status: { ...READY_SYNC_STATUS, lastAcceptedRevision: 21 },
+      }),
+    );
+    await settle();
+
+    expectSkillsSyncHidden();
+    expect(onSynced).not.toHaveBeenCalled();
+    expect(getSyncRequests()).toHaveLength(requestsBeforeDisable);
   });
 });

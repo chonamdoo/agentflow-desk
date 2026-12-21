@@ -17,6 +17,29 @@ let approvalHook: ProxyHttpHook | undefined;
 
 const auth = () => ({ authorization: `Bearer ${server.token}` });
 
+const skillsSyncBuild = process.env.AFDESK_E2E_SKILLS_SYNC === "1";
+const SKILLS_SYNC_PREFIX = "/api/skills/sync";
+const SKILLS_SYNC_STATUS_PATH = "/api/skills/sync/status";
+const SKILLS_SYNC_PROPOSALS_PATH = "/api/skills/sync/proposals";
+const SKILLS_SYNC_RUN_PATH = "/api/skills/sync/run";
+
+interface SkillsSyncCapability {
+  readonly state?: string;
+  readonly reason?: string | null;
+}
+
+async function fetchSkillsSyncCapability(page: Page): Promise<SkillsSyncCapability> {
+  const res = await page.request.fetch(`${server.url}/api/snapshot`, { headers: auth() });
+  expect(res.status()).toBe(200);
+  const body = (await res.json()) as {
+    capabilities?: { schema?: number; items?: Record<string, unknown> };
+  };
+  expect(body.capabilities?.schema).toBe(1);
+  const item = body.capabilities?.items?.["skills.sync"];
+  expect(Object.prototype.toString.call(item)).toBe("[object Object]");
+  return item as SkillsSyncCapability;
+}
+
 function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (const b of bytes) {
@@ -294,9 +317,19 @@ test.afterAll(async () => {
   await server?.stop();
 });
 
-test("C32-1: 3-provider progressive discovery, unconditional Radix SPA project switch, and live feature_disabled sync state", async ({
+test("C32-1: 3-provider progressive discovery, unconditional Radix SPA project switch, and capability-gated skills sync panel", async ({
   page,
 }) => {
+  const syncRequests: Array<{ readonly method: string; readonly pathname: string }> = [];
+  page.on("request", (req) => {
+    const { pathname } = new URL(req.url());
+    if (pathname === SKILLS_SYNC_PREFIX || pathname.startsWith(`${SKILLS_SYNC_PREFIX}/`)) {
+      syncRequests.push({ method: req.method(), pathname });
+    }
+  });
+  const countSyncRequests = (method: string, pathname: string) =>
+    syncRequests.filter((item) => item.method === method && item.pathname === pathname).length;
+
   mkdirSync(join(server.userHome, ".claude", "skills", "claude-triage"), { recursive: true });
   writeFileSync(
     join(server.userHome, ".claude", "skills", "claude-triage", "SKILL.md"),
@@ -348,6 +381,33 @@ test("C32-1: 3-provider progressive discovery, unconditional Radix SPA project s
     });
     expect(addP2.status()).toBeLessThan(300);
 
+    const syncCapability = await fetchSkillsSyncCapability(page);
+    const syncStatusRes = await page.request.fetch(`${server.url}${SKILLS_SYNC_STATUS_PATH}`, {
+      headers: auth(),
+    });
+    if (skillsSyncBuild) {
+      expect(syncCapability.state).toBe("available");
+      expect(syncStatusRes.status()).toBe(200);
+      const syncStatusBody = (await syncStatusRes.json()) as { enabled?: boolean; state?: string };
+      expect(syncStatusBody.enabled).toBe(false);
+      expect(syncStatusBody.state).toBe("disabled");
+      const syncProposalsRes = await page.request.fetch(
+        `${server.url}${SKILLS_SYNC_PROPOSALS_PATH}`,
+        { headers: auth() },
+      );
+      expect(syncProposalsRes.status()).toBe(200);
+      expect(((await syncProposalsRes.json()) as { proposals?: unknown }).proposals).toEqual([]);
+    } else {
+      expect(syncCapability.state).toBe("unavailable");
+      expect(syncCapability.reason).toBe("disabled");
+      expect(syncStatusRes.status()).toBe(404);
+      const syncStatusBody = (await syncStatusRes.json()) as {
+        code?: string;
+        error?: { code?: string };
+      };
+      expect(syncStatusBody.error?.code ?? syncStatusBody.code).toBe("feature_disabled");
+    }
+
     const fileBodyRequests: string[] = [];
     page.on("request", (req) => {
       const parsed = new URL(req.url());
@@ -366,12 +426,51 @@ test("C32-1: 3-provider progressive discovery, unconditional Radix SPA project s
     await expect(page.getByText("목록에서 스킬을 선택하면 본문을 불러옵니다.")).toBeVisible();
     expect(fileBodyRequests).toHaveLength(0);
 
-    await expect(page.getByTestId("skills-sync-panel")).toBeVisible();
-    await expect(page.getByTestId("skills-sync-state")).toContainText("빌드 미지원");
-    await expect(page.getByTestId("skills-sync-proposals-unsupported")).toContainText(
-      "feature_disabled",
-    );
-    await expect(page.getByTestId("skills-sync-run-btn")).toBeDisabled();
+    if (skillsSyncBuild) {
+      await expect(page.getByTestId("skills-sync-panel")).toBeVisible();
+      await expect(page.getByTestId("skills-sync-state")).toHaveText("disabled");
+      await expect(page.getByTestId("skills-sync-status-unsupported")).toHaveCount(0);
+      await expect(page.getByTestId("skills-sync-proposals-unsupported")).toHaveCount(0);
+      await expect.poll(() => countSyncRequests("GET", SKILLS_SYNC_STATUS_PATH)).toBeGreaterThan(0);
+      await expect
+        .poll(() => countSyncRequests("GET", SKILLS_SYNC_PROPOSALS_PATH))
+        .toBeGreaterThan(0);
+      await expect(page.getByTestId("skills-sync-proposals-empty")).toBeVisible();
+      await expect(page.getByTestId("skills-sync-proposals")).toHaveCount(0);
+      await expect(page.getByTestId("skills-sync-proposals-error")).toHaveCount(0);
+
+      const refreshBtn = page.getByTestId("skills-sync-refresh-btn");
+      await expect(refreshBtn).toBeEnabled();
+      const statusGetsBeforeRefresh = countSyncRequests("GET", SKILLS_SYNC_STATUS_PATH);
+      const refreshStatusResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === SKILLS_SYNC_STATUS_PATH &&
+          res.request().method() === "GET",
+      );
+      await refreshBtn.click();
+      expect((await refreshStatusResponse).status()).toBe(200);
+      expect(countSyncRequests("GET", SKILLS_SYNC_STATUS_PATH)).toBeGreaterThan(
+        statusGetsBeforeRefresh,
+      );
+      await expect(page.getByTestId("skills-sync-state")).toHaveText("disabled");
+
+      const runBtn = page.getByTestId("skills-sync-run-btn");
+      await expect(runBtn).toBeEnabled();
+      const runResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === SKILLS_SYNC_RUN_PATH && res.request().method() === "POST",
+      );
+      await runBtn.click();
+      expect((await runResponse).status()).toBe(409);
+      await expect(page.getByTestId("skills-sync-feedback")).toContainText(
+        "HTTP 409 · sync_disabled",
+      );
+      await expect(runBtn).toBeEnabled();
+      expect(countSyncRequests("POST", SKILLS_SYNC_RUN_PATH)).toBe(1);
+    } else {
+      await expect(page.getByTestId("skills-sync-panel")).toHaveCount(0);
+      expect(syncRequests).toEqual([]);
+    }
 
     const projectCombobox = page.getByRole("combobox");
     await expect(projectCombobox).toBeVisible();
@@ -412,6 +511,11 @@ test("C32-1: 3-provider progressive discovery, unconditional Radix SPA project s
       () => (window as unknown as { __c32SpaMarker?: string }).__c32SpaMarker,
     );
     expect(spaMarker).toBe("alive");
+
+    if (!skillsSyncBuild) {
+      await expect(page.getByTestId("skills-sync-panel")).toHaveCount(0);
+      expect(syncRequests).toEqual([]);
+    }
   } finally {
     rmSync(extraParent, { recursive: true, force: true });
   }
