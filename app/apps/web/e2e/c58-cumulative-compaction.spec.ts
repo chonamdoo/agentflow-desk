@@ -2,6 +2,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import {
+  assertNoStandaloneComposerContextBetweenModelAndMic,
+  assertStablePlusInputToolsMenu,
+  openPlusContextDialog,
+} from "./support/composer-context-check";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 function writeDeterministicUsageStub(base: string, callLogPath: string): string {
@@ -712,6 +717,29 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await page.goto(`${server.url}/sessions/${encodeURIComponent(claudeSid)}`, {
       waitUntil: "networkidle",
     });
+    const desktopComposer = page.locator(".message-box").first();
+    await assertNoStandaloneComposerContextBetweenModelAndMic(desktopComposer, "c58-desktop-1280");
+    await assertStablePlusInputToolsMenu(desktopComposer, "c58-desktop-1280");
+    const desktopComposerContext = await openPlusContextDialog(page, desktopComposer, {
+      label: "c58-desktop-1280",
+    });
+    expect(desktopComposerContext.source).toBe("plus_extras");
+    await expect(
+      desktopComposerContext.surface.getByTestId("context-window-reading"),
+    ).toBeVisible();
+    await expect(
+      desktopComposerContext.surface.getByTestId("context-compaction-policy"),
+    ).toBeVisible();
+    await expect(
+      desktopComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeVisible();
+    const desktopDialogMeasure = await measureControls(page, "session-compaction-controls");
+    expect(desktopDialogMeasure, "composer context dialog 1280x800").not.toBeNull();
+    expect(desktopDialogMeasure?.overflowX).toBe(0);
+    expect(desktopDialogMeasure?.overlap).toBe(false);
+    expect(desktopDialogMeasure?.clipped).toBe(false);
+    expect(desktopDialogMeasure?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
+    await desktopComposerContext.close();
     await openDetailsTab(page, false);
     await expect(page.getByTestId("context-compaction-policy")).toBeVisible();
 
@@ -754,6 +782,31 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await touchMeasurePage.goto(`${server.url}/sessions/${encodeURIComponent(claudeSid)}`, {
       waitUntil: "networkidle",
     });
+    const touchComposer = touchMeasurePage.locator(".message-box").first();
+    await assertNoStandaloneComposerContextBetweenModelAndMic(touchComposer, "c58-narrow-390");
+    await assertStablePlusInputToolsMenu(touchComposer, "c58-narrow-390");
+    const touchComposerContext = await openPlusContextDialog(touchMeasurePage, touchComposer, {
+      isTouch: true,
+      label: "c58-narrow-390",
+    });
+    expect(touchComposerContext.source).toBe("plus_extras");
+    await expect(touchComposerContext.surface.getByTestId("context-window-reading")).toBeVisible();
+    await expect(
+      touchComposerContext.surface.getByTestId("context-compaction-policy"),
+    ).toBeVisible();
+    await expect(
+      touchComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeVisible();
+    const touchDialogMeasure = await measureControls(
+      touchMeasurePage,
+      "session-compaction-controls",
+    );
+    expect(touchDialogMeasure, "composer context dialog 390x844").not.toBeNull();
+    expect(touchDialogMeasure?.overflowX).toBe(0);
+    expect(touchDialogMeasure?.overlap).toBe(false);
+    expect(touchDialogMeasure?.clipped).toBe(false);
+    expect(touchDialogMeasure?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
+    await touchComposerContext.close();
     await openDetailsTab(touchMeasurePage, true);
     await expect(touchMeasurePage.getByTestId("session-compaction-controls")).toBeVisible();
     for (const theme of ["dark", "light"] as const) {
@@ -915,6 +968,31 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await page.goto(`${server.url}/sessions/${encodeURIComponent(claudeSid)}`, {
       waitUntil: "networkidle",
     });
+    const restartedDesktopComposer = page.locator(".message-box").first();
+    await assertNoStandaloneComposerContextBetweenModelAndMic(
+      restartedDesktopComposer,
+      "c58-desktop-1280-after-restart",
+    );
+    await assertStablePlusInputToolsMenu(
+      restartedDesktopComposer,
+      "c58-desktop-1280-after-restart",
+    );
+    const restartedDesktopComposerContext = await openPlusContextDialog(
+      page,
+      restartedDesktopComposer,
+      { label: "c58-desktop-1280-after-restart" },
+    );
+    expect(restartedDesktopComposerContext.source).toBe("plus_extras");
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("context-window-reading"),
+    ).toBeVisible();
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("context-compaction-policy"),
+    ).toBeVisible();
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeVisible();
+    await restartedDesktopComposerContext.close();
     await openDetailsTab(page, false);
     await expect(page.getByTestId("details-total-tokens")).toContainText("756k tok · 4 turns");
     await expect(page.getByTestId("context-compaction-counts")).toContainText("자동 1");

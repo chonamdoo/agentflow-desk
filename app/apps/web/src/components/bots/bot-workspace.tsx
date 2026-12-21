@@ -19,6 +19,7 @@ import {
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
+  type ReactNode,
   useCallback,
   useContext,
   useEffect,
@@ -30,14 +31,17 @@ import {
 } from "react";
 import { toast } from "sonner";
 import {
-  ComposerAttachButton,
   ComposerForm,
   ComposerFrame,
   ComposerSubmitButton,
   ComposerToolbar,
+  ComposerToolsMenu,
 } from "@/components/composer/composer-frame";
-import { ComposerContext } from "@/components/composer/context-window";
+import { ComposerContextToolsButton } from "@/components/composer/context-window";
+import { DictationToolbar } from "@/components/composer/dictation-strip";
 import { ComposerOfflineNotice } from "@/components/composer/offline-notice";
+import { useDictation } from "@/components/composer/use-dictation";
+import { VoiceButton } from "@/components/composer/voice-button";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
@@ -67,7 +71,7 @@ import {
   type RoomState,
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
-import type { CodeDenClient } from "@/lib/api";
+import { type CodeDenClient, useOptionalClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
@@ -662,6 +666,106 @@ function canEditBotPrompt(epoch: number) {
   return epoch === getComposerDraftAuthEpoch() && !draftsLocked(useConnectionStore.getState());
 }
 
+function ActiveComposerVoiceSlot({
+  enabled,
+  baseText,
+  draftKey,
+  epoch,
+  onText,
+  busy,
+  stopWork,
+  stopping,
+  onVoiceSend,
+  children,
+}: {
+  enabled: boolean;
+  baseText: string;
+  draftKey: string;
+  epoch: number;
+  onText: (text: string, previous: string) => boolean;
+  busy?: boolean;
+  stopWork?: () => void;
+  stopping?: boolean;
+  onVoiceSend?: () => void;
+  children: (voice: { active: boolean; toolbar: ReactNode; button: ReactNode }) => ReactNode;
+}) {
+  const dictationLanguage = useOptionalSnapshotData(
+    (s) => s.settings.voice.dictation.language,
+    null,
+  );
+  const dictation = useDictation({
+    baseText,
+    draftKey,
+    epoch,
+    enabled,
+    onText,
+    language: dictationLanguage,
+  });
+  const active = dictation.phase !== "idle";
+  const requested = useRef<{ draftKey: string; epoch: number; text: string } | null>(null);
+  useLayoutEffect(() => {
+    const request = requested.current;
+    if (!request) return;
+    if (
+      busy ||
+      !enabled ||
+      !onVoiceSend ||
+      request.epoch !== epoch ||
+      request.draftKey !== draftKey
+    ) {
+      requested.current = null;
+      return;
+    }
+    if (active) return;
+    requested.current = null;
+    if (
+      request.text !== baseText ||
+      getComposerDraftAuthEpoch() !== epoch ||
+      draftsLocked(useConnectionStore.getState()) ||
+      useConnectionStore.getState().viewOnly
+    )
+      return;
+    onVoiceSend();
+  }, [active, baseText, busy, draftKey, enabled, epoch, onVoiceSend]);
+
+  const toolbar = (
+    <DictationToolbar
+      dictation={dictation}
+      busy={busy}
+      stopWork={stopWork}
+      stopping={stopping}
+      send={
+        enabled && onVoiceSend && !busy
+          ? () =>
+              dictation.stop((text) => {
+                requested.current = { draftKey, epoch, text };
+              })
+          : undefined
+      }
+    />
+  );
+
+  const button = (
+    <div
+      className="message-voice"
+      data-active={dictation.phase === "listening" || dictation.phase === "finishing"}
+    >
+      <VoiceButton dictation={dictation} disabled={!enabled} />
+    </div>
+  );
+
+  return <>{children({ active, toolbar, button })}</>;
+}
+
+function ComposerVoiceSlot(props: Parameters<typeof ActiveComposerVoiceSlot>[0]) {
+  const hasQueryClient = Boolean(useContext(QueryClientContext));
+  const hasClient = Boolean(useOptionalClient());
+  if (!hasQueryClient || !hasClient) {
+    return <>{props.children({ active: false, toolbar: null, button: null })}</>;
+  }
+  return <ActiveComposerVoiceSlot {...props} />;
+}
+
 function isPausedAllowedLocalCommand(prompt: string): boolean {
   const token = prompt.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
   return token === "/resume" || token === "/status" || token === "/skills";
@@ -1189,6 +1293,8 @@ export function BotWorkspace({
   const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
   const [roomPromptByRoomId, setRoomPromptByRoomId] = useState<Record<string, string>>({});
+  const roomPromptRefMap = useRef(roomPromptByRoomId);
+  roomPromptRefMap.current = roomPromptByRoomId;
   const [roomAttachmentsByRoomId, setRoomAttachmentsByRoomId] = useState<
     Record<string, ComposerAttachment[]>
   >({});
@@ -1376,13 +1482,6 @@ export function BotWorkspace({
   const botFiles = promptLocked ? undefined : activeBotDraftEntry?.attachments;
   const hasBotFiles = Boolean(botFiles?.length);
   const runPromptCaret = activeBotDraftEntry?.caret ?? runPrompt.length;
-  const setRunPrompt = useCallback(
-    (value: string, caret?: number) => {
-      if (!canEditBotPrompt(draftEpoch)) return;
-      useBotDraftStore.getState().writeDraft(activeHandle, value, caret);
-    },
-    [activeHandle, draftEpoch],
-  );
   const setRunPromptCaret = useCallback(
     (caret: number) => {
       useBotDraftStore.getState().writeCaret(activeHandle, caret);
@@ -1457,7 +1556,41 @@ export function BotWorkspace({
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const changesLocked = estopActive || viewOnly;
   const runPromptInputDisabled = promptLocked || changesLocked || runBusy;
-  const canEditRunPrompt = () => !promptLocked && canEditBotPrompt(draftEpoch);
+  const canEditRunPrompt = () =>
+    !runPromptInputDisabled &&
+    !useConnectionStore.getState().viewOnly &&
+    canEditBotPrompt(draftEpoch);
+  const setRunPrompt = useCallback(
+    (value: string, caret?: number) => {
+      if (
+        runPromptInputDisabled ||
+        useConnectionStore.getState().viewOnly ||
+        !canEditBotPrompt(draftEpoch)
+      )
+        return;
+      useBotDraftStore.getState().writeDraft(activeHandle, value, caret);
+    },
+    [activeHandle, draftEpoch, runPromptInputDisabled],
+  );
+  const liveBotVoiceGuardRef = useRef({
+    selectedView,
+    activeHandle,
+    runPromptInputDisabled,
+    promptLocked,
+  });
+  liveBotVoiceGuardRef.current = {
+    selectedView,
+    activeHandle,
+    runPromptInputDisabled,
+    promptLocked,
+  };
+  const liveRoomVoiceGuardRef = useRef<{
+    draftKey: string;
+    draftLocked: boolean;
+  } | null>(null);
+  if (selectedView !== "room") {
+    liveRoomVoiceGuardRef.current = null;
+  }
   const directSendDisabled =
     botFilesBusy ||
     botSendLocked ||
@@ -1473,6 +1606,9 @@ export function BotWorkspace({
   useLayoutEffect(() => {
     if (!activeHandle) return;
     if (selectedView !== "bot" || runPromptInputDisabled) {
+      if (composingPrompt.current === activeHandle) {
+        composingPrompt.current = null;
+      }
       useBotDraftStore.getState().flushComposition(activeHandle);
     }
   }, [selectedView, activeHandle, runPromptInputDisabled]);
@@ -2081,14 +2217,7 @@ export function BotWorkspace({
   };
 
   const handleAttachBotFiles = async (files: File[]) => {
-    if (
-      !files.length ||
-      !activeHandle ||
-      readingBotFiles.current ||
-      runPromptInputDisabled ||
-      !canEditBotPrompt(draftEpoch)
-    )
-      return;
+    if (!files.length || !activeHandle || readingBotFiles.current || !canEditRunPrompt()) return;
     const store = useBotDraftStore.getState();
     const existing = store.readDraft(activeHandle)?.attachments;
     readingBotFiles.current = true;
@@ -2096,7 +2225,13 @@ export function BotWorkspace({
     try {
       const { attachments, issues } = await filesToAttachments(files, existing);
       const current = useBotDraftStore.getState();
-      if (!canEditBotPrompt(draftEpoch) || !current.resolveHandleKey(activeHandle)) return;
+      if (
+        liveBotVoiceGuardRef.current.runPromptInputDisabled ||
+        useConnectionStore.getState().viewOnly ||
+        !canEditBotPrompt(draftEpoch) ||
+        !current.resolveHandleKey(activeHandle)
+      )
+        return;
       for (const issue of issues) toast.error(issue.message);
       if (!attachments.length) return;
       const live = current.readDraft(activeHandle)?.attachments;
@@ -2109,7 +2244,7 @@ export function BotWorkspace({
   };
 
   const handleAttachRoomFiles = async (roomId: string, files: File[]) => {
-    if (files.length === 0 || !canEditBotPrompt(draftEpoch)) return;
+    if (files.length === 0 || changesLocked || !canEditBotPrompt(draftEpoch)) return;
     const existing = roomAttachmentsRef.current[roomId] ?? [];
     const { attachments, tooLarge, issues } = await filesToAttachments(files, existing);
     if (draftEpoch !== getComposerDraftAuthEpoch()) return;
@@ -4494,12 +4629,7 @@ export function BotWorkspace({
                   <AttachmentStrip
                     items={[...botFiles]}
                     onRemove={(id) => {
-                      if (
-                        runPromptInputDisabled ||
-                        readingBotFiles.current ||
-                        !canEditBotPrompt(draftEpoch)
-                      )
-                        return;
+                      if (readingBotFiles.current || !canEditRunPrompt()) return;
                       useBotDraftStore.getState().writeAttachments(
                         activeHandle,
                         botFiles.filter((file) => file.id !== id),
@@ -4507,199 +4637,279 @@ export function BotWorkspace({
                     }}
                   />
                 ) : null}
-                <div className="relative w-full">
-                  {slashMenuOpen && (
-                    <SuggestionMenu
-                      id={slashListId}
-                      title="명령어 및 스킬"
-                      commandGroupLabel="명령어"
-                      skillGroupLabel="스킬"
-                      items={slashSuggestions}
-                      active={clampedSlashActive}
-                      onHover={setSlashActive}
-                      onPick={handlePickSlashSuggestion}
-                    />
+                <ComposerVoiceSlot
+                  enabled={!runPromptInputDisabled && Boolean(activeHandle) && canEditRunPrompt()}
+                  baseText={runPrompt}
+                  draftKey={
+                    activeHandle
+                      ? `bot:${activeHandle.scopeKey}:${activeHandle.authEpoch}:${activeHandle.editGen}:${draftEpoch}`
+                      : ""
+                  }
+                  epoch={draftEpoch}
+                  onText={(text, previous) => {
+                    const live = liveBotVoiceGuardRef.current;
+                    if (
+                      !activeHandle ||
+                      live.selectedView !== "bot" ||
+                      live.activeHandle !== activeHandle ||
+                      live.runPromptInputDisabled ||
+                      live.promptLocked ||
+                      composingPrompt.current !== null ||
+                      useConnectionStore.getState().viewOnly ||
+                      !canEditBotPrompt(draftEpoch)
+                    )
+                      return false;
+                    const store = useBotDraftStore.getState();
+                    const current = store.readDraft(activeHandle)?.text ?? "";
+                    if (current !== previous) return false;
+                    store.writeDraft(activeHandle, text, text.length);
+                    return true;
+                  }}
+                  busy={Boolean(streamingChatMessage) || runBusy}
+                  stopWork={
+                    onToggleBotState && !viewOnly
+                      ? () => onToggleBotState(activeBot.botId, "paused")
+                      : undefined
+                  }
+                  onVoiceSend={
+                    !directSendDisabled && activeBot.status !== "paused"
+                      ? () => runPromptRef.current?.form?.requestSubmit()
+                      : undefined
+                  }
+                >
+                  {(voice) => (
+                    <>
+                      <div className="relative w-full">
+                        {!voice.active && slashMenuOpen && (
+                          <SuggestionMenu
+                            id={slashListId}
+                            title="명령어 및 스킬"
+                            commandGroupLabel="명령어"
+                            skillGroupLabel="스킬"
+                            items={slashSuggestions}
+                            active={clampedSlashActive}
+                            onHover={setSlashActive}
+                            onPick={handlePickSlashSuggestion}
+                          />
+                        )}
+                        {!voice.active && mentionMenuOpen && (
+                          <BotMentionPopup
+                            id={mentionListId}
+                            candidates={mentionMatches}
+                            activeIndex={clampedMentionActive}
+                            onHover={setMentionActive}
+                            onPick={handlePickMentionCandidate}
+                          />
+                        )}
+                        <span role="status" className="sr-only">
+                          {suggestionStatus(
+                            !voice.active && slashMenuOpen,
+                            false,
+                            slashSuggestions.length,
+                            slashTrigger,
+                          )}
+                        </span>
+                        <textarea
+                          key={`${activeBot.botId}:${authEpoch}`}
+                          ref={runPromptRef}
+                          aria-label="봇 실행 프롬프트"
+                          data-testid="bot-run-prompt-input"
+                          role="combobox"
+                          aria-autocomplete="list"
+                          aria-expanded={!voice.active && slashMenuOpen}
+                          aria-controls={!voice.active && slashMenuOpen ? slashListId : undefined}
+                          aria-activedescendant={
+                            !voice.active && slashMenuOpen && activeSlashItem
+                              ? suggestionOptionId(slashListId, activeSlashItem)
+                              : undefined
+                          }
+                          rows={1}
+                          value={runPrompt}
+                          readOnly={voice.active}
+                          onChange={(event) => {
+                            if (voice.active || !canEditRunPrompt()) return;
+                            setStarterUndo(null);
+                            if (selectionRafRef.current !== null) {
+                              cancelAnimationFrame(selectionRafRef.current);
+                              selectionRafRef.current = null;
+                            }
+                            const nextValue = event.target.value;
+                            useBotDraftStore
+                              .getState()
+                              .writeDraft(
+                                activeHandle,
+                                nextValue,
+                                event.target.selectionStart ?? nextValue.length,
+                              );
+                            setMentionDismissedAt(null);
+                            if (
+                              !nextValue.startsWith("/") ||
+                              (nextValue === "/" && runPrompt !== "/")
+                            ) {
+                              setSlashDismissedAt(null);
+                            }
+                          }}
+                          onFocus={() => {
+                            if (blurRafRef.current !== null) {
+                              cancelAnimationFrame(blurRafRef.current);
+                              blurRafRef.current = null;
+                            }
+                            useBotDraftStore.getState().writeFocus(activeHandle, true);
+                          }}
+                          onBlur={(event) => {
+                            if (blurRafRef.current !== null) {
+                              cancelAnimationFrame(blurRafRef.current);
+                              blurRafRef.current = null;
+                            }
+                            const blurredHandle = activeHandle;
+                            const el = event.currentTarget;
+                            if (event.relatedTarget !== null) {
+                              useBotDraftStore.getState().writeFocus(blurredHandle, false);
+                              return;
+                            }
+                            blurRafRef.current = requestAnimationFrame(() => {
+                              blurRafRef.current = null;
+                              if (el.isConnected && document.activeElement !== el) {
+                                useBotDraftStore.getState().writeFocus(blurredHandle, false);
+                              }
+                            });
+                          }}
+                          onCompositionStart={(event) => {
+                            if (!activeHandle || voice.active || !canEditRunPrompt()) return;
+                            composingPrompt.current = activeHandle;
+                            const target = event.currentTarget;
+                            useBotDraftStore
+                              .getState()
+                              .beginComposition(
+                                activeHandle,
+                                target.value,
+                                target.selectionStart ?? target.value.length,
+                              );
+                          }}
+                          onCompositionUpdate={(event) => {
+                            if (
+                              !activeHandle ||
+                              composingPrompt.current !== activeHandle ||
+                              voice.active ||
+                              !canEditRunPrompt()
+                            )
+                              return;
+                            const target = event.currentTarget;
+                            useBotDraftStore
+                              .getState()
+                              .updateComposition(
+                                activeHandle,
+                                target.value,
+                                target.selectionStart ?? target.value.length,
+                              );
+                          }}
+                          onCompositionEnd={(event) => {
+                            const target = event.currentTarget;
+                            const owned = activeHandle && composingPrompt.current === activeHandle;
+                            if (owned) composingPrompt.current = null;
+                            if (!owned || voice.active || !canEditRunPrompt()) {
+                              if (owned)
+                                useBotDraftStore.getState().discardComposition(activeHandle);
+                              if (target === runPromptRef.current) target.value = runPrompt;
+                              return;
+                            }
+                            useBotDraftStore
+                              .getState()
+                              .endComposition(
+                                activeHandle,
+                                target.value,
+                                target.selectionStart ?? target.value.length,
+                              );
+                          }}
+                          onSelect={(event) =>
+                            setRunPromptCaret(
+                              event.currentTarget.selectionStart ?? runPrompt.length,
+                            )
+                          }
+                          onKeyDown={
+                            voice.active
+                              ? (event) => {
+                                  if (event.key === "Enter") event.preventDefault();
+                                }
+                              : handleRunPromptKeyDown
+                          }
+                          disabled={runPromptInputDisabled}
+                          placeholder={
+                            activeBot.status === "paused"
+                              ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
+                              : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
+                          }
+                          className="message-body keep disabled:opacity-45"
+                        />
+                      </div>
+                      {voice.toolbar}
+                      <ComposerToolbar
+                        style={voice.active ? { display: "none" } : undefined}
+                        className="justify-between"
+                      >
+                        {ambientQueryClient && !promptLocked ? (
+                          <ComposerContextToolsButton
+                            key={`${activeBot.botId}:${authEpoch}`}
+                            data-testid="bot-attach-btn"
+                            disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
+                            recording={voice.active}
+                            onAttach={() => botFileInputRef.current?.click()}
+                            source={{
+                              usageSessionId: `bot:${activeBot.botId}`,
+                              conversationId: activeBotConversationId ?? `conv-${activeBot.botId}`,
+                              refreshKey: lastFinishedAnswerId ?? "",
+                            }}
+                          />
+                        ) : (
+                          <ComposerToolsMenu
+                            data-testid="bot-attach-btn"
+                            alwaysMenu
+                            disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
+                            onAttach={() => botFileInputRef.current?.click()}
+                          />
+                        )}
+                        <span
+                          className="ml-auto min-w-0 truncate text-xs text-muted-foreground"
+                          title={activeBot.modelLabel}
+                        >
+                          {activeBot.modelLabel}
+                        </span>
+                        <div className="message-send">
+                          {voice.button}
+                          {(Boolean(streamingChatMessage) || runBusy) &&
+                          !runPrompt.trim() &&
+                          !hasBotFiles &&
+                          onToggleBotState ? (
+                            <button
+                              type="button"
+                              data-testid="bot-run-stop-btn"
+                              disabled={viewOnly}
+                              aria-label="답변 멈추기"
+                              onClick={() => onToggleBotState(activeBot.botId, "paused")}
+                              data-composer-stop=""
+                              className="ds-press"
+                            >
+                              <Square className="size-3 fill-current" />
+                            </button>
+                          ) : (
+                            <ComposerSubmitButton
+                              type="submit"
+                              data-testid="bot-run-submit-btn"
+                              disabled={
+                                directSendDisabled ||
+                                (!runPrompt.trim() && !hasBotFiles) ||
+                                (activeBot.status === "paused" &&
+                                  !isPausedAllowedLocalCommand(runPrompt))
+                              }
+                              aria-label={runBusy ? "전송 중..." : "보내기"}
+                              className="ds-press"
+                            />
+                          )}
+                        </div>
+                      </ComposerToolbar>
+                    </>
                   )}
-                  {mentionMenuOpen && (
-                    <BotMentionPopup
-                      id={mentionListId}
-                      candidates={mentionMatches}
-                      activeIndex={clampedMentionActive}
-                      onHover={setMentionActive}
-                      onPick={handlePickMentionCandidate}
-                    />
-                  )}
-                  <span role="status" className="sr-only">
-                    {suggestionStatus(slashMenuOpen, false, slashSuggestions.length, slashTrigger)}
-                  </span>
-                  <textarea
-                    key={`${activeBot.botId}:${authEpoch}`}
-                    ref={runPromptRef}
-                    aria-label="봇 실행 프롬프트"
-                    data-testid="bot-run-prompt-input"
-                    role="combobox"
-                    aria-autocomplete="list"
-                    aria-expanded={slashMenuOpen}
-                    aria-controls={slashMenuOpen ? slashListId : undefined}
-                    aria-activedescendant={
-                      slashMenuOpen && activeSlashItem
-                        ? suggestionOptionId(slashListId, activeSlashItem)
-                        : undefined
-                    }
-                    rows={1}
-                    value={runPrompt}
-                    onChange={(event) => {
-                      if (!canEditRunPrompt()) return;
-                      setStarterUndo(null);
-                      if (selectionRafRef.current !== null) {
-                        cancelAnimationFrame(selectionRafRef.current);
-                        selectionRafRef.current = null;
-                      }
-                      const nextValue = event.target.value;
-                      useBotDraftStore
-                        .getState()
-                        .writeDraft(
-                          activeHandle,
-                          nextValue,
-                          event.target.selectionStart ?? nextValue.length,
-                        );
-                      setMentionDismissedAt(null);
-                      if (!nextValue.startsWith("/") || (nextValue === "/" && runPrompt !== "/")) {
-                        setSlashDismissedAt(null);
-                      }
-                    }}
-                    onFocus={() => {
-                      if (blurRafRef.current !== null) {
-                        cancelAnimationFrame(blurRafRef.current);
-                        blurRafRef.current = null;
-                      }
-                      useBotDraftStore.getState().writeFocus(activeHandle, true);
-                    }}
-                    onBlur={(event) => {
-                      if (blurRafRef.current !== null) {
-                        cancelAnimationFrame(blurRafRef.current);
-                        blurRafRef.current = null;
-                      }
-                      const blurredHandle = activeHandle;
-                      const el = event.currentTarget;
-                      if (event.relatedTarget !== null) {
-                        useBotDraftStore.getState().writeFocus(blurredHandle, false);
-                        return;
-                      }
-                      blurRafRef.current = requestAnimationFrame(() => {
-                        blurRafRef.current = null;
-                        if (el.isConnected && document.activeElement !== el) {
-                          useBotDraftStore.getState().writeFocus(blurredHandle, false);
-                        }
-                      });
-                    }}
-                    onCompositionStart={(event) => {
-                      if (!activeHandle || !canEditRunPrompt()) return;
-                      composingPrompt.current = activeHandle;
-                      const target = event.currentTarget;
-                      useBotDraftStore
-                        .getState()
-                        .beginComposition(
-                          activeHandle,
-                          target.value,
-                          target.selectionStart ?? target.value.length,
-                        );
-                    }}
-                    onCompositionUpdate={(event) => {
-                      if (
-                        !activeHandle ||
-                        composingPrompt.current !== activeHandle ||
-                        !canEditRunPrompt()
-                      )
-                        return;
-                      const target = event.currentTarget;
-                      useBotDraftStore
-                        .getState()
-                        .updateComposition(
-                          activeHandle,
-                          target.value,
-                          target.selectionStart ?? target.value.length,
-                        );
-                    }}
-                    onCompositionEnd={(event) => {
-                      const target = event.currentTarget;
-                      const owned = activeHandle && composingPrompt.current === activeHandle;
-                      if (owned) composingPrompt.current = null;
-                      if (!owned || !canEditRunPrompt()) {
-                        if (owned) useBotDraftStore.getState().discardComposition(activeHandle);
-                        if (target === runPromptRef.current) target.value = runPrompt;
-                        return;
-                      }
-                      useBotDraftStore
-                        .getState()
-                        .endComposition(
-                          activeHandle,
-                          target.value,
-                          target.selectionStart ?? target.value.length,
-                        );
-                    }}
-                    onSelect={(event) =>
-                      setRunPromptCaret(event.currentTarget.selectionStart ?? runPrompt.length)
-                    }
-                    onKeyDown={handleRunPromptKeyDown}
-                    disabled={runPromptInputDisabled}
-                    placeholder={
-                      activeBot.status === "paused"
-                        ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
-                        : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
-                    }
-                    className="message-body keep disabled:opacity-45"
-                  />
-                </div>
-                <ComposerToolbar className="justify-between">
-                  <ComposerAttachButton
-                    data-testid="bot-attach-btn"
-                    disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
-                    onClick={() => botFileInputRef.current?.click()}
-                  />
-                  <span
-                    className="ml-auto min-w-0 truncate text-xs text-muted-foreground"
-                    title={activeBot.modelLabel}
-                  >
-                    {activeBot.modelLabel}
-                  </span>
-                  {ambientQueryClient && (
-                    <ComposerContext
-                      key={activeBot.botId}
-                      usageSessionId={`bot:${activeBot.botId}`}
-                      conversationId={activeBotConversationId ?? `conv-${activeBot.botId}`}
-                      refreshKey={lastFinishedAnswerId ?? ""}
-                    />
-                  )}
-                  {(Boolean(streamingChatMessage) || runBusy) &&
-                  !runPrompt.trim() &&
-                  !hasBotFiles &&
-                  onToggleBotState ? (
-                    <button
-                      type="button"
-                      data-testid="bot-run-stop-btn"
-                      disabled={viewOnly}
-                      aria-label="답변 멈추기"
-                      onClick={() => onToggleBotState(activeBot.botId, "paused")}
-                      data-composer-stop=""
-                      className="ds-press"
-                    >
-                      <Square className="size-3 fill-current" />
-                    </button>
-                  ) : (
-                    <ComposerSubmitButton
-                      type="submit"
-                      data-testid="bot-run-submit-btn"
-                      disabled={
-                        directSendDisabled ||
-                        (!runPrompt.trim() && !hasBotFiles) ||
-                        (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
-                      }
-                      aria-label={runBusy ? "전송 중..." : "보내기"}
-                      className="ds-press"
-                    />
-                  )}
-                </ComposerToolbar>
+                </ComposerVoiceSlot>
               </ComposerFrame>
             </form>
 
@@ -4885,6 +5095,7 @@ export function BotWorkspace({
                 changesLocked ||
                 activeRoomSendBusy ||
                 Boolean(pendingRetry);
+              liveRoomVoiceGuardRef.current = { draftKey, draftLocked };
               const sendDisabled =
                 disconnected ||
                 staleTarget ||
@@ -5518,377 +5729,483 @@ export function BotWorkspace({
                           if (!draftLocked) handleRemoveRoomAttachment(draftKey, id);
                         }}
                       />
-                      <div className="min-w-0">
-                        <textarea
-                          ref={roomPromptRef}
-                          aria-label="그룹 대화 메시지"
-                          data-testid="room-composer-input"
-                          rows={1}
-                          value={activeRoomPrompt}
-                          onChange={(event) => {
-                            if (draftLocked || !canEditBotPrompt(draftEpoch)) return;
-                            const nextVal = event.target.value;
-                            roomPromptRevision.current += 1;
-                            roomOutbox.dismissRecoveryNotice(draftKey);
-                            setRoomPromptByRoomId((prev) => ({
-                              ...prev,
-                              [draftKey]: nextVal,
-                            }));
-                          }}
-                          onPaste={(event) => handleRoomPaste(draftKey, event)}
-                          onKeyDown={handleRoomPromptKeyDown}
-                          disabled={draftLocked}
-                          placeholder="그룹에 메시지 보내기, @로 봇 멘션"
-                          className="message-body keep disabled:opacity-45"
-                        />
-                        {!promptLocked && roomOutbox.restoring && !scope ? (
-                          <button
-                            type="button"
-                            className="text-xs text-muted-foreground"
-                            onClick={() => onRefreshRoom?.(activeRoom.roomId)}
-                          >
-                            전송 정보 다시 불러오기
-                          </button>
-                        ) : null}
-                        {roomOutbox.outboxUnavailable ? (
-                          <p
-                            data-testid="room-outbox-unavailable-notice"
-                            className="text-xs text-muted-foreground"
-                          >
-                            {roomOutbox.unavailableReason === "ownership_conflict"
-                              ? "다른 탭이 이 세션의 전송 기록을 소유하고 있어요. 이 탭의 전송은 현재 화면에서만 유지되며 결과를 확인할 때까지 화면을 유지하세요."
-                              : "이 환경에서는 새로고침하면 재전송 정보가 사라져요. 결과를 확인할 때까지 화면을 유지하세요."}
-                          </p>
-                        ) : null}
-                        {roomOutbox.recoveryNotice ? (
-                          <p
-                            data-testid="room-outbox-recovery-lost-notice"
-                            className="text-xs text-muted-foreground"
-                          >
-                            {roomOutbox.recoveryNotice}
-                          </p>
-                        ) : null}
-                        {activeRoomSendError && !isViewOnlyReason(activeRoomSendError) ? (
-                          <p
-                            data-testid="room-composer-error"
-                            className="mt-1.5 text-[11px] font-medium"
-                            style={{ color: TONE_VARS.failed }}
-                          >
-                            {activeRoomSendError}
-                          </p>
-                        ) : null}
-                      </div>
-                      {pendingRetry && !heldRetry ? (
-                        <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
-                          <span role="status">
-                            {checkingDelivery
-                              ? "서버 응답을 기다리고 있어요."
-                              : canResumeDelivery
-                                ? "처음 보낸 내용과 첨부로 대기 중인 요청을 재개할까요?"
-                                : retryBlockedByLaunchState
-                                  ? "기존 요청의 상태를 먼저 확인해 주세요."
-                                  : "이전 요청의 결과를 확인하지 못했어요."}
-                          </span>
-                          {canResumeDelivery ? (
-                            <fieldset
-                              aria-label="원본 요청 재개 확인"
-                              className="flex min-w-0 flex-wrap items-center gap-2"
-                            >
-                              <button
-                                type="button"
-                                className="rounded-lg border px-3 py-2"
-                                onClick={() => setResumeOffer(null)}
-                              >
-                                취소
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="room-delivery-confirm"
-                                disabled={
-                                  viewOnly ||
-                                  activeRoomSendBusy ||
-                                  deliveryLocked ||
-                                  checkingDelivery
+                      <ComposerVoiceSlot
+                        enabled={!draftLocked && canEditBotPrompt(draftEpoch)}
+                        baseText={activeRoomPrompt}
+                        draftKey={`room:${draftKey}:${draftEpoch}`}
+                        epoch={draftEpoch}
+                        onText={(text, previous) => {
+                          const live = liveRoomVoiceGuardRef.current;
+                          if (
+                            !live ||
+                            live.draftKey !== draftKey ||
+                            live.draftLocked ||
+                            useConnectionStore.getState().viewOnly ||
+                            !canEditBotPrompt(draftEpoch)
+                          )
+                            return false;
+                          if ((roomPromptRefMap.current[draftKey] ?? "") !== previous) return false;
+                          roomPromptRevision.current += 1;
+                          roomOutbox.dismissRecoveryNotice(draftKey);
+                          roomPromptRefMap.current = {
+                            ...roomPromptRefMap.current,
+                            [draftKey]: text,
+                          };
+                          setRoomPromptByRoomId((prev) => {
+                            if ((prev[draftKey] ?? "") !== previous) return prev;
+                            const next = { ...prev, [draftKey]: text };
+                            roomPromptRefMap.current = next;
+                            return next;
+                          });
+                          return true;
+                        }}
+                        busy={Boolean(
+                          !pendingRetry && responding && !estopActive && !activeRoomSendBusy,
+                        )}
+                        stopWork={
+                          !viewOnly && activeRoomStopHandler ? activeRoomStopHandler : undefined
+                        }
+                        onVoiceSend={
+                          composerMode === "send" &&
+                          !pendingRetry &&
+                          !disconnected &&
+                          !staleTarget &&
+                          !botSendLocked &&
+                          !roomOutbox.restoring &&
+                          Boolean(scope || onSendRoomMessage) &&
+                          !changesLocked &&
+                          !activeRoomSendBusy &&
+                          !heldRetry &&
+                          !retryBlockedByLaunchState
+                            ? () => {
+                                if (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) {
+                                  void handleSendRoomMessage(activeRoom);
                                 }
-                                onClick={() =>
-                                  void handleRecheckBlockedRoomDelivery(
-                                    activeRoom,
-                                    pendingRetry,
-                                    true,
+                              }
+                            : undefined
+                        }
+                      >
+                        {(voice) => (
+                          <>
+                            <div className="min-w-0">
+                              <textarea
+                                ref={roomPromptRef}
+                                aria-label="그룹 대화 메시지"
+                                data-testid="room-composer-input"
+                                rows={1}
+                                value={activeRoomPrompt}
+                                readOnly={voice.active}
+                                onChange={(event) => {
+                                  if (
+                                    voice.active ||
+                                    draftLocked ||
+                                    useConnectionStore.getState().viewOnly ||
+                                    !canEditBotPrompt(draftEpoch)
                                   )
+                                    return;
+                                  const nextVal = event.target.value;
+                                  roomPromptRevision.current += 1;
+                                  roomOutbox.dismissRecoveryNotice(draftKey);
+                                  roomPromptRefMap.current = {
+                                    ...roomPromptRefMap.current,
+                                    [draftKey]: nextVal,
+                                  };
+                                  setRoomPromptByRoomId((prev) => {
+                                    const next = { ...prev, [draftKey]: nextVal };
+                                    roomPromptRefMap.current = next;
+                                    return next;
+                                  });
+                                }}
+                                onPaste={(event) => handleRoomPaste(draftKey, event)}
+                                onKeyDown={
+                                  voice.active
+                                    ? (event) => {
+                                        if (event.key === "Enter") event.preventDefault();
+                                      }
+                                    : handleRoomPromptKeyDown
                                 }
-                                className="ds-press rounded-lg bg-[var(--action,var(--foreground))] px-3 py-2 font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
-                              >
-                                원본 요청 재개
-                              </button>
-                            </fieldset>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={activeRoomSendBusy || checkingDelivery}
-                              className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                              onClick={() => {
-                                if (!roomOutbox.isSendingSync(draftKey)) {
-                                  roomOutbox.cancelPending(
-                                    draftKey,
-                                    pendingRetry.payload.clientMessageId,
-                                  );
-                                }
-                              }}
-                            >
-                              새 요청으로 편집
-                            </button>
-                          )}
-                        </div>
-                      ) : responding &&
-                        (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
-                        <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
-                          <span className="text-muted-foreground">보내기: 답변을 이어서 진행</span>
-                          <button
-                            type="button"
-                            className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            disabled={disableSendIntervention}
-                            onClick={() => void handleSendRoomMessage(activeRoom, "queue")}
-                          >
-                            대기열에 추가
-                          </button>
-                          <button
-                            type="button"
-                            className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            disabled={disableSendIntervention}
-                            onClick={() => void handleSendRoomMessage(activeRoom, "stop_and_send")}
-                          >
-                            답변 중단 후 보내기
-                          </button>
-                        </div>
-                      ) : null}
-                      <ComposerToolbar className="@container">
-                        <ComposerAttachButton
-                          data-testid="room-attach-btn"
-                          disabled={draftLocked}
-                          onClick={() => roomFileInputRef.current?.click()}
-                        />
-                        {roomAudience ? (
-                          <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
-                            <span
-                              data-testid="room-audience-pill"
-                              className="inline-flex max-w-full min-w-0 items-center rounded-2xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[11px] font-medium text-[var(--fg3,var(--muted-foreground))]"
-                              title={roomAudience}
-                            >
-                              <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">
-                                {t("bots.roomAudienceLabel", { members: roomAudience })}
-                              </span>
-                            </span>
-                          </div>
-                        ) : null}
-                        <div className="relative min-w-24 flex-1">
-                          <button
-                            ref={roomReplyTriggerRef}
-                            type="button"
-                            data-testid="room-reply-target-pill"
-                            aria-haspopup="dialog"
-                            aria-expanded={roomReplyMenuOpen && !draftLocked}
-                            disabled={draftLocked}
-                            onClick={() => setRoomReplyMenuOpen((open) => !open)}
-                            className="flex max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-2xl border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s2_5u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
-                          >
-                            <span className="min-w-0 text-left break-all">{replyTargetLabel}</span>
-                            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-                          </button>
-                          <ActionSheetDialog
-                            open={roomReplyMenuOpen && !draftLocked}
-                            onOpenChange={setRoomReplyMenuOpen}
-                            returnFocusTo={roomReplyTriggerRef}
-                            testId="room-reply-target-menu"
-                            title="답장할 봇 선택"
-                            description="그룹 멤버 모두가 대화를 봅니다. 선택한 봇에게 답장을 요청합니다."
-                            footer={
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                data-testid="room-reply-cancel-btn"
-                                onClick={() => setRoomReplyMenuOpen(false)}
-                              >
-                                취소
-                              </Button>
-                            }
-                          >
-                            <fieldset
-                              aria-label="답장할 봇 선택"
-                              className="m-0 flex flex-col gap-[var(--s2u)] border-0 p-0"
-                              onKeyDown={(event) => {
-                                if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-                                const buttons = Array.from(
-                                  event.currentTarget.querySelectorAll<HTMLButtonElement>(
-                                    'button[data-reply-option="true"]',
-                                  ),
-                                );
-                                if (buttons.length === 0) return;
-                                const currentIdx = buttons.indexOf(
-                                  document.activeElement as HTMLButtonElement,
-                                );
-                                event.preventDefault();
-                                const nextIdx =
-                                  event.key === "ArrowDown"
-                                    ? (currentIdx + 1) % buttons.length
-                                    : (currentIdx - 1 + buttons.length) % buttons.length;
-                                buttons[nextIdx]?.focus();
-                              }}
-                            >
-                              <button
-                                type="button"
-                                data-reply-option="true"
-                                aria-pressed={!staleTarget && activeRoomReplyTarget === null}
-                                data-testid="room-reply-option-auto"
-                                onClick={() => handleRoomReplyTargetChange(draftKey, null)}
-                                className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
-                                  !staleTarget && activeRoomReplyTarget === null
-                                    ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                    : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
-                                }`}
-                              >
-                                <span>자동 (기본)</span>
-                                {!staleTarget && activeRoomReplyTarget === null ? (
-                                  <span className="text-[var(--t-3xs)] text-muted-foreground">
-                                    선택됨
-                                  </span>
-                                ) : null}
-                              </button>
-                              <button
-                                type="button"
-                                data-reply-option="true"
-                                aria-pressed={activeRoomReplyTarget?.mode === "all"}
-                                data-testid="room-reply-option-all"
-                                onClick={() =>
-                                  handleRoomReplyTargetChange(draftKey, { mode: "all" })
-                                }
-                                className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
-                                  activeRoomReplyTarget?.mode === "all"
-                                    ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                    : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
-                                }`}
-                              >
-                                <span>모든 봇</span>
-                                {activeRoomReplyTarget?.mode === "all" ? (
-                                  <span className="text-[var(--t-3xs)] text-muted-foreground">
-                                    선택됨
-                                  </span>
-                                ) : null}
-                              </button>
-                              {activeRoomMembers.length > 0 ? (
-                                <div
-                                  data-testid="room-reply-target-members"
-                                  className="mt-[var(--s1u)] flex max-h-64 flex-col gap-[var(--s2u)] overflow-y-auto border-t border-[var(--line-2,var(--border))] pt-[var(--s3u)]"
+                                disabled={draftLocked}
+                                placeholder="그룹에 메시지 보내기, @로 봇 멘션"
+                                className="message-body keep disabled:opacity-45"
+                              />
+                              {!promptLocked && roomOutbox.restoring && !scope ? (
+                                <button
+                                  type="button"
+                                  className="text-xs text-muted-foreground"
+                                  onClick={() => onRefreshRoom?.(activeRoom.roomId)}
                                 >
-                                  {activeRoomMembers.map((member) => {
-                                    const isSelected =
-                                      activeRoomReplyTarget?.mode === "bot" &&
-                                      activeRoomReplyTarget.botId === member.botId;
-                                    return (
-                                      <button
-                                        key={member.botId}
-                                        type="button"
-                                        data-reply-option="true"
-                                        aria-pressed={isSelected}
-                                        data-testid={`room-reply-option-bot-${member.botId}`}
-                                        onClick={() =>
-                                          handleRoomReplyTargetChange(draftKey, {
-                                            mode: "bot",
-                                            botId: member.botId,
-                                          })
-                                        }
-                                        className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
-                                          isSelected
-                                            ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                            : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
-                                        }`}
-                                      >
-                                        <span className="min-w-0 wrap-anywhere">{member.name}</span>
-                                        {isSelected ? (
-                                          <span className="shrink-0 text-[var(--t-3xs)] text-muted-foreground">
-                                            선택됨
-                                          </span>
-                                        ) : null}
-                                      </button>
-                                    );
-                                  })}
+                                  전송 정보 다시 불러오기
+                                </button>
+                              ) : null}
+                              {roomOutbox.outboxUnavailable ? (
+                                <p
+                                  data-testid="room-outbox-unavailable-notice"
+                                  className="text-xs text-muted-foreground"
+                                >
+                                  {roomOutbox.unavailableReason === "ownership_conflict"
+                                    ? "다른 탭이 이 세션의 전송 기록을 소유하고 있어요. 이 탭의 전송은 현재 화면에서만 유지되며 결과를 확인할 때까지 화면을 유지하세요."
+                                    : "이 환경에서는 새로고침하면 재전송 정보가 사라져요. 결과를 확인할 때까지 화면을 유지하세요."}
+                                </p>
+                              ) : null}
+                              {roomOutbox.recoveryNotice ? (
+                                <p
+                                  data-testid="room-outbox-recovery-lost-notice"
+                                  className="text-xs text-muted-foreground"
+                                >
+                                  {roomOutbox.recoveryNotice}
+                                </p>
+                              ) : null}
+                              {activeRoomSendError && !isViewOnlyReason(activeRoomSendError) ? (
+                                <p
+                                  data-testid="room-composer-error"
+                                  className="mt-1.5 text-[length:var(--t-2xs)] font-medium"
+                                  style={{ color: TONE_VARS.failed }}
+                                >
+                                  {activeRoomSendError}
+                                </p>
+                              ) : null}
+                            </div>
+                            {pendingRetry && !heldRetry ? (
+                              <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
+                                <span role="status">
+                                  {checkingDelivery
+                                    ? "서버 응답을 기다리고 있어요."
+                                    : canResumeDelivery
+                                      ? "처음 보낸 내용과 첨부로 대기 중인 요청을 재개할까요?"
+                                      : retryBlockedByLaunchState
+                                        ? "기존 요청의 상태를 먼저 확인해 주세요."
+                                        : "이전 요청의 결과를 확인하지 못했어요."}
+                                </span>
+                                {canResumeDelivery ? (
+                                  <fieldset
+                                    aria-label="원본 요청 재개 확인"
+                                    className="flex min-w-0 flex-wrap items-center gap-2"
+                                  >
+                                    <button
+                                      type="button"
+                                      className="rounded-lg border px-3 py-2"
+                                      onClick={() => setResumeOffer(null)}
+                                    >
+                                      취소
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid="room-delivery-confirm"
+                                      disabled={
+                                        viewOnly ||
+                                        activeRoomSendBusy ||
+                                        deliveryLocked ||
+                                        checkingDelivery
+                                      }
+                                      onClick={() =>
+                                        void handleRecheckBlockedRoomDelivery(
+                                          activeRoom,
+                                          pendingRetry,
+                                          true,
+                                        )
+                                      }
+                                      className="ds-press rounded-lg bg-[var(--action,var(--foreground))] px-3 py-2 font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                                    >
+                                      원본 요청 재개
+                                    </button>
+                                  </fieldset>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={activeRoomSendBusy || checkingDelivery}
+                                    className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                                    onClick={() => {
+                                      if (!roomOutbox.isSendingSync(draftKey)) {
+                                        roomOutbox.cancelPending(
+                                          draftKey,
+                                          pendingRetry.payload.clientMessageId,
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    새 요청으로 편집
+                                  </button>
+                                )}
+                              </div>
+                            ) : responding &&
+                              (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
+                              <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
+                                <span className="text-muted-foreground">
+                                  보내기: 답변을 이어서 진행
+                                </span>
+                                <button
+                                  type="button"
+                                  className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                                  disabled={disableSendIntervention}
+                                  onClick={() => void handleSendRoomMessage(activeRoom, "queue")}
+                                >
+                                  대기열에 추가
+                                </button>
+                                <button
+                                  type="button"
+                                  className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                                  disabled={disableSendIntervention}
+                                  onClick={() =>
+                                    void handleSendRoomMessage(activeRoom, "stop_and_send")
+                                  }
+                                >
+                                  답변 중단 후 보내기
+                                </button>
+                              </div>
+                            ) : null}
+                            {voice.toolbar}
+                            <ComposerToolbar
+                              style={voice.active ? { display: "none" } : undefined}
+                              className="@container"
+                            >
+                              {ambientQueryClient && !promptLocked ? (
+                                <ComposerContextToolsButton
+                                  key={`${activeRoom.roomId}:${authEpoch}`}
+                                  data-testid="room-attach-btn"
+                                  disabled={draftLocked}
+                                  recording={voice.active}
+                                  onAttach={() => roomFileInputRef.current?.click()}
+                                  source={{
+                                    usageSessionId: `room:${activeRoom.roomId}`,
+                                    refreshKey: `${activeRoom.turnSeq}:${phase}:${baseRoomMessages.at(-1)?.messageId}`,
+                                  }}
+                                />
+                              ) : (
+                                <ComposerToolsMenu
+                                  data-testid="room-attach-btn"
+                                  alwaysMenu
+                                  disabled={draftLocked}
+                                  onAttach={() => roomFileInputRef.current?.click()}
+                                />
+                              )}
+                              {roomAudience ? (
+                                <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
+                                  <span
+                                    data-testid="room-audience-pill"
+                                    className="inline-flex max-w-full min-w-0 items-center rounded-2xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium text-[var(--fg3,var(--muted-foreground))]"
+                                    title={roomAudience}
+                                  >
+                                    <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">
+                                      {t("bots.roomAudienceLabel", { members: roomAudience })}
+                                    </span>
+                                  </span>
                                 </div>
                               ) : null}
-                            </fieldset>
-                          </ActionSheetDialog>
-                        </div>
-                        {ambientQueryClient && (
-                          <ComposerContext
-                            key={activeRoom.roomId}
-                            usageSessionId={`room:${activeRoom.roomId}`}
-                            refreshKey={`${activeRoom.turnSeq}:${phase}:${baseRoomMessages.at(-1)?.messageId}`}
-                          />
+                              <div className="relative min-w-24 flex-1">
+                                <button
+                                  ref={roomReplyTriggerRef}
+                                  type="button"
+                                  data-testid="room-reply-target-pill"
+                                  aria-haspopup="dialog"
+                                  aria-expanded={roomReplyMenuOpen && !draftLocked}
+                                  disabled={draftLocked}
+                                  onClick={() => setRoomReplyMenuOpen((open) => !open)}
+                                  className="flex max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-2xl border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s2_5u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                                >
+                                  <span className="min-w-0 text-left break-all">
+                                    {replyTargetLabel}
+                                  </span>
+                                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                                </button>
+                                <ActionSheetDialog
+                                  open={roomReplyMenuOpen && !draftLocked}
+                                  onOpenChange={setRoomReplyMenuOpen}
+                                  returnFocusTo={roomReplyTriggerRef}
+                                  testId="room-reply-target-menu"
+                                  title="답장할 봇 선택"
+                                  description="그룹 멤버 모두가 대화를 봅니다. 선택한 봇에게 답장을 요청합니다."
+                                  footer={
+                                    <Button
+                                      type="button"
+                                      variant="secondary"
+                                      size="sm"
+                                      data-testid="room-reply-cancel-btn"
+                                      onClick={() => setRoomReplyMenuOpen(false)}
+                                    >
+                                      취소
+                                    </Button>
+                                  }
+                                >
+                                  <fieldset
+                                    aria-label="답장할 봇 선택"
+                                    className="m-0 flex flex-col gap-[var(--s2u)] border-0 p-0"
+                                    onKeyDown={(event) => {
+                                      if (event.key !== "ArrowDown" && event.key !== "ArrowUp")
+                                        return;
+                                      const buttons = Array.from(
+                                        event.currentTarget.querySelectorAll<HTMLButtonElement>(
+                                          'button[data-reply-option="true"]',
+                                        ),
+                                      );
+                                      if (buttons.length === 0) return;
+                                      const currentIdx = buttons.indexOf(
+                                        document.activeElement as HTMLButtonElement,
+                                      );
+                                      event.preventDefault();
+                                      const nextIdx =
+                                        event.key === "ArrowDown"
+                                          ? (currentIdx + 1) % buttons.length
+                                          : (currentIdx - 1 + buttons.length) % buttons.length;
+                                      buttons[nextIdx]?.focus();
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      data-reply-option="true"
+                                      aria-pressed={!staleTarget && activeRoomReplyTarget === null}
+                                      data-testid="room-reply-option-auto"
+                                      onClick={() => handleRoomReplyTargetChange(draftKey, null)}
+                                      className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
+                                        !staleTarget && activeRoomReplyTarget === null
+                                          ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                          : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
+                                      }`}
+                                    >
+                                      <span>자동 (기본)</span>
+                                      {!staleTarget && activeRoomReplyTarget === null ? (
+                                        <span className="text-[var(--t-3xs)] text-muted-foreground">
+                                          선택됨
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-reply-option="true"
+                                      aria-pressed={activeRoomReplyTarget?.mode === "all"}
+                                      data-testid="room-reply-option-all"
+                                      onClick={() =>
+                                        handleRoomReplyTargetChange(draftKey, { mode: "all" })
+                                      }
+                                      className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
+                                        activeRoomReplyTarget?.mode === "all"
+                                          ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                          : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
+                                      }`}
+                                    >
+                                      <span>모든 봇</span>
+                                      {activeRoomReplyTarget?.mode === "all" ? (
+                                        <span className="text-[var(--t-3xs)] text-muted-foreground">
+                                          선택됨
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                    {activeRoomMembers.length > 0 ? (
+                                      <div
+                                        data-testid="room-reply-target-members"
+                                        className="mt-[var(--s1u)] flex max-h-64 flex-col gap-[var(--s2u)] overflow-y-auto border-t border-[var(--line-2,var(--border))] pt-[var(--s3u)]"
+                                      >
+                                        {activeRoomMembers.map((member) => {
+                                          const isSelected =
+                                            activeRoomReplyTarget?.mode === "bot" &&
+                                            activeRoomReplyTarget.botId === member.botId;
+                                          return (
+                                            <button
+                                              key={member.botId}
+                                              type="button"
+                                              data-reply-option="true"
+                                              aria-pressed={isSelected}
+                                              data-testid={`room-reply-option-bot-${member.botId}`}
+                                              onClick={() =>
+                                                handleRoomReplyTargetChange(draftKey, {
+                                                  mode: "bot",
+                                                  botId: member.botId,
+                                                })
+                                              }
+                                              className={`flex min-h-11 w-full items-center justify-between rounded-[var(--r-lg)] border px-[var(--s3u)] py-[var(--s2u)] text-left text-xs transition-colors ${
+                                                isSelected
+                                                  ? "border-[var(--ring,var(--border))] bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                                  : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:bg-[var(--s3,var(--accent))]"
+                                              }`}
+                                            >
+                                              <span className="min-w-0 wrap-anywhere">
+                                                {member.name}
+                                              </span>
+                                              {isSelected ? (
+                                                <span className="shrink-0 text-[var(--t-3xs)] text-muted-foreground">
+                                                  선택됨
+                                                </span>
+                                              ) : null}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : null}
+                                  </fieldset>
+                                </ActionSheetDialog>
+                              </div>
+                              <div className="message-send">
+                                {voice.button}
+                                {!pendingRetry &&
+                                responding &&
+                                !estopActive &&
+                                !activeRoomSendBusy &&
+                                !activeRoomPrompt.trim() &&
+                                activeRoomAttachments.length === 0 &&
+                                activeRoomStopHandler ? (
+                                  <button
+                                    type="button"
+                                    data-testid="room-composer-stop-btn"
+                                    disabled={viewOnly}
+                                    aria-label="대화 멈추기"
+                                    onClick={activeRoomStopHandler}
+                                    data-composer-stop=""
+                                    className="ds-press"
+                                  >
+                                    <Square className="size-3 fill-current" />
+                                  </button>
+                                ) : heldRetry ? null : pendingRetry && retryBlockedByLaunchState ? (
+                                  <button
+                                    type="button"
+                                    data-testid="room-composer-recheck-btn"
+                                    disabled={
+                                      activeRoomSendBusy ||
+                                      deliveryLocked ||
+                                      checkingDelivery ||
+                                      canResumeDelivery
+                                    }
+                                    onClick={() =>
+                                      void handleRecheckBlockedRoomDelivery(
+                                        activeRoom,
+                                        pendingRetry,
+                                      )
+                                    }
+                                    className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                                  >
+                                    전송 상태 다시 확인
+                                  </button>
+                                ) : pendingRetry ? (
+                                  <button
+                                    type="submit"
+                                    data-testid="room-composer-retry-btn"
+                                    disabled={sendDisabled || composerMode === "blocked"}
+                                    className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                                  >
+                                    같은 요청 다시 보내기
+                                  </button>
+                                ) : composerMode === "resume" ? (
+                                  <button
+                                    type="button"
+                                    data-testid="room-composer-resume-btn"
+                                    onClick={() => void handleSendRoomMessage(activeRoom, "resume")}
+                                    disabled={sendDisabled}
+                                    className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                                  >
+                                    재개하고 보내기
+                                  </button>
+                                ) : (
+                                  <ComposerSubmitButton
+                                    type="submit"
+                                    data-testid="room-composer-submit-btn"
+                                    aria-label={activeRoomSendBusy ? "전송 중..." : "보내기"}
+                                    disabled={composerMode !== "send" || sendDisabled}
+                                    className="ds-press shrink-0"
+                                  />
+                                )}
+                              </div>
+                            </ComposerToolbar>
+                          </>
                         )}
-                        {!pendingRetry &&
-                        responding &&
-                        !estopActive &&
-                        !activeRoomSendBusy &&
-                        !activeRoomPrompt.trim() &&
-                        activeRoomAttachments.length === 0 &&
-                        activeRoomStopHandler ? (
-                          <button
-                            type="button"
-                            data-testid="room-composer-stop-btn"
-                            disabled={viewOnly}
-                            aria-label="대화 멈추기"
-                            onClick={activeRoomStopHandler}
-                            data-composer-stop=""
-                            className="ds-press"
-                          >
-                            <Square className="size-3 fill-current" />
-                          </button>
-                        ) : heldRetry ? null : pendingRetry && retryBlockedByLaunchState ? (
-                          <button
-                            type="button"
-                            data-testid="room-composer-recheck-btn"
-                            disabled={
-                              activeRoomSendBusy ||
-                              deliveryLocked ||
-                              checkingDelivery ||
-                              canResumeDelivery
-                            }
-                            onClick={() =>
-                              void handleRecheckBlockedRoomDelivery(activeRoom, pendingRetry)
-                            }
-                            className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
-                          >
-                            전송 상태 다시 확인
-                          </button>
-                        ) : pendingRetry ? (
-                          <button
-                            type="submit"
-                            data-testid="room-composer-retry-btn"
-                            disabled={sendDisabled || composerMode === "blocked"}
-                            className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
-                          >
-                            같은 요청 다시 보내기
-                          </button>
-                        ) : composerMode === "resume" ? (
-                          <button
-                            type="button"
-                            data-testid="room-composer-resume-btn"
-                            onClick={() => void handleSendRoomMessage(activeRoom, "resume")}
-                            disabled={sendDisabled}
-                            className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
-                          >
-                            재개하고 보내기
-                          </button>
-                        ) : (
-                          <ComposerSubmitButton
-                            type="submit"
-                            data-testid="room-composer-submit-btn"
-                            aria-label={activeRoomSendBusy ? "전송 중..." : "보내기"}
-                            disabled={composerMode !== "send" || sendDisabled}
-                            className="ds-press shrink-0"
-                          />
-                        )}
-                      </ComposerToolbar>
+                      </ComposerVoiceSlot>
                     </ComposerForm>
                     {resolvedWorkspaceLabel ? (
                       <div

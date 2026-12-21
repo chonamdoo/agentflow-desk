@@ -9,7 +9,7 @@ import {
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ComposerContext } from "@/components/composer/context-window";
+import { ComposerContextToolsButton } from "@/components/composer/context-window";
 import { GeneralSettings } from "@/components/settings/sections-core";
 import { createHttpUsageApi, usageKeys } from "@/components/usage/api";
 import { mockUsageApi } from "@/components/usage/mock-data";
@@ -365,13 +365,34 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
         .mockResolvedValueOnce(initial)
         .mockResolvedValue({ ...initial, contextUsage: undefined });
       const { queryClient } = renderWithClient(
-        <ComposerContext usageSessionId={sessionId} refreshKey="ready" />,
+        <ComposerContextToolsButton
+          source={{ usageSessionId: sessionId, refreshKey: "ready" }}
+          onAttach={vi.fn()}
+        />,
       );
-      const meter = await screen.findByRole("button", { name: /Context .*75%/ });
-      fireEvent.click(meter);
+      const trigger = await screen.findByRole("button", { name: "Input tools" });
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      const menuItem = await screen.findByRole("menuitem", { name: /Context .*75%/ });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(menuItem.getAttribute("aria-label")).not.toContain("Previous usage");
+      fireEvent.click(menuItem);
       await screen.findByText("Showing the last reported context usage.");
-      expect(meter.title).toContain("Previous usage");
       expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
+      expect(read).toHaveBeenCalledTimes(2);
+      const staleDialog = await screen.findByRole("dialog", { name: "Context" });
+      fireEvent.keyDown(staleDialog, { key: "Escape" });
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "Context" })).toBeNull();
+        expect(document.activeElement).toBe(trigger);
+      });
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      const staleMenuItem = await screen.findByRole("menuitem", { name: /Context .*75%/ });
+      expect(staleMenuItem.getAttribute("aria-label")).toContain("Previous usage");
+      expect(read).toHaveBeenCalledTimes(2);
+      fireEvent.click(staleMenuItem);
+      await screen.findByText("Showing the last reported context usage.");
+      expect(read).toHaveBeenCalledTimes(3);
       read.mockResolvedValue(
         SessionUsage.parse({
           ...initial,
@@ -386,17 +407,20 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
       );
       await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
       await contextWindow("— / 200K tokens");
-      expect(meter.title).not.toContain("Previous usage");
       expect(screen.queryByText(/Showing the last reported context usage/)).toBeNull();
       read.mockResolvedValue({ ...initial, contextUsage: undefined });
       await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
       await screen.findByText("Showing the last reported context usage.");
-      expect(meter.title).toContain("Previous usage");
       await contextWindow("— / 200K tokens");
       read.mockResolvedValue(initial);
       await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
-      await waitFor(() => expect(meter.title).not.toContain("Previous usage"));
-      expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
+      await contextWindow("150K / 200K tokens · 75%");
+      expect(screen.queryByText(/Showing the last reported context usage/)).toBeNull();
+      const callsBeforeRefreshMenu = read.mock.calls.length;
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      const refreshedItem = await screen.findByRole("menuitem", { name: /Context .*75%/ });
+      expect(refreshedItem.getAttribute("aria-label")).not.toContain("Previous usage");
+      expect(read.mock.calls.length).toBe(callsBeforeRefreshMenu);
     },
   );
 
@@ -792,10 +816,15 @@ it("renders Desk bot window policy, split counts, and scopes query by conversati
   });
   const spy = vi.spyOn(mockUsageApi, "session").mockResolvedValue(botUsage);
   renderWithClient(
-    <ComposerContext usageSessionId="bot:demo" conversationId="conv-a" refreshKey="m-12" />,
+    <ComposerContextToolsButton
+      source={{ usageSessionId: "bot:demo", conversationId: "conv-a", refreshKey: "m-12" }}
+      onAttach={vi.fn()}
+    />,
   );
-  const meter = await screen.findByRole("button", { name: /Context .*6%/ });
+  const trigger = await screen.findByRole("button", { name: "Input tools" });
   expect(spy).toHaveBeenCalledWith("bot:demo", "conv-a");
+  fireEvent.keyDown(trigger, { key: "Enter" });
+  const meter = await screen.findByRole("menuitem", { name: /Context .*6%/ });
   fireEvent.click(meter);
   expect((await screen.findByTestId("context-compaction-policy")).textContent).toBe(
     "Last 20 messages · Global user threshold not applied",

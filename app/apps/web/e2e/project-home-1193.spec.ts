@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { assertNoStandaloneBotComposerContext } from "./support/composer-context-check";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const PNG_B64 =
@@ -97,8 +98,28 @@ async function openConversation(page: Page, url: string, sessionId: string) {
   ]);
   expect(response.status()).toBe(200);
   expect(await response.json()).toMatchObject({ sessionId });
-  const context = page.locator('.message-tools [data-composer-picker="context"]');
-  await context.tap();
+  const isRoom = sessionId.startsWith("room:");
+  const form = page.getByTestId(isRoom ? "room-composer-form" : "bot-run-form");
+  const toolsTrigger = page.getByTestId(isRoom ? "room-attach-btn" : "bot-attach-btn");
+  await expect(toolsTrigger).toHaveAttribute("aria-haspopup", "menu");
+  await expect(toolsTrigger).toHaveAttribute("aria-label", /^(Input tools|입력 도구)$/);
+  await assertNoStandaloneBotComposerContext(form, sessionId);
+  await touchBox(toolsTrigger);
+  await toolsTrigger.focus();
+  await page.keyboard.press("Enter");
+  const menu = page.getByRole("menu");
+  await expect(menu).toBeVisible();
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  await expect(menu.getByRole("menuitem", { name: /^(Attach files|파일 첨부)$/ })).toBeVisible();
+  const contextItem = menu.locator('[data-composer-picker="context"]');
+  await expect(contextItem).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(toolsTrigger).toBeFocused();
+  await toolsTrigger.tap();
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  await contextItem.tap();
+  await expect(menu).toBeHidden();
   const panel = page.getByRole("dialog", { name: /컨텍스트|Context/ });
   await expect(panel).toBeInViewport({ ratio: 1 });
   await expect(panel.getByTestId("context-window-reading")).toHaveAttribute(
@@ -107,14 +128,17 @@ async function openConversation(page: Page, url: string, sessionId: string) {
   );
   await expect(panel.getByRole("button")).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await expect(context).toBeFocused();
+  await expect(panel).toBeHidden();
+  await expect(toolsTrigger).toBeFocused();
 }
 
 async function expectRoomControls(page: Page) {
+  const form = page.getByTestId("room-composer-form");
   const reply = page.getByTestId("room-reply-target-pill");
   const input = page.getByTestId("room-composer-input");
   const submit = page.getByTestId("room-composer-submit-btn");
   await reply.scrollIntoViewIfNeeded();
+  await assertNoStandaloneBotComposerContext(form, `room-controls-${page.viewportSize()!.width}`);
   const initialValue = await input.inputValue();
   const wasEmpty = initialValue.trim().length === 0;
   if (wasEmpty) {
@@ -124,24 +148,22 @@ async function expectRoomControls(page: Page) {
   }
   await expect(submit).toBeEnabled();
   try {
-    const [audience, attach, target, meter, send] = await Promise.all([
+    const [audience, attach, target, send] = await Promise.all([
       readableBox(page.getByTestId("room-audience-pill").locator("span")),
       touchBox(page.getByTestId("room-attach-btn")),
       touchBox(reply),
-      touchBox(page.getByTestId("room-composer-form").locator('[data-composer-picker="context"]')),
       touchBox(submit),
     ]);
     await readableBox(reply.locator("span"));
     expect(attach.right).toBeLessThanOrEqual(target.left);
-    expect(target.right).toBeLessThanOrEqual(meter.left);
-    expect(meter.right).toBeLessThanOrEqual(send.left);
+    expect(target.right).toBeLessThanOrEqual(send.left);
     if (page.viewportSize()!.width <= 390) {
       expect(audience.bottom).toBeLessThanOrEqual(attach.top);
     } else {
       expect(audience.left).toBeGreaterThanOrEqual(attach.right);
       expect(audience.right).toBeLessThanOrEqual(target.left);
     }
-    return { audience, attach, target, meter, send };
+    return { audience, attach, target, send };
   } finally {
     if (wasEmpty) {
       await input.fill(initialValue);
@@ -1038,7 +1060,7 @@ for (const theme of ["dark", "light"] as const) {
           await expectSharedIconActions(
             page.getByTestId("room-composer-form").locator(".message-tools"),
             {
-              attachName: /^(Attach files|파일 첨부)$/,
+              attachName: /^(Input tools|입력 도구)$/,
               submitName: /^(Send|보내기|전송|전송 중\.\.\.)$/,
             },
           );
@@ -1125,9 +1147,13 @@ for (const theme of ["dark", "light"] as const) {
           const submitButton = page.getByTestId("bot-run-submit-btn");
           await visibleBox(promptInput);
           await expectSharedIconActions(form.locator(".message-tools"), {
-            attachName: /^(Attach files|파일 첨부)$/,
+            attachName: /^(Input tools|입력 도구)$/,
             submitName: /^(Send|보내기|전송|전송 중\.\.\.)$/,
           });
+          await assertNoStandaloneBotComposerContext(
+            form,
+            `private-bot-${page.viewportSize()!.width}`,
+          );
           const initialValue = await promptInput.inputValue();
           const wasEmpty = initialValue.trim().length === 0;
           if (wasEmpty) {
@@ -1137,11 +1163,11 @@ for (const theme of ["dark", "light"] as const) {
           }
           await expect(submitButton).toBeEnabled();
           try {
+            const toolsTrigger = await touchBox(page.getByTestId("bot-attach-btn"));
             const label = await visibleBox(form.locator(".message-tools span[title]"));
-            const meter = await touchBox(form.locator('[data-composer-picker="context"]'));
             const send = await touchBox(submitButton);
-            expect(label.right).toBeLessThanOrEqual(meter.left);
-            expect(meter.right).toBeLessThanOrEqual(send.left);
+            expect(toolsTrigger.right).toBeLessThanOrEqual(label.left);
+            expect(label.right).toBeLessThanOrEqual(send.left);
           } finally {
             if (wasEmpty) {
               await promptInput.fill(initialValue);

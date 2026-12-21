@@ -137,16 +137,32 @@ for (const size of SIZES) {
       await sheet.getByRole("button", { name: "Close panel" }).click();
       await expect(sheet).toBeHidden();
 
-      for (const name of [
-        /^(Toggle right panel|오른쪽 패널 토글)$/,
-        size.name === "phone" ? /^(Input tools|입력 도구)$/ : /^(Attach files|파일 첨부)$/,
-      ]) {
+      const sessionTools = page.locator(".message-tools").first();
+      const sessionAdd = sessionTools.locator("button.message-attach");
+      const sessionInputTools = sessionTools.getByRole("button", {
+        name: /^(Input tools|입력 도구)$/,
+      });
+      await expect(sessionAdd).toHaveCount(1);
+      await expect(sessionInputTools).toHaveCount(1);
+      await expect(sessionInputTools).toHaveAttribute("aria-haspopup", "menu");
+      for (const name of [/^(Toggle right panel|오른쪽 패널 토글)$/, /^(Input tools|입력 도구)$/]) {
         const btnBox = await page.getByRole("button", { name }).boundingBox();
         expect(
           Math.min(btnBox?.width ?? 0, btnBox?.height ?? 0),
           String(name),
         ).toBeGreaterThanOrEqual(43.5);
       }
+      await sessionInputTools.click();
+      const sessionMenu = page.getByRole("menu");
+      await expect(sessionMenu).toBeVisible();
+      const sessionAttachItem = sessionMenu.getByRole("menuitem", {
+        name: /^(Attach files|파일 첨부)$/,
+      });
+      await expect(sessionAttachItem).toBeVisible();
+      await expect(sessionAttachItem).toBeEnabled();
+      await expect(sessionMenu.locator('[data-composer-picker="context"]')).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(sessionMenu).toBeHidden();
       if (size.nav === "drawer") {
         await page.getByTestId("mobile-nav-button").click();
         const projectAction = page

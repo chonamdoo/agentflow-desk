@@ -2,6 +2,11 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, type TestInfo, test } from "@playwright/test";
+import {
+  assertNoStandaloneComposerContextBetweenModelAndMic,
+  assertStablePlusInputToolsMenu,
+  openPlusContextDialog,
+} from "./support/composer-context-check";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -322,6 +327,8 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
           ...env,
           AFDESK_TEST_PROVIDER_BIN: providerBin,
           AFDESK_TEST_DISCOVERY_BIN_CLAUDE: discoveryBin,
+          AFDESK_TEST_DISCOVERY_BIN_CODEX: join(base, "absent"),
+          AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent"),
         };
       },
     });
@@ -441,6 +448,18 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       await page.goto(`${uiOrigin}/sessions/${encodeURIComponent(unknownRun.sessionId)}`, {
         waitUntil: "networkidle",
       });
+      const unknownComposer = page.locator(".message-box").first();
+      await assertNoStandaloneComposerContextBetweenModelAndMic(unknownComposer, "c37-unknown");
+      await assertStablePlusInputToolsMenu(unknownComposer, "c37-unknown");
+      const unknownComposerContext = await openPlusContextDialog(page, unknownComposer, {
+        label: "c37-unknown",
+      });
+      expect(unknownComposerContext.source).toBe("plus_extras");
+      const unknownComposerReading =
+        unknownComposerContext.surface.getByTestId("context-window-reading");
+      await expect(unknownComposerReading).toHaveText("— / 200K tokens");
+      await expect(unknownComposerReading).toHaveAttribute("data-usage-status", "unknown");
+      await unknownComposerContext.close();
       await openSessionDetailsOnce(page);
       const unknownReading = page.getByTestId("context-window-reading");
       await expect(unknownReading).toHaveText("— / 200K tokens");
@@ -451,6 +470,17 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       await page.goto(`${uiOrigin}/sessions/${encodeURIComponent(zeroRun.sessionId)}`, {
         waitUntil: "networkidle",
       });
+      const zeroComposer = page.locator(".message-box").first();
+      await assertNoStandaloneComposerContextBetweenModelAndMic(zeroComposer, "c37-zero");
+      await assertStablePlusInputToolsMenu(zeroComposer, "c37-zero");
+      const zeroComposerContext = await openPlusContextDialog(page, zeroComposer, {
+        label: "c37-zero",
+      });
+      expect(zeroComposerContext.source).toBe("plus_extras");
+      const zeroComposerReading = zeroComposerContext.surface.getByTestId("context-window-reading");
+      await expect(zeroComposerReading).toHaveText("0 / 200K tokens · 0%");
+      await expect(zeroComposerReading).toHaveAttribute("data-usage-status", "observed");
+      await zeroComposerContext.close();
       await openSessionDetailsOnce(page);
       const zeroReading = page.getByTestId("context-window-reading");
       await expect(zeroReading).toHaveText("0 / 200K tokens · 0%");
@@ -461,13 +491,24 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       await page.goto(`${uiOrigin}/sessions/${encodeURIComponent(positiveRun.sessionId)}`, {
         waitUntil: "networkidle",
       });
-      await openSessionDetailsOnce(page);
       const positiveUsed = positiveRun.usage.contextUsage?.usedTokens ?? 0;
       const positivePct = positiveRun.usage.contextUsage?.usedPercent ?? 0;
+      const positiveExpected = `${formatCompactTokens(positiveUsed)} / 200K tokens · ${positivePct}%`;
+      const positiveComposer = page.locator(".message-box").first();
+      await assertNoStandaloneComposerContextBetweenModelAndMic(positiveComposer, "c37-positive");
+      await assertStablePlusInputToolsMenu(positiveComposer, "c37-positive");
+      const positiveComposerContext = await openPlusContextDialog(page, positiveComposer, {
+        label: "c37-positive",
+      });
+      expect(positiveComposerContext.source).toBe("plus_extras");
+      const positiveComposerReading =
+        positiveComposerContext.surface.getByTestId("context-window-reading");
+      await expect(positiveComposerReading).toHaveText(positiveExpected);
+      await expect(positiveComposerReading).toHaveAttribute("data-usage-status", "observed");
+      await positiveComposerContext.close();
+      await openSessionDetailsOnce(page);
       const positiveReading = page.getByTestId("context-window-reading");
-      await expect(positiveReading).toHaveText(
-        `${formatCompactTokens(positiveUsed)} / 200K tokens · ${positivePct}%`,
-      );
+      await expect(positiveReading).toHaveText(positiveExpected);
       await expect(positiveReading).toHaveAttribute("data-usage-status", "observed");
       await expect(page.getByTestId("details-cost")).toContainText("$0.42");
       await expect(page.getByTestId("session-cost")).toContainText("150k tok");
