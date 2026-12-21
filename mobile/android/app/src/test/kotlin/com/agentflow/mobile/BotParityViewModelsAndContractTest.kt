@@ -159,7 +159,7 @@ class BotParityViewModelsAndContractTest {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
                 flowOf(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) =
                 Result.success(com.agentflow.mobile.core.model.BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
@@ -176,6 +176,7 @@ class BotParityViewModelsAndContractTest {
             botChat = chatRepo,
             botBrowser = browser,
             botOperations = ops,
+            deskRealtime = UnusedDeskRealtimeRepository,
         )
         vm.attach(bot)
         runCurrent()
@@ -252,7 +253,7 @@ class BotParityViewModelsAndContractTest {
         }
     }
 
-    private open class FakeBotOperationsRepo : BotOperationsRepository {
+    private open class FakeBotOperationsRepo : TestBotOperationsRepository {
         override suspend fun loadBotDetail(botId: String) =
             Result.failure<BotDetailSummary>(UnsupportedOperationException())
         override suspend fun toggleBotPaused(botId: String, paused: Boolean) =

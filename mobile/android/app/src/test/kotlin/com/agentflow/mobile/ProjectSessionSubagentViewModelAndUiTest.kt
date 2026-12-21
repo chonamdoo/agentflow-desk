@@ -134,7 +134,7 @@ class ProjectSessionSubagentViewModelAndUiTest {
         )
         val stopCalls = mutableListOf<Pair<String, String>>()
         var snapshotSubagents = persistentListOf(child1, child2)
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
                 ProjectSessionDetail(
                     session = ProjectSessionSummary(sessionId = sessionId, projectId = "proj-1", title = "부모", status = "running"),
@@ -195,7 +195,7 @@ class ProjectSessionSubagentViewModelAndUiTest {
             controllable = true,
             controlId = "ctrl-1",
         )
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loadCalls += 1
                 return Result.success(
@@ -348,7 +348,7 @@ class ProjectSessionSubagentViewModelAndUiTest {
             Result.success(SubagentStopResult(SubagentStopOutcomeStatus.UNKNOWN))
         }
         var stopCalls = 0
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = nextLoad(sessionId)
             override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
                 Result.success("queued")
@@ -425,7 +425,7 @@ class ProjectSessionSubagentViewModelAndUiTest {
             controllable = true,
             controlId = "ctrl-bound-1",
         )
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loadCalls += 1
                 val subagents = if (loadCalls == 1) persistentListOf(observeOnlyChild) else persistentListOf(boundChild)
@@ -477,7 +477,7 @@ class ProjectSessionSubagentViewModelAndUiTest {
             controllable = true,
             controlId = "ctrl-stale-from-before-drop",
         )
-        val repo = object : ProjectSessionRepository {
+        val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = pendingLoad.await()
             override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
                 Result.success("queued")

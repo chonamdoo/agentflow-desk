@@ -71,6 +71,18 @@ import org.junit.Before
 import org.junit.Test
 
 internal interface TestRoomRepository : RoomRepository {
+    override suspend fun checkHeldExecution(
+        context: RoomDeliveryContext,
+        id: String,
+        resumeToken: String?,
+    ): Result<HeldExecutionState> = error("Unexpected checkHeldExecution($id)")
+
+    override suspend fun listRoomMessagesPage(
+        roomId: String,
+        beforeSeq: String?,
+        limit: Int,
+    ): Result<RoomMessagesPage> = Result.failure(UnsupportedOperationException("Unexpected listRoomMessagesPage"))
+
     override suspend fun openThread(roomId: String) = getRoom(roomId).map {
         RoomThreadSnapshot(it, RoomDeliveryContext(roomId, "scope", roomId), null)
     }
@@ -79,6 +91,24 @@ internal interface TestRoomRepository : RoomRepository {
         error("Unexpected retry")
     override suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery): Result<Unit> =
         error("Unexpected discard")
+
+    override suspend fun stopRoom(
+        roomId: String,
+        reason: String?,
+        botId: String?,
+    ): Result<RoomSummary> = if (!botId.isNullOrBlank()) {
+        error("Unexpected stopRoom(botId=$botId)")
+    } else {
+        stopRoom(roomId, reason)
+    }
+
+    override suspend fun commitRoomCard(
+        roomId: String,
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: Map<String, String>?,
+    ): Result<RoomCardCommitResult> = error("Unexpected commitRoomCard($cardId)")
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -373,7 +403,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
                     Result.failure<GenUiSubmission>(UnsupportedOperationException())
             },
-            botChat = object : BotChatRepository {
+            botChat = object : TestBotChatRepository {
                 override suspend fun loadMessages(botId: String, conversationId: String?) =
                     Result.success(BotChatThread())
                 override suspend fun sendMessage(
@@ -397,7 +427,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 override suspend fun resolveWall(botId: String, action: String, runId: String?) =
                     Result.success(Unit)
             },
-            botOperations = object : BotOperationsRepository {
+            botOperations = object : TestBotOperationsRepository {
                 override suspend fun loadBotDetail(botId: String) =
                     Result.failure<BotDetailSummary>(UnsupportedOperationException())
                 override suspend fun toggleBotPaused(botId: String, paused: Boolean) =

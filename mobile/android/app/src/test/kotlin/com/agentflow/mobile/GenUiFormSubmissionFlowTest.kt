@@ -192,12 +192,12 @@ class GenUiFormSubmissionFlowTest {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
                 flowOf(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        val opsRepo = object : BotOperationsRepository {
+        val opsRepo = object : TestBotOperationsRepository {
             override suspend fun loadBotDetail(botId: String) = Result.success(BotDetailSummary(bot = sampleBot(botId = botId)))
             override suspend fun toggleBotPaused(botId: String, paused: Boolean) = Result.success(bot)
             override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) =
@@ -220,6 +220,7 @@ class GenUiFormSubmissionFlowTest {
                     Result.failure<Unit>(UnsupportedOperationException())
             },
             botOperations = opsRepo,
+            deskRealtime = UnusedDeskRealtimeRepository,
         )
     }
 

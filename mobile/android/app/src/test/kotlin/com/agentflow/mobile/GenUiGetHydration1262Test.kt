@@ -324,13 +324,20 @@ class GenUiGetHydration1262Test {
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) =
                 Result.success(BotChatThread(conversationId = "conv-$botId"))
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
+        )
 
         vm.attach(sampleBot("bot-a", "Bot A"))
         advanceUntilIdle()
@@ -379,12 +386,19 @@ class GenUiGetHydration1262Test {
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
+        )
         vm.attach(sampleBot("bot-a"))
         advanceUntilIdle()
 
@@ -426,12 +440,19 @@ class GenUiGetHydration1262Test {
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
+        )
         vm.attach(sampleBot("bot-a"))
         advanceUntilIdle()
         fun allowed() = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>()
@@ -481,12 +502,19 @@ class GenUiGetHydration1262Test {
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
+        )
         vm.attach(sampleBot("bot-a"))
         advanceUntilIdle()
 
@@ -571,12 +599,19 @@ class GenUiGetHydration1262Test {
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
+        )
         vm.attach(sampleBot("bot-a"))
         advanceUntilIdle()
 
@@ -620,12 +655,19 @@ class GenUiGetHydration1262Test {
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
+        )
         vm.attach(sampleBot("bot-a"))
         advanceUntilIdle()
 
@@ -723,12 +765,12 @@ class GenUiGetHydration1262Test {
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
         }
-        val opsRepo = object : BotOperationsRepository {
+        val opsRepo = object : TestBotOperationsRepository {
             override suspend fun loadBotDetail(botId: String) = Result.success(BotDetailSummary(bot = sampleBot(botId)))
             override suspend fun toggleBotPaused(botId: String, paused: Boolean) = Result.success(sampleBot(botId))
             override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) =
@@ -751,6 +793,7 @@ class GenUiGetHydration1262Test {
                     Result.failure<Unit>(UnsupportedOperationException())
             },
             botOperations = opsRepo,
+            deskRealtime = UnusedDeskRealtimeRepository,
         )
 
         vm.attach(sampleBot("bot-a"))

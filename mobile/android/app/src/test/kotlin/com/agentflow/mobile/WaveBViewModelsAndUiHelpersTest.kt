@@ -122,7 +122,7 @@ class WaveBViewModelsAndUiHelpersTest {
             hueSlot = AgentHueSlot.SLOT_1,
             policyEpoch = 1,
         )
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) =
                 Result.success(BotChatThread())
             override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
@@ -162,7 +162,7 @@ class WaveBViewModelsAndUiHelpersTest {
                 ),
             ),
         )
-        val opsRepo = object : BotOperationsRepository {
+        val opsRepo = object : TestBotOperationsRepository {
             override suspend fun loadBotDetail(botId: String) = Result.success(detail)
             override suspend fun toggleBotPaused(botId: String, paused: Boolean) = Result.success(bot)
             override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) =
@@ -192,6 +192,7 @@ class WaveBViewModelsAndUiHelpersTest {
                     Result.failure<Unit>(UnsupportedOperationException())
             },
             botOperations = opsRepo,
+            deskRealtime = UnusedDeskRealtimeRepository,
         )
 
         vm.attach(bot)

@@ -156,14 +156,13 @@ interface BotChatRepository {
     suspend fun stopConversation(
         botId: String,
         conversationId: String,
-    ): Result<Unit> = Result.failure(UnsupportedOperationException("Conversation stop is not configured"))
+    ): Result<Unit>
     suspend fun loadMcpInstalls(): Result<List<com.agentflow.mobile.core.model.McpInstallSummary>> = Result.success(emptyList())
     suspend fun toggleBotMcpInstall(
         installId: String,
         botId: String,
         enabled: Boolean,
-    ): Result<com.agentflow.mobile.core.model.McpInstallSummary> =
-        Result.failure(UnsupportedOperationException("MCP toggle is not configured"))
+    ): Result<com.agentflow.mobile.core.model.McpInstallSummary>
     suspend fun loadMcpPreview(
         projectId: String? = null,
         botId: String? = null,
@@ -298,13 +297,11 @@ interface QuickInstructionRepository {
     ): Result<HomeInstructionReceipt> = send(sessionId, text, selection)
     suspend fun sendHomeProjectRequest(
         input: com.agentflow.mobile.core.model.HomeProjectRequestInput,
-    ): Result<com.agentflow.mobile.core.model.HomeProjectRequestResult> =
-        Result.failure(UnsupportedOperationException("프로젝트 직접 요청을 지원하지 않습니다"))
+    ): Result<com.agentflow.mobile.core.model.HomeProjectRequestResult>
     suspend fun confirmHomeProjectRequest(
         bindingId: String,
         input: com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput,
-    ): Result<com.agentflow.mobile.core.model.HomeProjectRequestResult> =
-        Result.failure(UnsupportedOperationException("프로젝트 대상 확정을 지원하지 않습니다"))
+    ): Result<com.agentflow.mobile.core.model.HomeProjectRequestResult>
 }
 
 interface ProjectSessionRepository {
@@ -325,23 +322,13 @@ interface ProjectSessionRepository {
         quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
         excludeMemoryIds: List<String>,
         clientMessageId: String?,
-    ): Result<String> = if (
-        quoteRefs.isNotEmpty() ||
-        excludeMemoryIds.isNotEmpty() ||
-        !clientMessageId.isNullOrBlank()
-    ) {
-        Result.failure(UnsupportedOperationException("대화 회상 인용 또는 기억 제외 전송을 지원하지 않는 저장소입니다."))
-    } else {
-        sendMessage(sessionId, text, selection, attachments)
-    }
-    suspend fun interruptSession(sessionId: String): Result<String> =
-        Result.failure(UnsupportedOperationException("중단 기능을 지원하지 않습니다"))
+    ): Result<String>
+    suspend fun interruptSession(sessionId: String): Result<String>
     suspend fun stopSubagent(
         sessionId: String,
         itemId: String,
         controlId: String,
-    ): Result<SubagentStopResult> =
-        Result.failure(UnsupportedOperationException("하위 에이전트 개별 중지를 지원하지 않습니다"))
+    ): Result<SubagentStopResult>
 }
 
 interface NotificationReadStore {
@@ -397,29 +384,21 @@ interface BotOperationsRepository {
         Result.success(emptyList())
     suspend fun loadBotAutomations(botId: String): Result<List<BotAutomationSummary>> =
         Result.success(emptyList())
-    suspend fun deleteBot(botId: String): Result<Unit> =
-        Result.failure(UnsupportedOperationException("deleteBot is not configured"))
-    suspend fun loadScheduleCalendar(tzOffsetMinutes: Int = 540): Result<ScheduleCalendarSnapshot> =
-        Result.failure(UnsupportedOperationException("loadScheduleCalendar is not configured"))
+    suspend fun deleteBot(botId: String): Result<Unit>
+    suspend fun loadScheduleCalendar(tzOffsetMinutes: Int = 540): Result<ScheduleCalendarSnapshot>
     suspend fun parseNaturalLanguageSchedule(
         text: String,
         tzOffsetMinutes: Int = 540,
-    ): Result<ParsedScheduleDraft> =
-        Result.failure(UnsupportedOperationException("parseNaturalLanguageSchedule is not configured"))
-    suspend fun createRoutine(botId: String, spec: RoutineWriteSpec): Result<BotRoutineSummary> =
-        Result.failure(UnsupportedOperationException("createRoutine is not configured"))
+    ): Result<ParsedScheduleDraft>
+    suspend fun createRoutine(botId: String, spec: RoutineWriteSpec): Result<BotRoutineSummary>
     suspend fun updateRoutine(
         botId: String,
         routineId: String,
         spec: RoutineWriteSpec,
-    ): Result<BotRoutineSummary> =
-        Result.failure(UnsupportedOperationException("updateRoutine is not configured"))
-    suspend fun deleteRoutine(botId: String, routineId: String): Result<Unit> =
-        Result.failure(UnsupportedOperationException("deleteRoutine is not configured"))
-    suspend fun runRoutineNow(botId: String, routineId: String): Result<String> =
-        Result.failure(UnsupportedOperationException("runRoutineNow is not configured"))
-    suspend fun setBotExecutionMode(botId: String, executionMode: String): Result<BotSummary> =
-        Result.failure(UnsupportedOperationException("setBotExecutionMode is not configured"))
+    ): Result<BotRoutineSummary>
+    suspend fun deleteRoutine(botId: String, routineId: String): Result<Unit>
+    suspend fun runRoutineNow(botId: String, routineId: String): Result<String>
+    suspend fun setBotExecutionMode(botId: String, executionMode: String): Result<BotSummary>
 }
 
 interface SessionRecoveryRepository {
@@ -434,8 +413,7 @@ interface DeskRealtimeRepository {
 }
 
 interface RoomRepository {
-    suspend fun checkHeldExecution(context: RoomDeliveryContext, id: String, resumeToken: String?): Result<HeldExecutionState> =
-        Result.failure(UnsupportedOperationException())
+    suspend fun checkHeldExecution(context: RoomDeliveryContext, id: String, resumeToken: String?): Result<HeldExecutionState>
 
     suspend fun listRooms(): Result<List<RoomSummary>>
     suspend fun getRoom(roomId: String): Result<RoomSummary>
@@ -443,9 +421,7 @@ interface RoomRepository {
         roomId: String,
         beforeSeq: String? = null,
         limit: Int = DEFAULT_ROOM_MESSAGES_PAGE_SIZE,
-    ): Result<RoomMessagesPage> = Result.failure(
-        UnsupportedOperationException("메시지 페이지 조회를 지원하지 않는 저장소입니다."),
-    )
+    ): Result<RoomMessagesPage>
     suspend fun createRoom(
         name: String,
         botIds: List<String>,
@@ -475,20 +451,14 @@ interface RoomRepository {
         roomId: String,
         reason: String? = null,
         botId: String?,
-    ): Result<RoomSummary> = if (!botId.isNullOrBlank()) {
-        Result.failure(UnsupportedOperationException("개별 봇 중단 기능을 지원하지 않는 저장소입니다."))
-    } else {
-        stopRoom(roomId, reason)
-    }
+    ): Result<RoomSummary>
     suspend fun commitRoomCard(
         roomId: String,
         cardId: String,
         actionKind: RoomCardActionKind,
         optionId: String? = null,
         params: Map<String, String>? = null,
-    ): Result<RoomCardCommitResult> = Result.failure(
-        UnsupportedOperationException("카드 실행을 지원하지 않는 저장소입니다."),
-    )
+    ): Result<RoomCardCommitResult>
     fun observeRealtimeEvents(): Flow<DeskRealtimeEvent>
 
     companion object {

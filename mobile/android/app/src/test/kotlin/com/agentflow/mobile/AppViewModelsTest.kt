@@ -553,7 +553,7 @@ class AppViewModelsTest {
                 return channel
             }
         }
-        val chatRepo = object : BotChatRepository {
+        val chatRepo = object : TestBotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
                 Result.success(
                     BotChatThread(
@@ -574,6 +574,9 @@ class AppViewModelsTest {
             observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
             genUi = genUiRepo,
             botChat = chatRepo,
+            botBrowser = UnusedBotBrowserRepository,
+            botOperations = UnusedBotOperationsRepository,
+            deskRealtime = UnusedDeskRealtimeRepository,
         )
 
         val botRun1 = BotSummary(
@@ -851,7 +854,7 @@ class AppViewModelsTest {
         val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 4)
         var loadCount = 0
 
-        val repo = object : QuickInstructionRepository {
+        val repo = object : TestQuickInstructionRepository {
             override suspend fun resolveSession(): Result<ProjectSessionSummary> = Result.success(
                 ProjectSessionSummary(
                     sessionId = "orch-1",
@@ -976,7 +979,7 @@ class AppViewModelsTest {
         val stalePollGate = kotlinx.coroutines.CompletableDeferred<Result<ProjectSessionDetail>>()
         var loadCall = 0
 
-        val repo = object : QuickInstructionRepository {
+        val repo = object : TestQuickInstructionRepository {
             override suspend fun resolveSession(): Result<ProjectSessionSummary> = Result.success(
                 ProjectSessionSummary("orch-1", "", "홈", sessionStatus),
             )
@@ -1078,7 +1081,7 @@ class AppViewModelsTest {
         val sentInputs = mutableListOf<HomeProjectRequestInput>()
         val confirmedIds = mutableListOf<String>()
 
-        val repo = object : QuickInstructionRepository {
+        val repo = object : TestQuickInstructionRepository {
             override suspend fun resolveSession() = Result.failure<ProjectSessionSummary>(UnsupportedOperationException())
             override suspend fun loadSession(sessionId: String) = Result.failure<ProjectSessionDetail>(UnsupportedOperationException())
             override suspend fun send(sessionId: String?, text: String, selection: ChatModelOption?) =
@@ -1262,7 +1265,7 @@ class AppViewModelsTest {
     @Test
     fun briefingViewModelMarksConnectionLostWhenResolveSessionFailsWithIoError() = runTest(mainDispatcher) {
         var shouldFail = true
-        val repo = object : QuickInstructionRepository {
+        val repo = object : TestQuickInstructionRepository {
             override suspend fun resolveSession(): Result<ProjectSessionSummary> =
                 if (shouldFail) {
                     Result.failure(IOException("Failed to connect to /10.0.2.2:19122"))

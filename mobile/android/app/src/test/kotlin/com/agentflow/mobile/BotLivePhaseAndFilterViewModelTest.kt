@@ -96,7 +96,7 @@ class BotLivePhaseAndFilterViewModelTest {
                 Result.failure<ByteArray>(UnsupportedOperationException())
             override suspend fun resolveWall(botId: String, action: String, runId: String?) = Result.success(Unit)
         },
-        botOperations = object : BotOperationsRepository {
+        botOperations = object : TestBotOperationsRepository {
             override suspend fun loadBotDetail(botId: String) =
                 Result.failure<BotDetailSummary>(UnsupportedOperationException())
             override suspend fun toggleBotPaused(botId: String, paused: Boolean) =
@@ -131,7 +131,7 @@ class BotLivePhaseAndFilterViewModelTest {
             phase = BotMessagePhase.PENDING,
             isFinal = false,
         )
-        val repo = object : BotChatRepository {
+        val repo = object : TestBotChatRepository {
             override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
                 loadCalls++
@@ -311,7 +311,7 @@ class BotLivePhaseAndFilterViewModelTest {
         val serverMessages = mutableListOf<BotChatMessage>()
         var loadCalls = 0
         var sendIndex = 0
-        val repo = object : BotChatRepository {
+        val repo = object : TestBotChatRepository {
             override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
                 loadCalls++
@@ -428,7 +428,7 @@ class BotLivePhaseAndFilterViewModelTest {
             isFinal = false,
         )
         var loadCalls = 0
-        val repo = object : BotChatRepository {
+        val repo = object : TestBotChatRepository {
             override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
                 loadCalls++
@@ -496,7 +496,7 @@ class BotLivePhaseAndFilterViewModelTest {
             phase = BotMessagePhase.DONE,
             isFinal = true,
         )
-        val repo = object : BotChatRepository {
+        val repo = object : TestBotChatRepository {
             override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
                 loadIndex++
@@ -594,7 +594,7 @@ class BotLivePhaseAndFilterViewModelTest {
             isFinal = false,
         )
         var loadCalls = 0
-        val repo = object : BotChatRepository {
+        val repo = object : TestBotChatRepository {
             override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
                 loadCalls++
@@ -661,7 +661,7 @@ class BotLivePhaseAndFilterViewModelTest {
             isFinal = true,
         )
         var loadCalls = 0
-        val repo = object : BotChatRepository {
+        val repo = object : TestBotChatRepository {
             override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
                 loadCalls++
@@ -721,7 +721,7 @@ class BotLivePhaseAndFilterViewModelTest {
         val bot = sampleBot()
         val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
         val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 8)
-        val repo = object : BotChatRepository {
+        val repo = object : TestBotChatRepository {
             override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
                 Result.success(BotChatThread(conversationId = "conv-1", messages = emptyList()))
@@ -768,7 +768,7 @@ class BotLivePhaseAndFilterViewModelTest {
             lastTestOk = true,
             lastToolCount = 2,
         )
-        val repo = object : BotChatRepository {
+        val repo = object : TestBotChatRepository {
             override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
             override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
                 Result.success(BotChatThread(conversationId = "conv-1", messages = emptyList()))
@@ -800,7 +800,7 @@ class BotLivePhaseAndFilterViewModelTest {
         )
     }
 
-    private class GatedSendRepository : BotChatRepository {
+    private class GatedSendRepository : TestBotChatRepository {
         val gate = CompletableDeferred<Result<BotChatSendResult>>()
         val sentBotIds = mutableListOf<String>()
 
@@ -979,7 +979,7 @@ class BotLivePhaseAndFilterViewModelTest {
 
     private class GatedStopRepository(
         private val pendingMessagesByBot: MutableMap<String, List<BotChatMessage>>,
-    ) : BotChatRepository {
+    ) : TestBotChatRepository {
         val stopGates = mutableListOf<CompletableDeferred<Result<Unit>>>()
         val stopCalls = mutableListOf<Pair<String, String>>()
 
@@ -1039,7 +1039,7 @@ class BotLivePhaseAndFilterViewModelTest {
                     Result.failure<ByteArray>(UnsupportedOperationException())
                 override suspend fun resolveWall(botId: String, action: String, runId: String?) = Result.success(Unit)
             },
-            botOperations = object : BotOperationsRepository {
+            botOperations = object : TestBotOperationsRepository {
                 override suspend fun loadBotDetail(botId: String) =
                     Result.failure<BotDetailSummary>(UnsupportedOperationException())
                 override suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary> {
