@@ -573,7 +573,7 @@ export function StartComposer({
         textareaRef={ref}
         aboveBox={renderHomeTargetSelector(activeHomeController, isBusy)}
         pinnedBanner={pinnedBanner}
-        projectStart={focusedStart}
+        newConversation
         focusOnMount={(role === "orchestrator" || focusedStart) && !drawerNav}
         combobox={
           suggestions.open
