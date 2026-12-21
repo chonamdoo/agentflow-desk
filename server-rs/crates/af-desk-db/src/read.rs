@@ -9,10 +9,12 @@ use rusqlite::{
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+#[cfg(any(test, feature = "test-support"))]
+use crate::models::EventRecord;
 use crate::models::{
     ActivitySummary, AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow,
     ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
-    AutomationSpendRecord, EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
+    AutomationSpendRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
     ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
     SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
@@ -470,6 +472,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_events_after(
         &self,
         after_seq: i64,
@@ -1562,6 +1565,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn usage_report(
         &self,
         from: &str,
@@ -1571,6 +1575,7 @@ impl DeskDb {
         self.usage_report_with_tz(from, to, project_id, 0)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn usage_report_with_tz(
         &self,
         from: &str,
@@ -2406,6 +2411,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn usage_csv(
         &self,
         from: &str,
@@ -2558,10 +2564,12 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn usage_session(&self, session_id: &str) -> Result<UsageSessionSummary, DbError> {
         self.usage_session_in_range(session_id, None, None, 0)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn usage_session_in_range(
         &self,
         session_id: &str,
@@ -3318,13 +3326,6 @@ impl DeskDb {
                 billing,
             }, accounts))
         })
-    }
-
-    pub fn usage_budgets(&self, data_dir: Option<&Path>) -> UsageBudgetsResponse {
-        self.usage_budgets_with_tz(data_dir, 0)
-            .unwrap_or(UsageBudgetsResponse {
-                budgets: Vec::new(),
-            })
     }
 
     pub fn usage_budgets_with_tz(

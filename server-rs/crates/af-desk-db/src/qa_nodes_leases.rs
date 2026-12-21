@@ -1847,12 +1847,8 @@ impl DeskDb {
         })
     }
 
-    /// Sweeps expired QA leases using the process monotonic clock.
-    pub fn sweep_expired_qa_leases(&self) -> Result<(usize, usize), DbError> {
-        self.sweep_expired_qa_leases_at(now_mono_ms())
-    }
-
     /// Sweeps expired QA leases at an explicit monotonic timestamp (useful for deterministic tests).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn sweep_expired_qa_leases_at(
         &self,
         current_mono_ms: i64,

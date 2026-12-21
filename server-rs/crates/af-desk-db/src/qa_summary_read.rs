@@ -336,16 +336,6 @@ impl DeskDb {
         })
     }
 
-    /// Reads a scoped QA request summary for `bot_id`.
-    pub fn get_scoped_qa_request_summary(
-        &self,
-        bot_id: &str,
-        request_id: &str,
-    ) -> Result<Option<QaRequestSummary>, DbError> {
-        let (summary, _) = self.get_scoped_qa_request_summary_with_stats(bot_id, request_id)?;
-        Ok(summary)
-    }
-
     /// Reads the bot's active bound provider harness without creating turn context rows.
     pub fn get_active_bot_binding_harness(&self, bot_id: &str) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| {

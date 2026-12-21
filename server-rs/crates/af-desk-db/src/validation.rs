@@ -11,6 +11,7 @@ pub fn clamp_page_limit(limit: usize) -> usize {
 }
 
 /// Clamps requested concurrent jobs into `1..=MAX_CONCURRENT_JOBS_CAP` (and optional sub-cap).
+#[cfg(test)]
 pub fn bound_max_concurrent_jobs(requested: usize, max_cap: Option<usize>) -> usize {
     let effective_cap = max_cap
         .unwrap_or(MAX_CONCURRENT_JOBS_CAP)

@@ -241,3 +241,65 @@ fn lease_that_expires_while_evidence_is_verified_is_stale_and_not_recorded() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn qa_evidence_reads_prefer_structured_host_columns_over_record_json() {
+    let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+        .expect("open_in_memory");
+    let created = db
+        .create_qa_evidence(
+            &json!({
+                "evidenceId": "ev-conflict-1",
+                "projectId": "proj-ev",
+                "runId": "run-ev",
+                "layer": "release_build",
+                "hostCli": "codex",
+                "externalManualHandoff": true,
+                "verdict": { "status": "pass" }
+            }),
+            "owner-host",
+        )
+        .expect("create_qa_evidence");
+    assert_eq!(created["evidenceId"], "ev-conflict-1");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_evidence_records \
+             SET record_json = ?2 \
+             WHERE evidence_id = ?1",
+            rusqlite::params![
+                "ev-conflict-1",
+                json!({
+                    "evidenceId": "ev-conflict-1",
+                    "hostCli": "spoofed-cli",
+                    "externalManualHandoff": false,
+                    "submittedBy": "spoofed-user",
+                    "submittedAt": "1970-01-01T00:00:00Z",
+                    "verdict": { "status": "fail" }
+                })
+                .to_string()
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("tamper record_json");
+
+    let one = db
+        .get_qa_evidence("ev-conflict-1")
+        .expect("get_qa_evidence");
+    assert_eq!(one["hostCli"], "codex");
+    assert_eq!(one["externalManualHandoff"], true);
+    assert_eq!(one["submittedBy"], "owner-host");
+    assert_ne!(one["submittedAt"], "1970-01-01T00:00:00Z");
+    assert_eq!(one["verdict"]["status"], "pass");
+
+    let listed = db
+        .list_qa_evidence(Some("proj-ev"), Some("run-ev"), Some("release_build"))
+        .expect("list_qa_evidence");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["hostCli"], "codex");
+    assert_eq!(listed[0]["externalManualHandoff"], true);
+    assert_eq!(listed[0]["submittedBy"], "owner-host");
+    assert_ne!(listed[0]["submittedAt"], "1970-01-01T00:00:00Z");
+    assert_eq!(listed[0]["verdict"]["status"], "pass");
+}

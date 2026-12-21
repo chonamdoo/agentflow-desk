@@ -2291,8 +2291,8 @@ pub(crate) fn create_bot_routine_on_tx(
     )?;
     tx.execute(
         "INSERT OR REPLACE INTO trigger_routine_state \
-         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
-         VALUES (?1, ?2, NULL, 0, ?3)",
+         (routine_id, bot_id, state) \
+         VALUES (?1, ?2, ?3)",
         params![routine_id, bid, pipeline_state],
     )?;
     append_event_on_conn(
@@ -4238,10 +4238,12 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_bot_chat_turn(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
         self.upsert_bot_chat_turn_with_initial_content(bot_id, body, None)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_bot_chat_turn_with_initial_content(
         &self,
         bot_id: &str,
@@ -4251,6 +4253,7 @@ impl DeskDb {
         self.upsert_checked_bot_chat_turn(bot_id, body, initial_assistant_content, Ok(()))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_checked_bot_chat_turn(
         &self,
         bot_id: &str,
@@ -4447,6 +4450,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_chat_message_content(
         &self,
         message_id: &str,
@@ -4459,6 +4463,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_chat_message_content_with_phase(
         &self,
         message_id: &str,
@@ -4474,6 +4479,7 @@ impl DeskDb {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_bot_chat_message_content_with_phase_and_tool_events(
         &self,
         message_id: &str,
@@ -5665,6 +5671,7 @@ impl DeskDb {
         self.get_bot_page(&bid, page_id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_workflow_run(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
         let _ = self.get_bot(bot_id)?;
         let wf_run_id = new_uuid();
@@ -5722,6 +5729,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_connector(&self, input: &Value) -> Result<Value, DbError> {
         let id = input
             .get("id")
@@ -5902,6 +5910,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_provider_binding(
         &self,
         binding_id: &str,
@@ -6232,6 +6241,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn switch_bot_binding(
         &self,
         bot_id: &str,
@@ -6279,10 +6289,6 @@ impl DeskDb {
             })
         })?;
         self.get_bot(&bid)
-    }
-
-    pub fn upsert_p4_room(&self, body: &Value) -> Result<Value, DbError> {
-        self.create_or_upsert_p4_room(body)
     }
 
     pub fn upsert_exec_host(&self, body: &Value) -> Result<Value, DbError> {
@@ -6901,8 +6907,8 @@ impl DeskDb {
                     )?;
                     tx.execute(
                         "INSERT OR REPLACE INTO trigger_routine_state \
-                         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
-                         VALUES (?1, ?2, NULL, 0, 'paused')",
+                         (routine_id, bot_id, state) \
+                         VALUES (?1, ?2, 'paused')",
                         params![scoped_id, bid],
                     )?;
                     append_event_on_conn(
@@ -7188,8 +7194,8 @@ impl DeskDb {
                 let next_state = if new_disabled { "paused" } else { "enabled" };
                 tx.execute(
                     "INSERT OR REPLACE INTO trigger_routine_state \
-                     (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
-                     VALUES (?1, ?2, NULL, 0, ?3)",
+                     (routine_id, bot_id, state) \
+                     VALUES (?1, ?2, ?3)",
                     params![resolved, bid, next_state],
                 )?;
                 append_event_on_conn(
@@ -7309,19 +7315,6 @@ impl DeskDb {
                 |r| r.get(0),
             )?;
             Ok(has_chat)
-        })
-    }
-
-    pub fn mark_first_chat_routine_triggered(
-        &self,
-        bot_id: &str,
-        routine_id: &str,
-        triggered_at_ms: i64,
-    ) -> Result<bool, DbError> {
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                mark_first_chat_triggered_on_conn(tx, bot_id, routine_id, triggered_at_ms)
-            })
         })
     }
 
@@ -7668,6 +7661,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_bot_run_event(
         &self,
         run_id: &str,
@@ -8892,6 +8886,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_bot_tool_intent(
         &self,
         input: RecordToolIntentInput<'_>,

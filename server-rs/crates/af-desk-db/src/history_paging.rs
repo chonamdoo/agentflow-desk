@@ -491,6 +491,7 @@ impl DeskDb {
     }
 
     /// Stores a redacted tool output capped at 64 KiB and returns its 16 KiB wire preview metadata.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn store_tool_output_blob(
         &self,
         owner_kind: &str,
@@ -699,44 +700,6 @@ impl DeskDb {
             )
             .optional()
             .map_err(DbError::from)
-        })
-    }
-
-    /// Lists 1:1 bot messages eligible for DC1-safe compaction, excluding approval-linked and run-linked rows.
-    pub fn list_dc1_safe_bot_messages_for_compaction(
-        &self,
-        bot_id: &str,
-        conversation_id: &str,
-        after_seq: i64,
-        before_seq: i64,
-    ) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT message_id, seq, role, content, created_at
-                 FROM bot_chat_messages
-                 WHERE bot_id = ?1
-                   AND conversation_id = ?2
-                   AND seq > ?3
-                   AND seq < ?4
-                   AND linked_approval_id IS NULL
-                   AND linked_run_id IS NULL
-                 ORDER BY seq ASC",
-            )?;
-            let rows = stmt
-                .query_map(
-                    params![bot_id, conversation_id, after_seq, before_seq],
-                    |r| {
-                        Ok(json!({
-                            "messageId": r.get::<_, String>(0)?,
-                            "seq": r.get::<_, i64>(1)?,
-                            "role": r.get::<_, String>(2)?,
-                            "content": r.get::<_, String>(3)?,
-                            "createdAt": r.get::<_, i64>(4)?,
-                        }))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
         })
     }
 

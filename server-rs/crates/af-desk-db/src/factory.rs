@@ -711,6 +711,7 @@ fn parse_existing_loop_object(raw: Option<String>) -> Value {
 
 impl DeskDb {
     /// Atomically updates `projects.autonomy_mode`, optional `projects.factory_limits`, and synchronizes `factory_loops`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_project_factory_mode(
         &self,
         project_id: &str,
@@ -720,6 +721,7 @@ impl DeskDb {
         self.set_project_factory_mode_at(project_id, mode, limits, Utc::now().timestamp())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_project_factory_mode_at(
         &self,
         project_id: &str,
@@ -1069,52 +1071,6 @@ impl DeskDb {
                         worker,
                     },
                     false,
-                    &now,
-                )
-            })
-        })
-    }
-
-    pub fn record_factory_tick_request(
-        &self,
-        project_id: &str,
-        live_worker: Option<&Value>,
-    ) -> Result<Value, DbError> {
-        let pid = project_id.to_string();
-        let live_worker_val = live_worker.cloned();
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let project = validate_factory_control_on_conn(tx, &pid, "tick")?;
-                let (existing_state, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
-                let state = existing_state
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "idle".to_string());
-                let loop_obj = parse_existing_loop_object(existing_loop);
-                let worker_val = live_worker_val
-                    .clone()
-                    .unwrap_or_else(|| extract_worker_status(Some(&loop_obj)));
-                let reason = worker_val
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or(FACTORY_WORKER_DETACHED_REASON)
-                    .to_string();
-                write_factory_control_record_on_conn(
-                    tx,
-                    &project,
-                    loop_obj,
-                    &FactoryPassOutcome {
-                        action: "tick".to_string(),
-                        state,
-                        executed: false,
-                        executed_count: 0,
-                        intaken_queued: 0,
-                        intaken_ignored: 0,
-                        builds_started: 0,
-                        fallback_reason: reason,
-                        worker: worker_val,
-                    },
-                    live_worker_val.is_some(),
                     &now,
                 )
             })
@@ -1491,6 +1447,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_factory_item_events(
         &self,
         project_id: &str,
@@ -1921,6 +1878,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn merge_factory_loop_state(
         &self,
         project_id: &str,
@@ -2003,6 +1961,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_factory_loop_state(
         &self,
         project_id: &str,
@@ -2033,6 +1992,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_factory_item(
         &self,
         project_id: &str,
@@ -2698,14 +2658,6 @@ impl DeskDb {
                 }))
             })
         })
-    }
-
-    pub fn factory_scorecard(&self, project_id: &str, days: i64) -> Result<Value, DbError> {
-        self.factory_scorecard_with_reverts(
-            project_id,
-            days,
-            &FactoryRevertScan::unavailable("git_scan_not_run"),
-        )
     }
 
     pub fn factory_scorecard_merge_targets(

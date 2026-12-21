@@ -3,10 +3,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+#[cfg(any(test, feature = "test-support"))]
+use crate::rooms::verify_turn_seq_cas;
 use crate::rooms::{
     RoomMessageMeta, emit_room_message_event_tx, emit_room_updated_event_tx,
     insert_room_message_tx, load_room_members, load_room_meta, load_room_row, open_fresh_chain_tx,
-    serialize_room_summary, set_room_meta_tx, verify_turn_seq_cas,
+    serialize_room_summary, set_room_meta_tx,
 };
 use crate::write::{new_uuid, now_millis, set_policy_flag_on_tx, with_write_tx};
 
@@ -660,6 +662,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn enqueue_p4_room_queue(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
         self.enqueue_p4_room_queue_inner(room_id, body, None)
     }
@@ -674,6 +677,7 @@ impl DeskDb {
         self.enqueue_p4_room_queue_inner(room_id, body, Some(grant_flags))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn enqueue_p4_room_queue_inner(
         &self,
         room_id: &str,

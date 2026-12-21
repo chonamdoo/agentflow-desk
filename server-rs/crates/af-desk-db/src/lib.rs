@@ -199,10 +199,9 @@ pub use starter_issues::{
 pub use subagent_stop::{InsertSubagentStopParams, SubagentStopRecord, SubagentStopState};
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{
-    MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, bound_max_concurrent_jobs, build_utf8_safe_snippet,
-    clamp_page_limit, truncate_preview_ellipsis, truncate_utf8_bytes, truncate_utf8_chars,
-    validate_calendar_date, validate_clock_time, validate_schedule_payload_dates,
-    validate_strict_datetime,
+    MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, build_utf8_safe_snippet, clamp_page_limit,
+    truncate_preview_ellipsis, truncate_utf8_bytes, truncate_utf8_chars, validate_calendar_date,
+    validate_clock_time, validate_schedule_payload_dates, validate_strict_datetime,
 };
 pub use work_items::{
     ERR_EVIDENCE_REQUIRED_FOR_COMPLETION, ERR_MCP_CONSTRAINT_IMMUTABLE,

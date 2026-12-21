@@ -162,11 +162,6 @@ impl DeskDb {
         })
     }
 
-    pub fn update_runner_ack(&self, runner_id: &str, last_acked_seq: i64) -> Result<(), DbError> {
-        let _ = self.record_runner_ack(runner_id, last_acked_seq)?;
-        Ok(())
-    }
-
     /// Persists a runner's outbound ACK checkpoint monotonically and returns the committed seq.
     pub fn record_runner_ack(&self, runner_id: &str, last_acked_seq: i64) -> Result<i64, DbError> {
         let now = now_iso();
@@ -203,6 +198,7 @@ impl DeskDb {
     }
 
     /// Returns the durable highest accepted inbound sequence for `(runner_id, stream_epoch)`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn get_runner_stream_checkpoint(
         &self,
         runner_id: &str,
@@ -588,6 +584,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_bot_run_events_after(
         &self,
         bot_id: &str,

@@ -365,24 +365,6 @@ impl DeskDb {
         })
     }
 
-    pub fn get_channel_ticket(
-        &self,
-        action_id: &str,
-    ) -> Result<Option<ChannelActionTicketRecord>, DbError> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT action_id, record_id, provider, channel_id, project, run, action_key, \
-                        op, choice_index, choice_key, created_at, expires_at, consumed_at \
-                 FROM channel_action_tickets \
-                 WHERE action_id = ?1 AND status != 'revoked'",
-                [action_id],
-                map_channel_ticket_row,
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-    }
-
     pub fn get_channel_ticket_with_status(
         &self,
         action_id: &str,
