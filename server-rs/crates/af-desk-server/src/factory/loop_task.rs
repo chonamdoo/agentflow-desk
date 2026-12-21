@@ -771,7 +771,8 @@ impl FactorySupervisor {
         }
     }
 
-    pub async fn request_tick(self: &Arc<Self>, project_id: &str) {
+    #[cfg(test)]
+    async fn request_tick(self: &Arc<Self>, project_id: &str) {
         let pid = project_id.to_string();
         let is_autonomous = run_db(&self.db, move |db| db.get_project(&pid))
             .await
@@ -810,6 +811,7 @@ impl FactorySupervisor {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn has_project_task(&self, project_id: &str) -> bool {
         let map = self
             .projects
@@ -818,6 +820,7 @@ impl FactorySupervisor {
         map.contains_key(project_id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn active_project_task_count(&self) -> usize {
         let map = self
             .projects
@@ -866,6 +869,7 @@ impl FactorySupervisor {
             .clone()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn worker_status_for_project(&self, project_id: &str) -> FactoryWorkerStatus {
         self.live_worker_status_for_project(project_id)
             .unwrap_or_else(FactoryWorkerStatus::detached)

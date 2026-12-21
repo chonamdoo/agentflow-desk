@@ -217,6 +217,10 @@ SERVER_TEST_TARGETS=(
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"
   "codex_multi_login_e2e"
+  "cache_prefix_hygiene"
+  "decision_card_hostile_fixtures"
+  "factory_ports_fakes"
+  "ui_design_skill_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -265,7 +269,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-vault|--test keychain_file"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix"
-  "$DESK_SERVER_PKG|--test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key"
+  "$DESK_SERVER_PKG|--test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key --bin desk-doctor"
   "af-review-gate|--lib --test attribute --test calibrate --test shadow_and_breaker --test eval_b8"
 )
 

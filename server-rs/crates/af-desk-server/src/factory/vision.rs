@@ -726,7 +726,8 @@ pub struct ProjectDiffGateInput<'a> {
     pub comment_policy_summary: &'a [String],
 }
 
-pub fn evaluate_project_diff_gates(
+#[cfg(test)]
+fn evaluate_project_diff_gates(
     input: &ProjectDiffGateInput<'_>,
 ) -> Result<GateReport, VisionPolicyError> {
     Ok(evaluate_project_diff_gates_with_manifest(input)?.0)
@@ -758,7 +759,8 @@ pub fn evaluate_project_diff_gates_with_manifest(
     }))
 }
 
-pub fn check_project_protected_paths(
+#[cfg(test)]
+fn check_project_protected_paths(
     project_root: &Path,
     configured_vision_path: &str,
     base_limits: &FactoryLimits,

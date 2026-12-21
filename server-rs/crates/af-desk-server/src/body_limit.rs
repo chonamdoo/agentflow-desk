@@ -44,16 +44,6 @@ pub fn is_mcp_path(decoded_path: &str) -> bool {
     decoded_path == "/mcp" || decoded_path.starts_with("/mcp/")
 }
 
-pub fn resolve_request_body_limit(method: &Method, decoded_path: &str) -> usize {
-    if is_mcp_path(decoded_path) {
-        return MCP_BODY_LIMIT_BYTES;
-    }
-    if !decoded_path.starts_with("/api/") && decoded_path != "/api" {
-        return ATTACHMENT_API_BODY_LIMIT_BYTES;
-    }
-    resolve_api_body_limit(method, decoded_path)
-}
-
 pub fn resolve_api_body_limit(method: &Method, pathname: &str) -> usize {
     let trimmed = pathname.strip_suffix('/').unwrap_or(pathname);
     let normalized = if trimmed == "/api" || trimmed.starts_with("/api/") {

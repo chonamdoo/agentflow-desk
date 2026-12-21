@@ -1515,6 +1515,7 @@ fn extract_acp_tool_approval_fields(
 }
 
 /// Computes the non-interactive ACP `session/request_permission` response for `profile` and `policy`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn permission_outcome_for_policy(
     profile: ToolProfile,
     policy: TurnPermissionPolicy,
@@ -4104,6 +4105,7 @@ async fn run_agy_acp_turn_with_identity_guard(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn run_agy_pm_turn_with_sandbox_config(
     command: Command,
     plan: &AcpTurnPlan,
@@ -4137,6 +4139,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
     command: Command,
     plan: &AcpTurnPlan,
@@ -4171,6 +4174,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn run_agy_pm_turn_with_default_sandbox(
     command: Command,
     plan: &AcpTurnPlan,
@@ -4180,6 +4184,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox(
     run_agy_pm_turn_with_default_sandbox_and_host(command, plan, cwd, None, false, support).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn probe_sandboxed_agy_acp_session_new_with_support(
     bin: &Path,
     cwd: &Path,
@@ -4297,20 +4302,6 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
             })
         }
     }
-}
-
-pub async fn probe_sandboxed_agy_acp_session_new(
-    bin: &Path,
-    cwd: &Path,
-    config: &crate::providers::agy_sandbox_profile::AgyPmSandboxConfig,
-) -> Result<(u64, String), AgyPmSandboxTurnError> {
-    probe_sandboxed_agy_acp_session_new_with_support(
-        bin,
-        cwd,
-        config,
-        crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support(),
-    )
-    .await
 }
 
 pub(crate) async fn run_agy_acp_turn<F>(

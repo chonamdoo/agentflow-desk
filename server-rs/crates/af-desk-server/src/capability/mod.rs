@@ -21,6 +21,7 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
+#[cfg(any(test, feature = "test-support"))]
 use serde_json::Value;
 
 use crate::features::browser_live::LiveBrowserManager;
@@ -425,6 +426,7 @@ pub fn snapshot_capabilities(probe: &ProbeCtx<'_>) -> Capabilities {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn snapshot_value(probe: &ProbeCtx<'_>) -> Value {
     serde_json::to_value(snapshot_capabilities(probe)).unwrap_or(Value::Null)
 }

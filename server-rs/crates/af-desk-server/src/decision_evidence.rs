@@ -1501,13 +1501,6 @@ fn apply_normalized_to_genui_container(
     }
 }
 
-pub fn normalize_genui_container_in_place(
-    container: &mut Map<String, Value>,
-    clean_text: &impl Fn(&str) -> String,
-) {
-    normalize_genui_container_in_place_with_options(container, true, clean_text);
-}
-
 fn normalize_genui_container_in_place_with_options(
     container: &mut Map<String, Value>,
     allow_options: bool,

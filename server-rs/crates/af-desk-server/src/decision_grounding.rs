@@ -540,7 +540,8 @@ impl RoomGroundingScope {
     }
 }
 
-pub fn ground_file_line_evidence(
+#[cfg(test)]
+fn ground_file_line_evidence(
     options: &mut [(Option<String>, OptionClaims)],
     block_claims: &mut OptionClaims,
     evidence: &mut CardEvidence,

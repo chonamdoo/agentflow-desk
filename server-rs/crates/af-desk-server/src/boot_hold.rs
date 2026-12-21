@@ -62,7 +62,8 @@ impl StartupPlan {
         }
     }
 
-    pub fn enabled_steps(self) -> Vec<StartupStep> {
+    #[cfg(test)]
+    fn enabled_steps(self) -> Vec<StartupStep> {
         BOOT_HOLD_ALLOWED_STARTUP_STEPS
             .iter()
             .chain(NORMAL_ONLY_STARTUP_STEPS.iter())

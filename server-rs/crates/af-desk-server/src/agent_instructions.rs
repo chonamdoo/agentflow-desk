@@ -940,6 +940,7 @@ pub fn is_class_b_auto_skills_disabled() -> bool {
 }
 
 /// Resolves stack-matched embedded skills for `workspace_dir` offline, merges owner-pinned skills without duplicates, and formats a bounded prompt section whose `loaded_receipt` matches strictly the skills included in the prompt.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_workspace_auto_skills_injection(
     data_dir: &Path,
     workspace_dir: &Path,
@@ -1034,6 +1035,7 @@ fn resolve_local_pinned_skill(
     None
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_workspace_auto_skills_injection_with_class_b_off(
     data_dir: &Path,
     workspace_dir: &Path,
@@ -1213,14 +1215,6 @@ pub fn resolve_workspace_auto_skills_injection_with_mode(
         loaded_receipt,
         prompt_section,
     })
-}
-
-/// Frames a resumed turn prompt with full host-pinned auto-loaded stack skills (used on post-compaction or skill-set changes).
-pub fn format_resumed_turn_prompt_with_auto_skills(
-    prompt: &str,
-    injection: &AutoSkillsInjection,
-) -> String {
-    format!("{}\n\n[User Message]\n{prompt}", injection.prompt_section)
 }
 
 /// Frames an unchanged live resumed turn with a compact `<= 512 B` pinned-ref reminder so multi-turn resumed history never bloats linearly.
@@ -1584,10 +1578,12 @@ pub struct LoadedEffectiveInstructions {
     pub prior_units: Vec<af_desk_db::memory_scope::PriorInstructionUnit>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn load_effective_instructions(data_dir: &Path, project_dir: Option<&Path>) -> Option<String> {
     load_effective_instructions_with_options(data_dir, project_dir, false)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn load_effective_instructions_with_options(
     data_dir: &Path,
     project_dir: Option<&Path>,
@@ -3369,15 +3365,6 @@ pub fn discover_hooks_with_sources(
     })
 }
 
-/// Discovers read-only hooks configured in user and optional project Claude settings files.
-pub fn discover_hooks_readonly(home: &Path, project_dir: Option<&Path>) -> Vec<Value> {
-    discover_hooks_with_sources(home, project_dir, project_dir, None)
-        .get("hooks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-}
-
 fn read_claude_skill_override(
     home: &Path,
     project_dir: Option<&Path>,
@@ -3561,6 +3548,7 @@ pub fn discover_agent_skills_with_overrides(
 }
 
 /// Discovers read-only native skills, excluding hidden mandatory internal skills.
+#[cfg(any(test, feature = "test-support"))]
 pub fn discover_skills_readonly(data_dir: &Path, project_dir: Option<&Path>) -> Vec<Value> {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -3951,7 +3939,8 @@ pub fn discover_loaded_session_config_with_context(
 }
 
 /// Builds the loaded configuration snapshot for a session without an explicit `projectId` or `cwd` override.
-pub fn discover_loaded_session_config(
+#[cfg(test)]
+fn discover_loaded_session_config(
     data_dir: &Path,
     home: &Path,
     project_dir: Option<&Path>,

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use af_desk_db::{DeskDb, EventRecord};
+use af_desk_db::DeskDb;
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast};
 
@@ -169,28 +169,6 @@ impl Batch4State {
 
     pub fn subscribe_personal_capability_changed(&self) -> broadcast::Receiver<()> {
         self.personal_capability_tx.subscribe()
-    }
-
-    pub fn publish_records(&self, records: &[EventRecord]) {
-        for ev in records {
-            self.last_broadcast_seq.fetch_max(ev.seq, Ordering::AcqRel);
-            let mut payload = ev.payload.clone();
-            if !af_desk_db::models::normalize_session_event_payload(&ev.event_type, &mut payload) {
-                continue;
-            }
-            let bot_id = payload
-                .get("botId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            self.publish_event(
-                ev.seq,
-                &ev.event_type,
-                bot_id,
-                ev.session_id.clone(),
-                payload,
-            );
-        }
-        let _ = self.db_notify_tx.send(());
     }
 
     pub fn notify_db_changed(&self) {
