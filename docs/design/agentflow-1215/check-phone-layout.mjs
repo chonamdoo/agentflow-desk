@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { preview } from "./preview.mjs";
+import { assertComposerState, cancelRecordingFixture } from "./check-recording-fixture.mjs";
 
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
 const { chromium } = require("@playwright/test");
@@ -8,6 +9,21 @@ const browser = await chromium.launch({ headless: true });
 const errors = [];
 const sizes = [[320,568],[360,740],[390,844]];
 const roots = ["flow-test","flow-home","d-start","base-approval","flow-projects"];
+
+async function assertTabs(tabs, frame, width, height, key) {
+  await tabs.first().waitFor();
+  await frame.locator("body").evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const names = await tabs.locator(":scope > button:visible").allInnerTexts();
+  assert.deepEqual(names.map(t=>t.trim()),["홈","확인","프로젝트"],key);
+  const bounds = await tabs.boundingBox();
+  assert(bounds.x>=0 && bounds.y+bounds.height<=height && bounds.x+bounds.width<=width,key);
+  const reachable = await tabs.locator(":scope > button:visible").evaluateAll(buttons=>buttons.every(button=>{
+    const r=button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+  }));
+  assert(reachable,key+" tab hit test");
+  return bounds;
+}
 
 async function check(device, theme) {
   const page = await browser.newPage({ offline:true, reducedMotion:"reduce" });
@@ -21,13 +37,18 @@ async function check(device, theme) {
       const tabs = frame.locator(".appTabs:visible,.surface>nav:visible,.bottom.mh-tabs:visible,.phone-nav.mh-tabs:visible");
       const label = [id,device,theme].join(" ");
       if (device === "Web") assert.equal(await tabs.count(),0,label);
+      let suppState;
+      if (id === "supp-composer") {
+        const recKey = [id,device,theme,"recording-320"].join("-");
+        await assertTabs(tabs,frame,320,568,recKey);
+        suppState = await cancelRecordingFixture(frame,recKey);
+        const composer = frame.locator(".af-entry:visible").first();
+        assert.equal(await composer.locator(".af-bar .af-comp-model:visible").count(),1,recKey+" model restored");
+      }
       for (const [width,height] of sizes) {
         const key = [id,device,theme,width].join("-");
         await page.setViewportSize({width,height});
-        await tabs.first().waitFor();
-        await frame.locator("body").evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
-        const names = await tabs.locator(":scope > button:visible").allInnerTexts();
-        assert.deepEqual(names.map(t=>t.trim()),["홈","확인","프로젝트"],key);
+        const bounds = await assertTabs(tabs,frame,width,height,key);
         if (device === "Web") {
           const equal = await tabs.locator(":scope > button:visible").evaluateAll(buttons => {
             const nav = buttons[0].parentElement;
@@ -38,13 +59,6 @@ async function check(device, theme) {
           });
           assert(equal,key+" equal tabs");
         }
-        const bounds = await tabs.boundingBox();
-        assert(bounds.x>=0 && bounds.y+bounds.height<=height && bounds.x+bounds.width<=width,key);
-        const reachable = await tabs.locator(":scope > button:visible").evaluateAll(buttons=>buttons.every(button=>{
-          const r=button.getBoundingClientRect();
-          return button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
-        }));
-        assert(reachable,key+" tab hit test");
         if (id === "supp-composer") {
           const stop = frame.locator('[data-action="composer-stop"]:visible').first();
           const pos = await stop.boundingBox();
@@ -62,12 +76,39 @@ async function check(device, theme) {
               return boxes.some((a,i)=>boxes.slice(i+1).some(b=>a.right>b.left && b.right>a.left && a.bottom>b.top && b.bottom>a.top));
             });
             assert(!overlaps,key+" overlapping controls");
-            const mode = await box.locator("#mode").boundingBox();
-            assert(mode.width>=72 && mode.height>=44,key+" mode");
+            assert.equal(await frame.locator("#mode:visible").count(),0,key+" mode hidden");
+            const draft = box.locator("textarea:visible").first();
+            const before = await draft.inputValue();
+            const plus = box.getByRole("button",{name:/입력 도구|추가/}).first();
+            await plus.click();
+            const menu = frame.locator("#af-plus-menu");
+            await menu.waitFor();
+            const mode = menu.locator("select:visible").first();
+            await mode.waitFor();
+            const modeBox = await mode.boundingBox();
+            assert(modeBox && modeBox.width>=72 && modeBox.height>=44 && modeBox.x>=0 && modeBox.y>=0 && modeBox.x+modeBox.width<=width && modeBox.y+modeBox.height<=height,key+" mode");
+            const modeReachable = await mode.evaluate(el=>{
+              const r=el.getBoundingClientRect();
+              const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+              return Boolean(hit && el.contains(hit));
+            });
+            assert(modeReachable,key+" mode hit test");
+            await page.keyboard.press("Escape");
+            await menu.waitFor({state:"hidden"});
+            assert.equal(await draft.inputValue(),before,key+" draft");
           }
         }
         if(process.env.AF_PREVIEW)await page.screenshot({path:process.env.AF_PREVIEW+"/"+key+".png",animations:"disabled"});
         console.log(key,"pass");
+      }
+      if (id === "supp-composer") {
+        const stopKey = [id,device,theme,"stop"].join("-");
+        const composer = frame.locator(".af-entry:visible").first();
+        const stop = composer.locator('[data-action="composer-stop"]:visible').first();
+        await stop.click();
+        await frame.getByText("응답 중지됨").first().waitFor();
+        await assertComposerState(frame,composer,suppState,stopKey);
+        console.log(stopKey,"pass");
       }
       if(device === "Web"){
         const field = frame.locator(".new-work textarea#draft");
