@@ -3226,9 +3226,10 @@ impl DeskDb {
                 labels: account_labels,
                 accounts,
                 mut billing,
+                scopes: account_scopes,
             } = load_provider_account_metadata(conn)?;
             let mut stmt = conn.prepare(
-                "SELECT account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id
+                "SELECT account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id, auth_generation, observation_source
                  FROM rate_limit_windows ORDER BY observed_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -3241,25 +3242,51 @@ impl DeskDb {
                 let resets_at: Option<String> = r.get(6)?;
                 let observed_at: String = r.get(7)?;
                 let session_id: Option<String> = r.get(8)?;
-                Ok(RateLimitWindowRecord {
-                    account_label: None,
-                    label: rate_limit_window_label(&window_id),
-                    account_id,
-                    provider,
-                    window_id,
-                    status,
-                    used_percent,
-                    used_percent_at,
-                    resets_at,
-                    observed_at,
-                    stale: false,
-                    session_id,
-                })
+                let auth_generation: i64 = r.get(9)?;
+                let observation_source: String = r.get(10)?;
+                Ok((
+                    RateLimitWindowRecord {
+                        account_label: None,
+                        label: rate_limit_window_label(&window_id),
+                        account_id,
+                        provider,
+                        window_id,
+                        status,
+                        used_percent,
+                        used_percent_at,
+                        resets_at,
+                        observed_at,
+                        stale: false,
+                        session_id,
+                    },
+                    auth_generation,
+                    observation_source,
+                ))
             })?;
             let mut windows = Vec::new();
             for row in rows {
-                let mut record = row?;
+                let (mut record, auth_generation, observation_source) = row?;
+                if !matches!(
+                    observation_source.as_str(),
+                    "official_cli" | "rate_limit_header" | "synthetic" | "legacy_unverified"
+                ) {
+                    continue;
+                }
                 let norm_provider = normalize_usage_provider_id(&record.provider);
+                let active_for_scope = match account_scopes.get(&record.account_id) {
+                    Some(scope) => {
+                        !scope.archived
+                            && scope.provider == norm_provider
+                            && scope.auth_generation == auth_generation
+                    }
+                    None => {
+                        auth_generation == 0
+                            && record.account_id == format!("default:{norm_provider}")
+                    }
+                };
+                if !active_for_scope {
+                    continue;
+                }
                 record.provider = norm_provider.clone();
                 record.used_percent = record
                     .used_percent
@@ -5076,18 +5103,26 @@ pub struct UsageAccount {
     pub active: bool,
 }
 
+struct AccountScopeInfo {
+    provider: String,
+    auth_generation: i64,
+    archived: bool,
+}
+
 struct ProviderAccountMetadata {
     accounts: Vec<UsageAccount>,
     labels: HashMap<String, String>,
     billing: BTreeMap<String, String>,
+    scopes: HashMap<String, AccountScopeInfo>,
 }
 
 fn load_provider_account_metadata(conn: &Connection) -> Result<ProviderAccountMetadata, DbError> {
     let mut accounts = Vec::new();
     let mut labels = HashMap::new();
     let mut billing: BTreeMap<String, String> = BTreeMap::new();
+    let mut scopes = HashMap::new();
     let mut stmt =
-        conn.prepare("SELECT id, provider_kind, label, auth_mode, enabled, archived_at IS NULL FROM provider_accounts ORDER BY priority, created_at, id")?;
+        conn.prepare("SELECT id, provider_kind, label, auth_mode, enabled, archived_at IS NULL, auth_generation FROM provider_accounts ORDER BY priority, created_at, id")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -5096,10 +5131,20 @@ fn load_provider_account_metadata(conn: &Connection) -> Result<ProviderAccountMe
             r.get::<_, String>(3)?,
             r.get::<_, i64>(4)?,
             r.get::<_, bool>(5)?,
+            r.get::<_, i64>(6)?,
         ))
     })?;
     for row in rows {
-        let (id, provider_kind, label, auth_mode, enabled, current) = row?;
+        let (id, provider_kind, label, auth_mode, enabled, current, auth_generation) = row?;
+        let norm_provider = normalize_usage_provider_id(&provider_kind);
+        scopes.insert(
+            id.clone(),
+            AccountScopeInfo {
+                provider: norm_provider.clone(),
+                auth_generation: auth_generation.max(1),
+                archived: !current,
+            },
+        );
         accounts.push(UsageAccount {
             id: id.clone(),
             provider: normalize_provider_id(&provider_kind.to_ascii_lowercase()).to_owned(),
@@ -5114,7 +5159,7 @@ fn load_provider_account_metadata(conn: &Connection) -> Result<ProviderAccountMe
         if enabled == 0 {
             continue;
         }
-        let provider = normalize_usage_provider_id(&provider_kind);
+        let provider = norm_provider;
         let mode = match auth_mode.trim() {
             "subscription_cli" => "subscription",
             "api_key" => "api",
@@ -5135,6 +5180,7 @@ fn load_provider_account_metadata(conn: &Connection) -> Result<ProviderAccountMe
         accounts,
         labels,
         billing,
+        scopes,
     })
 }
 

@@ -408,6 +408,98 @@ pub(crate) fn check_provider_account_auth_generation_on_conn(
     Ok(ProviderAccountAuthState::Active)
 }
 
+pub(crate) fn record_provider_account_auth_epoch_on_conn(
+    tx: &Connection,
+    account_id: &str,
+    generation: i64,
+) -> Result<(), DbError> {
+    if !table_exists_on_conn(tx, "provider_account_auth_epochs")? {
+        return Ok(());
+    }
+    let epoch_gen = generation.max(1);
+    tx.execute(
+        "INSERT INTO provider_account_auth_epochs (account_id, last_generation)
+         VALUES (?1, ?2)
+         ON CONFLICT(account_id) DO UPDATE SET
+             last_generation = MAX(provider_account_auth_epochs.last_generation, excluded.last_generation)",
+        params![account_id, epoch_gen],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn allocate_provider_account_auth_generation_on_conn(
+    tx: &Connection,
+    account_id: &str,
+) -> Result<i64, DbError> {
+    let previous: Option<i64> = if table_exists_on_conn(tx, "provider_account_auth_epochs")? {
+        tx.query_row(
+            "SELECT last_generation FROM provider_account_auth_epochs WHERE account_id = ?1 LIMIT 1",
+            [account_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let next = previous.map_or(1, |g| g.max(1).saturating_add(1).max(2));
+    record_provider_account_auth_epoch_on_conn(tx, account_id, next)?;
+    Ok(next)
+}
+
+pub(crate) fn retire_rate_limit_windows_on_tx(
+    tx: &Connection,
+    account_id: &str,
+    before_generation: Option<i64>,
+    retired_reason: &str,
+) -> Result<usize, DbError> {
+    if !table_exists_on_conn(tx, "rate_limit_windows")?
+        || !table_exists_on_conn(tx, "rate_limit_window_history")?
+    {
+        return Ok(0);
+    }
+    let retired = match before_generation {
+        Some(next_gen) => {
+            tx.execute(
+                "INSERT INTO rate_limit_window_history (
+                    account_id, provider, auth_generation, window_id, status,
+                    used_percent, used_percent_at, resets_at, observed_at,
+                    session_id, observation_source, retired_reason
+                )
+                SELECT account_id, provider, auth_generation, window_id, status,
+                       used_percent, used_percent_at, resets_at, observed_at,
+                       session_id, observation_source, ?2
+                FROM rate_limit_windows
+                WHERE account_id = ?1 AND auth_generation < ?3",
+                params![account_id, retired_reason, next_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM rate_limit_windows WHERE account_id = ?1 AND auth_generation < ?2",
+                params![account_id, next_gen],
+            )?
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO rate_limit_window_history (
+                    account_id, provider, auth_generation, window_id, status,
+                    used_percent, used_percent_at, resets_at, observed_at,
+                    session_id, observation_source, retired_reason
+                )
+                SELECT account_id, provider, auth_generation, window_id, status,
+                       used_percent, used_percent_at, resets_at, observed_at,
+                       session_id, observation_source, ?2
+                FROM rate_limit_windows
+                WHERE account_id = ?1",
+                params![account_id, retired_reason],
+            )?;
+            tx.execute(
+                "DELETE FROM rate_limit_windows WHERE account_id = ?1",
+                [account_id],
+            )?
+        }
+    };
+    Ok(retired)
+}
+
 impl DeskDb {
     pub fn bump_provider_account_auth_generation(&self, id: &str) -> Result<i64, DbError> {
         let aid = id.to_string();
@@ -427,11 +519,24 @@ impl DeskDb {
                         message: format!("No provider account {aid}"),
                     });
                 };
-                let next = cur.saturating_add(1).max(2);
+                let epoch = if table_exists_on_conn(tx, "provider_account_auth_epochs")? {
+                    tx.query_row(
+                        "SELECT last_generation FROM provider_account_auth_epochs WHERE account_id = ?1 LIMIT 1",
+                        [&aid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                let next = cur.max(epoch).saturating_add(1).max(2);
                 tx.execute(
                     "UPDATE provider_accounts SET auth_generation = ?1, updated_at = ?2 WHERE id = ?3",
                     params![next, now, aid],
                 )?;
+                record_provider_account_auth_epoch_on_conn(tx, &aid, next)?;
+                retire_rate_limit_windows_on_tx(tx, &aid, Some(next), "auth_generation_changed")?;
                 Ok(next)
             })
         })
@@ -656,6 +761,16 @@ impl DeskDb {
             } else {
                 0
             };
+            let rate_limit_history_count: i64 =
+                if table_exists_on_conn(conn, "rate_limit_window_history")? {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM rate_limit_window_history WHERE account_id = ?1",
+                        [&aid],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    0
+                };
 
             Ok(AccountImpactSummary {
                 account_id: aid,
@@ -670,7 +785,10 @@ impl DeskDb {
                 },
                 preserved_records: AccountImpactPreservedRecords {
                     session_count: session_count.max(0) as u64,
-                    usage_record_count: (usage_ledger_count + rate_limit_count).max(0) as u64,
+                    usage_record_count: (usage_ledger_count
+                        + rate_limit_count
+                        + rate_limit_history_count)
+                        .max(0) as u64,
                     usage_records_preserved: true,
                 },
                 capabilities: AccountImpactCapabilities {
