@@ -1,5 +1,4 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
-import { Paperclip, Plus, SlidersHorizontal } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -13,14 +12,6 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { hasOpenModalDialog, isSafelyFocusable } from "@/lib/focus-safety";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
@@ -46,7 +37,7 @@ import {
   MAX_ATTACHMENT_MB,
   toInputAttachments,
 } from "./attachments";
-import { ComposerAttachButton, ComposerFrame, ComposerToolbar } from "./composer-frame";
+import { ComposerFrame, ComposerToolbar, ComposerToolsMenu } from "./composer-frame";
 import { DictationToolbar } from "./dictation-strip";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
@@ -443,36 +434,17 @@ export function ComposerBox({
                 void attach(picked);
               }}
             />
-            {hasOverflow && narrow ? (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="message-attach"
-                    aria-label={t("composer.inputTools")}
-                  >
-                    <Plus aria-hidden="true" className="size-[var(--sz-icon-lg)]" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent side="top" align="start">
-                  <DropdownMenuItem onSelect={() => fileInput.current?.click()}>
-                    <Paperclip aria-hidden="true" />
-                    {t("composer.attachAria")}
-                  </DropdownMenuItem>
-                  <DropdownMenuCheckboxItem
-                    checked={more}
-                    onCheckedChange={(checked) => setExpandedDraft(checked ? draftKey : null)}
-                  >
-                    <SlidersHorizontal aria-hidden="true" />
-                    {t("thread.more")}
-                  </DropdownMenuCheckboxItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : (
-              <ComposerAttachButton onClick={() => fileInput.current?.click()} />
-            )}
+            <ComposerToolsMenu
+              onAttach={() => fileInput.current?.click()}
+              overflow={
+                hasOverflow && narrow
+                  ? {
+                      expanded: more,
+                      onExpandedChange: (checked) => setExpandedDraft(checked ? draftKey : null),
+                    }
+                  : undefined
+              }
+            />
             {options}
             <div className="message-send">
               {actions && <div className="message-actions">{actions}</div>}

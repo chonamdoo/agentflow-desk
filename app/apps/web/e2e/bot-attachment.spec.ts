@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { assertNoStandaloneBotComposerContext } from "./support/composer-context-check";
 import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
 
@@ -85,10 +86,13 @@ for (const theme of ["light", "dark"] as const) {
       });
       await page.goto(`${origin}/bots/${bot}`);
       const add = page.getByTestId("bot-attach-btn");
+      const attachInput = page.getByTestId("bot-attach-input");
       const form = page.getByTestId("bot-run-form");
       const input = page.getByTestId("bot-run-prompt-input");
       const submit = page.getByTestId("bot-run-submit-btn");
       await expect(add).toBeEnabled();
+      await expect(add).toHaveAttribute("aria-haspopup", "menu");
+      await expect(add).toHaveAttribute("aria-label", /^(입력 도구|Input tools)$/);
       await expect
         .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
         .toBe(theme === "dark");
@@ -101,9 +105,9 @@ for (const theme of ["light", "dark"] as const) {
         await expect(add).toBeVisible();
         await expect(submit).toBeVisible();
         await expect(add).toHaveCSS("width", width === 1280 ? "36px" : "40px");
+        await expect(add).toHaveCSS("height", width === 1280 ? "36px" : "40px");
         const label = form.locator(".message-tools span[title]");
-        const meter = form.locator('[data-composer-picker="context"]');
-        await expect(meter).toBeVisible();
+        await assertNoStandaloneBotComposerContext(form, `bot-attachment-${theme}-${width}`);
         await expect(label).toBeVisible();
         const boxes = await form.evaluate(async (node) => {
           const transitions = node
@@ -113,7 +117,6 @@ for (const theme of ["light", "dark"] as const) {
           return [
             '[data-testid="bot-attach-btn"]',
             ".message-tools span[title]",
-            '[data-composer-picker="context"]',
             '[data-testid="bot-run-submit-btn"]',
           ].map((selector) => {
             const controls = node.querySelectorAll(selector);
@@ -134,10 +137,35 @@ for (const theme of ["light", "dark"] as const) {
           path: info.outputPath(`${theme}-private-bot-${width}.png`),
           animations: "disabled",
         });
+        await add.focus();
+        await page.keyboard.press("Enter");
+        const menu = page.getByRole("menu");
+        await expect(menu).toBeVisible();
+        await expect(
+          menu.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }),
+        ).toBeVisible();
+        const contextItem = menu.locator('[data-composer-picker="context"]');
+        await expect(contextItem).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(menu).toBeHidden();
+        await expect(add).toBeFocused();
+        await add.click();
+        await expect(menu).toBeVisible();
+        await contextItem.click();
+        await expect(menu).toBeHidden();
+        const contextDialog = page.getByRole("dialog", { name: /컨텍스트|Context/ });
+        await expect(contextDialog).toBeVisible();
+        await expect(contextDialog.getByTestId("context-window-reading")).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(contextDialog).toBeHidden();
       }
-      const chooser = page.waitForEvent("filechooser");
       await add.click();
+      const menu = page.getByRole("menu");
+      await expect(menu).toBeVisible();
+      const chooser = page.waitForEvent("filechooser");
+      await menu.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }).click();
       await (await chooser).setFiles({ name, mimeType: "text/plain", buffer: bytes });
+      await expect(menu).toBeHidden();
       await expect(form).toContainText(name);
       await expect(submit).toBeEnabled();
       const text = theme === "dark" ? "이 파일을 검토해 주세요." : "";
@@ -168,11 +196,51 @@ for (const theme of ["light", "dark"] as const) {
         await submit.click();
         await expect.poll(() => ids.length).toBe(attempt);
         if (attempt === 1) {
+          let fileChooserOpened = false;
+          const onFileChooser = () => {
+            fileChooserOpened = true;
+          };
+          page.on("filechooser", onFileChooser);
           try {
-            await expect(add).toBeDisabled();
+            await expect(attachInput).toBeDisabled();
+            await expect(add).toBeEnabled();
+            await expect(add).toHaveAttribute("aria-haspopup", "menu");
             await expect(page.getByTestId("bot-run-stop-btn")).toBeVisible();
+            await add.click();
+            await expect(menu).toBeVisible();
+            const attachItem = menu.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ });
+            await expect(attachItem).toBeVisible();
+            await expect(attachItem).toBeDisabled();
+            await expect(attachItem).toHaveAttribute("aria-disabled", "true");
+            const box = await attachItem.boundingBox();
+            expect(box).not.toBeNull();
+            if (!box) throw new Error("Missing attachment menuitem bounds");
+            expect(box.width).toBeGreaterThan(0);
+            expect(box.height).toBeGreaterThan(0);
+            await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+            await expect(menu).toBeVisible();
+            await expect(attachItem).not.toBeFocused();
+            await page.keyboard.press("Enter");
+            await expect(menu).toBeVisible();
+            await page.keyboard.press("Space");
+            await expect(menu).toBeVisible();
+            const contextItem = menu.locator('[data-composer-picker="context"]');
+            await expect(contextItem).toBeVisible();
+            await expect(contextItem).toBeEnabled();
+            await page.keyboard.press("ArrowDown");
+            await expect(attachItem).not.toBeFocused();
+            await expect(contextItem).toBeFocused();
+            await page.keyboard.press("Enter");
+            await expect(menu).toBeHidden();
+            const contextDialog = page.getByRole("dialog", { name: /컨텍스트|Context/ });
+            await expect(contextDialog).toBeVisible();
+            await expect(contextDialog.getByTestId("context-window-reading")).toBeVisible();
+            await page.keyboard.press("Escape");
+            await expect(contextDialog).toBeHidden();
+            expect(fileChooserOpened).toBe(false);
             await form.evaluate((el) => (el as HTMLFormElement).requestSubmit());
           } finally {
+            page.off("filechooser", onFileChooser);
             firstResponse.resolve();
           }
         }
@@ -188,8 +256,19 @@ for (const theme of ["light", "dark"] as const) {
       await submit.click();
       expect((await retry).ok()).toBe(true);
       await expect(add).toBeEnabled();
+      await expect(attachInput).toBeEnabled();
       await expect(form).not.toContainText(name);
       await expect(input).toHaveValue("");
+      await add.click();
+      await expect(menu).toBeVisible();
+      const reopenedAttachItem = menu.getByRole("menuitem", {
+        name: /^(파일 첨부|Attach files)$/,
+      });
+      await expect(reopenedAttachItem).toBeVisible();
+      await expect(reopenedAttachItem).toBeEnabled();
+      await expect(reopenedAttachItem).not.toHaveAttribute("aria-disabled", "true");
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeHidden();
       await expect.poll(() => ids.length).toBe(3);
       expect(ids[0]).toBeTruthy();
       expect(new Set(ids).size).toBe(1);

@@ -3929,7 +3929,9 @@
   }
 
   @container writing (width > 556px) {
-    .message-tools .message-options:not(.message-role-options) button[data-composer-picker="model"] {
+    .message-tools
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"] {
       flex-basis: min(100%, calc(3 * var(--composer-control)));
     }
   }
@@ -4079,7 +4081,6 @@
       display: none;
     }
 
-    .message-responsive button[data-composer-picker="context"],
     .message-responsive .message-settings,
     .message-responsive .message-actions {
       display: none;
@@ -4090,7 +4091,6 @@
       flex-wrap: wrap;
     }
 
-    .message-responsive[data-expanded="true"] button[data-composer-picker="context"],
     .message-responsive[data-expanded="true"] .message-settings:not(:empty),
     .message-responsive[data-expanded="true"] .message-actions {
       display: flex;
@@ -4113,10 +4113,6 @@
     .message-send,
     .message-responsive .message-send {
       gap: var(--border-hairline);
-    }
-
-    .message-tools button[data-composer-picker="context"] span {
-      display: none;
     }
   }
 

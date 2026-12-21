@@ -2,6 +2,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import {
+  assertDirectPlusAttachPreserved,
+  assertNoStandaloneComposerContextBetweenModelAndMic,
+  openComposerContextEntry,
+} from "./support/composer-context-check";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 function writeDeterministicUsageStub(base: string, callLogPath: string): string {
@@ -712,6 +717,21 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await page.goto(`${server.url}/sessions/${encodeURIComponent(claudeSid)}`, {
       waitUntil: "networkidle",
     });
+    const desktopComposer = page.locator(".message-box").first();
+    await assertNoStandaloneComposerContextBetweenModelAndMic(desktopComposer, "c58-desktop-1280");
+    await assertDirectPlusAttachPreserved(desktopComposer, "c58-desktop-1280");
+    const desktopComposerContext = await openComposerContextEntry(page, desktopComposer);
+    expect(desktopComposerContext.source).toBe("model_menu");
+    await expect(
+      desktopComposerContext.surface.getByTestId("context-window-reading"),
+    ).toBeVisible();
+    await expect(
+      desktopComposerContext.surface.getByTestId("context-compaction-policy"),
+    ).toBeVisible();
+    await expect(
+      desktopComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeVisible();
+    await desktopComposerContext.close();
     await openDetailsTab(page, false);
     await expect(page.getByTestId("context-compaction-policy")).toBeVisible();
 
@@ -754,6 +774,20 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await touchMeasurePage.goto(`${server.url}/sessions/${encodeURIComponent(claudeSid)}`, {
       waitUntil: "networkidle",
     });
+    const touchComposer = touchMeasurePage.locator(".message-box").first();
+    await assertNoStandaloneComposerContextBetweenModelAndMic(touchComposer, "c58-narrow-390");
+    const touchComposerContext = await openComposerContextEntry(touchMeasurePage, touchComposer, {
+      isTouch: true,
+    });
+    expect(touchComposerContext.source).toBe("model_menu");
+    await expect(touchComposerContext.surface.getByTestId("context-window-reading")).toBeVisible();
+    await expect(
+      touchComposerContext.surface.getByTestId("context-compaction-policy"),
+    ).toBeVisible();
+    await expect(
+      touchComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeVisible();
+    await touchComposerContext.close();
     await openDetailsTab(touchMeasurePage, true);
     await expect(touchMeasurePage.getByTestId("session-compaction-controls")).toBeVisible();
     for (const theme of ["dark", "light"] as const) {
@@ -915,6 +949,30 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await page.goto(`${server.url}/sessions/${encodeURIComponent(claudeSid)}`, {
       waitUntil: "networkidle",
     });
+    const restartedDesktopComposer = page.locator(".message-box").first();
+    await assertNoStandaloneComposerContextBetweenModelAndMic(
+      restartedDesktopComposer,
+      "c58-desktop-1280-after-restart",
+    );
+    await assertDirectPlusAttachPreserved(
+      restartedDesktopComposer,
+      "c58-desktop-1280-after-restart",
+    );
+    const restartedDesktopComposerContext = await openComposerContextEntry(
+      page,
+      restartedDesktopComposer,
+    );
+    expect(restartedDesktopComposerContext.source).toBe("model_menu");
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("context-window-reading"),
+    ).toBeVisible();
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("context-compaction-policy"),
+    ).toBeVisible();
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeVisible();
+    await restartedDesktopComposerContext.close();
     await openDetailsTab(page, false);
     await expect(page.getByTestId("details-total-tokens")).toContainText("756k tok · 4 turns");
     await expect(page.getByTestId("context-compaction-counts")).toContainText("자동 1");

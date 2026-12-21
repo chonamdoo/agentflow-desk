@@ -1,11 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { Session, UpdateStatus } from "@codeden/contracts";
-import { act, cleanup, screen } from "@testing-library/react";
+import { type Session, SessionUsage, type UpdateStatus } from "@codeden/contracts";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { compile } from "tailwindcss";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ComposerToolbar } from "@/components/composer/composer-frame";
+import { ComposerContextToolsButton } from "@/components/composer/context-window";
 import { SidebarUpdateNotice } from "@/components/shell/sidebar/sidebar-update-notice";
 import { ThreadHeader } from "@/components/thread/thread-header";
+import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { useUpdateNoticeStore } from "@/lib/web-update-policy";
@@ -132,7 +135,6 @@ describe("web coarse touch targets single SSOT and mouse size guards (#1456)", (
     expect(indexCss).not.toContain("--composer-shortcut-tracking");
     expect(voiceCss).not.toContain(".message-shortcuts");
     expect(pmStartCss).not.toContain(".message-shortcuts");
-    expect(touchCss).toContain('.message-tools button[data-composer-picker="context"]');
     expect(touchCss).toContain(".set-exit");
     expect(touchCss).not.toContain(".set-footer");
 
@@ -205,5 +207,99 @@ describe("web coarse touch targets single SSOT and mouse size guards (#1456)", (
     expect(classes).toContain("bg-[var(--tile-bg)]");
     expect(classes).toContain("text-[var(--tile-fg)]");
     expect(classes).toContain("focus-visible:outline-[var(--ring)]");
+  });
+
+  it("routes composer context through Input tools with keyboard open, usage details, Escape dismissal, and focus handling", async () => {
+    vi.spyOn(mockUsageApi, "session").mockResolvedValue(
+      SessionUsage.parse({
+        sessionId: "bot:touch-1456",
+        totals: {
+          inputTokens: 40_000,
+          outputTokens: 1_000,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 41_000,
+          costUsd: 0.1,
+          resolvedCostUsd: 0.1,
+          costStatus: "estimated",
+          usageStatus: "observed",
+          estimatedCostUsd: 0.1,
+          unpricedTurns: 0,
+          turns: 1,
+          sessions: 1,
+          cacheHitRate: null,
+        },
+        turns: 1,
+        contextUsage: {
+          model: "claude-sonnet-4-6",
+          usageStatus: "observed",
+          usedTokens: 40_000,
+          remainingTokens: 160_000,
+          contextWindowTokens: 200_000,
+          usedPercent: 20,
+          compaction: {
+            owner: "provider",
+            source: "provider_default",
+            inheritedFrom: "provider",
+            thresholdPercent: null,
+            thresholdTokens: null,
+            wouldTrigger: null,
+            autoCompactCount: 0,
+            manualCompactCount: 0,
+            totalCompactCount: 0,
+          },
+        },
+      }),
+    );
+
+    renderWithClient(
+      <ComposerToolbar>
+        <ComposerContextToolsButton
+          source={{ usageSessionId: "bot:touch-1456", refreshKey: "ready" }}
+          onAttach={vi.fn()}
+        />
+      </ComposerToolbar>,
+    );
+
+    const trigger = await screen.findByRole("button", { name: "Input tools" });
+    expect(
+      document.querySelector('.message-tools button[data-composer-picker="context"]'),
+    ).toBeNull();
+    expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const menu = await screen.findByRole("menu");
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const contextItem = await screen.findByRole("menuitem", { name: /Context .*20%/ });
+    expect(contextItem.getAttribute("data-composer-picker")).toBe("context");
+
+    fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(document.activeElement).toBe(trigger);
+    });
+
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const reopenedContextItem = await screen.findByRole("menuitem", { name: /Context .*20%/ });
+    fireEvent.click(reopenedContextItem);
+    const contextDialog = await screen.findByRole("dialog", { name: "Context" });
+    expect((await screen.findByTestId("context-window-reading")).textContent).toContain(
+      "40K / 200K tokens · 20%",
+    );
+    await waitFor(() => {
+      expect(contextDialog.contains(document.activeElement)).toBe(true);
+    });
+
+    fireEvent.keyDown(contextDialog, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Context" })).toBeNull();
+      expect(screen.queryByTestId("context-window-reading")).toBeNull();
+    });
   });
 });

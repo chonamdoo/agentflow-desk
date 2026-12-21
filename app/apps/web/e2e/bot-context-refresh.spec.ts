@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { assertNoStandaloneBotComposerContext } from "./support/composer-context-check";
 import { startE2eServer } from "./support/server";
 
 const usagePaths = ["/api/usage/sessions/bot:context", "/api/usage/sessions/bot%3Acontext"];
@@ -66,16 +67,52 @@ if (ask === "FAIL") {
     await page.goto(`${server.url}/bots/context`);
     await firstUsage;
     const form = page.getByTestId("bot-run-form");
-    const contextShows = (label: RegExp) => expect(form.getByLabel(label)).toBeVisible();
-    await contextShows(/^컨텍스트 —$/);
+    const plusBtn = page.getByTestId("bot-attach-btn");
+    await expect(plusBtn).toHaveAttribute("aria-haspopup", "menu");
+    await expect(plusBtn).toHaveAttribute("aria-label", /^(입력 도구|Input tools)$/);
+    await assertNoStandaloneBotComposerContext(form, "bot-context-refresh-initial");
+
+    let autoRequests = 0;
+    let autoResponses = 0;
+    let inspectingMenu = false;
+
+    const contextShows = async (label: RegExp, viaKeyboard = false) => {
+      await expect(form.locator('.message-tools [data-composer-picker="context"]')).toHaveCount(0);
+      inspectingMenu = true;
+      try {
+        await Promise.all([
+          page.waitForResponse((response) => isUsageUrl(response.url())),
+          viaKeyboard ? plusBtn.focus().then(() => page.keyboard.press("Enter")) : plusBtn.click(),
+        ]);
+        const menu = page.getByRole("menu");
+        await expect(menu).toBeVisible();
+        await expect(
+          menu.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }),
+        ).toBeVisible();
+        const contextItem = menu.locator('[data-composer-picker="context"]');
+        await expect(contextItem).toBeVisible();
+        await expect(contextItem).toHaveAttribute("aria-label", label);
+        await page.keyboard.press("Escape");
+        await expect(menu).toBeHidden();
+        await expect(plusBtn).toBeFocused();
+      } finally {
+        inspectingMenu = false;
+      }
+    };
+
+    await contextShows(/^컨텍스트 —$/, true);
     await page.evaluate(() => document.body.setAttribute("data-same-document", "yes"));
 
-    let requests = 0;
     page.on("request", (request) => {
-      if (isUsageUrl(request.url())) requests += 1;
+      if (!inspectingMenu && isUsageUrl(request.url())) autoRequests += 1;
     });
-    const refreshed = (count: number) =>
-      expect.poll(() => requests, { timeout: 20_000 }).toBe(count);
+    page.on("response", (response) => {
+      if (!inspectingMenu && isUsageUrl(response.url())) autoResponses += 1;
+    });
+    const refreshed = async (count: number) => {
+      await expect.poll(() => autoRequests, { timeout: 20_000 }).toBe(count);
+      await expect.poll(() => autoResponses, { timeout: 20_000 }).toBe(count);
+    };
     const ask = async (prompt: string) => {
       await page.getByTestId("bot-run-prompt-input").fill(prompt);
       await page.getByTestId("bot-run-submit-btn").click();
@@ -95,7 +132,7 @@ if (ask === "FAIL") {
 
     await ask("ASK-STOP");
     await expect.poll(async () => (await lastRow()).phase).toBe("pending");
-    expect(requests).toBe(3);
+    expect(autoRequests).toBe(3);
     const conversation = encodeURIComponent((await lastRow()).conversationId);
     await call("POST", `/bots/context/conversations/${conversation}/stop`);
     await refreshed(4);
@@ -104,10 +141,10 @@ if (ask === "FAIL") {
 
     await ask("ASK-COMPACT");
     await refreshed(5);
-    await contextShows(/^컨텍스트 2\.2K \//);
     await page.waitForTimeout(2_000);
-    expect(requests).toBe(5);
+    expect(autoRequests).toBe(5);
     await expect(page.locator("body")).toHaveAttribute("data-same-document", "yes");
+    await contextShows(/^컨텍스트 2\.2K \//);
 
     const usageAfterCompact = await call(
       "GET",
@@ -129,16 +166,35 @@ if (ask === "FAIL") {
       countStatus: "exact",
     });
 
-    await form.getByLabel(/^컨텍스트 2\.2K \//).click();
-    await expect(page.getByTestId("context-compaction-source")).toHaveText(
-      "Desk 직접 요약 (최근 20개 유지)",
-    );
-    await expect(page.getByTestId("context-compaction-policy")).toHaveText(
-      "최근 20개 메시지 유지 · 전역 사용자 임계값 미적용",
-    );
-    await expect(page.getByTestId("context-compaction-counts")).toHaveText(
-      "압축 횟수 · Desk 0 · 프로바이더 1 · 합계 1",
-    );
+    inspectingMenu = true;
+    try {
+      await Promise.all([
+        page.waitForResponse((response) => isUsageUrl(response.url())),
+        plusBtn.click(),
+      ]);
+      const menu = page.getByRole("menu");
+      await expect(menu).toBeVisible();
+      const contextItem = menu.locator('[data-composer-picker="context"]');
+      await expect(contextItem).toHaveAttribute("aria-label", /^컨텍스트 2\.2K \//);
+      await contextItem.click();
+      await expect(menu).toBeHidden();
+      const dialog = page.getByRole("dialog", { name: /컨텍스트|Context/ });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByTestId("context-window-reading")).toContainText("2.2K");
+      await expect(dialog.getByTestId("context-compaction-source")).toHaveText(
+        "Desk 직접 요약 (최근 20개 유지)",
+      );
+      await expect(dialog.getByTestId("context-compaction-policy")).toHaveText(
+        "최근 20개 메시지 유지 · 전역 사용자 임계값 미적용",
+      );
+      await expect(dialog.getByTestId("context-compaction-counts")).toHaveText(
+        "압축 횟수 · Desk 0 · 프로바이더 1 · 합계 1",
+      );
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+    } finally {
+      inspectingMenu = false;
+    }
   } finally {
     await server.stop();
   }

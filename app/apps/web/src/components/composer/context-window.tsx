@@ -13,7 +13,6 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { usageKeys } from "@/components/usage/api";
 import {
   SessionCostText,
@@ -25,6 +24,7 @@ import { useCompactSession } from "@/lib/compact-session";
 import { compact } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { ComposerToolsMenu, type ComposerToolsOverflow } from "./composer-frame";
 
 function CompactNow({ session }: { session: Session }) {
   const { lang } = useI18n();
@@ -236,7 +236,7 @@ function SessionCompactionControls({
   );
 }
 
-type ContextSource =
+export type ContextSource =
   | { session: Session }
   | {
       usageSessionId: `bot:${string}` | `room:${string}`;
@@ -295,69 +295,95 @@ function useContextReading(source: ContextSource) {
   };
 }
 
-export function ComposerContext(source: ContextSource) {
-  const { lang } = useI18n();
-  const usage = useContextReading(source);
-  const { pct, pctLabel, reading } = usage;
+function ContextGaugeIcon({
+  pct,
+  previous,
+  hasObservedUsage,
+}: {
+  pct: number | null;
+  previous: boolean;
+  hasObservedUsage: boolean;
+}) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+      className="size-[var(--sz-icon-lg)]"
+      fill="none"
+      strokeWidth="2.5"
+    >
+      <circle cx="10" cy="10" r="7.5" stroke="var(--line-2)" />
+      {previous ? (
+        <path d="M10 6v5m0 2v1" stroke="currentColor" strokeWidth="2" />
+      ) : !hasObservedUsage ? (
+        <path d="M7 10h6" stroke="currentColor" strokeWidth="2" />
+      ) : null}
+      {pct !== null && (
+        <circle
+          cx="10"
+          cy="10"
+          r="7.5"
+          stroke="var(--ring)"
+          pathLength="100"
+          strokeDasharray={`${pct} 100`}
+          transform="rotate(-90 10 10)"
+        />
+      )}
+    </svg>
+  );
+}
+
+function contextSummary(usage: ReturnType<typeof useContextReading>, lang: string) {
   const label = lang === "ko" ? "컨텍스트" : "Context";
   const previous = usage.contextStale || usage.isRefetchError;
   const description = previous
-    ? `${label} ${reading} · ${lang === "ko" ? "이전 사용량" : "Previous usage"}`
-    : `${label} ${reading}`;
-  if (!usage.session && !usage.sessionUsage?.contextUsage) return null;
+    ? `${label} ${usage.reading} · ${lang === "ko" ? "이전 사용량" : "Previous usage"}`
+    : `${label} ${usage.reading}`;
+  return { label, previous, description };
+}
+
+export function ComposerContextToolsButton({
+  source,
+  onAttach,
+  disabled,
+  overflow,
+  "data-testid": testId,
+}: {
+  source: ContextSource;
+  onAttach: () => void;
+  disabled?: boolean;
+  overflow?: ComposerToolsOverflow;
+  "data-testid"?: string;
+}) {
+  const { lang } = useI18n();
+  const usage = useContextReading(source);
+  const hasContext = Boolean(usage.session || usage.sessionUsage?.contextUsage);
+  const { label, previous, description } = contextSummary(usage, lang);
   return (
-    <Popover
-      onOpenChange={(open) => {
-        if (open && !usage.session) void usage.refetch();
-      }}
-    >
-      <PopoverTrigger asChild>
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          data-composer-picker="context"
-          aria-label={description}
-          title={description}
-        >
-          <svg
-            viewBox="0 0 20 20"
-            aria-hidden="true"
-            className="size-[var(--sz-icon-lg)]"
-            fill="none"
-            strokeWidth="2.5"
-          >
-            <circle cx="10" cy="10" r="7.5" stroke="var(--line-2)" />
-            {previous ? (
-              <path d="M10 6v5m0 2v1" stroke="currentColor" strokeWidth="2" />
-            ) : !usage.hasObservedUsage ? (
-              <path d="M7 10h6" stroke="currentColor" strokeWidth="2" />
-            ) : null}
-            {pct !== null && (
-              <circle
-                cx="10"
-                cy="10"
-                r="7.5"
-                stroke="var(--ring)"
-                pathLength="100"
-                strokeDasharray={`${pct} 100`}
-                transform="rotate(-90 10 10)"
-              />
-            )}
-          </svg>
-          {pctLabel !== null && <span>{pctLabel}</span>}
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent
-        aria-label={label}
-        side="top"
-        align="end"
-        collisionPadding={12}
-        className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-s1 p-(--s4u)"
-      >
-        <ContextPanel usage={usage} />
-      </PopoverContent>
-    </Popover>
+    <ComposerToolsMenu
+      data-testid={testId}
+      disabled={disabled}
+      onAttach={onAttach}
+      overflow={overflow}
+      context={
+        hasContext
+          ? {
+              label,
+              description,
+              pctLabel: usage.pctLabel,
+              icon: (
+                <ContextGaugeIcon
+                  pct={usage.pct}
+                  previous={previous}
+                  hasObservedUsage={usage.hasObservedUsage}
+                />
+              ),
+              content: <ContextPanel usage={usage} />,
+              onOpen: !usage.session ? () => void usage.refetch() : undefined,
+            }
+          : undefined
+      }
+    />
   );
 }
 

@@ -14,7 +14,7 @@ import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/querie
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
-import { ComposerContext, ContextWindow } from "./context-window";
+import { ContextWindow } from "./context-window";
 import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
@@ -204,30 +204,26 @@ export function SessionOptions({
         }
         // The orchestrator and PMs can't be handed off: their provider is the role's setting.
         switchHint={roleChat ? roleSwitchHint(role) : undefined}
-        footer={
-          !roleChat
-            ? undefined
-            : (close) => (
-                <div className="flex w-full flex-col gap-(--s2u) px-(--s2u) py-(--s1u)">
-                  <ContextWindow key={session.id} session={session} />
-                  {providers.length >= 2 && (
-                    <div className="border-t border-border pt-(--s1_5u)">
-                      <PickerFooterAction
-                        note={`${session.role === "orchestrator" ? "The orchestrator" : "Project managers"} can run on another provider.`}
-                        action="Change provider"
-                        onClick={() => {
-                          close();
-                          void navigate({
-                            to: "/settings/$section",
-                            params: { section: "providers" },
-                          });
-                        }}
-                      />
-                    </div>
-                  )}
-                </div>
-              )
-        }
+        footer={(close) => (
+          <div className="flex w-full flex-col gap-(--s2u) px-(--s2u) py-(--s1u)">
+            <ContextWindow key={session.id} session={session} />
+            {roleChat && providers.length >= 2 && (
+              <div className="border-t border-border pt-(--s1_5u)">
+                <PickerFooterAction
+                  note={`${session.role === "orchestrator" ? "The orchestrator" : "Project managers"} can run on another provider.`}
+                  action="Change provider"
+                  onClick={() => {
+                    close();
+                    void navigate({
+                      to: "/settings/$section",
+                      params: { section: "providers" },
+                    });
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
         value={{
           provider: session.provider,
           accountId: session.accountId,
@@ -255,7 +251,6 @@ export function SessionOptions({
           if (patch.model !== undefined || patch.effort !== undefined) save(patch);
         }}
       />
-      {!roleChat && <ComposerContext key={session.id} session={session} />}
     </>
   );
 }
