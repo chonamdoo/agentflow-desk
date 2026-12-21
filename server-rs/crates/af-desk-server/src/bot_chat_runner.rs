@@ -4809,7 +4809,7 @@ struct SubagentPoolResolution {
     class_b_disabled: bool,
     account_auth_modes: BTreeMap<String, String>,
     account_labels: BTreeMap<String, String>,
-    account_auth_generations: BTreeMap<String, i64>,
+    host_default_account_auth_generations: BTreeMap<String, i64>,
     max_concurrency: u8,
     failover_on_limit: bool,
     primary_limited: bool,
@@ -4868,8 +4868,9 @@ impl SubagentPoolResolution {
     ) -> Option<i64> {
         if effective_account_id == explicit_account_id {
             captured_auth_generation
-        } else if captured_auth_generation.is_some() {
-            effective_account_id.and_then(|id| self.account_auth_generations.get(id).copied())
+        } else if captured_auth_generation == Some(0) {
+            effective_account_id
+                .and_then(|id| self.host_default_account_auth_generations.get(id).copied())
         } else {
             None
         }
@@ -5332,7 +5333,7 @@ fn resolve_subagent_pool_on_db(
     let mut default_account_by_provider: BTreeMap<String, String> = BTreeMap::new();
     let mut account_auth_modes: BTreeMap<String, String> = BTreeMap::new();
     let mut account_labels: BTreeMap<String, String> = BTreeMap::new();
-    let mut account_auth_generations: BTreeMap<String, i64> = BTreeMap::new();
+    let mut host_default_account_auth_generations: BTreeMap<String, i64> = BTreeMap::new();
     for acc in &accounts {
         if acc.get("enabled").and_then(Value::as_bool) != Some(true)
             || acc.get("archivedAt").is_some_and(|v| !v.is_null())
@@ -5358,12 +5359,16 @@ fn resolve_subagent_pool_on_db(
         {
             account_labels.insert(id.to_string(), label.to_string());
         }
-        let auth_gen = acc
-            .get("authGeneration")
-            .and_then(Value::as_i64)
-            .unwrap_or(1)
-            .max(1);
-        account_auth_generations.insert(id.to_string(), auth_gen);
+        if acc.get("profileIsolation").and_then(Value::as_str) == Some("host_default")
+            && acc.get("authMode").and_then(Value::as_str) == Some("subscription_cli")
+        {
+            let auth_gen = acc
+                .get("authGeneration")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+                .max(1);
+            host_default_account_auth_generations.insert(id.to_string(), auth_gen);
+        }
         let Some(kind) = acc.get("providerKind").and_then(Value::as_str) else {
             continue;
         };
@@ -5514,7 +5519,7 @@ fn resolve_subagent_pool_on_db(
         class_b_disabled,
         account_auth_modes,
         account_labels,
-        account_auth_generations,
+        host_default_account_auth_generations,
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
         primary_limited,
@@ -9758,8 +9763,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "providerKind": "codex",
             "label": "Codex Imp",
             "authMode": "subscription_cli",
-            "profileIsolation": "isolated_dir",
-            "profileDir": "profiles/codex-imp",
+            "profileIsolation": "host_default",
             "enabled": true
         }))
         .expect("account");
@@ -9769,7 +9773,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let eff = pool.effective_account_id("codex", None);
         assert_eq!(eff, Some("acc-codex-imp"));
         assert_eq!(
-            pool.account_auth_generations.get("acc-codex-imp").copied(),
+            pool.host_default_account_auth_generations
+                .get("acc-codex-imp")
+                .copied(),
             Some(1)
         );
         assert_eq!(
@@ -9800,6 +9806,56 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let cleared_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
             .expect("cleared pool");
         assert!(!cleared_pool.primary_limited);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn implicit_primary_host_limit_never_attributes_to_isolated_account() {
+        let dir = std::env::temp_dir().join(format!("bot-imp-iso-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        db.create_bot(&json!({
+            "botId": "imp-iso-bot",
+            "slug": "imp-iso-bot",
+            "agentHarness": "codex",
+            "subagentConfig": {
+                "mode": "auto",
+                "maxConcurrency": 2,
+                "failoverOnLimit": true,
+                "subAgents": []
+            }
+        }))
+        .expect("bot");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-iso",
+            "providerKind": "codex",
+            "label": "Codex Iso",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/codex-iso",
+            "enabled": true
+        }))
+        .expect("isolated account");
+
+        let pool =
+            resolve_subagent_pool_on_db(&db, &dir, "imp-iso-bot", "codex", None, 0).expect("pool");
+        let eff = pool.effective_account_id("codex", None);
+        assert_eq!(eff, Some("acc-codex-iso"));
+        assert!(
+            pool.host_default_account_auth_generations
+                .get("acc-codex-iso")
+                .is_none()
+        );
+        let mapped = pool.resolve_failed_auth_generation(eff, None, Some(0));
+        assert_eq!(mapped, None);
+        let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        set_bot_account_rate_limit(&db, "codex", eff, mapped, Some(&future), true).await;
+        assert!(db.usage_limits().expect("limits").windows.is_empty());
+        let after = resolve_subagent_pool_on_db(&db, &dir, "imp-iso-bot", "codex", None, 0)
+            .expect("after pool");
+        assert!(!after.primary_limited);
 
         let _ = fs::remove_dir_all(&dir);
     }

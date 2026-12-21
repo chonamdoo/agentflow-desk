@@ -1287,3 +1287,95 @@ async fn session_model_downgrade_opt_in_on_downgrades_reseeds_preserves_session_
     );
     assert_eq!(fx_boff.log_hits("claude-boff.log"), 1);
 }
+
+#[tokio::test]
+async fn session_turn_hold_gate_rebind_race_skips_window_and_preserves_usage_ledger() {
+    let fx = ChildFixture::start("sess-rebind-race", &[]).await;
+    let bin = fx.sub("bin");
+    let hold_gate = fx.sub("turn_hold_gate");
+    let turn_started = fx.sub("turn_started");
+    fs::write(&hold_gate, b"1").unwrap();
+    write_exec(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf 'started\\n' > \"{started}\"\ni=0\nwhile [ -f \"{gate}\" ] && [ \"$i\" -lt 400 ]; do\n  /bin/sleep 0.02\n  i=$((i + 1))\ndone\nprintf '%s\\n' '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"rateLimitType\":\"five_hour\",\"status\":\"rejected\",\"resetsAt\":\"2099-01-01T00:00:00Z\"}}}}'\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"session_id\":\"cl-race-1\",\"usage\":{{\"input_tokens\":321,\"output_tokens\":55}}}}'\nexit 0\n",
+            started = turn_started.display(),
+            gate = hold_gate.display(),
+        ),
+    );
+    fx.create_account("acc-race-1", "claude", "claude-race", false)
+        .await;
+    let pid = fx.create_project().await;
+    let sid = fx.create_session(&pid, "claude", "acc-race-1").await;
+
+    let (send_st, send_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "hold during rebind" })),
+        )
+        .await;
+    assert_eq!(send_st, StatusCode::OK, "{send_body}");
+
+    let start_deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !turn_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < start_deadline,
+            "session turn did not reach hold_gate"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (rebind_st, rebind_body) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-race-1/login-command",
+            Some(json!({ "rebind": true })),
+        )
+        .await;
+    assert_eq!(rebind_st, StatusCode::OK, "{rebind_body}");
+    let _ = fs::remove_file(&hold_gate);
+
+    let done_deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let (st, body) = fx
+            .api(Method::GET, &format!("/api/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        if body["session"]["status"] == "idle"
+            && body["turns"].as_array().is_some_and(|t| !t.is_empty())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < done_deadline,
+            "session turn did not finish after releasing hold_gate: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let (limits_st, limits_body) = fx.api(Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(limits_st, StatusCode::OK, "{limits_body}");
+    assert!(
+        !limits_body["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["accountId"] == "acc-race-1"),
+        "stale gen-1 turn must not write rate_limit_windows after rebind: {limits_body}"
+    );
+
+    let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
+    let acc = db.get_provider_account("acc-race-1").expect("acc-race-1");
+    assert_eq!(acc["authGeneration"].as_i64(), Some(2), "{acc}");
+    let (in_tok, out_tok): (i64, i64) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT input_tokens, output_tokens FROM usage_ledger WHERE session_id = ?1 LIMIT 1",
+                [sid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("usage_ledger preserved");
+    assert_eq!((in_tok, out_tok), (321, 55));
+}

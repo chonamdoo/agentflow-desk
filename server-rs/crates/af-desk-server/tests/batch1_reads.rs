@@ -869,6 +869,11 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
                 [],
             )?;
             conn.execute(
+                "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, profile_dir, enabled, priority, created_at, updated_at)
+                 VALUES ('acc-agy', 'agy', 'agy-disabled', 'subscription_cli', 'host_default', NULL, 0, 0, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
                 "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
                  VALUES ('s-u1', 'p-usage', 'agent', '{\"kind\":\"user\"}', 'Fix usage', 'Fix usage report', 'wk-u1', '{\"kind\":\"repo\"}', 'claude', 'auto', 'idle', ?1, '2026-11-28T01:00:00Z', '2026-11-28T01:05:00Z')",
                 [&proj_str],
@@ -893,29 +898,75 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
                  VALUES ('s-prev', 't-prev-1', 'th0', 'p-usage', 'claude', 'acc-work', 'claude-sonnet-5-5', 'agent', 'user', 400, 100, 0, 0, 0, 0.10, '2026-11-26T01:00:00Z', '2026-11-26T01:00:00Z')",
                 [],
             )?;
-            conn.execute(
-                "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id)
-                 VALUES ('acc-work', 'claude', '5h', 'ok', 42.0, ?1, ?2, ?1, 's-u1')",
-                [&obs_ts, &future_reset],
-            )?;
-            conn.execute(
-                "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id)
-                 VALUES ('acc-work', 'claude', 'weekly', 'limited', NULL, NULL, ?2, ?1, 's-u1')",
-                [&obs_ts, &future_reset],
-            )?;
-            conn.execute(
-                "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id)
-                 VALUES ('default:codex', 'codex', '5h', 'warning', 88.0, ?1, ?2, ?1, NULL)",
-                [&obs_ts, &past_reset],
-            )?;
-            conn.execute(
-                "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id)
-                 VALUES ('acc-agy', 'Antigravity', '5h', 'limited', 142.5, ?1, ?2, ?1, NULL)",
-                [&obs_ts, &future_reset],
-            )?;
             Ok(())
         })
         .expect("seed usage db");
+        for (account, provider, auth_gen, window, status, used_percent, resets_at, session_id) in [
+            (
+                "acc-work",
+                "claude",
+                1,
+                "5h",
+                "ok",
+                Some(42.0),
+                Some(future_reset.clone()),
+                Some("s-u1".to_string()),
+            ),
+            (
+                "acc-work",
+                "claude",
+                1,
+                "weekly",
+                "limited",
+                None,
+                Some(future_reset.clone()),
+                Some("s-u1".to_string()),
+            ),
+            (
+                "default:codex",
+                "codex",
+                0,
+                "5h",
+                "warning",
+                Some(88.0),
+                Some(past_reset.clone()),
+                None,
+            ),
+            (
+                "acc-agy",
+                "Antigravity",
+                1,
+                "5h",
+                "limited",
+                Some(142.5),
+                Some(future_reset.clone()),
+                None,
+            ),
+        ] {
+            let applied = db
+                .upsert_rate_limit_window_scoped(
+                    &af_desk_db::RateLimitWriteScope {
+                        provider: provider.to_string(),
+                        account_id: account.to_string(),
+                        auth_generation: auth_gen,
+                    },
+                    af_desk_db::RecordRateLimitWindowInput {
+                        account_id: account.to_string(),
+                        provider: provider.to_string(),
+                        window_id: window.to_string(),
+                        status: status.to_string(),
+                        used_percent,
+                        resets_at,
+                        observed_at: Some(obs_ts.clone()),
+                        session_id,
+                    },
+                )
+                .expect("scoped seed window");
+            assert!(
+                applied,
+                "expected scoped seed window applied for {account}:{window}"
+            );
+        }
     }
 
     let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
@@ -1097,23 +1148,62 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
         "id": "local-demo", "providerKind": "local-demo", "authMode": "local_none"
     }))
     .expect("local account");
-    for (account, provider, window, percent) in [
-        ("default:future", "future", "weekly", 63.0),
-        ("default:future", "future", "5h", 25.0),
-        ("default:unknown", "other", "daily", 30.0),
-        ("acc-work", "other", "foreign", 85.0),
+    for (account, provider, auth_gen, window, percent) in [
+        ("default:future", "future", 0, "weekly", 63.0),
+        ("default:future", "future", 0, "5h", 25.0),
     ] {
-        db.upsert_rate_limit_window(af_desk_db::RecordRateLimitWindowInput {
-            account_id: account.into(),
-            provider: provider.into(),
-            window_id: window.into(),
-            status: "ok".into(),
-            used_percent: Some(percent),
-            resets_at: Some(future_reset.clone()),
-            observed_at: Some(obs_ts.clone()),
-            session_id: None,
-        })
-        .expect("observation");
+        let applied = db
+            .upsert_rate_limit_window_scoped(
+                &af_desk_db::RateLimitWriteScope {
+                    provider: provider.into(),
+                    account_id: account.into(),
+                    auth_generation: auth_gen,
+                },
+                af_desk_db::RecordRateLimitWindowInput {
+                    account_id: account.into(),
+                    provider: provider.into(),
+                    window_id: window.into(),
+                    status: "ok".into(),
+                    used_percent: Some(percent),
+                    resets_at: Some(future_reset.clone()),
+                    observed_at: Some(obs_ts.clone()),
+                    session_id: None,
+                },
+            )
+            .expect("observation");
+        assert!(
+            applied,
+            "expected observation applied for {account}:{window}"
+        );
+    }
+    for (account, provider, auth_gen, window, percent) in [
+        ("default:unknown", "other", 0, "daily", 30.0),
+        ("acc-work", "other", 1, "foreign", 85.0),
+    ] {
+        let mismatch = db.upsert_rate_limit_window_scoped(
+            &af_desk_db::RateLimitWriteScope {
+                provider: provider.into(),
+                account_id: account.into(),
+                auth_generation: auth_gen,
+            },
+            af_desk_db::RecordRateLimitWindowInput {
+                account_id: account.into(),
+                provider: provider.into(),
+                window_id: window.into(),
+                status: "ok".into(),
+                used_percent: Some(percent),
+                resets_at: Some(future_reset.clone()),
+                observed_at: Some(obs_ts.clone()),
+                session_id: None,
+            },
+        );
+        assert!(matches!(
+            mismatch,
+            Err(af_desk_db::DbError::InvalidInput {
+                code: "rate_limit_scope_mismatch",
+                ..
+            })
+        ));
     }
     db.update_provider_account("acc-work", &serde_json::json!({"enabled": false}))
         .expect("disable");

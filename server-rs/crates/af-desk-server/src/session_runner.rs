@@ -6675,13 +6675,24 @@ pub(crate) async fn persist_usage_snapshot(
                     account_id: account_id.clone(),
                     auth_generation: auth_gen,
                 };
-                af_desk_db::write_usage::record_turn_usage_and_limits_scoped_on_conn(
+                match af_desk_db::write_usage::record_turn_usage_and_limits_scoped_on_conn(
                     tx,
                     &scope,
-                    usage_input,
-                    codex_ctx,
+                    usage_input.clone(),
+                    codex_ctx.clone(),
                     &limits,
-                )?;
+                ) {
+                    Ok(()) => {}
+                    Err(DbError::InvalidInput { .. }) => {
+                        af_desk_db::write_usage::record_turn_usage_and_limits_on_conn(
+                            tx,
+                            usage_input,
+                            codex_ctx,
+                            &[],
+                        )?;
+                    }
+                    Err(err) => return Err(err),
+                }
             } else {
                 af_desk_db::write_usage::record_turn_usage_and_limits_on_conn(
                     tx,
@@ -14795,6 +14806,44 @@ done
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].account_id, "acc-turn-gen");
         assert_eq!(windows[0].used_percent, Some(88.0));
+
+        super::persist_usage_snapshot(
+            &db,
+            super::UsagePersistenceTarget {
+                session_id: "sess-gen-mismatch".to_string(),
+                turn_id: "turn-gen-mismatch".to_string(),
+                thread_id: "th-gen-mismatch".to_string(),
+                project_id: None,
+                provider: "claude".to_string(),
+                account_id: Some("acc-turn-gen".to_string()),
+                auth_generation: Some(2),
+                model: Some("claude-sonnet-5-5".to_string()),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                initiator_kind: super::UsageInitiatorKind::Owner,
+                codex_thread_id: None,
+                codex_is_resumed: false,
+                prefix_sha256: None,
+                started_at: None,
+            },
+            Some(&snap),
+        )
+        .await;
+        let mismatch_tokens: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens FROM usage_ledger
+                     WHERE session_id = 'sess-gen-mismatch' AND turn_id = 'turn-gen-mismatch'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("query mismatch turn usage");
+        assert_eq!(mismatch_tokens, 400);
+        let windows_after_mismatch = db.usage_limits().expect("limits after mismatch").windows;
+        assert_eq!(windows_after_mismatch.len(), 1);
+        assert_eq!(windows_after_mismatch[0].provider, "codex");
     }
 
     #[cfg(unix)]
