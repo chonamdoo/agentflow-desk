@@ -331,6 +331,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         draftKey={newSessionDraftKey(projectId)}
         source={{ kind: "project", projectId, provider: resolved.provider?.id ?? null }}
         placeholder={t("newSession.placeholder")}
+        newConversation
         focusOnMount={!drawerNav}
         options={
           <DraftOptions

@@ -530,6 +530,7 @@ export function StartComposer({
     e.preventDefault();
     if (!e.repeat) void submit();
   };
+  const newConversation = role === "orchestrator" || focusedStart;
   return (
     <>
       {activeHomeController ? (
@@ -573,8 +574,8 @@ export function StartComposer({
         textareaRef={ref}
         aboveBox={renderHomeTargetSelector(activeHomeController, isBusy)}
         pinnedBanner={pinnedBanner}
-        projectStart={focusedStart}
-        focusOnMount={(role === "orchestrator" || focusedStart) && !drawerNav}
+        newConversation={newConversation}
+        focusOnMount={newConversation && !drawerNav}
         combobox={
           suggestions.open
             ? {

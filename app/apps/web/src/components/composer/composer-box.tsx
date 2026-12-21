@@ -69,6 +69,9 @@ export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
   e.keyCode !== 229 &&
   e.nativeEvent.keyCode !== 229;
 
+const isCoarsePointer = () =>
+  typeof window !== "undefined" && (window.matchMedia?.("(pointer: coarse)").matches ?? false);
+
 /**
  * The composer's input box (§13), shared by session composers and the composer of a role
  * session that does not exist yet: text, image and file paste, drag-and-drop and the attach
@@ -85,7 +88,7 @@ export function ComposerBox({
   onOpenSuggestions,
   textareaRef,
   focusOnMount,
-  projectStart = false,
+  newConversation = false,
   combobox,
   menu,
   aboveBox,
@@ -109,7 +112,7 @@ export function ComposerBox({
   onOpenSuggestions?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   focusOnMount?: boolean;
-  projectStart?: boolean;
+  newConversation?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
   aboveBox?: ReactNode;
@@ -188,14 +191,14 @@ export function ComposerBox({
     (node: HTMLTextAreaElement | null) => {
       ref.current = node;
       if (!node || locked || initialFocusDoneRef.current) return;
-      const coarsePointer = window.matchMedia?.("(pointer: coarse)").matches ?? false;
-      if (projectStart && (!focusOnMount || coarsePointer)) {
-        initialFocusDoneRef.current = true;
-        return;
-      }
+      const blockTouchAutoFocus = newConversation && isCoarsePointer();
       const reloadFocus = reloadFocusPending(draftKey);
-      if (!focusOnMount && (!reloadFocus || coarsePointer)) {
-        if (reloadFocus) consumeReloadFocus();
+      const canRestoreReloadFocus = !blockTouchAutoFocus && reloadFocus;
+      if (reloadFocus && !canRestoreReloadFocus) {
+        consumeReloadFocus();
+      }
+      const canFocusOnMount = Boolean(focusOnMount) && !blockTouchAutoFocus;
+      if (!canFocusOnMount && !canRestoreReloadFocus) {
         initialFocusDoneRef.current = true;
         return;
       }
@@ -203,7 +206,7 @@ export function ComposerBox({
         return;
       }
       if (composingRef.current) return;
-      if (reloadFocus) consumeReloadFocus();
+      if (canRestoreReloadFocus) consumeReloadFocus();
       const active = document.activeElement;
       if (active && active !== document.body && active !== document.documentElement) {
         initialFocusDoneRef.current = true;
@@ -216,7 +219,7 @@ export function ComposerBox({
       initialFocusDoneRef.current = true;
       node.focus({ preventScroll: true });
     },
-    [draftKey, focusOnMount, locked, projectStart, ref],
+    [draftKey, focusOnMount, locked, newConversation, ref],
   );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
@@ -370,7 +373,13 @@ export function ComposerBox({
             ref={bindTextareaRef}
             value={draft.text}
             rows={1}
-            onFocus={() => rememberComposerFocus(draftKey)}
+            onFocus={() => {
+              if (newConversation && isCoarsePointer()) {
+                forgetComposerFocus(draftKey);
+              } else {
+                rememberComposerFocus(draftKey);
+              }
+            }}
             onBlur={() => forgetComposerFocus(draftKey)}
             onCompositionStart={() => {
               composingRef.current = true;

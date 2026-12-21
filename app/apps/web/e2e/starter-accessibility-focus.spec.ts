@@ -376,3 +376,481 @@ test("narrow coarse-pointer /new avoids automatic keyboard on load and route swi
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("coarse-pointer /new reload with typed draft or stale focus marker does not autofocus", async ({
+  browser,
+}) => {
+  const server = await startE2eServer({ legacyFixture: true });
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  const sessionPosts: string[] = [];
+
+  try {
+    await srvApi(server, "POST", "/setup/complete", {});
+    const { project } = await srvApi<{ project: { id: string } }>(server, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    page.on("request", (req) => {
+      if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(req.url())) {
+        sessionPosts.push(req.url());
+      }
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${project.id}/new`, { waitUntil: "networkidle" });
+
+    const root = page.getByTestId("new-session");
+    await expect(root).toBeVisible();
+    const input = root.locator("textarea").first();
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    const rawDraft = "재로딩 초안 유지   ";
+    await input.tap();
+    await input.fill(rawDraft);
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(rawDraft);
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(root).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    await page.evaluate((projectId) => {
+      window.sessionStorage.setItem(
+        "agentflow.composer-focus",
+        JSON.stringify({ key: `new:${projectId}`, path: window.location.pathname }),
+      );
+    }, project.id);
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(root).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    expect(sessionPosts).toEqual([]);
+  } finally {
+    await context.close();
+    await server.stop();
+  }
+});
+
+test("fine-pointer PM role composer saves focus marker and restores focus on reload", async ({
+  browser,
+}) => {
+  const server = await startE2eServer({ legacyFixture: true });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const mutationPosts: string[] = [];
+
+  try {
+    await srvApi(server, "POST", "/setup/complete", {});
+    const { project } = await srvApi<{ project: { id: string } }>(server, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    page.on("request", (req) => {
+      if (
+        req.method() === "POST" &&
+        /\/api\/(sessions|orchestration|projects\/[^/]+\/pm)(\b|\/)/.test(req.url())
+      ) {
+        mutationPosts.push(req.url());
+      }
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${project.id}`, { waitUntil: "networkidle" });
+
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    const input = page.locator("textarea").first();
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    const rawDraft = "데스크톱 PM 포커스 복원 확인   ";
+    await input.click();
+    await input.fill(rawDraft);
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(rawDraft);
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBe(JSON.stringify({ key: `role:pm:${project.id}`, path: `/projects/${project.id}` }));
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).toBeFocused();
+
+    await page.getByTestId("pm-starter-writing").focus();
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    expect(mutationPosts).toEqual([]);
+  } finally {
+    await context.close();
+    await server.stop();
+  }
+});
+
+test("wide coarse-pointer new-conversation role starts (/ and /pm) suppress mount and reload autofocus even when drawerNav is false", async ({
+  browser,
+}) => {
+  const server = await startE2eServer({ legacyFixture: true });
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    isMobile: false,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  const mutationPosts: string[] = [];
+
+  try {
+    await srvApi(server, "POST", "/setup/complete", {});
+    const { project } = await srvApi<{ project: { id: string } }>(server, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    page.on("request", (req) => {
+      if (
+        req.method() === "POST" &&
+        /\/api\/(sessions|orchestration|projects\/[^/]+\/pm)(\b|\/)/.test(req.url())
+      ) {
+        mutationPosts.push(req.url());
+      }
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+
+    await expect(page.getByTestId("role-chat-start")).toBeVisible();
+    await expect(page.getByTestId("app-sidebar")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toHaveCount(0);
+    expect(await page.evaluate(() => window.matchMedia("(pointer: coarse)").matches)).toBe(true);
+    expect(await page.evaluate(() => window.matchMedia("(max-width: 1023.98px)").matches)).toBe(
+      false,
+    );
+
+    const homeInput = page.locator("textarea").first();
+    await expect(homeInput).toBeVisible();
+    await waitTwoFrames(page);
+    await expect(homeInput).not.toBeFocused();
+
+    const homeDraft = "와이드 터치 오케스트레이터 초안   ";
+    await homeInput.tap();
+    await homeInput.fill(homeDraft);
+    await expect(homeInput).toBeFocused();
+    await expect(homeInput).toHaveValue(homeDraft);
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("role-chat-start")).toBeVisible();
+    await expect(homeInput).toHaveValue(homeDraft);
+    await waitTwoFrames(page);
+    await expect(homeInput).not.toBeFocused();
+
+    await page.evaluate(() => {
+      window.sessionStorage.setItem(
+        "agentflow.composer-focus",
+        JSON.stringify({ key: "role:orchestrator", path: "/" }),
+      );
+    });
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("role-chat-start")).toBeVisible();
+    await expect(homeInput).toHaveValue(homeDraft);
+    await waitTwoFrames(page);
+    await expect(homeInput).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.goto(`${server.url}/projects/${project.id}/pm`, { waitUntil: "networkidle" });
+    await expect(page.locator(".pm-workspace")).toBeVisible();
+    await expect(page.locator(".pm-intro")).toBeVisible();
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    await expect(page.getByTestId("app-sidebar")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toHaveCount(0);
+
+    const pmInput = page.locator("textarea").first();
+    await expect(pmInput).toBeVisible();
+    await waitTwoFrames(page);
+    await expect(pmInput).not.toBeFocused();
+
+    const pmDraft = "와이드 터치 PM 시작 초안   ";
+    await pmInput.tap();
+    await pmInput.fill(pmDraft);
+    await expect(pmInput).toBeFocused();
+    await expect(pmInput).toHaveValue(pmDraft);
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.locator(".pm-intro")).toBeVisible();
+    await expect(pmInput).toHaveValue(pmDraft);
+    await waitTwoFrames(page);
+    await expect(pmInput).not.toBeFocused();
+
+    await page.evaluate((projectId) => {
+      window.sessionStorage.setItem(
+        "agentflow.composer-focus",
+        JSON.stringify({ key: `role:pm:${projectId}`, path: `/projects/${projectId}/pm` }),
+      );
+    }, project.id);
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.locator(".pm-intro")).toBeVisible();
+    await expect(pmInput).toHaveValue(pmDraft);
+    await waitTwoFrames(page);
+    await expect(pmInput).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    expect(mutationPosts).toEqual([]);
+  } finally {
+    await context.close();
+    await server.stop();
+  }
+});
+
+test("fine-pointer projectStart route /pm restores explicit focus on narrow reload, stays unfocused when never focused or blurred, and autofocuses when wide", async ({
+  browser,
+}) => {
+  const server = await startE2eServer({ legacyFixture: true });
+  const context = await browser.newContext({
+    viewport: { width: 720, height: 844 },
+    isMobile: false,
+    hasTouch: false,
+  });
+  const page = await context.newPage();
+  const mutationPosts: string[] = [];
+
+  try {
+    await srvApi(server, "POST", "/setup/complete", {});
+    const { project } = await srvApi<{ project: { id: string } }>(server, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    page.on("request", (req) => {
+      if (
+        req.method() === "POST" &&
+        /\/api\/(sessions|orchestration|projects\/[^/]+\/pm)(\b|\/)/.test(req.url())
+      ) {
+        mutationPosts.push(req.url());
+      }
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${project.id}/pm`, { waitUntil: "networkidle" });
+
+    await expect(page.locator(".pm-workspace")).toBeVisible();
+    await expect(page.locator(".pm-intro")).toBeVisible();
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
+    await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
+    expect(await page.evaluate(() => window.matchMedia("(pointer: coarse)").matches)).toBe(false);
+    expect(await page.evaluate(() => window.matchMedia("(max-width: 767.98px)").matches)).toBe(
+      true,
+    );
+
+    const input = page.locator("textarea").first();
+    await expect(input).toBeVisible();
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.locator(".pm-intro")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
+    await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    const expectedMarker = JSON.stringify({
+      key: `role:pm:${project.id}`,
+      path: `/projects/${project.id}/pm`,
+    });
+    const rawDraft = "좁은 데스크톱 projectStart 초안   ";
+    await input.click();
+    await input.fill(rawDraft);
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(rawDraft);
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBe(expectedMarker);
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.locator(".pm-intro")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
+    await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBe(expectedMarker);
+
+    await input.blur();
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.locator(".pm-intro")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
+    await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.locator(".pm-intro")).toBeVisible();
+    await expect(page.getByTestId("app-sidebar")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toHaveCount(0);
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBe(expectedMarker);
+
+    expect(mutationPosts).toEqual([]);
+  } finally {
+    await context.close();
+    await server.stop();
+  }
+});
+
+test("coarse-pointer existing session restores focus only after explicit focus reload across phone and wide touch", async ({
+  browser,
+}) => {
+  const server = await startE2eServer({ legacyFixture: true });
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    isMobile: false,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  const mutationPosts: string[] = [];
+  const sessionDiffReads: string[] = [];
+
+  try {
+    await srvApi(server, "POST", "/setup/complete", {});
+    const { project } = await srvApi<{ project: { id: string } }>(server, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const started = await srvApi<{ status: string; sessionId: string }>(
+      server,
+      "POST",
+      "/sessions",
+      {
+        projectId: project.id,
+        role: "agent",
+        provider: "claude",
+        purpose: "Touch existing session reload focus check",
+      },
+    );
+    expect(started.status).toBe("started");
+
+    const expectedDiffReadPath = `/api/sessions/${started.sessionId}/diff`;
+
+    page.on("request", (req) => {
+      if (req.method() !== "POST") return;
+      const { pathname } = new URL(req.url());
+      if (/^\/api\/sessions\/[^/]+\/diff$/.test(pathname)) {
+        sessionDiffReads.push(pathname);
+        return;
+      }
+      if (/^\/api\/(sessions|orchestration|projects\/[^/]+\/pm)(?:\/|$)/.test(pathname)) {
+        mutationPosts.push(pathname);
+      }
+    });
+
+    await page.goto(server.launchUrl);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}/sessions/${started.sessionId}`, { waitUntil: "networkidle" });
+
+    const input = page.locator("textarea").first();
+    await expect(input).toBeVisible();
+    expect(await page.evaluate(() => window.matchMedia("(pointer: coarse)").matches)).toBe(true);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    const rawDraft = "기존 세션 터치 포커스 복원   ";
+    await input.tap();
+    await input.fill(rawDraft);
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(rawDraft);
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBe(JSON.stringify({ key: started.sessionId, path: `/sessions/${started.sessionId}` }));
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(input).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).toBeFocused();
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(input).toBeVisible();
+    await expect(page.getByTestId("app-sidebar")).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toHaveCount(0);
+    expect(await page.evaluate(() => window.matchMedia("(pointer: coarse)").matches)).toBe(true);
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).toBeFocused();
+
+    await input.blur();
+    await expect(input).not.toBeFocused();
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("agentflow.composer-focus")),
+    ).toBeNull();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(input).toBeVisible();
+    await expect(input).toHaveValue(rawDraft);
+    await waitTwoFrames(page);
+    await expect(input).not.toBeFocused();
+
+    expect(mutationPosts).toEqual([]);
+    expect(sessionDiffReads.filter((path) => path !== expectedDiffReadPath)).toEqual([]);
+  } finally {
+    await context.close();
+    await server.stop();
+  }
+});
