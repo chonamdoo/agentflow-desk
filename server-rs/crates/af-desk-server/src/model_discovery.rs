@@ -746,6 +746,11 @@ impl ModelDiscoveryCache {
             let cache = Arc::clone(self);
             let db = Arc::clone(db);
             let dir = data_dir.to_path_buf();
+            let scope = af_desk_db::RateLimitWriteScope {
+                provider: provider_id.to_owned(),
+                account_id: account_id.clone(),
+                auth_generation: 0,
+            };
             handle.spawn(async move {
                 let _guard = QuotaProbeInFlightGuard {
                     cache: Arc::clone(&cache),
@@ -788,7 +793,7 @@ impl ModelDiscoveryCache {
                     map.insert(provider_id.to_owned(), (Instant::now(), 0));
                 }
                 let _ = crate::routes_batch1::run_db(&db, move |d| {
-                    d.apply_codex_quota_probe(&account_id, generation, &started, windows)
+                    d.apply_codex_quota_probe_scoped(&scope, generation, &started, windows)
                 })
                 .await;
             });

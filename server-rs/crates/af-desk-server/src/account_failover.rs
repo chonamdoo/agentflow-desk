@@ -4,7 +4,8 @@ use af_desk_db::settings::{
     AccountFailoverSettingsData, normalize_provider_id, read_account_failover_settings_from_dir,
 };
 use af_desk_db::{
-    DbError, DeskDb, RateLimitWindowRecord, RecordRateLimitWindowInput, SessionRecord,
+    DbError, DeskDb, RateLimitWindowRecord, RateLimitWriteScope, RecordRateLimitWindowInput,
+    SessionRecord,
 };
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
@@ -191,12 +192,20 @@ pub fn set_account_rate_limit(
     db: &DeskDb,
     provider: &str,
     account_id: Option<&str>,
+    auth_generation: Option<i64>,
     resets_at: Option<&str>,
     limited: bool,
     session_id: Option<&str>,
 ) {
     set_scoped_rate_limit(
-        db, provider, account_id, "account", resets_at, limited, session_id,
+        db,
+        provider,
+        account_id,
+        auth_generation,
+        "account",
+        resets_at,
+        limited,
+        session_id,
     );
 }
 
@@ -204,14 +213,28 @@ pub fn record_account_rate_limit(
     db: &DeskDb,
     provider: &str,
     account_id: Option<&str>,
+    auth_generation: Option<i64>,
     resets_at: Option<&str>,
     session_id: Option<&str>,
 ) {
-    set_account_rate_limit(db, provider, account_id, resets_at, true, session_id);
+    set_account_rate_limit(
+        db,
+        provider,
+        account_id,
+        auth_generation,
+        resets_at,
+        true,
+        session_id,
+    );
 }
 
-pub fn clear_account_rate_limit(db: &DeskDb, provider: &str, account_id: Option<&str>) {
-    set_account_rate_limit(db, provider, account_id, None, false, None);
+pub fn clear_account_rate_limit(
+    db: &DeskDb,
+    provider: &str,
+    account_id: Option<&str>,
+    auth_generation: Option<i64>,
+) {
+    set_account_rate_limit(db, provider, account_id, auth_generation, None, false, None);
 }
 
 pub fn model_window_id_for(provider: &str, model: &str) -> Option<&'static str> {
@@ -277,11 +300,15 @@ pub fn set_scoped_rate_limit(
     db: &DeskDb,
     provider: &str,
     account_id: Option<&str>,
+    auth_generation: Option<i64>,
     window_id: &str,
     resets_at: Option<&str>,
     limited: bool,
     session_id: Option<&str>,
 ) {
+    let Some(auth_gen) = auth_generation.filter(|g| *g >= 0) else {
+        return;
+    };
     let norm = norm_provider(provider);
     let trimmed_window = window_id.trim();
     let effective_window = if trimmed_window.is_empty() {
@@ -289,30 +316,47 @@ pub fn set_scoped_rate_limit(
     } else {
         trimmed_window
     };
-    let _ = db.upsert_rate_limit_window(RecordRateLimitWindowInput {
-        account_id: normalized_window_account_id(&norm, account_id),
-        provider: norm,
-        window_id: effective_window.to_string(),
-        status: if limited { "limited" } else { "ok" }.to_string(),
-        used_percent: limited.then_some(100.0),
-        resets_at: limited
-            .then(|| non_empty(resets_at).map(str::to_string))
-            .flatten(),
-        observed_at: None,
-        session_id: limited.then(|| session_id.map(str::to_string)).flatten(),
-    });
+    let resolved_account_id = normalized_window_account_id(&norm, account_id);
+    let scope = RateLimitWriteScope {
+        provider: norm.clone(),
+        account_id: resolved_account_id.clone(),
+        auth_generation: auth_gen,
+    };
+    let _ = db.upsert_rate_limit_window_scoped(
+        &scope,
+        RecordRateLimitWindowInput {
+            account_id: resolved_account_id,
+            provider: norm,
+            window_id: effective_window.to_string(),
+            status: if limited { "limited" } else { "ok" }.to_string(),
+            used_percent: limited.then_some(100.0),
+            resets_at: limited
+                .then(|| non_empty(resets_at).map(str::to_string))
+                .flatten(),
+            observed_at: None,
+            session_id: limited.then(|| session_id.map(str::to_string)).flatten(),
+        },
+    );
 }
 
 pub fn record_model_rate_limit(
     db: &DeskDb,
     provider: &str,
     account_id: Option<&str>,
+    auth_generation: Option<i64>,
     window_id: &str,
     resets_at: Option<&str>,
     session_id: Option<&str>,
 ) {
     set_scoped_rate_limit(
-        db, provider, account_id, window_id, resets_at, true, session_id,
+        db,
+        provider,
+        account_id,
+        auth_generation,
+        window_id,
+        resets_at,
+        true,
+        session_id,
     );
 }
 
@@ -320,16 +364,32 @@ pub fn record_rate_limit_for_scope(
     db: &DeskDb,
     provider: &str,
     account_id: Option<&str>,
+    auth_generation: Option<i64>,
     scope: &RateLimitScope,
     resets_at: Option<&str>,
     session_id: Option<&str>,
 ) {
     match scope {
         RateLimitScope::PerModel { window_id } => {
-            record_model_rate_limit(db, provider, account_id, window_id, resets_at, session_id);
+            record_model_rate_limit(
+                db,
+                provider,
+                account_id,
+                auth_generation,
+                window_id,
+                resets_at,
+                session_id,
+            );
         }
         RateLimitScope::AccountWide => {
-            record_account_rate_limit(db, provider, account_id, resets_at, session_id);
+            record_account_rate_limit(
+                db,
+                provider,
+                account_id,
+                auth_generation,
+                resets_at,
+                session_id,
+            );
         }
     }
 }
@@ -721,6 +781,7 @@ pub struct SessionFailoverPlanInput<'a> {
     pub data_dir: &'a Path,
     pub provider: &'a str,
     pub failed_account_id: Option<&'a str>,
+    pub failed_account_auth_generation: Option<i64>,
     pub resets_at: Option<&'a str>,
     pub session_id: &'a str,
     pub attempted: &'a [String],
@@ -795,6 +856,7 @@ pub fn plan_session_failover_on_db(
     data_dir: &Path,
     provider: &str,
     failed_account_id: Option<&str>,
+    failed_account_auth_generation: Option<i64>,
     resets_at: Option<&str>,
     session_id: &str,
     attempted: &[String],
@@ -805,6 +867,7 @@ pub fn plan_session_failover_on_db(
             data_dir,
             provider,
             failed_account_id,
+            failed_account_auth_generation,
             resets_at,
             session_id,
             attempted,
@@ -821,6 +884,7 @@ pub fn plan_session_failover_on_db_with_scope(
         db,
         input.provider,
         input.failed_account_id,
+        input.failed_account_auth_generation,
         input.scope,
         input.resets_at,
         Some(input.session_id),
@@ -2080,6 +2144,7 @@ mod tests {
                 data_dir: &dir,
                 provider: "claude",
                 failed_account_id: Some("acc-c1"),
+                failed_account_auth_generation: Some(1),
                 resets_at: Some("2099-01-01T00:00:00Z"),
                 session_id: "sess-1",
                 attempted: &["acc-c1".to_string()],
@@ -2163,5 +2228,75 @@ mod tests {
         assert_eq!(downgrade_payload["modelObserved"], "claude-sonnet-4-5-2026");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_rate_limit_rejects_stale_or_missing_generation_and_preserves_host_alias_gen_zero() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+        db.create_provider_account(&json!({
+            "id": "acc-gen-1",
+            "providerKind": "codex",
+            "label": "gen-1",
+            "enabled": true,
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-gen-1"
+        }))
+        .unwrap();
+        let next_gen = db
+            .bump_provider_account_auth_generation("acc-gen-1")
+            .expect("bump gen");
+        assert_eq!(next_gen, 2);
+
+        set_account_rate_limit(
+            &db,
+            "codex",
+            Some("acc-gen-1"),
+            Some(1),
+            Some("2099-01-01T00:00:00Z"),
+            true,
+            Some("sess-stale"),
+        );
+        set_account_rate_limit(
+            &db,
+            "codex",
+            Some("acc-gen-1"),
+            None,
+            Some("2099-01-01T00:00:00Z"),
+            true,
+            Some("sess-none"),
+        );
+        assert!(db.usage_limits().unwrap().windows.is_empty());
+
+        set_account_rate_limit(
+            &db,
+            "codex",
+            Some("acc-gen-1"),
+            Some(next_gen),
+            Some("2099-01-01T00:00:00Z"),
+            true,
+            Some("sess-cur"),
+        );
+        set_account_rate_limit(
+            &db,
+            "codex",
+            None,
+            Some(0),
+            Some("2099-01-01T00:00:00Z"),
+            true,
+            Some("sess-host"),
+        );
+        let windows = db.usage_limits().unwrap().windows;
+        assert_eq!(windows.len(), 2);
+        assert!(
+            windows
+                .iter()
+                .any(|w| w.account_id == "acc-gen-1" && w.status == "limited")
+        );
+        assert!(
+            windows
+                .iter()
+                .any(|w| w.account_id == "default:codex" && w.status == "limited")
+        );
     }
 }

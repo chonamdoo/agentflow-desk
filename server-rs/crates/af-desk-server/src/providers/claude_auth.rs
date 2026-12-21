@@ -2073,23 +2073,32 @@ pub fn should_run_live_claude_preflight(data_dir: &Path, account_id: &str) -> bo
     }
 }
 
-pub fn reset_claude_bound_identity_for_rebind(data_dir: &Path, account_id: &str) {
+pub fn reset_claude_bound_identity_for_rebind(
+    data_dir: &Path,
+    account_id: &str,
+    min_generation: Option<i64>,
+) -> Option<i64> {
     let _guard = CLAUDE_AUTH_STORE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let mut map = read_claude_auth_store_unlocked(data_dir);
-    if let Some(rec) = map.get_mut(account_id) {
-        rec.identity_subject_hash = None;
-        rec.identity_account_hash = None;
-        rec.identity_email_hash = None;
-        rec.identity_org_id = None;
-        rec.identity_org_name = None;
-        rec.auth_generation = rec.auth_generation.saturating_add(1);
-        rec.verification_state = ClaudeVerificationState::NeedsLogin;
-        rec.last_checked_at = now_iso();
-        write_private_auth_store(data_dir, &map);
-    }
+    let rec = map.get_mut(account_id)?;
+    rec.identity_subject_hash = None;
+    rec.identity_account_hash = None;
+    rec.identity_email_hash = None;
+    rec.identity_org_id = None;
+    rec.identity_org_name = None;
+    let bumped = rec.auth_generation.saturating_add(1);
+    rec.auth_generation = match min_generation {
+        Some(min_gen) if min_gen > 0 => bumped.max(min_gen as u64),
+        _ => bumped,
+    };
+    rec.verification_state = ClaudeVerificationState::NeedsLogin;
+    rec.last_checked_at = now_iso();
+    let out = i64::try_from(rec.auth_generation).ok();
+    write_private_auth_store(data_dir, &map);
+    out
 }
 
 #[cfg(test)]

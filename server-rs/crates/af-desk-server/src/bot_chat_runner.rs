@@ -2666,6 +2666,7 @@ struct BotCliTurn {
     cli: ProviderCli,
     provider: String,
     account_id: Option<String>,
+    auth_generation: Option<i64>,
     model: Option<String>,
     effort: Option<String>,
     extra_env: BTreeMap<String, String>,
@@ -2905,6 +2906,11 @@ fn is_supported_isolated_provider(norm_provider: &str) -> bool {
         || LegacySubagentHarness::from_id(norm_provider).is_some()
 }
 
+pub(crate) struct ResolvedAccountRuntimeEnv {
+    pub(crate) env: ProviderAccountRuntimeEnv,
+    pub(crate) auth_generation: Option<i64>,
+}
+
 pub(crate) async fn resolve_account_runtime_env(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -2913,6 +2919,26 @@ pub(crate) async fn resolve_account_runtime_env(
     profile_dir: Option<&str>,
     subscription_only: bool,
 ) -> Result<ProviderAccountRuntimeEnv, CliTurnError> {
+    resolve_account_runtime_env_with_generation(
+        db,
+        data_dir,
+        provider,
+        account_id,
+        profile_dir,
+        subscription_only,
+    )
+    .await
+    .map(|resolved| resolved.env)
+}
+
+pub(crate) async fn resolve_account_runtime_env_with_generation(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+    profile_dir: Option<&str>,
+    subscription_only: bool,
+) -> Result<ResolvedAccountRuntimeEnv, CliTurnError> {
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
@@ -2938,7 +2964,10 @@ pub(crate) async fn resolve_account_runtime_env(
                 return Err(CliTurnError::new(pre_err.code, pre_err.message));
             }
         }
-        return Ok(ProviderAccountRuntimeEnv { env, env_remove });
+        return Ok(ResolvedAccountRuntimeEnv {
+            env: ProviderAccountRuntimeEnv { env, env_remove },
+            auth_generation: Some(0),
+        });
     };
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
@@ -3045,7 +3074,16 @@ pub(crate) async fn resolve_account_runtime_env(
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
         env_remove.extend(provider_isolated_subscription_env_removals(&norm_provider));
     }
-    Ok(ProviderAccountRuntimeEnv { env, env_remove })
+    let auth_generation = Some(
+        acc.get("authGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1),
+    );
+    Ok(ResolvedAccountRuntimeEnv {
+        env: ProviderAccountRuntimeEnv { env, env_remove },
+        auth_generation,
+    })
 }
 
 struct BotCliSpec<'a> {
@@ -3112,7 +3150,7 @@ impl BotCliTurn {
                 )?
             }
         };
-        let runtime_env = resolve_account_runtime_env(
+        let resolved_runtime_env = resolve_account_runtime_env_with_generation(
             &runtime.db,
             &runtime.data_dir,
             &spec.provider,
@@ -3121,6 +3159,8 @@ impl BotCliTurn {
             spec.subscription_only,
         )
         .await?;
+        let runtime_env = resolved_runtime_env.env;
+        let auth_generation = resolved_runtime_env.auth_generation;
         let agy_env = if SupportedProvider::from_id(&spec.provider)
             .is_ok_and(|p| p.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
         {
@@ -3180,6 +3220,7 @@ impl BotCliTurn {
             cli,
             provider: spec.provider,
             account_id: spec.account_id,
+            auth_generation,
             model: spec.model,
             effort: spec.effort,
             extra_env: runtime_env.env,
@@ -3478,6 +3519,7 @@ impl BotCliTurn {
             project_id: self.usage_attribution.project_id.clone(),
             provider: self.provider.clone(),
             account_id: self.account_id.clone(),
+            auth_generation: self.auth_generation,
             model: self.model.clone(),
             role: self.usage_attribution.role.clone(),
             source: self.usage_attribution.source.clone(),
@@ -5883,6 +5925,7 @@ async fn set_bot_account_rate_limit(
     db: &Arc<DeskDb>,
     provider: &str,
     account_id: Option<&str>,
+    auth_generation: Option<i64>,
     resets_at: Option<&str>,
     limited: bool,
 ) {
@@ -5896,6 +5939,7 @@ async fn set_bot_account_rate_limit(
             d,
             &p,
             a.as_deref(),
+            auth_generation,
             r.as_deref(),
             limited,
             None,
@@ -6141,6 +6185,7 @@ async fn finalize_proactive_success(
         &runtime.db,
         &active_cli.provider,
         active_cli.account_id.as_deref(),
+        active_cli.auth_generation,
         None,
         false,
     )
@@ -6277,10 +6322,17 @@ async fn run_pass_with_failover_and_evidence(
         first_err.resets_at.as_deref(),
         &first_err.message,
     );
+    let failed_auth_generation =
+        if effective_failed_account.as_deref() == primary_cli.account_id.as_deref() {
+            primary_cli.auth_generation
+        } else {
+            None
+        };
     set_bot_account_rate_limit(
         &runtime.db,
         &primary_cli.provider,
         effective_failed_account.as_deref(),
+        failed_auth_generation,
         primary_resets_at.as_deref(),
         true,
     )
@@ -6431,6 +6483,7 @@ async fn run_pass_with_failover_and_evidence(
                     &runtime.db,
                     &backup_cli.provider,
                     backup_cli.account_id.as_deref(),
+                    backup_cli.auth_generation,
                     None,
                     false,
                 )
@@ -6480,6 +6533,7 @@ async fn run_pass_with_failover_and_evidence(
                         &runtime.db,
                         &backup_cli.provider,
                         backup_cli.account_id.as_deref(),
+                        backup_cli.auth_generation,
                         b_reset.as_deref(),
                         true,
                     )
@@ -6613,50 +6667,58 @@ async fn run_single_subagent_task(
     )
     .await;
 
-    let (attempt_res, mut used_provider, mut used_model, mut used_account, mut failover_from) =
-        match sub_cli {
-            Ok(mut cli) => {
-                cli.subagent_pending = Some(pending_registry.clone());
-                let res = cli
-                    .run_cancellable_pass(
-                        BotPassCancel::for_turn(runtime, turn, Some(cancel_rx)),
-                        BotPassParams {
-                            thread_id: &sub_thread_id,
-                            turn_id: &sub_turn_id,
-                            prompt: &task_call.task,
-                            resume_token: None,
-                            instructions: &turn_instructions,
-                            heartbeat_interval,
-                            pass_context: BotTurnContext::Subagent,
-                        },
-                        |signal| {
-                            emit_bot_progress(
-                                runtime,
-                                turn,
-                                &sub_trace,
-                                "subagent",
-                                &format!("하위 에이전트 {} 실행 중…", task_call.slot.harness),
-                                signal,
-                            );
-                        },
-                    )
-                    .await;
-                (
-                    res,
-                    cli.provider.clone(),
-                    cli.model.clone(),
-                    cli.account_id.clone(),
-                    None,
+    let (
+        attempt_res,
+        mut used_provider,
+        mut used_model,
+        mut used_account,
+        used_auth_generation,
+        mut failover_from,
+    ) = match sub_cli {
+        Ok(mut cli) => {
+            cli.subagent_pending = Some(pending_registry.clone());
+            let res = cli
+                .run_cancellable_pass(
+                    BotPassCancel::for_turn(runtime, turn, Some(cancel_rx)),
+                    BotPassParams {
+                        thread_id: &sub_thread_id,
+                        turn_id: &sub_turn_id,
+                        prompt: &task_call.task,
+                        resume_token: None,
+                        instructions: &turn_instructions,
+                        heartbeat_interval,
+                        pass_context: BotTurnContext::Subagent,
+                    },
+                    |signal| {
+                        emit_bot_progress(
+                            runtime,
+                            turn,
+                            &sub_trace,
+                            "subagent",
+                            &format!("하위 에이전트 {} 실행 중…", task_call.slot.harness),
+                            signal,
+                        );
+                    },
                 )
-            }
-            Err(err) => (
-                Err(err),
-                primary_slot.harness.clone(),
-                primary_slot.model.clone(),
-                primary_slot.account_id.clone(),
+                .await;
+            (
+                res,
+                cli.provider.clone(),
+                cli.model.clone(),
+                cli.account_id.clone(),
+                cli.auth_generation,
                 None,
-            ),
-        };
+            )
+        }
+        Err(err) => (
+            Err(err),
+            primary_slot.harness.clone(),
+            primary_slot.model.clone(),
+            primary_slot.account_id.clone(),
+            None,
+            None,
+        ),
+    };
 
     let final_res = match attempt_res {
         Ok(ok) => Ok(ok),
@@ -6676,10 +6738,16 @@ async fn run_single_subagent_task(
                 let eff = pool
                     .effective_account_id(&used_provider, used_account.as_deref())
                     .map(str::to_string);
+                let eff_auth_gen = if eff.as_deref() == used_account.as_deref() {
+                    used_auth_generation
+                } else {
+                    None
+                };
                 set_bot_account_rate_limit(
                     &runtime.db,
                     &used_provider,
                     eff.as_deref(),
+                    eff_auth_gen,
                     first_reset.as_deref(),
                     true,
                 )
@@ -6817,6 +6885,7 @@ async fn run_single_subagent_task(
                             &runtime.db,
                             &backup_cli.provider,
                             backup_cli.account_id.as_deref(),
+                            backup_cli.auth_generation,
                             None,
                             false,
                         )
@@ -6858,6 +6927,7 @@ async fn run_single_subagent_task(
                             &runtime.db,
                             &backup_cli.provider,
                             backup_cli.account_id.as_deref(),
+                            backup_cli.auth_generation,
                             b_reset.as_deref(),
                             true,
                         )

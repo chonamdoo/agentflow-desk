@@ -253,6 +253,14 @@ case "${{1:-}}" in
           fi
           ;;
         *'"method":"account/rateLimits/read"'*)
+          if [ -f "$HOME_DIR/quota_hold_gate" ]; then
+            printf 'started\n' > "$HOME_DIR/quota_started"
+            i=0
+            while [ -f "$HOME_DIR/quota_hold_gate" ] && [ "$i" -lt 400 ]; do
+              /bin/sleep 0.02
+              i=$((i + 1))
+            done
+          fi
           USED="0"
           if [ -f "$HOME_DIR/identity.env" ]; then
             . "$HOME_DIR/identity.env"
@@ -1654,4 +1662,252 @@ async fn codex_failed_probe_marks_quota_stale_and_invalidates_usage_cache_for_re
         .expect("5h window after recovery probe");
     assert_ne!(w3["status"], "stale");
     assert_eq!(w3["usedPercent"].as_f64(), Some(67.0));
+}
+
+#[tokio::test]
+async fn delayed_codex_quota_probe_is_rejected_after_logout_and_never_touches_account_b() {
+    let root = std::env::temp_dir().join(format!("af-codex-gen-race-{}", uuid::Uuid::new_v4()));
+    let _guard = WorkspaceGuard(root.clone());
+    let status_log = root.join("status.log");
+    let exec_log = root.join("exec.log");
+    let logout_log = root.join("logout.log");
+    let fake_codex = root.join("bin/codex");
+    write_stateful_fake_codex(&fake_codex, &status_log, &exec_log, &logout_log);
+
+    let srv = spawn_server(
+        &root,
+        &[(
+            "AFDESK_TEST_DISCOVERY_BIN_CODEX",
+            fake_codex.to_str().unwrap(),
+        )],
+    )
+    .await;
+
+    for (id, label, used_pct) in [
+        ("codex-race-a", "RaceA", "91"),
+        ("codex-race-b", "RaceB", "17"),
+    ] {
+        let (st, created) = api(
+            srv.port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": id,
+                "label": label,
+                "providerKind": "codex",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}"),
+                "enabled": true,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let profile_dir = root.join("data/profiles").join(id);
+        fs::create_dir_all(&profile_dir).expect("mkdir profile");
+        fs::write(profile_dir.join("authenticated"), "1\n").expect("auth");
+        fs::write(
+            profile_dir.join("identity.env"),
+            format!(
+                "UID_VAL=uid-{id}\nORG_VAL=org-{id}\nEMAIL_VAL={id}@example.com\nPLAN_VAL=plus\nWS_VAL={label}\nUSED_PCT={used_pct}\n"
+            ),
+        )
+        .expect("identity");
+        if id == "codex-race-b" {
+            let (pst, probe) = api(
+                srv.port,
+                Method::POST,
+                &format!("/api/provider-accounts/{id}/probe"),
+                Some(json!({ "refresh": "manual" })),
+            )
+            .await;
+            assert_eq!(pst, StatusCode::OK, "{probe}");
+            assert_eq!(probe["ok"], true, "{probe}");
+        }
+    }
+
+    let profile_a = root.join("data/profiles/codex-race-a");
+    fs::write(profile_a.join("quota_hold_gate"), "1\n").expect("hold gate");
+
+    let port = srv.port;
+    let delayed_probe = tokio::spawn(async move {
+        api(
+            port,
+            Method::POST,
+            "/api/provider-accounts/codex-race-a/probe",
+            Some(json!({ "refresh": "manual" })),
+        )
+        .await
+    });
+
+    let started_path = profile_a.join("quota_started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !started_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "quota probe did not reach gate in time"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (logout_st, logout_body) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/codex-race-a/logout",
+        None,
+    )
+    .await;
+    assert_eq!(logout_st, StatusCode::OK, "{logout_body}");
+    let bumped_gen = logout_body["authGeneration"]
+        .as_i64()
+        .expect("authGeneration after logout");
+    assert!(bumped_gen >= 2, "{logout_body}");
+
+    let _ = fs::remove_file(profile_a.join("quota_hold_gate"));
+    let (late_st, late_body) = delayed_probe.await.expect("join delayed probe");
+    assert_eq!(late_st, StatusCode::OK, "{late_body}");
+    assert_eq!(late_body["ok"], false, "{late_body}");
+
+    let (accts_st, accts_body) = api(srv.port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(accts_st, StatusCode::OK, "{accts_body}");
+    let acct_a = accts_body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "codex-race-a")
+        .expect("account a card");
+    assert_eq!(
+        acct_a["status"]["authGeneration"].as_i64(),
+        Some(bumped_gen)
+    );
+    assert_ne!(acct_a["status"]["verificationState"], "verified");
+
+    let (limits_st, limits_body) = api(srv.port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(limits_st, StatusCode::OK, "{limits_body}");
+    let windows = limits_body["windows"].as_array().unwrap();
+    assert!(
+        !windows.iter().any(|w| w["accountId"] == "codex-race-a"),
+        "delayed gen-1 probe must not write window after logout: {limits_body}"
+    );
+    let wb = windows
+        .iter()
+        .find(|w| w["accountId"] == "codex-race-b" && w["windowId"] == "5h")
+        .expect("window b");
+    assert_eq!(wb["usedPercent"].as_f64(), Some(17.0), "{limits_body}");
+
+    fs::write(profile_a.join("authenticated"), "1\n").expect("re-auth a");
+    fs::write(
+        profile_a.join("identity.env"),
+        "UID_VAL=uid-codex-race-a-new\nORG_VAL=org-codex-race-a\nEMAIL_VAL=codex-race-a@example.com\nPLAN_VAL=plus\nWS_VAL=RaceA\nUSED_PCT=23\n",
+    )
+    .expect("new identity a");
+    let (reprobe_st, reprobe_body) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/codex-race-a/probe",
+        Some(json!({ "refresh": "manual" })),
+    )
+    .await;
+    assert_eq!(reprobe_st, StatusCode::OK, "{reprobe_body}");
+    assert_eq!(reprobe_body["ok"], true, "{reprobe_body}");
+
+    let (limits2_st, limits2_body) = api(srv.port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(limits2_st, StatusCode::OK, "{limits2_body}");
+    let wa2 = limits2_body["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["accountId"] == "codex-race-a" && w["windowId"] == "5h")
+        .expect("window a after recovery");
+    assert_eq!(wa2["usedPercent"].as_f64(), Some(23.0), "{limits2_body}");
+}
+
+#[tokio::test]
+async fn delayed_codex_quota_probe_is_rejected_after_delete() {
+    let root = std::env::temp_dir().join(format!("af-codex-del-race-{}", uuid::Uuid::new_v4()));
+    let _guard = WorkspaceGuard(root.clone());
+    let status_log = root.join("status.log");
+    let exec_log = root.join("exec.log");
+    let logout_log = root.join("logout.log");
+    let fake_codex = root.join("bin/codex");
+    write_stateful_fake_codex(&fake_codex, &status_log, &exec_log, &logout_log);
+
+    let srv = spawn_server(
+        &root,
+        &[(
+            "AFDESK_TEST_DISCOVERY_BIN_CODEX",
+            fake_codex.to_str().unwrap(),
+        )],
+    )
+    .await;
+
+    let (st, created) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "codex-del-race",
+            "label": "Delete Race",
+            "providerKind": "codex",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/codex-del-race",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let profile_dir = root.join("data/profiles/codex-del-race");
+    fs::create_dir_all(&profile_dir).expect("mkdir profile");
+    fs::write(profile_dir.join("authenticated"), "1\n").expect("auth");
+    fs::write(
+        profile_dir.join("identity.env"),
+        "UID_VAL=uid-del\nORG_VAL=org-del\nEMAIL_VAL=del@example.com\nPLAN_VAL=plus\nWS_VAL=Del\nUSED_PCT=84\n",
+    )
+    .expect("identity");
+    fs::write(profile_dir.join("quota_hold_gate"), "1\n").expect("hold gate");
+
+    let port = srv.port;
+    let delayed_probe = tokio::spawn(async move {
+        api(
+            port,
+            Method::POST,
+            "/api/provider-accounts/codex-del-race/probe",
+            Some(json!({ "refresh": "manual" })),
+        )
+        .await
+    });
+
+    let started_path = profile_dir.join("quota_started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !started_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "quota probe did not reach gate in time"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (del_st, del_body) = api(
+        srv.port,
+        Method::DELETE,
+        "/api/provider-accounts/codex-del-race",
+        None,
+    )
+    .await;
+    assert_eq!(del_st, StatusCode::OK, "{del_body}");
+
+    let _ = fs::remove_file(profile_dir.join("quota_hold_gate"));
+    let (late_st, late_body) = delayed_probe.await.expect("join delayed probe");
+    assert_eq!(late_st, StatusCode::OK, "{late_body}");
+    assert_eq!(late_body["ok"], false, "{late_body}");
+
+    let (limits_st, limits_body) = api(srv.port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(limits_st, StatusCode::OK, "{limits_body}");
+    let has_deleted_window = limits_body["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["accountId"] == "codex-del-race");
+    assert!(!has_deleted_window, "{limits_body}");
 }

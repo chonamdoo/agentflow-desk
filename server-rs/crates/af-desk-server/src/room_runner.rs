@@ -1562,6 +1562,7 @@ struct RoomCliRunParams<'a> {
     cli: &'a ProviderCli,
     provider: SupportedProvider,
     account_id: Option<&'a str>,
+    auth_generation: Option<i64>,
     model: Option<&'a str>,
     effort: Option<&'a str>,
     account_env: &'a AccountRuntimeEnv,
@@ -1617,6 +1618,7 @@ async fn persist_room_pass_usage(
             project_id: None,
             provider: params.provider.id().to_string(),
             account_id: params.account_id.map(ToString::to_string),
+            auth_generation: params.auth_generation,
             model: params.model.map(ToString::to_string),
             role: format!("bot:{}", params.bot_id),
             source: "room".to_string(),
@@ -1840,8 +1842,8 @@ async fn resolve_room_account_env(
     runtime: &RoomRunnerRuntime,
     provider: SupportedProvider,
     account_id: Option<&str>,
-) -> Result<AccountRuntimeEnv, CliTurnError> {
-    let resolved = crate::bot_chat_runner::resolve_account_runtime_env(
+) -> Result<(AccountRuntimeEnv, Option<i64>), CliTurnError> {
+    let resolved = crate::bot_chat_runner::resolve_account_runtime_env_with_generation(
         &runtime.db,
         &runtime.data_dir,
         provider.id(),
@@ -1850,7 +1852,8 @@ async fn resolve_room_account_env(
         false,
     )
     .await?;
-    let mut env = resolved.env;
+    let auth_generation = resolved.auth_generation;
+    let mut env = resolved.env.env;
     if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
         for (k, v) in
             resolve_agy_env_for_session(&runtime.state, &runtime.db, &runtime.data_dir, account_id)
@@ -1859,10 +1862,13 @@ async fn resolve_room_account_env(
             env.entry(k).or_insert(v);
         }
     }
-    Ok(AccountRuntimeEnv {
-        env,
-        env_remove: resolved.env_remove,
-    })
+    Ok((
+        AccountRuntimeEnv {
+            env,
+            env_remove: resolved.env.env_remove,
+        },
+        auth_generation,
+    ))
 }
 
 fn collect_room_extra_readable_dirs(
@@ -3036,18 +3042,18 @@ async fn execute_single_room_bot_cli(
         }
     };
 
-    let account_env = match resolve_room_account_env(runtime, provider, account_id.as_deref()).await
-    {
-        Ok(env) => env,
-        Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure::new(
-                err,
-                Some(provider.id().to_string()),
-                model,
-                0,
-            ));
-        }
-    };
+    let (account_env, account_auth_generation) =
+        match resolve_room_account_env(runtime, provider, account_id.as_deref()).await {
+            Ok(env) => env,
+            Err(err) => {
+                return TurnExecutionResult::Failed(BotTurnFailure::new(
+                    err,
+                    Some(provider.id().to_string()),
+                    model,
+                    0,
+                ));
+            }
+        };
     let extra_readable_dirs =
         collect_room_extra_readable_dirs(runtime, &snapshot.room_id, attachments);
 
@@ -3145,6 +3151,7 @@ async fn execute_single_room_bot_cli(
                     cli: &cli,
                     provider,
                     account_id: account_id.as_deref(),
+                    auth_generation: account_auth_generation,
                     model: model.as_deref(),
                     effort: effort.as_deref(),
                     account_env: &account_env,
@@ -3207,6 +3214,7 @@ async fn execute_single_room_bot_cli(
                 cli: &cli,
                 provider,
                 account_id: account_id.as_deref(),
+                auth_generation: account_auth_generation,
                 model: model.as_deref(),
                 effort: effort.as_deref(),
                 account_env: &account_env,
@@ -3300,6 +3308,7 @@ async fn execute_single_room_bot_cli(
                 cli: &cli,
                 provider,
                 account_id: account_id.as_deref(),
+                auth_generation: account_auth_generation,
                 model: model.as_deref(),
                 effort: effort.as_deref(),
                 account_env: &account_env,
@@ -3797,7 +3806,8 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
-    let Ok(account_env) = resolve_room_account_env(runtime, provider, account_id.as_deref()).await
+    let Ok((account_env, account_auth_generation)) =
+        resolve_room_account_env(runtime, provider, account_id.as_deref()).await
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -3838,6 +3848,7 @@ async fn run_room_deep_drill_entry_pass1(
             cli: &cli,
             provider,
             account_id: account_id.as_deref(),
+            auth_generation: account_auth_generation,
             model: model.as_deref(),
             effort: effort.as_deref(),
             account_env: &account_env,
@@ -5873,6 +5884,7 @@ mod tests {
             cli: &cli,
             provider: SupportedProvider::Claude,
             account_id: Some("acct-1"),
+            auth_generation: Some(1),
             model: Some("claude-sonnet-5-5"),
             effort: None,
             account_env: &account_env,
@@ -5991,6 +6003,7 @@ mod tests {
                 cli: &cli,
                 provider: SupportedProvider::Agy,
                 account_id: None,
+                auth_generation: Some(0),
                 model: None,
                 effort: None,
                 account_env: &account_env,
@@ -6188,6 +6201,7 @@ mod tests {
             cli: &cli,
             provider: SupportedProvider::Claude,
             account_id: resolved_bot.account_id.as_deref(),
+            auth_generation: Some(1),
             model: Some("claude-sonnet-5-5"),
             effort: resolved_bot.effort.as_deref(),
             account_env: &account_env,
