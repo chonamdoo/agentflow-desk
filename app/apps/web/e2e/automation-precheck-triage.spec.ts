@@ -66,21 +66,37 @@ test("automation precheck validates args and triage report deduplicates issue wo
     await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/automations/(?!new$)[^/]+$`));
     expect(precheckCalls).toContain(200);
 
-    const triageTrigger = page.getByTestId("automation-triage-report-trigger");
-    await expect(triageTrigger).toBeVisible();
-    await triageTrigger.click();
-    await page.getByTestId("triage-issue-number-input").fill("42");
-    await page.getByTestId("triage-summary-input").fill("Ready for inbox review");
-    const triageResponsePromise = page.waitForResponse(
-      (res) =>
-        new URL(res.url()).pathname === "/api/automations/triage/report" &&
-        res.request().method() === "POST",
-    );
-    await page.getByTestId("triage-report-submit").click();
-    const triageResponse = await triageResponsePromise;
-    expect(triageResponse.status()).toBe(200);
-    const triageBody = (await triageResponse.json()) as { status: string };
-    expect(["inbox", "recorded", "already_running", "started"]).toContain(triageBody.status);
+    const submitTriage = async () => {
+      const triageTrigger = page.getByTestId("automation-triage-report-trigger");
+      await expect(triageTrigger).toBeVisible();
+      await triageTrigger.click();
+      await page.getByTestId("triage-issue-number-input").fill("42");
+      await page.getByTestId("triage-summary-input").fill("Ready for inbox review");
+      const triageResponsePromise = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/automations/triage/report" &&
+          res.request().method() === "POST",
+      );
+      await page.getByTestId("triage-report-submit").click();
+      const triageResponse = await triageResponsePromise;
+      expect(triageResponse.status()).toBe(200);
+      await expect(page.getByTestId("automation-triage-report-dialog")).toHaveCount(0);
+      return (await triageResponse.json()) as {
+        status: string;
+        workKey: string;
+        item: { id: string };
+      };
+    };
+
+    const first = await submitTriage();
+    expect(first.status).toBe("inbox");
+    expect(first.workKey).toBeTruthy();
+    expect(first.item.id).toBeTruthy();
+
+    const second = await submitTriage();
+    expect(second.status).toBe("inbox");
+    expect(second.workKey).toBe(first.workKey);
+    expect(second.item.id).toBe(first.item.id);
   } finally {
     await server.stop();
   }

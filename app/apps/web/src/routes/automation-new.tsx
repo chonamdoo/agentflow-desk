@@ -94,7 +94,10 @@ export function NewAutomationPage({
   const create = useMutation({
     mutationFn: async (v: { draft: AutomationDraft; run: boolean }) => {
       const req = toCreateRequest(v.draft, projectId, enabled);
-      await client.automations.validateArgs(req as Record<string, unknown>);
+      await client.automations.validateArgs({
+        ...(req as Record<string, unknown>),
+        ...(req.guards?.quietHours ? { quietHours: req.guards.quietHours } : {}),
+      });
       const item = await client.automations.create(req);
       let run: Awaited<ReturnType<typeof client.automations.run>> | Error | null = null;
       if (v.run) {

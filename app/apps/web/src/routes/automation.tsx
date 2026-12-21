@@ -73,7 +73,10 @@ export function AutomationPage({
   const save = useMutation({
     mutationFn: async (d: AutomationDraft) => {
       const req = toUpdateRequest(d, projectId);
-      await client.automations.validateArgs(req as Record<string, unknown>);
+      await client.automations.validateArgs({
+        ...(req as Record<string, unknown>),
+        ...(req.guards?.quietHours ? { quietHours: req.guards.quietHours } : {}),
+      });
       return client.automations.update(automationId, req);
     },
     onSuccess: () => {

@@ -344,4 +344,45 @@ describe("PersonalSuggestionsSection UI lifecycle", () => {
       expect(screen.queryByTestId("personal-suggestion-card")).toBeNull();
     });
   });
+
+  it("calls POST .../shown at most once when the server returns 500 internal_error", async () => {
+    const suggestion = makeSuggestion();
+    let shownCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/personal-assist/context") return jsonResponse(OWNER);
+      if (url.pathname === "/api/personal-assist/preferences") {
+        return jsonResponse({ preferences: ACTIVE_PREFS });
+      }
+      if (url.pathname === "/api/personal-assist/suggestions/evaluate") {
+        return jsonResponse({ decision: "show", reused: false, suggestion });
+      }
+      if (url.pathname === "/api/personal-assist/suggestions/sug-1/shown") {
+        shownCalls += 1;
+        return jsonResponse({ error: { code: "internal_error", message: "boom" } }, 500);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("personal-suggestions-status")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("trigger-eval"));
+    await waitFor(() => {
+      expect(screen.getByTestId("personal-suggestion-card")).toBeTruthy();
+    });
+    await waitFor(() => {
+      expect(shownCalls).toBe(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(shownCalls).toBe(1);
+  });
 });

@@ -605,4 +605,5 @@ export const enSettings = {
   "settings.personalSuggestions.prompt":
     "You have {count} completed drafts in the last {days} days. Save your writing style?",
   "settings.personalSuggestions.feedbackFailed": "Couldn't save your choice",
+  "settings.personalSuggestions.optInFailed": "Couldn't enable suggestions",
 } as const;

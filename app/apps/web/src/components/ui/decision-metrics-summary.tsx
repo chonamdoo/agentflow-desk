@@ -282,7 +282,7 @@ export function DecisionMetricsSummaryPanel({
   );
 }
 
-export function DecisionMetricsDialog({
+function DecisionMetricsDialog({
   open,
   onOpenChange,
   initialSurface = "all",

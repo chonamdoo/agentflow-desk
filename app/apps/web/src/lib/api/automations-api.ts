@@ -117,26 +117,21 @@ export interface AutomationRunsQuery {
   limit?: number;
 }
 
-/**
- * `/api/automations/*` and `/api/projects/:id/automations/*` (§10, §8.4): definitions, per
- * project state, runs, the upcoming runs of the Now / Next strip, templates and the starter
- * set, and "Should I take this on?" triage decisions.
- */
 export type AutomationPrecheckInput = Record<string, unknown>;
 
-export const AutomationPrecheckResponseSchema = z.strictObject({
+const AutomationPrecheckResponseSchema = z.strictObject({
   ok: z.literal(true),
 });
 export type AutomationPrecheckResponse = z.infer<typeof AutomationPrecheckResponseSchema>;
 
-export const WebTriageReportRequestSchema = TriageReport.extend({
+const WebTriageReportRequestSchema = TriageReport.extend({
   projectId: z.string().trim().min(1),
   title: z.string().optional(),
   policyAllowStart: z.boolean().optional(),
 }).strict();
 export type WebTriageReport = z.infer<typeof WebTriageReportRequestSchema>;
 
-export const TriageReportWireResultSchema = z.discriminatedUnion("status", [
+const TriageReportWireResultSchema = z.discriminatedUnion("status", [
   z.strictObject({
     status: z.literal("recorded"),
   }),
@@ -167,6 +162,11 @@ export const TriageReportWireResultSchema = z.discriminatedUnion("status", [
 ]);
 export type TriageReportWireResult = z.infer<typeof TriageReportWireResultSchema>;
 
+/**
+ * `/api/automations/*` and `/api/projects/:id/automations/*` (§10, §8.4): definitions, per
+ * project state, runs, the upcoming runs of the Now / Next strip, templates and the starter
+ * set, and "Should I take this on?" triage decisions.
+ */
 export interface AutomationsApi {
   list(projectId?: string): Promise<AutomationListResponse>;
   get(automationId: string): Promise<AutomationListItem>;

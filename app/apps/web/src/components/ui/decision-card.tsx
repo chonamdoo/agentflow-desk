@@ -1179,15 +1179,17 @@ export function DecisionCardHeader(p: {
             <span />
           )}
           {handleOpenMetrics && (
-            <button
+            <Button
               type="button"
+              size="xs"
+              variant="ghost"
               data-slot="decision-metrics-trigger"
               data-testid="decision-metrics-trigger"
               onClick={handleOpenMetrics}
-              className="shrink-0 rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--s1)] px-2 py-0.5 t-3xs text-fg3 transition-colors hover:text-fg"
+              className="shrink-0 t-3xs text-fg3 hover:text-fg"
             >
               {t("decision.metrics.open")}
-            </button>
+            </Button>
           )}
         </div>
       )}

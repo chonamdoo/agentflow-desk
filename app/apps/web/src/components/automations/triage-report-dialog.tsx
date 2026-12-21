@@ -83,7 +83,7 @@ export function TriageReportDialog({ projectId }: { projectId: string }) {
         toast.success(t("automations.triage.inbox"), {
           action: {
             label: t("automations.triage.openInbox"),
-            onClick: () => void navigate({ to: "/inbox" }),
+            onClick: () => void navigate({ to: "/inbox", search: { item: res.item.id } }),
           },
         });
         return;

@@ -24,7 +24,7 @@ import {
 } from "@/lib/personal-assist-authority";
 import { SettingRow } from "./settings-ui";
 
-type SuggestionNotice = "expired" | "feedbackFailed" | null;
+type SuggestionNotice = "expired" | "feedbackFailed" | "optInFailed" | null;
 
 export interface PersonalSuggestionController {
   readonly preferences: PersonalPreferences | undefined;
@@ -135,7 +135,7 @@ export function usePersonalSuggestionController({
         discardAll();
         onAccessLost();
       } else {
-        setNotice("feedbackFailed");
+        setNotice("optInFailed");
       }
     },
   });
@@ -211,9 +211,7 @@ export function usePersonalSuggestionController({
       }
       if (isSuggestionDeviceConflict(error) || isSuggestionClosedOrMissingError(error)) {
         setActiveSuggestion((current) => (current?.suggestionId === suggestionId ? null : current));
-        return;
       }
-      shownIdsRef.current.delete(suggestionId);
     },
   });
 
@@ -264,6 +262,10 @@ export function usePersonalSuggestionController({
     },
   });
 
+  const { mutate: mutateShown } = shownMutation;
+  const { mutate: mutateEvaluate } = evaluateMutation;
+  const { mutate: mutateFeedback, isPending: isFeedbackPending } = feedbackMutation;
+
   const markShownOnce = useCallback(
     (suggestion: PersonalSuggestion) => {
       if (suggestion.leaseExpiresAtMs <= Date.now()) {
@@ -273,29 +275,29 @@ export function usePersonalSuggestionController({
       }
       if (shownIdsRef.current.has(suggestion.suggestionId)) return;
       shownIdsRef.current.add(suggestion.suggestionId);
-      shownMutation.mutate(suggestion.suggestionId);
+      mutateShown(suggestion.suggestionId);
     },
-    [shownMutation],
+    [mutateShown],
   );
 
   const evaluateDraft = useCallback(
     (requestId: string) => {
-      evaluateMutation.mutate(requestId);
+      mutateEvaluate(requestId);
     },
-    [evaluateMutation],
+    [mutateEvaluate],
   );
 
   const submitFeedback = useCallback(
     (action: PersonalSuggestionFeedbackAction) => {
-      if (!activeSuggestion || feedbackMutation.isPending) return;
+      if (!activeSuggestion || isFeedbackPending) return;
       if (activeSuggestion.leaseExpiresAtMs <= Date.now()) {
         setActiveSuggestion(null);
         setNotice("expired");
         return;
       }
-      feedbackMutation.mutate({ suggestionId: activeSuggestion.suggestionId, action });
+      mutateFeedback({ suggestionId: activeSuggestion.suggestionId, action });
     },
-    [activeSuggestion, feedbackMutation],
+    [activeSuggestion, isFeedbackPending, mutateFeedback],
   );
 
   return {

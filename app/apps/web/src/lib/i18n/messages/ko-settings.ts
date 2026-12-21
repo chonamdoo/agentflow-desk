@@ -605,4 +605,5 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.personalSuggestions.prompt":
     "최근 {days}일 동안 완료된 초안이 {count}건 있습니다. 내 말투를 저장할까요?",
   "settings.personalSuggestions.feedbackFailed": "선택을 저장하지 못했습니다",
+  "settings.personalSuggestions.optInFailed": "제안을 다시 켜지 못했습니다",
 };

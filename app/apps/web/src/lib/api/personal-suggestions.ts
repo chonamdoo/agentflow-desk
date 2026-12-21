@@ -11,14 +11,14 @@ import {
   reportPersonalAssistUnavailable,
 } from "@/lib/personal-assist-authority";
 
-export const PersonalOpaqueIdSchema = z
+const PersonalOpaqueIdSchema = z
   .string()
   .trim()
   .min(1)
   .max(128)
   .regex(/^[A-Za-z0-9_.:-]+$/);
 
-export const PersonalPreferencesSchema = z.strictObject({
+const PersonalPreferencesSchema = z.strictObject({
   accountId: PersonalOpaqueIdSchema,
   feature: z.literal("reply_style"),
   optedOut: z.boolean(),
@@ -27,11 +27,11 @@ export const PersonalPreferencesSchema = z.strictObject({
 });
 export type PersonalPreferences = z.infer<typeof PersonalPreferencesSchema>;
 
-export const PersonalPreferencesResponseSchema = z.strictObject({
+const PersonalPreferencesResponseSchema = z.strictObject({
   preferences: PersonalPreferencesSchema,
 });
 
-export const PersonalSuggestionStatusSchema = z.enum([
+const PersonalSuggestionStatusSchema = z.enum([
   "reserved",
   "shown",
   "dismissed",
@@ -39,7 +39,7 @@ export const PersonalSuggestionStatusSchema = z.enum([
   "invalidated",
 ]);
 
-export const PersonalSuggestionSchema = z.strictObject({
+const PersonalSuggestionSchema = z.strictObject({
   suggestionId: PersonalOpaqueIdSchema,
   accountId: PersonalOpaqueIdSchema,
   feature: z.literal("reply_style"),
@@ -54,7 +54,7 @@ export const PersonalSuggestionSchema = z.strictObject({
 });
 export type PersonalSuggestion = z.infer<typeof PersonalSuggestionSchema>;
 
-export const SuggestionNoneReasonSchema = z.enum([
+const SuggestionNoneReasonSchema = z.enum([
   "already_claimed",
   "opted_out",
   "cooldown",
@@ -65,7 +65,7 @@ export const SuggestionNoneReasonSchema = z.enum([
 ]);
 export type SuggestionNoneReason = z.infer<typeof SuggestionNoneReasonSchema>;
 
-export const SuggestionEvaluationSchema = z.discriminatedUnion("decision", [
+const SuggestionEvaluationSchema = z.discriminatedUnion("decision", [
   z.strictObject({
     decision: z.literal("show"),
     reused: z.boolean(),
@@ -78,16 +78,16 @@ export const SuggestionEvaluationSchema = z.discriminatedUnion("decision", [
 ]);
 export type SuggestionEvaluation = z.infer<typeof SuggestionEvaluationSchema>;
 
-export const PersonalSuggestionResponseSchema = z.strictObject({
+const PersonalSuggestionResponseSchema = z.strictObject({
   suggestion: PersonalSuggestionSchema,
 });
 
-export const PersonalSuggestionFeedbackActionSchema = z.enum(["dismiss", "opt_out"]);
+const PersonalSuggestionFeedbackActionSchema = z.enum(["dismiss", "opt_out"]);
 export type PersonalSuggestionFeedbackAction = z.infer<
   typeof PersonalSuggestionFeedbackActionSchema
 >;
 
-export const PersonalSuggestionErrorCodeSchema = z.enum([
+const PersonalSuggestionErrorCodeSchema = z.enum([
   "invalid_request",
   "owner_required",
   "device_mismatch",
@@ -113,7 +113,7 @@ const ErrorEnvelopeSchema = z.object({
   }),
 });
 
-export class PersonalSuggestionError extends Error {
+class PersonalSuggestionError extends Error {
   constructor(
     readonly status: number,
     readonly code: PersonalSuggestionErrorCode,

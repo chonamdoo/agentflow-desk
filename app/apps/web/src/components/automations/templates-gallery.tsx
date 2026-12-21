@@ -131,6 +131,7 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
         projectId,
         trigger: v.template.trigger,
         guards: v.template.guards,
+        ...(v.template.guards.quietHours ? { quietHours: v.template.guards.quietHours } : {}),
       });
       return client.automations.create({ templateId: v.template.id, projectId, enabled: v.enable });
     },

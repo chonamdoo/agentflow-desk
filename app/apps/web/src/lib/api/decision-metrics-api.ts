@@ -2,16 +2,16 @@ import { z } from "zod";
 import type { Fetcher } from "./http";
 import { qs } from "./http-features";
 
-export const DecisionMetricsSurfaceSchema = z.enum(["session", "bot", "room"]);
+const DecisionMetricsSurfaceSchema = z.enum(["session", "bot", "room"]);
 export type DecisionMetricsSurface = z.infer<typeof DecisionMetricsSurfaceSchema>;
 
-export const DecisionMetricsQuerySchema = z.strictObject({
+const DecisionMetricsQuerySchema = z.strictObject({
   since: z.number().int().nonnegative().optional(),
   surface: DecisionMetricsSurfaceSchema.optional(),
 });
 export type DecisionMetricsQuery = z.infer<typeof DecisionMetricsQuerySchema>;
 
-export const DecisionMetricsSummarySchema = z.strictObject({
+const DecisionMetricsSummarySchema = z.strictObject({
   cardCount: z.number().int().nonnegative(),
   claimsTotal: z.number().int().nonnegative(),
   claimsGrounded: z.number().int().nonnegative(),
