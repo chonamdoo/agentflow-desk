@@ -1,6 +1,7 @@
 packages:
   - apps/*
   - packages/*
+  - '!apps/desktop'
 onlyBuiltDependencies:
   - esbuild
 # When node_modules has to be rebuilt (after a rebase, a lockfile change or an interrupted
