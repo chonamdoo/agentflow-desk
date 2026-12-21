@@ -2,9 +2,9 @@ package com.agentflow.mobile.ui.screens
 
 import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -43,12 +44,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -146,6 +148,11 @@ fun PairingScreen(
     androidx.compose.runtime.LaunchedEffect(state.pairingStep) {
         if (state.pairingStep == PairingStep.DONE || state.pairingStep == PairingStep.PERMISSIONS) actions.onLoadDevices()
     }
+    val camera = rememberPairingCamera()
+    if (state.pairingStep == PairingStep.ENTRY) {
+        PairingEntryScreen(state, actions, camera, modifier, installedAppVersion, availableAppVersion, onOpenAppUpdates)
+        return
+    }
     if (state.pairingStep == PairingStep.HOST_CONFIRM) {
         val tokens = AgentFlowTokens.colors
         val payload = pending?.payload
@@ -176,30 +183,7 @@ fun PairingScreen(
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = actions.onClose, label = if (state.pairingStep == PairingStep.DONE) "닫기" else "뒤로") }
         when (state.pairingStep) {
-            PairingStep.ENTRY -> {
-                item { ScreenTitle("기기 연결") }
-                item { QrScanner(onScanned = actions.onStage) }
-                item {
-                    Text(
-                        "데스크톱 Desk의 모바일 연결 화면에 있는 QR을 사각형 안에 맞추세요.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = AgentFlowTokens.colors.fg2,
-                    )
-                }
-                state.statusMessage?.let { item { NoticeBox("연결했습니다", it, icon = DsIcons.CheckCircle) } }
-                state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
-                item { LinkEntry(state, actions) }
-                item { ManualConnect(state, actions) }
-                if (onOpenAppUpdates != null && !installedAppVersion.isNullOrBlank()) {
-                    item {
-                        AppDeviceConnectionUpdateEntryRow(
-                            installedVersion = installedAppVersion,
-                            availableVersion = availableAppVersion,
-                            onOpenUpdates = onOpenAppUpdates,
-                        )
-                    }
-                }
-            }
+            PairingStep.ENTRY -> Unit
 
             PairingStep.QR_SUMMARY -> {
                 item { StepHeader(state.pairingStep, "QR 읽기") }
@@ -262,6 +246,107 @@ fun PairingScreen(
     }
 }
 
+@Composable
+internal fun PairingEntryScreen(
+    state: ConnectionUiState,
+    actions: PairingActions,
+    camera: PairingCamera,
+    modifier: Modifier = Modifier,
+    installedAppVersion: String? = null,
+    availableAppVersion: String? = null,
+    onOpenAppUpdates: (() -> Unit)? = null,
+) {
+    var manual by rememberSaveable { mutableStateOf(false) }
+    val denied = camera.access == PairingCameraAccess.RETRY || camera.access == PairingCameraAccess.SETTINGS
+    val tokens = AgentFlowTokens.colors
+    fun LazyListScope.connectionInfo() {
+        state.statusMessage?.let { item { NoticeBox("연결했습니다", it, icon = DsIcons.CheckCircle) } }
+        state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
+    }
+    fun LazyListScope.updates() {
+        if (onOpenAppUpdates != null && !installedAppVersion.isNullOrBlank()) {
+            item {
+                AppDeviceConnectionUpdateEntryRow(
+                    installedVersion = installedAppVersion,
+                    availableVersion = availableAppVersion,
+                    onOpenUpdates = onOpenAppUpdates,
+                )
+            }
+        }
+    }
+    BackHandler(enabled = manual) { manual = false }
+    if (denied && !manual) {
+        Column(modifier.fillMaxSize().background(tokens.bg)) {
+            ScreenList(modifier = Modifier.weight(1f), bottomPadding = AgentFlowSpacing.s4u) {
+                item { BackHeader(onBack = actions.onClose, title = "기기 연결") }
+                item { ScreenTitle("주소로 연결할 수 있어요", Modifier.semantics { heading() }) }
+                item {
+                    Text(
+                        "카메라 권한이 없어 QR 코드를 읽을 수 없습니다.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg2,
+                    )
+                }
+                item {
+                    DsCard {
+                        Text("Mac에서 주소 확인", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "AgentFlow의 모바일 연결 화면을 열어 연결 주소를 확인하세요.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg2,
+                        )
+                    }
+                }
+                connectionInfo()
+                if (camera.access == PairingCameraAccess.SETTINGS) {
+                    item { SecondaryActionButton("카메라 권한 확인", camera.check, Modifier.fillMaxWidth()) }
+                }
+                if (camera.settingsUnavailable) {
+                    item { NoticeBox("앱 설정을 열 수 없습니다", "기기 설정에서 카메라 권한을 확인하세요.", tone = NoticeTone.WARN) }
+                }
+                updates()
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(AgentFlowSpacing.s4u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+            ) {
+                PrimaryActionButton("주소로 연결", { manual = true }, Modifier.fillMaxWidth())
+                SecondaryActionButton(
+                    if (camera.access == PairingCameraAccess.SETTINGS) "카메라 설정 열기" else "카메라 권한 확인",
+                    if (camera.access == PairingCameraAccess.SETTINGS) camera.openSettings else camera.check,
+                    Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        return
+    }
+    ScreenList(modifier = modifier) {
+        item {
+            BackHeader(onBack = { if (manual) manual = false else actions.onClose() }, title = "기기 연결")
+        }
+        if (!manual && camera.access == PairingCameraAccess.SCAN) {
+            item { QrScanner(onScanned = actions.onStage) }
+            item {
+                Text(
+                    "데스크톱 Desk의 모바일 연결 화면에 있는 QR을 사각형 안에 맞추세요.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg2,
+                )
+            }
+        } else if (!manual) {
+            item { Text("QR을 읽으려면 카메라 권한이 필요합니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2) }
+            item { SecondaryActionButton("카메라 허용", camera.check, Modifier.fillMaxWidth()) }
+        }
+        connectionInfo()
+        if (manual) item { ManualConnect(state, actions) }
+        item { LinkEntry(state, actions) }
+        if (!manual) {
+            item { SecondaryActionButton("주소와 연결 코드로 직접 연결", { manual = true }, Modifier.fillMaxWidth()) }
+        }
+        updates()
+    }
+}
+
 private const val PAIRING_CLOCK_TICK_MS = 1_000L
 
 private val pairingStepsWithCountdown = setOf(
@@ -309,10 +394,6 @@ private const val QR_REARM_DELAY_MS = 1_000L
 private fun QrScanner(onScanned: (String) -> Unit) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
-    var granted by remember {
-        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
-    }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
     val shape = RoundedCornerShape(AgentFlowLegacyRadius.dp18)
     Box(
         modifier = Modifier
@@ -323,58 +404,53 @@ private fun QrScanner(onScanned: (String) -> Unit) {
             .border(AgentFlowBorder.hairline, tokens.line2, shape),
         contentAlignment = Alignment.Center,
     ) {
-        if (granted) {
-            val lifecycle = LocalLifecycleOwner.current.lifecycle
-            val latestOnScanned by rememberUpdatedState(onScanned)
-            val debouncer = remember { QrScanDebouncer() }
-            var scanAttempt by remember { mutableIntStateOf(0) }
-            val view = remember {
-                DecoratedBarcodeView(context).apply {
-                    barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
-                    setStatusText("")
-                }
-            }
-            DisposableEffect(view, lifecycle) {
-                val observer = LifecycleEventObserver { _, event ->
-                    when (event) {
-                        Lifecycle.Event.ON_RESUME -> view.resume()
-                        Lifecycle.Event.ON_PAUSE -> view.pause()
-                        else -> Unit
-                    }
-                }
-                lifecycle.addObserver(observer)
-                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.resume()
-                onDispose {
-                    lifecycle.removeObserver(observer)
-                    view.pause()
-                }
-            }
-            LaunchedEffect(view, scanAttempt) {
-                if (scanAttempt > 0) {
-                    delay(QR_REARM_DELAY_MS)
-                }
-                view.decodeSingle(
-                    BarcodeCallback { result ->
-                        val text = result.text
-                        if (text != null && debouncer.shouldAccept(text)) {
-                            latestOnScanned(text)
-                        }
-                        scanAttempt += 1
-                    },
-                )
-            }
-            AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().aspectRatio(1f))
-        } else {
-            Column(
-                modifier = Modifier.padding(AgentFlowSpacing.s6u),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-            ) {
-                Icon(DsIcons.QrGrid, null, tint = tokens.fg3, modifier = Modifier.size(40.dp))
-                Text("QR을 읽으려면 카메라 권한이 필요합니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
-                SecondaryActionButton("카메라 허용", { permission.launch(Manifest.permission.CAMERA) })
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        val latestOnScanned by rememberUpdatedState(onScanned)
+        val debouncer = remember { QrScanDebouncer() }
+        var scanAttempt by remember { mutableIntStateOf(0) }
+        var acceptingScans by remember { mutableStateOf(false) }
+        val view = remember {
+            DecoratedBarcodeView(context).apply {
+                barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                setStatusText("")
             }
         }
+        DisposableEffect(view, lifecycle) {
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_RESUME -> {
+                        acceptingScans = context.canScanPairingQr()
+                        if (acceptingScans) view.resume()
+                    }
+                    Lifecycle.Event.ON_PAUSE -> {
+                        acceptingScans = false
+                        view.pause()
+                    }
+                    else -> Unit
+                }
+            }
+            lifecycle.addObserver(observer)
+            onDispose {
+                acceptingScans = false
+                lifecycle.removeObserver(observer)
+                view.pause()
+            }
+        }
+        LaunchedEffect(view, scanAttempt) {
+            if (scanAttempt > 0) {
+                delay(QR_REARM_DELAY_MS)
+            }
+            view.decodeSingle(
+                BarcodeCallback { result ->
+                    val text = result.text
+                    if (acceptingScans && text != null && context.canScanPairingQr() && debouncer.shouldAccept(text)) {
+                        latestOnScanned(text)
+                    }
+                    scanAttempt += 1
+                },
+            )
+        }
+        AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().aspectRatio(1f))
     }
 }
 
@@ -529,11 +605,6 @@ private fun HostConfirmActionFooter(
 
 @Composable
 private fun ManualConnect(state: ConnectionUiState, actions: PairingActions) {
-    var open by rememberSaveable { mutableStateOf(false) }
-    if (!open) {
-        SecondaryActionButton("주소와 연결 코드로 직접 연결", { open = true }, Modifier.fillMaxWidth())
-        return
-    }
     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         SectionLabel("직접 연결")
         OutlinedTextField(state.manualNameInput, actions.onUpdateManualName, label = { Text("이름") }, modifier = Modifier.fillMaxWidth())
