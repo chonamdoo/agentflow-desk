@@ -1990,6 +1990,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   - `providers.multi_account_login` (§26.7): 안전한 서버 계정 고정·신원 검증·수동 전환 구현(`#1983`, `#1985`–`#1987`)과 관리 UI(`#1989`) 검증이 완료된 뒤에만 `available`로 연다. 꺼진 동안 기존 단일 로그인과 수동 단일 계정 경로는 유지하며 다중 프로필 추가·전환 UI는 숨긴다.
   - `providers.cli_auto_update` (§32): 기존 수동 갱신 표지 `providers.cli_update`와 분리한다. 공식 최신 버전 조회·설치 결과 판정(`#1984`), 유휴 자동 설치 스케줄러(`#1988`), 동의·복구 UI(`#1990`) 검증이 완료된 뒤에만 `available`로 연다. 표지가 `available`이 되어도 CLI별 소유자 동의 기본값은 항상 `false`다. `items`에 이 id가 없으면 클라이언트는 자동 업데이트 토글을 노출하지 않는다.
 - **에이전트 설정 hooks·skills 읽기 전용 표지.** `GET /api/agent-config/hooks`와 `GET /api/agent-config/skills`는 읽기 전용 목록이다. 스냅숏 전용 표지 `agent_config.hooks_skills_write`는 `unavailable`(`disabled`)다. 인증된 `POST /api/agent-config/hooks`, `POST /api/agent-config/hooks/diff`, `POST /api/agent-config/skills`, `POST /api/agent-config/skills/diff`는 `501 read_only_config`를 반환한다. `agent_config.diff`는 `GET /api/agent-config/diff`를 뜻하며 hooks·skills 편집을 뜻하지 않는다.
+- **옵트인 설정 우선순위와 읽기 전용 사전 탐색 (`#2371`, `ADR-0037`).** `capabilities.schema`는 `1`을 유지하고 새 표지 ID나 `available` 항목 내부 메타데이터를 추가하지 않는다. 설정 우선순위, `GET /api/settings/feature-status`, `GET /api/lsp/status` 확장 필드(`R-06`), `POST /api/personal-connections/device/discovery`(`R-07`)는 §50을 따른다.
 
 ---
 
@@ -3261,7 +3262,137 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 50. 옵트인 기능 설정 우선순위와 읽기 전용 사전 탐색 계약 (`#2371`, `ADR-0037`)
+
+이 절은 `#2371`(`O-01`–`O-09`, `R-06`, `R-07`)의 소유자 설정 키, 우선순위, 읽기 전용 운영 상태 및 사전 탐색 와이어 계약을 정의한다. 기존 `capabilities.schema`(`1`)와 닫힌 사유 집합(`§28`)은 바꾸지 않는다.
+
+### 50.1 설정 키와 우선순위
+
+`PATCH /api/settings`로 갱신하는 옵트인 설정 키는 아래와 같다.
+
+| JSON 경로 | 저장 타입 | 미기재(`null`/부재) 시 동작 |
+|---|---|---|
+| `lsp.enabled` | `boolean` | 레거시 환경변수 폴백, 없으면 `false` |
+| `lsp.bridgeEnabled` | `boolean` | 구형 설치 호환을 위해 `lsp.enabled` 상속 |
+| `lsp.directDownload` | `boolean` | 레거시 환경변수 폴백, 없으면 `false` |
+| `sessions.conversationQuote` | `boolean` | `false` |
+| `sessions.approvedRecall` | `boolean` | `false` |
+| `bots.memoryRestoreReview` | `boolean` | `false` |
+| `providers.multiAccountLogin` | `boolean` | 출시 조건 충족 전제 하에 레거시 환경변수 폴백 |
+| `providers.agyReadOnlySandbox` | `boolean \| null` | 레거시 환경변수 폴백 |
+| `providers.claudeForceLivePreflight` | `boolean` | 추가 강제 검사 없음 (`false`) |
+
+- 우선순위: (1) 전역 안전·Class B 끄기 스위치(`AFDESK_B_OFF=1` 등) → (2) 필수 플랫폼·의존성·보안 검사 → (3) 저장된 소유자 설정값 → (4) 레거시 환경변수 폴백(부재 시에만) → (5) 기본 꺼짐.
+- 저장된 `false`는 긍정 레거시 환경변수보다 항상 우선한다. 환경변수 폴백이 있는 키는 부재 상태와 명시적 `false`를 구분하며, 폴백 해석 전에 기본 `false`를 디스크에 채우지 않는다.
+- `O-09`의 필수 구독 신원·과금 검증은 이 설정으로 끌 수 없다. `providers.claudeForceLivePreflight`는 추가 강제 검사 여부만 제어한다.
+- 기존 출시 선행 조건은 그대로 유지한다: `sessions.approved_recall`(§28·§34의 `#816`·`#817`), `bots.memory_restore_review`(§26.4·§28 소유자 명시 옵트인), `providers.multi_account_login`(§26.7·§28의 `#1983`, `#1985`–`#1987`, `#1989`), `providers.agy_read_only`(실행 가능한 `/usr/bin/sandbox-exec`), `personal_assist.device_query`(§26.10). `[미확인]` 과거 선행 이슈의 종결·병합 증빙은 별도 출시 검증에서 확인한다.
+
+### 50.2 소유자 전용 운영 상태 (`GET /api/settings/feature-status`)
+
+`GET /api/settings/feature-status`는 로컬 소유자 전용 읽기 경로다. `capabilities` 표지 밖의 운영 제어 두 건과 필수 검증 활성 여부를 돌려준다.
+
+```json
+{
+  "schema": 1,
+  "lspDirectDownload": {
+    "requested": false,
+    "effective": false,
+    "source": "default",
+    "reason": "disabled"
+  },
+  "claudeForceLivePreflight": {
+    "requested": false,
+    "effective": false,
+    "source": "default",
+    "reason": null
+  },
+  "claudeSubscriptionVerificationRequired": true
+}
+```
+
+- `source`는 `default`, `settings`, `environment` 세 값만 사용한다.
+- `reason`은 선택 기능의 실효 운영 제약 설명이며 `§28`의 닫힌 `Reason` 집합을 바꾸지 않는다.
+- 이 요청은 `auth status` 실행, 자격 증명 읽기, 언어 서버 기동, 원격 통신, 설치 제안 생성을 모두 금지한다(부작용 0건).
+
+### 50.3 LSP 플랫폼·설치 가능 사전 탐색 (`R-06`, `GET /api/lsp/status`)
+
+기존 `GET /api/lsp/status`의 언어별 상태에 아래 필드를 추가(additive)한다. 기존 `directInstallSupported`는 호스트 수준의 기술적 지원 여부로 그대로 유지한다.
+
+| 추가 필드 | 타입 | 의미 |
+|---|---|---|
+| `platformSupported` | `boolean` | 이 운영체제에서 해당 언어 서버를 지원하는지 여부 |
+| `queryAvailable` | `boolean` | 매니저·호스트·런타임·설치·호환성 조건을 모두 통과해 질의가 가능한지 여부 |
+| `directDownloadEnabled` | `boolean` | 소유자 동의와 다운로드 정책이 직접 전송을 허용하는지 여부 |
+| `installMode` | `"direct" \| "manual" \| "unsupported" \| "disabled"` | 현재 사용 가능한 설치 경로 |
+| `unavailableCode` | `string \| null` | 현재 동작을 쓸 수 없을 때의 안정 사유 코드 |
+
+- 비-macOS `sourcekit-lsp` 설치 미리보기의 `501 unsupported_platform` 거절(`§36`)은 그대로 유지한다.
+- 후속 서버 구현에서는 `server-rs/crates/af-desk-server/src/lsp_manager/install.rs:698-726`의 `override_binary` 검사보다 플랫폼 검사를 먼저 수행하도록 정합화한다.
+
+### 50.4 기기별 조회 지원·허용 사전 탐색 (`R-07`, `POST /api/personal-connections/device/discovery`)
+
+소유자가 조회 실행 전에 페어링 기기의 지원 종류와 허용 종류 교집합을 확인할 수 있도록 읽기 전용 경로 `POST /api/personal-connections/device/discovery`를 추가한다. 비공개 식별자(`deviceId`, `botId`, `conversationId`)가 URL 쿼리 로그에 남지 않도록 `POST`를 사용한다.
+
+요청:
+
+```json
+{
+  "deviceId": "paired-device-id",
+  "botId": "bot-id",
+  "conversationId": "private-conversation-id"
+}
+```
+
+온라인 응답:
+
+```json
+{
+  "schema": 1,
+  "deviceId": "paired-device-id",
+  "online": true,
+  "supportedKinds": [
+    "calendar_busy",
+    "contact_selected"
+  ],
+  "allowedKinds": [
+    "calendar_busy"
+  ],
+  "availableKinds": [
+    "calendar_busy"
+  ],
+  "presenceExpiresInMs": 42000
+}
+```
+
+오프라인 응답:
+
+```json
+{
+  "schema": 1,
+  "deviceId": "paired-device-id",
+  "online": false,
+  "supportedKinds": [],
+  "allowedKinds": [
+    "calendar_busy"
+  ],
+  "availableKinds": [],
+  "presenceExpiresInMs": 0
+}
+```
+
+- `availableKinds = supportedKinds ∩ allowedKinds` 불변식을 항상 지킨다.
+- 기기 지원 기능은 기기가 보고한 현재 presence 상태만 사용하고 서버 운영체제에서 추론하지 않는다.
+- 요청 DTO는 `allow`, `scope`, `requestId`, `queryKind` 같은 알 수 없는 필드를 거절한다.
+- 이 경로는 권한을 생성·변경하거나 실제 일정·연락처 조회를 실행하지 않는다. 미지원 기기에 대한 직접 `POST /api/personal-connections/device/query`의 `501 unsupported_device` 거절(`§26.10`)은 그대로 유지한다.
+- `personal_access_model` 확인 결과(기준 `origin/main@17bf20bd0`, `design/model/personal_access_output.txt` diff 0) 읽기 전용 탐색은 새 권한 전이를 만들지 않으므로 모델 변경이 불필요하다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-22 · #2371 옵트인 기능 7묶음 설정 우선순위 및 읽기 전용 사전 탐색 계약 (`ADR-0037`)
+
+`O-01`–`O-08`의 명시적 옵트인 유지, `O-09` 필수 구독 검증 보존, `R-06`·`R-07` 읽기 전용 사전 탐색을 위해 `§28` 참조와 `§50`을 추가했다. `capabilities.schema`(`1`), 닫힌 사유 집합, `available` 항목 단일 필드 불변식은 바꾸지 않는다. 설정 우선순위(전역 끄기 → 필수 검사 → 저장 설정 → 부재 시 환경변수 폴백 → 기본 꺼짐), `GET /api/settings/feature-status`, `GET /api/lsp/status` 확장 필드 5종, `POST /api/personal-connections/device/discovery`(`availableKinds = supportedKinds ∩ allowedKinds`)를 정의했다. `personal_access_model`은 기존 출력 파일과 diff 0을 확인했으며, 새 권한 전이가 없으므로 모델 파일은 수정하지 않았다. 영향 범위는 후속 구현 PR(`af-protocol`, `af-desk-tools`, `@codeden/contracts`, `af-desk-db`, `af-desk-server`, `@codeden/web`)이다.
 
 ### 2026-12-22 · #2408 (#2407) 구독 사용량 제한 창 결합과 교차 제공자 새 작업 추천 경계
 
