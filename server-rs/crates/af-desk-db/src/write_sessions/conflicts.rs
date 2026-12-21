@@ -100,6 +100,293 @@ fn is_valid_work_key(value: &str) -> bool {
         && !rest.contains('\r')
 }
 
+fn is_valid_wrapped_work_key(value: &str) -> bool {
+    is_valid_work_key(value)
+        || (!value.is_empty()
+            && value.chars().count() <= 200
+            && !value.chars().any(char::is_whitespace)
+            && !value.contains(':'))
+}
+
+fn matches_row_project_id(value: Option<&Value>, row_project_id: Option<&str>) -> bool {
+    match (value, row_project_id) {
+        (Some(Value::Null), None) => true,
+        (Some(Value::String(s)), Some(col_pid)) => is_valid_id(col_pid) && s == col_pid,
+        _ => false,
+    }
+}
+
+fn is_valid_started_by(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(kind, "user" | "orchestrator" | "pm" | "automation") {
+        return false;
+    }
+    if !matches!(
+        obj.get("id"),
+        None | Some(Value::Null) | Some(Value::String(_))
+    ) {
+        return false;
+    }
+    match obj.get("reportTo") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s == "orchestrator",
+        Some(_) => false,
+    }
+}
+
+fn is_valid_wrapped_work_summary(item: &Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    if !matches!(
+        obj.get("kind").and_then(Value::as_str),
+        Some("session" | "automation_run")
+    ) {
+        return false;
+    }
+    if !obj
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(is_valid_id)
+    {
+        return false;
+    }
+    if obj.get("sessionId").and_then(parse_nullable_id).is_none() {
+        return false;
+    }
+    if obj.get("projectId").and_then(parse_nullable_id).is_none() {
+        return false;
+    }
+    if !obj.get("startedBy").is_some_and(is_valid_started_by) {
+        return false;
+    }
+    if obj.get("purpose").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    if !obj
+        .get("workKey")
+        .and_then(Value::as_str)
+        .is_some_and(is_valid_wrapped_work_key)
+    {
+        return false;
+    }
+    let Some(scope) = obj.get("scope").and_then(Value::as_object) else {
+        return false;
+    };
+    if scope.get("projectId").and_then(parse_nullable_id).is_none() {
+        return false;
+    }
+    if let Some(paths) = scope.get("paths")
+        && !paths.is_null()
+        && !paths
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(Value::is_string))
+    {
+        return false;
+    }
+    if let Some(area) = scope.get("area")
+        && !area.is_null()
+        && !area.is_string()
+    {
+        return false;
+    }
+    match obj.get("progress") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(p)) => {
+            if p.get("text").and_then(Value::as_str).is_none()
+                || !p
+                    .get("at")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_valid_timestamp)
+            {
+                return false;
+            }
+        }
+        Some(_) => return false,
+    }
+    if !obj
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    obj.get("startedAt")
+        .and_then(Value::as_str)
+        .is_some_and(is_valid_timestamp)
+}
+
+fn is_valid_wrapped_start(
+    value: Option<&Value>,
+    row_project_id: Option<&str>,
+    request_work_key: &str,
+    force_allowed: bool,
+) -> bool {
+    match value {
+        Some(Value::Null) => !force_allowed,
+        Some(Value::Object(obj)) => {
+            matches_row_project_id(obj.get("projectId"), row_project_id)
+                && match obj.get("workKey") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(k)) => k == request_work_key,
+                    Some(_) => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn valid_wrapped_resolution_kind(value: Option<&Value>) -> Option<&'static str> {
+    let obj = value?.as_object()?;
+    match obj.get("resolution")?.as_str()? {
+        "skip" => Some("skip"),
+        "wait" => match obj.get("behindId") {
+            None | Some(Value::Null) => Some("wait"),
+            Some(Value::String(id)) if is_valid_id(id) => Some("wait"),
+            Some(_) => None,
+        },
+        "join" => obj
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .is_some_and(is_valid_id)
+            .then_some("join"),
+        "force" => obj
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|r| !r.trim().is_empty())
+            .then_some("force"),
+        _ => None,
+    }
+}
+
+fn is_valid_wrapped_outcome(resolution_kind: &str, value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(obj)) => {
+            let status = obj.get("status").and_then(Value::as_str);
+            match (resolution_kind, status) {
+                ("skip", Some("skipped")) => true,
+                ("force", Some("started")) => {
+                    obj.get("sessionId")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_valid_id)
+                        && match obj.get("automationRunId") {
+                            None | Some(Value::Null) => true,
+                            Some(Value::String(id)) => is_valid_id(id),
+                            Some(_) => false,
+                        }
+                }
+                ("join", Some("joined")) => obj
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_valid_id),
+                ("wait", Some("queued")) => {
+                    obj.get("sessionId")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_valid_id)
+                        && obj
+                            .get("behind")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter()
+                                    .all(|item| item.as_str().is_some_and(is_valid_id))
+                            })
+                }
+                _ => false,
+            }
+        }
+        Some(_) => false,
+    }
+}
+
+fn validate_wrapped_conflict(
+    row_id: &str,
+    row_project_id: Option<&str>,
+    obj: &Map<String, Value>,
+) -> bool {
+    if !is_valid_id(row_id) || obj.get("id").and_then(Value::as_str) != Some(row_id) {
+        return false;
+    }
+    if !matches_row_project_id(obj.get("projectId"), row_project_id) {
+        return false;
+    }
+    let Some(status) = obj.get("status").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(status, "open" | "resolved" | "dismissed") {
+        return false;
+    }
+    let Some(created_at) = obj.get("createdAt").and_then(Value::as_str) else {
+        return false;
+    };
+    if !is_valid_timestamp(created_at) {
+        return false;
+    }
+    let resolved_at_ok = match obj.get("resolvedAt") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => status != "open" && is_valid_timestamp(s),
+        Some(_) => false,
+    };
+    if !resolved_at_ok {
+        return false;
+    }
+    let Some(request) = obj.get("request").and_then(Value::as_object) else {
+        return false;
+    };
+    if request.get("purpose").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    let Some(work_key) = request.get("workKey").and_then(Value::as_str) else {
+        return false;
+    };
+    if !is_valid_wrapped_work_key(work_key) {
+        return false;
+    }
+    if !request.get("startedBy").is_some_and(is_valid_started_by) {
+        return false;
+    }
+    let Some(existing) = obj.get("existing").and_then(Value::as_array) else {
+        return false;
+    };
+    if existing.is_empty() || !existing.iter().all(is_valid_wrapped_work_summary) {
+        return false;
+    }
+    let force_allowed = match obj.get("supportedResolutions") {
+        None => status == "open",
+        Some(Value::Array(allowed)) if !allowed.is_empty() => {
+            if !allowed
+                .iter()
+                .all(|entry| matches!(entry.as_str(), Some("wait" | "skip" | "join" | "force")))
+            {
+                return false;
+            }
+            status == "open" && allowed.iter().any(|entry| entry.as_str() == Some("force"))
+        }
+        Some(_) => return false,
+    };
+    if !is_valid_wrapped_start(obj.get("start"), row_project_id, work_key, force_allowed) {
+        return false;
+    }
+    match status {
+        "open" | "dismissed" => {
+            obj.get("resolution").is_none_or(Value::is_null)
+                && obj.get("outcome").is_none_or(Value::is_null)
+        }
+        "resolved" => {
+            let Some(resolution_kind) = valid_wrapped_resolution_kind(obj.get("resolution")) else {
+                return false;
+            };
+            is_valid_wrapped_outcome(resolution_kind, obj.get("outcome"))
+        }
+        _ => false,
+    }
+}
+
 fn sanitize_summary_text(value: &str) -> String {
     value
         .lines()
@@ -309,7 +596,9 @@ fn project_legacy_conflict(
         existing.push(sanitize_legacy_work_summary(item)?);
     }
     let (resolution, outcome) = if status == "open" {
-        if map.get("resolution").is_some_and(|v| !v.is_null()) {
+        if map.get("resolution").is_some_and(|v| !v.is_null())
+            || map.get("outcome").is_some_and(|v| !v.is_null())
+        {
             return None;
         }
         (Value::Null, Value::Null)
@@ -344,6 +633,9 @@ fn load_visible_conflict(
     row_created_at: &str,
     actor: &str,
 ) -> Option<StoredConflict> {
+    if actor.trim().is_empty() {
+        return None;
+    }
     let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw_record) else {
         return None;
     };
@@ -351,8 +643,14 @@ fn load_visible_conflict(
         if map.get("actor").and_then(Value::as_str) != Some(actor) {
             return None;
         }
+        match map.get("signature") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if !s.trim().is_empty() => {}
+            _ => return None,
+        }
         let conflict = map.remove("conflict")?;
-        if !conflict.is_object() {
+        let conflict_obj = conflict.as_object()?;
+        if !validate_wrapped_conflict(row_id, row_project_id, conflict_obj) {
             return None;
         }
         return Some(StoredConflict {
@@ -427,18 +725,22 @@ fn find_open_conflict_by_signature(
     signature: &str,
 ) -> Result<Option<String>, DbError> {
     let mut stmt = tx.prepare(
-        "SELECT id, record FROM conflicts WHERE project_id = ?1 ORDER BY created_at DESC, rowid DESC",
+        "SELECT id, project_id, record, created_at FROM conflicts WHERE project_id = ?1 ORDER BY created_at DESC, rowid DESC",
     )?;
     let mut rows = stmt.query([project])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let raw: String = row.get(1)?;
+        let row_project_id: Option<String> = row.get(1)?;
+        let raw: String = row.get(2)?;
+        let row_created_at: String = row.get(3)?;
         let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        if parsed.get("actor").and_then(Value::as_str) == Some(actor)
-            && parsed.get("signature").and_then(Value::as_str) == Some(signature)
-            && parsed.pointer("/conflict/status").and_then(Value::as_str) == Some("open")
+        if parsed.get("signature").and_then(Value::as_str) == Some(signature)
+            && let Some(stored) =
+                load_visible_conflict(&id, row_project_id.as_deref(), &raw, &row_created_at, actor)
+            && !stored.legacy
+            && stored.conflict["status"].as_str() == Some("open")
         {
             return Ok(Some(id));
         }
@@ -503,7 +805,17 @@ fn resolve(
     start: Option<&Value>,
 ) -> Result<(Value, Option<i64>), DbError> {
     let mut stored = read_stored(tx, id, actor)?;
-    if stored.legacy && decision.get("resolution").and_then(Value::as_str) != Some("skip") {
+    let resolution_kind = decision.get("resolution").and_then(Value::as_str);
+    if stored.legacy && resolution_kind != Some("skip") {
+        return Err(legacy_force_unsupported());
+    }
+    if let Some(allowed) = stored
+        .conflict
+        .get("supportedResolutions")
+        .and_then(Value::as_array)
+        && let Some(kind) = resolution_kind
+        && !allowed.iter().any(|entry| entry.as_str() == Some(kind))
+    {
         return Err(legacy_force_unsupported());
     }
     if stored.conflict["status"] != "open" {
@@ -550,7 +862,7 @@ fn resolve(
     }
     tx.execute(
         "UPDATE inbox_items SET status = 'resolved', resolved_at = ?2, updated_at = ?2 \
-         WHERE id = ?1 AND status = 'open'",
+         WHERE id = ?1 AND kind = 'conflict' AND status = 'open'",
         params![id, now],
     )?;
     let seq = append_event_on_conn(tx, None, "conflict.resolved", &json!({"conflictId": id}))?;
@@ -573,6 +885,13 @@ fn validate_force(
         return Err(legacy_force_unsupported());
     }
     let conflict = stored.conflict;
+    if conflict
+        .get("supportedResolutions")
+        .and_then(Value::as_array)
+        .is_some_and(|allowed| !allowed.iter().any(|entry| entry.as_str() == Some("force")))
+    {
+        return Err(legacy_force_unsupported());
+    }
     if conflict["status"] != "open" {
         return Err(closed());
     }
@@ -637,22 +956,34 @@ pub(super) fn dismiss_replaced(
     if let (Some(project), Some(actor), Some(id)) =
         (project, actor, start["replacesConflict"].as_str())
     {
-        let existing: Option<(Option<String>, String)> = tx
+        let existing: Option<(String, Option<String>, String, String)> = tx
             .query_row(
-                "SELECT project_id, record FROM conflicts WHERE id = ?1",
+                "SELECT id, project_id, record, created_at FROM conflicts WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if let Some((row_project, raw)) = existing
+        if let Some((row_id, row_project, raw, row_created_at)) = existing
             && row_project.as_deref() == Some(project)
-            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-            && parsed.get("actor").and_then(Value::as_str) == Some(actor)
-            && parsed.pointer("/conflict/status").and_then(Value::as_str) == Some("open")
+            && let Some(stored) = load_visible_conflict(
+                &row_id,
+                row_project.as_deref(),
+                &raw,
+                &row_created_at,
+                actor,
+            )
+            && !stored.legacy
+            && stored.conflict["status"].as_str() == Some("open")
         {
+            let now = now_iso();
             tx.execute(
                 "UPDATE conflicts SET record = json_set(record, '$.conflict.status', 'dismissed', '$.conflict.resolvedAt', ?2) WHERE id = ?1",
-                params![id, now_iso()],
+                params![id, now],
+            )?;
+            tx.execute(
+                "UPDATE inbox_items SET status = 'dismissed', resolved_at = ?2, updated_at = ?2 \
+                 WHERE id = ?1 AND kind = 'conflict' AND status = 'open'",
+                params![id, now],
             )?;
         }
     }
@@ -670,7 +1001,16 @@ pub(super) fn finish_force(
         return Err(legacy_force_unsupported());
     }
     let record = stored.conflict;
+    if record
+        .get("supportedResolutions")
+        .and_then(Value::as_array)
+        .is_some_and(|allowed| !allowed.iter().any(|entry| entry.as_str() == Some("force")))
+    {
+        return Err(legacy_force_unsupported());
+    }
     if force.reason.trim().is_empty()
+        || !force.start.is_object()
+        || session.project_id.is_none()
         || session.project_id.as_deref() != record["projectId"].as_str()
         || record["request"]["workKey"] != session.work_key
         || force.start["projectId"] != record["projectId"]
@@ -1305,5 +1645,1022 @@ mod tests {
             .expect("local list");
         assert_eq!(local_list.len(), 1);
         assert_eq!(local_list[0]["id"], c_local_id);
+    }
+
+    fn seed_inbox_item(db: &DeskDb, id: &str, kind: &str, project_id: &str, ts: &str) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, attempts, created_at, updated_at)
+                 VALUES (?1, ?2, 'open', 'normal', 'needs_you', 'Item', ?3, 1, ?4, ?4)",
+                params![id, kind, project_id, ts],
+            )?;
+            Ok(())
+        })
+        .expect("seed inbox item");
+    }
+
+    fn inbox_row_state(db: &DeskDb, id: &str) -> (String, Option<String>, String) {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT status, resolved_at, updated_at FROM inbox_items WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("read inbox state")
+    }
+
+    fn conflict_resolved_event_count(db: &DeskDb) -> i64 {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'conflict.resolved'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("count conflict.resolved events")
+    }
+
+    fn valid_wrapped_record_json(
+        actor: &str,
+        id: &str,
+        project_id: &str,
+        session_id: &str,
+        work_key: &str,
+    ) -> Value {
+        json!({
+            "actor": actor,
+            "signature": "sig-valid-1",
+            "conflict": {
+                "id": id,
+                "projectId": project_id,
+                "status": "open",
+                "createdAt": "2026-11-07T10:25:00.000Z",
+                "resolvedAt": null,
+                "request": {
+                    "purpose": "Investigate conflict",
+                    "workKey": work_key,
+                    "startedBy": { "kind": "user" }
+                },
+                "supportedResolutions": ["skip", "force"],
+                "existing": [{
+                    "kind": "session",
+                    "id": session_id,
+                    "sessionId": session_id,
+                    "projectId": project_id,
+                    "startedBy": { "kind": "user" },
+                    "purpose": "Active work",
+                    "workKey": work_key,
+                    "scope": { "projectId": project_id },
+                    "progress": null,
+                    "status": "running",
+                    "startedAt": "2026-11-07T10:24:00.000Z"
+                }],
+                "start": {
+                    "projectId": project_id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": "/tmp/conflict-proj",
+                    "workKey": work_key
+                },
+                "resolution": null,
+                "outcome": null
+            }
+        })
+    }
+
+    #[test]
+    fn malformed_actor_matching_wrappers_cannot_list_read_resolve_dismiss_or_force_bypass() {
+        let db = open_test_db();
+        let (project_id, session_id) = seed_project_and_active_session(&db, "issue:2222");
+        let actor = "ssh_attach:session-1";
+        let ts = "2026-11-07T10:25:00.000Z";
+        let start = json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": "/tmp/conflict-proj",
+            "workKey": "issue:2222"
+        });
+        let sig = crate::write::sha256_lower_hex(
+            &serde_json::to_vec(&json!([&start, [&session_id]])).expect("encode sig"),
+        );
+
+        let mut id_mismatch = valid_wrapped_record_json(
+            actor,
+            "different-id",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        id_mismatch["conflict"]["id"] = json!("wrong-row-id");
+
+        let mut project_mismatch = valid_wrapped_record_json(
+            actor,
+            "bad-project-mismatch",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        project_mismatch["conflict"]["projectId"] = json!("other-project");
+
+        let mut empty_existing = valid_wrapped_record_json(
+            actor,
+            "bad-empty-existing",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        empty_existing["conflict"]["existing"] = json!([]);
+
+        let mut bad_existing_item = valid_wrapped_record_json(
+            actor,
+            "bad-existing-shape",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        bad_existing_item["conflict"]["existing"] = json!([{ "id": session_id }]);
+
+        let mut bad_status =
+            valid_wrapped_record_json(actor, "bad-status", &project_id, &session_id, "issue:2222");
+        bad_status["conflict"]["status"] = json!("pending");
+
+        let mut bad_created_at = valid_wrapped_record_json(
+            actor,
+            "bad-created-at",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        bad_created_at["conflict"]["createdAt"] = json!("not-a-timestamp");
+
+        let mut open_resolved_at = valid_wrapped_record_json(
+            actor,
+            "bad-open-resolved-at",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        open_resolved_at["conflict"]["resolvedAt"] = json!(ts);
+
+        let mut open_resolution = valid_wrapped_record_json(
+            actor,
+            "bad-open-resolution",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        open_resolution["conflict"]["resolution"] = json!({ "resolution": "skip" });
+
+        let mut bad_work_key = valid_wrapped_record_json(
+            actor,
+            "bad-work-key",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        bad_work_key["conflict"]["request"]["workKey"] = json!("not a valid key");
+
+        let mut bad_start_project = valid_wrapped_record_json(
+            actor,
+            "bad-start-project",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        bad_start_project["conflict"]["start"]["projectId"] = json!("other-project");
+
+        let mut null_forceable_start = valid_wrapped_record_json(
+            actor,
+            "bad-null-start",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        null_forceable_start["conflict"]["start"] = Value::Null;
+
+        let mut bad_supported = valid_wrapped_record_json(
+            actor,
+            "bad-supported",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        bad_supported["conflict"]["supportedResolutions"] = json!([]);
+
+        let mut resolved_null_res = valid_wrapped_record_json(
+            actor,
+            "bad-resolved-null-res",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        resolved_null_res["conflict"]["status"] = json!("resolved");
+        resolved_null_res["conflict"]["resolvedAt"] = json!(ts);
+
+        let mut resolved_bad_outcome = valid_wrapped_record_json(
+            actor,
+            "bad-resolved-outcome",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        resolved_bad_outcome["conflict"]["status"] = json!("resolved");
+        resolved_bad_outcome["conflict"]["resolvedAt"] = json!(ts);
+        resolved_bad_outcome["conflict"]["resolution"] = json!({ "resolution": "skip" });
+        resolved_bad_outcome["conflict"]["outcome"] =
+            json!({ "status": "started", "sessionId": session_id });
+
+        let mut dismissed_with_res = valid_wrapped_record_json(
+            actor,
+            "bad-dismissed-res",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        dismissed_with_res["conflict"]["status"] = json!("dismissed");
+        dismissed_with_res["conflict"]["resolvedAt"] = json!(ts);
+        dismissed_with_res["conflict"]["resolution"] = json!({ "resolution": "skip" });
+
+        let mut bad_signature_type = valid_wrapped_record_json(
+            actor,
+            "bad-sig-type",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        bad_signature_type["signature"] = json!(123);
+
+        let bad_rows = [
+            (
+                "bad-minimal-wrapper",
+                json!({
+                    "actor": actor,
+                    "signature": sig,
+                    "conflict": { "status": "open" }
+                })
+                .to_string(),
+            ),
+            ("bad-id-mismatch", id_mismatch.to_string()),
+            ("bad-project-mismatch", project_mismatch.to_string()),
+            ("bad-empty-existing", empty_existing.to_string()),
+            ("bad-existing-shape", bad_existing_item.to_string()),
+            ("bad-status", bad_status.to_string()),
+            ("bad-created-at", bad_created_at.to_string()),
+            ("bad-open-resolved-at", open_resolved_at.to_string()),
+            ("bad-open-resolution", open_resolution.to_string()),
+            ("bad-work-key", bad_work_key.to_string()),
+            ("bad-start-project", bad_start_project.to_string()),
+            ("bad-null-start", null_forceable_start.to_string()),
+            ("bad-supported", bad_supported.to_string()),
+            ("bad-resolved-null-res", resolved_null_res.to_string()),
+            ("bad-resolved-outcome", resolved_bad_outcome.to_string()),
+            ("bad-dismissed-res", dismissed_with_res.to_string()),
+            ("bad-sig-type", bad_signature_type.to_string()),
+        ];
+
+        db.with_conn(|conn| {
+            for (id, raw) in &bad_rows {
+                conn.execute(
+                    "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, project_id, raw, ts],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed malformed wrapped rows");
+        for (id, _) in &bad_rows {
+            seed_inbox_item(&db, id, "conflict", &project_id, ts);
+        }
+
+        for status in ["open", "resolved", "dismissed"] {
+            assert!(
+                db.list_session_conflicts(Some(&project_id), actor, status)
+                    .expect("list")
+                    .is_empty(),
+                "status={status}"
+            );
+        }
+
+        let (idle_session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project_id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": "/tmp/conflict-proj",
+                    "purpose": "Pending turn check",
+                    "workKey": "issue:2222",
+                    "status": "idle"
+                }),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create idle session");
+        let sessions_before = db
+            .list_sessions(Some(&project_id), None, None, true)
+            .expect("sessions before")
+            .len();
+
+        for (id, raw_before) in &bad_rows {
+            assert!(
+                matches!(
+                    db.session_conflict(id, actor),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "get id={id}"
+            );
+            assert!(
+                matches!(
+                    db.skip_session_conflict(id, actor),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "skip id={id}"
+            );
+            let force = Force {
+                id: (*id).to_owned(),
+                actor: actor.to_owned(),
+                reason: "bypass attempt".to_owned(),
+                start: start.clone(),
+            };
+            assert!(
+                matches!(
+                    db.create_checked_session(
+                        &start,
+                        UsageInitiatorKind::Unknown,
+                        &start,
+                        Some(actor),
+                        Some(&force),
+                        false,
+                    ),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "force create id={id}"
+            );
+            assert!(
+                matches!(
+                    db.append_initial_session_turn(
+                        &idle_session.id,
+                        &json!({ "text": "bypass turn" }),
+                        None,
+                        Some(&force),
+                        Some(actor),
+                    ),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "force initial turn id={id}"
+            );
+
+            let replace_start = json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/conflict-proj",
+                "workKey": "issue:2222",
+                "replacesConflict": id
+            });
+            let CheckedStart::Conflict(created) = db
+                .create_checked_session(
+                    &replace_start,
+                    UsageInitiatorKind::Unknown,
+                    &replace_start,
+                    Some(actor),
+                    None,
+                    false,
+                )
+                .expect("checked start ignores malformed row")
+            else {
+                panic!("expected fresh conflict for id={id}");
+            };
+            let created_id = created["conflictId"].as_str().expect("created id");
+            assert_ne!(created_id, *id);
+            assert_ne!(created_id, "bad-minimal-wrapper");
+
+            let raw_after: String = db
+                .with_conn(|conn| {
+                    conn.query_row("SELECT record FROM conflicts WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .map_err(DbError::from)
+                })
+                .expect("read raw after");
+            assert_eq!(raw_after, *raw_before, "malformed row mutated id={id}");
+            assert_eq!(
+                inbox_row_state(&db, id),
+                ("open".to_owned(), None, ts.to_owned()),
+                "inbox mutated id={id}"
+            );
+        }
+
+        assert_eq!(conflict_resolved_event_count(&db), 0);
+        assert_eq!(
+            db.list_sessions(Some(&project_id), None, None, true)
+                .expect("sessions after")
+                .len(),
+            sessions_before
+        );
+        assert!(db.list_turns(&idle_session.id).expect("turns").is_empty());
+        let open_after = db
+            .list_session_conflicts(Some(&project_id), actor, "open")
+            .expect("list open after");
+        assert_eq!(open_after.len(), 1);
+        assert!(bad_rows.iter().all(|(id, _)| open_after[0]["id"] != *id));
+    }
+
+    #[test]
+    fn open_conflicts_with_non_null_outcome_are_rejected_for_legacy_and_wrapped() {
+        let db = open_test_db();
+        let (project_id, session_id) = seed_project_and_active_session(&db, "issue:2222");
+        let ts = "2026-11-07T10:25:00.000Z";
+        let ssh_actor = "ssh_attach:session-outcome";
+
+        let mut legacy_started = legacy_record_json(
+            "legacy-open-started-outcome",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        legacy_started["resolution"] = Value::Null;
+        legacy_started["outcome"] = json!({ "status": "started", "sessionId": session_id });
+
+        let mut legacy_skipped = legacy_record_json(
+            "legacy-open-skipped-outcome",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        legacy_skipped["resolution"] = Value::Null;
+        legacy_skipped["outcome"] = json!({ "status": "skipped" });
+
+        let mut wrapped_local = valid_wrapped_record_json(
+            DESKTOP_LOCAL_OWNER_ACTOR,
+            "wrapped-local-open-outcome",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        wrapped_local["conflict"]["resolution"] = Value::Null;
+        wrapped_local["conflict"]["outcome"] =
+            json!({ "status": "started", "sessionId": session_id });
+
+        let mut wrapped_ssh = valid_wrapped_record_json(
+            ssh_actor,
+            "wrapped-ssh-open-outcome",
+            &project_id,
+            &session_id,
+            "issue:2222",
+        );
+        wrapped_ssh["conflict"]["resolution"] = Value::Null;
+        wrapped_ssh["conflict"]["outcome"] = json!({ "status": "skipped" });
+
+        let cases = [
+            (
+                "legacy-open-started-outcome",
+                DESKTOP_LOCAL_OWNER_ACTOR,
+                legacy_started.to_string(),
+            ),
+            (
+                "legacy-open-skipped-outcome",
+                DESKTOP_LOCAL_OWNER_ACTOR,
+                legacy_skipped.to_string(),
+            ),
+            (
+                "wrapped-local-open-outcome",
+                DESKTOP_LOCAL_OWNER_ACTOR,
+                wrapped_local.to_string(),
+            ),
+            (
+                "wrapped-ssh-open-outcome",
+                ssh_actor,
+                wrapped_ssh.to_string(),
+            ),
+        ];
+
+        db.with_conn(|conn| {
+            for (id, _, raw) in &cases {
+                conn.execute(
+                    "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, project_id, raw, ts],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed open outcome rows");
+        for (id, _, _) in &cases {
+            seed_inbox_item(&db, id, "conflict", &project_id, ts);
+        }
+
+        assert!(
+            db.list_conflicts(Some(&project_id))
+                .expect("list_conflicts")
+                .is_empty()
+        );
+        assert!(
+            db.list_session_conflicts(Some(&project_id), ssh_actor, "open")
+                .expect("ssh list")
+                .is_empty()
+        );
+
+        let start = json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": "/tmp/conflict-proj",
+            "workKey": "issue:2222"
+        });
+        for (id, actor, raw_before) in &cases {
+            assert!(
+                matches!(
+                    db.session_conflict(id, actor),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "get id={id}"
+            );
+            assert!(
+                matches!(
+                    db.skip_session_conflict(id, actor),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "skip id={id}"
+            );
+            let force = Force {
+                id: (*id).to_owned(),
+                actor: (*actor).to_owned(),
+                reason: "force bad open outcome".to_owned(),
+                start: start.clone(),
+            };
+            assert!(
+                matches!(
+                    db.create_checked_session(
+                        &start,
+                        UsageInitiatorKind::Unknown,
+                        &start,
+                        Some(actor),
+                        Some(&force),
+                        false,
+                    ),
+                    Err(DbError::NotFound {
+                        code: "conflict_not_found",
+                        ..
+                    })
+                ),
+                "force id={id}"
+            );
+            let raw_after: String = db
+                .with_conn(|conn| {
+                    conn.query_row("SELECT record FROM conflicts WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .map_err(DbError::from)
+                })
+                .expect("read raw");
+            assert_eq!(raw_after, *raw_before);
+            assert_eq!(
+                inbox_row_state(&db, id),
+                ("open".to_owned(), None, ts.to_owned())
+            );
+        }
+
+        assert_eq!(conflict_resolved_event_count(&db), 0);
+        assert_eq!(
+            db.list_sessions(Some(&project_id), None, None, true)
+                .expect("sessions")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn resolve_and_dismiss_only_update_conflict_inbox_items_and_preserve_unrelated_same_id_items() {
+        let db = open_test_db();
+        let (project_id, session_id) = seed_project_and_active_session(&db, "issue:2222");
+        let ts = "2026-11-07T10:25:00.000Z";
+        let actor_skip = "ssh_attach:skip-actor";
+        let actor_force = "ssh_attach:force-actor";
+        let actor_replace = "ssh_attach:replace-actor";
+        let actor_conflict_inbox = "ssh_attach:conflict-inbox-actor";
+        let actor_dismiss_inbox = "ssh_attach:dismiss-inbox-actor";
+        let start = json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": "/tmp/conflict-proj",
+            "purpose": "Retry same work key",
+            "workKey": "issue:2222"
+        });
+
+        let create_conflict = |actor: &str| -> String {
+            let CheckedStart::Conflict(c) = db
+                .create_checked_session(
+                    &start,
+                    UsageInitiatorKind::Unknown,
+                    &start,
+                    Some(actor),
+                    None,
+                    false,
+                )
+                .expect("create conflict")
+            else {
+                panic!("expected conflict");
+            };
+            c["conflictId"].as_str().expect("conflictId").to_owned()
+        };
+
+        let c_skip_id = create_conflict(actor_skip);
+        seed_inbox_item(&db, &c_skip_id, "approval", &project_id, ts);
+        let skipped = db
+            .skip_session_conflict(&c_skip_id, actor_skip)
+            .expect("skip wrapped conflict");
+        assert_eq!(skipped["status"], "resolved");
+        assert_eq!(
+            inbox_row_state(&db, &c_skip_id),
+            ("open".to_owned(), None, ts.to_owned())
+        );
+
+        let c_force_id = create_conflict(actor_force);
+        seed_inbox_item(&db, &c_force_id, "question", &project_id, ts);
+        let force = Force {
+            id: c_force_id.clone(),
+            actor: actor_force.to_owned(),
+            reason: "explicit force".to_owned(),
+            start: start.clone(),
+        };
+        let CheckedStart::Created(forced_session, _) = db
+            .create_checked_session(
+                &start,
+                UsageInitiatorKind::Unknown,
+                &start,
+                Some(actor_force),
+                Some(&force),
+                false,
+            )
+            .expect("force wrapped conflict")
+        else {
+            panic!("expected forced session");
+        };
+        let forced_conflict = db
+            .session_conflict(&c_force_id, actor_force)
+            .expect("read forced conflict");
+        assert_eq!(forced_conflict["status"], "resolved");
+        assert_eq!(
+            forced_conflict["outcome"],
+            json!({ "status": "started", "sessionId": forced_session.id })
+        );
+        assert_eq!(
+            inbox_row_state(&db, &c_force_id),
+            ("open".to_owned(), None, ts.to_owned())
+        );
+
+        let legacy_id = "legacy-unrelated-inbox-id";
+        let raw_legacy = legacy_record_json(legacy_id, &project_id, &session_id, "issue:2222");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![legacy_id, project_id, raw_legacy.to_string(), ts],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy");
+        seed_inbox_item(&db, legacy_id, "triage", &project_id, ts);
+        let legacy_skipped = db
+            .skip_session_conflict(legacy_id, DESKTOP_LOCAL_OWNER_ACTOR)
+            .expect("skip legacy");
+        assert_eq!(legacy_skipped["status"], "resolved");
+        assert_eq!(
+            inbox_row_state(&db, legacy_id),
+            ("open".to_owned(), None, ts.to_owned())
+        );
+
+        let c_replace_id = create_conflict(actor_replace);
+        seed_inbox_item(&db, &c_replace_id, "approval", &project_id, ts);
+        let replace_start = json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": "/tmp/conflict-proj",
+            "workKey": "issue:2223",
+            "replacesConflict": c_replace_id
+        });
+        assert!(matches!(
+            db.create_checked_session(
+                &replace_start,
+                UsageInitiatorKind::Unknown,
+                &replace_start,
+                Some(actor_replace),
+                None,
+                false,
+            )
+            .expect("replace with new key"),
+            CheckedStart::Created(_, _)
+        ));
+        assert_eq!(
+            db.session_conflict(&c_replace_id, actor_replace)
+                .expect("dismissed conflict")["status"],
+            "dismissed"
+        );
+        assert_eq!(
+            inbox_row_state(&db, &c_replace_id),
+            ("open".to_owned(), None, ts.to_owned())
+        );
+
+        let c_conflict_inbox_id = create_conflict(actor_conflict_inbox);
+        seed_inbox_item(&db, &c_conflict_inbox_id, "conflict", &project_id, ts);
+        db.skip_session_conflict(&c_conflict_inbox_id, actor_conflict_inbox)
+            .expect("skip with conflict inbox item");
+        let (status, resolved_at, _) = inbox_row_state(&db, &c_conflict_inbox_id);
+        assert_eq!(status, "resolved");
+        assert!(resolved_at.is_some());
+
+        let c_dismiss_inbox_id = create_conflict(actor_dismiss_inbox);
+        seed_inbox_item(&db, &c_dismiss_inbox_id, "conflict", &project_id, ts);
+        let dismiss_replace = json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": "/tmp/conflict-proj",
+            "workKey": "issue:2224",
+            "replacesConflict": c_dismiss_inbox_id
+        });
+        assert!(matches!(
+            db.create_checked_session(
+                &dismiss_replace,
+                UsageInitiatorKind::Unknown,
+                &dismiss_replace,
+                Some(actor_dismiss_inbox),
+                None,
+                false,
+            )
+            .expect("dismiss with conflict inbox item"),
+            CheckedStart::Created(_, _)
+        ));
+        let (dismiss_status, dismiss_resolved_at, _) = inbox_row_state(&db, &c_dismiss_inbox_id);
+        assert_eq!(dismiss_status, "dismissed");
+        assert!(dismiss_resolved_at.is_some());
+    }
+
+    #[test]
+    fn valid_wrapped_writers_and_old_scoped_histories_remain_preserved() {
+        let db = open_test_db();
+        let (project_id, session_id) = seed_project_and_active_session(&db, "issue:2222");
+        let actor = "ssh_attach:history-actor";
+        let other_actor = "ssh_attach:other-actor";
+        let ts = "2026-11-07T10:25:00.000Z";
+
+        let old_open = json!({
+            "actor": actor,
+            "conflict": {
+                "id": "old-scoped-open",
+                "projectId": project_id,
+                "status": "open",
+                "createdAt": ts,
+                "resolvedAt": null,
+                "request": {
+                    "purpose": "Nightly audit",
+                    "workKey": "automation:security-audit",
+                    "startedBy": {
+                        "kind": "automation",
+                        "id": "auto-1",
+                        "reportTo": "orchestrator"
+                    }
+                },
+                "existing": [{
+                    "kind": "automation_run",
+                    "id": "run-1",
+                    "sessionId": null,
+                    "projectId": project_id,
+                    "startedBy": { "kind": "automation", "id": "auto-1" },
+                    "purpose": "Nightly audit",
+                    "workKey": "automation:security-audit",
+                    "scope": {
+                        "projectId": project_id,
+                        "paths": ["src/"],
+                        "area": "security"
+                    },
+                    "progress": {
+                        "text": "Scanning",
+                        "at": "2026-11-07T10:24:30.000Z"
+                    },
+                    "status": "running",
+                    "startedAt": "2026-11-07T10:24:00.000Z"
+                }],
+                "start": {
+                    "projectId": project_id,
+                    "role": "agent"
+                },
+                "resolution": null,
+                "outcome": null
+            }
+        });
+
+        let old_wait_resolved = json!({
+            "actor": actor,
+            "conflict": {
+                "id": "old-scoped-wait",
+                "projectId": project_id,
+                "status": "resolved",
+                "createdAt": ts,
+                "resolvedAt": "2026-11-07T10:26:00.000Z",
+                "request": {
+                    "purpose": "Queued follow-up",
+                    "workKey": "issue:2222",
+                    "startedBy": { "kind": "user" }
+                },
+                "existing": [{
+                    "kind": "session",
+                    "id": session_id,
+                    "sessionId": session_id,
+                    "projectId": project_id,
+                    "startedBy": { "kind": "user" },
+                    "purpose": "Active work",
+                    "workKey": "issue:2222",
+                    "scope": { "projectId": project_id },
+                    "progress": null,
+                    "status": "running",
+                    "startedAt": "2026-11-07T10:24:00.000Z"
+                }],
+                "start": {
+                    "projectId": project_id,
+                    "workKey": "issue:2222"
+                },
+                "resolution": { "resolution": "wait", "behindId": session_id },
+                "outcome": { "status": "queued", "sessionId": "queued-s1", "behind": [session_id] }
+            }
+        });
+
+        let old_null_project = json!({
+            "actor": actor,
+            "conflict": {
+                "id": "old-scoped-null-project",
+                "projectId": null,
+                "status": "resolved",
+                "createdAt": ts,
+                "resolvedAt": "2026-11-07T10:26:00.000Z",
+                "request": {
+                    "purpose": "Global check",
+                    "workKey": "request:global check",
+                    "startedBy": { "kind": "orchestrator" }
+                },
+                "existing": [{
+                    "kind": "session",
+                    "id": session_id,
+                    "sessionId": session_id,
+                    "projectId": null,
+                    "startedBy": { "kind": "orchestrator" },
+                    "purpose": "Active work",
+                    "workKey": "request:global check",
+                    "scope": { "projectId": null },
+                    "progress": null,
+                    "status": "running",
+                    "startedAt": "2026-11-07T10:24:00.000Z"
+                }],
+                "start": null,
+                "resolution": { "resolution": "join", "sessionId": session_id },
+                "outcome": { "status": "joined", "sessionId": session_id }
+            }
+        });
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["old-scoped-open", project_id, old_open.to_string(), ts],
+            )?;
+            conn.execute(
+                "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["old-scoped-wait", project_id, old_wait_resolved.to_string(), ts],
+            )?;
+            conn.execute(
+                "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, NULL, ?2, ?3)",
+                params!["old-scoped-null-project", old_null_project.to_string(), ts],
+            )?;
+            Ok(())
+        })
+        .expect("seed old scoped histories");
+
+        assert!(
+            db.list_session_conflicts(None, other_actor, "open")
+                .expect("other open")
+                .is_empty()
+        );
+        assert!(
+            db.list_session_conflicts(None, other_actor, "resolved")
+                .expect("other resolved")
+                .is_empty()
+        );
+        assert!(db.session_conflict("old-scoped-open", other_actor).is_err());
+
+        let open_list = db
+            .list_session_conflicts(Some(&project_id), actor, "open")
+            .expect("open history");
+        assert_eq!(open_list.len(), 1);
+        assert_eq!(open_list[0]["id"], "old-scoped-open");
+
+        let resolved_all = db
+            .list_session_conflicts(None, actor, "resolved")
+            .expect("resolved histories");
+        assert_eq!(resolved_all.len(), 2);
+
+        let skipped = db
+            .skip_session_conflict("old-scoped-open", actor)
+            .expect("skip old scoped open");
+        assert_eq!(skipped["status"], "resolved");
+        assert_eq!(skipped["resolution"], json!({ "resolution": "skip" }));
+        assert_eq!(skipped["outcome"], json!({ "status": "skipped" }));
+
+        let skipped_again = db
+            .skip_session_conflict("old-scoped-open", actor)
+            .expect("idempotent skip old scoped");
+        assert_eq!(skipped_again, skipped);
+
+        let skip_only_wrapped = json!({
+            "actor": actor,
+            "conflict": {
+                "id": "wrapped-skip-only",
+                "projectId": project_id,
+                "status": "open",
+                "createdAt": ts,
+                "resolvedAt": null,
+                "request": {
+                    "purpose": "Skip only conflict",
+                    "workKey": "issue:2222",
+                    "startedBy": { "kind": "user" }
+                },
+                "supportedResolutions": ["skip"],
+                "existing": [{
+                    "kind": "session",
+                    "id": session_id,
+                    "sessionId": session_id,
+                    "projectId": project_id,
+                    "startedBy": { "kind": "user" },
+                    "purpose": "Active work",
+                    "workKey": "issue:2222",
+                    "scope": { "projectId": project_id },
+                    "progress": null,
+                    "status": "running",
+                    "startedAt": "2026-11-07T10:24:00.000Z"
+                }],
+                "start": null,
+                "resolution": null,
+                "outcome": null
+            }
+        });
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["wrapped-skip-only", project_id, skip_only_wrapped.to_string(), ts],
+            )?;
+            Ok(())
+        })
+        .expect("seed skip-only wrapped");
+        let start = json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": "/tmp/conflict-proj",
+            "workKey": "issue:2222"
+        });
+        let force = Force {
+            id: "wrapped-skip-only".to_owned(),
+            actor: actor.to_owned(),
+            reason: "must fail on skip-only".to_owned(),
+            start: start.clone(),
+        };
+        assert!(matches!(
+            db.create_checked_session(
+                &start,
+                UsageInitiatorKind::Unknown,
+                &start,
+                Some(actor),
+                Some(&force),
+                false,
+            ),
+            Err(DbError::Conflict {
+                code: "unsupported_conflict_resolution",
+                ..
+            })
+        ));
+        let skipped_only = db
+            .skip_session_conflict("wrapped-skip-only", actor)
+            .expect("skip skip-only wrapped");
+        assert_eq!(skipped_only["status"], "resolved");
     }
 }
