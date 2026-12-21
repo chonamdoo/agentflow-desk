@@ -4832,12 +4832,14 @@ pub async fn handle(
                             .collect(),
                         None => list,
                     };
-                    json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "workflows": filtered, "items": filtered }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
+                    let mut payload = json!({ "workflows": filtered, "items": filtered });
+                    crate::routes_batch3::bot_workflows::strip_delegation_fields(
+                        &mut payload,
+                        crate::routes_batch3::bot_workflows::include_delegation_from_query(
+                            ctx.raw_query,
+                        ),
+                    );
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -5071,7 +5073,15 @@ pub async fn handle(
             let rid = run_id.to_string();
             let res = run_db(ctx.db, move |db| db.list_workflow_steps(&rid)).await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(mut v) => {
+                    crate::routes_batch3::bot_workflows::strip_delegation_fields(
+                        &mut v,
+                        crate::routes_batch3::bot_workflows::include_delegation_from_query(
+                            ctx.raw_query,
+                        ),
+                    );
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -5083,12 +5093,16 @@ pub async fn handle(
             let rid = run_id.to_string();
             let res = run_db(ctx.db, move |db| db.cancel_workflow_run(&rid)).await;
             return Some(match res {
-                Ok(run) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "workflowRun": run }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(run) => {
+                    let mut payload = json!({ "workflowRun": run });
+                    crate::routes_batch3::bot_workflows::strip_delegation_fields(
+                        &mut payload,
+                        crate::routes_batch3::bot_workflows::include_delegation_from_query(
+                            ctx.raw_query,
+                        ),
+                    );
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }

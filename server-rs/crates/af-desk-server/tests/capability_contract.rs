@@ -258,6 +258,7 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/bots/b-1/workflows/w-1/run",
         "bots.workflow_definitions",
     ),
+    ("GET", "/api/bots/workflows", "bots.workflow_handoff_steps"),
     ("GET", "/api/providers/codex/history", "providers.history"),
     (
         "POST",
