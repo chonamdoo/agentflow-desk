@@ -1040,4 +1040,77 @@ describe("CodeReviewSettings (#960 RP5)", () => {
     expect(sent.policy.slots[0]?.primary.model).toBe("claude-haiku-4-5");
     expect(sent.policy.slots[0]?.primary.effort).toBeUndefined();
   });
+
+  it("ignores unknown/stale/expired windows and classifies restricted as exhausted in review lifecycle badges", () => {
+    const now = "2026-12-22T10:00:00.000Z";
+    const unit = makePolicyStatus().units.find((u) => u.provider === "codex");
+    expect(unit).toBeDefined();
+    if (!unit) return;
+
+    const ignored = classifyUnitLifecycleBadges({
+      unit,
+      accounts: [],
+      windows: [
+        {
+          provider: "codex",
+          windowId: "5h",
+          label: "5h",
+          status: "unknown",
+          usedPercent: null,
+          usedPercentAt: null,
+          resetsAt: null,
+          observedAt: now,
+          stale: false,
+        },
+        {
+          provider: "codex",
+          windowId: "weekly",
+          label: "Weekly",
+          status: "stale",
+          usedPercent: 90,
+          usedPercentAt: now,
+          resetsAt: null,
+          observedAt: now,
+          stale: false,
+        },
+        {
+          provider: "codex",
+          windowId: "5h",
+          label: "5h",
+          status: "expired",
+          usedPercent: 95,
+          usedPercentAt: now,
+          resetsAt: null,
+          observedAt: now,
+          stale: false,
+        },
+      ],
+      projectHeld: false,
+      activeRunReviews: [],
+    });
+    expect(ignored.filter((b) => b.kind === "quota_5h" || b.kind === "quota_weekly")).toEqual([]);
+
+    const restricted = classifyUnitLifecycleBadges({
+      unit,
+      accounts: [],
+      windows: [
+        {
+          provider: "codex",
+          windowId: "weekly",
+          label: "Weekly",
+          status: "restricted",
+          usedPercent: null,
+          usedPercentAt: null,
+          resetsAt: null,
+          observedAt: now,
+          stale: false,
+        },
+      ],
+      projectHeld: false,
+      activeRunReviews: [],
+    });
+    const weeklyBadge = restricted.find((b) => b.kind === "quota_weekly");
+    expect(weeklyBadge?.label).toBe("주간 한도 소진");
+    expect(weeklyBadge?.tone).toBe("failed");
+  });
 });

@@ -36,6 +36,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const VALID_RATE_LIMIT_STATUSES = new Set([
+  "ok",
+  "warning",
+  "limited",
+  "restricted",
+  "stale",
+  "expired",
+  "unknown",
+]);
+
 export function normalizeRateLimitsResponse(raw: unknown): unknown {
   if (!isRecord(raw) || !Array.isArray(raw.windows)) return raw;
   return {
@@ -44,15 +54,13 @@ export function normalizeRateLimitsResponse(raw: unknown): unknown {
       if (!isRecord(entry)) return entry;
       const next: Record<string, unknown> = { ...entry };
       const rawStatus = typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
-      if (rawStatus === "ok" || rawStatus === "warning" || rawStatus === "limited") {
+      if (VALID_RATE_LIMIT_STATUSES.has(rawStatus)) {
         next.status = rawStatus;
-      } else if (rawStatus === "expired" || rawStatus === "stale") {
-        next.status = "ok";
-        next.stale = true;
-      } else if (rawStatus === "restricted") {
-        next.status = "limited";
+        if (rawStatus === "expired" || rawStatus === "stale") {
+          next.stale = true;
+        }
       } else {
-        next.status = "ok";
+        next.status = "unknown";
       }
       if ("accountId" in next) {
         const rawAccountId = typeof next.accountId === "string" ? next.accountId.trim() : "";

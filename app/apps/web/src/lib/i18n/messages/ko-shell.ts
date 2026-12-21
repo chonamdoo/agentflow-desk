@@ -80,6 +80,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "subscriptions.stale": "새 정보 대기 중",
   "subscriptions.failed": "사용량 조회 실패",
   "subscriptions.unknown": "한도 미확인",
+  "subscriptions.limited": "사용 제한 중",
   "subscriptions.manualOnly": "수동 새로고침 필요",
   "subscriptions.notSupported": "한도 조회 미지원",
   "subscriptions.refresh": "한도 새로고침",

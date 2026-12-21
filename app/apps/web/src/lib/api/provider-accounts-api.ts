@@ -73,6 +73,13 @@ export interface AccountFailoverSyncState {
 export interface AccountQuotaSummary {
   readonly remainingPercent: number | null;
   readonly isLimited: boolean;
+  readonly isRestricted: boolean;
+  readonly isStaleOrExpired: boolean;
+  readonly limitingWindowId: string | null;
+  readonly limitingResetsAt: string | null;
+  readonly limitingUsedPercentAt: string | null;
+  readonly earliestResetsAt: string | null;
+  readonly hasPairedLimitingSummary: boolean;
 }
 
 export interface ProviderAccountsApi {
@@ -282,8 +289,26 @@ export function classifyAccountRecovery(
       allowCliRelogin: false,
     };
   }
-  if (fc === "subscription_limit_exhausted" || item.status.quotaSnapshot.status === "limited") {
-    const resetsAt = item.status.usage?.resetsAt ?? item.status.quotaSnapshot.resetsAt;
+  if (
+    fc === "subscription_limit_exhausted" ||
+    item.status.quotaSnapshot.status === "limited" ||
+    item.status.quotaSnapshot.status === "restricted"
+  ) {
+    const snap = item.status.quotaSnapshot;
+    const usage = item.status.usage;
+    const snapHasPaired =
+      snap.limitingWindowId !== undefined ||
+      snap.limitingRemainingPercent !== undefined ||
+      snap.limitingResetsAt !== undefined;
+    const usageHasPaired =
+      usage?.limitingWindowId !== undefined ||
+      usage?.limitingRemainingPercent !== undefined ||
+      usage?.limitingResetsAt !== undefined;
+    const resetsAt = snapHasPaired
+      ? (snap.limitingResetsAt ?? null)
+      : usageHasPaired
+        ? (usage?.limitingResetsAt ?? null)
+        : (snap.resetsAt ?? usage?.resetsAt ?? null);
     return {
       kind: "limit_exhausted",
       dedupeKey,
@@ -375,6 +400,27 @@ function unwrapServerEnvelope(raw: unknown): unknown {
   return raw;
 }
 
+const VALID_WINDOW_STATUSES = new Set([
+  "ok",
+  "warning",
+  "limited",
+  "restricted",
+  "stale",
+  "expired",
+  "unknown",
+]);
+
+const VALID_SNAPSHOT_STATUSES = new Set([
+  "ok",
+  "warning",
+  "limited",
+  "restricted",
+  "stale",
+  "expired",
+  "unknown",
+  "manual_only",
+]);
+
 function normalizeRateLimitWindowRecord(entry: unknown): unknown {
   if (!isRecord(entry)) return entry;
   const next: Record<string, unknown> = { ...entry };
@@ -382,15 +428,13 @@ function normalizeRateLimitWindowRecord(entry: unknown): unknown {
     next.stale = false;
   }
   const rawStatus = typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
-  if (rawStatus === "ok" || rawStatus === "warning" || rawStatus === "limited") {
+  if (VALID_WINDOW_STATUSES.has(rawStatus)) {
     next.status = rawStatus;
-  } else if (rawStatus === "expired" || rawStatus === "stale") {
-    next.status = "ok";
-    next.stale = true;
-  } else if (rawStatus === "restricted") {
-    next.status = "limited";
+    if (rawStatus === "expired" || rawStatus === "stale") {
+      next.stale = true;
+    }
   } else {
-    next.status = "ok";
+    next.status = "unknown";
   }
   if ("accountId" in next) {
     const rawAccountId = typeof next.accountId === "string" ? next.accountId.trim() : "";
@@ -417,16 +461,11 @@ function normalizeRateLimitWindowRecord(entry: unknown): unknown {
 
 function normalizeQuotaSnapshotRecord(raw: unknown): Record<string, unknown> {
   if (!isRecord(raw)) {
-    return { windows: [], worstRemainingPercent: null, status: "ok", resetsAt: null };
+    return { windows: [], worstRemainingPercent: null, status: "unknown", resetsAt: null };
   }
   const rawStatus = typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "";
-  const isStaleOrExpired = rawStatus === "stale" || rawStatus === "expired";
-  let status: "ok" | "warning" | "limited" = "ok";
-  if (rawStatus === "warning") {
-    status = "warning";
-  } else if (rawStatus === "limited" || rawStatus === "restricted") {
-    status = "limited";
-  }
+  const status = VALID_SNAPSHOT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
+  const isStaleOrExpired = status === "stale" || status === "expired";
   const windows = Array.isArray(raw.windows) ? raw.windows.map(normalizeRateLimitWindowRecord) : [];
   const worstRemainingPercent =
     !isStaleOrExpired &&
@@ -714,61 +753,111 @@ function isWindowExpired(resetsAt: string | null, nowMs: number): boolean {
 
 export function accountQuotaSummary(
   item: ProviderAccountWithStatus,
-  windows: readonly RateLimitWindow[],
   nowMs = Date.now(),
 ): AccountQuotaSummary {
-  const targetProvider = normalizeAccountFailoverProvider(item.account.providerKind);
-  const matched: RateLimitWindow[] = [];
-  for (const w of item.status.quotaSnapshot.windows) {
-    if (
-      normalizeAccountFailoverProvider(w.provider) === targetProvider &&
-      (!w.accountId || w.accountId === item.account.id)
-    ) {
-      matched.push(w);
-    }
-  }
-  for (const w of windows) {
-    if (
-      normalizeAccountFailoverProvider(w.provider) === targetProvider &&
-      w.accountId === item.account.id
-    ) {
-      matched.push(w);
-    }
-  }
-
-  let remainingPercent: number | null = null;
-  let isLimited = false;
-  for (const w of matched) {
-    if (isWindowExpired(w.resetsAt, nowMs) || w.stale) {
-      continue;
-    }
-    if (w.status === "limited") {
-      isLimited = true;
-    }
-    if (typeof w.usedPercent === "number" && Number.isFinite(w.usedPercent)) {
-      const rem = Math.max(0, Math.min(100, Math.round(100 - w.usedPercent)));
-      remainingPercent = remainingPercent === null ? rem : Math.min(remainingPercent, rem);
-    }
+  const signedOut =
+    item.status.authState === "needs_login" ||
+    item.status.authState === "not_connected" ||
+    item.status.verificationState === "needs_login" ||
+    (!!item.status.loginExpiresAt && isWindowExpired(item.status.loginExpiresAt, nowMs));
+  if (signedOut) {
+    return {
+      remainingPercent: null,
+      isLimited: false,
+      isRestricted: false,
+      isStaleOrExpired: false,
+      limitingWindowId: null,
+      limitingResetsAt: null,
+      limitingUsedPercentAt: null,
+      earliestResetsAt: null,
+      hasPairedLimitingSummary: false,
+    };
   }
 
-  const snapStatus = item.status.quotaSnapshot.status;
-  const snapExpired = isWindowExpired(item.status.quotaSnapshot.resetsAt, nowMs);
-  if (matched.length === 0 && !snapExpired) {
-    if (
-      typeof item.status.quotaSnapshot.worstRemainingPercent === "number" &&
-      Number.isFinite(item.status.quotaSnapshot.worstRemainingPercent)
-    ) {
-      remainingPercent = Math.max(
-        0,
-        Math.min(100, Math.round(item.status.quotaSnapshot.worstRemainingPercent)),
-      );
-    }
-    if (snapStatus === "limited") {
-      isLimited = true;
-    }
+  const snap = item.status.quotaSnapshot;
+  const usage = item.status.usage;
+  const snapHasPaired =
+    snap.limitingWindowId !== undefined ||
+    snap.limitingRemainingPercent !== undefined ||
+    snap.limitingResetsAt !== undefined;
+  const usageHasPaired =
+    usage?.limitingWindowId !== undefined ||
+    usage?.limitingRemainingPercent !== undefined ||
+    usage?.limitingResetsAt !== undefined;
+  const pairedSource = snapHasPaired ? snap : usageHasPaired ? usage : null;
+  const hasPairedLimitingSummary = pairedSource !== null;
+
+  const rawLimitingWindowId = pairedSource?.limitingWindowId ?? null;
+  const rawLimitingRemaining = pairedSource?.limitingRemainingPercent ?? null;
+  const rawLimitingResetsAt = pairedSource?.limitingResetsAt ?? null;
+  const rawLimitingUsedPercentAt = pairedSource?.limitingUsedPercentAt ?? null;
+  const rawEarliestResetsAt = pairedSource?.earliestResetsAt ?? null;
+
+  const snapStatus = snap.status;
+  const validity = usage?.validity;
+  const resetExpired = hasPairedLimitingSummary
+    ? isWindowExpired(rawLimitingResetsAt, nowMs)
+    : isWindowExpired(snap.resetsAt, nowMs);
+  const isStaleOrExpired =
+    snapStatus === "stale" ||
+    snapStatus === "expired" ||
+    validity === "stale" ||
+    validity === "expired" ||
+    resetExpired;
+
+  if (isStaleOrExpired) {
+    return {
+      remainingPercent: null,
+      isLimited: false,
+      isRestricted: false,
+      isStaleOrExpired: true,
+      limitingWindowId: null,
+      limitingResetsAt: null,
+      limitingUsedPercentAt: rawLimitingUsedPercentAt,
+      earliestResetsAt: rawEarliestResetsAt,
+      hasPairedLimitingSummary,
+    };
   }
 
-  return { remainingPercent, isLimited };
+  const isRestricted = snapStatus === "restricted";
+  const isLimited = snapStatus === "limited" || isRestricted;
+
+  if (hasPairedLimitingSummary) {
+    const parsedRemaining =
+      typeof rawLimitingRemaining === "number" && Number.isFinite(rawLimitingRemaining)
+        ? Math.max(0, Math.min(100, Math.round(rawLimitingRemaining)))
+        : null;
+    const remainingPercent = isLimited && parsedRemaining !== 0 ? null : parsedRemaining;
+    return {
+      remainingPercent,
+      isLimited,
+      isRestricted,
+      isStaleOrExpired: false,
+      limitingWindowId: remainingPercent !== null ? rawLimitingWindowId : null,
+      limitingResetsAt: remainingPercent !== null ? rawLimitingResetsAt : null,
+      limitingUsedPercentAt: rawLimitingUsedPercentAt,
+      earliestResetsAt: rawEarliestResetsAt,
+      hasPairedLimitingSummary: true,
+    };
+  }
+
+  const parsedLegacy =
+    typeof snap.worstRemainingPercent === "number" && Number.isFinite(snap.worstRemainingPercent)
+      ? Math.max(0, Math.min(100, Math.round(snap.worstRemainingPercent)))
+      : null;
+  const legacyRemaining = isLimited && parsedLegacy !== 0 ? null : parsedLegacy;
+
+  return {
+    remainingPercent: legacyRemaining,
+    isLimited,
+    isRestricted,
+    isStaleOrExpired: false,
+    limitingWindowId: null,
+    limitingResetsAt: null,
+    limitingUsedPercentAt: null,
+    earliestResetsAt: null,
+    hasPairedLimitingSummary: false,
+  };
 }
 
 export function isEligibleForAccountFailover(
@@ -790,7 +879,7 @@ export function isEligibleForAccountFailover(
 
 export function sortBackupCandidates(
   candidates: readonly ProviderAccountWithStatus[],
-  windows: readonly RateLimitWindow[],
+  _windows: readonly RateLimitWindow[],
   isBOff: boolean,
   nowMs = Date.now(),
 ): ProviderAccountWithStatus[] {
@@ -801,8 +890,8 @@ export function sortBackupCandidates(
     );
   }
   return copy.sort((a, b) => {
-    const qa = accountQuotaSummary(a, windows, nowMs);
-    const qb = accountQuotaSummary(b, windows, nowMs);
+    const qa = accountQuotaSummary(a, nowMs);
+    const qb = accountQuotaSummary(b, nowMs);
     if (qa.isLimited !== qb.isLimited) return qa.isLimited ? 1 : -1;
     const scoreA = qa.remainingPercent ?? -1;
     const scoreB = qb.remainingPercent ?? -1;

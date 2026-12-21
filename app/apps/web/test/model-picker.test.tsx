@@ -516,4 +516,229 @@ describe("ModelPicker provider connect shortcuts", () => {
     fireEvent.click(shortcut);
     await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
   });
+
+  it("prefers limitingRemainingPercent over legacy worstRemainingPercent and hides stale percentages in account select", async () => {
+    const now = "2026-12-22T10:00:00.000Z";
+    const client = createMockClient();
+    const { trigger } = await setup(
+      {
+        initial: { provider: "codex", model: "gpt-6-nova", effort: null },
+        accounts: [
+          {
+            account: {
+              id: "cx-paired",
+              providerKind: "codex",
+              label: "Paired",
+              authMode: "subscription_cli",
+              profileIsolation: "isolated_dir",
+              profileDir: "/tmp/cx-paired",
+              vaultSecretRef: null,
+              endpointUrl: null,
+              enabled: true,
+              priority: 0,
+              defaultModel: null,
+              defaultEffort: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+            },
+            status: {
+              accountId: "cx-paired",
+              authState: "ready",
+              accountEmail: null,
+              loginExpiresAt: null,
+              quotaSnapshot: {
+                windows: [],
+                worstRemainingPercent: 80,
+                status: "warning",
+                resetsAt: "2026-12-22T23:00:00.000Z",
+                limitingWindowId: "weekly",
+                limitingRemainingPercent: 10,
+                limitingResetsAt: "2026-12-22T23:00:00.000Z",
+                limitingUsedPercentAt: now,
+                earliestResetsAt: "2026-12-22T18:00:00.000Z",
+                authGeneration: 2,
+              },
+              cooldownUntil: null,
+              lastCheckedAt: now,
+              hostCompatibility: "local_only",
+            },
+          },
+          {
+            account: {
+              id: "cx-stale",
+              providerKind: "codex",
+              label: "Stale",
+              authMode: "subscription_cli",
+              profileIsolation: "isolated_dir",
+              profileDir: "/tmp/cx-stale",
+              vaultSecretRef: null,
+              endpointUrl: null,
+              enabled: true,
+              priority: 1,
+              defaultModel: null,
+              defaultEffort: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+            },
+            status: {
+              accountId: "cx-stale",
+              authState: "ready",
+              accountEmail: null,
+              loginExpiresAt: null,
+              quotaSnapshot: {
+                windows: [],
+                worstRemainingPercent: 55,
+                status: "stale",
+                resetsAt: null,
+              },
+              cooldownUntil: null,
+              lastCheckedAt: now,
+              hostCompatibility: "local_only",
+            },
+          },
+          {
+            account: {
+              id: "cx-restricted",
+              providerKind: "codex",
+              label: "Restricted",
+              authMode: "subscription_cli",
+              profileIsolation: "isolated_dir",
+              profileDir: "/tmp/cx-restricted",
+              vaultSecretRef: null,
+              endpointUrl: null,
+              enabled: true,
+              priority: 2,
+              defaultModel: null,
+              defaultEffort: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+            },
+            status: {
+              accountId: "cx-restricted",
+              authState: "ready",
+              accountEmail: null,
+              loginExpiresAt: null,
+              quotaSnapshot: {
+                windows: [],
+                worstRemainingPercent: null,
+                status: "restricted",
+                resetsAt: null,
+                limitingWindowId: null,
+                limitingRemainingPercent: null,
+                limitingResetsAt: null,
+                limitingUsedPercentAt: null,
+                earliestResetsAt: null,
+                authGeneration: 1,
+              },
+              cooldownUntil: null,
+              lastCheckedAt: now,
+              hostCompatibility: "local_only",
+            },
+          },
+        ],
+      },
+      client,
+    );
+    const picker = await openPicker(trigger);
+    const select = within(picker).getByLabelText("프로바이더 계정 선택");
+    const options = within(select)
+      .getAllByRole("option")
+      .map((el) => el.textContent);
+    expect(options).toContain("Paired (10%)");
+    expect(options).toContain("Stale");
+    expect(options).not.toContain("Stale (55%)");
+    expect(options).toContain("Restricted (사용 제한)");
+  });
+
+  it("prioritizes limited status over stale legacy worstRemainingPercent in account select", async () => {
+    const now = "2026-12-22T10:00:00.000Z";
+    const client = createMockClient();
+    const { trigger } = await setup(
+      {
+        initial: { provider: "codex", model: "gpt-6-nova", effort: null },
+        accounts: [
+          {
+            account: {
+              id: "cx-limited-stale-pct",
+              providerKind: "codex",
+              label: "LimitedLegacy",
+              authMode: "subscription_cli",
+              profileIsolation: "isolated_dir",
+              profileDir: "/tmp/cx-limited",
+              vaultSecretRef: null,
+              endpointUrl: null,
+              enabled: true,
+              priority: 0,
+              defaultModel: null,
+              defaultEffort: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+            },
+            status: {
+              accountId: "cx-limited-stale-pct",
+              authState: "ready",
+              accountEmail: null,
+              loginExpiresAt: null,
+              quotaSnapshot: {
+                windows: [],
+                worstRemainingPercent: 80,
+                status: "limited",
+                resetsAt: null,
+              },
+              cooldownUntil: null,
+              lastCheckedAt: now,
+              hostCompatibility: "local_only",
+            },
+          },
+          {
+            account: {
+              id: "cx-ok",
+              providerKind: "codex",
+              label: "Healthy",
+              authMode: "subscription_cli",
+              profileIsolation: "isolated_dir",
+              profileDir: "/tmp/cx-ok",
+              vaultSecretRef: null,
+              endpointUrl: null,
+              enabled: true,
+              priority: 1,
+              defaultModel: null,
+              defaultEffort: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+            },
+            status: {
+              accountId: "cx-ok",
+              authState: "ready",
+              accountEmail: null,
+              loginExpiresAt: null,
+              quotaSnapshot: {
+                windows: [],
+                worstRemainingPercent: 70,
+                status: "ok",
+                resetsAt: null,
+              },
+              cooldownUntil: null,
+              lastCheckedAt: now,
+              hostCompatibility: "local_only",
+            },
+          },
+        ],
+      },
+      client,
+    );
+    const picker = await openPicker(trigger);
+    const select = within(picker).getByLabelText("프로바이더 계정 선택");
+    const options = within(select)
+      .getAllByRole("option")
+      .map((el) => el.textContent);
+    expect(options).toContain("LimitedLegacy (한도 도달)");
+    expect(options).not.toContain("LimitedLegacy (80%)");
+    expect(options).toContain("Healthy (70%)");
+  });
 });

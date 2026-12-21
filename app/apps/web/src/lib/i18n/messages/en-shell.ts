@@ -75,6 +75,7 @@ export const enShell = {
   "subscriptions.stale": "Awaiting new reading",
   "subscriptions.failed": "Usage unavailable",
   "subscriptions.unknown": "Limit unavailable",
+  "subscriptions.limited": "Limit reached",
   "subscriptions.manualOnly": "Manual refresh required",
   "subscriptions.notSupported": "Limit check not supported",
   "subscriptions.refresh": "Refresh limits",

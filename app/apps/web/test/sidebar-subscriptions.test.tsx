@@ -1321,4 +1321,104 @@ describe("Sidebar subscription limits", () => {
       "GET /api/usage/limits",
     ]);
   });
+
+  it("displays paired limiting window percent and reset time from server summary and keeps unmeasured limited distinct from 0%", async () => {
+    const { client } = await fixture();
+    const futureWeeklyReset = new Date(Date.now() + 5 * 3_600_000).toISOString();
+    const measuredAt = new Date().toISOString();
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "codex",
+            accountId: "cx-a",
+            displayName: "Codex",
+            accountLabel: "Work",
+            source: "account",
+            state: "available",
+            remainingPercent: 10,
+            observedAt: measuredAt,
+            resetsAt: futureWeeklyReset,
+            windowId: "weekly",
+            validity: "fresh",
+            limitingWindowId: "weekly",
+            limitingRemainingPercent: 10,
+            limitingResetsAt: futureWeeklyReset,
+            limitingUsedPercentAt: measuredAt,
+            earliestResetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+            authGeneration: 2,
+          },
+          {
+            provider: "claude",
+            accountId: "cl-b",
+            displayName: "Claude",
+            accountLabel: "Restricted",
+            source: "account",
+            state: "restricted",
+            remainingPercent: null,
+            observedAt: measuredAt,
+            resetsAt: null,
+            windowId: null,
+            validity: "fresh",
+            limitingWindowId: null,
+            limitingRemainingPercent: null,
+            limitingResetsAt: null,
+            limitingUsedPercentAt: null,
+            earliestResetsAt: null,
+            authGeneration: 1,
+          },
+        ],
+      },
+      windows: [],
+      warnPercent: 85,
+      billing: { codex: "subscription", claude: "subscription" },
+    });
+
+    renderWithClient(<SubscriptionStrip />, client, { withRouter: true });
+    const codexBtn = await screen.findByRole("button", {
+      name: /Codex · Work · Weekly 10% left/,
+    });
+    expect(codexBtn).toBeTruthy();
+    fireEvent.click(codexBtn);
+    const codexDialog = within(await screen.findByRole("dialog", { name: "Codex" }));
+    expect(codexDialog.getByText(/Weekly · 10% left/)).toBeTruthy();
+    expect(codexDialog.getByText(/^Resets /)).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    const claudeBtn = await screen.findByRole("button", {
+      name: /Claude · Restricted · Limit reached/,
+    });
+    expect(claudeBtn.getAttribute("aria-label")).not.toContain("0%");
+  });
+
+  it("prioritizes unmeasured restricted window over healthy 80% window in AmbientStatusFooter fallback", async () => {
+    const { client } = await fixture();
+    const futureReset = new Date(Date.now() + 3_600_000).toISOString();
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({
+      windows: [
+        reading("5h", 20, {
+          provider: "codex",
+          accountId: "cx-1",
+          accountLabel: "Work",
+          status: "ok",
+          resetsAt: futureReset,
+        }),
+        reading("weekly", null, {
+          provider: "codex",
+          accountId: "cx-1",
+          accountLabel: "Work",
+          status: "restricted",
+          resetsAt: futureReset,
+        }),
+      ],
+      warnPercent: 85,
+      billing: { codex: "subscription" },
+    });
+
+    renderWithClient(<AmbientStatusFooter enableLiveQuota />, client, { withRouter: true });
+    const footer = await screen.findByTestId("statusbar-quota-codex");
+    expect(footer.textContent).toContain("weekly");
+    expect(footer.textContent).not.toContain("80%");
+  });
 });

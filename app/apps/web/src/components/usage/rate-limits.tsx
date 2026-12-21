@@ -9,9 +9,17 @@ import { PROVIDER_NAMES } from "./format";
 type Tone = "ok" | "warning" | "limited" | "stale";
 
 function toneOf(w: RateLimitWindow, warnPercent: number): Tone {
-  if (w.stale) return "stale";
-  if (w.status === "limited" || (w.usedPercent ?? 0) >= 100) return "limited";
-  if (w.status === "warning" || (w.usedPercent ?? 0) >= warnPercent) return "warning";
+  if (w.stale || w.status === "stale" || w.status === "expired") return "stale";
+  if (
+    w.status === "limited" ||
+    w.status === "restricted" ||
+    (w.usedPercent !== null && w.usedPercent >= 100)
+  ) {
+    return "limited";
+  }
+  if (w.status === "warning" || (w.usedPercent !== null && w.usedPercent >= warnPercent)) {
+    return "warning";
+  }
   return "ok";
 }
 
@@ -32,12 +40,17 @@ const STATUS_TEXT: Record<RateLimitWindow["status"], string> = {
   ok: "Within limit",
   warning: "Close to the limit",
   limited: "Limit reached",
+  restricted: "Restricted",
+  stale: "Stale reading",
+  expired: "Expired",
+  unknown: "Status unknown",
 };
 
 function headline(w: RateLimitWindow, tone: Tone): string {
-  if (tone === "stale") return "reset since";
+  if (tone === "stale") return w.status === "expired" ? "Expired" : "reset since";
   if (w.usedPercent === null) return STATUS_TEXT[w.status];
-  return tone === "limited" ? "Limit reached" : `${usedText(w.usedPercent)} used`;
+  if (tone === "limited") return w.status === "restricted" ? "Restricted" : "Limit reached";
+  return `${usedText(w.usedPercent)} used`;
 }
 
 function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: number }) {

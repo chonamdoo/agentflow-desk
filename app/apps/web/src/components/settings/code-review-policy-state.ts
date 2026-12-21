@@ -495,25 +495,31 @@ export function formatSubscriptionTier(usableAccountCount: number): {
 }
 
 function classifyWindowLimit(window: RateLimitWindow): ReviewLifecycleBadge | null {
-  if (window.status === "ok" || window.stale) return null;
+  if (
+    window.stale ||
+    (window.status !== "warning" && window.status !== "limited" && window.status !== "restricted")
+  ) {
+    return null;
+  }
   const id = window.windowId.toLowerCase();
   const isFiveHour = id.includes("5h") || id.includes("five") || id.includes("session");
   const isWeekly = id.includes("week") || id.includes("7d");
   if (!isFiveHour && !isWeekly) return null;
+  const exhausted = window.status === "limited" || window.status === "restricted";
   const resetNote = window.resetsAt ? `다음 조회 기준 ${window.resetsAt}` : "초기화 시각 미확인";
   const pct =
     window.usedPercent !== null ? `사용 ${Math.round(window.usedPercent)}%` : "한도 상태 보고됨";
   return {
     kind: isFiveHour ? "quota_5h" : "quota_weekly",
     label: isFiveHour
-      ? window.status === "limited"
+      ? exhausted
         ? "5시간 한도 소진"
         : "5시간 한도 임박"
-      : window.status === "limited"
+      : exhausted
         ? "주간 한도 소진"
         : "주간 한도 임박",
     detail: `${pct} · ${resetNote}`,
-    tone: window.status === "limited" ? "failed" : "needs",
+    tone: exhausted ? "failed" : "needs",
   };
 }
 

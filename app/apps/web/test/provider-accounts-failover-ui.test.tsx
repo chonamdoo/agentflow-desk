@@ -25,6 +25,7 @@ import type { Fetcher } from "@/lib/api/http";
 import { httpSessionConflictApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
 import {
+  accountQuotaSummary,
   classifyAccountRecovery,
   createHttpProviderAccountsApi,
   effectiveAccountDisplayName,
@@ -704,5 +705,194 @@ describe("Multi-account & session settings UI (#1989)", () => {
         profileDir: "/tmp/my profile",
       }),
     ).toBe("CLAUDE_CONFIG_DIR='/tmp/my profile' claude auth login");
+  });
+
+  it("displays paired limiting remaining percent, reset time, and measured time without client recalculation or legacy reset pairing", async () => {
+    const nowMs = Date.parse("2026-12-22T10:00:00.000Z");
+    const pairedAccount = makeAccount("cx-paired", "codex", 1, {
+      alias: "계정 A",
+      worstRemainingPercent: 10,
+      resetsAt: "2026-12-22T23:00:00.000Z",
+    });
+    pairedAccount.status.quotaSnapshot = {
+      ...pairedAccount.status.quotaSnapshot,
+      limitingWindowId: "weekly",
+      limitingRemainingPercent: 10,
+      limitingResetsAt: "2026-12-22T23:00:00.000Z",
+      limitingUsedPercentAt: "2026-12-22T09:42:00.000Z",
+      earliestResetsAt: "2026-12-22T16:00:00.000Z",
+      authGeneration: 2,
+      windows: [
+        {
+          provider: "codex",
+          accountId: "cx-paired",
+          windowId: "5h",
+          label: "5h",
+          status: "ok",
+          usedPercent: 20,
+          usedPercentAt: "2026-12-22T09:42:00.000Z",
+          resetsAt: "2026-12-22T18:00:00.000Z",
+          observedAt: "2026-12-22T09:42:00.000Z",
+          stale: false,
+        },
+        {
+          provider: "codex",
+          accountId: "cx-paired",
+          windowId: "weekly",
+          label: "weekly",
+          status: "warning",
+          usedPercent: 90,
+          usedPercentAt: "2026-12-22T09:42:00.000Z",
+          resetsAt: "2026-12-22T23:00:00.000Z",
+          observedAt: "2026-12-22T09:42:00.000Z",
+          stale: false,
+        },
+      ],
+    };
+
+    const pairedSummary = accountQuotaSummary(pairedAccount, nowMs);
+    expect(pairedSummary.remainingPercent).toBe(10);
+    expect(pairedSummary.limitingWindowId).toBe("weekly");
+    expect(pairedSummary.limitingResetsAt).toBe("2026-12-22T23:00:00.000Z");
+    expect(pairedSummary.earliestResetsAt).toBe("2026-12-22T16:00:00.000Z");
+    expect(pairedSummary.hasPairedLimitingSummary).toBe(true);
+
+    const restrictedUnmeasured = makeAccount("cx-restricted", "codex", 2, {
+      alias: "계정 B",
+      worstRemainingPercent: null,
+      resetsAt: null,
+    });
+    restrictedUnmeasured.status.quotaSnapshot = {
+      ...restrictedUnmeasured.status.quotaSnapshot,
+      status: "restricted",
+      limitingWindowId: null,
+      limitingRemainingPercent: null,
+      limitingResetsAt: null,
+      limitingUsedPercentAt: null,
+      earliestResetsAt: null,
+      authGeneration: 1,
+    };
+    const restrictedSummary = accountQuotaSummary(restrictedUnmeasured, nowMs);
+    expect(restrictedSummary.remainingPercent).toBeNull();
+    expect(restrictedSummary.isLimited).toBe(true);
+    expect(restrictedSummary.isRestricted).toBe(true);
+
+    const staleAccount = makeAccount("cx-stale", "codex", 3, {
+      alias: "계정 C",
+      worstRemainingPercent: 45,
+      resetsAt: "2026-12-22T23:00:00.000Z",
+    });
+    staleAccount.status.quotaSnapshot = {
+      ...staleAccount.status.quotaSnapshot,
+      status: "stale",
+      limitingWindowId: null,
+      limitingRemainingPercent: null,
+      limitingResetsAt: null,
+      limitingUsedPercentAt: "2026-12-22T06:10:00.000Z",
+      earliestResetsAt: null,
+      authGeneration: 1,
+    };
+    const staleSummary = accountQuotaSummary(staleAccount, nowMs);
+    expect(staleSummary.isStaleOrExpired).toBe(true);
+    expect(staleSummary.remainingPercent).toBeNull();
+    expect(staleSummary.limitingUsedPercentAt).toBe("2026-12-22T06:10:00.000Z");
+
+    const legacyAccount = makeAccount("cx-legacy", "codex", 4, {
+      alias: "계정 D",
+      worstRemainingPercent: 42,
+      resetsAt: "2026-12-22T18:00:00.000Z",
+    });
+    const legacySummary = accountQuotaSummary(legacyAccount, nowMs);
+    expect(legacySummary.remainingPercent).toBe(42);
+    expect(legacySummary.hasPairedLimitingSummary).toBe(false);
+    expect(legacySummary.limitingResetsAt).toBeNull();
+    expect(legacySummary.limitingWindowId).toBeNull();
+
+    const atomicAccount = makeAccount("cx-atomic", "codex", 5, {
+      alias: "계정 E",
+      worstRemainingPercent: 10,
+      resetsAt: null,
+    });
+    atomicAccount.status.quotaSnapshot = {
+      ...atomicAccount.status.quotaSnapshot,
+      limitingWindowId: "weekly",
+      limitingRemainingPercent: 10,
+      limitingResetsAt: null,
+      limitingUsedPercentAt: null,
+      earliestResetsAt: null,
+      authGeneration: 2,
+    };
+    atomicAccount.status.usage = {
+      dataSource: "official_cli",
+      fetchedAt: "2026-12-22T09:00:00.000Z",
+      nextFetchAllowedAt: "2026-12-22T09:01:00.000Z",
+      resetsAt: "2026-12-22T18:00:00.000Z",
+      validity: "fresh",
+      unavailableReason: null,
+      limitingWindowId: "5h",
+      limitingRemainingPercent: 80,
+      limitingResetsAt: "2026-12-22T18:00:00.000Z",
+      limitingUsedPercentAt: "2026-12-22T09:00:00.000Z",
+      earliestResetsAt: "2026-12-22T18:00:00.000Z",
+      authGeneration: 1,
+    };
+    const atomicSummary = accountQuotaSummary(atomicAccount, nowMs);
+    expect(atomicSummary.limitingWindowId).toBe("weekly");
+    expect(atomicSummary.remainingPercent).toBe(10);
+    expect(atomicSummary.limitingResetsAt).toBeNull();
+    expect(atomicSummary.limitingUsedPercentAt).toBeNull();
+
+    const limitedWithStalePct = makeAccount("cx-limited-stale", "codex", 6, {
+      alias: "계정 F",
+      worstRemainingPercent: 80,
+      quotaStatus: "limited",
+    });
+    const limitedStaleSummary = accountQuotaSummary(limitedWithStalePct, nowMs);
+    expect(limitedStaleSummary.isLimited).toBe(true);
+    expect(limitedStaleSummary.remainingPercent).toBeNull();
+
+    const accounts = [pairedAccount, restrictedUnmeasured, staleAccount, legacyAccount];
+    const client = createMockClient();
+    client.providerAccounts.list = vi.fn().mockResolvedValue({
+      accounts,
+      hostKind: "local_mac",
+      isBOff: false,
+    });
+    const baseSnap = makeSnapshot();
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [makeProject("proj-1", "샘플 프로젝트", { codex: "cx-paired" })],
+      runner: {
+        ...baseSnap.runner,
+        providers: [makeProviderInfo("codex", "Codex")],
+      },
+      settings: defaultSettings(),
+    };
+    const queryClient = setupQueryClient(snap);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <ProviderSettings />
+          <Toaster />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const pairedRow = await screen.findByTestId("provider-account-row-cx-paired");
+    expect(pairedRow.textContent).toContain("남은 사용량 10%");
+    expect(pairedRow.textContent).toContain("주간 한도");
+    expect(pairedRow.textContent).toContain("초기화");
+    expect(pairedRow.textContent).toContain("측정");
+
+    const staleRow = screen.getByTestId("provider-account-row-cx-stale");
+    expect(staleRow.textContent).toContain("사용량 정보가 오래되었습니다");
+    expect(staleRow.textContent).toContain("마지막 측정");
+
+    const legacyRow = screen.getByTestId("provider-account-row-cx-legacy");
+    expect(legacyRow.textContent).toContain("남은 사용량 42%");
+    expect(legacyRow.textContent).not.toContain("초기화");
+
+    expect(screen.queryByTestId("account-failover-section")).toBeNull();
   });
 });

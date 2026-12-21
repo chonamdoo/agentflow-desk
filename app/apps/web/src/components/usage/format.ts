@@ -159,25 +159,48 @@ export function isFiveHourWindow(windowId: string) {
   return ["5h", "five_hour", "5-hour"].includes(windowId.trim().toLowerCase());
 }
 
+export function quotaWindowPeriod(windowId: string, lang: UiLanguage, fallback?: string): string {
+  const id = windowId.trim().toLowerCase();
+  if (lang === "ko") {
+    if (isFiveHourWindow(id)) return "5시간";
+    if (["weekly", "seven_day", "7d"].includes(id)) return "주간";
+    if (["weekly-opus", "seven_day_opus"].includes(id)) return "주간 (Opus)";
+    if (["weekly-sonnet", "seven_day_sonnet"].includes(id)) return "주간 (Sonnet)";
+    if (id === "daily" || id === "1d") return "일간";
+    if (id === "account") return "계정";
+    return fallback ?? windowId;
+  }
+  if (fallback !== undefined) return fallback;
+  if (isFiveHourWindow(id)) return "5h";
+  if (["weekly", "seven_day", "7d"].includes(id)) return "Weekly";
+  if (["weekly-opus", "seven_day_opus"].includes(id)) return "Weekly (Opus)";
+  if (["weekly-sonnet", "seven_day_sonnet"].includes(id)) return "Weekly (Sonnet)";
+  if (id === "daily" || id === "1d") return "Daily";
+  if (id === "account") return "Account";
+  return windowId;
+}
+
 export function quotaPeriod(window: RateLimitWindow, lang: UiLanguage) {
-  if (lang !== "ko") return window.label;
-  const id = window.windowId.trim().toLowerCase();
-  if (isFiveHourWindow(id)) return "5시간";
-  if (["weekly", "seven_day", "7d"].includes(id)) return "주간";
-  if (["weekly-opus", "seven_day_opus"].includes(id)) return "주간 (Opus)";
-  if (["weekly-sonnet", "seven_day_sonnet"].includes(id)) return "주간 (Sonnet)";
-  if (id === "daily" || id === "1d") return "일간";
-  if (id === "account") return "계정";
-  return window.label;
+  return quotaWindowPeriod(window.windowId, lang, window.label);
 }
 
 export function currentLimit(window: RateLimitWindow, now: number) {
-  return !window.stale && (window.resetsAt === null || Date.parse(window.resetsAt) > now);
+  return (
+    !window.stale &&
+    window.status !== "stale" &&
+    window.status !== "expired" &&
+    (window.resetsAt === null || Date.parse(window.resetsAt) > now)
+  );
 }
 
 export function remainingLimit(window?: RateLimitWindow) {
-  if (window?.status === "limited") return 0;
-  const used = window?.usedPercent;
+  if (!window || window.stale || window.status === "stale" || window.status === "expired") {
+    return null;
+  }
+  const used = window.usedPercent;
   if (used == null || !Number.isFinite(used)) return null;
+  if ((window.status === "limited" || window.status === "restricted") && used < 100) {
+    return null;
+  }
   return Math.max(0, Math.min(100, 100 - Math.round(used)));
 }

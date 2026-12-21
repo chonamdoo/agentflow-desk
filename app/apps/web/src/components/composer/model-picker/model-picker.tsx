@@ -479,12 +479,37 @@ export function ModelPicker({
                 )}
                 {providerAccounts.map((entry) => {
                   const displayName = effectiveAccountDisplayName(entry, providerAccounts);
-                  const pct = entry.status.quotaSnapshot.worstRemainingPercent;
-                  const limited = entry.status.quotaSnapshot.status === "limited";
+                  const snap = entry.status.quotaSnapshot;
+                  const hasPaired =
+                    snap.limitingWindowId !== undefined ||
+                    snap.limitingRemainingPercent !== undefined ||
+                    snap.limitingResetsAt !== undefined;
+                  const isStaleOrExpired =
+                    snap.status === "stale" ||
+                    snap.status === "expired" ||
+                    entry.status.usage?.validity === "stale" ||
+                    entry.status.usage?.validity === "expired";
+                  const rawPct = isStaleOrExpired
+                    ? null
+                    : hasPaired
+                      ? (snap.limitingRemainingPercent ?? null)
+                      : snap.worstRemainingPercent;
+                  const pct =
+                    typeof rawPct === "number" && Number.isFinite(rawPct)
+                      ? Math.max(0, Math.min(100, Math.round(rawPct)))
+                      : null;
+                  const restricted = !isStaleOrExpired && snap.status === "restricted";
+                  const limited = !isStaleOrExpired && (snap.status === "limited" || restricted);
                   return (
                     <option key={entry.account.id} value={entry.account.id}>
                       {displayName}
-                      {limited ? " (한도 도달)" : pct !== null ? ` (${pct}%)` : ""}
+                      {limited && pct !== 0
+                        ? restricted
+                          ? " (사용 제한)"
+                          : " (한도 도달)"
+                        : pct !== null
+                          ? ` (${pct}%)`
+                          : ""}
                     </option>
                   );
                 })}

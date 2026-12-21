@@ -17,6 +17,7 @@ import {
   isFiveHourWindow,
   PROVIDER_NAMES,
   quotaPeriod,
+  quotaWindowPeriod,
   remainingLimit,
 } from "@/components/usage/format";
 import {
@@ -78,19 +79,39 @@ function groupSubscriptions(
   return [...services.values()];
 }
 
+function entryHasPairedLimiting(entry: Account["entry"]): boolean {
+  return (
+    entry !== undefined &&
+    (entry.limitingWindowId !== undefined ||
+      entry.limitingRemainingPercent !== undefined ||
+      entry.limitingResetsAt !== undefined)
+  );
+}
+
 function summary(current: Account, warnPercent: number) {
   const known = current.windows.filter((w) => remainingLimit(w) !== null);
-  const primary = current.entry
-    ? known.find((w) => w.windowId === current.entry?.windowId)
+  const entry = current.entry;
+  const paired = entryHasPairedLimiting(entry);
+  const targetWindowId = entry ? (paired ? entry.limitingWindowId : entry.windowId) : null;
+  const primary = entry
+    ? known.find((w) => w.windowId === targetWindowId)
     : (known.find((w) => isFiveHourWindow(w.windowId)) ?? known[0]);
-  const left = current.entry
-    ? current.entry.state === "available"
-      ? current.entry.remainingPercent
+  const rawLeft = entry
+    ? entry.state === "available"
+      ? paired
+        ? (entry.limitingRemainingPercent ?? null)
+        : entry.remainingPercent
       : null
     : remainingLimit(primary);
+  const left = rawLeft === null ? null : Math.max(0, Math.min(100, Math.round(rawLeft)));
+  const resetsAt = entry
+    ? paired
+      ? (entry.limitingResetsAt ?? null)
+      : (primary?.resetsAt ?? null)
+    : (primary?.resetsAt ?? null);
   const warn =
     left === 0 || primary?.status === "warning" || (left !== null && 100 - left >= warnPercent);
-  return { primary, left, warn };
+  return { primary, left, warn, windowId: targetWindowId ?? primary?.windowId ?? null, resetsAt };
 }
 
 function QuotaRing({ left, warn }: { left: number | null; warn: boolean }) {
@@ -183,13 +204,16 @@ function ServiceButton({
     : overflow
       ? t("subscriptions.more")
       : (first.displayName ?? PROVIDER_NAMES[first.provider] ?? first.provider);
-  const { primary, left, warn } = summary(current, warnPercent);
+  const { primary, left, warn, windowId } = summary(current, warnPercent);
+  const periodLabel = primary
+    ? quotaPeriod(primary, lang)
+    : entryHasPairedLimiting(current.entry) && windowId
+      ? quotaWindowPeriod(windowId, lang)
+      : null;
   const detail =
     left === null
       ? t(accountStatusKey(current))
-      : [primary && quotaPeriod(primary, lang), t("subscriptions.remaining", { pct: left })]
-          .filter(Boolean)
-          .join(" ");
+      : [periodLabel, t("subscriptions.remaining", { pct: left })].filter(Boolean).join(" ");
   const label = bundle
     ? [
         title,
@@ -288,11 +312,40 @@ function ServiceButton({
                       <span className="ml-[var(--s2u)] text-fg3">{t("subscriptions.active")}</span>
                     )}
                     {!a.windows.length ? (
-                      <p className="text-fg3">
-                        {a.entry?.state === "available" && a.entry.remainingPercent !== null
-                          ? t("subscriptions.remaining", { pct: a.entry.remainingPercent })
-                          : t(accountStatusKey(a))}
-                      </p>
+                      (() => {
+                        const rowSummary = summary(a, warnPercent);
+                        const paired = entryHasPairedLimiting(a.entry);
+                        if (a.entry?.state === "available" && rowSummary.left !== null) {
+                          const periodLabel = rowSummary.windowId
+                            ? quotaWindowPeriod(rowSummary.windowId, lang)
+                            : null;
+                          return (
+                            <div className="space-y-[var(--s1u)] text-fg3">
+                              <p>
+                                {[
+                                  periodLabel,
+                                  t("subscriptions.remaining", { pct: rowSummary.left }),
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </p>
+                              {paired && rowSummary.resetsAt && (
+                                <div>
+                                  {t("subscriptions.reset", {
+                                    time: new Date(rowSummary.resetsAt).toLocaleString(lang, {
+                                      month: "numeric",
+                                      day: "numeric",
+                                      hour: "2-digit",
+                                      minute: "2-digit",
+                                    }),
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+                        return <p className="text-fg3">{t(accountStatusKey(a))}</p>;
+                      })()
                     ) : (
                       <div
                         style={{
@@ -309,7 +362,9 @@ function ServiceButton({
                                 <span>{period}</span>
                                 <b>
                                   {pct === null
-                                    ? t("subscriptions.unknown")
+                                    ? w.status === "limited" || w.status === "restricted"
+                                      ? t("subscriptions.limited")
+                                      : t("subscriptions.unknown")
                                     : t("subscriptions.remaining", { pct })}
                                 </b>
                               </div>

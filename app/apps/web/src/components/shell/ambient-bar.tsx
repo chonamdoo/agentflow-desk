@@ -434,18 +434,28 @@ function summarizeProviderQuotas(
   const windows = data?.windows ?? [];
   if (data?.summary) {
     return data.summary.entries.flatMap((entry): QuotaSummary[] => {
+      const hasPaired =
+        entry.limitingWindowId !== undefined ||
+        entry.limitingRemainingPercent !== undefined ||
+        entry.limitingResetsAt !== undefined;
+      const effectiveRemaining = hasPaired
+        ? (entry.limitingRemainingPercent ?? null)
+        : entry.remainingPercent;
+      const effectiveWindowId = hasPaired ? (entry.limitingWindowId ?? null) : entry.windowId;
+      const effectiveResetsAt = hasPaired ? (entry.limitingResetsAt ?? null) : entry.resetsAt;
       if (
         entry.state !== "available" ||
-        entry.remainingPercent === null ||
+        effectiveRemaining === null ||
         (entry.validity !== undefined && entry.validity !== null && entry.validity !== "fresh") ||
-        (entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now))
+        (effectiveResetsAt !== null && !(Date.parse(effectiveResetsAt) > now))
       )
         return [];
+      const roundedRemaining = Math.max(0, Math.min(100, Math.round(effectiveRemaining)));
       const w = windows.find(
         (w) =>
           w.provider === entry.provider &&
           w.accountId === entry.accountId &&
-          w.windowId === entry.windowId,
+          w.windowId === effectiveWindowId,
       );
       return [
         {
@@ -453,16 +463,22 @@ function summarizeProviderQuotas(
           accountId: entry.accountId,
           provider: entry.provider,
           label: entry.accountLabel ?? entry.displayName,
-          remainingPercent: entry.remainingPercent,
-          usedPercent: 100 - entry.remainingPercent,
+          remainingPercent: roundedRemaining,
+          usedPercent: 100 - roundedRemaining,
           status: w?.status ?? "ok",
-          windowLabel: w ? quotaPeriod(w, lang) : (entry.windowId ?? ""),
-          resetsAt: entry.resetsAt,
+          windowLabel: w ? quotaPeriod(w, lang) : (effectiveWindowId ?? ""),
+          resetsAt: effectiveResetsAt,
         },
       ];
     });
   }
   const byAccount = new Map<string, RateLimitWindow>();
+  const rankWindow = (w: RateLimitWindow): number => {
+    const rem = remainingLimit(w);
+    if (rem !== null) return rem;
+    if (w.status === "limited" || w.status === "restricted") return -1;
+    return Infinity;
+  };
   for (const w of windows) {
     if (!currentLimit(w, now)) continue;
     const key = w.accountId ?? `default:${w.provider}`;
@@ -471,7 +487,7 @@ function summarizeProviderQuotas(
       byAccount.set(key, w);
       continue;
     }
-    if ((remainingLimit(w) ?? Infinity) < (remainingLimit(prev) ?? Infinity)) {
+    if (rankWindow(w) < rankWindow(prev)) {
       byAccount.set(key, w);
     }
   }
@@ -788,7 +804,10 @@ export function AmbientStatusFooter({
             return quotas.map((quota) => {
               const firstForProvider = !seenProviders.has(quota.provider);
               seenProviders.add(quota.provider);
-              const isOut = quota.status === "limited" || quota.remainingPercent === 0;
+              const isOut =
+                quota.status === "limited" ||
+                quota.status === "restricted" ||
+                quota.remainingPercent === 0;
               const isWarn =
                 !isOut &&
                 (quota.status === "warning" ||
