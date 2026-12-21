@@ -3,7 +3,6 @@ import Foundation
 public enum ApprovalResolution: String, Codable, Sendable, Equatable, Hashable {
     case approve
     case deny
-    case narrowScope = "narrow_scope"
 }
 
 public enum MobileCapabilityAction: String, CaseIterable, Sendable, Equatable, Hashable {
@@ -186,7 +185,6 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let policyEpoch: Int
     public let createdAt: Date
     public let expiresAt: Date
-    public let narrowerOptionLabel: String?
     /// Nil for a Desk inbox request and for cards the server recorded no summary for.
     public let summary: ApprovalSummary?
     /// Structured external send details authored by the server when confirming an outbound message.
@@ -211,7 +209,6 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         policyEpoch: Int,
         createdAt: Date,
         expiresAt: Date,
-        narrowerOptionLabel: String? = nil,
         summary: ApprovalSummary? = nil,
         sendPreview: OutboundSendPreview? = nil,
         sessionTool: SessionToolBinding? = nil
@@ -235,7 +232,6 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.policyEpoch = policyEpoch
         self.createdAt = createdAt
         self.expiresAt = expiresAt
-        self.narrowerOptionLabel = narrowerOptionLabel
         self.summary = summary
         self.sendPreview = sendPreview
     }
@@ -262,9 +258,6 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         if source == .sessionTool {
             guard let sessionTool, sessionTool.host.scope == .standard else { return [] }
             return sessionTool.mayApprove ? [.deny, .approve] : [.deny]
-        }
-        if narrowerOptionLabel != nil {
-            return [.deny, .narrowScope, .approve]
         }
         return [.deny, .approve]
     }

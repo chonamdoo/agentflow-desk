@@ -25,8 +25,7 @@ final class MviReducersTests: XCTestCase {
             tainted: false,
             policyEpoch: 2,
             createdAt: baseDate,
-            expiresAt: baseDate.addingTimeInterval(600),
-            narrowerOptionLabel: "Send once"
+            expiresAt: baseDate.addingTimeInterval(600)
         )
         let highRisk = ApprovalRequest(
             id: "apr-high",

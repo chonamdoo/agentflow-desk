@@ -1562,8 +1562,6 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             switch decision {
             case .approve:
                 mappedDecision = "allow_once"
-            case .narrowScope:
-                mappedDecision = "allow_once"
             case .deny:
                 mappedDecision = "deny"
             }
