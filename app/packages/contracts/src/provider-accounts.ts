@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { ProviderId, ReasoningEffort, Timestamp } from "./common";
-import { RateLimitWindow } from "./usage";
+import {
+  OptionalLimitingWindowSummaryShape,
+  RateLimitWindow,
+  validateOptionalLimitingSummaryFields,
+} from "./usage";
 
 export const ProviderAccountId = z
   .string()
@@ -92,15 +96,20 @@ export const AccountUsageUnavailableReason = z.enum([
 ]);
 export type AccountUsageUnavailableReason = z.infer<typeof AccountUsageUnavailableReason>;
 
-export const AccountUsageMeta = z.object({
-  dataSource: AccountUsageDataSource,
-  fetchedAt: Timestamp.nullable().optional(),
-  nextFetchAllowedAt: Timestamp.nullable().optional(),
-  resetsAt: Timestamp.nullable().optional(),
-  validity: AccountUsageValidity,
-  unavailableReason: AccountUsageUnavailableReason.nullable().optional(),
-  minIntervalSeconds: z.int().nonnegative().optional(),
-});
+export const AccountUsageMeta = z
+  .object({
+    dataSource: AccountUsageDataSource,
+    fetchedAt: Timestamp.nullable().optional(),
+    nextFetchAllowedAt: Timestamp.nullable().optional(),
+    resetsAt: Timestamp.nullable().optional(),
+    validity: AccountUsageValidity,
+    unavailableReason: AccountUsageUnavailableReason.nullable().optional(),
+    minIntervalSeconds: z.int().nonnegative().optional(),
+    ...OptionalLimitingWindowSummaryShape,
+  })
+  .superRefine((value, ctx) => {
+    validateOptionalLimitingSummaryFields(value, ctx);
+  });
 export type AccountUsageMeta = z.infer<typeof AccountUsageMeta>;
 
 export const ProviderAccount = z.object({
@@ -125,12 +134,28 @@ export const ProviderAccount = z.object({
 });
 export type ProviderAccount = z.infer<typeof ProviderAccount>;
 
-export const AccountQuotaSnapshot = z.object({
-  windows: z.array(RateLimitWindow),
-  worstRemainingPercent: z.number().min(0).max(100).nullable(),
-  status: z.enum(["ok", "warning", "limited", "unknown", "manual_only"]).catch("unknown"),
-  resetsAt: Timestamp.nullable(),
-});
+export const AccountQuotaSnapshot = z
+  .object({
+    windows: z.array(RateLimitWindow),
+    worstRemainingPercent: z.number().min(0).max(100).nullable(),
+    status: z
+      .enum([
+        "ok",
+        "warning",
+        "limited",
+        "restricted",
+        "stale",
+        "expired",
+        "unknown",
+        "manual_only",
+      ])
+      .catch("unknown"),
+    resetsAt: Timestamp.nullable(),
+    ...OptionalLimitingWindowSummaryShape,
+  })
+  .superRefine((value, ctx) => {
+    validateOptionalLimitingSummaryFields(value, ctx);
+  });
 export type AccountQuotaSnapshot = z.infer<typeof AccountQuotaSnapshot>;
 
 export const ProviderAccountStatus = z.object({

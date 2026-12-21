@@ -31,6 +31,7 @@ import { MaterialRef } from "./project-materials";
 import { AfScope, BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
 import { ProviderAccountId } from "./provider-accounts";
 import { ExcludeMemoryIds, QuoteRefs } from "./recall";
+import { NewTaskHeadroomSelection } from "./usage";
 import { ConflictDecision, StartedBy, StartWorkResult, WorkKey } from "./work";
 import { SetupStep } from "./workbench";
 import { ClientSubscribe, ClientToServerMessage, ServerToClientMessage } from "./ws";
@@ -327,6 +328,7 @@ export const StartSessionRequest = z.object({
   materialRef: MaterialRef.optional(),
   quoteRefs: QuoteRefs.optional(),
   excludeMemoryIds: ExcludeMemoryIds.optional(),
+  headroomSelection: NewTaskHeadroomSelection.optional(),
 });
 export type StartSessionRequest = z.infer<typeof StartSessionRequest>;
 export type StartSessionRequestInit = z.input<typeof StartSessionRequest>;
