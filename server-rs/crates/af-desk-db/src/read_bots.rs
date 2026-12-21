@@ -1516,7 +1516,6 @@ pub struct WorkflowDelegationProgress {
     pub verification_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    pub updated_at: i64,
 }
 
 fn sanitize_delegation_reason(raw: Option<&str>) -> Option<String> {
@@ -1564,7 +1563,8 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
         return Ok(());
     }
 
-    let mut active_by_run = std::collections::HashMap::<String, WorkflowDelegationProgress>::new();
+    let mut active_by_run =
+        std::collections::HashMap::<String, (i64, WorkflowDelegationProgress)>::new();
     let mut active_stmt = conn.prepare(&format!(
         "SELECT l.workflow_run_id, l.step_index, l.generation, d.status, d.af_run_id, d.receipt_json, l.updated_at \
          FROM workflow_af_delegations AS l \
@@ -1608,18 +1608,25 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
                     .or_else(|| v.get("errorCode").and_then(Value::as_str)),
             )
         });
-        active_by_run.insert(
-            wf_run_id,
-            WorkflowDelegationProgress {
-                step_index,
-                generation,
-                delegation_status: status,
-                af_run_id: af_run_id.filter(|s| !s.trim().is_empty()),
-                verification_pending,
-                reason,
-                updated_at,
-            },
-        );
+        let replace = active_by_run
+            .get(&wf_run_id)
+            .is_none_or(|(existing_updated_at, _)| updated_at >= *existing_updated_at);
+        if replace {
+            active_by_run.insert(
+                wf_run_id,
+                (
+                    updated_at,
+                    WorkflowDelegationProgress {
+                        step_index,
+                        generation,
+                        delegation_status: status,
+                        af_run_id: af_run_id.filter(|s| !s.trim().is_empty()),
+                        verification_pending,
+                        reason,
+                    },
+                ),
+            );
+        }
     }
 
     let mut verified_by_run = std::collections::HashMap::<String, Vec<i64>>::new();
@@ -1668,7 +1675,7 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
         if !linked_runs.contains(&wf_run_id) {
             continue;
         }
-        if let Some(progress) = active_by_run.remove(&wf_run_id)
+        if let Some((_, progress)) = active_by_run.remove(&wf_run_id)
             && let Ok(val) = serde_json::to_value(progress)
         {
             run_obj.insert("delegation".to_string(), val);

@@ -7101,6 +7101,17 @@ mod handoff_guard_tests {
         assert_eq!(runs[0]["delegation"]["verificationPending"], true);
         assert_eq!(runs[0]["delegation"]["afRunId"], "af-pr-1");
         assert!(runs[0]["delegation"].get("reason").is_none());
+        assert!(runs[0]["delegation"].get("updatedAt").is_none());
+        let obj = runs[0]["delegation"].as_object().expect("delegation obj");
+        assert!(obj.keys().all(|k| matches!(
+            k.as_str(),
+            "stepIndex"
+                | "generation"
+                | "delegationStatus"
+                | "afRunId"
+                | "verificationPending"
+                | "reason"
+        )));
         let _ = fs::remove_dir_all(&root);
     }
 
