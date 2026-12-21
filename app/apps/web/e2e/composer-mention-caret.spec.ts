@@ -327,7 +327,9 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
         await expect(
           page.getByRole("menuitem", { name: /^(파일 첨부|Attach files)$/ }),
         ).toBeVisible();
-        await page.getByRole("menuitem", { name: /^(더보기|More)$/ }).click();
+        await page
+          .getByRole("menuitemcheckbox", { name: /^(더보기|More)$/, checked: false })
+          .click();
         await expect(tools).toHaveAttribute("data-expanded", "true");
         await expectNoShortcutButtons(page);
         if (viewport.width === 390) {
@@ -337,7 +339,9 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
           });
         }
         await inputTools.click();
-        await page.getByRole("menuitem", { name: /^(더보기|More)$/ }).click();
+        await page
+          .getByRole("menuitemcheckbox", { name: /^(더보기|More)$/, checked: true })
+          .click();
         await expect(tools).toHaveAttribute("data-expanded", "false");
       }
 

@@ -1174,7 +1174,9 @@ for (const theme of ["dark", "light"] as const) {
           await expect(tools.locator(".message-more")).toHaveCount(0);
           if (!(await permissions.isVisible()) && (await inputTools.isVisible())) {
             await inputTools.tap();
-            await page.getByRole("menuitem", { name: /^(더보기|More)$/ }).tap();
+            await page
+              .getByRole("menuitemcheckbox", { name: /^(더보기|More)$/, checked: false })
+              .tap();
           }
           await touchBox(permissions);
           await touchBox(submit);

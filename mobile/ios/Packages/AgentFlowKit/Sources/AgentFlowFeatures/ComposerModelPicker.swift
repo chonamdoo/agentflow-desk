@@ -20,6 +20,24 @@ enum ComposerModelFormatters {
             .first { !$0.isEmpty } ?? "기본 모델"
     }
 
+    static func shortChipTitle(_ title: String, provider: String?) -> String {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let token = provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty,
+              let range = trimmedTitle.range(of: token, options: [.anchored, .caseInsensitive]) else {
+            return title
+        }
+        let remainder = trimmedTitle[range.upperBound...]
+        guard let first = remainder.first, first.isWhitespace else {
+            return title
+        }
+        let suffix = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !suffix.isEmpty, suffix.rangeOfCharacter(from: .alphanumerics) != nil else {
+            return title
+        }
+        return suffix
+    }
+
     static func defaultOptionSubtitle(currentModel: String?) -> String {
         guard let trimmed = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
@@ -194,21 +212,26 @@ enum ComposerModelFormatters {
 struct ComposerModelChipLabel: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
+    var provider: String? = nil
     let isDisabled: Bool
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shortTitle = ComposerModelFormatters.shortChipTitle(title, provider: provider)
         HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-            Image(systemName: "cpu")
-                .font(.system(size: AgentFlowComponentSize.iconSm))
-                .foregroundStyle(palette.fg2)
-                .accessibilityHidden(true)
-                .fixedSize()
-            Text(title)
-                .font(AgentFlowFont.ui.weight(.semibold))
-                .foregroundStyle(palette.fg)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            ViewThatFits(in: .horizontal) {
+                Text(title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(shortTitle)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .truncationMode(.tail)
+            }
             Image(systemName: "chevron.down")
                 .font(.system(size: AgentFlowLegacyTypeSize.v9, weight: .semibold))
                 .foregroundStyle(palette.fg3)
@@ -238,6 +261,7 @@ struct ComposerModelChipLabel: View {
 
 struct ComposerModelControlLabel: View {
     let title: String
+    var provider: String? = nil
     let compact: Bool
     let isDisabled: Bool
     @Environment(\.colorScheme) private var colorScheme
@@ -263,7 +287,7 @@ struct ComposerModelControlLabel: View {
                     }
                 )
         } else {
-            ComposerModelChipLabel(title: title, isDisabled: isDisabled)
+            ComposerModelChipLabel(title: title, provider: provider, isDisabled: isDisabled)
                 .contentShape(Rectangle())
         }
     }
@@ -284,12 +308,20 @@ struct ComposerModelPicker: View {
 
     var body: some View {
         let chipTitle = ComposerModelFormatters.chipTitle(selection: selection, current: currentModel)
+        let chipProvider = [selection?.provider, currentProvider]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
         Button {
             models = nil
             error = nil
             presented = true
         } label: {
-            ComposerModelControlLabel(title: chipTitle, compact: compact, isDisabled: !isEnabled)
+            ComposerModelControlLabel(
+                title: chipTitle,
+                provider: chipProvider,
+                compact: compact,
+                isDisabled: !isEnabled
+            )
         }
         .buttonStyle(TactilePillButtonStyle())
         .accessibilityLabel("대화 모델")

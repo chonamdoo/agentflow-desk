@@ -300,7 +300,7 @@ async function permissionToggle(page: Page) {
     .toBe(true);
   if (!(await trigger.isVisible()) && (await inputTools.isVisible())) {
     await inputTools.click();
-    await page.getByRole("menuitem", { name: /^(More|더보기)$/ }).click();
+    await page.getByRole("menuitemcheckbox", { name: /^(More|더보기)$/, checked: false }).click();
     await expect(trigger).toBeVisible();
   }
   const supervised = /^(Supervised|승인 후 실행)(?:\s|$)/;
