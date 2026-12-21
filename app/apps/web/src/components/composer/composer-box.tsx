@@ -135,10 +135,14 @@ export function ComposerBox({
   const { lang, t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const focusToken = useComposerStore((s) => s.focusToken);
+  const pendingFocus = useComposerStore((s) =>
+    s.pendingFocus?.draftKey === draftKey ? s.pendingFocus : null,
+  );
   const storageWarning = useComposerStore((s) => s.storageWarning);
   const locked = useConnectionStore(draftsLocked);
   const epoch = useComposerDraftAuthEpoch();
-  const { setText, addAttachments, removeAttachment } = useComposerStore.getState();
+  const { setText, addAttachments, removeAttachment, clearPendingFocus } =
+    useComposerStore.getState();
   const dictationLanguage = useSnapshotData((s) => s.settings.voice.dictation.language, null);
   const dictation = useDictation({
     baseText: draft.text,
@@ -264,14 +268,22 @@ export function ComposerBox({
   useEffect(() => {
     const changed = lastFocusToken.current !== focusToken;
     lastFocusToken.current = focusToken;
-    if (focusToken > 0 && changed) {
-      const field = ref.current;
-      if (!isSafelyFocusable(field) || hasOpenModalDialog()) return;
-      field.focus();
-      const end = field.value.length;
-      field.setSelectionRange(end, end);
+    let shouldFocus = focusToken > 0 && changed;
+    if (pendingFocus) {
+      const valid =
+        !locked &&
+        pendingFocus.epoch === epoch &&
+        pendingFocus.epoch === getComposerDraftAuthEpoch();
+      clearPendingFocus(pendingFocus.token);
+      if (valid) shouldFocus = true;
     }
-  }, [focusToken, ref]);
+    if (!shouldFocus) return;
+    const field = ref.current;
+    if (!isSafelyFocusable(field) || hasOpenModalDialog()) return;
+    field.focus();
+    const end = field.value.length;
+    field.setSelectionRange(end, end);
+  }, [clearPendingFocus, epoch, focusToken, locked, pendingFocus, ref]);
 
   const attach = async (files: File[]) => {
     const connection = useConnectionStore.getState();

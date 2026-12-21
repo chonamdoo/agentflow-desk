@@ -6,13 +6,22 @@ import type {
   SessionSnapshot,
   Snapshot,
 } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { createAppRouter } from "@/router";
 import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
+import { SessionPage } from "@/routes/session";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
 function makeTestProject(baseSnap: Snapshot, id: string, name: string): Project {
@@ -66,7 +75,17 @@ function makeTestSessionSnapshot(
 }
 
 afterEach(() => {
-  useComposerStore.setState({ drafts: {} });
+  useComposerStore.setState({ drafts: {}, pendingFocus: null, focusToken: 0 });
+  useTranscriptsStore.setState({ byId: {} });
+  useConnectionStore.setState({
+    auth: "unknown",
+    draftScope: null,
+    checkingDrafts: false,
+    hostInstanceId: null,
+    accountScope: null,
+    disconnected: false,
+  });
+  window.sessionStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -374,5 +393,351 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
     const missingDetail = await screen.findByTestId("approval-review-missing-detail");
     expect(missingDetail.textContent).toContain("req-synth-999");
     expect(document.getElementById("inbox-item-ib-synth-999")?.dataset.focused).toBe("true");
+  });
+
+  it("focuses the matching session composer once after navigating from InboxPage approval revision handoff and does not steal focus on later navigation", async () => {
+    if (!Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = () => {};
+    }
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const base = createMockClient();
+    const respondSpy = vi.spyOn(base, "respond");
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-rev-nav", "RevNavRepo");
+    const session: Session = makeSession({
+      id: "sess-rev-nav",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Rev Nav Agent",
+      purpose: "Rev Nav Agent",
+      workKey: "task:rev-nav-1",
+      status: "waiting",
+    });
+    const item = makeApprovalInboxItem({
+      id: "ib-rev-nav-1",
+      projectId: project.id,
+      sessionId: session.id,
+      requestId: "req-rev-nav-1",
+      itemId: "item-rev-nav-1",
+    });
+    const transcriptItem = makeApprovalTranscriptItem({
+      id: "item-rev-nav-1",
+      requestId: "req-rev-nav-1",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [session],
+      inbox: [item],
+    };
+    const client = {
+      ...base,
+      respond: respondSpy,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+      getSessionSnapshot: async () => makeTestSessionSnapshot(session, transcriptItem),
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createAppRouter(createMemoryHistory({ initialEntries: ["/inbox"] }));
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const detail = await screen.findByTestId("approval-review-detail");
+    fireEvent.change(within(detail).getByTestId("approval-revision-input"), {
+      target: { value: "문서만 반영하고 코드는 유지해 주세요" },
+    });
+    fireEvent.click(within(detail).getByTestId("approval-revision-fill-btn"));
+
+    const composer = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/sessions/${session.id}`);
+      expect(document.activeElement).toBe(composer);
+    });
+    expect(composer.value).toContain("[수정 요청 · req-rev-nav-1]");
+    expect(composer.value).toContain("문서만 반영하고 코드는 유지해 주세요");
+    expect(composer.selectionStart).toBe(composer.value.length);
+    expect(composer.selectionEnd).toBe(composer.value.length);
+    expect(useComposerStore.getState().pendingFocus).toBeNull();
+    expect(respondSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await router.navigate({ to: "/inbox" });
+    });
+    await screen.findByTestId("approval-review-detail");
+
+    await act(async () => {
+      await router.navigate({
+        to: "/sessions/$sessionId",
+        params: { sessionId: session.id },
+      });
+    });
+    const revisitedComposer = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
+    expect(document.activeElement).not.toBe(revisitedComposer);
+  });
+
+  it("focuses an already-mounted session composer when filling a revision draft from an inline ApprovalCard", async () => {
+    if (!Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = () => {};
+    }
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(800);
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-inline", "InlineRepo");
+    const session: Session = makeSession({
+      id: "sess-inline",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Inline Agent",
+      purpose: "Inline Agent",
+      workKey: "task:inline-1",
+      status: "waiting",
+    });
+    const transcriptItem = makeApprovalTranscriptItem({
+      id: "item-inline-1",
+      requestId: "req-inline-1",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [session],
+      inbox: [],
+    };
+    const client = {
+      ...base,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+      getSessionSnapshot: async () => makeTestSessionSnapshot(session, transcriptItem),
+    };
+
+    renderWithClient(<SessionPage sessionId={session.id} />, client, { withRouter: true });
+
+    const card = await screen.findByTestId("approval-card-req-inline-1");
+    const composer = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
+    fireEvent.change(within(card).getByTestId("approval-revision-input"), {
+      target: { value: "인라인 수정 요청" },
+    });
+    fireEvent.click(within(card).getByTestId("approval-revision-fill-btn"));
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(composer);
+    });
+    expect(composer.value).toContain("[수정 요청 · req-inline-1] 인라인 수정 요청");
+    expect(composer.selectionStart).toBe(composer.value.length);
+    expect(composer.selectionEnd).toBe(composer.value.length);
+    expect(useComposerStore.getState().pendingFocus).toBeNull();
+  });
+
+  it("never steals focus on another session, expires pending focus on other routes, and clears stale state across profile scope changes", async () => {
+    if (!Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = () => {};
+    }
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-scope", "ScopeRepo");
+    const targetSession: Session = makeSession({
+      id: "sess-target",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Target Agent",
+      purpose: "Target Agent",
+      workKey: "task:target",
+      status: "waiting",
+    });
+    const otherSession: Session = makeSession({
+      id: "sess-other",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Other Agent",
+      purpose: "Other Agent",
+      workKey: "task:other",
+      status: "waiting",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [targetSession, otherSession],
+      inbox: [],
+    };
+    const client = {
+      ...base,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+      getSessionSnapshot: async (sid: string) =>
+        makeTestSessionSnapshot(
+          sid === targetSession.id ? targetSession : otherSession,
+          makeApprovalTranscriptItem({ id: `item-${sid}`, requestId: `req-${sid}` }),
+        ),
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createAppRouter(createMemoryHistory({ initialEntries: ["/inbox"] }));
+
+    const { unmount } = render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByTestId("inbox-filter-bar");
+
+    act(() => {
+      useComposerStore.getState().requestPendingFocus(targetSession.id, "approval_revision");
+    });
+    expect(useComposerStore.getState().pendingFocus?.draftKey).toBe(targetSession.id);
+
+    await act(async () => {
+      await router.navigate({
+        to: "/sessions/$sessionId",
+        params: { sessionId: otherSession.id },
+      });
+    });
+    const otherComposer = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
+    expect(useComposerStore.getState().pendingFocus).toBeNull();
+    expect(document.activeElement).not.toBe(otherComposer);
+
+    await act(async () => {
+      await router.navigate({
+        to: "/sessions/$sessionId",
+        params: { sessionId: targetSession.id },
+      });
+    });
+    const targetComposer = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
+    expect(document.activeElement).not.toBe(targetComposer);
+
+    unmount();
+
+    act(() => {
+      useConnectionStore.setState({
+        auth: "ok",
+        draftScope: {
+          origin: "http://localhost:3000",
+          hostEnvironmentId: "host-a",
+          accountScope: "acct-a",
+          deviceId: "dev-1",
+        },
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        checkingDrafts: false,
+      });
+      useComposerStore.getState().requestPendingFocus(targetSession.id, "approval_revision");
+    });
+    expect(useComposerStore.getState().pendingFocus?.draftKey).toBe(targetSession.id);
+
+    act(() => {
+      useConnectionStore.setState({
+        auth: "ok",
+        draftScope: {
+          origin: "http://localhost:3000",
+          hostEnvironmentId: "host-a",
+          accountScope: "acct-b",
+          deviceId: "dev-1",
+        },
+        hostInstanceId: "host-a",
+        accountScope: "acct-b",
+      });
+    });
+    expect(useComposerStore.getState().pendingFocus).toBeNull();
+
+    act(() => {
+      useComposerStore.getState().requestPendingFocus(targetSession.id, "approval_revision");
+    });
+    expect(useComposerStore.getState().pendingFocus?.draftKey).toBe(targetSession.id);
+
+    act(() => {
+      clearScopedComposerDraftStorage();
+    });
+    expect(useComposerStore.getState().pendingFocus).toBeNull();
+  });
+
+  it("expires non-null pending focus when superseded by global focus() before navigating to the target session", async () => {
+    if (!Element.prototype.scrollTo) {
+      Element.prototype.scrollTo = () => {};
+    }
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-global-focus", "GlobalFocusRepo");
+    const targetSession: Session = makeSession({
+      id: "sess-global-focus",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Global Focus Agent",
+      purpose: "Global Focus Agent",
+      workKey: "task:global-focus",
+      status: "waiting",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [targetSession],
+      inbox: [],
+    };
+    const client = {
+      ...base,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+      getSessionSnapshot: async () =>
+        makeTestSessionSnapshot(
+          targetSession,
+          makeApprovalTranscriptItem({
+            id: `item-${targetSession.id}`,
+            requestId: `req-${targetSession.id}`,
+          }),
+        ),
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createAppRouter(createMemoryHistory({ initialEntries: ["/inbox"] }));
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByTestId("inbox-filter-bar");
+
+    act(() => {
+      useComposerStore.getState().requestPendingFocus(targetSession.id, "approval_revision");
+    });
+    expect(useComposerStore.getState().pendingFocus).not.toBeNull();
+    expect(useComposerStore.getState().pendingFocus?.draftKey).toBe(targetSession.id);
+
+    act(() => {
+      useComposerStore.getState().focus();
+    });
+    expect(useComposerStore.getState().pendingFocus).toBeNull();
+    expect(useComposerStore.getState().focusToken).toBe(1);
+
+    await act(async () => {
+      await router.navigate({
+        to: "/sessions/$sessionId",
+        params: { sessionId: targetSession.id },
+      });
+    });
+    const targetAfterGlobalFocus = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
+    expect(document.activeElement).not.toBe(targetAfterGlobalFocus);
   });
 });
