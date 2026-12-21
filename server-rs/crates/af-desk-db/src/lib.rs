@@ -173,7 +173,7 @@ pub use settings::{
     ProviderAllowlistTruncation, ProviderPolicySeed, ResolvedCompactionThreshold,
     SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY, SETTINGS_SCHEMA_VERSION,
     SelfImprovementSettingsData, SessionAutoCompactOverride, SessionsSettingsData, SettingsData,
-    TokenSaverLevel, WorktreesSettingsData, check_endpoint_url_against_hosts,
+    SettingsWriter, TokenSaverLevel, WorktreesSettingsData, check_endpoint_url_against_hosts,
     fair_share_provider_allowlist, is_known_provider_id, is_provider_disabled, is_setup_completed,
     is_valid_http_endpoint_host, normalize_autonomy_level, normalize_provider_id,
     parse_session_auto_compact_override, read_account_failover_settings,

@@ -342,7 +342,7 @@ async fn personal_access_unrequested_save_during_disable_records_stop() {
         &state,
         &dir,
         &json!({"personalAssist": {"replyStyleEnabled": false}}),
-        true,
+        af_desk_db::SettingsWriter::LocalOwner,
     );
     assert!(result.is_err());
     assert!(!state.personal.release.is_open());
@@ -1261,7 +1261,14 @@ async fn personal_access_disable_during_draft_rejects_every_earlier_grant() {
         let data_dir = data_dir.clone();
         move |_, _, _, _| {
             let off = json!({"personalAssist": {"replyStyleEnabled": false}});
-            let saved = change_owner_settings(&db, &state, &data_dir, &off, true).unwrap();
+            let saved = change_owner_settings(
+                &db,
+                &state,
+                &data_dir,
+                &off,
+                af_desk_db::SettingsWriter::LocalOwner,
+            )
+            .unwrap();
             assert_eq!(saved["personalAssist"]["replyStyleEnabled"], false);
             DraftCompletion::Success("discarded".into())
         }
@@ -1280,7 +1287,14 @@ async fn personal_access_disable_during_draft_rejects_every_earlier_grant() {
     assert_eq!(stale.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     let on = json!({"personalAssist": {"replyStyleEnabled": true}});
-    let reenabled = change_owner_settings(&db, &state, &data_dir, &on, true).unwrap();
+    let reenabled = change_owner_settings(
+        &db,
+        &state,
+        &data_dir,
+        &on,
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .unwrap();
     assert_eq!(reenabled["personalAssist"]["replyStyleEnabled"], true);
     let stale_after_reenable =
         crate::personal_drafts::submit(&req, access(before), |_, _, _, _| {
@@ -1336,7 +1350,14 @@ fn personal_access_failed_disable_save_still_retires_earlier_grants() {
     })
     .unwrap();
     let off = json!({"personalAssist": {"replyStyleEnabled": false}});
-    let error = change_owner_settings(&db, &state, &data_dir, &off, true).unwrap_err();
+    let error = change_owner_settings(
+        &db,
+        &state,
+        &data_dir,
+        &off,
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("settings save"), "{error}");
     assert!(!before.is_current());
     std::fs::remove_dir_all(data_dir).unwrap();
@@ -1379,8 +1400,12 @@ fn personal_access_rejected_settings_changes_keep_grants_until_an_accepted_disab
     ];
     let assert_all_rejected = |grant: &PersonalAssistGrant, saved: &[u8]| {
         for (patch, is_owner, expected) in &rejected {
-            let error =
-                change_owner_settings(&db, &state, &data_dir, patch, *is_owner).unwrap_err();
+            let writer = if *is_owner {
+                af_desk_db::SettingsWriter::LocalOwner
+            } else {
+                af_desk_db::SettingsWriter::Other
+            };
+            let error = change_owner_settings(&db, &state, &data_dir, patch, writer).unwrap_err();
             let code = match error {
                 DbError::Forbidden { code, .. }
                 | DbError::Conflict { code, .. }
@@ -1393,23 +1418,50 @@ fn personal_access_rejected_settings_changes_keep_grants_until_an_accepted_disab
         }
     };
     assert_all_rejected(&before, enabled.as_bytes());
-    let idempotent_on = change_owner_settings(&db, &state, &data_dir, &on, true).unwrap();
+    let idempotent_on = change_owner_settings(
+        &db,
+        &state,
+        &data_dir,
+        &on,
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .unwrap();
     assert_eq!(idempotent_on["personalAssist"]["replyStyleEnabled"], true);
     assert!(before.is_current());
 
     let unreleased = Batch2State::default();
     assert!(matches!(
-        change_owner_settings(&db, &unreleased, &data_dir, &on, true),
+        change_owner_settings(
+            &db,
+            &unreleased,
+            &data_dir,
+            &on,
+            af_desk_db::SettingsWriter::LocalOwner,
+        ),
         Err(DbError::Conflict {
             code: "reply_style_unavailable",
             ..
         })
     ));
 
-    change_owner_settings(&db, &state, &data_dir, &off, true).unwrap();
+    change_owner_settings(
+        &db,
+        &state,
+        &data_dir,
+        &off,
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .unwrap();
     assert!(!before.is_current());
     assert!(capture(&db, &state, &IngressMode::Local, LOCAL, None).is_err());
-    let reenabled = change_owner_settings(&db, &state, &data_dir, &on, true).unwrap();
+    let reenabled = change_owner_settings(
+        &db,
+        &state,
+        &data_dir,
+        &on,
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .unwrap();
     assert_eq!(reenabled["personalAssist"]["replyStyleEnabled"], true);
     let after = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
     let saved_after_reenable = std::fs::read(&settings).unwrap();
@@ -1419,6 +1471,79 @@ fn personal_access_rejected_settings_changes_keep_grants_until_an_accepted_disab
             .confirm::<()>(|| panic!("stale feature generation"))
             .is_err()
     );
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn change_owner_settings_enforces_local_vs_owner_approval_tiers() {
+    let (db, state, _) = setup();
+    let data_dir = std::env::temp_dir().join(format!("af-pa-optin-tier-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let settings = data_dir.join("settings.json");
+
+    change_owner_settings(
+        &db,
+        &state,
+        &data_dir,
+        &json!({
+            "lsp": { "enabled": true, "bridgeEnabled": true, "directDownload": true },
+            "bots": { "memoryRestoreReview": true }
+        }),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .unwrap();
+    let snapshot = std::fs::read(&settings).unwrap();
+
+    for blocked in [
+        json!({ "lsp": { "enabled": false } }),
+        json!({ "lsp": { "directDownload": false } }),
+        json!({ "bots": { "memoryRestoreReview": false } }),
+        json!({ "lsp": null }),
+        json!({ "bots": null }),
+    ] {
+        let err = change_owner_settings(
+            &db,
+            &state,
+            &data_dir,
+            &blocked,
+            af_desk_db::SettingsWriter::OwnerApproval,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::Forbidden {
+                    code: "owner_required",
+                    ..
+                }
+            ),
+            "{blocked}: {err:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&settings).unwrap(), snapshot);
+
+    let updated = change_owner_settings(
+        &db,
+        &state,
+        &data_dir,
+        &json!({
+            "sessions": { "conversationQuote": true, "approvedRecall": true },
+            "providers": {
+                "multiAccountLogin": true,
+                "agyReadOnlySandbox": true,
+                "claudeForceLivePreflight": true
+            }
+        }),
+        af_desk_db::SettingsWriter::OwnerApproval,
+    )
+    .unwrap();
+    assert_eq!(updated["lsp"]["directDownload"], true);
+    assert_eq!(updated["bots"]["memoryRestoreReview"], true);
+    assert_eq!(updated["sessions"]["conversationQuote"], true);
+    assert_eq!(updated["sessions"]["approvedRecall"], true);
+    assert_eq!(updated["providers"]["multiAccountLogin"], true);
+    assert_eq!(updated["providers"]["agyReadOnlySandbox"], true);
+    assert_eq!(updated["providers"]["claudeForceLivePreflight"], true);
     std::fs::remove_dir_all(data_dir).unwrap();
 }
 

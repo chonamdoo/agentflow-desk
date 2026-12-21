@@ -478,6 +478,101 @@ fn invalid_cli_auto_update(message: impl Into<String>) -> DbError {
     }
 }
 
+pub(crate) const LSP_OPT_IN_BOOL_KEYS: &[&str] = &["enabled", "bridgeEnabled", "directDownload"];
+pub(crate) const SESSIONS_BOOL_KEYS: &[&str] = &[
+    "autoRetry",
+    "prFeedback",
+    "conversationQuote",
+    "approvedRecall",
+];
+pub(crate) const BOTS_OPT_IN_BOOL_KEYS: &[&str] = &["memoryRestoreReview"];
+pub(crate) const PROVIDERS_OPT_IN_BOOL_KEYS: &[&str] =
+    &["multiAccountLogin", "claudeForceLivePreflight"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsWriter {
+    Other,
+    OwnerApproval,
+    LocalOwner,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OptInSettingsPatchTouch {
+    pub(crate) lsp_section_invalid: bool,
+    pub(crate) lsp_enabled: bool,
+    pub(crate) lsp_bridge_enabled: bool,
+    pub(crate) lsp_direct_download: bool,
+    pub(crate) sessions_section_invalid: bool,
+    pub(crate) sessions_conversation_quote: bool,
+    pub(crate) sessions_approved_recall: bool,
+    pub(crate) bots_section_invalid: bool,
+    pub(crate) bots_memory_restore_review: bool,
+    pub(crate) providers_section_invalid: bool,
+    pub(crate) providers_multi_account_login: bool,
+    pub(crate) providers_agy_read_only_sandbox: bool,
+    pub(crate) providers_claude_force_live_preflight: bool,
+}
+
+impl OptInSettingsPatchTouch {
+    pub(crate) fn touches_local_owner_only(self) -> bool {
+        self.lsp_section_invalid
+            || self.lsp_enabled
+            || self.lsp_bridge_enabled
+            || self.lsp_direct_download
+            || self.bots_section_invalid
+            || self.bots_memory_restore_review
+    }
+
+    pub(crate) fn touches_owner_approval(self) -> bool {
+        self.sessions_section_invalid
+            || self.sessions_conversation_quote
+            || self.sessions_approved_recall
+            || self.providers_section_invalid
+            || self.providers_multi_account_login
+            || self.providers_agy_read_only_sandbox
+            || self.providers_claude_force_live_preflight
+    }
+}
+
+pub(crate) fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatchTouch {
+    let mut out = OptInSettingsPatchTouch::default();
+    match patch.get("lsp") {
+        None => {}
+        Some(Value::Object(obj)) => {
+            out.lsp_enabled = obj.contains_key("enabled");
+            out.lsp_bridge_enabled = obj.contains_key("bridgeEnabled");
+            out.lsp_direct_download = obj.contains_key("directDownload");
+        }
+        Some(_) => out.lsp_section_invalid = true,
+    }
+    match patch.get("sessions") {
+        None => {}
+        Some(Value::Object(obj)) => {
+            out.sessions_conversation_quote = obj.contains_key("conversationQuote");
+            out.sessions_approved_recall = obj.contains_key("approvedRecall");
+        }
+        Some(_) => out.sessions_section_invalid = true,
+    }
+    match patch.get("bots") {
+        None => {}
+        Some(Value::Object(obj)) => {
+            out.bots_memory_restore_review = obj.contains_key("memoryRestoreReview");
+        }
+        Some(_) => out.bots_section_invalid = true,
+    }
+    match patch.get("providers") {
+        None => {}
+        Some(Value::Object(obj)) => {
+            out.providers_multi_account_login = obj.contains_key("multiAccountLogin");
+            out.providers_agy_read_only_sandbox = obj.contains_key("agyReadOnlySandbox");
+            out.providers_claude_force_live_preflight =
+                obj.contains_key("claudeForceLivePreflight");
+        }
+        Some(_) => out.providers_section_invalid = true,
+    }
+    out
+}
+
 pub(crate) fn validate_provider_policy_patch(patch: &Value) -> Result<(), DbError> {
     let Some(providers) = patch.get("providers").and_then(Value::as_object) else {
         return Ok(());
@@ -489,6 +584,13 @@ pub(crate) fn validate_provider_policy_patch(patch: &Value) -> Result<(), DbErro
         return Err(invalid_account_failover(
             "providers.agyReadOnlySandbox must be a boolean or null",
         ));
+    }
+    for field in PROVIDERS_OPT_IN_BOOL_KEYS {
+        if providers.get(*field).is_some_and(|v| !v.is_boolean()) {
+            return Err(invalid_settings_patch(format!(
+                "providers.{field} must be a boolean"
+            )));
+        }
     }
     if let Some(allowlist_val) = providers.get("allowlist")
         && !allowlist_val.is_null()
@@ -1580,12 +1682,32 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
             ));
         }
     }
+    if let Some(lsp) = patch.get("lsp") {
+        let obj = require_settings_object(lsp, "lsp")?;
+        for field in LSP_OPT_IN_BOOL_KEYS {
+            if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+                return Err(invalid_settings_patch(format!(
+                    "lsp.{field} must be a boolean"
+                )));
+            }
+        }
+    }
     if let Some(sess) = patch.get("sessions") {
         let obj = require_settings_object(sess, "sessions")?;
-        for field in ["autoRetry", "prFeedback"] {
-            if obj.get(field).is_some_and(|v| !v.is_boolean()) {
+        for field in SESSIONS_BOOL_KEYS {
+            if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
                 return Err(invalid_settings_patch(format!(
                     "sessions.{field} must be a boolean"
+                )));
+            }
+        }
+    }
+    if let Some(bots) = patch.get("bots") {
+        let obj = require_settings_object(bots, "bots")?;
+        for field in BOTS_OPT_IN_BOOL_KEYS {
+            if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+                return Err(invalid_settings_patch(format!(
+                    "bots.{field} must be a boolean"
                 )));
             }
         }
@@ -5105,6 +5227,562 @@ mod tests {
         let persisted: Value =
             serde_json::from_slice(&fs::read(&file).expect("read final")).expect("json");
         validate_merged_settings(&persisted).expect("persisted file valid without null tombstones");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_optional_bool(settings: &Value, section: &str, key: &str) -> Option<bool> {
+        settings
+            .get(section)
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get(key))
+            .and_then(Value::as_bool)
+    }
+
+    fn read_lsp_enabled(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "lsp", "enabled")
+    }
+
+    fn read_lsp_bridge_enabled(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "lsp", "bridgeEnabled")
+    }
+
+    fn read_lsp_direct_download(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "lsp", "directDownload")
+    }
+
+    fn read_conversation_quote(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "sessions", "conversationQuote")
+    }
+
+    fn read_approved_recall(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "sessions", "approvedRecall")
+    }
+
+    fn read_memory_restore_review(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "bots", "memoryRestoreReview")
+    }
+
+    fn read_multi_account_login(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "providers", "multiAccountLogin")
+    }
+
+    fn read_agy_read_only_sandbox(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "providers", "agyReadOnlySandbox")
+    }
+
+    fn read_claude_force_live_preflight(settings: &Value) -> Option<bool> {
+        read_optional_bool(settings, "providers", "claudeForceLivePreflight")
+    }
+
+    fn all_opt_in_readers(settings: &Value) -> [Option<bool>; 9] {
+        [
+            read_lsp_enabled(settings),
+            read_lsp_bridge_enabled(settings),
+            read_lsp_direct_download(settings),
+            read_conversation_quote(settings),
+            read_approved_recall(settings),
+            read_memory_restore_review(settings),
+            read_multi_account_login(settings),
+            read_agy_read_only_sandbox(settings),
+            read_claude_force_live_preflight(settings),
+        ]
+    }
+
+    #[test]
+    fn opt_in_settings_preserve_absence_false_true_and_tri_state_across_restart() {
+        let dir = temp_dir("opt-in-tri-state");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let defaults = default_settings_json();
+        assert_eq!(all_opt_in_readers(&defaults), [None; 9]);
+
+        let raw_empty = try_read_persisted_settings_json(&dir).expect("read empty raw");
+        assert_eq!(all_opt_in_readers(&raw_empty), [None; 9]);
+        let view_empty = try_read_settings_json(&dir).expect("read empty view");
+        assert_eq!(all_opt_in_readers(&view_empty), [None; 9]);
+
+        let all_false = json!({
+            "lsp": {
+                "enabled": false,
+                "bridgeEnabled": false,
+                "directDownload": false
+            },
+            "sessions": {
+                "conversationQuote": false,
+                "approvedRecall": false
+            },
+            "bots": {
+                "memoryRestoreReview": false
+            },
+            "providers": {
+                "multiAccountLogin": false,
+                "agyReadOnlySandbox": false,
+                "claudeForceLivePreflight": false
+            }
+        });
+        db.patch_settings_json_for_actor(&dir, &all_false, SettingsWriter::LocalOwner)
+            .expect("persist false");
+        let raw_false = try_read_persisted_settings_json(&dir).expect("read raw false");
+        assert_eq!(all_opt_in_readers(&raw_false), [Some(false); 9]);
+        let view_false = read_settings_json(&dir);
+        assert_eq!(all_opt_in_readers(&view_false), [Some(false); 9]);
+
+        drop(db);
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("reopen");
+        assert_eq!(
+            all_opt_in_readers(&read_settings_json(&dir)),
+            [Some(false); 9]
+        );
+
+        let all_true = json!({
+            "lsp": {
+                "enabled": true,
+                "bridgeEnabled": true,
+                "directDownload": true
+            },
+            "sessions": {
+                "conversationQuote": true,
+                "approvedRecall": true
+            },
+            "bots": {
+                "memoryRestoreReview": true
+            },
+            "providers": {
+                "multiAccountLogin": true,
+                "agyReadOnlySandbox": true,
+                "claudeForceLivePreflight": true
+            }
+        });
+        db.patch_settings_json_for_actor(&dir, &all_true, SettingsWriter::LocalOwner)
+            .expect("persist true");
+        assert_eq!(
+            all_opt_in_readers(&read_settings_json(&dir)),
+            [Some(true); 9]
+        );
+
+        db.patch_settings_json_for_actor(
+            &dir,
+            &json!({ "providers": { "agyReadOnlySandbox": null } }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect("agyReadOnlySandbox accepts null");
+        let after_reset = read_settings_json(&dir);
+        assert_eq!(read_agy_read_only_sandbox(&after_reset), None);
+        assert_eq!(read_multi_account_login(&after_reset), Some(true));
+        assert_eq!(read_claude_force_live_preflight(&after_reset), Some(true));
+        let raw_after_reset = try_read_persisted_settings_json(&dir).expect("raw after reset");
+        assert_eq!(read_agy_read_only_sandbox(&raw_after_reset), None);
+        assert_eq!(
+            raw_after_reset["providers"].get("agyReadOnlySandbox"),
+            Some(&Value::Null)
+        );
+
+        let snapshot = fs::read(&file).expect("snapshot settings");
+        let non_nullable_keys = [
+            ("lsp", "enabled"),
+            ("lsp", "bridgeEnabled"),
+            ("lsp", "directDownload"),
+            ("sessions", "conversationQuote"),
+            ("sessions", "approvedRecall"),
+            ("bots", "memoryRestoreReview"),
+            ("providers", "multiAccountLogin"),
+            ("providers", "claudeForceLivePreflight"),
+        ];
+        let bad_values = [json!("true"), json!(1), json!(0), json!([]), json!({})];
+        for (section, key) in non_nullable_keys {
+            for bad in bad_values.iter().chain(std::iter::once(&Value::Null)) {
+                let patch = json!({ section: { key: bad } });
+                let err = db
+                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::LocalOwner)
+                    .expect_err("invalid non-boolean value must fail");
+                assert!(
+                    matches!(
+                        err,
+                        DbError::InvalidInput {
+                            code: "invalid_settings_patch",
+                            ..
+                        }
+                    ),
+                    "{section}.{key}={bad}: {err:?}"
+                );
+            }
+        }
+        for bad in &bad_values {
+            let patch = json!({ "providers": { "agyReadOnlySandbox": bad } });
+            let err = db
+                .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::LocalOwner)
+                .expect_err("invalid agyReadOnlySandbox value must fail");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ));
+        }
+        let mixed_err = db
+            .patch_settings_json_for_actor(
+                &dir,
+                &json!({
+                    "lsp": { "enabled": false },
+                    "sessions": { "approvedRecall": "invalid" }
+                }),
+                SettingsWriter::LocalOwner,
+            )
+            .expect_err("mixed valid and invalid patch must fail atomically");
+        assert!(matches!(
+            mixed_err,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+        assert_eq!(fs::read(&file).expect("settings unchanged"), snapshot);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opt_in_settings_reject_parent_bypasses_and_non_owner_mutations() {
+        let dir = temp_dir("opt-in-owner-guard");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let seeded = json!({
+            "lsp": {
+                "enabled": true,
+                "bridgeEnabled": true,
+                "directDownload": true
+            },
+            "sessions": {
+                "autoRetry": true,
+                "conversationQuote": true,
+                "approvedRecall": true
+            },
+            "bots": {
+                "memoryRestoreReview": true
+            },
+            "providers": {
+                "multiAccountLogin": true,
+                "agyReadOnlySandbox": true,
+                "claudeForceLivePreflight": true
+            }
+        });
+        db.patch_settings_json_for_actor(&dir, &seeded, SettingsWriter::LocalOwner)
+            .expect("seed opt-in keys");
+        let snapshot = fs::read(&file).expect("snapshot");
+
+        let non_objects = [
+            Value::Null,
+            json!(true),
+            json!(false),
+            json!(1),
+            json!("off"),
+            json!([]),
+        ];
+        for section in ["lsp", "sessions", "bots", "providers"] {
+            for bad in &non_objects {
+                let patch = json!({ section: bad });
+                let non_owner = db
+                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::Other)
+                    .expect_err("non-owner parent bypass must fail");
+                assert!(
+                    matches!(
+                        non_owner,
+                        DbError::Forbidden {
+                            code: "owner_required",
+                            ..
+                        }
+                    ),
+                    "non-owner {section}={bad}: {non_owner:?}"
+                );
+                let owner = db
+                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::LocalOwner)
+                    .expect_err("owner non-object parent must fail");
+                assert!(
+                    matches!(
+                        owner,
+                        DbError::InvalidInput {
+                            code: "invalid_settings_patch",
+                            ..
+                        }
+                    ),
+                    "owner {section}={bad}: {owner:?}"
+                );
+            }
+        }
+
+        let all_keys = [
+            ("lsp", "enabled"),
+            ("lsp", "bridgeEnabled"),
+            ("lsp", "directDownload"),
+            ("sessions", "conversationQuote"),
+            ("sessions", "approvedRecall"),
+            ("bots", "memoryRestoreReview"),
+            ("providers", "multiAccountLogin"),
+            ("providers", "agyReadOnlySandbox"),
+            ("providers", "claudeForceLivePreflight"),
+        ];
+        for (section, key) in all_keys {
+            for val in [
+                json!(true),
+                json!(false),
+                Value::Null,
+                json!("true"),
+                json!(1),
+            ] {
+                let patch = json!({ section: { key: val } });
+                let err = db
+                    .patch_settings_json_for_actor(&dir, &patch, SettingsWriter::Other)
+                    .expect_err("non-owner opt-in leaf mutation must fail");
+                assert!(
+                    matches!(
+                        err,
+                        DbError::Forbidden {
+                            code: "owner_required",
+                            ..
+                        }
+                    ),
+                    "non-owner {section}.{key}={val}: {err:?}"
+                );
+            }
+        }
+        assert_eq!(fs::read(&file).expect("unchanged after denials"), snapshot);
+
+        for local_only in [
+            json!({ "lsp": { "enabled": false } }),
+            json!({ "lsp": { "bridgeEnabled": false } }),
+            json!({ "lsp": { "directDownload": false } }),
+            json!({ "bots": { "memoryRestoreReview": false } }),
+            json!({ "lsp": null }),
+            json!({ "bots": null }),
+            json!({ "lsp": { "enabled": false }, "sessions": { "approvedRecall": false } }),
+        ] {
+            let err = db
+                .patch_settings_json_for_actor(&dir, &local_only, SettingsWriter::OwnerApproval)
+                .expect_err("ssh_attach/OwnerApproval must not modify local-owner-only settings");
+            assert!(
+                matches!(
+                    err,
+                    DbError::Forbidden {
+                        code: "owner_required",
+                        ..
+                    }
+                ),
+                "owner_approval {local_only}: {err:?}"
+            );
+        }
+        assert_eq!(
+            fs::read(&file).expect("unchanged after owner_approval denials"),
+            snapshot
+        );
+
+        let approval_ok = db
+            .patch_settings_json_for_actor(
+                &dir,
+                &json!({
+                    "sessions": {
+                        "conversationQuote": false,
+                        "approvedRecall": false
+                    },
+                    "providers": {
+                        "multiAccountLogin": false,
+                        "agyReadOnlySandbox": false,
+                        "claudeForceLivePreflight": false
+                    }
+                }),
+                SettingsWriter::OwnerApproval,
+            )
+            .expect("OwnerApproval may update sessions/providers opt-in keys");
+        assert_eq!(read_conversation_quote(&approval_ok), Some(false));
+        assert_eq!(read_approved_recall(&approval_ok), Some(false));
+        assert_eq!(read_multi_account_login(&approval_ok), Some(false));
+        assert_eq!(read_agy_read_only_sandbox(&approval_ok), Some(false));
+        assert_eq!(read_claude_force_live_preflight(&approval_ok), Some(false));
+        assert_eq!(read_lsp_enabled(&approval_ok), Some(true));
+        assert_eq!(read_lsp_bridge_enabled(&approval_ok), Some(true));
+        assert_eq!(read_lsp_direct_download(&approval_ok), Some(true));
+        assert_eq!(read_memory_restore_review(&approval_ok), Some(true));
+
+        let unrelated = db
+            .patch_settings_json_for_actor(
+                &dir,
+                &json!({
+                    "theme": "light",
+                    "sessions": { "autoRetry": false },
+                    "providers": { "disabled": ["cursor"] }
+                }),
+                SettingsWriter::Other,
+            )
+            .expect("non-owner unrelated patch stays allowed");
+        assert_eq!(unrelated["theme"], json!("light"));
+        assert!(!read_sessions_settings(&unrelated).auto_retry);
+        assert_eq!(read_lsp_enabled(&unrelated), Some(true));
+        assert_eq!(read_conversation_quote(&unrelated), Some(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opt_in_settings_read_projection_sanitizes_corrupt_values_without_coercion() {
+        let corrupt = json!({
+            "lsp": {
+                "enabled": "true",
+                "bridgeEnabled": 1,
+                "directDownload": null
+            },
+            "sessions": {
+                "autoRetry": true,
+                "conversationQuote": [],
+                "approvedRecall": {}
+            },
+            "bots": {
+                "memoryRestoreReview": "yes"
+            },
+            "providers": {
+                "multiAccountLogin": 1,
+                "agyReadOnlySandbox": "true",
+                "claudeForceLivePreflight": null
+            }
+        });
+        assert_eq!(all_opt_in_readers(&corrupt), [None; 9]);
+        assert!(validate_merged_settings(&corrupt).is_err());
+
+        let sanitized = project_settings_for_read(&corrupt);
+        assert_eq!(all_opt_in_readers(&sanitized), [None; 9]);
+        assert!(sanitized["lsp"].get("enabled").is_none());
+        assert!(sanitized["lsp"].get("bridgeEnabled").is_none());
+        assert!(sanitized["lsp"].get("directDownload").is_none());
+        assert_eq!(sanitized["sessions"]["autoRetry"], json!(true));
+        assert!(sanitized["sessions"].get("conversationQuote").is_none());
+        assert!(sanitized["sessions"].get("approvedRecall").is_none());
+        assert!(sanitized["bots"].get("memoryRestoreReview").is_none());
+        assert!(sanitized["providers"].get("multiAccountLogin").is_none());
+        assert!(sanitized["providers"].get("agyReadOnlySandbox").is_none());
+        assert!(
+            sanitized["providers"]
+                .get("claudeForceLivePreflight")
+                .is_none()
+        );
+
+        let corrupt_parents = json!({
+            "lsp": null,
+            "sessions": 7,
+            "bots": [],
+            "providers": "bad"
+        });
+        assert_eq!(all_opt_in_readers(&corrupt_parents), [None; 9]);
+        assert!(validate_merged_settings(&corrupt_parents).is_err());
+        let sanitized_parents = project_settings_for_read(&corrupt_parents);
+        assert_eq!(all_opt_in_readers(&sanitized_parents), [None; 9]);
+        assert!(sanitized_parents.get("lsp").is_none());
+        assert!(sanitized_parents.get("sessions").is_none());
+        assert!(sanitized_parents.get("bots").is_none());
+        let sanitized_providers = sanitized_parents["providers"]
+            .as_object()
+            .expect("providers normalized to clean object");
+        assert!(!sanitized_providers.contains_key("multiAccountLogin"));
+        assert!(!sanitized_providers.contains_key("agyReadOnlySandbox"));
+        assert!(!sanitized_providers.contains_key("claudeForceLivePreflight"));
+    }
+
+    #[test]
+    fn inspect_opt_in_settings_patch_classifies_tiers_and_parent_bypasses() {
+        for unrelated in [
+            json!({}),
+            json!({ "theme": "dark" }),
+            json!({ "lsp": {}, "sessions": {}, "bots": {}, "providers": {} }),
+            json!({ "sessions": { "autoRetry": false, "prFeedback": true } }),
+            json!({ "providers": { "disabled": ["codex"] } }),
+        ] {
+            let touch = inspect_opt_in_settings_patch(&unrelated);
+            assert!(
+                !touch.touches_local_owner_only() && !touch.touches_owner_approval(),
+                "{unrelated}: {touch:?}"
+            );
+        }
+
+        for (section, key) in [
+            ("lsp", "enabled"),
+            ("lsp", "bridgeEnabled"),
+            ("lsp", "directDownload"),
+            ("bots", "memoryRestoreReview"),
+        ] {
+            for val in [json!(true), json!(false), Value::Null] {
+                let patch = json!({ section: { key: val } });
+                let touch = inspect_opt_in_settings_patch(&patch);
+                assert!(touch.touches_local_owner_only(), "{patch}: {touch:?}");
+                assert!(!touch.touches_owner_approval(), "{patch}: {touch:?}");
+            }
+        }
+
+        for (section, key) in [
+            ("sessions", "conversationQuote"),
+            ("sessions", "approvedRecall"),
+            ("providers", "multiAccountLogin"),
+            ("providers", "agyReadOnlySandbox"),
+            ("providers", "claudeForceLivePreflight"),
+        ] {
+            for val in [json!(true), json!(false), Value::Null] {
+                let patch = json!({ section: { key: val } });
+                let touch = inspect_opt_in_settings_patch(&patch);
+                assert!(!touch.touches_local_owner_only(), "{patch}: {touch:?}");
+                assert!(touch.touches_owner_approval(), "{patch}: {touch:?}");
+            }
+        }
+
+        for section in ["lsp", "bots"] {
+            for bad in [Value::Null, json!([]), json!("x"), json!(1)] {
+                let touch = inspect_opt_in_settings_patch(&json!({ section: bad }));
+                assert!(touch.touches_local_owner_only());
+                assert!(!touch.touches_owner_approval());
+            }
+        }
+        for section in ["sessions", "providers"] {
+            for bad in [Value::Null, json!([]), json!("x"), json!(1)] {
+                let touch = inspect_opt_in_settings_patch(&json!({ section: bad }));
+                assert!(!touch.touches_local_owner_only());
+                assert!(touch.touches_owner_approval());
+            }
+        }
+    }
+
+    #[test]
+    fn opt_in_settings_preserve_concurrent_unrelated_updates() {
+        let dir = temp_dir("opt-in-concurrent");
+        let db_path = dir.join("agentflow.db");
+        let _seed = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open seed db");
+        let dir_a = dir.clone();
+        let path_a = db_path.clone();
+        let dir_b = dir.clone();
+        let path_b = db_path.clone();
+
+        let h_a = std::thread::spawn(move || {
+            let db = DeskDb::open(&path_a, None).expect("open db a");
+            db.patch_settings_json_for_actor(
+                &dir_a,
+                &json!({ "lsp": { "enabled": true, "directDownload": false } }),
+                SettingsWriter::LocalOwner,
+            )
+            .expect("patch a");
+        });
+        let h_b = std::thread::spawn(move || {
+            let db = DeskDb::open(&path_b, None).expect("open db b");
+            db.patch_settings_json_for_actor(
+                &dir_b,
+                &json!({ "theme": "light", "sessions": { "autoRetry": false } }),
+                SettingsWriter::Other,
+            )
+            .expect("patch b");
+        });
+        h_a.join().expect("thread a");
+        h_b.join().expect("thread b");
+
+        let saved = read_settings_json(&dir);
+        assert_eq!(read_lsp_enabled(&saved), Some(true));
+        assert_eq!(read_lsp_direct_download(&saved), Some(false));
+        assert_eq!(read_lsp_bridge_enabled(&saved), None);
+        assert_eq!(saved["theme"], json!("light"));
+        assert!(!read_sessions_settings(&saved).auto_retry);
         let _ = fs::remove_dir_all(&dir);
     }
 }

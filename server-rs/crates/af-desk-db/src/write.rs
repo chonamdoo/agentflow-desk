@@ -679,25 +679,26 @@ impl DeskDb {
     }
 
     pub fn patch_settings_json(&self, data_dir: &Path, patch: &Value) -> Result<Value, DbError> {
-        self.patch_settings_json_for_actor(data_dir, patch, false)
+        self.patch_settings_json_for_actor(data_dir, patch, crate::settings::SettingsWriter::Other)
     }
 
     pub fn patch_settings_json_for_actor(
         &self,
         data_dir: &Path,
         patch: &Value,
-        is_owner: bool,
+        writer: crate::settings::SettingsWriter,
     ) -> Result<Value, DbError> {
-        self.patch_settings_json_for_actor_with_reply_style(data_dir, patch, is_owner, false)
+        self.patch_settings_json_for_actor_with_reply_style(data_dir, patch, writer, false)
     }
 
     pub fn patch_settings_json_for_actor_with_reply_style(
         &self,
         data_dir: &Path,
         patch: &Value,
-        is_owner: bool,
+        writer: crate::settings::SettingsWriter,
         reply_style_enabled: bool,
     ) -> Result<Value, DbError> {
+        let is_owner = writer != crate::settings::SettingsWriter::Other;
         if crate::settings::accepts_reply_style_disable(patch, is_owner)? {
             let saved = self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
@@ -713,16 +714,26 @@ impl DeskDb {
             self.disable_personal_assist_work()?;
             return Ok(saved);
         }
-        if !is_owner
-            && patch.get("providers").is_some_and(|p| {
-                !p.is_object()
-                    || p.get("agyReadOnlySandbox").is_some()
-                    || p.get("cliAutoUpdate").is_some()
-            })
+        let opt_in_touch = crate::settings::inspect_opt_in_settings_patch(patch);
+        if writer != crate::settings::SettingsWriter::LocalOwner
+            && opt_in_touch.touches_local_owner_only()
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the Desk owner can modify provider policy settings.".into(),
+                message: "Only the local Desk owner can modify LSP or bot memory restore settings."
+                    .into(),
+            });
+        }
+        if !is_owner
+            && (opt_in_touch.touches_owner_approval()
+                || patch
+                    .get("providers")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| p.get("cliAutoUpdate").is_some()))
+        {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: "Only the Desk owner can modify policy or opt-in settings.".into(),
             });
         }
         crate::settings::validate_settings_patch(patch)?;

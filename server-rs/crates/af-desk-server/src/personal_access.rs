@@ -243,8 +243,9 @@ pub(crate) fn change_owner_settings(
     b2: &Batch2State,
     data_dir: &Path,
     patch: &serde_json::Value,
-    is_owner: bool,
+    writer: af_desk_db::SettingsWriter,
 ) -> Result<serde_json::Value, DbError> {
+    let is_owner = writer != af_desk_db::SettingsWriter::Other;
     b2.with_remote_access_lock(|| {
         let Some(target) = af_desk_db::settings::parse_reply_style_patch(patch, is_owner)? else {
             let reply_style_available =
@@ -252,7 +253,7 @@ pub(crate) fn change_owner_settings(
             return db.patch_settings_json_for_actor_with_reply_style(
                 data_dir,
                 patch,
-                is_owner,
+                writer,
                 reply_style_available,
             );
         };
@@ -266,7 +267,7 @@ pub(crate) fn change_owner_settings(
                     b2.personal.release.mark_cleanup_due();
                 }
             }
-            let result = db.patch_settings_json_for_actor(data_dir, patch, is_owner);
+            let result = db.patch_settings_json_for_actor(data_dir, patch, writer);
             match &result {
                 Ok(_) => b2.personal.release.clear_cleanup_due(),
                 Err(error) => {

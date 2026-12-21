@@ -5,10 +5,11 @@ use serde_json::{Map, Value, json};
 
 use crate::migrate::DbError;
 use crate::settings::{
-    AF_ATTACH_SAFE_INTEGER_MAX, RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS, SETTINGS_SCHEMA_VERSION,
-    TokenSaverLevel, is_valid_http_endpoint_host, is_valid_response_style_preset,
-    normalize_autonomy_level, normalize_theme_mode, normalize_ui_locale,
-    read_settings_schema_version,
+    AF_ATTACH_SAFE_INTEGER_MAX, BOTS_OPT_IN_BOOL_KEYS, LSP_OPT_IN_BOOL_KEYS,
+    PROVIDERS_OPT_IN_BOOL_KEYS, RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS, SESSIONS_BOOL_KEYS,
+    SETTINGS_SCHEMA_VERSION, TokenSaverLevel, is_valid_http_endpoint_host,
+    is_valid_response_style_preset, normalize_autonomy_level, normalize_theme_mode,
+    normalize_ui_locale, read_settings_schema_version,
 };
 
 const ROLE_DEFAULT_KEYS: &[&str] = &["orchestrator", "pm", "agent", "reviewer", "proposer"];
@@ -349,6 +350,21 @@ fn validate_providers_contract(
                     &format!("providers.projects.{pid}.{slot}"),
                 )?;
             }
+        }
+    }
+    if obj
+        .get("agyReadOnlySandbox")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Err(invalid_patch(
+            "providers.agyReadOnlySandbox must be a boolean or null",
+        ));
+    }
+    for field in PROVIDERS_OPT_IN_BOOL_KEYS {
+        if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+            return Err(invalid_patch(format!(
+                "providers.{field} must be a boolean"
+            )));
         }
     }
     if obj
@@ -986,11 +1002,27 @@ fn validate_settings_contract_inner(
             ));
         }
     }
+    if let Some(lsp) = root.get("lsp") {
+        let obj = require_object(lsp, "lsp")?;
+        for field in LSP_OPT_IN_BOOL_KEYS {
+            if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+                return Err(invalid_patch(format!("lsp.{field} must be a boolean")));
+            }
+        }
+    }
     if let Some(sess) = root.get("sessions") {
         let obj = require_object(sess, "sessions")?;
-        for field in ["autoRetry", "prFeedback"] {
-            if obj.get(field).is_some_and(|v| !v.is_boolean()) {
+        for field in SESSIONS_BOOL_KEYS {
+            if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
                 return Err(invalid_patch(format!("sessions.{field} must be a boolean")));
+            }
+        }
+    }
+    if let Some(bots) = root.get("bots") {
+        let obj = require_object(bots, "bots")?;
+        for field in BOTS_OPT_IN_BOOL_KEYS {
+            if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+                return Err(invalid_patch(format!("bots.{field} must be a boolean")));
             }
         }
     }
@@ -1199,6 +1231,17 @@ fn sanitize_providers(root: &mut Map<String, Value>) {
             });
         } else {
             obj.remove("projects");
+        }
+    }
+    if obj
+        .get("agyReadOnlySandbox")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        obj.remove("agyReadOnlySandbox");
+    }
+    for field in PROVIDERS_OPT_IN_BOOL_KEYS {
+        if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+            obj.remove(*field);
         }
     }
     if obj
@@ -1707,15 +1750,37 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
             root.remove("worktrees");
         }
     }
+    if let Some(lsp) = root.get_mut("lsp") {
+        if let Some(obj) = lsp.as_object_mut() {
+            for field in LSP_OPT_IN_BOOL_KEYS {
+                if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+                    obj.remove(*field);
+                }
+            }
+        } else {
+            root.remove("lsp");
+        }
+    }
     if let Some(sess) = root.get_mut("sessions") {
         if let Some(obj) = sess.as_object_mut() {
-            for field in ["autoRetry", "prFeedback"] {
-                if obj.get(field).is_some_and(|v| !v.is_boolean()) {
-                    obj.remove(field);
+            for field in SESSIONS_BOOL_KEYS {
+                if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+                    obj.remove(*field);
                 }
             }
         } else {
             root.remove("sessions");
+        }
+    }
+    if let Some(bots) = root.get_mut("bots") {
+        if let Some(obj) = bots.as_object_mut() {
+            for field in BOTS_OPT_IN_BOOL_KEYS {
+                if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+                    obj.remove(*field);
+                }
+            }
+        } else {
+            root.remove("bots");
         }
     }
     sanitize_token_saver(root);
