@@ -28,7 +28,7 @@
     sans-serif;
   letter-spacing: -0.025em;
 }
-.voice-composer .message-box:is(:focus-within, :has(.message-shortcuts)) {
+.voice-composer .message-box:focus-within {
   padding: var(--voice-inset);
 }
 .voice-composer .message-body {
@@ -221,7 +221,7 @@
 .voice-composer .message-tools {
   min-height: 46px;
 }
-.voice-composer .message-tools :is(.message-attach:not(:has(> span)), [data-composer-submit]),
+.voice-composer .message-tools :is(.message-attach, [data-composer-submit]),
 .voice-composer .message-voice button {
   height: var(--voice-hit);
   min-width: var(--voice-hit);
@@ -231,12 +231,12 @@
   color: var(--voice-fg);
   box-shadow: none;
 }
-.voice-composer .message-attach:not(:has(> span)) {
+.voice-composer .message-attach {
   order: -1;
   border: var(--border-hairline) solid var(--voice-line);
 }
 .voice-composer .message-voice button svg,
-.voice-composer .message-tools :is(.message-attach:not(:has(> span)), [data-composer-submit]) svg {
+.voice-composer .message-tools :is(.message-attach, [data-composer-submit]) svg {
   width: var(--voice-icon);
   height: var(--voice-icon);
   stroke-width: 1.9;
@@ -258,13 +258,6 @@
   :is(.composer-file button, .composer-file summary, .voice-toolbar button):focus-visible {
   outline: var(--border-thick) solid var(--ring);
   outline-offset: var(--s0_5u);
-}
-@container entry (width <= 38.75rem) {
-  .voice-composer
-    .message-responsive[data-expanded="false"]:has(.message-options, .home-target)
-    .message-shortcuts {
-    order: -2;
-  }
 }
 @container writing (width <= 556px) {
   .voice-composer .message-responsive[data-expanded="false"] {

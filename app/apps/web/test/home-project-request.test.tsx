@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -22,11 +22,21 @@ import { httpOrchestrationApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 beforeEach(() => {
   useComposerStore.setState({ drafts: {} });
+  useLocaleStore.setState({ language: "en" });
 });
+
+async function openHomeTargetSelect(
+  box: HTMLTextAreaElement,
+  command: "/pm" | "/project" = "/pm",
+): Promise<HTMLSelectElement> {
+  fireEvent.change(box, { target: { value: command } });
+  return (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+}
 
 function StaleConfirmHarness() {
   const ctrl = useHomeProjectRequestController(roleDraftKey("orchestrator", null));
@@ -63,6 +73,7 @@ function StaleConfirmHarness() {
 afterEach(() => {
   vi.unstubAllGlobals();
   useConnectionStore.getState().resetHostConnection();
+  useLocaleStore.setState({ language: "en" });
 });
 
 describe("httpOrchestrationApi home project request", () => {
@@ -363,10 +374,12 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+    const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
 
-    const box = screen.getByRole("textbox", { name: "Message" });
     fireEvent.change(box, { target: { value: "Ship checkout patch" } });
     fireEvent.keyDown(box, { key: "Enter" });
 
@@ -380,7 +393,9 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     expect(window.location.pathname).toBe(initialPath);
 
     fireEvent.click(screen.getByTestId("home-project-target-clear"));
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
     fireEvent.change(box, { target: { value: "/pm dup Fix flaky test" } });
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
     fireEvent.keyDown(box, { key: "Enter" });
 
     expect(await screen.findByTestId("home-project-ambiguity-card")).toBeTruthy();
@@ -505,8 +520,10 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
 
     const key = roleDraftKey("orchestrator", null);
     act(() => {
@@ -523,7 +540,6 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       ]);
     });
 
-    const box = screen.getByRole("textbox", { name: "Message" });
     fireEvent.keyDown(box, { key: "Enter" });
 
     const errCard = await screen.findByTestId("home-project-request-error");
@@ -554,13 +570,15 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     };
     const view = <RoleChat kind="orchestrator" projectId={null} empty={() => null} />;
     const first = renderWithClient(view, client);
-    const picker = await screen.findByTestId("home-project-target-select");
+    const firstInput = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const picker = await openHomeTargetSelect(firstInput);
     fireEvent.change(picker, { target: { value: "p-storefront" } });
-    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
+    expect(firstInput.value).toBe("");
+    fireEvent.change(firstInput, {
       target: { value: "Check this release" },
     });
     first.unmount();
-    renderWithClient(view, {
+    const second = renderWithClient(view, {
       ...client,
       getSnapshot: async () => {
         const snapshot = await client.getSnapshot();
@@ -572,6 +590,15 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
         };
       },
     });
+    await waitFor(() => {
+      expect(second.queryClient.getQueryData(["snapshot"])).toBeDefined();
+    });
+    const restoredPicker = await screen.findByTestId("home-project-target-picker");
+    expect(restoredPicker.getAttribute("data-selected")).toBe("true");
+    expect(screen.getByTestId("home-project-target-label").textContent).toBe(
+      "Choose project again",
+    );
+    expect(screen.getByTestId("home-project-target-clear")).toBeTruthy();
     const input = await screen.findByRole("textbox", { name: "Message" });
     fireEvent.keyDown(input, { key: "Enter" });
     expect((await screen.findByTestId("home-project-request-error")).textContent).toContain(
@@ -626,8 +653,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    const box = screen.getByRole("textbox", { name: "Message" });
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "/pm dup Card A request" } });
     fireEvent.keyDown(box, { key: "Enter" });
 
@@ -635,6 +661,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     fireEvent.click(screen.getByTestId("home-project-candidate-p-storefront"));
     expect(confirmHomeProjectRequest).toHaveBeenCalledTimes(1);
 
+    const select = await openHomeTargetSelect(box);
     expect(select.disabled).toBe(true);
 
     confirmDeferred.resolve({
@@ -649,6 +676,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     expect(select.disabled).toBe(false);
 
     fireEvent.change(box, { target: { value: "/pm unknown Card B request" } });
+    expect(screen.queryByTestId("home-project-target-select")).toBeNull();
     fireEvent.keyDown(box, { key: "Enter" });
     expect(await screen.findByTestId("home-project-candidate-p-billing")).toBeTruthy();
   });
@@ -683,10 +711,12 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       withRouter: true,
     });
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = (await screen.findByRole("combobox", { name: "Message" })) as HTMLTextAreaElement;
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+    const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
 
-    const box = await screen.findByLabelText("Message");
     fireEvent.change(box, { target: { value: "Run release check" } });
     fireEvent.keyDown(box, { key: "Enter" });
 
@@ -835,10 +865,11 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       client,
     );
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    const box = screen.getByRole("textbox", { name: "Message" });
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const select = await openHomeTargetSelect(box);
     const sameQuestion = "현재 상태 브리핑해줘";
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
     fireEvent.change(box, { target: { value: sameQuestion } });
     fireEvent.keyDown(box, { key: "Enter" });
 
@@ -953,9 +984,10 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       client,
     );
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    const box = screen.getByRole("textbox", { name: "Message" });
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
 
     useConnectionStore.setState({ disconnected: true });
     fireEvent.change(box, { target: { value: "오프라인 테스트" } });
@@ -1104,9 +1136,10 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       client,
     );
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    const box = screen.getByRole("textbox", { name: "Message" });
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
     fireEvent.change(box, { target: { value: "정지 해제 후 실행 요청" } });
     fireEvent.keyDown(box, { key: "Enter" });
 
@@ -1168,9 +1201,10 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       client,
     );
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    const box = screen.getByRole("textbox", { name: "Message" });
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
     fireEvent.change(box, { target: { value: "인증 만료 확인" } });
     fireEvent.keyDown(box, { key: "Enter" });
 
@@ -1228,9 +1262,10 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     );
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    const box = screen.getByRole("textbox", { name: "Message" });
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
     fireEvent.change(box, { target: { value: "멱등성 재시도 확인" } });
     fireEvent.keyDown(box, { key: "Enter" });
 
@@ -1444,15 +1479,17 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
       client,
     );
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+    const select = await openHomeTargetSelect(box);
     expect(
       Array.from(select.options).some((opt) => opt.textContent?.includes("프로젝트 담당자")),
     ).toBe(true);
     expect(Array.from(select.options).some((opt) => /\bPM\b/.test(opt.textContent ?? ""))).toBe(
       false,
     );
-    const box = screen.getByRole("textbox", { name: "Message" });
     fireEvent.change(box, { target: { value: "일반 홈 질문" } });
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(sendRoleMessage).toHaveBeenCalledTimes(1));
     expect(sendHomeProjectRequest).not.toHaveBeenCalled();
@@ -1485,17 +1522,418 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       client,
     );
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
     expect(screen.queryByTestId("read-only-badge")).toBeNull();
     expect(screen.queryByTestId("execution-location-bar")).toBeNull();
 
-    const box = screen.getByRole("textbox", { name: "Message" });
+    const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
     fireEvent.change(box, { target: { value: "읽기 전용 중복 토스트 점검" } });
     fireEvent.keyDown(box, { key: "Enter" });
 
     const errCard = await screen.findByTestId("home-project-request-error");
     expect(errCard.getAttribute("data-error-code")).toBe("forbidden");
     expect(toastErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("hides target UI at rest and normal text in empty and ongoing Home, opens on exact /pm or /project without composer icons, and hides it on PM (#2241)", async () => {
+    const baseClient = createMockClient();
+    const emptyClient = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    for (const [mode, client, withRouter] of [
+      ["empty", emptyClient, false],
+      ["ongoing", baseClient, true],
+    ] as const) {
+      useComposerStore.setState({ drafts: {} });
+      useLocaleStore.setState({ language: "en" });
+      const view = renderWithClient(
+        <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+        client,
+        { withRouter },
+      );
+
+      await waitFor(() => {
+        expect(view.queryClient.getQueryData(["snapshot"])).toBeDefined();
+      });
+      const box = (
+        mode === "ongoing"
+          ? await screen.findByRole("combobox", { name: "Message" })
+          : await screen.findByRole("textbox", { name: "Message" })
+      ) as HTMLTextAreaElement;
+
+      expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+      expect(screen.queryByTestId("home-project-target-select")).toBeNull();
+      expect(view.container.querySelector(".message-above")).toBeNull();
+
+      for (const nonTrigger of [
+        "Storefront status?",
+        "/pm storefront",
+        "/pm storefront Ship fix",
+        "ask /pm about Storefront",
+        "/pm2",
+        "/projects",
+      ]) {
+        fireEvent.change(box, { target: { value: nonTrigger } });
+        expect(
+          screen.queryByTestId("home-project-target-picker"),
+          `${mode}:${nonTrigger}`,
+        ).toBeNull();
+        expect(
+          screen.queryByTestId("home-project-target-select"),
+          `${mode}:${nonTrigger}`,
+        ).toBeNull();
+        expect(view.container.querySelector(".message-above"), `${mode}:${nonTrigger}`).toBeNull();
+      }
+
+      const select = await openHomeTargetSelect(box, "/pm");
+      const picker = screen.getByTestId("home-project-target-picker");
+      const label = screen.getByTestId("home-project-target-label");
+      const messageBox = view.container.querySelector("fieldset.message-box");
+      const tools = view.container.querySelector(".message-tools");
+      const control = picker.querySelector(".home-target-control");
+
+      expect(messageBox, `${mode} home message box`).toBeTruthy();
+      expect(tools?.contains(picker)).toBe(false);
+      expect(messageBox?.contains(picker)).toBe(false);
+      expect(picker.closest(".message-above")).toBeTruthy();
+      expect(
+        Boolean(
+          messageBox &&
+            picker.compareDocumentPosition(messageBox) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ),
+      ).toBe(true);
+      expect(control?.querySelectorAll("svg").length).toBe(0);
+      expect(picker.getAttribute("data-selected")).toBe("false");
+      expect(label.textContent).toBe("Set project");
+      expect(screen.queryByTestId("home-project-target-clear")).toBeNull();
+
+      act(() => {
+        useLocaleStore.setState({ language: "ko" });
+      });
+      expect(label.textContent).toBe("프로젝트 지정");
+
+      fireEvent.change(select, { target: { value: "p-storefront" } });
+      expect(box.value).toBe("");
+      expect(picker.getAttribute("data-selected")).toBe("true");
+      expect(select.value).toBe("p-storefront");
+      expect(label.textContent).toBe("Storefront");
+      const clearBtn = screen.getByTestId("home-project-target-clear");
+      expect(clearBtn).toBeTruthy();
+
+      fireEvent.click(clearBtn);
+      expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+      expect(screen.queryByTestId("home-project-target-select")).toBeNull();
+      expect(view.container.querySelector(".message-above")).toBeNull();
+
+      const reopenedSelect = await openHomeTargetSelect(box, "/project");
+      const reopenedPicker = screen.getByTestId("home-project-target-picker");
+      expect(reopenedPicker.getAttribute("data-selected")).toBe("false");
+      fireEvent.change(reopenedSelect, { target: { value: "p-billing" } });
+      expect(box.value).toBe("");
+      expect(reopenedPicker.getAttribute("data-selected")).toBe("true");
+      expect(reopenedSelect.value).toBe("p-billing");
+      expect(screen.getByTestId("home-project-target-label").textContent).toBe("Billing");
+
+      fireEvent.click(screen.getByTestId("home-project-target-clear"));
+      expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+
+      await openHomeTargetSelect(box, "/pm");
+      fireEvent.change(box, { target: { value: "Regular follow-up" } });
+      expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+      expect(screen.queryByTestId("home-project-target-select")).toBeNull();
+
+      view.unmount();
+    }
+
+    useComposerStore.setState({ drafts: {} });
+    useLocaleStore.setState({ language: "en" });
+    const pmView = renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" empty={() => null} />,
+      emptyClient,
+    );
+    const pm = within(pmView.container);
+    await pm.findByRole("heading", { name: "Storefront · Chat" });
+    expect(pm.getByTestId("role-chat-start")).toBeTruthy();
+    expect(pm.getByTestId("role-first-message-hint")).toBeTruthy();
+    const pmBox = pm.getByRole("textbox", { name: "Message" });
+    expect(pmBox).toBeTruthy();
+    expect(pmView.container.querySelector("fieldset.message-box")).toBeTruthy();
+    expect(pm.queryByTestId("home-project-target-picker")).toBeNull();
+    expect(pm.queryByTestId("home-project-target-select")).toBeNull();
+    expect(pmView.container.querySelector(".message-above")).toBeNull();
+    expect(pmView.container.querySelector(".pm-permission")).toBeNull();
+    expect(pmView.container.querySelector(".message-submit-label")).toBeNull();
+    expect(pmView.container.querySelector(".message-more")).toBeNull();
+    expect(pmView.container.querySelector(".message-attach")?.textContent).toBe("");
+    expect(pmView.container.querySelector("[data-composer-submit]")?.textContent).toBe("");
+    for (const trigger of ["/pm", "/project"]) {
+      fireEvent.change(pmBox, { target: { value: trigger } });
+      expect(pm.queryByTestId("home-project-target-picker")).toBeNull();
+      expect(pm.queryByTestId("home-project-target-select")).toBeNull();
+      expect(pmView.container.querySelector(".message-above")).toBeNull();
+    }
+    pmView.unmount();
+
+    const baseSnap = await baseClient.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+    const pmSession = {
+      ...templateSession,
+      id: "sess-pm-storefront-2241",
+      projectId: "p-storefront",
+      role: "pm" as const,
+      rootThreadId: "thread-pm-storefront-2241",
+      status: "idle" as const,
+      archivedAt: null,
+    };
+    const ongoingPmClient = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: [pmSession],
+          roleSessions: { orchestrator: null, pms: { "p-storefront": pmSession.id } },
+        };
+      },
+      getSessionSnapshot: async () => ({
+        seq: 1,
+        session: pmSession,
+        threads: [
+          {
+            id: "thread-pm-storefront-2241",
+            sessionId: pmSession.id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: pmSession.createdAt,
+          },
+        ],
+        turns: [],
+        items: [],
+        earlierTurns: 0,
+      }),
+    };
+    useComposerStore.setState({ drafts: {} });
+    const ongoingPmView = renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" empty={() => null} />,
+      ongoingPmClient,
+      { withRouter: true },
+    );
+    const ongoingPm = within(ongoingPmView.container);
+    const ongoingPmBox = (await ongoingPm.findByRole("combobox", {
+      name: "Message",
+    })) as HTMLTextAreaElement;
+    expect(ongoingPm.queryByTestId("home-project-target-picker")).toBeNull();
+    expect(ongoingPm.queryByTestId("home-project-target-select")).toBeNull();
+    expect(ongoingPmView.container.querySelector(".message-above")).toBeNull();
+    for (const trigger of ["/pm", "/project"]) {
+      fireEvent.change(ongoingPmBox, { target: { value: trigger } });
+      expect(ongoingPm.queryByTestId("home-project-target-picker")).toBeNull();
+      expect(ongoingPm.queryByTestId("home-project-target-select")).toBeNull();
+      expect(ongoingPmView.container.querySelector(".message-above")).toBeNull();
+    }
+    ongoingPmView.unmount();
+  });
+
+  it("consumes only exact /pm or /project trigger, preserves attachments and non-trigger text, and restores picker for bound drafts (#2241)", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const orchSession = baseSnap.sessions.find((s) => s.role === "orchestrator" && !s.archivedAt);
+    if (!orchSession) throw new Error("expected active orchestrator session");
+    const emptyClient = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    for (const [mode, client, withRouter, draftKey] of [
+      ["empty", emptyClient, false, roleDraftKey("orchestrator", null)],
+      ["ongoing", baseClient, true, orchSession.id],
+    ] as const) {
+      useComposerStore.setState({ drafts: {} });
+      useLocaleStore.setState({ language: "en" });
+      const view = renderWithClient(
+        <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+        client,
+        { withRouter },
+      );
+
+      await waitFor(() => {
+        expect(view.queryClient.getQueryData(["snapshot"])).toBeDefined();
+      });
+      const box = (
+        mode === "ongoing"
+          ? await screen.findByRole("combobox", { name: "Message" })
+          : await screen.findByRole("textbox", { name: "Message" })
+      ) as HTMLTextAreaElement;
+
+      act(() => {
+        useComposerStore.getState().addAttachments(draftKey, [
+          {
+            id: "att-keep-1",
+            type: "image",
+            mediaType: "image/png",
+            name: "keep.png",
+            data: "AAAA",
+            previewUrl: "data:image/png;base64,AAAA",
+          },
+        ]);
+      });
+      const select = await openHomeTargetSelect(box, "/pm");
+      fireEvent.change(select, { target: { value: "p-storefront" } });
+      expect(box.value).toBe("");
+      expect(getDraft(useComposerStore.getState(), draftKey).attachments).toHaveLength(1);
+      expect(getDraft(useComposerStore.getState(), draftKey).recipient?.id).toBe("p-storefront");
+
+      act(() => {
+        useComposerStore.getState().removeAttachment(draftKey, "att-keep-1");
+      });
+      fireEvent.change(box, { target: { value: "Keep this draft text" } });
+      fireEvent.change(select, { target: { value: "p-billing" } });
+      expect(box.value).toBe("Keep this draft text");
+      expect(select.value).toBe("p-billing");
+      expect(getDraft(useComposerStore.getState(), draftKey).recipient?.id).toBe("p-billing");
+
+      view.unmount();
+
+      const restored = renderWithClient(
+        <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+        client,
+        { withRouter },
+      );
+      await waitFor(() => {
+        expect(restored.queryClient.getQueryData(["snapshot"])).toBeDefined();
+      });
+      const restoredBox = (
+        mode === "ongoing"
+          ? await screen.findByRole("combobox", { name: "Message" })
+          : await screen.findByRole("textbox", { name: "Message" })
+      ) as HTMLTextAreaElement;
+      const restoredPicker = await screen.findByTestId("home-project-target-picker");
+      const restoredSelect = screen.getByTestId("home-project-target-select") as HTMLSelectElement;
+      expect(restoredPicker.getAttribute("data-selected")).toBe("true");
+      expect(restoredSelect.value).toBe("p-billing");
+      expect(screen.getByTestId("home-project-target-label").textContent).toBe("Billing");
+      expect(restoredBox.value).toBe("Keep this draft text");
+
+      fireEvent.click(screen.getByTestId("home-project-target-clear"));
+      expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+      expect(restoredBox.value).toBe("Keep this draft text");
+
+      await openHomeTargetSelect(restoredBox, "/project");
+      expect(screen.getByTestId("home-project-target-picker")).toBeTruthy();
+
+      restored.unmount();
+    }
+  });
+
+  it("routes plain questions naming a project to orchestrator and full /pm directives to PM without showing target UI (#2241)", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const orchSession = baseSnap.sessions.find((s) => s.role === "orchestrator" && !s.archivedAt);
+    if (!orchSession) throw new Error("expected active orchestrator session");
+
+    for (const mode of ["empty", "ongoing"] as const) {
+      useComposerStore.setState({ drafts: {} });
+      useLocaleStore.setState({ language: "en" });
+      const sendOrchestrator = vi.fn(async () => ({
+        sessionId: orchSession.id,
+        status: "sent" as const,
+      }));
+      const sendHomeProjectRequest = vi.fn(
+        async (req: HomeProjectRequestInput): Promise<HomeProjectRequestResult> => ({
+          kind: "delivered",
+          bindingId: `hb-${mode}-1`,
+          homeMessageId: `hm-${mode}-1`,
+          projectId: req.projectName === "Billing" ? "p-billing" : "p-storefront",
+          sessionId: "sess-pm-direct",
+        }),
+      );
+      const client = {
+        ...baseClient,
+        ...(mode === "empty"
+          ? {
+              getSnapshot: async () => {
+                const s = await baseClient.getSnapshot();
+                return {
+                  ...s,
+                  sessions: s.sessions.filter((x) => x.role === "agent"),
+                  roleSessions: { orchestrator: null, pms: {} },
+                };
+              },
+            }
+          : {}),
+        orchestration: {
+          ...baseClient.orchestration,
+          send: sendOrchestrator,
+          sendHomeProjectRequest,
+        },
+      };
+
+      const view = renderWithClient(
+        <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+        client,
+        { withRouter: mode === "ongoing" },
+      );
+
+      await waitFor(() => {
+        expect(view.queryClient.getQueryData(["snapshot"])).toBeDefined();
+      });
+      const box = (
+        mode === "ongoing"
+          ? await screen.findByRole("combobox", { name: "Message" })
+          : await screen.findByRole("textbox", { name: "Message" })
+      ) as HTMLTextAreaElement;
+
+      const plainQuestion =
+        mode === "empty" ? "Storefront 현재 상태 알려줘" : "How is Storefront going?";
+      fireEvent.change(box, { target: { value: plainQuestion } });
+      expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+      fireEvent.keyDown(box, { key: "Enter" });
+
+      await waitFor(() => expect(sendOrchestrator).toHaveBeenCalledTimes(1));
+      expect(sendOrchestrator.mock.calls[0]?.[0]).toBe("orchestrator");
+      expect(sendOrchestrator.mock.calls[0]?.[1]).toBeNull();
+      expect(sendOrchestrator.mock.calls[0]?.[2]).toMatchObject({ text: plainQuestion });
+      expect(sendHomeProjectRequest).not.toHaveBeenCalled();
+
+      const directive =
+        mode === "empty"
+          ? "/pm Storefront Run release check"
+          : "/project Billing Summarize open blockers";
+      fireEvent.change(box, { target: { value: directive } });
+      expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+      fireEvent.keyDown(box, { key: "Enter" });
+
+      await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
+      expect(sendOrchestrator).toHaveBeenCalledTimes(1);
+      expect(sendHomeProjectRequest.mock.calls[0]?.[0]).toMatchObject(
+        mode === "empty"
+          ? { projectName: "Storefront", content: "Run release check" }
+          : { projectName: "Billing", content: "Summarize open blockers" },
+      );
+      expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
+
+      view.unmount();
+    }
   });
 });

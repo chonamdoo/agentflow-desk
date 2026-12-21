@@ -1,7 +1,7 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { ArrowUp, ChevronDown, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import { Fragment, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
@@ -11,6 +11,7 @@ import {
   composerPlaceholderKeys,
   isSendKey,
 } from "@/components/composer/composer-box";
+import { ComposerSubmitButton } from "@/components/composer/composer-frame";
 import { parseSideChatDraft } from "@/components/composer/side-chat-command";
 import { clearSubmittedDraft } from "@/components/composer/submitted-draft";
 import {
@@ -24,7 +25,6 @@ import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
 import { Button } from "@/components/ui/button";
 import { HomeProjectRequestCard, HomeProjectTargetPicker } from "@/components/ui/design-system";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useClient } from "@/lib/api";
 import type { OrchestrationRole } from "@/lib/api/feature-apis";
 import { useI18n } from "@/lib/i18n";
@@ -80,6 +80,27 @@ export function usePmWorkspace(projectId: string | undefined) {
       ? project
       : undefined;
   return { session, starterProject };
+}
+
+function renderHomeTargetSelector(
+  controller: HomeProjectRequestController | null,
+  disabled: boolean,
+) {
+  if (
+    !controller ||
+    !controller.showTargetPicker ||
+    (controller.projects.length === 0 && !controller.selectedProjectId)
+  ) {
+    return undefined;
+  }
+  return (
+    <HomeProjectTargetPicker
+      projects={controller.projects}
+      selectedProjectId={controller.selectedProjectId}
+      disabled={disabled}
+      onSelect={controller.setSelectedProjectId}
+    />
+  );
 }
 
 export function StartComposer({
@@ -402,25 +423,12 @@ export function StartComposer({
               ? "composer.placeholder.orchestratorEmpty"
               : composerPlaceholderKeys[role],
         )}
-        attachText={focusedStart ? t("pm.start.attach") : undefined}
-        beforeAttach={
-          focusedStart && project ? (
-            <Button variant="ghost" size="icon" className="pm-options" asChild>
-              <Link
-                to="/projects/$projectId"
-                params={{ projectId: project.id }}
-                search={{ tab: "settings" }}
-                aria-label={t("project.settingsBtn")}
-              >
-                <SlidersHorizontal aria-hidden="true" />
-              </Link>
-            </Button>
-          ) : undefined
-        }
+        hasOverflow={Boolean(focusedStart && project)}
         onKeyDown={onKeyDown}
         onCaret={setCaret}
         onOpenSuggestions={suggestions.reopen}
         textareaRef={ref}
+        aboveBox={renderHomeTargetSelector(activeHomeController, isBusy)}
         pinnedBanner={pinnedBanner}
         projectStart={focusedStart}
         focusOnMount={(role === "orchestrator" || focusedStart) && !drawerNav}
@@ -460,43 +468,35 @@ export function StartComposer({
         }
         options={
           focusedStart && project ? (
-            <>
-              <Button variant="ghost" size="sm" className="pm-provider" asChild>
-                <Link to="/settings/$section" params={{ section: "providers" }}>
-                  <span className="truncate">
-                    {[
-                      providerLabel,
-                      project.defaultModel ??
-                        (!project.defaultProvider ? roleDefaults?.model : null),
-                      project.defaultEffort ??
-                        (!project.defaultProvider ? roleDefaults?.effort : null),
-                    ]
-                      .filter(Boolean)
-                      .join(" · ") || t("project.settingsBtn")}
-                  </span>
-                  <ChevronDown aria-hidden="true" />
-                </Link>
-              </Button>
-              <Popover>
-                <PopoverTrigger asChild>
-                  <Button variant="ghost" size="sm" type="button" className="pm-permission">
-                    {t("role.readonly")}
+            <div className="message-options flex flex-nowrap items-center justify-end gap-1.5">
+              <div className="message-settings">
+                <Button variant="ghost" size="icon" className="pm-options" asChild>
+                  <Link
+                    to="/projects/$projectId"
+                    params={{ projectId: project.id }}
+                    search={{ tab: "settings" }}
+                    aria-label={t("project.settingsBtn")}
+                  >
+                    <SlidersHorizontal aria-hidden="true" />
+                  </Link>
+                </Button>
+                <Button variant="ghost" size="sm" className="pm-provider" asChild>
+                  <Link to="/settings/$section" params={{ section: "providers" }}>
+                    <span className="truncate">
+                      {[
+                        providerLabel,
+                        project.defaultModel ??
+                          (!project.defaultProvider ? roleDefaults?.model : null),
+                        project.defaultEffort ??
+                          (!project.defaultProvider ? roleDefaults?.effort : null),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || t("project.settingsBtn")}
+                    </span>
                     <ChevronDown aria-hidden="true" />
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent align="start" side="top" aria-label={t("role.readonly")}>
-                  {t("role.readonlyTip")}
-                </PopoverContent>
-              </Popover>
-            </>
-          ) : activeHomeController ? (
-            <div className="flex min-w-0 flex-1 items-center">
-              <HomeProjectTargetPicker
-                projects={activeHomeController.projects}
-                selectedProjectId={activeHomeController.selectedProjectId}
-                disabled={isBusy}
-                onSelect={activeHomeController.setSelectedProjectId}
-              />
+                  </Link>
+                </Button>
+              </div>
             </div>
           ) : undefined
         }
@@ -515,19 +515,11 @@ export function StartComposer({
           )
         }
       >
-        <Button
-          size="icon-sm"
-          className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
-          data-composer-submit=""
+        <ComposerSubmitButton
           onClick={() => void submit()}
           disabled={!canSend || isBusy}
           aria-label={t(focusedStart ? "pm.start.send" : "role.send")}
-        >
-          <span className="message-submit-label">
-            {t(focusedStart ? "pm.start.send" : "role.send")}
-          </span>
-          <ArrowUp />
-        </Button>
+        />
       </ComposerBox>
     </>
   );
@@ -599,15 +591,8 @@ export function RoleChat({
               <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
             ) : undefined
           }
-          composerExtraOptions={
-            isHome ? (
-              <HomeProjectTargetPicker
-                projects={homeController.projects}
-                selectedProjectId={homeController.selectedProjectId}
-                disabled={homeController.isBusy}
-                onSelect={homeController.setSelectedProjectId}
-              />
-            ) : undefined
+          composerAboveBox={
+            isHome ? renderHomeTargetSelector(homeController, homeController.isBusy) : undefined
           }
           checkInterceptSend={isHome ? homeController.checkIntercept : undefined}
           onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}

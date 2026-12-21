@@ -5,7 +5,9 @@ import { Composer } from "@/components/composer/composer";
 import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
+import { ThinkPage } from "@/routes/think";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
@@ -75,6 +77,7 @@ function pasteImage(target: HTMLElement) {
 
 beforeEach(() => {
   useComposerStore.setState({ drafts: {} });
+  useLocaleStore.setState({ language: "en" });
   speech.last = null;
 });
 
@@ -279,5 +282,151 @@ describe("RoleChat before the role session exists", () => {
       expect(state?.items["i-live-1"]?.item.kind).toBe("user_message");
     });
     expect(screen.queryByText("Couldn't load this session")).toBeNull();
+  });
+
+  it("renders shared icon-only + and ↑ actions without default readonly label or idle ellipsis across Home, PM start, focused PM start, ongoing role chat, and Think (#2241)", async () => {
+    const assertSharedIconActions = (
+      container: HTMLElement,
+      {
+        attachName,
+        submitName,
+        expectMore,
+      }: { attachName: string; submitName: string; expectMore: boolean },
+    ) => {
+      const tools = container.querySelector(".message-tools");
+      expect(tools).toBeTruthy();
+      const attach = tools?.querySelector("button.message-attach") as HTMLButtonElement | null;
+      const submit = tools?.querySelector("button[data-composer-submit]") as HTMLButtonElement | null;
+      expect(attach).toBeTruthy();
+      expect(submit).toBeTruthy();
+      expect(attach?.getAttribute("aria-label")).toBe(attachName);
+      expect(attach?.textContent).toBe("");
+      expect(attach?.querySelector("svg")).toBeTruthy();
+      expect(attach?.querySelector("span")).toBeNull();
+      expect(submit?.getAttribute("aria-label")).toBe(submitName);
+      expect(submit?.textContent).toBe("");
+      expect(submit?.querySelector("svg")).toBeTruthy();
+      const dock = container.querySelector(".message-dock");
+      expect(dock).toBeTruthy();
+      expect(container.querySelector(".message-submit-label")).toBeNull();
+      expect(container.querySelector(".pm-permission")).toBeNull();
+      expect(dock?.textContent).not.toMatch(/Read-only|읽기 전용/);
+      expect(tools?.querySelector(".message-more") !== null).toBe(expectMore);
+      const firstAction = tools?.querySelector("button, a");
+      expect(firstAction).toBe(attach);
+    };
+
+    const homeEmpty = renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+      freshInstall(),
+    );
+    assertSharedIconActions(homeEmpty.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectMore: false,
+    });
+    homeEmpty.unmount();
+
+    const pmStart = renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" empty={() => null} />,
+      freshInstall(),
+    );
+    await screen.findByText("Storefront · Chat");
+    assertSharedIconActions(pmStart.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectMore: false,
+    });
+    pmStart.unmount();
+
+    const pmFocused = renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" focusedStart empty={() => null} />,
+      freshInstall(),
+      { withRouter: true },
+    );
+    await waitFor(() => expect(pmFocused.container.querySelector(".pm-provider")).toBeTruthy());
+    assertSharedIconActions(pmFocused.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectMore: true,
+    });
+    expect(pmFocused.container.querySelector(".message-settings .pm-options")).toBeTruthy();
+    expect(pmFocused.container.querySelector(".message-settings .pm-provider")).toBeTruthy();
+    const focusedSubmit = pmFocused.container.querySelector(
+      "button[data-composer-submit]",
+    ) as HTMLButtonElement;
+    expect(focusedSubmit.disabled).toBe(true);
+    act(() => {
+      useComposerStore.getState().setText(roleDraftKey("pm", "p-storefront"), "Check release scope");
+    });
+    expect(focusedSubmit.disabled).toBe(false);
+    pmFocused.unmount();
+
+    const baseClient = createMockClient();
+    const homeOngoing = renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+      baseClient,
+      { withRouter: true },
+    );
+    await waitFor(() =>
+      expect(homeOngoing.container.querySelector(".message-role-options")).toBeTruthy(),
+    );
+    assertSharedIconActions(homeOngoing.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectMore: false,
+    });
+    homeOngoing.unmount();
+
+    const pmOngoing = renderWithClient(
+      <RoleChat kind="pm" projectId="p-storefront" empty={() => null} />,
+      baseClient,
+      { withRouter: true },
+    );
+    await waitFor(() =>
+      expect(pmOngoing.container.querySelector(".message-role-options")).toBeTruthy(),
+    );
+    assertSharedIconActions(pmOngoing.container, {
+      attachName: "Attach files",
+      submitName: "Send",
+      expectMore: false,
+    });
+    pmOngoing.unmount();
+
+    const steerable = renderWithClient(
+      <Composer
+        draftKey="steer-overflow-test"
+        source={{ kind: "project", projectId: "p-storefront", provider: null }}
+        placeholder="Message"
+        options={null}
+        running
+        canSteer
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      freshInstall(),
+    );
+    act(() => {
+      useComposerStore.getState().setText("steer-overflow-test", "follow-up");
+    });
+    assertSharedIconActions(steerable.container, {
+      attachName: "Attach files",
+      submitName: "Queue message",
+      expectMore: true,
+    });
+    steerable.unmount();
+
+    const think = renderWithClient(<ThinkPage />, freshInstall(), { withRouter: true });
+    const thinkSubmit = (await screen.findByTestId("everyday-start-button")) as HTMLButtonElement;
+    expect(thinkSubmit.hasAttribute("data-composer-submit")).toBe(true);
+    expect(thinkSubmit.textContent).toBe("");
+    expect(thinkSubmit.querySelector("svg")).toBeTruthy();
+    expect(thinkSubmit.getAttribute("aria-label")).toBeTruthy();
+    expect(thinkSubmit.disabled).toBe(true);
+    fireEvent.change(screen.getByTestId("everyday-prompt-input"), {
+      target: { value: "Outline the product plan" },
+    });
+    expect(thinkSubmit.disabled).toBe(false);
+    think.unmount();
   });
 });

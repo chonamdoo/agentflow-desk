@@ -1,10 +1,11 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
 import { RoleChat } from "@/components/orchestration/role-chat";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { useComposerStore } from "@/stores/composer";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const PROJECT = "p-storefront";
@@ -18,6 +19,15 @@ function renderComposer() {
     searchProjectMentions: vi.fn(async () => [
       { path: "README.md", kind: "file" as const },
       { path: "src/index.ts", kind: "file" as const },
+    ]),
+    listProjectSlashCommands: vi.fn(async () => [
+      { name: "compact", description: "Compact conversation", kind: "command" as const },
+      {
+        name: "review-diff",
+        description: "Review diff",
+        kind: "skill" as const,
+        provider: "fake",
+      },
     ]),
   };
   renderWithClient(
@@ -48,9 +58,13 @@ function typeCharAtCaret(box: HTMLTextAreaElement, ch: string) {
 describe("Composer mention insertion caret determinism (#1169)", () => {
   beforeEach(() => {
     useComposerStore.setState({ drafts: {} });
+    act(() => {
+      useLocaleStore.getState().setLanguage("en");
+    });
   });
 
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
   });
 
@@ -188,5 +202,176 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
     }
 
     expect(selSpy).not.toHaveBeenCalled();
+  });
+
+  it("omits @ and / shortcut buttons across Composer and RoleChat (#2241)", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const freshClient: CodeDenClient = {
+      ...client,
+      getSnapshot: async () => ({
+        ...snapshot,
+        sessions: snapshot.sessions.filter((s) => s.role === "agent"),
+        roleSessions: { orchestrator: null, pms: {} },
+      }),
+    };
+
+    for (const language of ["en", "ko"] as const) {
+      act(() => {
+        useLocaleStore.getState().setLanguage(language);
+      });
+      const attachLabel = language === "ko" ? "파일 첨부" : "Attach files";
+      const moreLabel = language === "ko" ? "더보기" : "More";
+      const sendLabel = language === "ko" ? "전송" : "Send";
+      const voicePattern = language === "ko" ? /받아쓰기/ : /Dictat/i;
+
+      const { container } = renderWithClient(
+        <Composer
+          draftKey={`${KEY}-${language}`}
+          source={{ kind: "project", projectId: PROJECT, provider: "fake" }}
+          placeholder="Message"
+          options={null}
+          sending={false}
+          onSend={vi.fn()}
+        />,
+        freshClient,
+      );
+      expect(container.querySelector(".message-shortcuts")).toBeNull();
+      expect(screen.queryByRole("button", { name: /^@\s*(Mention|멘션)$/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^\/\s*(Skills|스킬)$/ })).toBeNull();
+      expect(screen.getByRole("button", { name: attachLabel })).toBe(
+        container.querySelector("button.message-attach"),
+      );
+      expect(container.querySelector("button.message-more")).toBeNull();
+      expect(screen.queryByRole("button", { name: moreLabel })).toBeNull();
+      expect(screen.getByRole("button", { name: voicePattern })).toBe(
+        container.querySelector(".message-voice button"),
+      );
+      expect(screen.getByRole("button", { name: sendLabel })).toBe(
+        container.querySelector("button[data-composer-submit]"),
+      );
+      cleanup();
+
+      const { container: overflowContainer } = renderWithClient(
+        <Composer
+          draftKey={`${KEY}-overflow-${language}`}
+          source={{ kind: "project", projectId: PROJECT, provider: "fake" }}
+          placeholder="Message"
+          options={
+            <div className="message-settings">
+              <button type="button">Permissions</button>
+            </div>
+          }
+          hasOverflowOptions
+          sending={false}
+          onSend={vi.fn()}
+        />,
+        freshClient,
+      );
+      expect(overflowContainer.querySelector(".message-shortcuts")).toBeNull();
+      const moreButton = screen.getByRole("button", { name: moreLabel });
+      expect(moreButton).toBe(overflowContainer.querySelector("button.message-more"));
+      expect(moreButton.getAttribute("aria-expanded")).toBe("false");
+      const tools = overflowContainer.querySelector(".message-tools");
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+      fireEvent.click(moreButton);
+      expect(moreButton.getAttribute("aria-expanded")).toBe("true");
+      expect(tools?.getAttribute("data-expanded")).toBe("true");
+      fireEvent.click(moreButton);
+      expect(moreButton.getAttribute("aria-expanded")).toBe("false");
+      expect(tools?.getAttribute("data-expanded")).toBe("false");
+      cleanup();
+
+      const { container: steerContainer } = renderWithClient(
+        <Composer
+          draftKey={`${KEY}-steer-${language}`}
+          source={{ kind: "project", projectId: PROJECT, provider: "fake" }}
+          placeholder="Message"
+          options={null}
+          running
+          canSteer
+          sending={false}
+          onSend={vi.fn()}
+        />,
+        freshClient,
+      );
+      expect(screen.getByRole("button", { name: moreLabel })).toBe(
+        steerContainer.querySelector("button.message-more"),
+      );
+      cleanup();
+    }
+
+    const { container: roleContainer } = renderWithClient(
+      <RoleChat kind="pm" projectId={PROJECT} focusedStart empty={() => null} />,
+      freshClient,
+      { withRouter: true },
+    );
+    await screen.findByTestId("role-chat-start");
+    const roleMore = await screen.findByRole("button", { name: "더보기" });
+    expect(roleContainer.querySelector(".message-shortcuts")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^@\s*(Mention|멘션)$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^\/\s*(Skills|스킬)$/ })).toBeNull();
+    expect(roleContainer.querySelector("button.message-attach")).not.toBeNull();
+    expect(roleMore).toBe(roleContainer.querySelector("button.message-more"));
+    expect(roleMore.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(roleMore);
+    expect(roleMore.getAttribute("aria-expanded")).toBe("true");
+    expect(roleContainer.querySelector(".message-tools")?.getAttribute("data-expanded")).toBe(
+      "true",
+    );
+    expect(roleContainer.querySelector(".message-voice button")).not.toBeNull();
+    cleanup();
+
+    const { container: homeContainer } = renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
+      freshClient,
+      { withRouter: true },
+    );
+    await screen.findByTestId("role-chat-start");
+    expect(homeContainer.querySelector(".message-shortcuts")).toBeNull();
+    expect(homeContainer.querySelector("button.message-more")).toBeNull();
+    expect(screen.queryByRole("button", { name: "더보기" })).toBeNull();
+  });
+
+  it("opens, dismisses, reopens, and inserts @ and / via real typing (#2241)", async () => {
+    const box = renderComposer();
+    expect(document.querySelector(".message-shortcuts")).toBeNull();
+
+    fireEvent.change(box, { target: { value: "@", selectionStart: 1, selectionEnd: 1 } });
+    await screen.findByRole("option", { name: "README.md, file" });
+
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    fireEvent.change(box, { target: { value: "@R", selectionStart: 2, selectionEnd: 2 } });
+    const reopenedMention = await screen.findByRole("option", { name: "README.md, file" });
+    fireEvent.mouseDown(reopenedMention);
+    expect(box.value).toBe("@README.md ");
+    expect(box.selectionStart).toBe("@README.md ".length);
+
+    fireEvent.change(box, { target: { value: "/", selectionStart: 1, selectionEnd: 1 } });
+    const slashList = await screen.findByRole("listbox", { name: "Commands & skills" });
+    const commandsGroup = await within(slashList).findByRole("group", { name: "Commands" });
+    expect(
+      await within(commandsGroup).findByRole("option", { name: "/compact, command" }),
+    ).toBeTruthy();
+    const skillsGroup = await within(slashList).findByRole("group", { name: "Skills" });
+    expect(
+      await within(skillsGroup).findByRole("option", { name: "/skill:review-diff, skill" }),
+    ).toBeTruthy();
+
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    fireEvent.change(box, { target: { value: "/rev", selectionStart: 4, selectionEnd: 4 } });
+    const reopenedSlash = await screen.findByRole("listbox", { name: "Commands & skills" });
+    const reopenedSkills = await within(reopenedSlash).findByRole("group", { name: "Skills" });
+    const skillOption = await within(reopenedSkills).findByRole("option", {
+      name: "/skill:review-diff, skill",
+    });
+    fireEvent.mouseDown(skillOption);
+    expect(box.value).toBe("/skill:review-diff ");
+    expect(box.selectionStart).toBe("/skill:review-diff ".length);
+    expect(box.selectionEnd).toBe("/skill:review-diff ".length);
   });
 });

@@ -258,6 +258,7 @@ describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ proj
     renderWithClient(<HomePage />, client, { withRouter: true });
 
     expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
     expect(screen.getByText("무엇을 도와드릴까요?")).toBeTruthy();
     expect(screen.getByText("AI 동료들과 함께 일하는 공간")).toBeTruthy();
     expect(screen.getByText("보내기 전에 내용을 고칠 수 있어요.")).toBeTruthy();
@@ -665,12 +666,15 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     };
 
     renderWithClient(<HomePage />, client, { withRouter: true });
+    await screen.findByTestId("home-starter-writing");
+    expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
+
+    const box = screen.getByLabelText(MESSAGES.ko["composer.messageAria"]) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/pm" } });
     const select = await screen.findByTestId("home-project-target-select");
     fireEvent.change(select, { target: { value: "p-storefront" } });
+    expect(box.value).toBe("");
 
-    const box = screen.getByRole("textbox", {
-      name: MESSAGES.ko["composer.messageAria"],
-    }) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "읽기 전용 권한 테스트" } });
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
 

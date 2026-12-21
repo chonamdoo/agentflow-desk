@@ -122,6 +122,7 @@ export function ThreadView({
   empty,
   focusItemId,
   aboveComposer,
+  composerAboveBox,
   composerExtraOptions,
   pinnedBanner,
   beforeSend,
@@ -138,6 +139,7 @@ export function ThreadView({
   empty?: React.ReactNode;
   focusItemId?: string;
   aboveComposer?: React.ReactNode;
+  composerAboveBox?: React.ReactNode;
   composerExtraOptions?: React.ReactNode;
   pinnedBanner?: React.ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
@@ -349,6 +351,7 @@ export function ThreadView({
                 session={session}
                 running={running}
                 checking={checking}
+                aboveBox={composerAboveBox}
                 extraOptions={composerExtraOptions}
                 beforeSend={beforeSend}
                 onSendSuccess={onSendSuccess}

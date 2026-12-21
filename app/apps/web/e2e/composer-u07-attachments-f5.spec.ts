@@ -94,14 +94,21 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     const { project: projectB } = (await resB.json()) as { project: { id: string } };
 
     await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+    await expect(textarea).toBeEnabled();
+    await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
+    await textarea.fill("/pm");
     const target = page.getByTestId("home-project-target-select");
+    await expect(target).toBeVisible();
     await target.selectOption(projectA.id);
+    await expect(textarea).toHaveValue("");
     await textarea.fill("Only for the first project's PM");
     await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("home-project-target-picker")).toBeVisible();
     await expect(target).toHaveValue(projectA.id);
     await expect(textarea).toHaveValue("Only for the first project's PM");
     await textarea.fill("");
     await page.getByTestId("home-project-target-clear").click();
+    await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
 
     const newSuffix = "U07 new conversation F5 recovery";
     const newDraftText = `@README.md ${newSuffix}`;

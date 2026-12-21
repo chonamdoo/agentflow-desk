@@ -59,12 +59,13 @@ use crate::bot_avatars::{
 };
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
-    ComposerToolHost, CursorBlink, add_composer_attachments, add_composer_clipboard_images,
-    build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
-    clipboard_item_images, compose_prompt_with_attachments, compute_wrapped_caret,
-    hit_test_wrapped_lines, merge_prefill_text, paint_wrapped_selection,
-    remove_composer_attachment, render_attach_button, render_attachment_chips,
-    render_composer_card, visual_vertical_move_utf8,
+    ComposerSendButton, ComposerSendButtonColors, ComposerToolHost, CursorBlink,
+    add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
+    clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
+    compose_prompt_with_attachments, compute_wrapped_caret, hit_test_wrapped_lines,
+    merge_prefill_text, paint_wrapped_selection, remove_composer_attachment, render_attach_button,
+    render_attachment_chips, render_composer_card, render_composer_send_button,
+    visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
 use crate::evidence_decision_card::BlockProvenance;
@@ -14237,24 +14238,21 @@ impl BotsPane {
                     .flex_shrink_0()
                     .tooltip(build_room_hint_tooltip("대화 멈추기", palette))
                 } else {
-                    layout
-                        .submit()
-                        .id("room-submit-btn")
-                        .bg(submit_style.bg)
-                        .when_some(submit_style.border, |el, border_color| {
-                            el.border_1().border_color(border_color)
-                        })
-                        .shadow(palette.lift_1())
-                        .cursor_pointer()
-                        .tooltip(build_room_hint_tooltip(submit_tooltip, palette))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    let pane_for_send = cx.entity().clone();
+                    let colors = ComposerSendButtonColors {
+                        bg: submit_style.bg,
+                        fg: submit_style.fg,
+                        border: submit_style.border,
+                    };
+                    let send_spec =
+                        ComposerSendButton::standard("room-submit-btn", palette, can_submit)
+                            .with_colors(colors)
+                            .with_tooltip(submit_tooltip);
+                    render_composer_send_button(send_spec, layout, palette, move |_, cx| {
+                        pane_for_send.update(cx, |this, cx| {
                             this.trigger_submit(cx);
-                        }))
-                        .child(icon_svg(
-                            IconName::ArrowUp,
-                            crate::theme::component_size::ICON_LG,
-                            Hsla::from(submit_style.fg),
-                        ))
+                        });
+                    })
                 }),
         );
 
@@ -14732,7 +14730,6 @@ impl BotsPane {
         let can_submit = !disabled
             && (!self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty())
             && !self.composer.is_composing();
-        let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
         let current_text = self.composer.text().to_string();
 
         let placeholder: SharedString = if let Some(reason) = self.read_only_send_reason() {
@@ -15141,23 +15138,22 @@ impl BotsPane {
                                     )
                                     .flex_shrink_0()
                                 } else {
-                                    layout
-                                        .submit()
-                                        .id("bots-run-submit-btn")
-                                        .bg(submit_bg)
-                                        .hover(|s| s.shadow(palette.lift_2()))
-                                        .active(|s| s.shadow(palette.lift_1()))
-                                        .shadow(palette.lift_1())
-                                        .flex_shrink_0()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_submit(cx);
-                                        }))
-                                        .child(icon_svg(
-                                            IconName::ArrowUp,
-                                            crate::theme::component_size::ICON_LG,
-                                            Hsla::from(submit_fg),
-                                        ))
+                                    let pane_for_send = cx.entity().clone();
+                                    let spec = ComposerSendButton::standard(
+                                        "bots-run-submit-btn",
+                                        palette,
+                                        can_submit,
+                                    );
+                                    render_composer_send_button(
+                                        spec,
+                                        layout,
+                                        palette,
+                                        move |_, cx| {
+                                            pane_for_send.update(cx, |this, cx| {
+                                                this.trigger_submit(cx);
+                                            });
+                                        },
+                                    )
                                 },
                             ),
                     ),

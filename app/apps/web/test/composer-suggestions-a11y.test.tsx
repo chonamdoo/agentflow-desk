@@ -1,4 +1,5 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
 import type { CodeDenClient } from "@/lib/api/client";
@@ -9,7 +10,7 @@ import { renderWithClient } from "./utils";
 const PROJECT = "p-storefront";
 const KEY = "a11y";
 
-function renderComposer() {
+function renderComposer(opts?: { hasOverflowOptions?: boolean; options?: ReactNode }) {
   const client: CodeDenClient = {
     ...createMockClient(),
     listProjectSlashCommands: vi.fn(async () => [
@@ -26,7 +27,8 @@ function renderComposer() {
       draftKey={KEY}
       source={{ kind: "project", projectId: PROJECT, provider: "fake" }}
       placeholder="Message the agent"
-      options={null}
+      options={opts?.options ?? null}
+      hasOverflowOptions={opts?.hasOverflowOptions}
       sending={false}
       onSend={vi.fn()}
     />,
@@ -43,24 +45,131 @@ beforeEach(() => {
 });
 
 describe("the composer's `/` and `@` menu for screen readers", () => {
-  it("opens the file and command menus without dropping existing draft text", async () => {
+  it("opens, navigates, dismisses, and inserts `@` and `/` via keyboard", async () => {
     const box = renderComposer();
-    fireEvent.change(box, { target: { value: "Keep this" } });
-    fireEvent.click(screen.getByRole("button", { name: "@ Mention" }));
+    box.focus();
     expect(document.activeElement).toBe(box);
-    expect(box.value).toBe("Keep this @");
-    const file = await screen.findByRole("option", { name: /README.md/ });
-    fireEvent.mouseDown(file);
-    expect(box.value).toBe("Keep this @README.md ");
-    fireEvent.click(screen.getByRole("button", { name: "/ Skills" }));
-    expect(document.activeElement).toBe(box);
-    expect(box.value).toBe("/ Keep this @README.md ");
-    expect(box.selectionStart).toBe(1);
-    expect(box.selectionEnd).toBe(1);
+    expect(document.querySelector(".message-shortcuts")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^@\s*(Mention|멘션)$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^\/\s*(Skills|스킬)$/ })).toBeNull();
 
+    fireEvent.change(box, { target: { value: "Keep this", selectionStart: 9, selectionEnd: 9 } });
+    fireEvent.change(box, {
+      target: { value: "Keep this @", selectionStart: 11, selectionEnd: 11 },
+    });
+    expect(document.activeElement).toBe(box);
+    const fileList = await screen.findByRole("listbox", { name: "Files" });
+    expect(box.getAttribute("aria-expanded")).toBe("true");
+    expect(box.getAttribute("aria-controls")).toBe(fileList.id);
+    const file = await screen.findByRole("option", { name: "README.md, file" });
+    const dir = screen.getByRole("option", { name: "src, folder" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(file.id);
+    await waitFor(() => expect(status().textContent).toBe("2 results"));
+
+    fireEvent.keyDown(box, { key: "ArrowDown" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(dir.id);
+    expect(dir.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(file.id);
+
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(box.getAttribute("aria-expanded")).toBe("false");
+    expect(box.hasAttribute("aria-controls")).toBe(false);
+    expect(box.hasAttribute("aria-activedescendant")).toBe(false);
+    expect(status().textContent).toBe("");
+    expect(document.activeElement).toBe(box);
+
+    fireEvent.change(box, {
+      target: { value: "Keep this @R", selectionStart: 12, selectionEnd: 12 },
+    });
+    const reopenedFileList = await screen.findByRole("listbox", { name: "Files" });
+    expect(box.getAttribute("aria-controls")).toBe(reopenedFileList.id);
+    const reopenedFile = await screen.findByRole("option", { name: "README.md, file" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(reopenedFile.id);
+    await waitFor(() => expect(status().textContent).toBe("2 results for @R"));
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box.value).toBe("Keep this @README.md ");
+    expect(document.activeElement).toBe(box);
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(box.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.change(box, {
+      target: { value: "/Keep this @README.md ", selectionStart: 1, selectionEnd: 1 },
+    });
+    expect(document.activeElement).toBe(box);
+    const commandList = await screen.findByRole("listbox", { name: "Commands & skills" });
+    expect(box.getAttribute("aria-expanded")).toBe("true");
+    expect(box.getAttribute("aria-controls")).toBe(commandList.id);
     const command = await screen.findByRole("option", { name: "/release, command" });
-    fireEvent.mouseDown(command);
+    const skill = screen.getByRole("option", { name: "/skill:review, skill" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(command.id);
+    await waitFor(() => expect(status().textContent).toBe("2 results"));
+
+    fireEvent.keyDown(box, { key: "ArrowDown" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(skill.id);
+    expect(skill.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(command.id);
+
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(box.getAttribute("aria-expanded")).toBe("false");
+    expect(box.hasAttribute("aria-controls")).toBe(false);
+    expect(box.hasAttribute("aria-activedescendant")).toBe(false);
+    expect(status().textContent).toBe("");
+    expect(document.activeElement).toBe(box);
+
+    fireEvent.change(box, {
+      target: { value: "/rKeep this @README.md ", selectionStart: 2, selectionEnd: 2 },
+    });
+    const reopenedCommandList = await screen.findByRole("listbox", { name: "Commands & skills" });
+    expect(box.getAttribute("aria-controls")).toBe(reopenedCommandList.id);
+    const reopenedCommand = await screen.findByRole("option", { name: "/release, command" });
+    expect(box.getAttribute("aria-activedescendant")).toBe(reopenedCommand.id);
+    await waitFor(() => expect(status().textContent).toBe("2 results for /r"));
+
+    fireEvent.keyDown(box, { key: "Tab" });
     expect(box.value).toBe("/release Keep this @README.md ");
+    expect(box.selectionStart).toBe("/release ".length);
+    expect(box.selectionEnd).toBe("/release ".length);
+    expect(document.activeElement).toBe(box);
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(box.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("names icon controls without toolbar shortcuts and shows More only on overflow", () => {
+    renderComposer();
+    expect(document.querySelector(".message-shortcuts")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^@\s*(Mention|멘션)$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^\/\s*(Skills|스킬)$/ })).toBeNull();
+
+    const attach = screen.getByRole("button", { name: "Attach files" });
+    expect(attach.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    const send = screen.getByRole("button", { name: "Send" });
+    expect(send.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(screen.getByRole("button", { name: /Dictat/i })).toBeTruthy();
+    expect(document.querySelector("button.message-more")).toBeNull();
+    expect(screen.queryByRole("button", { name: "More" })).toBeNull();
+    cleanup();
+
+    renderComposer({
+      hasOverflowOptions: true,
+      options: (
+        <div className="message-settings">
+          <button type="button">Permissions</button>
+        </div>
+      ),
+    });
+    expect(document.querySelector(".message-shortcuts")).toBeNull();
+    const more = screen.getByRole("button", { name: "More" });
+    expect(more.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(more);
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(more);
+    expect(more.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("is a collapsed list combobox until a trigger is typed", () => {

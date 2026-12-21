@@ -42,11 +42,12 @@ use gpui::{
 
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
-    ComposerToolHost, CursorBlink, add_composer_attachments, add_composer_clipboard_images,
-    build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
-    clipboard_item_images, compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines,
-    paint_wrapped_selection, remove_composer_attachment, render_attach_button,
-    render_composer_card, render_thread_attachments, visual_vertical_move_utf8,
+    ComposerSendButton, ComposerToolHost, CursorBlink, add_composer_attachments,
+    add_composer_clipboard_images, build_composer_text_runs, clamp_composer_scroll,
+    cleanup_clipboard_temp_attachment, clipboard_item_images, compute_wrapped_caret,
+    estimate_wrapped_rows, hit_test_wrapped_lines, paint_wrapped_selection,
+    remove_composer_attachment, render_attach_button, render_composer_card,
+    render_composer_send_button, render_thread_attachments, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
@@ -7045,7 +7046,6 @@ impl Render for ThreadPane {
         let send_enabled = lookup || (!turn_active && can_send && has_draft);
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
-        let (send_bg, send_fg) = primary_action_style(palette, send_enabled);
         let selected_detail = self
             .selected_item_id
             .as_deref()
@@ -8181,26 +8181,32 @@ impl Render for ThreadPane {
                                     )
                                     .flex_shrink_0()
                                 } else {
-                                    layout
-                                        .submit()
-                                        .id("thread-send-btn")
-                                        .bg(send_bg)
-                                        .hover(|s| s.shadow(palette.lift_2()))
-                                        .active(|s| s.shadow(palette.lift_1()))
-                                        .shadow(palette.lift_1())
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_send(cx);
-                                        }))
-                                        .child(icon_svg(
-                                            if lookup {
-                                                IconName::Search
-                                            } else {
-                                                IconName::ArrowUp
-                                            },
-                                            crate::theme::component_size::ICON_LG,
-                                            Hsla::from(send_fg),
-                                        ))
+                                    let pane_for_send = cx.entity().clone();
+                                    let spec = if lookup {
+                                        ComposerSendButton::standard(
+                                            "thread-send-btn",
+                                            palette,
+                                            send_enabled,
+                                        )
+                                        .with_icon(IconName::Search)
+                                        .with_tooltip("조회")
+                                    } else {
+                                        ComposerSendButton::standard(
+                                            "thread-send-btn",
+                                            palette,
+                                            send_enabled,
+                                        )
+                                    };
+                                    render_composer_send_button(
+                                        spec,
+                                        layout,
+                                        palette,
+                                        move |_, cx| {
+                                            pane_for_send.update(cx, |this, cx| {
+                                                this.trigger_send(cx);
+                                            });
+                                        },
+                                    )
                                 },
                             ),
                     )

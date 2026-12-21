@@ -8,7 +8,6 @@ import {
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import {
   Archive,
-  ArrowUp,
   FolderTree,
   GitBranch,
   ListPlus,
@@ -51,6 +50,7 @@ import {
   draftInput,
   isSendKey,
 } from "./composer-box";
+import { ComposerSubmitButton } from "./composer-frame";
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
@@ -70,6 +70,8 @@ export function Composer({
   source,
   placeholder,
   options,
+  hasOverflowOptions = false,
+  aboveBox,
   pinnedBanner,
   footer,
   running = false,
@@ -84,6 +86,8 @@ export function Composer({
   source: SuggestionSource;
   placeholder: string;
   options: ReactNode;
+  hasOverflowOptions?: boolean;
+  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   footer?: ReactNode;
   running?: boolean;
@@ -173,6 +177,7 @@ export function Composer({
         open: suggestions.open,
         activeId: activeItem && suggestionOptionId(listId, activeItem),
       }}
+      aboveBox={aboveBox}
       pinnedBanner={pinnedBanner}
       footer={footer}
       menu={
@@ -201,6 +206,7 @@ export function Composer({
         </>
       }
       options={options}
+      hasOverflow={hasOverflowOptions || Boolean(running && canSteer)}
       actions={
         running &&
         canSteer && (
@@ -239,10 +245,7 @@ export function Composer({
           <Square className="size-3 fill-current" />
         </Button>
       ) : (
-        <Button
-          size="icon-sm"
-          className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
-          data-composer-submit=""
+        <ComposerSubmitButton
           onClick={() => submit()}
           disabled={!canSend || sending}
           aria-label={
@@ -252,10 +255,16 @@ export function Composer({
                 : t("composer.queueMessage")
               : t("role.send")
           }
-        >
-          {!running && <span className="message-submit-label">{t("role.send")}</span>}
-          {running ? mode === "steer" && canSteer ? <Zap /> : <ListPlus /> : <ArrowUp />}
-        </Button>
+          icon={
+            running ? (
+              mode === "steer" && canSteer ? (
+                <Zap aria-hidden="true" />
+              ) : (
+                <ListPlus aria-hidden="true" />
+              )
+            ) : undefined
+          }
+        />
       )}
     </ComposerBox>
   );
@@ -308,6 +317,7 @@ export function SessionComposer({
   session,
   running,
   checking = false,
+  aboveBox,
   pinnedBanner,
   extraOptions,
   allowSideChat,
@@ -326,6 +336,7 @@ export function SessionComposer({
   session: Session;
   running: boolean;
   checking?: boolean;
+  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   extraOptions?: ReactNode;
   allowSideChat?: boolean;
@@ -716,6 +727,10 @@ export function SessionComposer({
             </div>
           )
         }
+        hasOverflowOptions={
+          !compact && session.role !== "orchestrator" && session.role !== "pm"
+        }
+        aboveBox={compact ? undefined : aboveBox}
         pinnedBanner={
           missingContext ? (
             <div role="alert" className="px-[var(--s3u)] py-[var(--s2u)] text-sm">
