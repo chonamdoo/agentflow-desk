@@ -2153,6 +2153,64 @@ export async function postCreateBotRoom(
   }
 }
 
+export async function postStopBotConversation(
+  botId: string,
+  conversationId: string,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly botId: string;
+      readonly conversationId: string;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    }
+> {
+  const trimmedBotId = botId.trim();
+  const trimmedConversationId = conversationId.trim();
+  if (!trimmedBotId || !trimmedConversationId) {
+    return { ok: false, error: "답변을 멈추지 못했습니다." };
+  }
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(trimmedBotId)}/conversations/${encodeURIComponent(trimmedConversationId)}/stop`,
+      {
+        method: "POST",
+        credentials: "include",
+      },
+    );
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "답변을 멈추지 못했습니다.");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const body = readRecord(await res.json().catch(() => null));
+    const ackBotId = readOptionalTrimmedString(body?.botId);
+    const ackConversationId = readOptionalTrimmedString(body?.conversationId);
+    if (
+      body?.ok !== true ||
+      ackBotId !== trimmedBotId ||
+      ackConversationId !== trimmedConversationId
+    ) {
+      return { ok: false, error: "답변을 멈추지 못했습니다." };
+    }
+    return {
+      ok: true,
+      botId: ackBotId,
+      conversationId: ackConversationId,
+    };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
 export async function postStopBotRoom(
   roomId: string,
   turnSeq?: number,

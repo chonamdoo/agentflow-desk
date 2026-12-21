@@ -78,6 +78,7 @@ import {
   postControlHandoff,
   postCreateBot,
   postCreateBotRoom,
+  postStopBotConversation,
   postStopBotRoom,
   postToggleEstop,
   previewPackInstall,
@@ -1354,6 +1355,46 @@ function ScopedBotsPage({
     [triggerRefresh],
   );
 
+  const pageAuthEpochRef = useRef(getComposerDraftAuthEpoch());
+  const handleStopBotConversation = useCallback(
+    async (botId: string, conversationId: string): Promise<void> => {
+      const authEpoch = pageAuthEpochRef.current;
+      if (!mountedRef.current || authEpoch !== getComposerDraftAuthEpoch()) return;
+      const trimmedBotId = botId.trim();
+      const trimmedConversationId = conversationId.trim();
+      if (!trimmedBotId || !trimmedConversationId) return;
+      const isSameScope = () => {
+        if (
+          selectedRoomIdRef.current !== null ||
+          effectiveSelectedBotIdRef.current !== trimmedBotId
+        ) {
+          return false;
+        }
+        const currentConversationId =
+          botTranscriptsRef.current[trimmedBotId]?.conversationId?.trim() ?? null;
+        return !currentConversationId || currentConversationId === trimmedConversationId;
+      };
+      if (!isSameScope()) return;
+      setDispatchError(null);
+      const result = await postStopBotConversation(trimmedBotId, trimmedConversationId);
+      if (!mountedRef.current || authEpoch !== getComposerDraftAuthEpoch()) return;
+      if (!result.ok) {
+        if (result.statusCode === 401) {
+          useConnectionStore.getState().setAuth("unauthorized");
+          return;
+        }
+        if (isSameScope()) {
+          setDispatchError(result.error);
+        }
+        return;
+      }
+      if (isSameScope()) {
+        triggerRefresh();
+      }
+    },
+    [triggerRefresh],
+  );
+
   const handleStopRoom = useCallback(
     (roomId: string, turnSeq?: number) => {
       setDispatchError(null);
@@ -2111,6 +2152,7 @@ function ScopedBotsPage({
             liveComputerFrame={liveComputerFrame}
             liveComputerConnected={liveComputerConnected}
             onToggleBotState={handleToggleBotState}
+            onStopBotConversation={handleStopBotConversation}
             onDeleteBot={handleDeleteBot}
             focusBotTrigger={botFocusNonce}
             botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}

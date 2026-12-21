@@ -216,6 +216,83 @@ if (ask === "FAIL") {
     expect(menuOpenRequests).toBe(0);
     expect(autoRequests).toBe(5);
     expect(autoResponses).toBe(5);
+
+    const promptInput = page.getByTestId("bot-run-prompt-input");
+    const submitBtn = page.getByTestId("bot-run-submit-btn");
+    const stopBtn = page.getByTestId("bot-run-stop-btn");
+    const progressCard = page.getByTestId("bot-chat-progress");
+    const msgPath = "/api/bots/context/messages";
+    const mutations: string[] = [];
+    const onMutation = (req: { method(): string; url(): string }) => {
+      const path = new URL(req.url()).pathname;
+      if (!/^(GET|HEAD)$/.test(req.method()) && path.startsWith("/api/bots/"))
+        mutations.push(`${req.method()} ${path}`);
+    };
+    const waitPost = (path: string) =>
+      page.waitForResponse(
+        (r) => r.request().method() === "POST" && new URL(r.url()).pathname === path,
+        { timeout: 10_000 },
+      );
+    const pollPhase = (fn: (r: { messageId?: string; role?: string }) => boolean, ms = 15_000) =>
+      expect.poll(() => lastRow().then((r) => (r && fn(r) ? r.phase : null)), { timeout: ms });
+    const expectStopUi = async () => {
+      await expect(progressCard).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByTestId("bot-chat-streaming")).toHaveCount(0);
+      await expect(page.getByTestId("bot-chat-working")).toHaveCount(0);
+      await expect(stopBtn).toBeVisible();
+      await expect(stopBtn).toBeEnabled();
+      await expect(submitBtn).toHaveCount(0);
+    };
+    page.on("request", onMutation);
+    try {
+      const [sendRes] = await Promise.all([waitPost(msgPath), ask("ASK-STOP")]);
+      expect(sendRes.status()).toBe(201);
+      await pollPhase((r) => r.role === "assistant", 10_000).toBe("pending");
+      const pending = await lastRow();
+      const id = pending.messageId;
+      expect(id).toBeTruthy();
+      expect(pending).toMatchObject({ role: "assistant", phase: "pending" });
+      expect(pending.content ?? "").not.toContain("ANSWER-STOP");
+      await expect(promptInput).toHaveValue("");
+      await expectStopUi();
+      await page.screenshot({ path: test.info().outputPath("bot-ui-stop-progress.png") });
+      await promptInput.fill("후속 질문");
+      await expect(submitBtn).toBeVisible();
+      await expect(submitBtn).toBeEnabled();
+      await expect(submitBtn).not.toHaveAttribute("aria-label", "전송 중...");
+      await expect(stopBtn).toHaveCount(0);
+      await page.screenshot({ path: test.info().outputPath("bot-ui-stop-typed-submit.png") });
+      await promptInput.fill("");
+      await expectStopUi();
+      const stopConv = encodeURIComponent(pending.conversationId);
+      const stopPath = `/api/bots/context/conversations/${stopConv}/stop`;
+      const [stopRes] = await Promise.all([waitPost(stopPath), stopBtn.click()]);
+      expect(stopRes.status()).toBe(200);
+      expect(mutations).toEqual([`POST ${msgPath}`, `POST ${stopPath}`]);
+      await pollPhase((r) => r.messageId === id).toBe("failed");
+      const stopped = await lastRow();
+      expect(stopped).toMatchObject({ messageId: id, role: "assistant", phase: "failed" });
+      expect(stopped.conversationId).toBe(pending.conversationId);
+      expect(stopped.content ?? "").not.toContain("ANSWER-STOP");
+      await expect(progressCard).toHaveCount(0, { timeout: 10_000 });
+      await expect(stopBtn).toHaveCount(0);
+      await expect(submitBtn).toBeVisible();
+      expect((await call("GET", "/bots/context")).bot?.state).toBe("active");
+      await page.screenshot({ path: test.info().outputPath("bot-ui-stop-cancelled.png") });
+      const nextPrompt = "ASK-FIRST after-ui-stop";
+      const [nextRes] = await Promise.all([waitPost(msgPath), ask(nextPrompt)]);
+      expect(nextRes.status()).toBe(201);
+      await pollPhase((r) => r.messageId !== id && r.role === "assistant", 20_000).toBe("done");
+      const { messages } = await call("GET", "/bots/context/messages");
+      expect(messages.at(-2)).toMatchObject({ role: "user", content: nextPrompt });
+      expect(messages.at(-1)).toMatchObject({ role: "assistant", phase: "done" });
+      expect(messages.at(-1)?.content ?? "").toContain("ANSWER-FIRST");
+      expect((await call("GET", "/bots/context")).bot?.state).toBe("active");
+      expect(mutations).toEqual([`POST ${msgPath}`, `POST ${stopPath}`, `POST ${msgPath}`]);
+      await page.screenshot({ path: test.info().outputPath("bot-ui-stop-next-send.png") });
+    } finally {
+      page.off("request", onMutation);
+    }
   } finally {
     await server.stop();
   }

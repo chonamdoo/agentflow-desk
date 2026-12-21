@@ -312,7 +312,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     view.unmount();
   });
 
-  it("accepts ephemeral seq 0 progress, isolates conversations, resets on reconnect/resync, clears derived turn_id on base terminal, and unifies isFinal/statusCode termination", async () => {
+  it("accepts ephemeral seq 0 progress, isolates conversations and composer stop button, resets on reconnect/resync, clears derived turn_id on base terminal, and unifies isFinal/statusCode termination", async () => {
     const client = createMockClient();
     let wsListener: ((msg: UiServerMessage) => void) | null = null;
     let connStateListener: ((state: "connecting" | "open" | "closed") => void) | null = null;
@@ -332,6 +332,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const stopRealtime = startRealtime(client, queryClient);
+    const onStopBotConversation = vi.fn();
+    const onToggleBotState = vi.fn();
 
     try {
       await waitFor(() => {
@@ -389,6 +391,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
           studios={[]}
           afProjects={[]}
           onDispatchTicket={() => {}}
+          onToggleBotState={onToggleBotState}
+          onStopBotConversation={onStopBotConversation}
           botMessages={[
             makeMessage({
               messageId: "user-a",
@@ -404,6 +408,24 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       expect(progressA.getAttribute("data-progress-phase")).toBe("waiting_workspace");
       expect(progressA.textContent).toContain("작업 폴더 대기 중…");
       expect(progressA.textContent).not.toContain("다른 대화 진행 중…");
+      expect(screen.queryByTestId("bot-chat-streaming")).toBeNull();
+      expect(screen.getAllByTestId("bot-run-stop-btn")).toHaveLength(1);
+      expect(convAView.container.querySelectorAll("[data-composer-stop]")).toHaveLength(1);
+      expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
+
+      const promptInput = screen.getByTestId("bot-run-prompt-input");
+      fireEvent.change(promptInput, { target: { value: "후속 질문" } });
+      expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+      expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
+
+      fireEvent.change(promptInput, { target: { value: "" } });
+      expect(screen.getAllByTestId("bot-run-stop-btn")).toHaveLength(1);
+      expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
+
+      fireEvent.click(screen.getByTestId("bot-run-stop-btn"));
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+      expect(onStopBotConversation).toHaveBeenCalledWith("bot-alpha", "conv-A");
+      expect(onToggleBotState).not.toHaveBeenCalled();
 
       act(() => {
         wsListener?.({
@@ -426,6 +448,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         });
       });
       expect(screen.queryByTestId("bot-chat-progress")).toBeNull();
+      expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+      expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
 
       act(() => {
         recordBotChatProgress({
@@ -445,6 +469,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         });
       });
       expect(screen.queryByTestId("bot-chat-progress")).toBeNull();
+      expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+      expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
 
       act(() => {
         wsListener?.({

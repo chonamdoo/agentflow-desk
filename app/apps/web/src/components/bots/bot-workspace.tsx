@@ -402,6 +402,7 @@ export interface BotWorkspaceProps {
   liveComputerFrame?: LiveComputerFrame | null;
   liveComputerConnected?: boolean;
   onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
+  readonly onStopBotConversation?: (botId: string, conversationId: string) => Promise<void> | void;
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
   readonly botRuns?: readonly BotRunSummaryRow[];
@@ -412,6 +413,7 @@ export interface BotWorkspaceProps {
   readonly onFindBotMessage?: FindBotMessage;
   readonly streamingChatMessage?: {
     readonly messageId: string;
+    readonly conversationId?: string;
     readonly content: string;
     readonly startedAt?: number;
   } | null;
@@ -1258,6 +1260,7 @@ export function BotWorkspace({
   liveComputerFrame,
   liveComputerConnected,
   onToggleBotState,
+  onStopBotConversation,
   onDeleteBot,
   focusBotTrigger,
   botRuns = [],
@@ -1992,16 +1995,85 @@ export function BotWorkspace({
     return [...botMessages].sort(compareBotChatMessages);
   }, [botMessages]);
 
-  const activeBotConversationId = chronologicalMessages.at(-1)?.conversationId || null;
+  const activeBotConversationId =
+    activeConversationId?.trim() || chronologicalMessages.at(-1)?.conversationId?.trim() || null;
+  const streamConversationId = streamingChatMessage?.conversationId?.trim() || null;
+  const scopedStreamingChatMessage =
+    streamingChatMessage &&
+    (!activeBotConversationId ||
+      !streamConversationId ||
+      streamConversationId === activeBotConversationId)
+      ? streamingChatMessage
+      : null;
   const lastFinishedAnswerId = chronologicalMessages.findLast(
     (message) => message.role === "assistant" && isBotChatRowTerminal(message),
   )?.messageId;
 
   const liveBotProgress = useBotChatProgress(
     activeBot?.botId ?? null,
-    activeBotConversationId,
+    activeBotConversationId ?? streamConversationId,
     chronologicalMessages,
   );
+
+  const [pendingBotStopKeys, setPendingBotStopKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const pendingBotStopsRef = useRef(pendingBotStopKeys);
+  const setBotStopPendingKey = useCallback((key: string, pending: boolean) => {
+    const next = new Set(pendingBotStopsRef.current);
+    if (pending) next.add(key);
+    else next.delete(key);
+    pendingBotStopsRef.current = next;
+    setPendingBotStopKeys(next);
+  }, []);
+  const stopConversationId =
+    liveBotProgress?.conversationId?.trim() ||
+    scopedStreamingChatMessage?.conversationId?.trim() ||
+    activeBotConversationId ||
+    null;
+  const activeBotIdForStop = activeBot?.botId ?? null;
+  const activeBotStopScopeKey =
+    activeBotIdForStop && stopConversationId
+      ? `${activeBotIdForStop}\0${stopConversationId}`
+      : null;
+  const botStopPending = Boolean(
+    activeBotStopScopeKey && pendingBotStopKeys.has(activeBotStopScopeKey),
+  );
+  const handleStopActiveBotAnswer = useMemo<(() => void) | undefined>(() => {
+    if (!activeBotIdForStop) return undefined;
+    if (activeBotStopScopeKey && stopConversationId && onStopBotConversation) {
+      return () => {
+        if (useConnectionStore.getState().viewOnly) return;
+        if (pendingBotStopsRef.current.has(activeBotStopScopeKey)) return;
+        setBotStopPendingKey(activeBotStopScopeKey, true);
+        void (async () => {
+          try {
+            await onStopBotConversation(activeBotIdForStop, stopConversationId);
+          } finally {
+            setBotStopPendingKey(activeBotStopScopeKey, false);
+          }
+        })();
+      };
+    }
+    if ((!onStopBotConversation || (!stopConversationId && runBusy)) && onToggleBotState) {
+      return () => {
+        if (useConnectionStore.getState().viewOnly) return;
+        onToggleBotState(activeBotIdForStop, "paused");
+      };
+    }
+    return undefined;
+  }, [
+    activeBotIdForStop,
+    activeBotStopScopeKey,
+    onStopBotConversation,
+    onToggleBotState,
+    runBusy,
+    setBotStopPendingKey,
+    stopConversationId,
+  ]);
+  const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || runBusy);
+  const canShowBotStop =
+    hasActiveBotAnswer && !runPrompt.trim() && !hasBotFiles && Boolean(handleStopActiveBotAnswer);
 
   const normalizedGenUiBlocks = useMemo(() => {
     return genUiBlocks
@@ -4349,18 +4421,20 @@ export function BotWorkspace({
                           );
                         })
                       : null}
-                    {streamingChatMessage ? (
+                    {scopedStreamingChatMessage ? (
                       <li
-                        key={`streaming-${streamingChatMessage.messageId}`}
+                        key={`streaming-${scopedStreamingChatMessage.messageId}`}
                         data-testid="bot-chat-streaming"
                         data-progress-phase={liveBotProgress?.phase ?? "streaming"}
                         className="flex flex-col"
                       >
                         <WorkingCard
                           bot={{ id: activeBot.botId, name: activeBot.name }}
-                          stage={streamingChatMessage.content.length > 0 ? "writing" : "thinking"}
+                          stage={
+                            scopedStreamingChatMessage.content.length > 0 ? "writing" : "thinking"
+                          }
                           startedAt={
-                            streamingChatMessage.startedAt ??
+                            scopedStreamingChatMessage.startedAt ??
                             liveBotProgress?.startedAt ??
                             streamFallbackStartedAt ??
                             runBusyStartedAt ??
@@ -4368,7 +4442,7 @@ export function BotWorkspace({
                           }
                           lastActivityAt={liveBotProgress?.updatedAt}
                           liveText={liveBotProgress?.label}
-                          streamingText={streamingChatMessage.content}
+                          streamingText={scopedStreamingChatMessage.content}
                           testId="bot-chat-streaming-card"
                         />
                       </li>
@@ -4707,12 +4781,11 @@ export function BotWorkspace({
                     store.writeDraft(activeHandle, text, text.length);
                     return true;
                   }}
-                  busy={Boolean(streamingChatMessage) || runBusy}
+                  busy={hasActiveBotAnswer}
                   stopWork={
-                    onToggleBotState && !viewOnly
-                      ? () => onToggleBotState(activeBot.botId, "paused")
-                      : undefined
+                    !viewOnly && handleStopActiveBotAnswer ? handleStopActiveBotAnswer : undefined
                   }
+                  stopping={botStopPending}
                   onVoiceSend={
                     !directSendDisabled && activeBot.status !== "paused"
                       ? () => runPromptRef.current?.form?.requestSubmit()
@@ -4918,16 +4991,13 @@ export function BotWorkspace({
                         </span>
                         <div className="message-send">
                           {voice.button}
-                          {(Boolean(streamingChatMessage) || runBusy) &&
-                          !runPrompt.trim() &&
-                          !hasBotFiles &&
-                          onToggleBotState ? (
+                          {canShowBotStop ? (
                             <button
                               type="button"
                               data-testid="bot-run-stop-btn"
-                              disabled={viewOnly}
+                              disabled={viewOnly || botStopPending}
                               aria-label="답변 멈추기"
-                              onClick={() => onToggleBotState(activeBot.botId, "paused")}
+                              onClick={handleStopActiveBotAnswer}
                               data-composer-stop=""
                               className="ds-press"
                             >
