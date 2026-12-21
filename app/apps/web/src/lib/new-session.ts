@@ -220,6 +220,7 @@ export function localConflict(
       startedBy: { kind: "user" },
     },
     existing: result.existing,
+    supportedResolutions: result.supportedResolutions,
     start: JSON.parse(JSON.stringify(request)),
     status: "open",
     resolution: null,

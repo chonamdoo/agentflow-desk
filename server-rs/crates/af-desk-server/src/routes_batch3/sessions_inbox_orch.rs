@@ -1,3 +1,6 @@
+mod conflicts;
+
+use af_desk_db::write_sessions::conflicts::CheckedStart;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1858,7 +1861,11 @@ pub async fn handle(
             ),
         });
     }
-    if path == "/sessions" && *method == Method::POST {
+    let resolution_id = path
+        .strip_prefix("/conflicts/")
+        .and_then(|tail| tail.strip_suffix("/resolve"))
+        .filter(|id| !id.is_empty() && !id.contains('/'));
+    if (path == "/sessions" || resolution_id.is_some()) && *method == Method::POST {
         let create_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
             Ok(scope) => scope,
             Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
@@ -1867,6 +1874,46 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let decision_id = resolution_id.or_else(|| body["replacesConflict"].as_str());
+        let _decision_guard = if let Some(id) = decision_id {
+            if let Err(err) = conflicts::owner(ctx.actor) {
+                return Some(db_error_response(err, &b1));
+            }
+            let hash = raw_message_sha256(id);
+            Some(
+                ctx.state
+                    .session_lock(&format!("af:resolution:{}", &hash[..2]))
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+        let (body, force) = if let Some(id) = resolution_id {
+            let id = id.to_owned();
+            let actor = ctx.actor.to_owned();
+            match run_db(ctx.db, move |db| conflicts::decide(db, &id, &actor, body)).await {
+                Ok(conflicts::Decision::Respond(response)) => {
+                    return Some(json_response_opts(
+                        StatusCode::OK,
+                        &response,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                Ok(conflicts::Decision::Retry(start, force)) => (start, Some(force)),
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
+        } else {
+            (body, None)
+        };
+        if body.get("conflict").is_some_and(|v| !v.is_null()) {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "conflict_id_required",
+                "Resolve the saved conflict by id.",
+            ));
+        }
         if let Err(att_err) = validate_chat_attachments(&body) {
             return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
         }
@@ -2229,6 +2276,12 @@ pub async fn handle(
         let create_direct_owner_launch = crate::approved_recall::body_is_direct_owner_launch(&body);
         let create_exclude_memory_ids = crate::approved_recall::exclude_memory_ids_from_body(&body);
         let create_quote_scope = create_recall_scope.clone();
+        let original_start = if body["workKey"].is_string() || body["replacesConflict"].is_string()
+        {
+            body.clone()
+        } else {
+            Value::Null
+        };
         let create_quote_check = run_db(ctx.db, move |db| {
             let mut body_for_quotes = body;
             match crate::conversation_recall::validate_and_prepare_session_create_quotes_on_db(
@@ -2258,12 +2311,45 @@ pub async fn handle(
             Some(create_actor_grant),
             false,
         );
+        let _start_guard = if let (Some(project), Some(key)) =
+            (resolved["projectId"].as_str(), resolved["workKey"].as_str())
+        {
+            let hash = raw_message_sha256(&json!([project.trim(), key.trim()]).to_string());
+            Some(
+                ctx.state
+                    .session_lock(&format!("af:work-key:{}", &hash[..2]))
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+        let create_force = force.clone();
+        let owner = conflicts::owner(ctx.actor)
+            .ok()
+            .map(|()| ctx.actor.to_owned());
         let created_res = run_db(ctx.db, move |db| {
-            db.create_session(&resolved, create_initiator)
+            db.create_checked_session(
+                &resolved,
+                create_initiator,
+                &original_start,
+                owner.as_deref(),
+                create_force.as_ref(),
+                has_initial_turn,
+            )
         })
         .await;
         let (mut session, mut seq) = match created_res {
-            Ok(pair) => pair,
+            Ok(CheckedStart::Created(session, seq)) => (*session, seq),
+            Ok(CheckedStart::Conflict(mut conflict)) => {
+                conflicts::public_record(&registry, &mut conflict);
+                return Some(json_response_opts(
+                    StatusCode::CONFLICT,
+                    &conflict,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let mut created_applied_quotes: Option<Value> = None;
@@ -2296,17 +2382,17 @@ pub async fn handle(
             let project_id_for_art = session.project_id.clone();
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let recall_actor = ctx.actor.to_string();
+            let turn_force = force.clone();
+            let turn_owner = conflicts::owner(ctx.actor)
+                .ok()
+                .map(|()| ctx.actor.to_owned());
             let turn_res = run_db(ctx.db, move |db| {
-                let turn_val = db.append_session_turn_guarded(
+                let turn_val = db.append_initial_session_turn(
                     &sid_c,
-                    "messages",
                     &sanitized_body,
-                    (
-                        None,
-                        &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
-                    ),
                     initial_guard.as_ref(),
-                    TurnOrigin::Owner,
+                    turn_force.as_ref(),
+                    turn_owner.as_deref(),
                 )?;
                 let is_dup = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
                 let mut planned_memory_ids = Vec::new();
@@ -2398,6 +2484,16 @@ pub async fn handle(
             }
         } else {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        }
+        if let Some(force) = force {
+            let result = run_db(ctx.db, move |db| {
+                conflicts::reply(db, db.session_conflict(&force.id, &force.actor)?)
+            })
+            .await;
+            return Some(match result {
+                Ok(value) => json_response_opts(StatusCode::OK, &value, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         registry.session(&mut session);
         let mut resp_payload = json!({
@@ -4627,14 +4723,21 @@ async fn handle_orchestration(
         }
     }
     if sub == "/overview" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| {
+        let actor = ctx.actor.to_owned();
+        let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
             let mut notices = db.list_notices(None)?;
-            let mut conflicts = db.list_conflicts(None)?;
+            let mut conflicts = if conflicts::owner(&actor).is_ok() {
+                db.list_session_conflicts(None, &actor, "open")?
+            } else {
+                Vec::new()
+            };
             registry.public_rows(&mut notices);
-            registry.public_rows(&mut conflicts);
+            for row in &mut conflicts {
+                conflicts::public_record(&registry, row);
+            }
             Ok(json!({
                 "orchestrator": orch,
                 "pms": pms,
@@ -4692,64 +4795,38 @@ async fn handle_conflicts(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
-    if path == "/conflicts" && *method == Method::GET {
-        let q = parse_query_map(ctx.raw_query);
-        let mut pid = q.get("projectId").cloned();
-        let res = run_db(ctx.db, move |db| {
-            let registry = Registry::aliases(db)?;
-            if let Some(id) = &mut pid {
-                registry.storage_id(id);
-            }
-            let mut conflicts = db.list_conflicts(pid.as_deref())?;
-            registry.public_rows(&mut conflicts);
-            Ok(conflicts)
-        })
-        .await;
-        return Some(match res {
-            Ok(list) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "conflicts": list }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-            Err(err) => db_error_response(err, &b1),
-        });
+    if *method != Method::GET {
+        return None;
     }
-    if let Some(rest) = path.strip_prefix("/conflicts/") {
-        if let Some(cid) = rest.strip_suffix("/resolve")
-            && *method == Method::POST
-        {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let id = cid.to_string();
-            let res = run_db(ctx.db, move |db| db.resolve_conflict(&id, &body)).await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
-        if !rest.contains('/') && *method == Method::GET {
-            let id = rest.to_string();
-            let res = run_db(ctx.db, move |db| {
-                let mut all = db.list_conflicts(None)?;
-                Registry::aliases(db)?.public_rows(&mut all);
-                all.into_iter()
-                    .find(|c| c.get("id").and_then(Value::as_str) == Some(&id))
-                    .ok_or_else(|| af_desk_db::DbError::NotFound {
-                        code: "conflict_not_found",
-                        message: format!("Conflict {id} not found"),
-                    })
-            })
-            .await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
+    if let Err(err) = conflicts::owner(ctx.actor) {
+        return Some(db_error_response(err, &b1));
     }
-    None
+    let actor = ctx.actor.to_owned();
+    let id = path.strip_prefix("/conflicts/").map(str::to_owned);
+    let q = parse_query_map(ctx.raw_query);
+    let mut project = q.get("projectId").cloned();
+    let status = q.get("status").cloned().unwrap_or_else(|| "open".into());
+    let result = run_db(ctx.db, move |db| {
+        let registry = Registry::aliases(db)?;
+        if let Some(id) = id {
+            let mut record = db.session_conflict(&id, &actor)?;
+            conflicts::public_record(&registry, &mut record);
+            return Ok(record);
+        }
+        if let Some(pid) = &mut project {
+            registry.storage_id(pid);
+        }
+        let mut list = db.list_session_conflicts(project.as_deref(), &actor, &status)?;
+        for row in &mut list {
+            conflicts::public_record(&registry, row);
+        }
+        Ok(json!({ "conflicts": list }))
+    })
+    .await;
+    Some(match result {
+        Ok(value) => json_response_opts(StatusCode::OK, &value, ctx.csp_host, ctx.skip_csp),
+        Err(err) => db_error_response(err, &b1),
+    })
 }
 
 #[cfg(test)]
