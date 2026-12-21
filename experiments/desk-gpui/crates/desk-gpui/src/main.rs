@@ -2316,37 +2316,6 @@ pub(crate) fn classify_provider_availability(
     ModelAvailabilityStatus::UseProviderDefault
 }
 
-pub(crate) fn resolve_active_session_selection(
-    registry: &desk_protocol::ProviderRegistry,
-    meta: &SessionModelMeta,
-    picker_providers: &[PickerProvider],
-    role_def: Option<&ModelSelection>,
-) -> Option<ModelSelection> {
-    let role_resolved = role_def.map(|sel| ResolvedModelSelection {
-        selection: Some(sel.clone()),
-        apply_scope: ModelApplyScope::RoleDefault("orchestrator"),
-        provider_source: Some(ModelSelectionSource::RoleDefault),
-        model_source: sel.model.as_ref().map(|_| ModelSelectionSource::RoleDefault),
-        effort_source: sel
-            .effort
-            .as_ref()
-            .map(|_| ModelSelectionSource::RoleDefault),
-        effort_clamp: None,
-        availability: ModelAvailabilityStatus::Ready,
-        observed_model: None,
-    });
-    resolve_active_session_selection_with_source(
-        registry,
-        meta,
-        picker_providers,
-        role_resolved.as_ref(),
-        false,
-        true,
-        None,
-    )
-    .selection
-}
-
 pub(crate) fn resolve_active_session_selection_with_source(
     registry: &desk_protocol::ProviderRegistry,
     meta: &SessionModelMeta,
@@ -6786,10 +6755,6 @@ impl DeskApp {
             .filter(|p| !self.is_provider_disabled(&p.id))
             .cloned()
             .collect()
-    }
-
-    fn resolve_role_default(&self, role: &str) -> Option<ModelSelection> {
-        self.resolve_role_default_with_source(role).selection
     }
 
     fn resolve_role_default_with_source(&self, role: &str) -> ResolvedModelSelection {
@@ -26139,27 +26104,73 @@ mod tests {
             worktree_path: None,
             status: "idle".to_string(),
         };
+        let claude_resolved = resolve_active_session_selection_with_source(
+            &registry,
+            &claude_legacy,
+            &providers,
+            None,
+            false,
+            true,
+            None,
+        );
         assert_eq!(
-            resolve_active_session_selection(&registry, &claude_legacy, &providers, None),
+            claude_resolved.selection,
             Some(ModelSelection {
                 provider: "claude".to_string(),
                 model: Some("opus".to_string()),
                 effort: Some("high".to_string()),
             })
         );
+        assert_eq!(claude_resolved.apply_scope, ModelApplyScope::CurrentSession);
+        assert_eq!(
+            claude_resolved.provider_source,
+            Some(ModelSelectionSource::Session)
+        );
+        assert_eq!(
+            claude_resolved.model_source,
+            Some(ModelSelectionSource::ProviderDefault)
+        );
+        assert_eq!(
+            claude_resolved.effort_source,
+            Some(ModelSelectionSource::Session)
+        );
+        assert_eq!(claude_resolved.availability, ModelAvailabilityStatus::Ready);
 
         let agy_legacy = SessionModelMeta {
             provider: "antigravity".to_string(),
             ..claude_legacy
         };
+        let agy_resolved = resolve_active_session_selection_with_source(
+            &registry,
+            &agy_legacy,
+            &providers,
+            None,
+            false,
+            true,
+            None,
+        );
         assert_eq!(
-            resolve_active_session_selection(&registry, &agy_legacy, &providers, None),
+            agy_resolved.selection,
             Some(ModelSelection {
                 provider: "agy".to_string(),
                 model: Some("gemini-3".to_string()),
                 effort: None,
             })
         );
+        assert_eq!(agy_resolved.apply_scope, ModelApplyScope::CurrentSession);
+        assert_eq!(
+            agy_resolved.provider_source,
+            Some(ModelSelectionSource::Session)
+        );
+        assert_eq!(
+            agy_resolved.model_source,
+            Some(ModelSelectionSource::ProviderDefault)
+        );
+        assert_eq!(
+            agy_resolved.effort_source,
+            Some(ModelSelectionSource::Session)
+        );
+        assert_eq!(agy_resolved.availability, ModelAvailabilityStatus::Ready);
     }
 
     #[test]

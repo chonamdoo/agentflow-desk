@@ -525,36 +525,18 @@ impl SessionQuestionDraftStore {
             .remove(&(key.session_id.clone(), key.request_id.clone()));
     }
 
-    pub fn cycle_option_keyboard(
+    fn apply_option_arrow_key(
         &mut self,
         key: &SessionQuestionDraftKey,
         question: &UserQuestionPrompt,
-        delta: isize,
-    ) {
-        if question.options.is_empty() || question.multi_select {
-            return;
+        current_ix: usize,
+        arrow_key: &str,
+    ) -> Option<usize> {
+        let target_ix = option_arrow_target_index(question.options.len(), current_ix, arrow_key)?;
+        if !question.multi_select {
+            self.toggle_option(key, question, &question.options[target_ix].id);
         }
-        let draft = self.drafts.entry(key.clone()).or_default();
-        let entry = draft.per_question.entry(question.id.clone()).or_default();
-        let current_idx = entry
-            .selected_option_ids
-            .first()
-            .and_then(|id| question.options.iter().position(|o| &o.id == id));
-        let len = question.options.len() as isize;
-        let next_idx = match current_idx {
-            Some(idx) => (idx as isize + delta).rem_euclid(len) as usize,
-            None if delta >= 0 => 0,
-            None => (len - 1) as usize,
-        };
-        entry.selected_option_ids.clear();
-        entry
-            .selected_option_ids
-            .push(question.options[next_idx].id.clone());
-        entry.custom_open = false;
-        self.custom_input_focus
-            .remove(&(key.clone(), question.id.clone()));
-        self.inline_errors
-            .remove(&(key.session_id.clone(), key.request_id.clone()));
+        Some(target_ix)
     }
 
     pub fn build_validated_answer(
@@ -1535,6 +1517,19 @@ fn has_no_shortcut_modifiers(event: &KeyDownEvent) -> bool {
     !mods.control && !mods.alt && !mods.platform
 }
 
+#[inline]
+fn option_arrow_target_index(opt_count: usize, current_ix: usize, key: &str) -> Option<usize> {
+    if opt_count == 0 {
+        return None;
+    }
+    let current = current_ix % opt_count;
+    match key {
+        "down" | "right" => Some((current + 1) % opt_count),
+        "up" | "left" => Some((current + opt_count - 1) % opt_count),
+        _ => None,
+    }
+}
+
 fn dispatch_question_submit<V: 'static>(
     this: &mut V,
     draft_store_mut: fn(&mut V) -> &mut SessionQuestionDraftStore,
@@ -1729,7 +1724,7 @@ pub fn render_session_question_card<V: 'static>(
                 .child(question.question.clone()),
         );
 
-        let opt_handles: Vec<FocusHandle> = (0..question.options.len())
+        let opt_handles: Rc<[FocusHandle]> = (0..question.options.len())
             .map(|opt_ix| {
                 store.ensure_control_focus(
                     QuestionControlFocusKey::Option(draft_key.clone(), q_ix, opt_ix),
@@ -1737,7 +1732,6 @@ pub fn render_session_question_card<V: 'static>(
                 )
             })
             .collect();
-        let opt_count = question.options.len();
 
         let mut options_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
         for (opt_ix, opt) in question.options.iter().enumerate() {
@@ -1754,12 +1748,7 @@ pub fn render_session_question_card<V: 'static>(
             if can_interact {
                 body_focus_handles.push(opt_focus.clone());
             }
-            let next_ix = (opt_ix + 1) % opt_count;
-            let prev_ix = (opt_ix + opt_count - 1) % opt_count;
-            let next_focus = opt_handles[next_ix].clone();
-            let prev_focus = opt_handles[prev_ix].clone();
-            let next_opt_id = question.options[next_ix].id.clone();
-            let prev_opt_id = question.options[prev_ix].id.clone();
+            let opt_handles_key = Rc::clone(&opt_handles);
 
             let mut opt_btn = div()
                 .id(session_question_option_id(
@@ -1824,32 +1813,17 @@ pub fn render_session_question_card<V: 'static>(
                             if !has_no_shortcut_modifiers(event) {
                                 return;
                             }
-                            match event.keystroke.key.as_str() {
-                                "down" | "right" => {
-                                    cx.stop_propagation();
-                                    next_focus.focus(window);
-                                    if !q_key.multi_select {
-                                        draft_store_mut(this).toggle_option(
-                                            &key_key,
-                                            &q_key,
-                                            &next_opt_id,
-                                        );
-                                    }
-                                    cx.notify();
+                            if let Some(target_ix) = draft_store_mut(this).apply_option_arrow_key(
+                                &key_key,
+                                &q_key,
+                                opt_ix,
+                                event.keystroke.key.as_str(),
+                            ) {
+                                cx.stop_propagation();
+                                if let Some(target_focus) = opt_handles_key.get(target_ix) {
+                                    target_focus.focus(window);
                                 }
-                                "up" | "left" => {
-                                    cx.stop_propagation();
-                                    prev_focus.focus(window);
-                                    if !q_key.multi_select {
-                                        draft_store_mut(this).toggle_option(
-                                            &key_key,
-                                            &q_key,
-                                            &prev_opt_id,
-                                        );
-                                    }
-                                    cx.notify();
-                                }
-                                _ => {}
+                                cx.notify();
                             }
                         }))
                 })
@@ -2474,9 +2448,23 @@ mod tests {
         store.set_custom_text(&key, &meta.questions[1], "임의 값".to_string());
         assert!(store.draft_for(&key).is_none());
 
-        store.cycle_option_keyboard(&key, &meta.questions[0], 1);
-        store.cycle_option_keyboard(&key, &meta.questions[0], 1);
-        store.cycle_option_keyboard(&key, &meta.questions[1], -1);
+        let q0_ix = store
+            .apply_option_arrow_key(&key, &meta.questions[0], 0, "down")
+            .expect("down moves to second option");
+        assert_eq!(q0_ix, 1);
+        let q0_wrap = store
+            .apply_option_arrow_key(&key, &meta.questions[0], q0_ix, "down")
+            .expect("down wraps to first option");
+        assert_eq!(q0_wrap, 0);
+        let q0_final = store
+            .apply_option_arrow_key(&key, &meta.questions[0], q0_wrap, "right")
+            .expect("right moves to second option");
+        assert_eq!(q0_final, 1);
+
+        let q1_wrap = store
+            .apply_option_arrow_key(&key, &meta.questions[1], 0, "up")
+            .expect("up wraps to last option");
+        assert_eq!(q1_wrap, 1);
 
         let payload = store
             .build_validated_answer(&meta, Some("sess-1"), None)
@@ -2489,6 +2477,59 @@ mod tests {
                     ("rollout_scope".to_string(), vec!["all".to_string()]),
                 ])
             }
+        );
+
+        let mut multi_meta = sample_meta();
+        multi_meta.questions[0].multi_select = true;
+        let multi_key = multi_meta.draft_key();
+        let mut multi_store = SessionQuestionDraftStore::default();
+
+        let multi_ix = multi_store
+            .apply_option_arrow_key(&multi_key, &multi_meta.questions[0], 0, "down")
+            .expect("multi-select down moves focus");
+        assert_eq!(multi_ix, 1);
+        assert!(multi_store.draft_for(&multi_key).is_none());
+
+        let multi_wrap = multi_store
+            .apply_option_arrow_key(&multi_key, &multi_meta.questions[0], multi_ix, "down")
+            .expect("multi-select down wraps focus");
+        assert_eq!(multi_wrap, 0);
+        assert!(multi_store.draft_for(&multi_key).is_none());
+
+        let multi_up = multi_store
+            .apply_option_arrow_key(&multi_key, &multi_meta.questions[0], multi_wrap, "up")
+            .expect("multi-select up wraps focus");
+        assert_eq!(multi_up, 1);
+        assert!(multi_store.draft_for(&multi_key).is_none());
+
+        multi_store.toggle_option(
+            &multi_key,
+            &multi_meta.questions[0],
+            &multi_meta.questions[0].options[multi_up].id,
+        );
+        let multi_left = multi_store
+            .apply_option_arrow_key(&multi_key, &multi_meta.questions[0], multi_up, "left")
+            .expect("multi-select left moves focus");
+        assert_eq!(multi_left, 0);
+        assert_eq!(
+            multi_store
+                .draft_for(&multi_key)
+                .and_then(|d| d.per_question.get("config_mode"))
+                .map(|q| q.selected_option_ids.clone()),
+            Some(vec!["change".to_string()])
+        );
+
+        multi_store.toggle_option(
+            &multi_key,
+            &multi_meta.questions[0],
+            &multi_meta.questions[0].options[multi_left].id,
+        );
+        assert_eq!(
+            multi_store
+                .draft_for(&multi_key)
+                .and_then(|d| d.per_question.get("config_mode"))
+                .map(|q| q.selected_option_ids.clone()),
+            Some(vec!["change".to_string(), "keep".to_string()])
         );
     }
 

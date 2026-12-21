@@ -13,7 +13,7 @@ use crate::{
     ProjectOverview, ProjectSelectionTarget, ProjectTaskItem, SessionModelMeta,
     apply_session_model_patch_confirmed, apply_session_model_patch_failed,
     build_delete_confirm_copy, build_sidebar_project_items, home_start_fresh_button_label,
-    next_session_for_project, resolve_active_session_selection,
+    next_session_for_project, resolve_active_session_selection_with_source,
     resolve_empty_project_session_fallback, resolve_project_selection_target,
     resolve_session_model_patch, should_enter_workspace_empty_on_project_remove,
     workspace_empty_subtitle,
@@ -228,7 +228,16 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
         .get("sess-1")
         .map(|(_, sel)| sel.clone())
         .or_else(|| {
-            resolve_active_session_selection(&registry, &sessions_meta["sess-1"], &providers, None)
+            resolve_active_session_selection_with_source(
+                &registry,
+                &sessions_meta["sess-1"],
+                &providers,
+                None,
+                false,
+                true,
+                None,
+            )
+            .selection
         });
     assert_eq!(displayed_during_race, Some(codex_sel.clone()));
 
