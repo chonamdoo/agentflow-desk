@@ -12,7 +12,7 @@ import {
   Search,
   ShieldAlert,
 } from "lucide-react";
-import { type CSSProperties, useMemo, useRef, useState } from "react";
+import { type CSSProperties, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   prioritizeActionableItems,
   resolveSafeApprovalTarget,
@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { isMockMode } from "@/lib/api";
+import { hasOpenModalDialog, isSafelyFocusable } from "@/lib/focus-safety";
 import { useI18n } from "@/lib/i18n";
 import {
   applySuggestionDraftText,
@@ -76,6 +77,17 @@ interface PendingSuggestionChoice {
   readonly triggerEl: HTMLButtonElement | null;
 }
 
+type PendingSuggestionDialogClose =
+  | {
+      readonly kind: "confirm";
+      readonly draftKey: string;
+    }
+  | {
+      readonly kind: "cancel";
+      readonly draftKey: string;
+      readonly triggerEl: HTMLButtonElement | null;
+    };
+
 interface SuggestionUndoSnapshot {
   readonly draftKey: string;
   readonly previousText: string;
@@ -101,7 +113,19 @@ export function SuggestionGrid({
   const epoch = useComposerDraftAuthEpoch();
   const [pendingChoice, setPendingChoice] = useState<PendingSuggestionChoice | null>(null);
   const [undoSnapshot, setUndoSnapshot] = useState<SuggestionUndoSnapshot | null>(null);
-  const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
+  const pendingDialogCloseRef = useRef<PendingSuggestionDialogClose | null>(null);
+  const mountedRef = useRef(true);
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
+  const isComposingRef = useRef(isComposing);
+  isComposingRef.current = isComposing;
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pendingDialogCloseRef.current = null;
+    };
+  }, []);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const visiblePendingChoice =
     !isComposing && pendingChoice !== null && pendingChoice.draftKey === draftKey
@@ -117,13 +141,6 @@ export function SuggestionGrid({
     undoSnapshot.draftKey === draftKey &&
     draft.text === undoSnapshot.appliedText &&
     sameAttachmentIds(draft.attachments, undoSnapshot.appliedAttachmentIds);
-
-  const restoreTriggerFocus = (triggerEl: HTMLButtonElement | null) => {
-    if (!triggerEl) return;
-    requestAnimationFrame(() => {
-      if (triggerEl.isConnected) triggerEl.focus();
-    });
-  };
 
   const applyDraftNow = (
     prompt: string,
@@ -161,7 +178,7 @@ export function SuggestionGrid({
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     if (hasExistingDraftContent(liveDraft)) {
-      closeReasonRef.current = null;
+      pendingDialogCloseRef.current = null;
       setPendingChoice({
         draftKey,
         prompt,
@@ -176,19 +193,25 @@ export function SuggestionGrid({
   };
 
   const handleConfirmPending = (mode: "append" | "replace") => {
-    closeReasonRef.current = "confirm";
     const choice = visiblePendingChoice;
+    pendingDialogCloseRef.current = {
+      kind: "confirm",
+      draftKey: choice?.draftKey ?? draftKey,
+    };
     setPendingChoice(null);
     if (!choice || choice.draftKey !== draftKey || isComposing) return;
     applyDraftNow(choice.prompt, mode, choice.draftKey);
   };
 
   const handleCancelPending = () => {
-    if (closeReasonRef.current !== null) return;
-    closeReasonRef.current = "cancel";
-    const triggerEl = visiblePendingChoice?.triggerEl ?? null;
+    if (pendingDialogCloseRef.current !== null) return;
+    const choice = visiblePendingChoice;
+    pendingDialogCloseRef.current = {
+      kind: "cancel",
+      draftKey: choice?.draftKey ?? draftKey,
+      triggerEl: choice?.triggerEl ?? null,
+    };
     setPendingChoice(null);
-    restoreTriggerFocus(triggerEl);
   };
 
   const handleUndo = () => {
@@ -254,16 +277,24 @@ export function SuggestionGrid({
         existingText={visiblePendingChoice?.existingText ?? ""}
         attachmentCount={visiblePendingChoice?.attachmentCount ?? 0}
         onOpenChange={(open) => {
-          if (!open && closeReasonRef.current === null) {
+          if (!open && pendingDialogCloseRef.current === null) {
             handleCancelPending();
           }
         }}
         onCloseAutoFocus={(event) => {
-          if (closeReasonRef.current === "confirm") {
-            event.preventDefault();
+          event.preventDefault();
+          const pending = pendingDialogCloseRef.current;
+          pendingDialogCloseRef.current = null;
+          if (!pending || !mountedRef.current) return;
+          if (draftKeyRef.current !== pending.draftKey) return;
+          if (isComposingRef.current || hasOpenModalDialog() || !draftActionAllowed(epoch)) return;
+          if (pending.kind === "confirm") {
             useComposerStore.getState().focus();
+            return;
           }
-          closeReasonRef.current = null;
+          if (isSafelyFocusable(pending.triggerEl)) {
+            pending.triggerEl.focus();
+          }
         }}
         onAppend={() => handleConfirmPending("append")}
         onReplace={() => handleConfirmPending("replace")}
@@ -315,14 +346,13 @@ function ProjectResumePickerDialog({
         data-testid="home-project-picker-dialog"
         className="sm:max-w-lg"
         onCloseAutoFocus={(event) => {
+          event.preventDefault();
           if (skipReturnFocusRef.current) {
             skipReturnFocusRef.current = false;
-            event.preventDefault();
             return;
           }
           const trigger = triggerRef.current;
-          if (trigger?.isConnected) {
-            event.preventDefault();
+          if (isSafelyFocusable(trigger)) {
             trigger.focus();
           }
         }}

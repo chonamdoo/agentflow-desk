@@ -15,6 +15,7 @@ import {
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { hasOpenModalDialog, isSafelyFocusable } from "@/lib/focus-safety";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
@@ -183,17 +184,18 @@ export function ComposerBox({
     (node: HTMLTextAreaElement | null) => {
       ref.current = node;
       if (!node || locked || initialFocusDoneRef.current) return;
-      if (projectStart && (!focusOnMount || window.matchMedia?.("(pointer: coarse)").matches)) {
+      const coarsePointer = window.matchMedia?.("(pointer: coarse)").matches ?? false;
+      if (projectStart && (!focusOnMount || coarsePointer)) {
         initialFocusDoneRef.current = true;
         return;
       }
       const reloadFocus = reloadFocusPending(draftKey);
-      if (!focusOnMount && !reloadFocus) return;
-      if (
-        node.disabled ||
-        node.matches(":disabled") ||
-        node.closest('[inert], [aria-hidden="true"]')
-      ) {
+      if (!focusOnMount && (!reloadFocus || coarsePointer)) {
+        if (reloadFocus) consumeReloadFocus();
+        initialFocusDoneRef.current = true;
+        return;
+      }
+      if (!isSafelyFocusable(node)) {
         return;
       }
       if (composingRef.current) return;
@@ -203,7 +205,7 @@ export function ComposerBox({
         initialFocusDoneRef.current = true;
         return;
       }
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')) {
+      if (hasOpenModalDialog()) {
         initialFocusDoneRef.current = true;
         return;
       }
@@ -232,12 +234,14 @@ export function ComposerBox({
   useEffect(() => {
     const changed = lastFocusToken.current !== focusToken;
     lastFocusToken.current = focusToken;
-    if (focusToken > 0 && (!projectStart || changed)) {
-      ref.current?.focus();
-      const end = ref.current?.value.length ?? 0;
-      ref.current?.setSelectionRange(end, end);
+    if (focusToken > 0 && changed) {
+      const field = ref.current;
+      if (!isSafelyFocusable(field) || hasOpenModalDialog()) return;
+      field.focus();
+      const end = field.value.length;
+      field.setSelectionRange(end, end);
     }
-  }, [focusToken, projectStart, ref]);
+  }, [focusToken, ref]);
 
   const invoke = (key: "@" | "/") => {
     const field = ref.current;

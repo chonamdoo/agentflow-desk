@@ -1,7 +1,7 @@
 import type { AutonomyLevel, UserInputInit } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { FolderX, MessageSquareDashed } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
 import { canSendDraft } from "@/components/composer/composer-box";
@@ -34,6 +34,7 @@ import {
   useRecallMemories,
   verifyRecallForSend,
 } from "@/lib/recall";
+import { useViewport } from "@/lib/viewport";
 import {
   draftActionAllowed,
   getDraft,
@@ -54,6 +55,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const project = useProject(projectId);
   const providers = useEnabledProviders();
   const { lang, t } = useI18n();
+  const { drawerNav } = useViewport();
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
   const auth = useConnectionStore((s) => s.auth);
@@ -174,9 +176,6 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const activeComposing = composingProjectId === projectId;
   const capturedEpoch = pageEpochRef.current;
   const capturedGeneration = permissionGenerationRef.current;
-
-  // Open ready to type, like a session.
-  useEffect(() => useComposerStore.getState().focus(), []);
 
   const handleSend = (input: UserInputInit) => {
     if (!mountedRef.current) return;
@@ -332,6 +331,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         draftKey={newSessionDraftKey(projectId)}
         source={{ kind: "project", projectId, provider: resolved.provider?.id ?? null }}
         placeholder={t("newSession.placeholder")}
+        focusOnMount={!drawerNav}
         options={
           <DraftOptions
             providers={providers}
