@@ -85,4 +85,60 @@ class WorkspaceRecordsTest {
             assertEquals(4, server.requestCount)
         }
     }
+
+    @Test
+    fun flowRunsRequestsDelegationProgressAndDecodesLegacyAndNewResponses() = runBlocking {
+        MockWebServer().use { server ->
+            val current = host.copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = current
+            val registry = ActiveHostRegistry().apply { update(current.baseUrl, null, current.id, current.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry()) { notes }
+            server.enqueue(
+                MockResponse().setBody(
+                    """
+                    {
+                      "workflows": [
+                        {
+                          "workflowRunId": "wfr_legacy",
+                          "workflowId": "wf_1",
+                          "botId": "bot_1",
+                          "status": "RUNNING",
+                          "stepCount": 2,
+                          "completedSteps": 0,
+                          "currentStepIndex": 0
+                        },
+                        {
+                          "workflowRunId": "wfr_new",
+                          "workflowId": "wf_2",
+                          "botId": "bot_1",
+                          "status": "RUNNING",
+                          "stepCount": 3,
+                          "completedSteps": 1,
+                          "currentStepIndex": 1,
+                          "delegation": {
+                            "stepIndex": 1,
+                            "generation": 2,
+                            "delegationStatus": "RUNNING",
+                            "afRunId": "af_run_7",
+                            "verificationPending": true
+                          },
+                          "verifiedStepIndexes": [0]
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val runs = workspace.flowRuns(current).getOrThrow()
+            assertEquals("/api/bots/workflows?includeDelegation=1", server.takeRequest().path)
+            assertEquals(2, runs.size)
+            assertEquals(null, runs[0].delegation)
+            assertEquals(null, runs[0].verifiedStepIndexes)
+            assertEquals("af_run_7", runs[1].delegation?.afRunId)
+            assertEquals(true, runs[1].delegation?.verificationPending)
+            assertEquals(listOf(0), runs[1].verifiedStepIndexes)
+        }
+    }
 }

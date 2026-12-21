@@ -366,6 +366,16 @@ data class WorkflowHandoffSummary(
 }
 
 @Immutable
+data class WorkflowDelegationProgress(
+    val stepIndex: Int,
+    val generation: Int,
+    val delegationStatus: String,
+    val afRunId: String? = null,
+    val verificationPending: Boolean = false,
+    val reason: String? = null,
+)
+
+@Immutable
 data class WorkflowRunSummary(
     val workflowRunId: String,
     val workflowId: String,
@@ -377,6 +387,8 @@ data class WorkflowRunSummary(
     val currentStepIndex: Int,
     val pendingHandoff: WorkflowHandoffSummary? = null,
     val updatedAtEpochMs: Long = 0L,
+    val delegation: WorkflowDelegationProgress? = null,
+    val verifiedStepIndexes: List<Int>? = null,
 ) {
     val displayTitle: String
         get() = name.ifBlank { workflowId }

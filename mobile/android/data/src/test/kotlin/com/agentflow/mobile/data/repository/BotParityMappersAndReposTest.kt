@@ -148,7 +148,7 @@ class BotParityMappersAndReposTest {
                 networkCalled = true
                 return Response.success(PatchBotRoutineResponseDto())
             }
-            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, request: CompleteWorkflowHandoffRequestDto): Response<CompleteWorkflowHandoffResponseDto> {
+            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, request: CompleteWorkflowHandoffRequestDto, includeDelegation: Int): Response<CompleteWorkflowHandoffResponseDto> {
                 networkCalled = true
                 return Response.success(CompleteWorkflowHandoffResponseDto())
             }
@@ -199,7 +199,7 @@ class BotParityMappersAndReposTest {
                     ),
                 )
 
-            override suspend fun getWorkflowRuns(botId: String?, status: String?, limit: Int?): Response<WorkflowRunsResponseDto> =
+            override suspend fun getWorkflowRuns(botId: String?, status: String?, limit: Int?, includeDelegation: Int): Response<WorkflowRunsResponseDto> =
                 Response.success(
                     WorkflowRunsResponseDto(
                         workflows = listOf(
@@ -216,7 +216,7 @@ class BotParityMappersAndReposTest {
                     ),
                 )
 
-            override suspend fun getWorkflowRunSteps(runId: String): Response<WorkflowRunStepsResponseDto> =
+            override suspend fun getWorkflowRunSteps(runId: String, includeDelegation: Int): Response<WorkflowRunStepsResponseDto> =
                 Response.success(
                     WorkflowRunStepsResponseDto(
                         handoffs = listOf(
@@ -254,7 +254,7 @@ class BotParityMappersAndReposTest {
                 )
             }
 
-            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, request: CompleteWorkflowHandoffRequestDto): Response<CompleteWorkflowHandoffResponseDto> =
+            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, request: CompleteWorkflowHandoffRequestDto, includeDelegation: Int): Response<CompleteWorkflowHandoffResponseDto> =
                 Response.success(
                     CompleteWorkflowHandoffResponseDto(
                         workflowRun = WorkflowRunDto(

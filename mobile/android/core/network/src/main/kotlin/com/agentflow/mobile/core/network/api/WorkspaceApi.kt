@@ -128,7 +128,10 @@ interface WorkspaceApi {
     suspend fun channelPairings(@Tag host: HostBinding): Response<ChannelPairingsResponseDto>
 
     @GET("/api/bots/workflows")
-    suspend fun flowRuns(@Tag host: HostBinding): Response<com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto>
+    suspend fun flowRuns(
+        @Tag host: HostBinding,
+        @Query("includeDelegation") includeDelegation: Int = 1,
+    ): Response<com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto>
 
     @GET("/api/bots/{botId}/workflows")
     suspend fun flows(@Tag host: HostBinding, @Path("botId") bot: String): Response<com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto>

@@ -1,0 +1,307 @@
+package com.agentflow.mobile.ui.screens
+
+import com.agentflow.mobile.core.model.WorkflowDelegationProgress
+import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.WorkflowRunDto
+import com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto
+import com.agentflow.mobile.data.mapper.DeskMappers
+import kotlinx.serialization.decodeFromString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class WorkflowDelegationProgressTest {
+    private val json = NetworkModule.provideJson()
+
+    @Test
+    fun legacyRunningWithoutProgress() {
+        val raw = """
+            {
+              "workflowRunId": "wfr_legacy",
+              "workflowId": "wf_1",
+              "botId": "bot_1",
+              "status": "RUNNING",
+              "stepCount": 3,
+              "completedSteps": 1,
+              "currentStepIndex": 1,
+              "updatedAt": 1764210000000
+            }
+        """.trimIndent()
+
+        val dto = json.decodeFromString<WorkflowRunDto>(raw)
+        val run = DeskMappers.mapWorkflowRun(dto)
+
+        assertEquals(WorkflowRunStatus.RUNNING, run.status)
+        assertNull(run.delegation)
+        assertNull(run.verifiedStepIndexes)
+        assertEquals("실행 중", workflowRunProgressLabel(run))
+    }
+
+    @Test
+    fun runningWithPendingDelegation() {
+        val raw = """
+            {
+              "workflowRunId": "wfr_pending",
+              "workflowId": "wf_1",
+              "botId": "bot_1",
+              "status": "RUNNING",
+              "stepCount": 3,
+              "completedSteps": 1,
+              "currentStepIndex": 1,
+              "delegation": {
+                "stepIndex": 1,
+                "generation": 1,
+                "delegationStatus": "PENDING",
+                "verificationPending": false
+              },
+              "verifiedStepIndexes": []
+            }
+        """.trimIndent()
+
+        val run = DeskMappers.mapWorkflowRun(json.decodeFromString<WorkflowRunDto>(raw))
+
+        assertEquals(WorkflowRunStatus.RUNNING, run.status)
+        assertNull(run.delegation?.afRunId)
+        assertEquals("PENDING", run.delegation?.delegationStatus)
+        assertFalse(run.delegation?.verificationPending ?: true)
+        assertEquals("코딩 위임 제출 준비", workflowRunProgressLabel(run))
+    }
+
+    @Test
+    fun runningWithVerificationPending() {
+        val raw = """
+            {
+              "workflowRunId": "wfr_verify",
+              "workflowId": "wf_1",
+              "botId": "bot_1",
+              "status": "RUNNING",
+              "stepCount": 3,
+              "completedSteps": 1,
+              "currentStepIndex": 1,
+              "delegation": {
+                "stepIndex": 1,
+                "generation": 2,
+                "delegationStatus": "RUNNING",
+                "afRunId": "af_run_42",
+                "verificationPending": true
+              },
+              "verifiedStepIndexes": [0]
+            }
+        """.trimIndent()
+
+        val run = DeskMappers.mapWorkflowRun(json.decodeFromString<WorkflowRunDto>(raw))
+
+        assertEquals(WorkflowRunStatus.RUNNING, run.status)
+        assertEquals("af_run_42", run.delegation?.afRunId)
+        assertEquals(true, run.delegation?.verificationPending)
+        assertEquals("코딩 완료 검증 대기", workflowRunProgressLabel(run))
+    }
+
+    @Test
+    fun unknownNestedStatusPreservesRunning() {
+        val raw = """
+            {
+              "workflowRunId": "wfr_future",
+              "workflowId": "wf_1",
+              "botId": "bot_1",
+              "status": "RUNNING",
+              "stepCount": 2,
+              "completedSteps": 0,
+              "currentStepIndex": 0,
+              "delegation": {
+                "stepIndex": 0,
+                "generation": 1,
+                "delegationStatus": "QUEUED_ON_REMOTE_RUNNER",
+                "verificationPending": false
+              }
+            }
+        """.trimIndent()
+
+        val run = DeskMappers.mapWorkflowRun(json.decodeFromString<WorkflowRunDto>(raw))
+
+        assertEquals(WorkflowRunStatus.RUNNING, run.status)
+        assertEquals("QUEUED_ON_REMOTE_RUNNER", run.delegation?.delegationStatus)
+        assertEquals("실행 중", workflowRunProgressLabel(run))
+    }
+
+    @Test
+    fun unknownFieldsAreIgnored() {
+        val raw = """
+            {
+              "workflows": [
+                {
+                  "workflowRunId": "wfr_extra",
+                  "workflowId": "wf_1",
+                  "botId": "bot_1",
+                  "status": "RUNNING",
+                  "stepCount": 3,
+                  "completedSteps": 1,
+                  "currentStepIndex": 1,
+                  "futureTopLevel": {"nested": [1, 2, 3]},
+                  "delegation": {
+                    "stepIndex": 1,
+                    "generation": 1,
+                    "delegationStatus": "SUBMITTED",
+                    "afRunId": "af_run_99",
+                    "verificationPending": false,
+                    "futureDelegationFlag": true
+                  },
+                  "verifiedStepIndexes": [0]
+                }
+              ],
+              "futureEnvelope": "ignored"
+            }
+        """.trimIndent()
+
+        val envelope = json.decodeFromString<WorkflowRunsResponseDto>(raw)
+        val run = DeskMappers.mapWorkflowRun(envelope.workflows.single())
+
+        assertEquals(WorkflowRunStatus.RUNNING, run.status)
+        assertEquals("af_run_99", run.delegation?.afRunId)
+        assertEquals(listOf(0), run.verifiedStepIndexes)
+        assertEquals("코딩 실행 중", workflowRunProgressLabel(run))
+    }
+
+    @Test
+    fun needsYouAndWaitingHandoffHaveDifferentLabels() {
+        val waiting = WorkflowRunSummary(
+            workflowRunId = "wfr_wait",
+            workflowId = "wf_1",
+            botId = "bot_1",
+            status = WorkflowRunStatus.WAITING_HANDOFF,
+            stepCount = 3,
+            completedSteps = 1,
+            currentStepIndex = 1,
+        )
+        val needsYou = waiting.copy(
+            workflowRunId = "wfr_needs",
+            status = WorkflowRunStatus.NEEDS_YOU,
+            delegation = WorkflowDelegationProgress(
+                stepIndex = 1,
+                generation = 1,
+                delegationStatus = "NEEDS_YOU",
+                reason = "observation_unavailable",
+            ),
+        )
+
+        val waitingLabel = workflowRunProgressLabel(waiting)
+        val needsLabel = workflowRunProgressLabel(needsYou)
+
+        assertEquals("승인 대기", waitingLabel)
+        assertEquals("확인 필요", needsLabel)
+        assertNotEquals(waitingLabel, needsLabel)
+    }
+
+    @Test
+    fun verifiedIndexesSurviveMapping() {
+        val raw = """
+            {
+              "workflowRunId": "wfr_verified",
+              "workflowId": "wf_1",
+              "botId": "bot_1",
+              "status": "SUCCEEDED",
+              "stepCount": 3,
+              "completedSteps": 3,
+              "currentStepIndex": 3,
+              "verifiedStepIndexes": [0, 2]
+            }
+        """.trimIndent()
+
+        val run = DeskMappers.mapWorkflowRun(json.decodeFromString<WorkflowRunDto>(raw))
+
+        assertEquals(WorkflowRunStatus.SUCCEEDED, run.status)
+        assertEquals(listOf(0, 2), run.verifiedStepIndexes)
+        assertEquals("코딩 검증 완료", workflowRunProgressLabel(run))
+    }
+
+    @Test
+    fun legacySuccessDoesNotClaimVerification() {
+        val legacySuccess = WorkflowRunSummary(
+            workflowRunId = "wfr_old_ok",
+            workflowId = "wf_1",
+            botId = "bot_1",
+            status = WorkflowRunStatus.SUCCEEDED,
+            stepCount = 2,
+            completedSteps = 2,
+            currentStepIndex = 2,
+            delegation = null,
+            verifiedStepIndexes = null,
+        )
+        val unverifiedDelegationSuccess = legacySuccess.copy(
+            workflowRunId = "wfr_unverified",
+            delegation = WorkflowDelegationProgress(
+                stepIndex = 1,
+                generation = 1,
+                delegationStatus = "RUNNING",
+            ),
+            verifiedStepIndexes = emptyList(),
+        )
+
+        assertEquals("완료", workflowRunProgressLabel(legacySuccess))
+        assertFalse(workflowRunProgressLabel(legacySuccess).contains("검증 완료"))
+        assertEquals("기록상 완료 · 코딩 검증 미확인", workflowRunProgressLabel(unverifiedDelegationSuccess))
+    }
+
+    @Test
+    fun approvalDoesNotIncreaseProgress() {
+        val beforeApproval = WorkflowRunSummary(
+            workflowRunId = "wfr_approve",
+            workflowId = "wf_1",
+            botId = "bot_1",
+            status = WorkflowRunStatus.WAITING_HANDOFF,
+            stepCount = 3,
+            completedSteps = 1,
+            currentStepIndex = 1,
+        )
+        val afterApprovalRaw = """
+            {
+              "workflowRunId": "wfr_approve",
+              "workflowId": "wf_1",
+              "botId": "bot_1",
+              "status": "RUNNING",
+              "stepCount": 3,
+              "completedSteps": 1,
+              "currentStepIndex": 1,
+              "delegation": {
+                "stepIndex": 1,
+                "generation": 1,
+                "delegationStatus": "PENDING",
+                "verificationPending": false
+              },
+              "verifiedStepIndexes": []
+            }
+        """.trimIndent()
+
+        val afterApproval = DeskMappers.mapWorkflowRun(json.decodeFromString<WorkflowRunDto>(afterApprovalRaw))
+
+        assertEquals(beforeApproval.completedSteps, afterApproval.completedSteps)
+        assertEquals(beforeApproval.progressFraction, afterApproval.progressFraction, 0.0001f)
+        assertEquals(WorkflowRunStatus.RUNNING, afterApproval.status)
+        assertEquals("코딩 위임 제출 준비", workflowRunProgressLabel(afterApproval))
+    }
+
+    @Test
+    fun mismatchedStepDelegationFallsBackToGeneralRunning() {
+        val staleStep = WorkflowRunSummary(
+            workflowRunId = "wfr_stale_step",
+            workflowId = "wf_1",
+            botId = "bot_1",
+            status = WorkflowRunStatus.RUNNING,
+            stepCount = 3,
+            completedSteps = 2,
+            currentStepIndex = 2,
+            delegation = WorkflowDelegationProgress(
+                stepIndex = 1,
+                generation = 1,
+                delegationStatus = "RUNNING",
+                verificationPending = true,
+            ),
+        )
+
+        assertEquals("실행 중", workflowRunProgressLabel(staleStep))
+    }
+}
