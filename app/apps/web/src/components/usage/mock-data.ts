@@ -340,6 +340,17 @@ export const mockUsageApi: UsageApi = {
     warnPercent: settings.rateLimitWarnPercent,
     billing: { claude: "subscription" },
   }),
+  fetchNewTaskHeadroom: async () => ({
+    windows: [],
+    warnPercent: settings.rateLimitWarnPercent,
+    billing: { claude: "subscription" },
+    headroom: {
+      state: "insufficient_data",
+      evaluatedAt: new Date().toISOString(),
+      recommendedProvider: null,
+      candidates: [],
+    },
+  }),
   budgets: async () => ({ budgets: [] }),
   settings: async () => ({ settings, bundledPrices: [] }),
   saveSettings: async (next) => {

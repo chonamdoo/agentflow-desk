@@ -11,8 +11,9 @@ import {
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClientProvider } from "@/lib/api";
+import { ApiRequestError, ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
+import { classifyStartSessionError } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { NewSessionPage } from "@/routes/new-session";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
@@ -136,6 +137,42 @@ describe("the New session draft", () => {
     );
     expect(box.value).toBe("Fix the flaky test");
     expect(getDraft(useComposerStore.getState(), KEY).attachments).toHaveLength(1);
+  });
+
+  it("distinguishes 409 headroom_changed, 400 invalid_headroom_selection, and 409 account_selection_required while preserving draft, attachments, and work key", async () => {
+    expect(classifyStartSessionError(new ApiRequestError(409, "headroom_changed", "changed"))).toBe(
+      "headroom_changed",
+    );
+    expect(
+      classifyStartSessionError(new ApiRequestError(400, "invalid_headroom_selection", "invalid")),
+    ).toBe("invalid_headroom_selection");
+    expect(
+      classifyStartSessionError(new ApiRequestError(409, "account_selection_required", "select")),
+    ).toBe("account_selection_required");
+    expect(
+      classifyStartSessionError(new ApiRequestError(409, "other_conflict", "other")),
+    ).toBeNull();
+
+    const start = vi.fn<Start>(async () => {
+      throw new ApiRequestError(
+        409,
+        "account_selection_required",
+        "Multiple accounts are configured",
+      );
+    });
+    useNewSessionStore.getState().setWorkKey(PROJECT, "issue:2417");
+    const box = await openDraft(clientWith(start));
+    fireEvent.change(box, { target: { value: "Keep task after 409 account selection" } });
+    pasteImage(box);
+    await screen.findByRole("button", { name: "Remove image.png" });
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    const notice = await screen.findByTestId("new-session-start-notice");
+    expect(notice.getAttribute("data-notice-kind")).toBe("account_selection_required");
+    expect(screen.queryByTestId("conflict-card")).toBeNull();
+    expect(box.value).toBe("Keep task after 409 account selection");
+    expect(getDraft(useComposerStore.getState(), KEY).attachments).toHaveLength(1);
+    expect(useNewSessionStore.getState().drafts[PROJECT]?.workKey).toBe("issue:2417");
   });
 
   it("runs in the project folder of a project that isn't a git repository (#408)", async () => {

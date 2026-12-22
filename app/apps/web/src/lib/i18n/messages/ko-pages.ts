@@ -394,6 +394,61 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "newSession.checksCount": "체크 ×{rounds}",
   "newSession.checksOff": "체크: 꺼짐",
   "newSession.placeholder": "작업을 설명해 주세요",
+  "newSession.headroom.compare": "남은 사용량 비교",
+  "newSession.headroom.comparing": "남은 사용량 확인 중...",
+  "newSession.headroom.recheck": "다시 비교",
+  "newSession.headroom.title": "남은 사용량 비교",
+  "newSession.headroom.recommendedBadge": "추천",
+  "newSession.headroom.appliedBadge": "적용됨",
+  "newSession.headroom.remaining": "남은 사용량 {percent}%",
+  "newSession.headroom.windowLimit": "{window} 한도",
+  "newSession.headroom.resetsAt": "{time} 초기화",
+  "newSession.headroom.measuredAt": "{time} 측정",
+  "newSession.headroom.keepCurrent": "현재 선택 유지",
+  "newSession.headroom.applyRecommended": "추천 제공자 적용",
+  "newSession.headroom.accountClearWarning":
+    "추천 제공자를 적용하면 이전 제공자에 선택한 계정이 해제됩니다.",
+  "newSession.headroom.insufficientTitle": "비교할 수 있는 제공자가 부족합니다.",
+  "newSession.headroom.insufficientBody":
+    "신원과 최신 사용량을 확인한 제공자가 두 개 이상 필요합니다.",
+  "newSession.headroom.tieTitle": "최고 남은 사용량이 동률입니다.",
+  "newSession.headroom.tieBody": "자동 추천을 보류했습니다. 원하는 제공자를 직접 선택해 주세요.",
+  "newSession.headroom.unavailableTitle": "남은 사용량을 비교할 수 없습니다.",
+  "newSession.headroom.unavailableBody":
+    "잠시 후 다시 확인하거나 원하는 제공자를 직접 선택해 주세요.",
+  "newSession.headroom.fetchError": "남은 사용량을 불러오지 못했습니다.",
+  "newSession.headroom.changedTitle": "추천 기준 사용량이 변경되었습니다.",
+  "newSession.headroom.changedBody":
+    "이전 추천은 적용하지 않았습니다. 남은 사용량을 다시 비교하거나 현재 제공자로 시작해 주세요.",
+  "newSession.headroom.invalidTitle": "추천 정보가 현재 선택과 맞지 않습니다.",
+  "newSession.headroom.invalidBody": "남은 사용량을 다시 비교하거나 현재 제공자로 시작해 주세요.",
+  "newSession.headroom.accountSelectionTitle": "계정을 직접 선택해 주세요.",
+  "newSession.headroom.accountSelectionBody":
+    "이 제공자에 여러 계정이 연결되어 있습니다. 아래 모델·계정 선택기에서 사용할 계정을 고른 뒤 다시 시작해 주세요.",
+  "newSession.headroom.reason.provider_disabled": "비활성화된 제공자라서 비교에서 제외했습니다.",
+  "newSession.headroom.reason.not_subscription_cli":
+    "구독 CLI 제공자가 아니라서 비교에서 제외했습니다.",
+  "newSession.headroom.reason.not_tracked": "사용량을 추적하지 않아 비교에서 제외했습니다.",
+  "newSession.headroom.reason.account_selection_required":
+    "기본 계정이 지정되지 않아 비교에서 제외했습니다.",
+  "newSession.headroom.reason.account_unavailable":
+    "사용할 수 있는 계정이 없어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.identity_unverified": "신원을 확인할 수 없어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.login_required": "로그인이 필요해 비교에서 제외했습니다.",
+  "newSession.headroom.reason.auth_generation_mismatch":
+    "인증 정보가 바뀌어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.unverified_observation_source":
+    "확인된 공식 사용량 출처가 아니라서 비교에서 제외했습니다.",
+  "newSession.headroom.reason.usage_unavailable":
+    "사용량 정보를 불러올 수 없어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.usage_stale": "사용량 측정이 오래되어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.usage_expired": "사용량 측정이 만료되어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.missing_reset_time": "초기화 시각이 없어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.missing_measured_at": "측정 시각이 없어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.exhausted": "남은 사용량이 없어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.model_scope_unknown":
+    "모델 한도 범위를 확인할 수 없어 비교에서 제외했습니다.",
+  "newSession.headroom.reason.manual_only": "수동 확인 전용 제공자라서 비교에서 제외했습니다.",
   "composer.effort.heading": "추론 강도",
   "composer.effort.default": "기본",
   "composer.model.defaultRecommended": "기본 (권장)",

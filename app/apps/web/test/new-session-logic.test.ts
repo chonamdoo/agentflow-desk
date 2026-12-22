@@ -1,6 +1,8 @@
 import type { ProviderCapabilities, ProviderInfo, ReasoningEffort } from "@codeden/contracts";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  applyHeadroomProvider,
+  buildHeadroomSelection,
   buildStartRequest,
   type DraftChoice,
   type DraftDefaults,
@@ -307,6 +309,112 @@ describe("buildStartRequest", () => {
       "",
     );
     expect(request.input).toEqual(withImage);
+  });
+
+  it("clears prior provider accountId, model, and effort when applying headroom or switching provider", () => {
+    const prior = choice({
+      provider: "planner",
+      accountId: "acc-planner-1",
+      model: "small",
+      effort: "high",
+      planMode: true,
+    });
+    const switched = applyHeadroomProvider(prior, "plain", "planner");
+    expect(switched.provider).toBe("plain");
+    expect(switched.accountId).toBeUndefined();
+    expect(switched.model).toBeNull();
+    expect(switched.effort).toBeNull();
+    expect(switched.planMode).toBe(true);
+
+    const headroomSelection = buildHeadroomSelection({
+      state: "recommended",
+      evaluatedAt: "2026-12-22T10:00:00.000Z",
+      recommendedProvider: "plain",
+      candidates: [
+        {
+          provider: "plain",
+          eligibility: "eligible",
+          reason: null,
+          limitingWindowId: "weekly",
+          limitingRemainingPercent: 70,
+          limitingResetsAt: "2026-12-25T18:00:00.000Z",
+          limitingUsedPercentAt: "2026-12-22T09:59:45.000Z",
+          earliestResetsAt: "2026-12-25T18:00:00.000Z",
+          authGeneration: 2,
+          validity: "fresh",
+        },
+        {
+          provider: "planner",
+          eligibility: "eligible",
+          reason: null,
+          limitingWindowId: "5h",
+          limitingRemainingPercent: 25,
+          limitingResetsAt: "2026-12-22T15:00:00.000Z",
+          limitingUsedPercentAt: "2026-12-22T09:59:45.000Z",
+          earliestResetsAt: "2026-12-22T15:00:00.000Z",
+          authGeneration: 1,
+          validity: "fresh",
+        },
+      ],
+    });
+    expect(headroomSelection).toEqual({
+      provider: "plain",
+      limitingWindowId: "weekly",
+      limitingUsedPercentAt: "2026-12-22T09:59:45.000Z",
+      authGeneration: 2,
+      evaluatedAt: "2026-12-22T10:00:00.000Z",
+    });
+    expect(
+      buildHeadroomSelection({
+        state: "tie",
+        evaluatedAt: "2026-12-22T10:00:00.000Z",
+        recommendedProvider: null,
+        candidates: [],
+      }),
+    ).toBeNull();
+
+    const resolvedPlain = resolveDraftChoice(switched, defaults());
+    const reqMatched = buildStartRequest(
+      "p1",
+      input,
+      resolvedPlain,
+      "",
+      null,
+      null,
+      undefined,
+      headroomSelection,
+    );
+    expect(reqMatched.provider).toBe("plain");
+    expect(reqMatched.accountId).toBeUndefined();
+    expect(reqMatched.headroomSelection).toEqual(headroomSelection);
+
+    const resolvedPlanner = resolveDraftChoice(choice({ provider: "planner" }), defaults());
+    const reqMismatched = buildStartRequest(
+      "p1",
+      input,
+      resolvedPlanner,
+      "",
+      null,
+      null,
+      undefined,
+      headroomSelection,
+    );
+    expect(reqMismatched.headroomSelection).toBeUndefined();
+
+    const store = useNewSessionStore.getState();
+    store.setChoice("p-switch", {
+      provider: "planner",
+      accountId: "acc-1",
+      model: "small",
+      effort: "high",
+    });
+    store.setChoice("p-switch", { provider: "plain" });
+    expect(useNewSessionStore.getState().drafts["p-switch"]?.choice).toMatchObject({
+      provider: "plain",
+      model: null,
+      effort: null,
+    });
+    expect(useNewSessionStore.getState().drafts["p-switch"]?.choice.accountId).toBeUndefined();
   });
 
   it("turns an unpersisted conflict into a record the conflict card can retry", () => {

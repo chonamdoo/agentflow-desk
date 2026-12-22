@@ -2,6 +2,7 @@ import type {
   ConflictDecision,
   ConflictRecord,
   GitHubIssueRef,
+  NewTaskHeadroomSelection,
   Snapshot,
   StartSessionRequestInit,
   StartSessionResponse,
@@ -20,6 +21,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { canSendDraft, draftInput } from "@/components/composer/composer-box";
 import { ApiRequestError, type CodeDenClient, useClient } from "@/lib/api";
+import { classifyStartSessionError, type StartSessionErrorKind } from "@/lib/api/http-client";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
   buildStartRequest,
@@ -114,12 +116,25 @@ async function ensureInSnapshot(
 
 const isPersisted = (record: ConflictRecord) => !record.id.startsWith(LOCAL_CONFLICT_PREFIX);
 
+export interface StartDraftHeadroom {
+  readonly selection: NewTaskHeadroomSelection | null;
+  readonly onInvalidated?: () => void;
+}
+
+export interface StartDraftNotice {
+  readonly projectId: string;
+  readonly epoch: number;
+  readonly kind: StartSessionErrorKind;
+  readonly message: string;
+}
+
 export function useStartDraft(
   projectId: string,
   resolved: ResolvedDraft,
   workKey: string,
   policy: { message: string | null; refresh: () => void },
   recall: StartRecall = {},
+  headroom: StartDraftHeadroom = { selection: null },
 ) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -168,6 +183,7 @@ export function useStartDraft(
       autonomy: resolved.autonomy,
       planMode: resolved.planMode,
       effort: resolved.effort,
+      headroomSelection: headroom.selection,
     }),
     [
       projectId,
@@ -187,6 +203,7 @@ export function useStartDraft(
       resolved.autonomy,
       resolved.planMode,
       resolved.effort,
+      headroom.selection,
     ],
   );
   const active = useRef<typeof visit | null>(null);
@@ -232,6 +249,7 @@ export function useStartDraft(
   const [rawMaterialBlocked, setRawMaterialBlocked] = useState<
     (BlockedMaterialSend & { origin: typeof visit }) | null
   >(null);
+  const [rawStartNotice, setRawStartNotice] = useState<StartDraftNotice | null>(null);
   const [refreshingMaterial, setRefreshingMaterial] = useState(false);
   const materialRefreshSeqRef = useRef(0);
   const issueBlocked =
@@ -242,12 +260,19 @@ export function useStartDraft(
     rawMaterialBlocked?.origin === visit && rawMaterialBlocked.material === options.materialRef
       ? rawMaterialBlocked
       : null;
+  const startNotice =
+    rawStartNotice && rawStartNotice.projectId === projectId && rawStartNotice.epoch === epoch
+      ? rawStartNotice
+      : null;
   const clearIssueBlocked = useCallback(() => {
     if (active.current === visit && draftActionAllowed(visit.epoch)) setRawIssueBlocked(null);
   }, [visit]);
   const clearMaterialBlocked = useCallback(() => {
     if (active.current === visit && draftActionAllowed(visit.epoch)) setRawMaterialBlocked(null);
   }, [visit]);
+  const clearStartNotice = useCallback(() => {
+    setRawStartNotice(null);
+  }, []);
   const unlinkStarterIssue = () => {
     if (!isCurrent(visit) || !options.starterIssue) return;
     const sessions = useNewSessionStore.getState();
@@ -455,6 +480,7 @@ export function useStartDraft(
         verifiedIssue,
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
+        attempt.origin.headroomSelection,
       );
       recallSent(submitted, request);
       const result = await client.startSession(
@@ -491,6 +517,7 @@ export function useStartDraft(
       }
       setRawIssueBlocked(null);
       setRawMaterialBlocked(null);
+      setRawStartNotice(null);
       const { request, result, record } = outcome;
       if (draftActionAllowed(submitted.epoch) && !isClientDisconnected()) {
         void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
@@ -527,6 +554,32 @@ export function useStartDraft(
           serverMessage: error.message,
           origin,
         });
+        return;
+      }
+      const startErrorKind = classifyStartSessionError(error);
+      if (
+        startErrorKind === "headroom_changed" ||
+        startErrorKind === "invalid_headroom_selection"
+      ) {
+        headroom.onInvalidated?.();
+        setRawStartNotice({
+          projectId,
+          epoch: submitted.epoch,
+          kind: startErrorKind,
+          message: error.message,
+        });
+        return;
+      }
+      if (startErrorKind === "account_selection_required") {
+        setRawStartNotice({
+          projectId,
+          epoch: submitted.epoch,
+          kind: startErrorKind,
+          message: error.message,
+        });
+        if (!isClientDisconnected()) {
+          policy.refresh();
+        }
         return;
       }
       if (!isClientDisconnected() && !(error instanceof ApiRequestError && error.status === 0)) {
@@ -583,6 +636,7 @@ export function useStartDraft(
         verifiedIssue,
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
+        visit.headroomSelection,
       );
     }
     if (isClientDisconnected()) throw createOfflineApiError();
@@ -606,6 +660,26 @@ export function useStartDraft(
         if (refusal === "stale") throw new StaleConflictAttemptError();
         if (refusal === "shown")
           throw new Error(getRecallCopy(language).reasons[recallErrorReason(error)]);
+        const startErrorKind = classifyStartSessionError(error);
+        if (
+          startErrorKind === "headroom_changed" ||
+          startErrorKind === "invalid_headroom_selection"
+        ) {
+          headroom.onInvalidated?.();
+          setRawStartNotice({
+            projectId,
+            epoch: submitted.epoch,
+            kind: startErrorKind,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        } else if (startErrorKind === "account_selection_required") {
+          setRawStartNotice({
+            projectId,
+            epoch: submitted.epoch,
+            kind: startErrorKind,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
       if (
         !unauthorized &&
@@ -669,6 +743,7 @@ export function useStartDraft(
       if (submitted.draft !== draft || submitted.options !== options) return;
       setRawIssueBlocked(null);
       setRawMaterialBlocked(null);
+      setRawStartNotice(null);
       sendInFlight.current = submitted;
       start.mutate({ input, submitted, origin: visit });
     },
@@ -678,6 +753,8 @@ export function useStartDraft(
     clearIssueBlocked,
     unlinkStarterIssue,
     materialBlocked,
+    startNotice,
+    clearStartNotice,
     recallBlocked,
     refreshingMaterial,
     clearMaterialBlocked,
