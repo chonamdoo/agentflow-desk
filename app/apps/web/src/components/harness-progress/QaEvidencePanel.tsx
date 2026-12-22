@@ -105,6 +105,7 @@ export function QaEvidencePanel({
         <button
           type="button"
           data-testid="qa-layer-filter-all"
+          aria-pressed={selectedLayer === "all"}
           onClick={() => setSelectedLayer("all")}
           className={cn(
             "rounded-md border px-2 py-1 text-2xs font-medium transition-colors",
@@ -122,6 +123,7 @@ export function QaEvidencePanel({
               key={layer}
               type="button"
               data-testid={`qa-layer-filter-${layer}`}
+              aria-pressed={selectedLayer === layer}
               onClick={() => setSelectedLayer(layer)}
               className={cn(
                 "rounded-md border px-2 py-1 text-2xs font-medium transition-colors",
@@ -152,7 +154,9 @@ export function QaEvidencePanel({
                 <span className="rounded bg-secondary px-1.5 py-0.5 text-3xs font-medium text-secondary-foreground">
                   {LAYER_LABELS[record.layer]}
                 </span>
-                <span className="font-mono text-xs font-medium">{record.build.packageName}</span>
+                <span className="font-mono text-xs font-medium [overflow-wrap:anywhere]">
+                  {record.build.packageName}
+                </span>
                 <span className="rounded border border-border/60 px-1.5 py-px font-mono text-3xs text-muted-foreground">
                   {record.build.buildVariant}
                   {record.build.versionCode !== null ? ` · vc ${record.build.versionCode}` : ""}
@@ -227,7 +231,9 @@ export function QaEvidencePanel({
                         key={artifact.artifactId}
                         className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground"
                       >
-                        <span className="font-mono text-foreground">{artifact.relativePath}</span>
+                        <span className="font-mono text-foreground [overflow-wrap:anywhere]">
+                          {artifact.relativePath}
+                        </span>
                         <span className="rounded bg-muted px-1.5 py-px text-3xs">
                           {ARTIFACT_KIND_NOTES[artifact.kind]}
                         </span>

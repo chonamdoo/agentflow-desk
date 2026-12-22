@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { type CSSProperties, useId, useMemo, useState } from "react";
+import { QaEvidencePanel } from "@/components/harness-progress";
 import { useClient } from "@/lib/api";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { MobileDeviceInspector } from "./mobile-device-inspector";
@@ -282,6 +283,7 @@ export function TaskQaTab({
   const queryClient = useQueryClient();
   const authEpoch = useComposerDraftAuthEpoch();
   const normalizedProjectId = projectId.trim();
+  const normalizedAfRun = afRun.trim();
   const canMutate = canMutateQaSession(sessionScope);
   const prCommit = resolveRunPrCommit(afRun, prs);
 
@@ -396,6 +398,22 @@ export function TaskQaTab({
     queryFn: () => client.qa.listRequests({ projectId, afRun }),
     refetchInterval: (query) =>
       hasUnfinishedQaWork(query.state.data?.requests ?? []) ? QA_ACTIVE_POLL_INTERVAL_MS : false,
+  });
+
+  const evidenceQuery = useQuery({
+    queryKey: ["qa", "evidence", normalizedProjectId, normalizedAfRun, authEpoch] as const,
+    queryFn: ({ signal }) =>
+      client.qa.listEvidence(
+        {
+          projectId: normalizedProjectId,
+          ...(normalizedAfRun ? { runId: normalizedAfRun } : {}),
+        },
+        { signal },
+      ),
+    enabled: Boolean(normalizedProjectId),
+    gcTime: 0,
+    retry: false,
+    refetchOnMount: "always",
   });
 
   const requests = data?.requests ?? [];
@@ -1017,6 +1035,31 @@ export function TaskQaTab({
         sessionScope={sessionScope}
       />
       <QaLocalSessionsPanel projectId={normalizedProjectId} canMutate={canMutate} />
+      {normalizedProjectId ? (
+        evidenceQuery.isPending ? (
+          <section
+            data-testid="qa-manual-evidence-loading"
+            className="rounded-xl border border-border bg-card px-3.5 py-3 text-xs text-muted-foreground"
+          >
+            수동 관찰·심사 자료를 불러오는 중입니다.
+          </section>
+        ) : evidenceQuery.isError ? (
+          <section
+            role="alert"
+            data-testid="qa-manual-evidence-error"
+            className="rounded-xl border border-status-failed/40 bg-status-failed/10 px-3.5 py-3 text-xs text-status-failed"
+          >
+            {evidenceQuery.error instanceof Error && evidenceQuery.error.name === "ZodError"
+              ? "수동 관찰·심사 자료 응답 형식을 확인하지 못했습니다."
+              : "수동 관찰·심사 자료를 불러오지 못했습니다."}
+          </section>
+        ) : (
+          <QaEvidencePanel
+            key={`${normalizedProjectId}:${normalizedAfRun}:${authEpoch}`}
+            records={evidenceQuery.data?.records ?? []}
+          />
+        )
+      ) : null}
     </div>
   );
 }

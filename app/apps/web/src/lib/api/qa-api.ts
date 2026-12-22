@@ -1,7 +1,10 @@
 import {
   type ApproveQaRequestBody,
   type CreateQaRequestBody,
+  QA_EVIDENCE_SCHEMA_VERSION,
   QaAttempt,
+  type QaEvidenceListQuery,
+  QaEvidenceListResponse,
   QaNodeListResponse,
   type QaPlatform,
   QaRequest,
@@ -83,6 +86,10 @@ export interface QaApi {
     readonly signal?: AbortSignal;
   }): Promise<QaLocalMobileDevicesResponse>;
   listRequests(query?: { projectId?: string; afRun?: string }): Promise<QaRequestListResponse>;
+  listEvidence(
+    query?: QaEvidenceListQuery,
+    opts?: { readonly signal?: AbortSignal },
+  ): Promise<QaEvidenceListResponse>;
   getRequest(requestId: string): Promise<QaRequest>;
   createRequest(body: CreateQaRequestBody): Promise<QaRequest>;
   approveRequest(requestId: string, body: ApproveQaRequestBody): Promise<QaRequest>;
@@ -152,6 +159,20 @@ export function httpQaApi(http: Fetcher, origin: string): QaApi {
       const qs = params.size ? `?${params.toString()}` : "";
       return http.get(`/qa/requests${qs}`, QaRequestListResponse.parse);
     },
+    listEvidence(query = {}, opts) {
+      const params = new URLSearchParams();
+      if (query.projectId) params.set("projectId", query.projectId);
+      if (query.runId) params.set("runId", query.runId);
+      if (query.layer) params.set("layer", query.layer);
+      if (query.currentBuildSha) params.set("currentBuildSha", query.currentBuildSha);
+      if (query.currentDeclarationVersion) {
+        params.set("currentDeclarationVersion", query.currentDeclarationVersion);
+      }
+      const qs = params.size ? `?${params.toString()}` : "";
+      return opts?.signal
+        ? http.get(`/qa-evidence${qs}`, QaEvidenceListResponse.parse, { signal: opts.signal })
+        : http.get(`/qa-evidence${qs}`, QaEvidenceListResponse.parse);
+    },
     getRequest: (requestId) => http.get(`/qa/requests/${enc(requestId)}`, QaRequest.parse),
     createRequest: (body) => http.post("/qa/requests", body, QaRequest.parse),
     approveRequest: (requestId, body) =>
@@ -207,6 +228,18 @@ export function mockQaApi(): QaApi {
       });
       return { requests: structuredClone(list) };
     },
+    listEvidence: async () => ({
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      generatedAt: new Date().toISOString(),
+      records: [],
+      countsByLayer: {
+        release_build: 0,
+        android_qa_observation: 0,
+        static_preflight: 0,
+        manual_verification: 0,
+        store_decision: 0,
+      },
+    }),
     getRequest: async (requestId) => {
       const found = requests.get(requestId);
       if (!found) throw new Error(`QA request not found: ${requestId}`);

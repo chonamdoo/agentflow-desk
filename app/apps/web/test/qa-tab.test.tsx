@@ -1,11 +1,13 @@
-import type {
-  AfPr,
-  AfRun,
-  QaAttempt,
-  QaJobResult,
-  QaNodeListResponse,
-  QaRequest,
-  QaVerdict,
+import {
+  type AfPr,
+  type AfRun,
+  QA_EVIDENCE_SCHEMA_VERSION,
+  type QaAttempt,
+  type QaEvidenceListResponse,
+  type QaJobResult,
+  type QaNodeListResponse,
+  type QaRequest,
+  type QaVerdict,
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
@@ -1720,5 +1722,176 @@ describe("TaskQaTab UI", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("parses httpQaApi listEvidence strictly and rejects non-contract payloads", async () => {
+    let nextPayload: unknown = {
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      generatedAt: "2026-12-22T02:00:00.000Z",
+      records: [],
+      countsByLayer: {
+        release_build: 0,
+        android_qa_observation: 0,
+        static_preflight: 0,
+        manual_verification: 0,
+        store_decision: 0,
+      },
+    };
+    const get = vi.fn(async (_path: string, parse?: (raw: unknown) => unknown) =>
+      parse ? parse(nextPayload) : nextPayload,
+    );
+    const fetcher = {
+      get,
+      post: vi.fn(),
+      put: vi.fn(),
+      delete: vi.fn(),
+      raw: vi.fn(),
+    } as unknown as Fetcher;
+
+    const api = httpQaApi(fetcher, "http://127.0.0.1:4327");
+    await expect(api.listEvidence({ projectId: "proj-1", runId: "run-1" })).resolves.toEqual(
+      nextPayload,
+    );
+    expect(get).toHaveBeenCalledWith(
+      "/qa-evidence?projectId=proj-1&runId=run-1",
+      expect.any(Function),
+    );
+
+    nextPayload = { items: [], records: [] };
+    await expect(api.listEvidence({ projectId: "proj-1" })).rejects.toThrow();
+  });
+
+  it("loads manual QA evidence in TaskQaTab, supports layer filter restore, re-entry, and surfaces errors", async () => {
+    const sha40 = "a".repeat(40);
+    const sha64 = "b".repeat(64);
+    const evidenceResponse: QaEvidenceListResponse = {
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      generatedAt: "2026-12-22T02:00:00.000Z",
+      countsByLayer: {
+        release_build: 0,
+        android_qa_observation: 1,
+        static_preflight: 1,
+        manual_verification: 0,
+        store_decision: 0,
+      },
+      records: [
+        {
+          schema: QA_EVIDENCE_SCHEMA_VERSION,
+          evidenceId: "qa-android-tab-1",
+          projectId: "proj-1",
+          runId: "run-1",
+          layer: "android_qa_observation",
+          hostCli: "manual_external",
+          externalManualHandoff: true,
+          submittedBy: "desktop_owner:local-human",
+          submittedAt: "2026-12-22T02:00:00.000Z",
+          build: {
+            platform: "android",
+            packageName: "com.example.desk",
+            sourceCommitSha: sha40,
+            artifactSha256: sha64,
+            versionCode: 12,
+            versionName: "1.0.12",
+            buildVariant: "release",
+            producer: "ci",
+          },
+          device: null,
+          triage: null,
+          transitions: [],
+          staticPreflight: null,
+          manualVerification: null,
+          storeDecision: null,
+          artifacts: [],
+          unverifiedScopeNote: null,
+          verdict: {
+            status: "observed_valid",
+            reasons: ["Observed on test device"],
+            blockingAndIncompleteCoexist: false,
+            isStoreApproval: false,
+            isAfRunDone: false,
+            isM6ObserveGate: false,
+          },
+        },
+        {
+          schema: QA_EVIDENCE_SCHEMA_VERSION,
+          evidenceId: "qa-static-tab-1",
+          projectId: "proj-1",
+          runId: "run-1",
+          layer: "static_preflight",
+          hostCli: "manual_external",
+          externalManualHandoff: true,
+          submittedBy: "desktop_owner:local-human",
+          submittedAt: "2026-12-22T02:01:00.000Z",
+          build: {
+            platform: "android",
+            packageName: "com.example.desk",
+            sourceCommitSha: sha40,
+            artifactSha256: null,
+            versionCode: 12,
+            versionName: "1.0.12",
+            buildVariant: "release",
+            producer: "ci",
+          },
+          device: null,
+          triage: null,
+          transitions: [],
+          staticPreflight: null,
+          manualVerification: null,
+          storeDecision: null,
+          artifacts: [],
+          unverifiedScopeNote: null,
+          verdict: {
+            status: "blocked_or_incomplete",
+            reasons: ["Blocking issue found"],
+            blockingAndIncompleteCoexist: true,
+            isStoreApproval: false,
+            isAfRunDone: false,
+            isM6ObserveGate: false,
+          },
+        },
+      ],
+    };
+
+    const listEvidence = vi.fn(async () => structuredClone(evidenceResponse));
+    const client = makeClientWithQa([], { listEvidence }, [makeQaNode()]);
+
+    const first = renderWithClient(<TaskQaTab projectId="proj-1" afRun="run-1" prs={[]} />, client);
+
+    expect(await screen.findByTestId("qa-evidence-panel")).toBeTruthy();
+    expect(listEvidence).toHaveBeenCalledWith(
+      { projectId: "proj-1", runId: "run-1" },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(screen.getByTestId("qa-non-approval-disclaimer").textContent).toContain(
+      "최종 완료 검증 및 스토어 승인 아님",
+    );
+    expect(screen.getByTestId("qa-evidence-card-qa-android-tab-1")).toBeTruthy();
+    expect(screen.getByTestId("qa-evidence-card-qa-static-tab-1")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("qa-layer-filter-static_preflight"));
+    expect(screen.queryByTestId("qa-evidence-card-qa-android-tab-1")).toBeNull();
+    expect(screen.getByTestId("qa-evidence-card-qa-static-tab-1")).toBeTruthy();
+    expect(
+      screen.getByTestId("qa-layer-filter-static_preflight").getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    fireEvent.click(screen.getByTestId("qa-layer-filter-all"));
+    expect(screen.getByTestId("qa-evidence-card-qa-android-tab-1")).toBeTruthy();
+    expect(screen.getByTestId("qa-evidence-card-qa-static-tab-1")).toBeTruthy();
+    expect(screen.getByTestId("qa-layer-filter-all").getAttribute("aria-pressed")).toBe("true");
+    first.unmount();
+
+    const failingClient = makeClientWithQa(
+      [],
+      {
+        listEvidence: vi.fn(async () => {
+          throw new Error("evidence backend unavailable");
+        }),
+      },
+      [makeQaNode()],
+    );
+    renderWithClient(<TaskQaTab projectId="proj-1" afRun="run-1" prs={[]} />, failingClient);
+    expect(await screen.findByTestId("qa-manual-evidence-error")).toBeTruthy();
+    expect(screen.queryByTestId("qa-evidence-panel")).toBeNull();
   });
 });
