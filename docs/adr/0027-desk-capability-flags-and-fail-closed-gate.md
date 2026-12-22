@@ -95,7 +95,7 @@ TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를
 
 ## 5. 확인 기준
 
-- `cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test capability_contract`(T1–T6). 관문, snapshot 필드, 선택 필드 생략, WebSocket 거절 본문, `HEAD` 수용, 레거시 상류 설정 시 관문을 하나씩 끄면 실패한다.
+- `cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test capability_contract`(T1–T6). 관문, snapshot 필드, 선택 필드 생략, WebSocket 거절 본문, `HEAD` 수용, 레거시 상류 설정 시 관문을 하나씩 끄면 실패한다.
 - 기존 `capability_unavailable` 시험(`tests/qa_browser_cdp.rs`, `tests/qa_mobile_local_e2e.rs`, `tests/oncall_repro_e2e.rs`)이 `capability`와 `reason`까지 확인한다.
 - `app/packages/contracts/test/capabilities.test.ts`가 닫는 쪽 기본값과 거절 본문 해석을 고정한다.
 - `af.worker.agy`·`af.reviewer.agy`를 명시적 계약 변경으로 등록하는 슬라이스(D-C1·D-R1)는 각각 해당 `Capability`·`CapabilityId`를 추가할 때 `capability_contract`와 `capabilities.test.ts`에 대응 시험을 더한다. D-C1은 `POST /api/af/start`·`POST /api/af/pm-start`의 `provider: agy` 거절이 `capability_unavailable`(`capability: "af.worker.agy"`)로 내려감을 고정한다.

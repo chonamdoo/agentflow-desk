@@ -576,6 +576,9 @@ pub(crate) fn run_cargo_test(
         .arg("--locked")
         .arg("-p")
         .arg(package);
+    if package == "af-desk-server" {
+        cmd.args(["--features", "test-support"]);
+    }
     match target_kind {
         CargoTargetKind::Lib => {
             cmd.arg("--lib");
