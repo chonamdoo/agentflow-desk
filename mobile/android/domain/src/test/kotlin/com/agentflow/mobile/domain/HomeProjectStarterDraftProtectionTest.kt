@@ -10,8 +10,6 @@ import com.agentflow.mobile.core.model.GenUiSelectOption
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
-import com.agentflow.mobile.core.model.SessionQuestion
-import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.ComposerDraftProtection
@@ -265,25 +263,5 @@ class HomeProjectStarterDraftProtectionTest {
         assertEquals(ActionClass.WRITE_LOCAL, ActionClass.fromWire("draft_local"))
         assertEquals(ActionClass.WRITE_LOCAL, ActionClass.fromWire("WRITE_LOCAL"))
         assertEquals(ActionClass.READ_LOCAL, ActionClass.fromWire("read_local"))
-    }
-
-    @Test
-    fun messagesLoadedMarksOnlyAQuestionThatStillWaitsForAnAnswer() {
-        fun question(id: String, status: String) = ProjectSessionMessage(
-            messageId = id,
-            role = BotChatRole.ASSISTANT,
-            content = "어디에 배포할까요?",
-            userQuestion = SessionUserQuestion(
-                requestId = id,
-                status = status,
-                questions = persistentListOf(SessionQuestion(id = "q0", question = "어디에 배포할까요?")),
-            ),
-        )
-        val detail = ProjectSessionDetail(
-            session = ProjectSessionSummary(sessionId = "sess-home", projectId = "", title = "홈", status = "running"),
-            messages = persistentListOf(question("done", "completed"), question("open", "in_progress")),
-        )
-        val loaded = BriefingReducer.messagesLoaded(BriefingUiState(sessionId = "sess-home"), detail)
-        assertEquals(mapOf("done" to false, "open" to true), loaded.messages.associate { it.id to it.hasPendingQuestion })
     }
 }

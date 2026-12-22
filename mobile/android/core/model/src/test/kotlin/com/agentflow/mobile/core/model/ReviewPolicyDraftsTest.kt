@@ -228,7 +228,7 @@ class ReviewPolicyDraftsTest {
     }
 
     @Test
-    fun errorsSeparateConflictsFromOldKitAndKeepServerMessage() {
+    fun errorsSeparateConflictsFromOldKitAndHideTheEnglishServerMessage() {
         val conflict = ReviewPolicyDrafts.describeError("review_revision_conflict", "rev-1 != rev-2")
         assertTrue(conflict.isConflict)
         assertTrue(conflict.detail.contains("덮어쓰지 않고"))
@@ -237,7 +237,7 @@ class ReviewPolicyDraftsTest {
         val old = ReviewPolicyDrafts.describeError("kit_too_old", "Project kit lacks afdesk/9")
         assertTrue(old.isKitTooOld)
         assertFalse(old.isConflict)
-        assertTrue(old.detail.contains("Project kit lacks afdesk/9"))
+        assertEquals("프로젝트 kit에 afdesk/9 지원이 필요합니다.", old.detail)
         assertTrue(ReviewPolicyDrafts.describeError("review_policy_required", "m").isKitTooOld)
         assertEquals("리뷰 정책을 저장하지 못했습니다", ReviewPolicyDrafts.describeError("weird", "m").title)
     }

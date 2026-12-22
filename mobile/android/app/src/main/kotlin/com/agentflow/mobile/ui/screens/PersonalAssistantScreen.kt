@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -32,6 +33,7 @@ import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
@@ -45,9 +47,11 @@ import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalDeviceScope
 import com.agentflow.mobile.core.model.PersonalQueryKind
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
+import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.DeviceConsentPreview
+import com.agentflow.mobile.viewmodel.PersonalActionFeedback
 import com.agentflow.mobile.viewmodel.PersonalAssistantUiState
 
 @Composable
@@ -69,8 +73,10 @@ fun PersonalAssistantScreen(
     onRefreshWebHandoffStatus: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    botNames: Map<String, String> = emptyMap(),
 ) {
     val tokens = AgentFlowTokens.colors
+    fun botName(botId: String) = botNames[botId]?.takeIf { it.isNotBlank() } ?: "이름을 확인하지 못한 봇"
     var pendingContactRequest by remember { mutableStateOf<PendingDeviceQueryRequest?>(null) }
 
     val calendarPermissionLauncher = rememberLauncherForActivityResult(
@@ -90,12 +96,9 @@ fun PersonalAssistantScreen(
     }
 
     ScreenList(modifier = modifier.testTag("personal_assistant_screen")) {
-        item {
-            BackHeader(
-                title = "기기 조회 · 외부 작업 확인",
-                onBack = onBack,
-            )
-        }
+        item { BackHeader(onBack = onBack) }
+
+        item { ScreenTitle("기기 조회 · 외부 작업 확인") }
 
         item {
             SecondaryActionButton(
@@ -163,7 +166,7 @@ fun PersonalAssistantScreen(
                 contentPadding = 16,
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    KeyValueRow("기기 범위", state.activeScope)
+                    KeyValueRow("기기 권한", PrimaryUiLabels.mobileScopeLabelKo(state.activeScope))
                     KeyValueRow(
                         "기기 조회 표지",
                         if (state.capabilities.verified && state.capabilities.deviceQuery) "사용 가능" else "닫힘",
@@ -226,6 +229,7 @@ fun PersonalAssistantScreen(
             item {
                 ConsentPreviewCard(
                     preview = preview,
+                    botName = botName(preview.request.botId),
                     canShare = state.canShareDeviceData,
                     busy = preview.request.requestId in state.busyQueryRequestIds,
                     onConfirm = onConfirmShareConsent,
@@ -257,8 +261,8 @@ fun PersonalAssistantScreen(
                             color = tokens.fg2,
                         )
                         StatusPill(
-                            text = state.calendarPermissionStatus.labelKo,
-                            tone = permissionTone(state.calendarPermissionStatus),
+                            text = permissionLabel(state.calendarPermissionStatus, state.loading),
+                            tone = permissionTone(state.calendarPermissionStatus, state.loading),
                         )
                     }
                     Row(
@@ -272,8 +276,8 @@ fun PersonalAssistantScreen(
                             color = tokens.fg2,
                         )
                         StatusPill(
-                            text = state.contactPermissionStatus.labelKo,
-                            tone = permissionTone(state.contactPermissionStatus),
+                            text = permissionLabel(state.contactPermissionStatus, state.loading),
+                            tone = permissionTone(state.contactPermissionStatus, state.loading),
                         )
                     }
                     Text(
@@ -349,6 +353,7 @@ fun PersonalAssistantScreen(
                 val req = state.pendingDeviceQueries[idx]
                 PendingDeviceQueryCard(
                     request = req,
+                    botName = botName(req.botId),
                     canShare = state.canShareDeviceData,
                     hasSelectedCalendar = state.selectedCalendarIds.isNotEmpty(),
                     busy = req.requestId in state.busyQueryRequestIds,
@@ -363,7 +368,7 @@ fun PersonalAssistantScreen(
         }
 
         item {
-            SectionLabel("외부 작업 승인 (PA13)")
+            SectionLabel("외부 작업 승인")
         }
 
         if (state.actions.isEmpty()) {
@@ -381,6 +386,12 @@ fun PersonalAssistantScreen(
                 val action = state.actions[idx]
                 PersonalActionCard(
                     action = action,
+                    botName = botName(action.botId),
+                    accountLabel = action.accountId.ifBlank {
+                        state.connections.firstOrNull { it.connectionId == action.connectionId }?.label ?: "계정 이름 없음"
+                    },
+                    feedback = state.actionFeedback[action.actionId],
+                    blockReason = state.scopeBlockReason,
                     canDecide = state.canDecideAction(action),
                     busy = action.actionId in state.busyActionIds,
                     onApprove = { onRequestBiometricForAction(action) },
@@ -394,7 +405,7 @@ fun PersonalAssistantScreen(
         }
 
         item {
-            SectionLabel("웹 로그인 인계 상태 (PA12)")
+            SectionLabel("웹 로그인 인계 상태")
         }
 
         item {
@@ -410,6 +421,7 @@ fun PersonalAssistantScreen(
 @Composable
 private fun ConsentPreviewCard(
     preview: DeviceConsentPreview,
+    botName: String,
     canShare: Boolean,
     busy: Boolean,
     onConfirm: () -> Unit,
@@ -429,7 +441,7 @@ private fun ConsentPreviewCard(
                 style = MaterialTheme.typography.titleMedium,
                 color = tokens.fg,
             )
-            KeyValueRow("대상 봇", preview.request.botId)
+            KeyValueRow("대상 봇", botName)
             KeyValueRow("요청 종류", preview.request.queryKind.labelKo)
             when (preview) {
                 is DeviceConsentPreview.CalendarBusy -> {
@@ -479,6 +491,7 @@ private fun ConsentPreviewCard(
 @Composable
 private fun PendingDeviceQueryCard(
     request: PendingDeviceQueryRequest,
+    botName: String,
     canShare: Boolean,
     hasSelectedCalendar: Boolean,
     busy: Boolean,
@@ -506,7 +519,7 @@ private fun PendingDeviceQueryCard(
                 )
                 StatusPill(text = "동의 대기", tone = StatusTone.NEEDS)
             }
-            KeyValueRow("요청 봇", request.botId)
+            KeyValueRow("요청 봇", botName)
             when (val scope = request.scope) {
                 is PersonalDeviceScope.CalendarBusy -> {
                     KeyValueRow("기간", "${scope.startIso} ~ ${scope.endIso}")
@@ -557,6 +570,10 @@ private fun PendingDeviceQueryCard(
 @Composable
 private fun PersonalActionCard(
     action: PersonalActionSummaryModel,
+    botName: String,
+    accountLabel: String,
+    feedback: PersonalActionFeedback?,
+    blockReason: String?,
     canDecide: Boolean,
     busy: Boolean,
     onApprove: () -> Unit,
@@ -589,24 +606,20 @@ private fun PersonalActionCard(
                     tone = actionTone(action.effectiveState),
                 )
             }
-            KeyValueRow("대상 봇", action.botId)
-            KeyValueRow("계정", action.accountId.ifBlank { action.connectionId })
+            KeyValueRow("대상 봇", botName)
+            KeyValueRow("계정", accountLabel)
             KeyValueRow("대상", action.previewSummary)
             if (action.isResolved) {
-                val resolvedDetail = buildString {
-                    append("처리 상태: ${action.effectiveState.labelKo}")
-                    action.approvedDevice?.takeIf { it.isNotBlank() }?.let {
-                        append(" · 처리 기기: $it")
-                    }
-                    action.outcomeCode?.takeIf { it.isNotBlank() }?.let {
-                        append(" ($it)")
-                    }
-                }
+                val (resolvedTitle, resolvedTone, resolvedIcon) = resolvedNotice(action.effectiveState)
                 NoticeBox(
-                    title = if (action.effectiveState.isTerminal) "처리 완료" else "처리 상태",
-                    body = resolvedDetail,
-                    icon = DsIcons.CheckCircle,
-                    tone = NoticeTone.INFO,
+                    title = resolvedTitle,
+                    body = listOfNotNull(
+                        "처리 상태: ${action.effectiveState.labelKo}",
+                        action.approvedDeviceKo?.let { "승인한 기기: $it" },
+                        action.outcomeReasonKo?.let { "이유: $it" },
+                    ).joinToString("\n"),
+                    icon = resolvedIcon,
+                    tone = resolvedTone,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("personal_action_resolved_${action.actionId}"),
@@ -658,8 +671,41 @@ private fun PersonalActionCard(
                     icon = DsIcons.Close,
                 )
             }
+            if (blockReason != null && !action.effectiveState.isTerminal) {
+                Text(
+                    text = blockReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg2,
+                    modifier = Modifier.testTag("personal_action_blocked_${action.actionId}"),
+                )
+            }
+            feedback?.let {
+                NoticeBox(
+                    title = if (it.isError) "확인 필요" else "처리 안내",
+                    body = it.message,
+                    tone = if (it.isError) NoticeTone.WARN else NoticeTone.INFO,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_action_feedback_${action.actionId}"),
+                )
+            }
         }
     }
+}
+
+private fun resolvedNotice(state: PersonalActionState): Triple<String, NoticeTone, ImageVector> = when (state) {
+    PersonalActionState.SUCCEEDED -> Triple("처리 완료", NoticeTone.INFO, DsIcons.CheckCircle)
+    PersonalActionState.APPROVED_AWAITING_EXECUTE -> Triple("승인됨 · 실행 전", NoticeTone.INFO, DsIcons.Info)
+    PersonalActionState.CLAIMED -> Triple("실행 중", NoticeTone.INFO, DsIcons.Info)
+    PersonalActionState.FAILED_CONFIRMED -> Triple("실행 실패", NoticeTone.DANGER, DsIcons.Warning)
+    PersonalActionState.REVOKED -> Triple("철회됨", NoticeTone.WARN, DsIcons.Warning)
+    PersonalActionState.REJECTED -> Triple("거절됨", NoticeTone.WARN, DsIcons.Close)
+    PersonalActionState.EXPIRED -> Triple("시간 만료", NoticeTone.WARN, DsIcons.Warning)
+    PersonalActionState.OUTCOME_UNCERTAIN,
+    PersonalActionState.PROPOSED,
+    PersonalActionState.PENDING_APPROVAL,
+    PersonalActionState.UNKNOWN,
+    -> Triple("결과 확인 필요", NoticeTone.WARN, DsIcons.Warning)
 }
 
 @Composable
@@ -729,6 +775,15 @@ private fun WebHandoffStatusCard(
         }
     }
 }
+
+private fun isConnecting(status: DevicePermissionStatus, loading: Boolean): Boolean =
+    loading && status == DevicePermissionStatus.OFFLINE
+
+private fun permissionLabel(status: DevicePermissionStatus, loading: Boolean): String =
+    if (isConnecting(status, loading)) "연결 확인 중" else status.labelKo
+
+private fun permissionTone(status: DevicePermissionStatus, loading: Boolean): StatusTone =
+    if (isConnecting(status, loading)) StatusTone.IDLE else permissionTone(status)
 
 private fun permissionTone(status: DevicePermissionStatus): StatusTone = when (status) {
     DevicePermissionStatus.GRANTED -> StatusTone.DONE

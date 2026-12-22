@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -7,9 +8,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
@@ -17,7 +21,10 @@ import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.RoomOwnerCard
+import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
@@ -91,9 +98,9 @@ class RoomBotStopTest {
     private val botName = "이름이 아주 긴 검증 담당 봇 ".repeat(4).trim()
     private lateinit var vm: RoomThreadViewModel
 
-    private fun show() {
+    private fun show(setContent: (@Composable () -> Unit) -> Unit = composeRule::setContent) {
         vm = RoomThreadViewModel(repository)
-        composeRule.setContent {
+        setContent {
             val state by vm.state.collectAsState()
             AgentFlowTheme(darkTheme = darkTheme) {
                 RoomThreadScreen(
@@ -211,5 +218,52 @@ class RoomBotStopTest {
         composeRule.onNodeWithText("이 봇 멈추기").performClick()
         composeRule.waitForIdle()
         assertEquals(listOf<String?>("bot-b"), stops)
+    }
+
+    @Test
+    fun theOpenConfirmationSurvivesAThemeChange() {
+        val restoration = StateRestorationTester(composeRule)
+        show { restoration.setContent(it) }
+        stopAction().performClick()
+        restoration.emulateSavedInstanceStateRestore()
+        composeRule.onNodeWithText("이 봇 멈추기").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf<String?>("bot-b"), stops)
+    }
+
+    @Test
+    fun aReadonlyDeviceSeesWhyItCannotSendAndHasNoSendControls() {
+        show()
+        composeRule.onNodeWithText(RoomSendMode.STOP_AND_SEND.labelKo).assertExists()
+        composeRule.onAllNodes(hasSetTextAction()).assertCountEquals(1)
+        composeRule.onNodeWithTag("room-composer-locked").assertDoesNotExist()
+        scope = MobileScope.MOBILE_READONLY.wire
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("room-composer-locked").assertIsDisplayed()
+        RoomSendMode.entries.forEach { composeRule.onAllNodesWithText(it.labelKo).assertCountEquals(0) }
+        composeRule.onAllNodesWithText("딥 드릴").assertCountEquals(0)
+        composeRule.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+    }
+
+    @Test
+    fun aManualStopIsNamedAsOne() {
+        stopResult = Result.success(
+            room.copy(
+                state = "HALTED_LOOP",
+                chainStatus = "halted",
+                haltReason = "manual_halt",
+                ownerCards = persistentListOf(
+                    RoomOwnerCard("card-1", RoomOwnerCardKind.HALTED_LOOP, roomId = "room-1", reason = "manual_halt"),
+                ),
+            ),
+        )
+        show()
+        stopAction().performClick()
+        composeRule.onNodeWithText("이 봇 멈추기").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("사용자가 직접 멈췄습니다."))
+        composeRule.onAllNodesWithText("사용자가 직접 멈췄습니다.").assertCountEquals(1)
+        composeRule.onAllNodesWithText("manual_halt", substring = true).assertCountEquals(0)
+        composeRule.onAllNodesWithText("반복 중단", substring = true).assertCountEquals(0)
     }
 }

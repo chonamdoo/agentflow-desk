@@ -357,7 +357,7 @@ fun SettingsScreen(
         }
         if (hosts.isNotEmpty()) {
             item { SectionLabel("등록한 컴퓨터") }
-            item {
+            item(key = "registered-hosts") {
                 RegisteredHostsCard(
                     hosts = hosts,
                     activeHostId = host?.id,

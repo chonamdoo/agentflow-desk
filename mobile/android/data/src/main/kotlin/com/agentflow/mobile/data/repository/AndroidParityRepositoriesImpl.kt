@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.SessionCompactReceipt
 import com.agentflow.mobile.core.model.SessionToolApproval
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.api.BotParityApi
 import com.agentflow.mobile.core.network.dto.ChecklistPatchRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
@@ -137,9 +138,9 @@ private class ParityRequestGuard(
         val code = (errObj?.get("code") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: (parsed?.get("code") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: "http_$httpStatus"
-        val message = (errObj?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: (parsed?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "$fallbackMessage (HTTP $httpStatus)"
+        val serverMessage = (errObj?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: (parsed?.get("message") as? JsonPrimitive)?.contentOrNull
+        val message = serverErrorMessageKo(code, serverMessage) ?: "$fallbackMessage (HTTP $httpStatus)"
         val isCapabilityUnavailable = (httpStatus == 501 || httpStatus == 503) && code == "capability_unavailable"
         return ParityFailureException(
             code = code,

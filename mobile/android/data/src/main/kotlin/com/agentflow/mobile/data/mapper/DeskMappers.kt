@@ -98,6 +98,7 @@ import com.agentflow.mobile.core.model.WorkflowDelegationProgress
 import com.agentflow.mobile.core.model.WorkflowHandoffSummary
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.ApprovalSummaryDto
 import com.agentflow.mobile.core.network.dto.AutomationDto
@@ -1204,7 +1205,10 @@ object DeskMappers {
             "error" -> {
                 val errObj = obj["error"] as? JsonObject
                 val text = firstNonBlank(
-                    errObj?.get("message").primitiveContentOrNull(),
+                    serverErrorMessageKo(
+                        errObj?.get("code").primitiveContentOrNull(),
+                        errObj?.get("message").primitiveContentOrNull(),
+                    ),
                     obj["error"].primitiveContentOrNull(),
                     obj["text"].primitiveContentOrNull(),
                 ).trim()

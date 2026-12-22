@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PendingDeviceQueryRequest
 import com.agentflow.mobile.core.model.PersonalAccessPolicy
 import com.agentflow.mobile.core.model.PersonalActionKind
+import com.agentflow.mobile.core.model.PersonalActionReasons
 import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalAssistCapabilities
@@ -20,6 +21,7 @@ import com.agentflow.mobile.core.model.PersonalQueryKind
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.PersonalWebHandoffStatusModel
 import com.agentflow.mobile.core.model.SelectedContactShare
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.DevicePresenceRequestDto
@@ -821,7 +823,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
         }.getOrNull()
         val code = errorObj?.get("code")?.jsonPrimitive?.contentOrNull.orEmpty()
         val capability = errorObj?.get("capability")?.jsonPrimitive?.contentOrNull.orEmpty()
-        val refusalReason = PERSONAL_ACTION_REFUSAL_REASONS[code]
+        val refusalReason = PersonalActionReasons.refusalKo(code)
         return when {
             response.code() == 403 && code == "owner_required" ->
                 PersonalAssistResult.OwnerHostRequired(PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE)
@@ -854,7 +856,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
                 ) ->
                 PersonalAssistResult.Forbidden(
                     code = code,
-                    message = "호스트 안전 잠금 상태($code)에서는 처리할 수 없습니다.",
+                    message = serverErrorMessageKo(code, code).orEmpty(),
                 )
             response.code() == 410 || code == "request_expired" ->
                 PersonalAssistResult.Expired("요청 시간이 만료되었습니다.")
@@ -872,33 +874,5 @@ class PersonalAssistRepositoryImpl @Inject constructor(
                     "요청을 처리하지 못했습니다 (HTTP ${response.code()}${code.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}).",
                 )
         }
-    }
-
-    private companion object {
-        val PERSONAL_ACTION_REFUSAL_REASONS = mapOf(
-            "calendar_conflict_reconfirm_required" to
-                "그 시간에 다른 일정이 있어 실행하지 않았습니다. 시간을 다시 정해 새로 승인해 주세요.",
-            "reauth_required" to "외부 계정 로그인이 풀렸습니다. 컴퓨터에서 계정을 다시 연결해 주세요.",
-            "connector_credentials_missing" to "외부 계정의 로그인 정보가 없습니다. 컴퓨터에서 계정을 다시 연결해 주세요.",
-            "connector_not_found" to "연결된 외부 계정을 찾을 수 없습니다. 컴퓨터에서 연결을 확인해 주세요.",
-            "reconcile_connection_unavailable" to
-                "외부 계정 연결이 끊겨 결과를 확인할 수 없습니다. 컴퓨터에서 연결을 확인해 주세요.",
-            "account_suspended" to "외부 계정이 일시 중지되어 실행하지 않았습니다. 컴퓨터에서 연결을 확인해 주세요.",
-            "insufficient_scope" to "외부 계정에 이 작업을 할 권한이 없습니다. 컴퓨터에서 권한을 다시 허용해 주세요.",
-            "device_scope_denied" to "이 작업은 이 기기에서 처리할 수 없습니다.",
-            "approval_not_approved" to "아직 승인되지 않은 작업입니다. 먼저 승인해 주세요.",
-            "provider_endpoint_unavailable" to "이 외부 서비스에는 아직 실행할 수 없습니다.",
-            "source_unavailable" to "외부 서비스에 연결하지 못했습니다. 잠시 후 다시 확인해 주세요.",
-            "action_already_claimed" to "이미 실행 중인 작업입니다. 다시 실행하지 말고 잠시 후 새로고침해 주세요.",
-            "action_already_executed" to "이미 실행이 끝난 작업입니다.",
-            "action_already_closed" to "이미 실패로 끝난 작업입니다. 다시 하려면 새로 승인해 주세요.",
-            "action_rejected" to "거절된 작업입니다.",
-            "permission_revoked" to "이 작업의 권한이 취소되었습니다.",
-            "payload_unavailable" to "승인한 작업 내용이 남아 있지 않아 실행하지 않았습니다. 새로 승인해 주세요.",
-            "lease_invalid" to "실행 준비가 취소되어 외부로 보내지 않았습니다. 최신 상태를 확인해 주세요.",
-            "outcome_uncertain_reconcile_required" to
-                "이전 실행 결과를 확정하지 못했습니다. 다시 실행하지 말고 실행 결과 확인을 눌러 주세요.",
-            "action_not_uncertain" to "이미 결과가 정해진 작업입니다. 최신 상태를 확인해 주세요.",
-        )
     }
 }

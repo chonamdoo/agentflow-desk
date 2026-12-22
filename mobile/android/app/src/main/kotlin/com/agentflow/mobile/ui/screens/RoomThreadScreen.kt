@@ -1,5 +1,7 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.agentflow.mobile.core.model.roomHaltReasonKo
 import com.agentflow.mobile.domain.repository.HeldExecutionState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -322,7 +324,7 @@ fun RoomThreadScreen(
     val stoppableProgress = state.activeProgress?.takeIf {
         onStopBot != null && canMutate && !state.isStopping && it.botId.isNotBlank()
     }
-    var confirmingStopBotId by remember(
+    var confirmingStopBotId by rememberSaveable(
         room?.roomId,
         stoppableProgress?.chainId,
         stoppableProgress?.hop,
@@ -404,17 +406,21 @@ fun RoomThreadScreen(
                 (it.kind == RoomOwnerCardKind.HALTED_LOOP || it.kind == RoomOwnerCardKind.HALTED_BUDGET) &&
                     it.isActionable(liveNowMs)
             }
-            if (!haltReason.isNullOrBlank()) {
+            val haltReasonOnCard = room.ownerCards.any {
+                (it.kind == RoomOwnerCardKind.HALTED_LOOP || it.kind == RoomOwnerCardKind.HALTED_BUDGET) &&
+                    it.isActionable(liveNowMs) && it.reasonKo.isNotBlank()
+            }
+            if (!haltReason.isNullOrBlank() && !haltReasonOnCard) {
                 item(key = "room-halt-reason", contentType = "notice") {
                     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         NoticeBox(
-                            title = if (room.isHaltedBudget) {
-                                "토큰 예산 한도로 멈췄습니다"
-                            } else {
-                                "그룹 대화가 멈췄습니다"
+                            title = when {
+                                room.isHaltedBudget -> "토큰 예산 한도로 멈췄습니다"
+                                room.isManualHalt -> "그룹 대화를 직접 멈췄습니다"
+                                else -> "그룹 대화가 멈췄습니다"
                             },
-                            body = haltReason,
-                            tone = NoticeTone.WARN,
+                            body = roomHaltReasonKo(haltReason),
+                            tone = if (room.isManualHalt) NoticeTone.INFO else NoticeTone.WARN,
                         )
                         if (room.canResume && !hasHaltedOwnerCard && canMutate && canStartDelivery) {
                             PrimaryActionButton(
@@ -627,9 +633,24 @@ fun RoomThreadScreen(
             }
             SecondaryActionButton("기록 지우기", { onDiscardDelivery(pending) }, enabled = !state.isSending)
         } else if (room != null && room.canSendMessage) {
+            if (!canMutate) {
+                NoticeBox(
+                    title = "지금은 메시지를 보낼 수 없습니다",
+                    body = when {
+                        !MobileScope.isMobileOwner(scope) -> "보기만 권한으로 연결된 기기입니다. 대화 내용만 볼 수 있습니다."
+                        estopActive -> "전체 봇 멈춤이 켜져 있습니다. 멈춤을 해제하면 다시 보낼 수 있습니다."
+                        else -> "현재 호스트 상태(${hostMode.labelKo})에서는 보낼 수 없습니다."
+                    },
+                    emphasized = false,
+                    modifier = Modifier
+                        .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
+                        .testTag("room-composer-locked"),
+                )
+            }
             val hasPendingAskOwner = room.pendingAskOwnerCard(liveNowMs) != null
             RoomComposerBar(
                 roomKey = room.roomId,
+                enabled = canMutate,
                 input = state.composerInput,
                 attachments = state.attachments,
                 isSending = state.isSending,
@@ -953,7 +974,7 @@ internal fun RoomOwnerCardView(
         RoomOwnerCardStatus.EXPIRED -> StatusTone.FAILED
     }
     val borderOverride = when {
-        isSettled -> tokens.line
+        isSettled || card.isManualHalt -> tokens.line
         card.kind == RoomOwnerCardKind.HALTED_BUDGET || card.kind == RoomOwnerCardKind.HALTED_LOOP ->
             tokens.failed.copy(alpha = 0.40f)
         else -> tokens.needs.copy(alpha = 0.45f)
@@ -977,7 +998,7 @@ internal fun RoomOwnerCardView(
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = card.kind.labelKo,
+                    text = card.titleKo,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = tokens.fg,
                 )
@@ -994,9 +1015,9 @@ internal fun RoomOwnerCardView(
                     color = tokens.fg,
                 )
             }
-            if (card.reason.isNotBlank()) {
+            if (card.reasonKo.isNotBlank()) {
                 Text(
-                    text = card.reason,
+                    text = card.reasonKo,
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
                 )
@@ -1544,6 +1565,7 @@ internal fun resolveRoomMentionCandidates(
 @Composable
 private fun RoomComposerBar(
     roomKey: String,
+    enabled: Boolean,
     input: String,
     attachments: ImmutableList<ChatAttachmentDraft>,
     isSending: Boolean,
@@ -1579,7 +1601,7 @@ private fun RoomComposerBar(
         resolveRoomMentionCandidates(participants, mentionQuery)
     }
     Column(modifier = Modifier.fillMaxWidth()) {
-        if (isRunning) {
+        if (isRunning && enabled) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1597,25 +1619,27 @@ private fun RoomComposerBar(
                 }
             }
         }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FilterPill(
-                label = if (deepDrillEnabled) "딥 드릴 ON" else "딥 드릴",
-                selected = deepDrillEnabled,
-                onClick = onToggleDeepDrill,
-            )
-            mentionCandidates.forEach { candidate ->
+        if (enabled) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 FilterPill(
-                    label = "@${candidate.displayName}",
-                    selected = true,
-                    onClick = { onInsertMention(candidate.handle) },
+                    label = if (deepDrillEnabled) "딥 드릴 ON" else "딥 드릴",
+                    selected = deepDrillEnabled,
+                    onClick = onToggleDeepDrill,
                 )
+                mentionCandidates.forEach { candidate ->
+                    FilterPill(
+                        label = "@${candidate.displayName}",
+                        selected = true,
+                        onClick = { onInsertMention(candidate.handle) },
+                    )
+                }
             }
         }
         val cleanWorkspaceLabel = remember(workspaceLabel, roomKey) {
@@ -1635,6 +1659,7 @@ private fun RoomComposerBar(
                 else -> "그룹에 메시지 보내기, @로 봇 멘션"
             },
             canSend = canSend,
+            enabled = enabled,
             isSending = isSending,
             onEdit = onEdit,
             onSend = onSend,
@@ -1652,7 +1677,7 @@ private fun RoomComposerBar(
                 RoomReplyTargetPicker(
                     replyTarget = replyTarget,
                     participants = participants,
-                    enabled = !isSending,
+                    enabled = enabled && !isSending,
                     onSelect = onSelectReplyTarget,
                     modifier = Modifier.weight(1f, fill = false),
                 )

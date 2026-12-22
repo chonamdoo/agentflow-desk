@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -196,10 +197,13 @@ fun AgentFlowAppShell(
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
     val sessionParityState by sessionParityViewModel.state.collectAsStateWithLifecycle()
     val personalLifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(personalLifecycleOwner) {
+    val currentActivity = LocalActivity.current
+    DisposableEffect(personalLifecycleOwner, currentActivity) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> personalAssistantViewModel.onAppBackgrounded()
+                Lifecycle.Event.ON_STOP -> if (currentActivity?.isChangingConfigurations != true) {
+                    personalAssistantViewModel.onAppBackgrounded()
+                }
                 Lifecycle.Event.ON_START -> personalAssistantViewModel.onAppForegrounded()
                 else -> Unit
             }
@@ -249,6 +253,14 @@ fun AgentFlowAppShell(
             inboxViewModel.setApprovals(snapshot.approvals)
             haltViewModel.syncFromSnapshot(snapshot.estop)
             evidenceViewModel.onSnapshot()
+        }
+    }
+
+    LaunchedEffect(haltState.estop.active) { personalAssistantViewModel.onEstopChanged(haltState.estop.active) }
+    LaunchedEffect(settingsViewModel) {
+        settingsViewModel.estopChanges.collect { active ->
+            personalAssistantViewModel.onEstopChanged(active)
+            homeViewModel.refresh()
         }
     }
 
@@ -1104,6 +1116,7 @@ fun AgentFlowAppShell(
                     }
                     PersonalAssistantScreen(
                         state = personalAssistantState,
+                        botNames = snapshot?.bots.orEmpty().associate { it.botId to it.displayName },
                         onRefresh = personalAssistantViewModel::refreshAll,
                         onCalendarPermissionResult = { granted ->
                             personalAssistantViewModel.onCalendarPermissionResult(granted = granted)

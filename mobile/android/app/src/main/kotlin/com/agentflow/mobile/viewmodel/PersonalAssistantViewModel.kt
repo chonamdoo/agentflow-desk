@@ -60,6 +60,8 @@ sealed interface DeviceConsentPreview {
     ) : DeviceConsentPreview
 }
 
+data class PersonalActionFeedback(val message: String, val isError: Boolean)
+
 data class PersonalAssistantUiState(
     val loading: Boolean = false,
     val connected: Boolean = false,
@@ -76,6 +78,7 @@ data class PersonalAssistantUiState(
     val consentPreview: DeviceConsentPreview? = null,
     val actions: List<PersonalActionSummaryModel> = emptyList(),
     val busyActionIds: Set<String> = emptySet(),
+    val actionFeedback: Map<String, PersonalActionFeedback> = emptyMap(),
     val busyQueryRequestIds: Set<String> = emptySet(),
     val webHandoffStatus: PersonalWebHandoffStatusModel =
         PersonalAccessPolicy.defaultMobileHandoffStatus(PersonalAssistCapabilities.UNVERIFIED),
@@ -301,6 +304,12 @@ class PersonalAssistantViewModel @Inject constructor(
         }
     }
 
+    fun onEstopChanged(active: Boolean) {
+        if (_state.value.estopActive == active) return
+        _state.update { it.copy(estopActive = active) }
+        if (screenVisible) refreshAll()
+    }
+
     fun onDeviceDisconnected() {
         advanceGenerationAndCancelWork()
         _state.update {
@@ -310,10 +319,11 @@ class PersonalAssistantViewModel @Inject constructor(
                 capabilities = PersonalAssistCapabilities.UNVERIFIED,
                 pendingDeviceQueries = emptyList(),
                 consentPreview = null,
+                actionFeedback = emptyMap(),
                 busyQueryRequestIds = emptySet(),
                 calendarPermissionStatus = DevicePermissionStatus.OFFLINE,
                 contactPermissionStatus = DevicePermissionStatus.OFFLINE,
-                notice = "기기 연결이 해제되어 대기 중이던 응답을 폐기했습니다.",
+                notice = if (it.connected) "기기 연결이 해제되어 대기 중이던 응답을 폐기했습니다." else it.notice,
             )
         }
     }
@@ -443,6 +453,9 @@ class PersonalAssistantViewModel @Inject constructor(
                             availableCalendars = calendars,
                             selectedCalendarIds = nextSelection,
                             calendarPermissionStatus = calendarStatus,
+                            contactPermissionStatus = current.contactPermissionStatus
+                                .takeUnless { it == DevicePermissionStatus.OFFLINE }
+                                ?: DevicePermissionStatus.EMPTY_NO_TARGET,
                             webHandoffStatus = if (current.webHandoffSessionInput.isBlank()) {
                                 overview.webHandoffStatus
                             } else {
@@ -732,12 +745,27 @@ class PersonalAssistantViewModel @Inject constructor(
         }
     }
 
-    fun approveActionAfterBiometric(action: PersonalActionSummaryModel) {
+    fun approveActionAfterBiometric(action: PersonalActionSummaryModel) = decideAction(
+        action = action,
+        blockedMessage = "현재 상태에서는 승인할 수 없습니다.",
+        doneMessage = "외부 작업을 승인했습니다.",
+    ) { repository.approvePersonalAction(action) }
+
+    fun rejectAction(action: PersonalActionSummaryModel, reason: String? = null) = decideAction(
+        action = action,
+        blockedMessage = "현재 상태에서는 거절할 수 없습니다.",
+        doneMessage = "외부 작업을 거절했습니다.",
+    ) { repository.rejectPersonalAction(action.actionId, reason) }
+
+    private fun decideAction(
+        action: PersonalActionSummaryModel,
+        blockedMessage: String,
+        doneMessage: String,
+        call: suspend () -> PersonalAssistResult<PersonalActionSummaryModel>,
+    ) {
         val current = _state.value
         if (!current.canDecideAction(action)) {
-            _state.update {
-                it.copy(error = current.scopeBlockReason ?: "현재 상태에서는 승인할 수 없습니다.")
-            }
+            _state.update { it.copy(error = current.scopeBlockReason ?: blockedMessage) }
             return
         }
         val gen = generation.get()
@@ -746,127 +774,38 @@ class PersonalAssistantViewModel @Inject constructor(
             _state.update {
                 it.copy(
                     busyActionIds = it.busyActionIds + action.actionId,
+                    actionFeedback = it.actionFeedback - action.actionId,
                     error = null,
                 )
             }
-            val result = repository.approvePersonalAction(action)
+            val result = call()
             if (!isCurrentGeneration(gen)) return@launch
             when (result) {
-                is PersonalAssistResult.Success -> {
-                    _state.update { state ->
-                        state.copy(
-                            actions = replaceOrAppendAction(state.actions, result.value),
-                            busyActionIds = state.busyActionIds - action.actionId,
-                            notice = "외부 작업을 승인했습니다.",
-                        )
-                    }
-                }
-                is PersonalAssistResult.AlreadyDecided -> {
-                    val refreshed = result.latestAction
-                    _state.update { state ->
-                        state.copy(
-                            actions = if (refreshed != null) {
-                                replaceOrAppendAction(state.actions, refreshed)
-                            } else {
-                                state.actions
-                            },
-                            busyActionIds = state.busyActionIds - action.actionId,
-                            notice = result.message,
-                        )
-                    }
-                    if (refreshed == null) {
-                        refreshActionStatus(action.actionId)
-                    }
-                }
-                is PersonalAssistResult.Expired,
-                is PersonalAssistResult.PermissionChanged,
-                -> {
-                    _state.update { state ->
-                        state.copy(
-                            busyActionIds = state.busyActionIds - action.actionId,
-                            error = describeResultFailure(result),
-                        )
-                    }
-                    refreshActionStatus(action.actionId)
-                }
-                else -> {
-                    _state.update { state ->
-                        state.copy(
-                            busyActionIds = state.busyActionIds - action.actionId,
-                            error = describeResultFailure(result),
-                        )
-                    }
-                }
+                is PersonalAssistResult.Success ->
+                    settleAction(action.actionId, result.value, PersonalActionFeedback(doneMessage, isError = false))
+                is PersonalAssistResult.AlreadyDecided ->
+                    settleAction(action.actionId, result.latestAction, PersonalActionFeedback(result.message, isError = false))
+                else ->
+                    settleAction(action.actionId, null, PersonalActionFeedback(describeResultFailure(result), isError = true))
             }
+            val mustReload = when (result) {
+                is PersonalAssistResult.AlreadyDecided -> result.latestAction == null
+                is PersonalAssistResult.Expired, is PersonalAssistResult.PermissionChanged -> true
+                else -> false
+            }
+            if (mustReload) refreshActionStatus(action.actionId)
         }
     }
 
-    fun rejectAction(action: PersonalActionSummaryModel, reason: String? = null) {
-        val current = _state.value
-        if (!current.canDecideAction(action)) {
-            _state.update {
-                it.copy(error = current.scopeBlockReason ?: "현재 상태에서는 거절할 수 없습니다.")
-            }
-            return
-        }
-        val gen = generation.get()
-        activeActionJob?.cancel()
-        activeActionJob = viewModelScope.launch {
-            _state.update {
-                it.copy(
-                    busyActionIds = it.busyActionIds + action.actionId,
-                    error = null,
-                )
-            }
-            val result = repository.rejectPersonalAction(action.actionId, reason)
-            if (!isCurrentGeneration(gen)) return@launch
-            when (result) {
-                is PersonalAssistResult.Success -> {
-                    _state.update { state ->
-                        state.copy(
-                            actions = replaceOrAppendAction(state.actions, result.value),
-                            busyActionIds = state.busyActionIds - action.actionId,
-                            notice = "외부 작업을 거절했습니다.",
-                        )
-                    }
-                }
-                is PersonalAssistResult.AlreadyDecided -> {
-                    val refreshed = result.latestAction
-                    _state.update { state ->
-                        state.copy(
-                            actions = if (refreshed != null) {
-                                replaceOrAppendAction(state.actions, refreshed)
-                            } else {
-                                state.actions
-                            },
-                            busyActionIds = state.busyActionIds - action.actionId,
-                            notice = result.message,
-                        )
-                    }
-                    if (refreshed == null) {
-                        refreshActionStatus(action.actionId)
-                    }
-                }
-                is PersonalAssistResult.Expired,
-                is PersonalAssistResult.PermissionChanged,
-                -> {
-                    _state.update { state ->
-                        state.copy(
-                            busyActionIds = state.busyActionIds - action.actionId,
-                            error = describeResultFailure(result),
-                        )
-                    }
-                    refreshActionStatus(action.actionId)
-                }
-                else -> {
-                    _state.update { state ->
-                        state.copy(
-                            busyActionIds = state.busyActionIds - action.actionId,
-                            error = describeResultFailure(result),
-                        )
-                    }
-                }
-            }
+    private fun settleAction(actionId: String, latest: PersonalActionSummaryModel?, feedback: PersonalActionFeedback) {
+        _state.update { state ->
+            state.copy(
+                actions = latest?.let { replaceOrAppendAction(state.actions, it) } ?: state.actions,
+                busyActionIds = state.busyActionIds - actionId,
+                actionFeedback = state.actionFeedback + (actionId to feedback),
+                notice = if (feedback.isError) state.notice else feedback.message,
+                error = if (feedback.isError) feedback.message else state.error,
+            )
         }
     }
 
@@ -879,13 +818,15 @@ class PersonalAssistantViewModel @Inject constructor(
         }
         runActionOperation(action.actionId, { repository.executePersonalAction(action) }) { latest ->
             when (latest.effectiveState) {
-                PersonalActionState.SUCCEEDED -> "외부 작업을 실행했습니다." to null
-                PersonalActionState.FAILED_CONFIRMED ->
-                    null to "외부 작업 실행에 실패했습니다 (${latest.outcomeCode ?: latest.rawState})."
+                PersonalActionState.SUCCEEDED -> PersonalActionFeedback("외부 작업을 실행했습니다.", isError = false)
+                PersonalActionState.FAILED_CONFIRMED -> failure(
+                    listOfNotNull("외부 작업 실행에 실패했습니다.", latest.outcomeReasonKo).joinToString(" "),
+                    needsNewApproval = true,
+                )
                 PersonalActionState.OUTCOME_UNCERTAIN ->
-                    null to "실행 결과를 확정하지 못했습니다. 다시 실행하지 말고 실행 결과 확인을 눌러 주세요."
+                    failure("실행 결과를 확정하지 못했습니다. 다시 실행하지 말고 실행 결과 확인을 눌러 주세요.")
                 else ->
-                    null to "아직 실행 결과가 나오지 않았습니다 (${latest.effectiveState.labelKo}). 다시 실행하지 말고 잠시 후 새로고침해 주세요."
+                    failure("아직 실행 결과가 나오지 않았습니다 (${latest.effectiveState.labelKo}). 다시 실행하지 말고 잠시 후 새로고침해 주세요.")
             }
         }
     }
@@ -898,10 +839,14 @@ class PersonalAssistantViewModel @Inject constructor(
             return
         }
         runActionOperation(action.actionId, { repository.reconcilePersonalAction(action.actionId) }) { latest ->
-            if (latest.effectiveState == PersonalActionState.OUTCOME_UNCERTAIN) {
-                null to "아직 외부 결과를 확정하지 못했습니다. 잠시 후 다시 확인해 주세요."
-            } else {
-                "실행 결과를 확인했습니다: ${latest.effectiveState.labelKo}" to null
+            when (latest.effectiveState) {
+                PersonalActionState.OUTCOME_UNCERTAIN ->
+                    failure("아직 외부 결과를 확정하지 못했습니다. 잠시 후 다시 확인해 주세요.")
+                PersonalActionState.FAILED_CONFIRMED -> failure(
+                    listOfNotNull("실행되지 않은 것을 확인했습니다.", latest.outcomeReasonKo).joinToString(" "),
+                    needsNewApproval = true,
+                )
+                else -> PersonalActionFeedback("실행 결과를 확인했습니다: ${latest.effectiveState.labelKo}", isError = false)
             }
         }
     }
@@ -909,10 +854,17 @@ class PersonalAssistantViewModel @Inject constructor(
     private fun runActionOperation(
         actionId: String,
         call: suspend () -> PersonalAssistResult<PersonalActionSummaryModel>,
-        describe: (PersonalActionSummaryModel) -> Pair<String?, String?>,
+        describe: (PersonalActionSummaryModel) -> PersonalActionFeedback,
     ) {
         val gen = generation.get()
-        _state.update { it.copy(busyActionIds = it.busyActionIds + actionId, notice = null, error = null) }
+        _state.update {
+            it.copy(
+                busyActionIds = it.busyActionIds + actionId,
+                actionFeedback = it.actionFeedback - actionId,
+                notice = null,
+                error = null,
+            )
+        }
         viewModelScope.launch(actionOperations) {
             val result = call()
             if (!isCurrentGeneration(gen)) return@launch
@@ -922,22 +874,25 @@ class PersonalAssistantViewModel @Inject constructor(
                 else -> null
             } ?: (repository.getPersonalAction(actionId) as? PersonalAssistResult.Success)?.value
             if (!isCurrentGeneration(gen)) return@launch
-            val (notice, error) = when (result) {
+            val feedback = when (result) {
                 is PersonalAssistResult.Success -> describe(result.value)
-                is PersonalAssistResult.Offline ->
-                    null to "${result.message} 요청이 처리됐을 수 있으니 최신 상태를 확인한 뒤 진행해 주세요."
-                else -> null to describeResultFailure(result)
-            }
-            _state.update { state ->
-                state.copy(
-                    actions = latest?.let { replaceOrAppendAction(state.actions, it) } ?: state.actions,
-                    busyActionIds = state.busyActionIds - actionId,
-                    notice = notice,
-                    error = error,
+                is PersonalAssistResult.Offline -> failure(
+                    "${result.message} 요청이 처리됐을 수 있으니 최신 상태를 확인한 뒤 진행해 주세요.",
+                )
+                else -> failure(
+                    describeResultFailure(result),
+                    needsNewApproval = latest?.effectiveState == PersonalActionState.FAILED_CONFIRMED,
                 )
             }
+            settleAction(actionId, latest, feedback)
         }
     }
+
+    private fun failure(message: String, needsNewApproval: Boolean = false): PersonalActionFeedback =
+        PersonalActionFeedback(
+            message = if (needsNewApproval && "새로 승인" !in message) "$message $REAPPROVAL_KO" else message,
+            isError = true,
+        )
 
     fun refreshActionStatus(actionId: String) {
         val gen = generation.get()
@@ -1061,5 +1016,9 @@ class PersonalAssistantViewModel @Inject constructor(
         is PersonalAssistResult.Offline -> result.message
         is PersonalAssistResult.Failure -> result.message
         is PersonalAssistResult.Success -> ""
+    }
+
+    private companion object {
+        const val REAPPROVAL_KO = "이 승인은 다시 실행할 수 없습니다. 다시 하려면 새로 승인해 주세요."
     }
 }

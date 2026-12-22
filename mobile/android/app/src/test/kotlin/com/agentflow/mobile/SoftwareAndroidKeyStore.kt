@@ -1,4 +1,4 @@
-package com.agentflow.mobile.e2e
+package com.agentflow.mobile
 
 import java.io.InputStream
 import java.io.OutputStream

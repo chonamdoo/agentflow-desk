@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.SessionWorkItemHistorySnapshot
 import com.agentflow.mobile.core.model.SessionWorkItemStatus
 import com.agentflow.mobile.core.model.SessionWorkItemsSnapshot
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.api.CreateSessionWorkItemBodyDto
 import com.agentflow.mobile.core.network.api.SessionWorkItemDto
 import com.agentflow.mobile.core.network.api.SessionWorkItemHistoryEntryDto
@@ -207,6 +208,7 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
     private fun parseErrorBody(raw: String?): WorkItemErrorBody? {
         if (raw.isNullOrBlank()) return null
         return runCatching { errorJson.decodeFromString<WorkItemErrorBody>(raw) }.getOrNull()
+            ?.let { it.copy(message = serverErrorMessageKo(it.code, it.message)) }
     }
 
     private inline fun <T> runCatchingSuspend(block: () -> T): Result<T> = try {

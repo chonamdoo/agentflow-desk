@@ -3,8 +3,12 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Checkbox
@@ -13,12 +17,17 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -50,6 +59,15 @@ fun SessionQuestionCard(
     val answerable = userQuestion.isPending && !isSent
     var selected by rememberSaveable(requestId) { mutableStateOf(emptyMap<String, List<String>>()) }
     var typed by rememberSaveable(requestId) { mutableStateOf(emptyMap<String, String>()) }
+    var typingLastAnswer by remember(requestId) { mutableStateOf(false) }
+    val submitRequester = remember { BringIntoViewRequester() }
+    val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(typingLastAnswer, imeBottom, typed) {
+        if (typingLastAnswer) {
+            withFrameNanos { }
+            submitRequester.bringIntoView()
+        }
+    }
     DsCard(modifier.testTag("session-question-$requestId")) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -88,6 +106,9 @@ fun SessionQuestionCard(
                             typed = typed + (question.id to text)
                             if (!question.multiSelect && text.isNotBlank()) selected = selected - question.id
                         },
+                        onTypingChange = { typing ->
+                            if (question == userQuestion.questions.last()) typingLastAnswer = typing
+                        },
                     )
                 } else {
                     userQuestion.answers[question.id]?.takeIf { it.isNotEmpty() }?.let { values ->
@@ -119,6 +140,19 @@ fun SessionQuestionCard(
                         text = typed[question.id].orEmpty(),
                     )?.let { question.id to it }
                 }.toMap()
+                val complete = answers.size == userQuestion.questions.size
+                if (disabledReason == null && !isSending && !complete) {
+                    Text(
+                        if (userQuestion.questions.size > 1) {
+                            "모든 질문에 답하면 보낼 수 있습니다."
+                        } else {
+                            "답을 고르거나 입력하면 보낼 수 있습니다."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg2,
+                        modifier = Modifier.testTag("session-question-incomplete-$requestId"),
+                    )
+                }
                 PrimaryActionButton(
                     label = when {
                         isSending -> "답변 보내는 중"
@@ -126,8 +160,11 @@ fun SessionQuestionCard(
                         else -> "답변 보내기"
                     },
                     onClick = { onAnswer(answers) },
-                    modifier = Modifier.fillMaxWidth().testTag("session-question-submit-$requestId"),
-                    enabled = disabledReason == null && !isSending && answers.size == userQuestion.questions.size,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bringIntoViewRequester(submitRequester)
+                        .testTag("session-question-submit-$requestId"),
+                    enabled = disabledReason == null && !isSending && complete,
                 )
             }
             userQuestion.isPending -> Text(
@@ -141,6 +178,11 @@ fun SessionQuestionCard(
                 color = tokens.fg3,
             )
         }
+        if (!answerable && !isSent) {
+            errorMessage?.let {
+                NoticeBox("답변을 보내지 못했습니다", it, tone = NoticeTone.DANGER)
+            }
+        }
     }
 }
 
@@ -153,6 +195,7 @@ private fun SessionQuestionInput(
     enabled: Boolean,
     onSelect: (List<String>) -> Unit,
     onType: (String) -> Unit,
+    onTypingChange: (Boolean) -> Unit,
 ) {
     question.options.forEach { option ->
         SessionQuestionOptionRow(
@@ -178,7 +221,11 @@ private fun SessionQuestionInput(
             onValueChange = onType,
             label = { Text(if (question.options.isEmpty()) "답변 입력" else "직접 입력") },
             enabled = enabled,
-            modifier = Modifier.fillMaxWidth().testTag("session-question-text-$requestId-${question.id}"),
+            maxLines = 3,
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { onTypingChange(it.isFocused) }
+                .testTag("session-question-text-$requestId-${question.id}"),
         )
     }
 }
