@@ -1,4 +1,4 @@
-완료 검사 모델 #2525  상태 403201  전이 1007232  반례 0  순환 0
+완료 검사 모델 #2525  상태 757521  전이 1730880  반례 0  순환 0
   도달 passed
   도달 failed:limit_reached
   도달 failed:no_progress
@@ -15,17 +15,20 @@
   도달 failed:stopped:policy_denied
   도달 failed:stopped:approval_changed
   도달 failed:stopped:feature_disabled
+  도달 live_cut_reaped_child
   도달 queued_after_usage_limit_then_blocked
   도달 boot_with_b_off_closes_open_chain
   도달 reaped_own_check_on_restart
   도달 skipped_signal_on_reused_or_restored
+  도달 unprovable_blocks_then_clears
+  도달 unprovable_deadline_keeps_block
   도달 queued_turn_purged_on_disable
   도달 unattended_non_writable_skips_auto_turn
   도달 three_returns_then_limit
   도달 count_kept_after_restart
   도달 user_message_supersedes_before_check
   도달 no_chain_for_read_only_or_unchanged
-도달 가능성: 26 / 26
+도달 가능성: 29 / 29
   MutLimitFour -> K1_at_most_three_returns
   MutCountInMemory -> K2_count_survives_restart
   MutIgnoreUserMessage -> S1_no_auto_turn_after_stop
@@ -57,10 +60,12 @@
   MutIgnoreRetryCapability -> T1_retry_capability
   MutRetryWhenNotWritable -> T1_retry_capability
   MutIgnoreBootHold -> H1_wait_during_boot_hold
+  MutLiveCutLeavesChild -> A2_live_cut_kills_child
   MutSignalBarePgid -> G1_no_signal_to_unowned_process
   MutIgnoreBootId -> G1_no_signal_to_unowned_process
   MutIgnoreLeaderLstart -> G1_no_signal_to_unowned_process
-  MutIgnoreOwnerMarker -> G1_no_signal_to_unowned_process
   MutSignalRestoredRow -> G1_no_signal_to_unowned_process
-변이 검출: 36 / 36
+  MutSignalUnprovable -> G1_no_signal_to_unowned_process
+  MutCheckBesideUnprovable -> C1_one_check_per_project
+변이 검출: 38 / 38
 결과: 기대대로

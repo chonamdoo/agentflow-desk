@@ -31,7 +31,7 @@
 - [개인 계정 모델](personal_access.md)은 #1999의 철회 후 응답, 승인 중복 사용과 웹 로그인 인계를 검사한다.
 - `src/bin/workflow_predicate_model.rs`: 봇 워크플로 조건식 8종(`equals`·`not_equals`·`gt`·`gte`·`lt`·`lte`·`exists`·`non_empty`)의 작성·조회·실행 진리표와 역변이 10종(`M1`·`M2`·`M3`·`M4a`·`M4b`·`M5`·`M6a`·`M6b`·`M7`·`M8`) 모델(#2332, M15)이다.
 - `workflow_predicate_output.txt`: `workflow_predicate_model`의 출력이다.
-- `src/bin/completion_check_model.rs`: 고객 프로젝트 완료 검사 상태 기계다(#2525, `SPEC/CONTRACTS.md` §51, `ADR-0038`). 실패 반환 상한, 사용자 우선, 정지와 미기록 시작 직전 재확인(`estop_epoch`·`paused`·`provider_disabled`·`usage_limit`·`policy_denied`·`approval_changed`), `host_boot_hold` 대기, 무인 쓰기 불가 재시도 차단, `AFDESK_B_OFF=1` 부팅 종결·대기 턴 정리·재활성 비재개, 재시작 복구·프로세스 신원 검증(재부팅·PID 재사용·소유 표식 불일치·백업 복원 시 신호 0건), 같은 실패의 조기 중단, 결과 보고를 검사한다(성질 16개, 도달 가능성 26개, 변이 36개).
+- `src/bin/completion_check_model.rs`: 고객 프로젝트 완료 검사 상태 기계다(#2525, `SPEC/CONTRACTS.md` §51, `ADR-0038`). 실패 반환 상한, 사용자 우선, 살아 있는 자식 핸들 중단(규칙 A), 재시작 뒤 3조건 신원 검증(규칙 B)과 미확인 생존 그룹 차단·기한 만료(규칙 C), 정지와 미기록 시작 직전 재확인(`estop_epoch`·`paused`·`provider_disabled`·`usage_limit`·`policy_denied`·`approval_changed`), `host_boot_hold` 대기, 무인 쓰기 불가 재시도 차단, `AFDESK_B_OFF=1` 부팅 종결·대기 턴 정리·재활성 비재개, 같은 실패의 조기 중단, 결과 보고를 검사한다(성질 17개, 도달 가능성 29개, 변이 38개).
 - `completion_check_output.txt`: `completion_check_model`의 출력이다.
 - `coverage.tsv`: 등록된 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
@@ -460,7 +460,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin workflow_predi
 
 ## 고객 프로젝트 완료 검사 모델 (`completion_check_model`, #2525)
 
-`CONTRACTS.md` §51의 완료 검사 연쇄를 검사한다. 연쇄는 쓰기 가능한 코딩 턴이 파일을 바꾸고 정상 종료한 때 시작한다. 검사 대기, 검사 실행, 자동 턴 대기, 자동 턴 실행을 거쳐 결과 하나로 끝난다. 사용자 메시지, 취소, 비상 정지, 프로젝트 일시 정지, 프로바이더 끄기·사용량 한도, 명령 승인 철회·내용 변경, 서버 재시작(1회), 같은 프로젝트의 다른 검사, 권한 설정 변경이 아무 때나 끼어든다.
+`CONTRACTS.md` §51의 완료 검사 연쇄를 검사한다. 연쇄는 쓰기 가능한 코딩 턴이 파일을 바꾸고 정상 종료한 때 시작한다. 검사 대기, 검사 실행, 자동 턴 대기, 자동 턴 실행을 거쳐 결과 하나로 끝난다. 사용자 메시지·취소·비상 정지·프로젝트 일시 정지·프로바이더 끄기(`CheckPending`·`CheckRunning`·`RetryQueued`·`AutoTurn`)·사용량 한도(`CheckRunning`·`RetryQueued`)·§30.2 정책 거부(`RetryQueued`)·명령 승인 철회·내용 변경(`UserTurn`·`CheckPending`·`CheckRunning`·`RetryQueued`·`AutoTurn`)·서버 재시작(1회)·같은 프로젝트의 다른 검사·권한 설정 변경을 탐색한다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin completion_check_model
@@ -480,15 +480,16 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 | `N1` | 읽기 전용 턴, 변경 없는 턴, 통과 뒤에는 검사와 자동 턴이 0이다 | `MutCheckReadOnly`, `MutCheckUnchanged`, `MutRetryOnPass` |
 | `B1` | `AFDESK_B_OFF=1`·표지 비활성 상태에서는 시작 시와 다음 시작 지점(`check_pending`·`retry_queued`)에서 검사와 자동 턴이 0이다 | `MutIgnoreBOff` |
 | `P1` | 자동 턴 권한은 원래 요청과 현재 설정 중 좁은 쪽이다 | `MutUseCurrentPermission` |
-| `C1` | 한 프로젝트에서 검사는 한 번에 하나다 | `MutSkipProjectLock`, `MutNoReapOnBoot` |
+| `C1` | 한 프로젝트에서 검사는 한 번에 하나다(신원 미확인 생존 그룹 차단 포함) | `MutSkipProjectLock`, `MutNoReapOnBoot`, `MutCheckBesideUnprovable` |
 | `T1` | 이어 보낼 수 없는 프로바이더·직접 API·무인 쓰기 불가(`read_only`·`supervised`) 상태에서는 자동 턴이 0이다 | `MutIgnoreRetryCapability`, `MutRetryWhenNotWritable` |
 | `H1` | `host_boot_hold` 중에는 검사와 자동 턴을 시작하지 않고 기다린다 | `MutIgnoreBootHold` |
-| `G1` | 재부팅·PID 재사용·소유 표식 불일치·백업 복원 시 우리가 띄우지 않은 프로세스 그룹에 신호를 보내지 않는다 | `MutSignalBarePgid`, `MutIgnoreBootId`, `MutIgnoreLeaderLstart`, `MutIgnoreOwnerMarker`, `MutSignalRestoredRow` |
+| `A2` | 살아 있는 서버의 중단(규칙 A)은 보유한 자식 핸들을 정리한다 | `MutLiveCutLeavesChild` |
+| `G1` | 재시작 뒤 다른 부팅·복원·다른 `lstart`·신원 미확인 생존 그룹(규칙 C)에 신호를 보내지 않는다 | `MutSignalBarePgid`, `MutIgnoreBootId`, `MutIgnoreLeaderLstart`, `MutSignalRestoredRow`, `MutSignalUnprovable` |
 | `D2` | 기능 비활성 등으로 `retry_queued`를 닫으면 대기 자동 턴을 남기지 않는다 | `MutKeepQueuedOnBOff` |
 
-- **검증 결과 (`completion_check_output.txt`)**: 403,201상태·1,007,232전이, 반례 0, 순환 0, 도달 가능성 26/26, 변이 검출 36/36.
-- **미기록 재확인과 병합 항목**: 모델의 `Phase::AutoTurn`은 `retry_running`이다. `Stop::UsageLimit`은 사건 시점에 기록하지 않고 `auto_start` 재확인만으로 막는다(과대근사 없음). `Stop::ProviderDisabled`, `Stop::PolicyDenied`(§30.2 순서 2a–7 거부 코드 병합), `Stop::ApprovalChanged`, 미기록 `Stop::ProjectPaused`, `BackupRestored`의 `estop_epoch` 상승도 모두 `impl_stop` 없이 재확인만으로 방어해 각 변이가 실제 반례를 낸다(전체 대응표는 `ADR-0038` §5). `RESTART_CASES`는 `SameBootOwnCheck`와 4가지 불일치·복원 사례를 나눠 `G1`을 검사한다. `remote_host` 즉시 종료와 시작 시 코드 지문 실패는 모델 분기 밖이다.
-- **모델이 말하지 않는 것**: 명령 문자열의 해시 계산, 로그 8KB 자르기와 비밀 가리기, OS별 `boot_id`·`lstart`·`comm`·`AFDESK_CHECK_OWNER` 실측 조회(환경 변수 읽기 차단 시 fail-closed), `SIGTERM`→`SIGKILL` 유예 중 PID 재사용 재검증, SQLite 트랜잭션의 원자성, 화면 표시는 #2526 서버 시험과 화면 하위 이슈(`#2547`–`#2550`)의 시험이 검증한다. 모델은 "반환 횟수 증가와 자동 턴 넣기가 한 트랜잭션", "정지 처리기가 열린 연쇄에 정지 사유를 같은 트랜잭션으로 기록"을 원자 전이로 가정한다.
+- **검증 결과 (`completion_check_output.txt`)**: 757,521상태·1,730,880전이, 반례 0, 순환 0, 도달 가능성 29/29, 변이 검출 38/38.
+- **규칙 A·B·C, 미기록 재확인, 병합 항목**: 모델의 `Phase::AutoTurn`은 `retry_running`이다. 규칙 A는 `recorded_stop_event`의 `CheckRunning` 분기(`MutLiveCutLeavesChild`), 규칙 B·C는 `RESTART_CASES`(`SameBootMatch`, `DifferentBoot`, `RestoredCopy`, `SameBootWrongLstart`, `SameBootUnprovable`)로 검증한다. `Stop::UsageLimit`은 사건 시점에 기록하지 않고 `auto_start` 재확인만으로 막는다. `Stop::ProviderDisabled`, `Stop::PolicyDenied`(§30.2 순서 2a–7 거부 코드 병합), `Stop::ApprovalChanged`, 미기록 `Stop::ProjectPaused`, `RestoredCopy`의 `estop_epoch` 상승도 모두 `impl_stop` 없이 재확인만으로 방어해 각 변이가 실제 반례를 낸다(전체 대응표는 `ADR-0038` §5). `remote_host` 즉시 종료와 시작 시 코드 지문 실패는 모델 분기 밖이다.
+- **모델이 말하지 않는 것**: 명령 문자열의 해시 계산, 로그 8KB 자르기와 비밀 가리기, OS별 `boot_id`·`lstart` 실측 조회, `SIGTERM`→`SIGKILL` 유예 중 PID 재사용 재검증, SQLite 트랜잭션의 원자성, 화면 표시는 #2526 서버 시험과 화면 하위 이슈(`#2547`–`#2550`)의 시험이 검증한다. 모델은 "반환 횟수 증가와 자동 턴 넣기가 한 트랜잭션", "정지 처리기가 열린 연쇄에 정지 사유를 같은 트랜잭션으로 기록"을 원자 전이로 가정한다.
 - **구현 동기화 상태**: `coverage.tsv`의 `sync_commit` `3f39b2320`은 구현 전 기준점이다. #2526 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
@@ -525,7 +526,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `worktree_retirement_model` | `1ac441649` | #2324 (#2323) 구현 전 기준점(#2325·#2326 병합 후 일치 검증 SHA와 신규 심볼로 `sync_commit`을 갱신). `worktree_retirement_output.txt`: `provenance` 27상태·43전이, `retirement` 23,425상태·60,916전이, `ttl_order` 101상태·126전이, 반례 0, 도달 가능성 4/4, 변이 36/36, 성질 19/19. |
 | `workflow_predicate_model` | `bf56d0b5d` | #2332 (#2323, M15) B안 구현 전 기준점(#2333–#2335 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `workflow_predicate_output.txt`: 작성·조회 1,280개(유효 180·거절 1,100·불일치 0), 실행 728개(입력 오류 128·불일치 0), 구조 거절 10/10·허용 3/3, 정상 설계 반례 0, 역변이 10/10 검출(`P1`–`P10`). |
 | `direct_api_call_model` | `7476c46bd` | #2418 직접 API 호출별 재판정·정수 `micro_usd` 단일 올림·`(bot_id, turn_id, call_index)` 예약·정산·`budget_locked`·`UNKNOWN_OUTCOME` 보존(v1 런타임 `RELEASED`=`NeverAttempted`만 허용)·재시작 복구·턴 고정값(`key_gen`, `binding_gen`, `estop_epoch`)·표지 분리·루프백 시험 경계 구현 전 기준점(#2419–#2421 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `direct_api_call_output.txt`: 정수 산술 반례 0·변이 5/5, 상태 기계 6,282상태·22,862전이·반례 0·변이 25/25 검출. |
-| `completion_check_model` | `3f39b2320` | #2525 (`ADR-0038`). 완료 검사 연쇄의 구현 전 기준점(#2526 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `completion_check_output.txt`: 403,201상태·1,007,232전이·반례 0·순환 0·도달 가능성 26/26·변이 36/36. |
+| `completion_check_model` | `3f39b2320` | #2525 (`ADR-0038`). 완료 검사 연쇄의 구현 전 기준점(#2526 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `completion_check_output.txt`: 757,521상태·1,730,880전이·반례 0·순환 0·도달 가능성 29/29·변이 38/38. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
