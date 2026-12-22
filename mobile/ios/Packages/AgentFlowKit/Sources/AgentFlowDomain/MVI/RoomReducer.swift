@@ -217,7 +217,6 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case messageSent(RoomSummary, roomId: String? = nil)
     case sendFailed(String, roomId: String? = nil, code: String? = nil)
     case stopRoom
-    case stopBot(botId: String)
     case roomStopped(RoomSummary, roomId: String? = nil)
     case stopFailed(String, roomId: String? = nil)
     case commitOwnerCard(
@@ -274,7 +273,6 @@ public enum RoomDetailEffect: Sendable, Equatable {
     case retryDelivery(RoomDeliveryContext, PendingRoomDelivery)
     case discardDelivery(RoomDeliveryContext, PendingRoomDelivery)
     case postStop(roomId: String)
-    case postStopBot(roomId: String, botId: String)
     case postCommitCard(
         roomId: String,
         cardId: String,
@@ -957,17 +955,6 @@ public struct RoomDetailReducer: MviReducer {
             next.isStopping = true
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.postStop(roomId: roomId)])
-
-        case .stopBot(let botId):
-            guard let roomId = next.roomId, !next.isStopping, !next.stoppingRoomIds.contains(roomId) else {
-                return ReduceResult(state: next)
-            }
-            let cleanBotId = botId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanBotId.isEmpty else { return ReduceResult(state: next) }
-            next.stoppingRoomIds.insert(roomId)
-            next.isStopping = true
-            next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.postStopBot(roomId: roomId, botId: cleanBotId)])
 
         case .roomStopped(let updatedRoom, let explicitRoomId):
             let targetRoomId = explicitRoomId ?? updatedRoom.id

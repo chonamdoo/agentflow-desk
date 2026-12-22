@@ -667,25 +667,11 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func stopRoom(roomId: String) async throws -> RoomSummary {
-        try await stopRoom(roomId: roomId, botId: nil)
-    }
-
-    public func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 멈출 수 없습니다.")
         }
         let encodedRoom = try encodedSegment(roomId, field: "roomId")
-        let cleanBotId = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cleanBotId, !cleanBotId.isEmpty {
-            let dto: RoomEnvelopeDTO = try await apiClient.post(
-                baseURL: profile.baseURL,
-                path: "/api/bots/rooms/\(encodedRoom)/halt",
-                body: StopRoomRequestDTO(botId: cleanBotId),
-                bearerToken: token
-            )
-            return SurfaceMapper.room(dto.room)
-        }
         let dto: RoomEnvelopeDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/rooms/\(encodedRoom)/stop",

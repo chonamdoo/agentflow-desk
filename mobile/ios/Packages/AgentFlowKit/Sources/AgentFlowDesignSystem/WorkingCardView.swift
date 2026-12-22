@@ -333,9 +333,6 @@ public enum WorkingElapsedFormatter {
 }
 
 public enum WorkingCopyCatalog {
-    public static let stopLabel = "멈추기"
-    public static let stopBothLabel = "둘 다 멈추기"
-    public static let stopAllLabel = "모두 멈추기"
     public static let retryLabel = "다시 하기"
     public static let showDetailsLabel = "세부 보기"
     public static let hideDetailsLabel = "접기"
@@ -350,14 +347,6 @@ public enum WorkingCopyCatalog {
         "\(max(0, count))명이 답하는 중"
     }
 
-    public static func roomStopButtonLabel(activeCount: Int) -> String {
-        switch activeCount {
-        case ...1: return stopLabel
-        case 2: return stopBothLabel
-        default: return stopAllLabel
-        }
-    }
-
     public static func readFilesHeading(_ count: Int) -> String {
         "읽은 파일 \(count)개"
     }
@@ -368,9 +357,6 @@ public enum WorkingCopyCatalog {
 
     public static var allUserFacingStrings: [String] {
         var items: [String] = [
-            stopLabel,
-            stopBothLabel,
-            stopAllLabel,
             retryLabel,
             showDetailsLabel,
             hideDetailsLabel,
@@ -440,7 +426,6 @@ public struct WorkingCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let model: WorkingCardModel
     private let isInRoom: Bool
-    private let onStop: (() -> Void)?
     private let onRetry: (() -> Void)?
     private let onCopyCommand: ((String) -> Void)?
     @State private var isExpanded: Bool
@@ -450,13 +435,11 @@ public struct WorkingCardView: View {
         model: WorkingCardModel,
         isInRoom: Bool = false,
         initiallyExpanded: Bool = false,
-        onStop: (() -> Void)? = nil,
         onRetry: (() -> Void)? = nil,
         onCopyCommand: ((String) -> Void)? = nil
     ) {
         self.model = model
         self.isInRoom = isInRoom
-        self.onStop = onStop
         self.onRetry = onRetry
         self.onCopyCommand = onCopyCommand
         self._isExpanded = State(initialValue: initiallyExpanded)
@@ -573,32 +556,13 @@ public struct WorkingCardView: View {
     @ViewBuilder
     private func headerActionButton(palette: AgentFlowPalette) -> some View {
         switch model.state {
-        case .running:
-            if let onStop {
-                WorkingCompactButton(
-                    title: WorkingCopyCatalog.stopLabel,
-                    glyph: .workingStop,
-                    isDanger: false,
-                    action: onStop
-                )
-                .accessibilityIdentifier("working-card-stop")
-            }
-        case .late:
-            if let onStop {
-                WorkingCompactButton(
-                    title: WorkingCopyCatalog.stopLabel,
-                    glyph: .workingStop,
-                    isDanger: true,
-                    action: onStop
-                )
-                .accessibilityIdentifier("working-card-stop")
-            }
+        case .running, .late, .waiting:
+            EmptyView()
         case .stopped, .failed:
             if let onRetry {
                 WorkingCompactButton(
                     title: WorkingCopyCatalog.retryLabel,
                     glyph: .workingRetry,
-                    isDanger: false,
                     action: onRetry
                 )
                 .accessibilityIdentifier("working-card-retry")
@@ -607,23 +571,13 @@ public struct WorkingCardView: View {
             if model.hasExpandableContent {
                 WorkingCompactButton(
                     title: isExpanded ? WorkingCopyCatalog.hideDetailsLabel : WorkingCopyCatalog.showDetailsLabel,
-                    glyph: isExpanded ? .workingChevronUp : .workingChevronDown,
-                    isDanger: false
+                    glyph: isExpanded ? .workingChevronUp : .workingChevronDown
                 ) {
                     withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
                         isExpanded.toggle()
                     }
                 }
                 .accessibilityIdentifier("working-card-details-toggle")
-            }
-        case .waiting:
-            if let onStop {
-                WorkingCompactButton(
-                    title: WorkingCopyCatalog.stopLabel,
-                    glyph: .workingStop,
-                    isDanger: false,
-                    action: onStop
-                )
             }
         }
     }
@@ -762,8 +716,7 @@ public struct WorkingCardView: View {
 
                         WorkingCompactButton(
                             title: copiedFeedback ? WorkingCopyCatalog.copiedLabel : WorkingCopyCatalog.copyLabel,
-                            glyph: copiedFeedback ? .workingCheck : .workingCopy,
-                            isDanger: false
+                            glyph: copiedFeedback ? .workingCheck : .workingCopy
                         ) {
                             copyCommandToClipboard(command)
                             onCopyCommand?(command)
@@ -916,23 +869,17 @@ public struct WorkingRoomStackView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let roomName: String
     private let entries: [WorkingCardModel]
-    private let onStopAll: (() -> Void)?
-    private let onStopEntry: ((String) -> Void)?
     private let onRetryEntry: ((String) -> Void)?
     private let onCopyCommand: ((String) -> Void)?
 
     public init(
         roomName: String,
         entries: [WorkingCardModel],
-        onStopAll: (() -> Void)? = nil,
-        onStopEntry: ((String) -> Void)? = nil,
         onRetryEntry: ((String) -> Void)? = nil,
         onCopyCommand: ((String) -> Void)? = nil
     ) {
         self.roomName = roomName
         self.entries = entries
-        self.onStopAll = onStopAll
-        self.onStopEntry = onStopEntry
         self.onRetryEntry = onRetryEntry
         self.onCopyCommand = onCopyCommand
     }
@@ -969,16 +916,6 @@ public struct WorkingRoomStackView: View {
                 }
 
                 Spacer(minLength: AgentFlowSpace.u1)
-
-                if activeCount > 0, let onStopAll {
-                    WorkingCompactButton(
-                        title: WorkingCopyCatalog.roomStopButtonLabel(activeCount: activeCount),
-                        glyph: .workingStop,
-                        isDanger: false,
-                        action: onStopAll
-                    )
-                    .accessibilityIdentifier("working-room-stop-all")
-                }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, AgentFlowSpace.u1_5)
@@ -993,7 +930,6 @@ public struct WorkingRoomStackView: View {
                     WorkingCardView(
                         model: entry,
                         isInRoom: true,
-                        onStop: onStopEntry.map { handler in { handler(entry.id) } },
                         onRetry: onRetryEntry.map { handler in { handler(entry.id) } },
                         onCopyCommand: onCopyCommand
                     )
@@ -1013,15 +949,14 @@ private struct WorkingCompactButton: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
     let glyph: DsGlyph
-    let isDanger: Bool
     let action: () -> Void
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-        let foreground = isDanger ? palette.failed : palette.fg
-        let fill = isDanger ? palette.failed.opacity(0.14) : palette.s2
-        let border = isDanger ? palette.failed.opacity(0.38) : palette.line2
+        let foreground = palette.fg
+        let fill = palette.s2
+        let border = palette.line2
 
         Button(action: action) {
             HStack(spacing: AgentFlowLegacySpace.v5) {
@@ -1036,9 +971,7 @@ private struct WorkingCompactButton: View {
             .frame(minHeight: 28)
             .background(shape.fill(fill))
             .overlay {
-                if !isDanger {
-                    TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl)
-                }
+                TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl)
             }
             .overlay(shape.strokeBorder(border, lineWidth: AgentFlowBorder.hairline))
             .frame(minHeight: 44)

@@ -72,9 +72,6 @@ public extension DsGlyph {
         .stroke("M8.4 4.6a2.3 2.3 0 0 1 2.1-1.4h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-1.5 2.2")
     ])
 
-    static let workingStop = DsGlyph([
-        .fill("M5.4 7a1.6 1.6 0 0 1 1.6-1.6h10a1.6 1.6 0 0 1 1.6 1.6v10a1.6 1.6 0 0 1-1.6 1.6H7A1.6 1.6 0 0 1 5.4 17Z")
-    ])
     static let workingCheck = DsGlyph([
         .stroke("M4.8 12.6 10 17.8 19.2 6.8")
     ])

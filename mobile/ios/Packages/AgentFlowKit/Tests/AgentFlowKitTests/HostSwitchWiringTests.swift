@@ -18,7 +18,7 @@ final class HostSwitchWiringTests: XCTestCase {
     private let loads = [
         "GET /api/bots/status", "GET /api/host/status", "GET /api/bots/rooms", "GET /api/sessions/resumable", "GET /api/inbox"
     ]
-    private let stopBot = "POST /api/bots/rooms/r-desk/halt"
+    private let stopRoom = "POST /api/bots/rooms/r-desk/stop"
 
     override func setUp() async throws {
         QaResumeAnchorStore().clear()
@@ -130,10 +130,10 @@ final class HostSwitchWiringTests: XCTestCase {
             await waitForFirstComputer(desk, in: stores)
             stores.roomDetail.send(.open(roomId: "r-desk"))
             await waitForScreen("방") { stores.roomDetail.state.room?.id == "r-desk" }
-            let held = "\(deskHost) \(stopBot)"
+            let held = "\(deskHost) \(stopRoom)"
             if unauthorized { desk.server.reply(held, status: 401, #"{"error":{"code":"unauthorized","message":"만료"}}"#) }
             desk.server.hold(held)
-            stores.roomDetail.send(.stopBot(botId: "b1"))
+            stores.roomDetail.send(.stopRoom)
             await waitForScreen("정지 요청") { desk.server.waiting(held) == 1 }
 
             stores.connection.send(.selectProfile(studio.id))
@@ -142,7 +142,7 @@ final class HostSwitchWiringTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(400))
             XCTAssertEqual(summary(stores), expected("studio", estopActive: false))
             XCTAssertEqual(stores.roomDetail.state, RoomDetailState())
-            XCTAssertEqual(desk.server.requests(stopBot).count, 1)
+            XCTAssertEqual(desk.server.requests(stopRoom).count, 1)
         }
     }
 

@@ -328,7 +328,7 @@ final class PhoneActionsRealServerTests: XCTestCase {
         }
     }
 
-    func testStoppingOneBotInARoomEndsOnlyItsTurn() async throws {
+    func testStoppingARoomEndsItsTurnAndLeavesOtherBotsWorking() async throws {
         try await withServer { server in
             _ = try await owner(server, "POST", "/api/setup/complete", [:])
             try await createBots(["writer", "editor"], on: server)
@@ -348,15 +348,13 @@ final class PhoneActionsRealServerTests: XCTestCase {
             let running = try await repository.fetchRoomDetail(roomId: "r-stop")
             XCTAssertEqual(running.turnOwner, "writer")
 
-            let viewerStop = try await status(server, "POST", "/api/bots/rooms/r-stop/halt", token: viewer.token, ["botId": "writer"])
+            let viewerStop = try await status(server, "POST", "/api/bots/rooms/r-stop/stop", token: viewer.token, [:])
             XCTAssertEqual(viewerStop, 403)
-            let otherBot = try await refusalCode { _ = try await repository.stopRoom(roomId: "r-stop", botId: "editor") }
-            XCTAssertEqual(otherBot, "bot_not_turn_owner")
             let untouched = try await repository.fetchRoomDetail(roomId: "r-stop")
             XCTAssertEqual(untouched.turnOwner, "writer")
             XCTAssertEqual(untouched.state, running.state)
 
-            let stopped = try await repository.stopRoom(roomId: "r-stop", botId: "writer")
+            let stopped = try await repository.stopRoom(roomId: "r-stop")
             XCTAssertNotEqual(stopped.state, running.state)
             try Data().write(to: server.releaseFile)
             _ = try await repository.sendBotChatMessage(botId: "editor", prompt: "이어서 답해줘", materialRef: nil)
@@ -366,8 +364,6 @@ final class PhoneActionsRealServerTests: XCTestCase {
             let reread = try await repository.fetchRoomDetail(roomId: "r-stop")
             XCTAssertEqual(reread.state, stopped.state)
             XCTAssertFalse(reread.messages.contains { $0.content.contains("HOLD_COMPLETED") })
-            let again = try await refusalCode { _ = try await repository.stopRoom(roomId: "r-stop", botId: "writer") }
-            XCTAssertEqual(again, "bot_not_turn_owner")
         }
     }
 

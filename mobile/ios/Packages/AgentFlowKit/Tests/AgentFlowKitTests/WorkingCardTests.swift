@@ -130,7 +130,6 @@ final class WorkingCardTests: XCTestCase {
 
     func testWorkingGlyphsAreNonEmpty() {
         let glyphs: [DsGlyph] = [
-            .workingStop,
             .workingCheck,
             .workingChevronDown,
             .workingChevronUp,
@@ -256,9 +255,6 @@ final class WorkingCardTests: XCTestCase {
         XCTAssertEqual(entries[2].state, .waiting)
 
         XCTAssertEqual(WorkingCopyCatalog.roomAnsweringCountLabel(2), "2명이 답하는 중")
-        XCTAssertEqual(WorkingCopyCatalog.roomStopButtonLabel(activeCount: 1), "멈추기")
-        XCTAssertEqual(WorkingCopyCatalog.roomStopButtonLabel(activeCount: 2), "둘 다 멈추기")
-        XCTAssertEqual(WorkingCopyCatalog.roomStopButtonLabel(activeCount: 3), "모두 멈추기")
     }
 
     func testZeroForbiddenTokensAndAbstractFillersAcrossWorkingCopy() {
@@ -290,16 +286,14 @@ final class WorkingCardTests: XCTestCase {
                 stage: .thinking,
                 state: .running,
                 elapsedSeconds: 3
-            ),
-            onStop: {}
+            )
         )
         let room = WorkingRoomStackView(
             roomName: "11월 릴리스 룸",
             entries: [
                 WorkingCardModel(id: "r1", botName: "Content Studio", stage: .writing, state: .running, elapsedSeconds: 9),
                 WorkingCardModel(id: "r2", botName: "Coder Bridge", stage: .thinking, state: .waiting, elapsedSeconds: 0)
-            ],
-            onStopAll: {}
+            ]
         )
         let reference = WorkingCardReferenceView()
         XCTAssertEqual(room.activeCount, 1)

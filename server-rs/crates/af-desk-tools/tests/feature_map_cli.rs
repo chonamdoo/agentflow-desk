@@ -115,7 +115,7 @@ fn feature_map_cli_passes_main_bundle_json_and_self_test() {
             "--repo-root",
             &root.display().to_string(),
             "--feature-map",
-            "skills/desk/control-desk/1.0.5/references/desk-feature-map.md",
+            "skills/desk/control-desk/1.0.6/references/desk-feature-map.md",
             "--format",
             "json",
         ])
