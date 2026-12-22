@@ -575,6 +575,19 @@ pub async fn handle(
         ) {
             return Some(resp);
         }
+        if let Some(provider) = body
+            .pointer("/utilityModel/provider")
+            .and_then(Value::as_str)
+            && let Err(rejection) = crate::utility_model::ensure_utility_provider_capable(provider)
+        {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                rejection.code(),
+                &rejection.to_string(),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if crate::providers::is_agy_read_only_patch_settings(ctx.data_dir, &body) {
             return Some(crate::providers::agy_read_only_unavailable_response(
                 Some(ctx.data_dir),
