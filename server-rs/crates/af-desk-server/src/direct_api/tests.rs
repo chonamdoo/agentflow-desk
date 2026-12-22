@@ -1736,3 +1736,183 @@ async fn direct_api_vault_provider_concurrent_race_cancel_and_midflight_estop() 
     );
     assert_eq!(stub.hits(), 3);
 }
+
+#[tokio::test]
+async fn direct_api_call0_order_account_unavailable_and_google_max_tokens_bounds() {
+    let fixture = Fixture::new("r3-order", DirectApiRuntime::GoogleGenerateContent, 10_000);
+    let stub = StubServer::start(vec![]).await;
+    let transport = Arc::new(
+        LoopbackDirectApiTransport::for_loopback(
+            stub.addr,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect("loopback"),
+    );
+    let keys = Arc::new(StaticKeys::new(&fixture.account_id, SENTINEL_GOOGLE));
+    let executor = fixture.executor(transport, keys);
+
+    write_settings(
+        &fixture.data_dir,
+        &json!({
+            "providers": {
+                "disabled": [],
+                "httpEndpointHosts": [direct_api_fixed_host(fixture.runtime.as_str()).expect("host")],
+                "allowlist": []
+            }
+        }),
+    );
+    fixture
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'estopped' WHERE bot_id = ?1",
+                [&fixture.bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("estop bot");
+    let err = executor
+        .execute(
+            &fixture.context("t-bot-estop", 0),
+            &fixture.request(200),
+            None,
+        )
+        .await
+        .expect_err("per-bot estop must precede model allowlist");
+    assert_eq!(err.code(), "estop_active");
+    assert_eq!(err.http_status(), 403);
+
+    fixture
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'active', binding_id = NULL WHERE bot_id = ?1",
+                [&fixture.bot_id],
+            )?;
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) \
+                 VALUES (?1, ?2, 1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                af_desk_db::rusqlite::params![
+                    format!("bot_provider_pref:{}", fixture.bot_id),
+                    json!({
+                        "harness": fixture.runtime.as_str(),
+                        "model": fixture.model,
+                        "accountId": fixture.account_id,
+                    })
+                    .to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("clear binding with direct pref");
+    let err = executor
+        .execute(
+            &fixture.context("t-sel-conflict", 0),
+            &fixture.request(200),
+            None,
+        )
+        .await
+        .expect_err("binding_selection_conflict must precede model allowlist");
+    assert_eq!(err.code(), "binding_selection_conflict");
+    assert_eq!(err.http_status(), 409);
+
+    fixture
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [format!("bot_provider_pref:{}", fixture.bot_id)],
+            )?;
+            conn.execute(
+                "UPDATE bots SET binding_id = 'bind-direct-1' WHERE bot_id = ?1",
+                [&fixture.bot_id],
+            )?;
+            conn.execute(
+                "UPDATE provider_account_key_generations SET registration_id = NULL WHERE account_id = ?1",
+                [&fixture.account_id],
+            )?;
+            Ok(())
+        })
+        .expect("restore binding and revoke key");
+    write_settings(
+        &fixture.data_dir,
+        &base_settings(fixture.runtime, &fixture.model, &fixture.account_id),
+    );
+    let err = executor
+        .execute(
+            &fixture.context("t-revoked-acct", 0),
+            &fixture.request(200),
+            None,
+        )
+        .await
+        .expect_err("revoked key with valid allowlist must return account_unavailable");
+    assert_eq!(err.code(), "account_unavailable");
+    assert_eq!(err.http_status(), 409);
+
+    fixture
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_account_key_generations SET registration_id = 'reg-1' WHERE account_id = ?1",
+                [&fixture.account_id],
+            )?;
+            conn.execute(
+                "UPDATE provider_accounts SET enabled = 0 WHERE id = ?1",
+                [&fixture.account_id],
+            )?;
+            Ok(())
+        })
+        .expect("disable account");
+    let err = executor
+        .execute(
+            &fixture.context("t-disabled-acct", 0),
+            &fixture.request(200),
+            None,
+        )
+        .await
+        .expect_err("disabled account must return account_unavailable");
+    assert_eq!(err.code(), "account_unavailable");
+    assert_eq!(err.http_status(), 409);
+    assert_eq!(stub.hits(), 0);
+
+    let max_tokens_missing = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "candidates": [{
+                "finishReason": "MAX_TOKENS",
+                "content": {"role": "model", "parts": [{"text": "partial truncated answer"}]}
+            }],
+            "usageMetadata": {"promptTokenCount": 12}
+        }))
+        .expect("json"),
+    };
+    assert!(
+        super::google_generate_content::parse_response(&max_tokens_missing).is_err(),
+        "MAX_TOKENS with text and missing output usage must fail into UNKNOWN_OUTCOME"
+    );
+
+    let invalid_total = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "candidates": [{"finishReason": "SAFETY"}],
+            "usageMetadata": {"promptTokenCount": 8, "totalTokenCount": "not-an-int"}
+        }))
+        .expect("json"),
+    };
+    assert!(super::google_generate_content::parse_response(&invalid_total).is_err());
+
+    let contentless_malformed = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}],
+            "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 0}
+        }))
+        .expect("json"),
+    };
+    let parsed = super::google_generate_content::parse_response(&contentless_malformed)
+        .expect("explicit candidatesTokenCount settles");
+    assert_eq!(parsed.usage.input_tokens, 9);
+    assert_eq!(parsed.usage.output_tokens, 0);
+}

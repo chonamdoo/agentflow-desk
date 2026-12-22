@@ -16,8 +16,8 @@ use af_vault::keystore::MasterKeyStore;
 use tokio::sync::{Mutex, watch};
 
 use super::policy::{
-    LivePolicyState, evaluate_binding_and_pin, evaluate_model_via_effective_policy,
-    evaluate_pre_binding, verify_turn_pin,
+    LivePolicyState, evaluate_model_via_effective_policy, evaluate_pre_binding,
+    evaluate_selection_conflict, verify_turn_pin,
 };
 use super::pricing::{
     DirectApiPricingCatalog, compute_max_reservation_micro_usd, pricing_unavailable,
@@ -165,30 +165,43 @@ fn parse_response_for_runtime(
     }
 }
 
+fn is_account_unavailable_db_code(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_account_not_found"
+            | "provider_account_key_missing"
+            | "direct_api_binding_invalid"
+    )
+}
+
+fn db_error_code(err: &af_desk_db::DbError) -> Option<&'static str> {
+    match err {
+        af_desk_db::DbError::NotFound { code, .. }
+        | af_desk_db::DbError::Conflict { code, .. }
+        | af_desk_db::DbError::InvalidInput { code, .. }
+        | af_desk_db::DbError::Forbidden { code, .. }
+        | af_desk_db::DbError::ForbiddenForBot { code, .. } => Some(*code),
+        _ => None,
+    }
+}
+
 fn map_binding_load_error(err: af_desk_db::DbError, is_follow_up: bool) -> DirectApiError {
-    if is_follow_up {
-        let code = match &err {
-            af_desk_db::DbError::NotFound { code, .. }
-            | af_desk_db::DbError::Conflict { code, .. }
-            | af_desk_db::DbError::InvalidInput { code, .. }
-            | af_desk_db::DbError::Forbidden { code, .. }
-            | af_desk_db::DbError::ForbiddenForBot { code, .. } => *code,
-            _ => return DirectApiError::from_db(err),
-        };
-        if matches!(
+    if is_follow_up
+        && let Some(code) = db_error_code(&err)
+        && matches!(
             code,
             "provider_account_not_found"
                 | "provider_account_key_missing"
                 | "binding_not_found"
                 | "bot_binding_missing"
                 | "direct_api_binding_invalid"
-        ) {
-            return DirectApiError::new(
-                DIRECT_API_BINDING_CHANGED,
-                409,
-                "Direct API binding changed or became unavailable before follow-up call",
-            );
-        }
+        )
+    {
+        return DirectApiError::new(
+            DIRECT_API_BINDING_CHANGED,
+            409,
+            "Direct API binding changed or became unavailable before follow-up call",
+        );
     }
     DirectApiError::from_db(err)
 }
@@ -213,16 +226,50 @@ fn load_live_state_and_binding_sync(
         host_mode,
         &call.bot_id,
         call.project_id.as_deref(),
+        call.initiator_kind,
     )?;
     evaluate_pre_binding(&live, call, capability_available)?;
     let is_follow_up = call.turn_pin.is_some();
-    if !is_follow_up {
-        evaluate_model_via_effective_policy(&live, call)?;
+    if is_follow_up {
+        let binding = db
+            .load_verified_direct_api_binding(&call.bot_id)
+            .map_err(|err| map_binding_load_error(err, true))?;
+        if let Some(pin) = call.turn_pin.as_ref() {
+            verify_turn_pin(pin, live.estop_epoch, &binding, call)?;
+        }
+        evaluate_selection_conflict(db, call, Some(&binding))?;
+        evaluate_model_via_effective_policy(&live, call, true)?;
+        return Ok((live, binding));
     }
-    let binding = db
-        .load_verified_direct_api_binding(&call.bot_id)
-        .map_err(|err| map_binding_load_error(err, is_follow_up))?;
-    evaluate_binding_and_pin(db, &live, call, &binding)?;
+    if call.call_index > 0 {
+        return Err(DirectApiError::new(
+            DIRECT_API_BINDING_CHANGED,
+            409,
+            "Follow-up direct API call is missing turn pin",
+        ));
+    }
+    let binding_result = db.load_verified_direct_api_binding(&call.bot_id);
+    let binding_ref = binding_result.as_ref().ok();
+    evaluate_selection_conflict(db, call, binding_ref)?;
+    let (binding_opt, account_ready) = match binding_result {
+        Ok(binding) => (Some(binding), true),
+        Err(err) => {
+            let code = db_error_code(&err);
+            if code.is_some_and(is_account_unavailable_db_code) {
+                (None, false)
+            } else {
+                return Err(DirectApiError::from_db(err));
+            }
+        }
+    };
+    evaluate_model_via_effective_policy(&live, call, account_ready)?;
+    let binding = binding_opt.ok_or_else(|| {
+        DirectApiError::new(
+            "account_unavailable",
+            409,
+            "Direct API account is unavailable",
+        )
+    })?;
     Ok((live, binding))
 }
 

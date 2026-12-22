@@ -69,6 +69,17 @@ pub(crate) fn is_disallowed_ip(ip: IpAddr) -> bool {
     }
 }
 
+#[derive(Debug)]
+struct DisallowedDnsAddress;
+
+impl fmt::Display for DisallowedDnsAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Direct API destination resolved to a disallowed IP address")
+    }
+}
+
+impl std::error::Error for DisallowedDnsAddress {}
+
 struct PublicDnsResolver;
 
 impl Resolve for PublicDnsResolver {
@@ -84,12 +95,9 @@ impl Resolve for PublicDnsResolver {
                 .filter(|addr| !is_disallowed_ip(addr.ip()))
                 .collect();
             if public_addrs.is_empty() {
-                return Err(Box::new(DirectApiError::new(
-                    DIRECT_API_HOST_NOT_ALLOWED,
-                    409,
-                    "Direct API destination resolved to a disallowed IP address",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
+                return Err(
+                    Box::new(DisallowedDnsAddress) as Box<dyn std::error::Error + Send + Sync>
+                );
             }
             let iter: Addrs = Box::new(public_addrs.into_iter());
             Ok(iter)
@@ -408,7 +416,25 @@ async fn read_bounded_response(
     Ok(DirectApiHttpResponse { status, body })
 }
 
+fn error_chain_has_disallowed_dns(err: &dyn std::error::Error) -> bool {
+    let mut cur = err.source();
+    while let Some(source) = cur {
+        if source.downcast_ref::<DisallowedDnsAddress>().is_some() {
+            return true;
+        }
+        cur = source.source();
+    }
+    false
+}
+
 fn map_send_error(err: &reqwest::Error) -> DirectApiTransportError {
+    if error_chain_has_disallowed_dns(err) {
+        return DirectApiTransportError::PreDispatch(DirectApiError::new(
+            DIRECT_API_HOST_NOT_ALLOWED,
+            409,
+            "Direct API destination resolved to a disallowed IP address",
+        ));
+    }
     let safe_err = if err.is_timeout() {
         DirectApiError::transport_failed("Direct API request timed out")
     } else if err.is_connect() {

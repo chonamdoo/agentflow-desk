@@ -145,11 +145,30 @@ fn optional_non_negative_i64(
     }
 }
 
-fn is_refusal_or_limit_finish_reason(reason: Option<&str>) -> bool {
+fn is_safety_finish_reason(reason: Option<&str>) -> bool {
     matches!(
         reason,
-        Some("SAFETY" | "MAX_TOKENS" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII")
+        Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII")
     )
+}
+
+fn is_contentless_finish_reason(
+    reason: Option<&str>,
+    has_explicit_candidates_tokens: bool,
+) -> bool {
+    is_safety_finish_reason(reason)
+        || reason == Some("MAX_TOKENS")
+        || (has_explicit_candidates_tokens
+            && matches!(
+                reason,
+                Some("MALFORMED_FUNCTION_CALL" | "OTHER" | "LANGUAGE" | "STOP")
+            ))
+}
+
+fn has_explicit_candidates_tokens(usage_obj: &serde_json::Map<String, Value>) -> bool {
+    usage_obj
+        .get("candidatesTokenCount")
+        .is_some_and(|v| !v.is_null())
 }
 
 fn resolve_candidates_tokens(
@@ -172,7 +191,17 @@ fn resolve_candidates_tokens(
         }
         return Ok(parsed);
     }
-    if let Some(total) = usage_obj.get("totalTokenCount").and_then(Value::as_i64) {
+    if let Some(total_val) = usage_obj.get("totalTokenCount")
+        && !total_val.is_null()
+    {
+        let total = total_val.as_i64().ok_or_else(|| {
+            DirectApiError::invalid_response("Invalid usage field 'totalTokenCount'")
+        })?;
+        if total < 0 {
+            return Err(DirectApiError::invalid_response(
+                "Usage field 'totalTokenCount' must be non-negative",
+            ));
+        }
         let accounted = raw_prompt
             .checked_add(tool_use_prompt_tokens)
             .and_then(|v| v.checked_add(thoughts_tokens))
@@ -180,7 +209,11 @@ fn resolve_candidates_tokens(
         if accounted == total {
             return Ok(0);
         }
-    } else if allow_contentless_zero {
+        return Err(DirectApiError::invalid_response(
+            "Missing usage field 'candidatesTokenCount' with unreconciled totalTokenCount",
+        ));
+    }
+    if allow_contentless_zero {
         return Ok(0);
     }
     Err(DirectApiError::invalid_response(
@@ -260,26 +293,13 @@ pub(crate) fn parse_response(
     }
     let candidate = candidate.expect("checked above");
     let finish_reason = candidate.get("finishReason").and_then(Value::as_str);
-    let allow_contentless = is_refusal_or_limit_finish_reason(finish_reason);
-    let candidates_tokens = resolve_candidates_tokens(
-        usage_obj,
-        raw_prompt,
-        tool_use_prompt_tokens,
-        thoughts_tokens,
-        allow_contentless,
-    )?;
-    let usage = DirectApiTokenUsage {
-        input_tokens,
-        cache_read_tokens: cached,
-        cache_write_tokens: 0,
-        output_tokens: candidates_tokens,
-        reasoning_tokens: thoughts_tokens,
-    };
     let raw_content = candidate.get("content").cloned();
     let parts = candidate
         .get("content")
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_array);
+    let explicit_candidates = has_explicit_candidates_tokens(usage_obj);
+    let allow_contentless = is_contentless_finish_reason(finish_reason, explicit_candidates);
     let parts_slice = match parts {
         Some(list) => list.as_slice(),
         None if allow_contentless => &[],
@@ -288,6 +308,22 @@ pub(crate) fn parse_response(
                 "Missing content parts in Google response",
             ));
         }
+    };
+    let allow_zero_without_total = parts_slice.is_empty()
+        && (is_safety_finish_reason(finish_reason) || block_reason.is_some());
+    let candidates_tokens = resolve_candidates_tokens(
+        usage_obj,
+        raw_prompt,
+        tool_use_prompt_tokens,
+        thoughts_tokens,
+        allow_zero_without_total,
+    )?;
+    let usage = DirectApiTokenUsage {
+        input_tokens,
+        cache_read_tokens: cached,
+        cache_write_tokens: 0,
+        output_tokens: candidates_tokens,
+        reasoning_tokens: thoughts_tokens,
     };
     let mut text_parts = Vec::new();
     let mut tool_calls = Vec::new();

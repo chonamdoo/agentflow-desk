@@ -6,6 +6,7 @@ use af_desk_db::settings::{
     disabled_providers_from_settings, read_http_endpoint_hosts, read_owner_autonomy_cap,
     read_provider_allowlist, read_unattended_autonomy_cap,
 };
+use af_desk_db::write_usage::UsageInitiatorKind;
 use af_desk_db::{DIRECT_API_BINDING_CHANGED, DeskDb};
 use af_policy::{
     AccountCandidate, AllowlistEntry, AutonomyInput, AutonomyLevel, ElevationGrant, HostMode,
@@ -13,8 +14,6 @@ use af_policy::{
     ProtectedPathInput, ProviderContractInput, StopInput, effective_policy,
 };
 use serde_json::Value;
-
-use crate::policy_shadow::is_bot_scope_paused;
 
 use super::types::{DirectApiCallContext, DirectApiError, DirectApiTurnPin};
 
@@ -35,15 +34,30 @@ impl LivePolicyState {
         host_mode: HostMode,
         bot_id: &str,
         project_id: Option<&str>,
+        initiator_kind: UsageInitiatorKind,
     ) -> Result<Self, DirectApiError> {
-        let (estop_active, _, estop_epoch) =
+        let (global_estop, _, estop_epoch) =
             db.get_estop_state().map_err(DirectApiError::from_db)?;
-        let bot_paused = is_bot_scope_paused(db, bot_id);
-        let project_paused = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(pid) => db
-                .automation_project_pause_for_target(None, pid)
-                .map_err(DirectApiError::from_db)?,
-            None => false,
+        let (bot_estopped, bot_paused) = match db.get_bot(bot_id) {
+            Ok(v) => {
+                let state = v.get("state").and_then(Value::as_str).unwrap_or_default();
+                (
+                    state.eq_ignore_ascii_case("estopped"),
+                    state.eq_ignore_ascii_case("paused"),
+                )
+            }
+            Err(af_desk_db::DbError::NotFound { .. }) => (false, false),
+            Err(err) => return Err(DirectApiError::from_db(err)),
+        };
+        let project_paused = if initiator_kind == UsageInitiatorKind::Automation {
+            match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pid) => db
+                    .automation_project_pause_for_target(None, pid)
+                    .map_err(DirectApiError::from_db)?,
+                None => false,
+            }
+        } else {
+            false
         };
         let http_endpoint_hosts = read_http_endpoint_hosts(&settings);
         Ok(Self {
@@ -51,7 +65,7 @@ impl LivePolicyState {
             http_endpoint_hosts,
             settings,
             host_mode,
-            estop_active,
+            estop_active: global_estop || bot_estopped,
             bot_paused,
             project_paused,
         })
@@ -87,7 +101,11 @@ fn explicit_allowlist_entries(settings: &Value) -> Vec<AllowlistEntry> {
         .collect()
 }
 
-fn build_policy_input(live: &LivePolicyState, call: &DirectApiCallContext) -> PolicyInput {
+fn build_policy_input(
+    live: &LivePolicyState,
+    call: &DirectApiCallContext,
+    account_ready: bool,
+) -> PolicyInput {
     let owner_cap = AutonomyLevel::from_str_lossy(read_owner_autonomy_cap(&live.settings))
         .unwrap_or(AutonomyLevel::Full);
     let unattended_cap =
@@ -104,7 +122,7 @@ fn build_policy_input(live: &LivePolicyState, call: &DirectApiCallContext) -> Po
         default_model: None,
         requested_account: AccountCandidate {
             account: call.account_id.clone(),
-            ready: true,
+            ready: account_ready,
         },
         backup_switch_enabled: false,
         backup_accounts: Vec::new(),
@@ -164,7 +182,7 @@ pub(crate) fn evaluate_pre_binding(
     call: &DirectApiCallContext,
     capability_available: bool,
 ) -> Result<(), DirectApiError> {
-    let decision = effective_policy(&build_policy_input(live, call));
+    let decision = effective_policy(&build_policy_input(live, call, true));
     if let PolicyDecision::Deny(
         reason @ (PolicyDenyReason::HostBootHold
         | PolicyDenyReason::EstopActive
@@ -205,9 +223,54 @@ pub(crate) fn evaluate_pre_binding(
     Ok(())
 }
 
+pub(crate) fn evaluate_selection_conflict(
+    db: &DeskDb,
+    call: &DirectApiCallContext,
+    binding: Option<&DirectApiBindingSnapshot>,
+) -> Result<(), DirectApiError> {
+    let selection = db
+        .bot_runtime_selection(&call.bot_id)
+        .map_err(DirectApiError::from_db)?;
+    let expected_runtime = binding
+        .map(|b| b.runtime.as_str())
+        .unwrap_or_else(|| call.runtime.as_str());
+    let expected_model = binding
+        .map(|b| b.model.as_str())
+        .unwrap_or_else(|| call.model.as_str());
+    let expected_account = binding
+        .map(|b| b.account_id.as_str())
+        .unwrap_or_else(|| call.account_id.as_str());
+    let selection_conflict = match selection {
+        BotRuntimeSelection::InstalledConflict => true,
+        BotRuntimeSelection::DirectApi(sel) => {
+            sel.conflict
+                || canonical_direct_api_harness(&sel.harness) != Some(expected_runtime)
+                || sel.model.as_deref().is_some_and(|m| m != expected_model)
+                || sel
+                    .account_id
+                    .as_deref()
+                    .is_some_and(|a| a != expected_account)
+        }
+        BotRuntimeSelection::Unchanged => false,
+    };
+    if selection_conflict
+        || expected_runtime != call.runtime.as_str()
+        || expected_model != call.model
+        || expected_account != call.account_id
+    {
+        return Err(DirectApiError::new(
+            BINDING_SELECTION_CONFLICT,
+            409,
+            "Direct API call selection conflicts with bot binding",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn evaluate_model_via_effective_policy(
     live: &LivePolicyState,
     call: &DirectApiCallContext,
+    account_ready: bool,
 ) -> Result<(), DirectApiError> {
     let model = call.model.trim();
     if model.is_empty() || model.eq_ignore_ascii_case("default") {
@@ -217,53 +280,8 @@ pub(crate) fn evaluate_model_via_effective_policy(
             "Direct API calls require an explicit model",
         ));
     }
-    match effective_policy(&build_policy_input(live, call)) {
+    match effective_policy(&build_policy_input(live, call, account_ready)) {
         PolicyDecision::Allow { .. } => Ok(()),
         PolicyDecision::Deny(reason) => Err(deny(reason, "Direct API call denied by policy")),
     }
-}
-
-pub(crate) fn evaluate_binding_and_pin(
-    db: &DeskDb,
-    live: &LivePolicyState,
-    call: &DirectApiCallContext,
-    binding: &DirectApiBindingSnapshot,
-) -> Result<(), DirectApiError> {
-    if let Some(pin) = call.turn_pin.as_ref() {
-        verify_turn_pin(pin, live.estop_epoch, binding, call)?;
-    } else if call.call_index > 0 {
-        return Err(DirectApiError::new(
-            DIRECT_API_BINDING_CHANGED,
-            409,
-            "Follow-up direct API call is missing turn pin",
-        ));
-    }
-    let selection = db
-        .bot_runtime_selection(&binding.bot_id)
-        .map_err(DirectApiError::from_db)?;
-    let selection_conflict = match selection {
-        BotRuntimeSelection::InstalledConflict => true,
-        BotRuntimeSelection::DirectApi(sel) => {
-            sel.conflict
-                || canonical_direct_api_harness(&sel.harness) != Some(binding.runtime.as_str())
-                || sel.model.as_deref().is_some_and(|m| m != binding.model)
-                || sel
-                    .account_id
-                    .as_deref()
-                    .is_some_and(|a| a != binding.account_id)
-        }
-        BotRuntimeSelection::Unchanged => false,
-    };
-    if selection_conflict
-        || binding.runtime != call.runtime.as_str()
-        || binding.model != call.model
-        || binding.account_id != call.account_id
-    {
-        return Err(DirectApiError::new(
-            BINDING_SELECTION_CONFLICT,
-            409,
-            "Direct API call selection conflicts with bot binding",
-        ));
-    }
-    evaluate_model_via_effective_policy(live, call)
 }
