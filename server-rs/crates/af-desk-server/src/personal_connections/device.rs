@@ -13,6 +13,9 @@ use af_desk_db::{
         DeviceQueryPermit, QUERY_KIND_CALENDAR_BUSY, QUERY_KIND_CONTACT_SELECTED,
     },
 };
+use af_protocol::feature_discovery::{
+    DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
+};
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, SecondsFormat, Utc};
 use chrono_tz::Tz;
@@ -31,6 +34,7 @@ use tokio::sync::oneshot;
 pub(crate) const PERMISSION: &str = "/api/personal-connections/device-permission";
 pub(crate) const PRESENCE: &str = "/api/personal-connections/device-presence";
 pub(crate) const QUERY: &str = "/api/personal-connections/device/query";
+pub(crate) const DISCOVERY: &str = "/api/personal-connections/device/discovery";
 pub(crate) const PENDING: &str = "/api/personal-connections/device/pending";
 pub(crate) const RESPOND: &str = "/api/personal-connections/device/respond";
 
@@ -59,6 +63,13 @@ impl QueryKind {
         match self {
             Self::CalendarBusy => QUERY_KIND_CALENDAR_BUSY,
             Self::ContactSelected => QUERY_KIND_CONTACT_SELECTED,
+        }
+    }
+
+    fn to_protocol_kind(self) -> DeviceQueryKind {
+        match self {
+            Self::CalendarBusy => DeviceQueryKind::CalendarBusy,
+            Self::ContactSelected => DeviceQueryKind::ContactSelected,
         }
     }
 }
@@ -498,6 +509,18 @@ impl DeviceQueryService {
         inner.prune(now);
     }
 
+    fn discovery_for_device(&self, device_id: &str) -> Option<(BTreeSet<QueryKind>, Duration)> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        inner.presence.get(device_id).map(|presence| {
+            (
+                presence.supported_kinds.clone(),
+                presence.expires_at.saturating_duration_since(now),
+            )
+        })
+    }
+
     fn next_wake_deadline(&self, device_id: &str, expires_at: Instant) -> Instant {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
@@ -618,7 +641,7 @@ impl DeviceQueryService {
 
 pub(crate) fn matches(method: &Method, path: &str) -> bool {
     (*method == Method::PUT && matches!(path, PERMISSION | PRESENCE))
-        || (*method == Method::POST && matches!(path, QUERY | RESPOND))
+        || (*method == Method::POST && matches!(path, QUERY | RESPOND | DISCOVERY))
         || (matches!(*method, Method::GET | Method::HEAD) && path == PENDING)
 }
 
@@ -634,6 +657,7 @@ pub(crate) async fn try_handle(
         (&Method::PUT, PERMISSION) => handle_permission(ctx).await,
         (&Method::PUT, PRESENCE) => handle_presence(ctx).await,
         (&Method::POST, QUERY) => handle_query(ctx).await,
+        (&Method::POST, DISCOVERY) => handle_discovery(ctx).await,
         (&Method::GET | &Method::HEAD, PENDING) => handle_pending(ctx).await,
         (&Method::POST, RESPOND) => handle_respond(ctx).await,
         _ => return None,
@@ -955,6 +979,195 @@ async fn handle_presence(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+async fn handle_discovery(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if !is_local_owner(ctx) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Local owner required",
+        );
+    }
+    if ctx.raw_query.is_some() || ctx.body.len() > MAX_BODY {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device discovery request",
+        );
+    }
+    let Ok(input) = serde_json::from_slice::<DeviceDiscoveryRequest>(ctx.body) else {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device discovery request",
+        );
+    };
+    if !identifier(&input.device_id)
+        || !identifier(&input.bot_id)
+        || !identifier(&input.conversation_id)
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid identifier",
+        );
+    }
+    let Some(session) = ctx.b2.verified_mobile_session_by_id(&input.device_id) else {
+        return ctx.err(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            "Paired device not found",
+        );
+    };
+    if session.scope != SCOPE_MOBILE_STANDARD {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "readonly_device_forbidden",
+            "Read-only devices cannot execute local data queries",
+        );
+    }
+    let device_id = input.device_id.clone();
+    let bot_id = input.bot_id.clone();
+    let conversation_id = input.conversation_id.clone();
+    let (owner, permits) = match run_db(ctx.db, move |db| {
+        let (owner, _) = db
+            .personal_install_owner(false)?
+            .ok_or_else(|| DbError::Forbidden {
+                code: "personal_device_query_denied",
+                message: "Install owner not configured".into(),
+            })?;
+        let mut found = Vec::new();
+        for kind in [QueryKind::CalendarBusy, QueryKind::ContactSelected] {
+            match db.verify_personal_device_permit(
+                &owner,
+                &device_id,
+                &bot_id,
+                &conversation_id,
+                kind.as_str(),
+                None,
+            ) {
+                Ok(permit) => found.push((kind, permit)),
+                Err(DbError::Forbidden {
+                    code: "personal_device_query_denied" | "personal_read_denied",
+                    ..
+                })
+                | Err(DbError::NotFound {
+                    code: "bot_not_found",
+                    ..
+                }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok((owner, found))
+    })
+    .await
+    {
+        Ok(found) => found,
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    };
+    if permits.is_empty() {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "personal_device_query_denied",
+            "Personal device query not allowed",
+        );
+    }
+    let allowed_set: BTreeSet<DeviceQueryKind> = permits
+        .iter()
+        .map(|(kind, _)| kind.to_protocol_kind())
+        .collect();
+    let (online, supported_set, available_set, presence_expires_in_ms) = match ctx
+        .b2
+        .personal_device_queries
+        .discovery_for_device(&input.device_id)
+    {
+        Some((supported, remaining)) => {
+            let supported_set: BTreeSet<DeviceQueryKind> = supported
+                .into_iter()
+                .map(QueryKind::to_protocol_kind)
+                .collect();
+            let available_set: BTreeSet<DeviceQueryKind> =
+                supported_set.intersection(&allowed_set).copied().collect();
+            let ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+            (true, supported_set, available_set, ms)
+        }
+        None => (false, BTreeSet::new(), BTreeSet::new(), 0),
+    };
+    let b2 = std::sync::Arc::clone(ctx.b2);
+    let device_id_check = input.device_id.clone();
+    let expected_permits: Vec<DeviceQueryPermit> =
+        permits.into_iter().map(|(_, permit)| permit).collect();
+    let recheck = run_db(ctx.db, move |db| {
+        b2.with_remote_access_lock(|| {
+            let still_standard = b2
+                .verified_mobile_session_by_id(&device_id_check)
+                .is_some_and(|s| s.scope == SCOPE_MOBILE_STANDARD);
+            recheck_discovery_permits(db, still_standard, &owner, &expected_permits)
+        })
+    })
+    .await;
+    if let Err(err) = recheck {
+        return db_error_response(err, &ctx.as_batch1());
+    }
+    let body = DeviceDiscoveryResponse {
+        schema: DEVICE_DISCOVERY_SCHEMA,
+        device_id: input.device_id,
+        online,
+        supported_kinds: supported_set.into_iter().collect(),
+        allowed_kinds: allowed_set.into_iter().collect(),
+        available_kinds: available_set.into_iter().collect(),
+        presence_expires_in_ms,
+    };
+    json_response_opts(StatusCode::OK, &body, ctx.csp_host, ctx.skip_csp)
+}
+
+fn recheck_discovery_permits(
+    db: &af_desk_db::DeskDb,
+    still_standard: bool,
+    owner: &str,
+    expected_permits: &[DeviceQueryPermit],
+) -> Result<(), DbError> {
+    if !still_standard {
+        return Err(DbError::Conflict {
+            code: "permission_changed",
+            message: "Permission changed".into(),
+        });
+    }
+    let (current_owner, _) =
+        db.personal_install_owner(false)?
+            .ok_or_else(|| DbError::Conflict {
+                code: "permission_changed",
+                message: "Permission changed".into(),
+            })?;
+    if current_owner != owner {
+        return Err(DbError::Conflict {
+            code: "permission_changed",
+            message: "Permission changed".into(),
+        });
+    }
+    for expected in expected_permits {
+        db.verify_personal_device_permit(
+            &expected.owner,
+            &expected.device_id,
+            &expected.bot_id,
+            &expected.conversation_id,
+            expected.query_kind.as_str(),
+            Some(expected),
+        )
+        .map_err(|err| match err {
+            DbError::Forbidden { .. }
+            | DbError::NotFound {
+                code: "bot_not_found",
+                ..
+            } => DbError::Conflict {
+                code: "permission_changed",
+                message: "Permission changed".into(),
+            },
+            other => other,
+        })?;
+    }
+    Ok(())
 }
 
 async fn handle_query(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
@@ -1467,5 +1680,114 @@ fn respond_error_response(ctx: &Batch3Context<'_>, err: RespondError) -> Respons
             "request_not_found",
             "Pending device query request not found",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recheck_discovery_permits_returns_permission_changed_on_races() {
+        let root = std::env::temp_dir().join(format!("af-disc-recheck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let db = af_desk_db::DeskDb::open(
+            &root.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-rc",
+            "slug": "bot-rc",
+            "displayName": "Recheck Bot",
+            "agentHarness": "codex",
+            "subagentConfig": {"mode": "off"}
+        }))
+        .expect("create bot");
+        let (owner, _) = db.personal_install_owner(true).expect("owner").unwrap();
+        db.set_personal_device_permission(
+            &owner,
+            "dev-rc",
+            "bot-rc",
+            "conv-bot-rc",
+            QUERY_KIND_CALENDAR_BUSY,
+            true,
+        )
+        .expect("grant cal");
+        let permit = db
+            .verify_personal_device_permit(
+                &owner,
+                "dev-rc",
+                "bot-rc",
+                "conv-bot-rc",
+                QUERY_KIND_CALENDAR_BUSY,
+                None,
+            )
+            .expect("permit");
+
+        assert!(
+            recheck_discovery_permits(&db, true, &owner, std::slice::from_ref(&permit)).is_ok()
+        );
+
+        let assert_changed = |res: Result<(), DbError>| match res {
+            Err(DbError::Conflict {
+                code: "permission_changed",
+                ..
+            }) => {}
+            other => panic!("expected permission_changed, got {other:?}"),
+        };
+
+        assert_changed(recheck_discovery_permits(
+            &db,
+            false,
+            &owner,
+            std::slice::from_ref(&permit),
+        ));
+        assert_changed(recheck_discovery_permits(
+            &db,
+            true,
+            "other-owner",
+            std::slice::from_ref(&permit),
+        ));
+
+        db.set_personal_device_permission(
+            &owner,
+            "dev-rc",
+            "bot-rc",
+            "conv-bot-rc",
+            QUERY_KIND_CONTACT_SELECTED,
+            true,
+        )
+        .expect("bump version");
+        assert_changed(recheck_discovery_permits(
+            &db,
+            true,
+            &owner,
+            std::slice::from_ref(&permit),
+        ));
+
+        let bumped = db
+            .verify_personal_device_permit(
+                &owner,
+                "dev-rc",
+                "bot-rc",
+                "conv-bot-rc",
+                QUERY_KIND_CALENDAR_BUSY,
+                None,
+            )
+            .expect("bumped permit");
+        db.set_personal_device_permission(
+            &owner,
+            "dev-rc",
+            "bot-rc",
+            "conv-bot-rc",
+            QUERY_KIND_CALENDAR_BUSY,
+            false,
+        )
+        .expect("revoke cal");
+        assert_changed(recheck_discovery_permits(&db, true, &owner, &[bumped]));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

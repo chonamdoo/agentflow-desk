@@ -15,6 +15,7 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 const PERMISSION: &str = "/api/personal-connections/device-permission";
 const PRESENCE: &str = "/api/personal-connections/device-presence";
 const QUERY: &str = "/api/personal-connections/device/query";
+const DISCOVERY: &str = "/api/personal-connections/device/discovery";
 const PENDING: &str = "/api/personal-connections/device/pending";
 const RESPOND: &str = "/api/personal-connections/device/respond";
 const BOT_ID: &str = "bot-device";
@@ -1086,6 +1087,982 @@ async fn rejects_different_owner_spoofed_device_id_and_readonly_device() {
     assert_eq!(st_owner_q, StatusCode::CONFLICT, "{owner_q_body}");
     assert_eq!(owner_q_body["status"], "revoked");
     assert!(owner_q_body.get("result").is_none());
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+async fn req_with_cache_header(
+    s: &RunningServer,
+    method: Method,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value, Option<String>) {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let stream = TcpStream::connect(("127.0.0.1", s.port()))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", s.port()));
+    if !token.is_empty() {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let bytes = match body {
+        Some(v) => {
+            builder = builder.header("content-type", "application/json");
+            serde_json::to_vec(&v).expect("encode json")
+        }
+        None => Vec::new(),
+    };
+    let resp = sender
+        .send_request(
+            builder
+                .body(Full::new(bytes::Bytes::from(bytes)))
+                .expect("request"),
+        )
+        .await
+        .expect("send");
+    let status = resp.status();
+    let cache_control = resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body_bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let json_val = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+    (status, json_val, cache_control)
+}
+
+fn discovery_body(device_id: &str, bot_id: &str, conv_id: &str) -> Value {
+    json!({
+        "deviceId": device_id,
+        "botId": bot_id,
+        "conversationId": conv_id,
+    })
+}
+
+async fn set_presence_with_ttl(
+    s: &RunningServer,
+    dev: &PairedDevice,
+    online: bool,
+    supported_kinds: &[&str],
+    ttl_secs: u64,
+) -> (StatusCode, Value) {
+    req(
+        s,
+        Method::PUT,
+        PRESENCE,
+        &dev.token,
+        Some(json!({
+            "online": online,
+            "supportedKinds": supported_kinds,
+            "ttlSecs": ttl_secs,
+        })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn device_discovery_reports_supported_and_allowed_intersection() {
+    let root = temp_root("device-discovery-intersection");
+    let (s, _) = setup(&root).await;
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    let dev_ro = pair_device(&s, "mobile:readonly", "ReadOnly A").await;
+
+    let (st_cap, cap_body, cap_cc) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_cap, StatusCode::SERVICE_UNAVAILABLE, "{cap_body}");
+    assert_eq!(cap_body["error"]["code"], "capability_unavailable");
+    assert_eq!(
+        cap_body["error"]["capability"],
+        "personal_assist.device_query"
+    );
+    assert_eq!(cap_cc.as_deref(), Some("no-store"));
+
+    let (st_cap_slash, _, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        &format!("{DISCOVERY}/"),
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_cap_slash, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy", "contact_selected"])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (st_unauth, _, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        "",
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_std_caller, std_body, std_cc) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        &dev_a.token,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_std_caller, StatusCode::FORBIDDEN, "{std_body}");
+    assert_eq!(std_body["error"]["code"], "owner_required");
+    assert_eq!(std_cc.as_deref(), Some("no-store"));
+
+    let (st_ro_caller, ro_caller_body, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        &dev_ro.token,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_ro_caller, StatusCode::FORBIDDEN, "{ro_caller_body}");
+    assert_eq!(ro_caller_body["error"]["code"], "forbidden");
+
+    let (st_ro_target, ro_body, ro_cc) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_ro.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_ro_target, StatusCode::FORBIDDEN, "{ro_body}");
+    assert_eq!(ro_body["error"]["code"], "readonly_device_forbidden");
+    assert_eq!(ro_cc.as_deref(), Some("no-store"));
+
+    let (st_missing, missing_body, missing_cc) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body("dev-missing", BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_missing, StatusCode::NOT_FOUND, "{missing_body}");
+    assert_eq!(missing_body["error"]["code"], "device_not_found");
+    assert_eq!(missing_cc.as_deref(), Some("no-store"));
+
+    for bad_key in ["allow", "scope", "requestId", "queryKind", "device_id"] {
+        let mut payload = discovery_body(&dev_a.id, BOT_ID, CONV_ID);
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert(bad_key.to_string(), json!("bad"));
+        let (st_bad, body, cc) =
+            req_with_cache_header(&s, Method::POST, DISCOVERY, TOKEN, Some(payload)).await;
+        assert_eq!(
+            st_bad,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad_key}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "invalid_input");
+        assert_eq!(cc.as_deref(), Some("no-store"));
+    }
+    let (st_q, q_body, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        &format!("{DISCOVERY}?extra=1"),
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_q, StatusCode::UNPROCESSABLE_ENTITY, "{q_body}");
+    assert_eq!(q_body["error"]["code"], "invalid_input");
+
+    let (st_bad_id, bad_id_body, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body("bad id!", BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_bad_id, StatusCode::UNPROCESSABLE_ENTITY, "{bad_id_body}");
+    assert_eq!(bad_id_body["error"]["code"], "invalid_input");
+
+    for bad_path in [
+        "/api/personal-connections/device/discovery/",
+        "/api/personal-connections/device/disc%6fvery",
+    ] {
+        assert_eq!(
+            req(&s, Method::POST, bad_path, TOKEN, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        req(&s, Method::GET, DISCOVERY, TOKEN, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let (st, disc, cc) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{disc}");
+    assert_eq!(cc.as_deref(), Some("no-store"));
+    assert_eq!(disc["schema"], 1);
+    assert_eq!(disc["deviceId"], dev_a.id);
+    assert_eq!(disc["online"], true);
+    assert_eq!(
+        disc["supportedKinds"],
+        json!(["calendar_busy", "contact_selected"])
+    );
+    assert_eq!(disc["allowedKinds"], json!(["calendar_busy"]));
+    assert_eq!(disc["availableKinds"], json!(["calendar_busy"]));
+    assert!(disc["presenceExpiresInMs"].as_u64().unwrap() > 0);
+
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "contact_selected", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy"]).await.0,
+        StatusCode::OK
+    );
+    let (st2, disc2, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "{disc2}");
+    assert_eq!(disc2["supportedKinds"], json!(["calendar_busy"]));
+    assert_eq!(
+        disc2["allowedKinds"],
+        json!(["calendar_busy", "contact_selected"])
+    );
+    assert_eq!(disc2["availableKinds"], json!(["calendar_busy"]));
+
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "contact_selected", false)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["contact_selected"])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (st3, disc3, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK, "{disc3}");
+    assert_eq!(disc3["online"], true);
+    assert_eq!(disc3["supportedKinds"], json!(["contact_selected"]));
+    assert_eq!(disc3["allowedKinds"], json!(["calendar_busy"]));
+    assert_eq!(disc3["availableKinds"], json!([]));
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn device_discovery_does_not_enqueue_or_read_personal_data() {
+    let root = temp_root("device-discovery-no-side-effects");
+    let (s, _) = setup(&root).await;
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy", "contact_selected"])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let db = s.state().db.clone().unwrap();
+    let count_before: i64 = db
+        .with_conn(|conn| {
+            let n = conn.query_row(
+                "SELECT COUNT(*) FROM personal_device_query_permissions",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .unwrap();
+    let versions_before: i64 = db
+        .with_conn(|conn| {
+            let n = conn.query_row(
+                "SELECT COUNT(*) FROM personal_device_query_versions",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .unwrap();
+
+    for _ in 0..3 {
+        let (st, disc, cc) = req_with_cache_header(
+            &s,
+            Method::POST,
+            DISCOVERY,
+            TOKEN,
+            Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{disc}");
+        assert_eq!(cc.as_deref(), Some("no-store"));
+        assert!(disc.get("requestId").is_none());
+        assert!(disc.get("result").is_none());
+        assert!(disc.get("contact").is_none());
+        assert!(disc.get("busy").is_none());
+        let raw = disc.to_string();
+        assert!(!raw.contains(&dev_a.token));
+        assert!(!raw.contains(TOKEN));
+    }
+
+    let (st_pend, pend) = req(&s, Method::GET, PENDING, &dev_a.token, None).await;
+    assert_eq!(st_pend, StatusCode::OK, "{pend}");
+    assert_eq!(pend["requests"], json!([]));
+
+    let count_after: i64 = db
+        .with_conn(|conn| {
+            let n = conn.query_row(
+                "SELECT COUNT(*) FROM personal_device_query_permissions",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .unwrap();
+    assert_eq!(count_after, count_before);
+    let versions_after: i64 = db
+        .with_conn(|conn| {
+            let n = conn.query_row(
+                "SELECT COUNT(*) FROM personal_device_query_versions",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .unwrap();
+    assert_eq!(versions_after, versions_before);
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn device_discovery_rejects_ssh_attach_caller_with_owner_required_no_store() {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let root = temp_root("device-discovery-ssh-attach");
+    let data_dir = root.join("data");
+    let lock_home = root.join("home");
+    let discovery_home = root.join("discovery-home");
+    let discovery_bin = root.join("discovery-bin");
+    for d in [&data_dir, &lock_home, &discovery_home, &discovery_bin] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    let config = af_desk_server::config::Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: Some(root.join("shadow.jsonl")),
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.7.14-conn-p3".to_string(),
+        instance_id: "conn-p3-attach".to_string(),
+        attach_port: Some(0),
+        headless_host: true,
+        host_mode: af_desk_server::config::HostMode::Normal,
+        resume_cmd: None,
+    };
+    let s = af_desk_server::server::spawn_server_with_isolated_discovery(
+        config,
+        discovery_home,
+        discovery_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    let db = s.state().db.clone().unwrap();
+    db.create_bot(&json!({
+        "botId": BOT_ID,
+        "slug": BOT_ID,
+        "displayName": "Device Bot",
+        "agentHarness": "codex",
+        "subagentConfig": {"mode": "off"}
+    }))
+    .unwrap();
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let attach_port = s.ssh_attach_port().expect("ssh attach active");
+    let (st_issue, issued) = req(
+        &s,
+        Method::POST,
+        "/api/auth/device/issue",
+        TOKEN,
+        Some(json!({ "label": "Attach Test" })),
+    )
+    .await;
+    assert_eq!(st_issue, StatusCode::OK, "{issued}");
+    let code = issued["code"].as_str().expect("code");
+    let host_hdr = format!("127.0.0.1:{attach_port}");
+    let origin = format!("http://{host_hdr}");
+
+    let stream = TcpStream::connect(("127.0.0.1", attach_port))
+        .await
+        .expect("connect attach");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let ex_body = serde_json::to_vec(&json!({
+        "code": code,
+        "deviceLabel": "Attach Test",
+        "instanceId": s.instance_id(),
+    }))
+    .unwrap();
+    let ex_req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/device/exchange")
+        .header("host", &host_hdr)
+        .header("origin", &origin)
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(ex_body)))
+        .unwrap();
+    let ex_resp = sender.send_request(ex_req).await.unwrap();
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let cookie_prefix = format!("codeden_attach_{attach_port}=");
+    let cookie = ex_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| {
+            let first = raw.split(';').next()?.trim();
+            first.starts_with(&cookie_prefix).then(|| first.to_string())
+        })
+        .expect("attach cookie");
+
+    let disc_stream = TcpStream::connect(("127.0.0.1", attach_port))
+        .await
+        .expect("connect attach disc");
+    let (mut disc_sender, disc_conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(disc_stream))
+            .await
+            .expect("handshake disc");
+    tokio::spawn(async move {
+        let _ = disc_conn.await;
+    });
+    let disc_bytes = serde_json::to_vec(&discovery_body(&dev_a.id, BOT_ID, CONV_ID)).unwrap();
+    let disc_req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri(DISCOVERY)
+        .header("host", &host_hdr)
+        .header("origin", &origin)
+        .header("cookie", cookie)
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(disc_bytes)))
+        .unwrap();
+    let disc_resp = disc_sender.send_request(disc_req).await.unwrap();
+    let disc_status = disc_resp.status();
+    let disc_cc = disc_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let disc_body_bytes = disc_resp.into_body().collect().await.unwrap().to_bytes();
+    let disc_json: Value = serde_json::from_slice(&disc_body_bytes).unwrap_or(Value::Null);
+    assert_eq!(disc_status, StatusCode::FORBIDDEN, "{disc_json}");
+    assert_eq!(disc_json["error"]["code"], "owner_required");
+    assert_eq!(disc_cc.as_deref(), Some("no-store"));
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn device_discovery_expires_with_presence() {
+    let root = temp_root("device-discovery-ttl");
+    let (s, _) = setup(&root).await;
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_presence_with_ttl(&s, &dev_a, true, &["calendar_busy"], 5)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (st_on, on_body, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_on, StatusCode::OK, "{on_body}");
+    assert_eq!(on_body["online"], true);
+    assert_eq!(on_body["availableKinds"], json!(["calendar_busy"]));
+    let remaining = on_body["presenceExpiresInMs"].as_u64().unwrap();
+    assert!((1..=5000).contains(&remaining), "{on_body}");
+
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+
+    let (st_exp, exp_body, cc) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::OK, "{exp_body}");
+    assert_eq!(cc.as_deref(), Some("no-store"));
+    assert_eq!(exp_body["online"], false);
+    assert_eq!(exp_body["supportedKinds"], json!([]));
+    assert_eq!(exp_body["allowedKinds"], json!(["calendar_busy"]));
+    assert_eq!(exp_body["availableKinds"], json!([]));
+    assert_eq!(exp_body["presenceExpiresInMs"], 0);
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn device_discovery_rechecks_revoked_permission() {
+    let root = temp_root("device-discovery-revoked");
+    let (s, _) = setup(&root).await;
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    let dev_b = pair_device(&s, "mobile:standard", "Phone B").await;
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy", "contact_selected"])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "contact_selected", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_b.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (st1, d1, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "{d1}");
+    assert_eq!(
+        d1["allowedKinds"],
+        json!(["calendar_busy", "contact_selected"])
+    );
+
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "contact_selected", false)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (st2, d2, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "{d2}");
+    assert_eq!(d2["allowedKinds"], json!(["calendar_busy"]));
+    assert_eq!(d2["availableKinds"], json!(["calendar_busy"]));
+
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", false)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (st3, d3, cc3) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::FORBIDDEN, "{d3}");
+    assert_eq!(d3["error"]["code"], "personal_device_query_denied");
+    assert_eq!(cc3.as_deref(), Some("no-store"));
+
+    assert_eq!(
+        set_permission(&s, &dev_b.id, CONV_ID, "calendar_busy", false)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (st4, d4, cc4) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st4, StatusCode::SERVICE_UNAVAILABLE, "{d4}");
+    assert_eq!(d4["error"]["code"], "capability_unavailable");
+    assert_eq!(cc4.as_deref(), Some("no-store"));
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn device_discovery_is_bound_to_requested_conversation() {
+    let root = temp_root("device-discovery-conv-bound");
+    let (s, _) = setup(&root).await;
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy", "contact_selected"])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (st_ok, ok_body, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{ok_body}");
+    assert_eq!(ok_body["allowedKinds"], json!(["calendar_busy"]));
+
+    let (st_other_conv, other_conv, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, "conv-other")),
+    )
+    .await;
+    assert_eq!(st_other_conv, StatusCode::FORBIDDEN, "{other_conv}");
+    assert_eq!(other_conv["error"]["code"], "personal_device_query_denied");
+
+    let (st_other_bot, other_bot, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, "bot-other", CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_other_bot, StatusCode::FORBIDDEN, "{other_bot}");
+    assert_eq!(other_bot["error"]["code"], "personal_device_query_denied");
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn device_discovery_does_not_expose_other_devices() {
+    let root = temp_root("device-discovery-isolation");
+    let (s, _) = setup(&root).await;
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    let dev_b = pair_device(&s, "mobile:standard", "Phone B").await;
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy"]).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_presence(&s, &dev_b, true, &["contact_selected"])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_b.id, CONV_ID, "contact_selected", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (st_a, body_a, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK, "{body_a}");
+    let raw_a = body_a.to_string();
+    assert_eq!(body_a["deviceId"], dev_a.id);
+    assert_eq!(body_a["supportedKinds"], json!(["calendar_busy"]));
+    assert_eq!(body_a["allowedKinds"], json!(["calendar_busy"]));
+    assert_eq!(body_a["availableKinds"], json!(["calendar_busy"]));
+    assert!(!raw_a.contains(&dev_b.id));
+    assert!(!raw_a.contains("contact_selected"));
+
+    let (st_b, body_b, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_b.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK, "{body_b}");
+    let raw_b = body_b.to_string();
+    assert_eq!(body_b["deviceId"], dev_b.id);
+    assert_eq!(body_b["supportedKinds"], json!(["contact_selected"]));
+    assert_eq!(body_b["allowedKinds"], json!(["contact_selected"]));
+    assert_eq!(body_b["availableKinds"], json!(["contact_selected"]));
+    assert!(!raw_b.contains(&dev_a.id));
+    assert!(!raw_b.contains("calendar_busy"));
+
+    let (st_snap, snap) = req(&s, Method::GET, "/api/snapshot", TOKEN, None).await;
+    assert_eq!(st_snap, StatusCode::OK);
+    let cap_entry = &snap["capabilities"]["items"]["personal_assist.device_query"];
+    assert_eq!(cap_entry, &json!({ "state": "available" }));
+
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn device_query_still_rejects_changed_support_after_discovery() {
+    let root = temp_root("device-discovery-query-drift");
+    let (s, _) = setup(&root).await;
+    let dev_a = pair_device(&s, "mobile:standard", "Phone A").await;
+    let dev_b = pair_device(&s, "mobile:standard", "Phone B").await;
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy", "contact_selected"])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_presence(&s, &dev_b, true, &["calendar_busy", "contact_selected"])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set_permission(&s, &dev_a.id, CONV_ID, "calendar_busy", true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (st_perm, perm) = set_permission(&s, &dev_a.id, CONV_ID, "contact_selected", true).await;
+    assert_eq!(st_perm, StatusCode::OK, "{perm}");
+    let version = perm["permissionVersion"].as_i64().unwrap();
+
+    let (st_disc, disc, _) = req_with_cache_header(
+        &s,
+        Method::POST,
+        DISCOVERY,
+        TOKEN,
+        Some(discovery_body(&dev_a.id, BOT_ID, CONV_ID)),
+    )
+    .await;
+    assert_eq!(st_disc, StatusCode::OK, "{disc}");
+    assert_eq!(
+        disc["availableKinds"],
+        json!(["calendar_busy", "contact_selected"])
+    );
+
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy"]).await.0,
+        StatusCode::OK
+    );
+    let (st_unsup, unsup) = req(
+        &s,
+        Method::POST,
+        QUERY,
+        TOKEN,
+        Some(json!({
+            "requestId": "req-drift-unsup",
+            "deviceId": dev_a.id,
+            "botId": BOT_ID,
+            "conversationId": CONV_ID,
+            "queryKind": "contact_selected",
+            "scope": contact_scope(),
+            "timeoutMs": 500,
+        })),
+    )
+    .await;
+    assert_eq!(st_unsup, StatusCode::NOT_IMPLEMENTED, "{unsup}");
+    assert_eq!(unsup["status"], "unsupported_device");
+
+    assert_eq!(set_presence(&s, &dev_a, false, &[]).await.0, StatusCode::OK);
+    let (st_off, off) = req(
+        &s,
+        Method::POST,
+        QUERY,
+        TOKEN,
+        Some(json!({
+            "requestId": "req-drift-offline",
+            "deviceId": dev_a.id,
+            "botId": BOT_ID,
+            "conversationId": CONV_ID,
+            "queryKind": "calendar_busy",
+            "scope": calendar_scope(),
+            "timeoutMs": 500,
+        })),
+    )
+    .await;
+    assert_eq!(st_off, StatusCode::SERVICE_UNAVAILABLE, "{off}");
+    assert_eq!(off["error"]["code"], "source_unavailable");
+
+    assert_eq!(
+        set_presence(&s, &dev_a, true, &["calendar_busy"]).await.0,
+        StatusCode::OK
+    );
+    let port = s.port();
+    let dev_a_id = dev_a.id.clone();
+    let q_task = tokio::spawn(async move {
+        support::http_req_with_bearer(
+            port,
+            Method::POST,
+            QUERY,
+            TOKEN,
+            Some(json!({
+                "requestId": "req-drift-ok",
+                "deviceId": dev_a_id,
+                "botId": BOT_ID,
+                "conversationId": CONV_ID,
+                "queryKind": "calendar_busy",
+                "scope": calendar_scope(),
+                "timeoutMs": 5000,
+            })),
+        )
+        .await
+        .unwrap()
+    });
+    let _ = wait_for_pending(&s, &dev_a, "req-drift-ok").await;
+    let (_, pend_b) = req(&s, Method::GET, PENDING, &dev_b.token, None).await;
+    assert_eq!(pend_b["requests"], json!([]));
+    let (st_resp, _) = req(
+        &s,
+        Method::POST,
+        RESPOND,
+        &dev_a.token,
+        Some(json!({
+            "requestId": "req-drift-ok",
+            "deviceId": dev_a.id,
+            "permissionVersion": version,
+            "decision": "accepted",
+            "payload": {"busy": []}
+        })),
+    )
+    .await;
+    assert_eq!(st_resp, StatusCode::OK);
+    let (st_q, q_body) = q_task.await.unwrap();
+    assert_eq!(st_q, StatusCode::OK, "{q_body}");
+    assert_eq!(q_body["status"], "accepted");
+    assert_eq!(q_body["deviceId"], dev_a.id);
 
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();

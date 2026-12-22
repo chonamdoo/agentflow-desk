@@ -3292,7 +3292,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | `providers.claudeForceLivePreflight` | `boolean` | `is_owner_approval_actor` | 레거시 `AFDESK_CLAUDE_LIVE_PREFLIGHT` 폴백, 없으면 `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
 
 - **부모 객체 우회 차단:** `lsp`, `sessions`, `bots`, `providers` 부모 키를 `null`이나 비객체로 보내 보호된 하위 키를 통째로 지우는 요청도 비소유자에게 `403 owner_required`, 소유자에게 `400 invalid_settings_patch`로 거절한다.
-- **음성 사례:** `mobile:standard`·`mobile:readonly`가 어느 옵트인 키를 쓰거나 `ssh_attach:`가 `desktop_owner:`·`Local` 전용 키(`lsp.*`, `bots.memoryRestoreReview`)를 쓰면 `403 owner_required`로 거절하고 실효 변경은 `0`건이다. (현행 `PATCH /api/settings`는 `server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:463-496`·`server-rs/crates/af-desk-server/src/auth.rs:1129-1150`에서 `lsp.*`·`sessions.*`·`bots.*`를 아직 막지 않으며, 후속 PR 12에서 이 표대로 닫는다.)
+- **음성 사례:** `mobile:readonly`는 공용 인증 계층(`server-rs/crates/af-desk-server/src/auth.rs:715-744`, `server-rs/crates/af-desk-server/src/auth.rs:1104-1113`)이 먼저 `403 forbidden`으로 거절하고, `mobile:standard`가 옵트인 키를 쓰거나 `ssh_attach:`가 `desktop_owner:`·`Local` 전용 키(`lsp.*`, `bots.memoryRestoreReview`)를 쓰면 `server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:439-460`·`af_desk_db::SettingsWriter`가 `403 owner_required`로 거절하며 실효 변경은 모두 `0`건이다. (`#2472`로 3계층 `SettingsWriter` 가드가 반영됨.)
 - **우선순위:** (1) 전역 안전·Class B 끄기 스위치(`AFDESK_B_OFF=1` 등) → (2) 필수 플랫폼·의존성·보안 검사 및 출시 선행 조건 게이트 → (3) 저장된 소유자 설정값 → (4) 레거시 환경변수 폴백(부재 시에만) → (5) 기본 꺼짐.
 - **명시적 `false` 우선 및 업그레이드 안내:** 저장된 `false`는 긍정 레거시 환경변수보다 항상 우선한다. 환경변수 폴백이 있는 키는 부재 상태와 명시적 `false`를 구분하며, 폴백 해석 전에 기본 `false`를 디스크에 채우지 않는다. 기존 `lsp_opt_in_enabled`(`server-rs/crates/af-desk-server/src/capability/misc.rs:69-76`)는 `AFDESK_LSP_ENABLED=1`이 저장된 `false`를 이겼고 `agy_pm_sandbox_support_for_opt_in`(`server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:309-316`)도 `Some(false)`에서 환경변수로 내려갔다. 이 변경으로 의도적으로 우선순위가 역전되므로, 디스크에 `lsp.enabled: false`가 있는 채로 `AFDESK_LSP_ENABLED=1`을 쓰던 설치는 업그레이드 후 실효값이 `false`가 되며 `GET /api/settings/feature-status`·`GET /api/lsp/status`·변경 기록으로 드러난다.
 - **`lsp.bridgeEnabled` 상속 식:** `lsp_bridge_effective = lsp_manager_effective && (lsp.bridgeEnabled ?? lsp_manager_effective)`. 매니저 실효 상태가 `false`이면 브리지 설정값과 무관하게 `false`다.
@@ -3361,7 +3361,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ### 50.4 기기별 조회 지원·허용 사전 탐색 (`R-07`, `POST /api/personal-connections/device/discovery`)
 
-소유자가 조회 실행 전에 페어링 기기의 지원 종류와 허용 종류 교집합을 확인할 수 있도록 읽기 전용 경로 `POST /api/personal-connections/device/discovery`를 추가한다. 이 경로는 `§28`에 따라 `personal_assist.device_query` 표지로 닫히며, 표지가 열린 동안 로컬 소유자(`desktop_owner:`·`Local`)만 호출할 수 있다. 비공개 식별자(`deviceId`, `botId`, `conversationId`)가 URL 쿼리 로그에 남지 않도록 `POST`를 사용한다. 모든 응답에 `Cache-Control: no-store`를 붙인다.
+소유자가 조회 실행 전에 페어링 기기의 지원 종류와 허용 종류 교집합을 확인할 수 있도록 읽기 전용 경로 `POST /api/personal-connections/device/discovery`를 추가한다. 이 경로는 `§28`에 따라 `personal_assist.device_query` 표지로 닫히며, 표지가 열린 동안 로컬 소유자(`desktop_owner:`·`Local`)만 호출할 수 있다. 비공개 식별자(`deviceId`, `botId`, `conversationId`)가 URL 쿼리 로그에 남지 않도록 `POST`를 사용한다. 핸들러와 기능 표지 게이트(`503 capability_unavailable`)의 모든 응답에 `Cache-Control: no-store`를 붙이며, 그 앞단 공용 인증 계층(`401 unauthorized`, `mobile:readonly`의 `403 forbidden`) 거절은 기존 인증 응답 형식을 따른다.
 
 요청:
 
@@ -3413,13 +3413,15 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 조건 | HTTP | 응답 / 오류 코드 |
 |---|---:|---|
 | 전역 `personal_assist.device_query` 비활성 | 503 | `capability_unavailable` (`capability: "personal_assist.device_query"`, `reason: "disabled"`) |
-| 미인증 | 401 | `unauthorized` |
-| 비로컬 호출자(`mobile:standard`, `mobile:readonly`, `ssh_attach:`) | 403 | `owner_required` |
+| 미인증 | 401 | `unauthorized` (공용 인증 계층) |
+| 읽기 전용 모바일 호출자(`mobile:readonly`) | 403 | `forbidden` (공용 인증 계층 `is_cds_denied_path`, `no-store` 앞단) |
+| 비로컬 호출자(`mobile:standard`, `ssh_attach:`) | 403 | `owner_required` (`no-store`) |
 | 페어링 기기 없음 또는 다른 소유자 | 404 | `device_not_found` |
 | 읽기 전용 기기(`mobile:readonly`) | 403 | `readonly_device_forbidden` |
 | 잘못된 식별자 또는 알 수 없는 필드(`allow`, `scope`, `requestId`, `queryKind` 등) | 422 | `invalid_input` |
 | 해당 범위의 유효 허용이 `0`건 | 403 | `personal_device_query_denied` (`200` + `allowedKinds: []`를 반환하지 않음) |
 | 조회 중 권한 버전 변경 | 409 | `permission_changed` |
+| 예기치 않은 DB·호스트 오류(`host_unavailable`, `personal_connection_not_found` 등) | 4xx/5xx | fail-closed 그대로 반환 (`no-store`) |
 | 기기 오프라인(유효 허용 ≥1건) | 200 | `online: false`, `supportedKinds: []`, `allowedKinds: [...]`, `availableKinds: []`, `presenceExpiresInMs: 0` |
 | 기기 온라인(유효 허용 ≥1건) | 200 | `availableKinds = supportedKinds ∩ allowedKinds` |
 | 직접 미지원 기기 조회(`POST /api/personal-connections/device/query`) | 501 | `unsupported_device` 유지 |
