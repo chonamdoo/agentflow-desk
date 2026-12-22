@@ -1608,19 +1608,42 @@ async fn check_stage4_approval(provider: &str) {
     let seeded = fx.seed_provider(provider).await;
     let (path, body) = proposed_batch(&fx, &seeded).await;
     let path = format!("{path}/approve");
+    let plan_sha = body["planSha"].as_str().unwrap();
+    for field in [
+        "owner",
+        "actor",
+        "approved",
+        "projectId",
+        "slices",
+        "task",
+        "provider",
+        "model",
+        "effort",
+    ] {
+        let mut bad = serde_json::Map::new();
+        bad.insert("planSha".to_string(), json!(plan_sha));
+        bad.insert(field.to_string(), json!("tampered"));
+        let (status, err) = fx.api(Method::POST, &path, Some(Value::Object(bad))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "field={field}: {err}");
+        assert_eq!(
+            err["error"]["code"], "invalid_request",
+            "field={field}: {err}"
+        );
+    }
     let (status, err) = fx
         .api(Method::POST, &path, Some(json!({"planSha":"stale"})))
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err["error"]["code"], "plan_sha_mismatch");
-    let (status, _) = fx
+    let (status, err) = fx
         .api(
             Method::POST,
             &path.replace(&seeded.project_id, "another-project"),
             Some(body.clone()),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+    assert_eq!(err["error"]["code"], "plan_not_found", "{err}");
     let (status, pair) = fx
         .api(
             Method::POST,
@@ -1641,10 +1664,11 @@ async fn check_stage4_approval(provider: &str) {
         .await
         .unwrap();
     assert_eq!(status, StatusCode::FORBIDDEN, "{denial}");
+    assert_eq!(denial["error"]["code"], "owner_required", "{denial}");
     assert!(fx.af_start_lines().is_empty());
     let (first, second) = tokio::join!(
         fx.api(Method::POST, &path, Some(body.clone())),
-        fx.api(Method::POST, &path, Some(body)),
+        fx.api(Method::POST, &path, Some(body.clone())),
     );
     let mut statuses = [first.0, second.0];
     statuses.sort();
@@ -1653,6 +1677,18 @@ async fn check_stage4_approval(provider: &str) {
         [StatusCode::OK, StatusCode::CONFLICT],
         "{first:?}, {second:?}"
     );
+    let conflict_body = if first.0 == StatusCode::CONFLICT {
+        &first.1
+    } else {
+        &second.1
+    };
+    assert_eq!(
+        conflict_body["error"]["code"], "plan_already_consumed",
+        "{conflict_body}"
+    );
+    let (status, replay) = fx.api(Method::POST, &path, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{replay}");
+    assert_eq!(replay["error"]["code"], "plan_already_consumed", "{replay}");
     let starts = fx.af_start_lines();
     assert_eq!(starts.len(), 2);
     assert_ne!(starts[0], starts[1]);
