@@ -4,7 +4,7 @@ import { serverOrigin } from "@/lib/api";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useBotConversationSendStore } from "./bot-conversation-send";
 import type { ComposerAttachment } from "./composer";
-import { useComposerDraftAuthEpoch } from "./composer-draft-storage";
+import { sameDraftScope, useComposerDraftAuthEpoch } from "./composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "./connection";
 
 export interface BotDraftHandle {
@@ -517,20 +517,34 @@ export function useBotDraftSendError(botId: string | null): string | null {
   return useBotDraftStore((state) => (key && state.entries[key]?.failedSend?.error) || null);
 }
 
-useComposerDraftAuthEpoch.subscribe(() => useBotDraftStore.getState().purgeAll());
-
-useConnectionStore.subscribe((next, prev) => {
-  if (!prev.viewOnly || next.viewOnly) return;
+function clearFailedSendErrors(matches: (error: string | null) => boolean): void {
   useBotDraftStore.setState(({ entries }) => ({
     entries: Object.fromEntries(
       Object.entries(entries).map(([key, entry]) => [
         key,
-        entry.failedSend && isViewOnlyReason(entry.failedSend.error)
+        entry.failedSend && matches(entry.failedSend.error)
           ? { ...entry, failedSend: { ...entry.failedSend, error: null } }
           : entry,
       ]),
     ),
   }));
+}
+
+useComposerDraftAuthEpoch.subscribe(() => clearFailedSendErrors(() => true));
+
+useConnectionStore.subscribe((next, prev) => {
+  if (prev.viewOnly && !next.viewOnly) clearFailedSendErrors(isViewOnlyReason);
+});
+
+let verifiedScope = useConnectionStore.getState().draftScope;
+useConnectionStore.subscribe((next, prev) => {
+  const settled = next.draftScope !== null || (prev.checkingDrafts && !next.checkingDrafts);
+  if (!settled || next.draftScope === verifiedScope) return;
+  const changed =
+    verifiedScope !== null &&
+    (next.draftScope === null || !sameDraftScope(verifiedScope, next.draftScope));
+  verifiedScope = next.draftScope;
+  if (changed) useBotDraftStore.getState().purgeAll();
 });
 
 useConnectionStore.subscribe((next, prev) => {

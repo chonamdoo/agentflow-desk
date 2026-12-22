@@ -24,6 +24,7 @@ import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import { BotsPage } from "@/routes/bots";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useBotDraftStore } from "@/stores/bot-drafts";
+import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
@@ -1198,6 +1199,20 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
 
   const UNSEEN_MODEL = { provider: "unseen-provider", accountId: "acct-9", model: "unseen-1" };
 
+  const VERIFIED_SCOPE = {
+    origin: "http://127.0.0.1:4317",
+    hostEnvironmentId: "host-1",
+    accountScope: "user-1",
+    deviceId: "dev-1",
+  };
+
+  const reconnectUnverified = () =>
+    act(() => {
+      useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+      purgePersistedComposerDrafts();
+      useConnectionStore.setState({ checkingDrafts: false });
+    });
+
   function mountBotPage() {
     useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-1", accountScope: "user-1" });
     useBotDraftStore.getState().purgeAll();
@@ -1612,14 +1627,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     ["returns to the same device", "dev-1", true],
     ["never reaches another device", "dev-2", false],
   ])("hides a failed send while the user is checked, then it %s", async (_name, deviceId, kept) => {
-    const scope = {
-      origin: "http://127.0.0.1:4317",
-      hostEnvironmentId: "host-1",
-      accountScope: "user-1",
-      deviceId: "dev-1",
-    };
     const page = mountBotPage();
-    act(() => useConnectionStore.setState({ draftScope: scope }));
+    act(() => useConnectionStore.setState({ draftScope: VERIFIED_SCOPE }));
     await page.ready();
     const send = await page.submit("확인 전 글");
     await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
@@ -1630,7 +1639,10 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     expect(page.input().value).toBe("");
 
     act(() =>
-      useConnectionStore.setState({ draftScope: { ...scope, deviceId }, checkingDrafts: false }),
+      useConnectionStore.setState({
+        draftScope: { ...VERIFIED_SCOPE, deviceId },
+        checkingDrafts: false,
+      }),
     );
     await page.ready();
     expect(page.input().value).toBe(kept ? "확인 전 글" : "");
@@ -1641,15 +1653,22 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     page.view.unmount();
   });
 
-  it("drops a failed send when only the sign-in period changes", async () => {
+  it.each([
+    ["keeps the text and its id", "was never verified", null, true],
+    ["drops everything", "can no longer be verified", VERIFIED_SCOPE, false],
+  ])("%s when a reconnected device %s", async (_result, _name, draftScope, kept) => {
     const page = mountBotPage();
+    act(() => useConnectionStore.setState({ draftScope }));
     await page.ready();
-    const send = await page.submit("이전 로그인 글");
+    const send = await page.submit("재연결 전 글");
     await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
-    act(() => useComposerDraftAuthEpoch.setState((epoch) => epoch + 1));
+    reconnectUnverified();
     await page.ready();
-    expect(page.input().value).toBe("");
+    expect(page.input().value).toBe(kept ? "재연결 전 글" : "");
     expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    const next = await page.submit("재연결 전 글");
+    expect(next.clientMessageId === send.clientMessageId).toBe(kept);
+    await page.settle(next, new TypeError("network lost"));
     page.view.unmount();
   });
 
@@ -1703,24 +1722,37 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     page.view.unmount();
   });
 
-  it.each([
-    ["the account changed", { accountScope: "user-2" }],
-    ["only the sign-in period changed", {}],
-  ])("gives nothing back from a send refused after %s", async (_name, change) => {
+  it.each<[string, () => void, boolean]>([
+    [
+      "nothing back after the account changed",
+      () => {
+        act(() => useConnectionStore.setState({ accountScope: "user-2" }));
+      },
+      false,
+    ],
+    [
+      "nothing back after another device was verified",
+      () => {
+        act(() =>
+          useConnectionStore.setState({ draftScope: { ...VERIFIED_SCOPE, deviceId: "dev-2" } }),
+        );
+      },
+      false,
+    ],
+    ["the text back after an unverified device reconnected", reconnectUnverified, true],
+  ])("gives %s during a send", async (_name, change, kept) => {
     const page = mountBotPage();
+    act(() => useConnectionStore.setState({ draftScope: kept ? null : VERIFIED_SCOPE }));
     await page.ready();
-    const send = await page.submit("이전 사용자 원문");
-    act(() => {
-      useConnectionStore.setState(change);
-      useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
-    });
+    const send = await page.submit("전송 중 원문");
+    change();
     await page.ready();
     expect(page.input().disabled).toBe(false);
     await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
-    expect(page.input().value).toBe("");
-    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
-    fireEvent.change(page.input(), { target: { value: "새 사용자 글" } });
-    expect(page.input().value).toBe("새 사용자 글");
+    expect(page.input().value).toBe(kept ? "전송 중 원문" : "");
+    expect(screen.queryByTestId("bots-dispatch-error") !== null).toBe(kept);
+    fireEvent.change(page.input(), { target: { value: "새로 쓴 글" } });
+    expect(page.input().value).toBe("새로 쓴 글");
     page.view.unmount();
   });
 
