@@ -727,13 +727,6 @@ impl MobileParityState {
             *guard = cfg;
         }
     }
-
-    pub fn last_estop_cleared(&self) -> Option<EstopClearedInfo> {
-        self.last_estop_cleared
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-    }
 }
 
 pub fn spawn_push_dispatcher(

@@ -1324,17 +1324,6 @@ pub(crate) fn parse_turn_effort_patch(
     }
 }
 
-pub fn check_opt_ssrf_url(body: &Value, keys: &[&str]) -> Result<(), String> {
-    for key in keys {
-        if let Some(url_str) = body.get(*key).and_then(Value::as_str)
-            && !url_str.trim().is_empty()
-        {
-            crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url(url_str)?;
-        }
-    }
-    Ok(())
-}
-
 pub async fn try_handle_batch3(
     method: &Method,
     decoded_path: &str,

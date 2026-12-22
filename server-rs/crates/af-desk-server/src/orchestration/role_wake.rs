@@ -150,6 +150,7 @@ fn current_estop_epoch(db: &DeskDb, host_mode: crate::config::HostMode) -> Resul
     Ok(epoch)
 }
 
+#[cfg(test)]
 pub fn authorize_role_wake(
     db: &DeskDb,
     target: RoleTarget,
@@ -214,6 +215,7 @@ pub fn authorize_role_wake_with_host_mode(
     })
 }
 
+#[cfg(test)]
 pub fn authorize_session_turn(
     db: &DeskDb,
     role: &str,
