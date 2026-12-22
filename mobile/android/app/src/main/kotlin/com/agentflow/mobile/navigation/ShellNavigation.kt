@@ -15,11 +15,7 @@ internal data class ShellUiState(
     val pendingConfirmCount: Int,
     val showingBots: Boolean = false,
     val projectDetail: Boolean = false,
-    val projectTarget: Boolean = false,
 ) {
-    val selectedTab: TopLevelTab?
-        get() = if (tab == TopLevelTab.HOME && projectTarget) TopLevelTab.PROJECTS else tab
-
     fun showsTabs(tablet: Boolean, splitProjects: Boolean): Boolean = when {
         showingBots -> AgentFlowMobileDepth.BOT_DIRECTORY.showsTabs(tablet)
         tab == TopLevelTab.PROJECTS && projectDetail -> AgentFlowMobileDepth.PROJECT_DETAIL.showsTabs(splitProjects)
@@ -28,13 +24,12 @@ internal data class ShellUiState(
     }
 }
 
-internal fun shellUiState(current: NavKey, pendingConfirmCount: Int, projectDetail: Boolean = false, projectTarget: Boolean = false) =
+internal fun shellUiState(current: NavKey, pendingConfirmCount: Int, projectDetail: Boolean = false, chatRoot: Boolean = false) =
     ShellUiState(
-        tab = TopLevelTab.entries.firstOrNull { it.destination == current },
+        tab = TopLevelTab.entries.firstOrNull { it.destination == current } ?: TopLevelTab.CHAT.takeIf { chatRoot },
         pendingConfirmCount = pendingConfirmCount,
         showingBots = current == AppDestination.Bots,
         projectDetail = projectDetail,
-        projectTarget = projectTarget,
     )
 
 @Immutable
@@ -49,7 +44,7 @@ internal fun shellShortcut(key: Key): ShellAction? = when (key) {
     Key.K -> ShellAction.Open(AppDestination.Search)
     Key.Comma -> ShellAction.Open(AppDestination.Settings())
     Key.Two -> ShellAction.SelectTab(TopLevelTab.PROJECTS)
-    Key.Three -> ShellAction.SelectTab(TopLevelTab.HOME)
+    Key.Three -> ShellAction.SelectTab(TopLevelTab.CHAT)
     Key.Five -> ShellAction.SelectTab(TopLevelTab.APPROVALS)
     Key.Six -> ShellAction.Open(AppDestination.Bots)
     else -> null
@@ -115,11 +110,22 @@ internal fun isSameHostPairing(first: HostProfile?, second: HostProfile?): Boole
 internal fun MutableList<NavKey>.followActiveHost(previous: HostProfile?, current: HostProfile?) {
     if (previous == null || previous == current) return
     if (!isSameHostPairing(previous, current)) {
+        val chatRoot = firstOrNull() is AppDestination.ProjectSession
         removeAll { (it as? AppDestination)?.belongsToOneHost() == true }
-        ensureShellRoot()
+        if (chatRoot) add(0, AppDestination.Home) else ensureShellRoot()
+    } else if (isChatRoot()) {
+        this[0] = AppDestination.Home
     } else if (lastOrNull() is AppDestination.ProjectSession) {
         dispatchShell(ShellAction.Back)
     }
+}
+
+internal fun List<NavKey>.isChatRoot(): Boolean = singleOrNull() is AppDestination.ProjectSession
+
+internal fun MutableList<NavKey>.showChat(chat: AppDestination.ProjectSession) {
+    if (singleOrNull() == chat) return
+    clear()
+    add(chat)
 }
 
 internal fun MutableList<NavKey>.dispatchShell(action: ShellAction) {
@@ -161,12 +167,12 @@ private fun MutableList<NavKey>.openNotification(target: NotificationDeepLinkTar
             add(AppDestination.ProjectSession(target.sessionId, target.projectName))
         }
         is NotificationDeepLinkTarget.QaDetail -> with(target.anchor) {
-            dispatchShell(ShellAction.SelectTab(TopLevelTab.HOME))
+            dispatchShell(ShellAction.SelectTab(TopLevelTab.CHAT))
             add(AppDestination.QaList)
             add(AppDestination.QaDetail(afRun, requestId, attempt, platform?.wire))
         }
         NotificationDeepLinkTarget.NotificationsInbox -> {
-            dispatchShell(ShellAction.SelectTab(TopLevelTab.HOME))
+            dispatchShell(ShellAction.SelectTab(TopLevelTab.CHAT))
             add(AppDestination.Notifications)
         }
     }

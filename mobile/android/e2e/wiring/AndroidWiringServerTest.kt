@@ -7,9 +7,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -18,7 +20,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -59,6 +63,8 @@ import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.prefs.LastChat
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
@@ -390,6 +396,60 @@ class AndroidWiringServerTest {
         assertTrue(runBlocking { owner.rooms.getRoom("room-1").getOrThrow() }.isHalted)
         compose.waitForIdle()
         compose.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+    }
+
+    @Test
+    fun theAppOpensTheLastRealConversationAndTheTitleSwitchesProjects() {
+        Security.addProvider(SoftwareAndroidKeyStore)
+        val context = RuntimeEnvironment.getApplication()
+        fun project(name: String): String {
+            val path = File(root, "work/$name").apply { mkdirs() }
+            return call("POST", "/api/projects", """{"name":"$name","path":"${path.absolutePath}"}""")
+                .let { it["project"]?.jsonObject ?: it }.text("id")
+        }
+        fun conversation(projectId: String, title: String) = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"agent","projectId":"$projectId","title":"$title"}""",
+        ).text("sessionId")
+        val reading = project("reading-club")
+        val atlas = project("atlas-api")
+        project("empty-room")
+        val saved = conversation(reading, "모임 준비")
+        conversation(reading, "나중에 만든 대화")
+        val other = conversation(atlas, "회귀 점검")
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val owner = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val store = EncryptedHostProfileStore(context, KeystoreTokenCipher(), json)
+        runBlocking {
+            store.saveProfiles(listOf(owner.host))
+            store.saveToken(owner.host.id, token)
+        }
+        val prefs = DevicePrefs(context)
+        prefs.setLastChat(owner.host.id, LastChat(reading, saved))
+
+        fun awaitHeader(project: String, subtitle: String) = await {
+            compose.onAllNodes(hasText(project) and hasText(subtitle) and hasTestTag("home-project-target-picker"))
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        fun switchTo(project: String, detail: String) {
+            compose.onNodeWithTag("home-project-target-picker").performClick()
+            compose.waitForIdle()
+            compose.onNode(hasText(project) and hasText(detail)).performClick()
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            awaitHeader("reading-club", "모임 준비")
+            compose.onNode(isSelectable() and hasText("대화")).assertIsSelected()
+            switchTo("atlas-api", "대화 1개")
+            awaitHeader("atlas-api", "회귀 점검")
+            await { prefs.lastChat(owner.host.id) == LastChat(atlas, other) }
+            switchTo("empty-room", "대화 0개")
+            awaitHeader("empty-room", "새 대화")
+        }
+        runBlocking {
+            store.saveProfiles(emptyList())
+            store.saveToken(owner.host.id, null)
+        }
     }
 
     @Test

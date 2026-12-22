@@ -20,6 +20,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -51,6 +52,9 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -125,6 +129,8 @@ internal fun ProjectTargetList(
     onSelect: (String?) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    title: String = "프로젝트 바꾸기",
+    allProjectsLabel: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
@@ -145,7 +151,7 @@ internal fun ProjectTargetList(
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("받는 곳", Modifier.weight(1f).semantics { heading() }, color = tokens.fg, style = MaterialTheme.typography.titleLarge)
+            Text(title, Modifier.weight(1f).semantics { heading() }, color = tokens.fg, style = MaterialTheme.typography.titleLarge)
             TextButton(onDismiss) { Text("닫기") }
         }
         SearchInput("프로젝트 검색", query, { query = it }, Modifier.testTag("project-target-query")) {
@@ -163,27 +169,47 @@ internal fun ProjectTargetList(
             color = tokens.fg2,
         )
         LazyColumn(Modifier.weight(1f).testTag("project-target-list"), state = listState) {
-            if (term.isEmpty()) item(key = "home") {
-                val reset = if (selectedId == null) Modifier else Modifier.testTag("home-project-target-clear")
-                TargetRow("홈 전체", selectedId == null, reset) { onSelect(null) }
+            if (term.isEmpty() && allProjectsLabel != null) item(key = "all") {
+                TargetRow(allProjectsLabel, null, selectedId == null, Modifier.testTag("project-target-all")) { onSelect(null) }
             }
             items(matches, key = { "project:${it.projectId}" }) { project ->
                 val name = if (duplicates[project.name] == 1) project.name else "${project.name} · ${project.projectId}"
-                TargetRow(name, project.projectId == selectedId) { onSelect(project.projectId) }
+                val selected = project.projectId == selectedId
+                TargetRow(
+                    name = name,
+                    detail = if (selected) "현재 프로젝트" else "대화 ${project.activeProjectSessions().size}개",
+                    selected = selected,
+                ) { onSelect(project.projectId) }
             }
         }
     }
 }
 
 @Composable
-private fun TargetRow(name: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun TargetRow(name: String, detail: String?, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     Row(
         modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick)
             .padding(vertical = AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(name, Modifier.weight(1f), color = if (selected) tokens.action else tokens.fg)
-        if (selected) Text("선택됨", color = tokens.action, style = MaterialTheme.typography.labelMedium)
+        Column(Modifier.weight(1f)) {
+            Text(name, color = if (selected) tokens.action else tokens.fg)
+            if (detail != null) Text(detail, color = tokens.fg2, style = MaterialTheme.typography.labelMedium)
+        }
+        if (selected) Icon(DsIcons.Check, null, Modifier.size(AgentFlowComponentSize.iconSm), tint = tokens.action)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ProjectSwitchSheet(
+    projects: List<RegisteredProject>,
+    selectedId: String?,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AgentFlowModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
+        ProjectTargetList(projects, selectedId, { it?.let(onSelect) }, onDismiss)
     }
 }

@@ -138,14 +138,15 @@ class HomeProjectRequestRenderTest {
             }
         }
         composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
-        composeRule.onNodeWithContentDescription("프로젝트 선택")
+        composeRule.onNodeWithText("프로젝트 선택")
             .assertHasClickAction().assertIsDisplayed()
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
             .performClick()
-        composeRule.onNodeWithText("홈 전체").assertIsSelected()
-        composeRule.onNodeWithText("Alpha").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithText("프로젝트 바꾸기").assertIsDisplayed()
+        composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
+        composeRule.onNode(hasText("Alpha") and hasText("대화 0개")).assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.runOnIdle { assertEquals("p-alpha-1", state.selectedProjectId) }
-        composeRule.onNode(hasText("Test Desk") and hasText("Alpha")).assertIsDisplayed()
+        composeRule.onNode(hasText("Alpha") and hasText("새 대화")).assertIsDisplayed()
         composeRule.onNodeWithText("configured-model").assertIsDisplayed()
         composeRule.onNodeWithTag("composer-model-picker").assertDoesNotExist()
         composeRule.onNode(hasText("안녕하세요! Alpha 프로젝트의") and hasText("AgentFlow PM이에요.")).assertExists()
@@ -153,15 +154,15 @@ class HomeProjectRequestRenderTest {
         composeRule.onNodeWithContentDescription("읽기 전용")
             .assertHasClickAction().assertIsDisplayed()
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
-        composeRule.onNodeWithTag("home-project-target-clear").assertDoesNotExist()
         composeRule.onNodeWithTag("home-project-target-picker").performClick()
-        composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNode(hasText("Alpha") and hasText("현재 프로젝트")).assertIsDisplayed().assertIsSelected()
+        composeRule.onNodeWithTag("project-target-all").assertDoesNotExist()
+        composeRule.runOnIdle { state = BriefingReducer.selectProjectTarget(state, null) }
         composeRule.onNodeWithText("configured-model").assertDoesNotExist()
-        composeRule.onNodeWithContentDescription("프로젝트 선택").assertIsDisplayed()
         composeRule.onNodeWithText(draft).assertIsDisplayed()
         assertEquals(null, state.selectedProjectId)
         composeRule.runOnIdle { state = state.copy(selectedProjectId = "removed") }
-        composeRule.onNodeWithText("받는 곳 다시 선택").assertIsDisplayed().assertHasClickAction()
+        composeRule.onNodeWithText("프로젝트 다시 선택").assertIsDisplayed().assertHasClickAction()
     }
 
     @Test
@@ -295,8 +296,8 @@ class HomeProjectRequestRenderTest {
     }
 
     @Test
-    fun pickerClearAmbiguityDeliveredAndErrorStatesRenderAndDispatchCallbacks() {
-        var clearedTo: String? = "unset"
+    fun pickerSwitchAmbiguityDeliveredAndErrorStatesRenderAndDispatchCallbacks() {
+        var switchedTo: String? = null
         var confirmedCandidate: HomeProjectCandidate? = null
         var openedSession: Triple<String, String, String>? = null
         var dismissedCount = 0
@@ -337,7 +338,7 @@ class HomeProjectRequestRenderTest {
                         onOpenApprovals = {},
                         activeScope = "mobile:standard",
                         projects = sampleProjects,
-                        onSelectProjectTarget = { clearedTo = it },
+                        onSelectProjectTarget = { switchedTo = it },
                         onConfirmProjectCandidate = { confirmedCandidate = it },
                         onDismissProjectRequestCard = { dismissedCount += 1 },
                         onOpenProjectSession = { p, n, s -> openedSession = Triple(p, n, s) },
@@ -347,8 +348,9 @@ class HomeProjectRequestRenderTest {
         }
 
         composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
-        composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
-        assertEquals(null, clearedTo)
+        composeRule.onNode(hasText(sampleProjects.last().name) and hasText("대화 0개")).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(sampleProjects.last().projectId, switchedTo)
 
         composeRule.onNodeWithTag("home-project-ambiguity-card").assertIsDisplayed()
         composeRule.onNodeWithTag("home-project-ambiguity-candidates").assertIsDisplayed()

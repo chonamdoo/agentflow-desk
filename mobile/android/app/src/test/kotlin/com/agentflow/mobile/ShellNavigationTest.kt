@@ -46,6 +46,8 @@ import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.followActiveHost
+import com.agentflow.mobile.navigation.isChatRoot
+import com.agentflow.mobile.navigation.showChat
 import com.agentflow.mobile.navigation.shellShortcut
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.settingsCloseFor
@@ -55,6 +57,7 @@ import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.recentDrawerSessions
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -70,11 +73,33 @@ class ShellNavigationTest {
     val compose = createComposeRule()
 
     @Test
-    fun scopedHomeSelectsProjectsWithoutOverridingOtherTabsAndOverlays() {
-        assertEquals(TopLevelTab.HOME, shellUiState(AppDestination.Home, 0).selectedTab)
-        assertEquals(TopLevelTab.PROJECTS, shellUiState(AppDestination.Home, 0, projectTarget = true).selectedTab)
-        assertEquals(TopLevelTab.APPROVALS, shellUiState(AppDestination.Approvals, 0, projectTarget = true).selectedTab)
-        assertEquals(null, shellUiState(AppDestination.Settings(), 0, projectTarget = true).selectedTab)
+    fun openConversationKeepsTheChatTabOnlyAtTheRoot() {
+        val chat = AppDestination.ProjectSession("s-1", "Alpha")
+        val root = mutableListOf<NavKey>(chat)
+        assertTrue(root.isChatRoot())
+        assertEquals(TopLevelTab.CHAT, shellUiState(chat, 0, chatRoot = root.isChatRoot()).tab)
+        assertTrue(shellUiState(chat, 0, chatRoot = true).showsTabs(tablet = false, splitProjects = false))
+        val entered = mutableListOf<NavKey>(AppDestination.Projects(), chat)
+        assertEquals(null, shellUiState(chat, 0, chatRoot = entered.isChatRoot()).tab)
+        assertFalse(shellUiState(chat, 0, chatRoot = entered.isChatRoot()).showsTabs(tablet = false, splitProjects = false))
+        entered.showChat(chat)
+        assertEquals(listOf<NavKey>(chat), entered.toList())
+        root.dispatchShell(ShellAction.Back)
+        assertEquals(listOf<NavKey>(chat), root.toList())
+    }
+
+    @Test
+    fun changingTheHostNeverLeavesAConversationOrADetailAsTheOnlyScreen() {
+        val host = HostProfile("h-1", "Desk", "http://127.0.0.1:1", transportKind = TailscaleTransportKind.LAN_FALLBACK)
+        val chat = AppDestination.ProjectSession("s-1", "Alpha")
+        for (next in listOf(null, host.copy(id = "h-2"), host.copy(scope = "mobile:readonly"))) {
+            val stack = mutableListOf<NavKey>(chat)
+            stack.followActiveHost(host, next)
+            assertEquals(listOf<NavKey>(AppDestination.Home), stack.toList())
+        }
+        val covered = mutableListOf<NavKey>(chat, AppDestination.Settings())
+        covered.followActiveHost(host, host.copy(id = "h-2"))
+        assertEquals(listOf<NavKey>(AppDestination.Home, AppDestination.Settings()), covered.toList())
     }
 
     @Test
@@ -172,7 +197,7 @@ class ShellNavigationTest {
         repeat(2) { stack.ensureShellRoot() }
         repeat(2) { stack.dispatchShell(ShellAction.Back) }
         assertEquals(AppDestination.Home, stack.single())
-        for ((key, tab) in listOf(Key.Two to TopLevelTab.PROJECTS, Key.Three to TopLevelTab.HOME, Key.Five to TopLevelTab.APPROVALS)) {
+        for ((key, tab) in listOf(Key.Two to TopLevelTab.PROJECTS, Key.Three to TopLevelTab.CHAT, Key.Five to TopLevelTab.APPROVALS)) {
             stack.dispatchShell(checkNotNull(shellShortcut(key)))
             assertEquals(tab.destination, stack.single())
         }

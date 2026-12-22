@@ -2809,7 +2809,7 @@ class BriefingViewModel internal constructor(
             } else {
                 current.copy(
                     resultIsError = true,
-                    resultMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.",
+                    resultMessage = "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요.",
                 )
             }
         }
@@ -2911,7 +2911,7 @@ class BriefingViewModel internal constructor(
         if (explicitProjectId != null || directive != null) {
             if (current.attachments.isNotEmpty()) {
                 mutableState.value = current.copy(
-                    resultMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요.",
+                    resultMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼고 먼저 보낸 뒤 열린 대화에서 첨부해 주세요.",
                     resultIsError = true,
                 )
                 return
@@ -3186,7 +3186,7 @@ class BriefingViewModel internal constructor(
                     val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = BriefingReducer.failed(
                         mutableState.value,
-                        error.message ?: "홈 대화를 불러오지 못했습니다",
+                        error.message ?: "대화를 불러오지 못했습니다",
                         connectionLost = isOfflineError,
                     )
                 }
@@ -3218,7 +3218,7 @@ class BriefingViewModel internal constructor(
                     val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
-                        resultMessage = error.message ?: "홈 대화를 불러오지 못했습니다",
+                        resultMessage = error.message ?: "대화를 불러오지 못했습니다",
                         resultIsError = true,
                         connectionLost = isOfflineError,
                     )

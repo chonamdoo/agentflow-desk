@@ -87,11 +87,11 @@ class NotificationDeepLinkRealServerE2eTest {
                 "이 권한으로 연결",
                 "생체 인증 없이 완료",
                 "완료",
-                "홈으로",
+                "대화로 가기",
             )
             val deadlineMs = System.currentTimeMillis() + 45_000L
             while (System.currentTimeMillis() < deadlineMs) {
-                if (hasAnyText("홈") && !hasAnyText("코드가 같습니다") && !hasAnyText("홈으로")) {
+                if (hasAnyText("대화") && !hasAnyText("코드가 같습니다") && !hasAnyText("대화로 가기")) {
                     break
                 }
                 var clicked = false
@@ -117,7 +117,7 @@ class NotificationDeepLinkRealServerE2eTest {
                     Thread.sleep(300L)
                 }
             }
-            waitForText("홈", timeoutMs = 20_000L)
+            waitForText("대화", timeoutMs = 20_000L)
 
             dispatchDeepLink(activity, context, approvalUri)
             waitForTag("notif-deeplink-lock-overlay", timeoutMs = 15_000L)

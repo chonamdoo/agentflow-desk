@@ -4,6 +4,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.Lifecycle
@@ -164,6 +165,8 @@ class AppShellWiringTest {
 
     @Test
     fun switchingTheComputerLeavesARoomOfTheOldComputer() {
+        await { composeRule.onAllNodesWithText("아직 프로젝트가 없어요").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithContentDescription("빠른 메뉴 열기").performClick()
         await { composeRule.onAllNodesWithText("내 봇과 그룹").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onAllNodesWithText("내 봇과 그룹").onFirst().performClick()
         await { composeRule.onAllNodesWithText("첫 컴퓨터 방").fetchSemanticsNodes().isNotEmpty() }

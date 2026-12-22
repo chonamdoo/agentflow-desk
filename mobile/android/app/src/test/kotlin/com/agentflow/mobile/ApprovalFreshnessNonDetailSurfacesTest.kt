@@ -310,7 +310,7 @@ class ApprovalFreshnessNonDetailSurfacesTest {
                     when (screenMode) {
                         0 -> AgentFlowTabBar(
                             tabs = buildTopLevelTabSpecs(homeState.visiblePendingConfirmCount()),
-                            selectedIndex = TopLevelTab.HOME.ordinal,
+                            selectedIndex = TopLevelTab.CHAT.ordinal,
                             onSelect = {},
                         )
                         1 -> BriefingScreen(

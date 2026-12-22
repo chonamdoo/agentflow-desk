@@ -158,13 +158,13 @@ class McpReadOnlyRealServerE2eTest {
         done.performTouchInput { click() }
 
         waitForText("연결됨")
-        val home = scrollToButton("홈으로")
-        capture("03-pairing-done-home-visible", "홈으로")
+        val home = scrollToButton("대화로 가기")
+        capture("03-pairing-done-home-visible", "대화로 가기")
         home.performTouchInput { click() }
     }
 
     private fun openBotThread() {
-        waitForText("홈").assertIsSelected()
+        waitForText("대화").assertIsSelected()
         composeRule.openBotsFromDrawer()
         val bot = waitForText("MCP Verify Bot").performScrollTo().assertIsDisplayed().assertHasClickAction()
         composeRule.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertCountEquals(0)

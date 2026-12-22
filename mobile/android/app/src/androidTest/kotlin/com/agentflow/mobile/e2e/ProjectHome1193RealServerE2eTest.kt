@@ -78,6 +78,7 @@ class ProjectHome1193RealServerE2eTest {
             launchedActivity = launchMainActivity(launchIntent)
             completeInitialPairing()
 
+            composeRule.openNewChat(requireNotNull(args.getString("afdesk_project_name")) { "Missing instrumentation argument 'afdesk_project_name'" })
             waitForTag("home-starter-list", timeoutMs = 20_000L)
             checkHome(launchedActivity)
         } finally {
@@ -132,11 +133,11 @@ class ProjectHome1193RealServerE2eTest {
         val tablet = minOf(config.smallestScreenWidthDp, config.screenWidthDp).dp >= AgentFlowDockMetrics.tabletMinWidth
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
         composeRule.onAllNodes(tab).assertCountEquals(if (tablet) 4 else 3)
-        for (label in listOf("확인", "프로젝트", "홈")) {
+        for (label in listOf("확인", "프로젝트", "대화")) {
             val target = composeRule.onNode(tab and hasText(label))
             target.assertIsDisplayed().performClick()
             target.assertIsSelected()
-            if (label != "홈") {
+            if (label != "대화") {
                 if (tablet) {
                     val bots = composeRule.onNode(tab and hasText("봇"))
                     bots.assertIsDisplayed().performClick()
@@ -167,44 +168,30 @@ class ProjectHome1193RealServerE2eTest {
         composeRule.onNodeWithText("연결 · 채널").assertExists()
         composeRule.onNodeWithContentDescription("메뉴 닫기").assertIsDisplayed().performClick()
         waitForTag("home-idle-scroll", timeoutMs = 10_000L)
-        composeRule.onNode(tab and hasText("홈")).assertIsSelected()
+        composeRule.onNode(tab and hasText("대화")).assertIsSelected()
     }
 
     @Test
-    fun homeNeutralStartersDraftConflictAndUndoKeepZeroSendsAgainstRealServer() {
+    fun newChatStartersDraftConflictAndUndoKeepZeroSendsAgainstRealServer() {
         withPairedHome { activity ->
-            val start = composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().getUnclippedBoundsInRoot()
-            val text = composeRule.onNodeWithText("글 다듬기", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            val start = composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().getUnclippedBoundsInRoot()
+            val text = composeRule.onNodeWithText("첫 문장 써 보기", useUnmergedTree = true).getUnclippedBoundsInRoot()
             val stacked = AgentFlowStartMetrics.stacked(activity.resources.configuration.screenWidthDp)
-            val heading = composeRule.onNodeWithTag("home-welcome-header", useUnmergedTree = true).getUnclippedBoundsInRoot()
-            val title = composeRule.onNodeWithText("무엇을 도와드릴까요?").getUnclippedBoundsInRoot()
-            val titleTop = AgentFlowStartMetrics.logo + AgentFlowStartMetrics.logoGap
-            assertEquals(titleTop.value, (title.top - heading.top).value, 0.5f)
-            val titleSize = AgentFlowStartMetrics.heading(activity.resources.configuration.screenWidthDp)
-            with(composeRule.density) {
-                val referenceHeight = (titleSize * AgentFlowStartMetrics.headingLineRatio).toPx()
-                val measuredHeight = (title.bottom - title.top).toPx()
-                assertEquals(referenceHeight, measuredHeight, 0.5f)
-            }
-            val directory = composeRule.onNodeWithText("내 봇과 그룹").getUnclippedBoundsInRoot()
-            assertTrue(directory.top >= title.bottom + AgentFlowStartMetrics.directoryGap - 0.5.dp)
-            assertTrue(directory.right - directory.left >= AgentFlowStartMetrics.directoryMinWidth - 0.5.dp)
-            assertTrue(start.top >= heading.bottom + AgentFlowStartMetrics.groupGap - 0.5.dp)
             val labelOffset = (text.top - start.top).value
             assertTrue(if (stacked) labelOffset >= 60f else labelOffset < 58f)
             assertTrue(start.bottom - start.top >= AgentFlowStartMetrics.cardMinHeight(stacked) - 0.5.dp)
             composerShowsTheThemeRingOnlyOnFocusAndKeepsKoreanInput(activity)
             resetComposer(activity)
             composeRule.onNodeWithTag("home-starter-group").assertIsDisplayed()
-            composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithTag("home-starter-row-organize-todos").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithTag("home-starter-row-continue-project").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("home-starter-row-neutral-prioritize").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("home-starter-row-neutral-ideas").performScrollTo().assertIsDisplayed()
             assertZeroSends()
 
-            val polishPrompt = "아래 메모를 읽는 사람이 이해하기 쉽게 자연스럽게 다듬어 주세요."
-            val todoPrompt = "해야 할 일을 우선순위와 순서대로 정리해 주세요."
+            val polishPrompt = "어떤 내용부터 시작하면 좋을지 질문해 주세요."
+            val todoPrompt = "우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요."
 
-            composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().performClick()
+            composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().performClick()
             composeRule.waitForIdle()
             assertEquals(polishPrompt, composerText())
             assertEquals(TextRange(polishPrompt.length), composerSelection())
@@ -229,7 +216,7 @@ class ProjectHome1193RealServerE2eTest {
             composeRule.waitForIdle()
             assertEquals(existingDraft, composerText())
 
-            composeRule.onNodeWithTag("home-starter-row-organize-todos").performScrollTo().performClick()
+            composeRule.onNodeWithTag("home-starter-row-neutral-prioritize").performScrollTo().performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("starter-conflict-dialog").assertIsDisplayed()
             composeRule.onNodeWithText("이어 붙이기").assertIsDisplayed()
@@ -242,7 +229,7 @@ class ProjectHome1193RealServerE2eTest {
             assertEquals(existingDraft, composerText())
             assertZeroSends()
 
-            composeRule.onNodeWithTag("home-starter-row-organize-todos").performScrollTo().performClick()
+            composeRule.onNodeWithTag("home-starter-row-neutral-prioritize").performScrollTo().performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("starter-conflict-append").performScrollTo().performClick()
             composeRule.waitForIdle()
@@ -258,7 +245,7 @@ class ProjectHome1193RealServerE2eTest {
             composeRule.onAllNodesWithTag("home-starter-undo-banner").assertCountEquals(0)
             assertZeroSends()
 
-            composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().performClick()
+            composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("starter-conflict-overwrite").performScrollTo().performClick()
             composeRule.waitForIdle()
@@ -445,7 +432,7 @@ class ProjectHome1193RealServerE2eTest {
         }
 
         waitForText("연결됨", timeoutMs = 25_000L)
-        val finishButton = waitForAnyScrollableText(listOf("홈으로", "닫기"), timeoutMs = 15_000L)
+        val finishButton = waitForAnyScrollableText(listOf("대화로 가기", "닫기"), timeoutMs = 15_000L)
         scrollToAndClick(finishButton)
     }
 

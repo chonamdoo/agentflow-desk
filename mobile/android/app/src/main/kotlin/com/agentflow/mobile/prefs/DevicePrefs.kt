@@ -28,6 +28,8 @@ data class DevicePrefsState(
     }
 }
 
+data class LastChat(val projectId: String, val sessionId: String? = null)
+
 /** Device-local preferences only: nothing here decides an outcome on the server. */
 @Singleton
 class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
@@ -68,6 +70,14 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
 
     fun setPinnedSessions(hostId: String, ids: Set<String>) {
         prefs.edit().putStringSet("pinned_sessions:$hostId", ids).apply()
+    }
+
+    fun lastChat(hostId: String): LastChat? =
+        prefs.getString("last_chat_project:$hostId", null)?.let { LastChat(it, prefs.getString("last_chat_session:$hostId", null)) }
+
+    fun setLastChat(hostId: String, chat: LastChat) {
+        prefs.edit().putString("last_chat_project:$hostId", chat.projectId)
+            .putString("last_chat_session:$hostId", chat.sessionId).apply()
     }
 
     fun notifiedApprovalIds(): Set<String> = prefs.getStringSet("notified_approvals", emptySet()).orEmpty().toSet()

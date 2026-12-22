@@ -427,7 +427,15 @@ internal fun TranscriptSearchScreen(
     var picking by rememberSaveable { mutableStateOf(false) }
     if (picking) {
         BackHandler { picking = false }
-        ProjectTargetList(projects, projectId, { projectId = it; picking = false }, { picking = false }, modifier.fillMaxSize())
+        ProjectTargetList(
+            projects = projects,
+            selectedId = projectId,
+            onSelect = { projectId = it; picking = false },
+            onDismiss = { picking = false },
+            modifier = modifier.fillMaxSize(),
+            title = "검색할 프로젝트",
+            allProjectsLabel = "모든 프로젝트",
+        )
         return
     }
     val term = query.trim()

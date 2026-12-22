@@ -69,35 +69,30 @@ class ShellAndApprovalsRealServerE2eTest {
 
             assertTrue(
                 "All 3 bottom tabs must appear after pairing",
-                waitForNode("홈", 20_000L) &&
+                waitForNode("대화", 20_000L) &&
                     waitForNode("확인", 20_000L) &&
                     waitForNode("프로젝트", 20_000L),
             )
+            composeRule.onNode(hasText("대화").and(isSelectable())).assertIsSelected()
+            assertTrue(
+                "The app must open the last conversation of the last project",
+                waitForCondition(20_000L) {
+                    hasAnyNodeWithText("agentflow-desk") && hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") &&
+                        hasTag("home-project-target-picker") && hasTag("home-drawer-button")
+                },
+            )
+            composeRule.openNewChat("agentflow-desk")
             assertHomeReady(
                 stage = "dark-home",
                 ctrlUrl = ctrlUrl,
-                message = "Home screen must show live connected status, canonical title, auth-expired lock/reason, 3 starter rows, and integrated composer controls",
+                message = "A new conversation must show live connected status, the project greeting, the auth-expired reason, starter rows, and the read-only permission",
                 checks = homeBaseChecks() + listOf(
-                    "hasRecentTitle" to { hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") },
                     "hasStatusPill" to { hasTag("home-status-pill") },
                     "hasTargetPicker" to { hasTag("home-project-target-picker") },
-                    "noDefaultPolicyBadge" to { !hasTag("home-composer-permission-mode") },
+                    "hasReadOnlyPermission" to {
+                        composeRule.onAllNodesWithContentDescription("읽기 전용").fetchSemanticsNodes().isNotEmpty()
+                    },
                 ),
-            )
-            composeRule.onNode(hasText("홈").and(isSelectable())).assertIsSelected()
-            composeRule.onNodeWithText("서버 정책").assertDoesNotExist()
-
-            composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
-            composeRule.waitForIdle()
-            assertTrue("Project target sheet must show real project agentflow-desk", waitForNode("agentflow-desk", 10_000L))
-            composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
-            composeRule.waitForIdle()
-            assertTrue(
-                "Selecting read-only agentflow-desk must show 읽기 전용 and a project picker without a duplicate clear button",
-                waitForCondition(10_000L) {
-                    composeRule.onAllNodesWithContentDescription("읽기 전용").fetchSemanticsNodes().isNotEmpty() &&
-                        hasTag("home-project-target-picker") && !hasTag("home-project-target-clear")
-                },
             )
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
@@ -113,30 +108,24 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             composeRule.onNodeWithTag("home-project-target-picker").performClick()
-            assertTrue("The picker must offer Home", waitForNode("홈 전체", 10_000L))
-            composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
+            assertTrue("The title must open the project switcher", waitForNode("프로젝트 바꾸기", 10_000L))
+            composeRule.onNode(hasText("agentflow-desk") and hasText("현재 프로젝트")).assertIsDisplayed()
+            Espresso.pressBack()
             composeRule.waitForIdle()
-            assertTrue("Clearing the target must restore project selection without a policy badge", waitForCondition(10_000L) {
-                composeRule.onAllNodesWithContentDescription("프로젝트 선택").fetchSemanticsNodes().isNotEmpty() &&
-                    !hasTag("home-composer-permission-mode") && !hasAnyNodeWithText("서버 정책")
-            })
 
             val composer = composeRule.onNodeWithTag("composer-input")
             postControl(ctrlUrl, "/__test_ctrl/mark_before_starter")
-            composeRule.onNodeWithText("글 다듬기").performScrollTo().performClick()
-            val polish = "아래 메모를 읽는 사람이 이해하기 쉽게 자연스럽게 다듬어 주세요."
+            composeRule.onNodeWithText("첫 문장 써 보기").performScrollTo().performClick()
+            val polish = "어떤 내용부터 시작하면 좋을지 질문해 주세요."
             composer.assertTextEquals(polish).assertIsFocused()
             Espresso.closeSoftKeyboard()
-            composeRule.onNodeWithText("할 일 정리하기").performScrollTo().performClick()
+            composeRule.onNodeWithText("순서 정하기").performScrollTo().performClick()
             composeRule.onNodeWithTag("starter-conflict-cancel").performScrollTo().performClick()
-            composer.assertTextEquals(polish)
-            composeRule.onNodeWithText("프로젝트 이어가기").performScrollTo().performClick()
-            composeRule.onNodeWithText("닫기").performClick()
             composer.assertTextEquals(polish)
             composer.performTextClearance()
             Espresso.closeSoftKeyboard()
-            composeRule.onNodeWithText("할 일 정리하기").performScrollTo().performClick()
-            composer.assertTextEquals("해야 할 일을 우선순위와 순서대로 정리해 주세요.").assertIsFocused()
+            composeRule.onNodeWithText("순서 정하기").performScrollTo().performClick()
+            composer.assertTextEquals("우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요.").assertIsFocused()
             postControl(ctrlUrl, "/__test_ctrl/verify_zero_autosend")
             composer.performTextClearance()
             Espresso.closeSoftKeyboard()
@@ -147,12 +136,10 @@ class ShellAndApprovalsRealServerE2eTest {
                 "Tapping prior auth-expired session must open ProjectSessionScreen showing genuine auth error",
                 waitForCondition(15_000L) {
                     hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") &&
-                        !hasAnyNodeWithText("무엇을 도와드릴까요?")
+                        !hasTag("home-idle-scroll")
                 },
             )
-            Espresso.pressBack()
-            composeRule.waitForIdle()
-            assertTrue("Must return to Home after prior session re-entry", waitForNode("홈", 15_000L))
+            composeRule.onNode(hasText("대화").and(isSelectable())).assertIsDisplayed().assertIsSelected()
 
             clickTab("확인")
             assertTrue(
@@ -213,7 +200,7 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             postControl(ctrlUrl, "/__test_ctrl/cut")
-            clickTab("홈")
+            clickTab("대화")
             clickTab("확인")
             assertTrue(
                 "Network outage must show localized error with retry and NEVER collapse to empty",
@@ -239,7 +226,7 @@ class ShellAndApprovalsRealServerE2eTest {
             )
 
             postControl(ctrlUrl, "/__test_ctrl/create_approvals")
-            clickTab("홈")
+            clickTab("대화")
             clickTab("확인")
             assertTrue(
                 "Real pending approvals must appear with count 2",
@@ -299,7 +286,7 @@ class ShellAndApprovalsRealServerE2eTest {
                 },
             )
             assertTrue("Feedback must still be showing immediately before switching tabs", hasSubstringNode("접수했습니다"))
-            clickTab("홈")
+            clickTab("대화")
             assertTrue("Tab switch must beat the 4s natural dismissal", composeRule.mainClock.currentTime - rejectShownAt < 4_000L)
             composeRule.onAllNodesWithText("접수했습니다", substring = true).assertCountEquals(0)
             clickTab("확인")
@@ -335,7 +322,7 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.waitForIdle()
 
             postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
-            assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("홈", 20_000L))
+            assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("대화", 20_000L))
             Thread.sleep(600L)
             composeRule.waitForIdle()
             clickTab("확인")
@@ -420,7 +407,8 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
-            clickTab("홈")
+            clickTab("대화")
+            composeRule.openNewChat("agentflow-desk")
             assertHomeReady(
                 stage = "light-home",
                 ctrlUrl = ctrlUrl,
@@ -429,11 +417,6 @@ class ShellAndApprovalsRealServerE2eTest {
                     "noFeedbackToast" to { !hasSubstringNode("접수했습니다") },
                 ),
             )
-            composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
-            composeRule.waitForIdle()
-            assertTrue("Light project target sheet must show agentflow-desk", waitForNode("agentflow-desk", 10_000L))
-            composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
-            composeRule.waitForIdle()
             assertTrue("Light Home composer must announce read-only access", waitForCondition(10_000L) {
                 composeRule.onAllNodesWithContentDescription("읽기 전용").fetchSemanticsNodes().isNotEmpty()
             })
@@ -464,11 +447,11 @@ class ShellAndApprovalsRealServerE2eTest {
         "connected" to { hasAnyNodeWithText("연결됨") },
         "noReconnectNeeded" to { !hasAnyNodeWithText("재연결 필요") },
         "noRepairNeeded" to { !hasAnyNodeWithText("기기 다시 연결") },
-        "hasCanonicalTitle" to { hasAnyNodeWithText("무엇을 도와드릴까요?") },
+        "hasProjectGreeting" to { hasAnyNodeWithText("안녕하세요! agentflow-desk 프로젝트의") },
         "hasAuthExpiredReason" to { hasAnyNodeWithText("로그인 만료로 중단 · 이전 대화 열기") },
-        "hasStarterPolish" to { hasAnyNodeWithText("글 다듬기") },
-        "hasStarterTodo" to { hasAnyNodeWithText("할 일 정리하기") },
-        "hasStarterProject" to { hasAnyNodeWithText("프로젝트 이어가기") },
+        "hasStarterFirstLine" to { hasAnyNodeWithText("첫 문장 써 보기") },
+        "hasStarterPrioritize" to { hasAnyNodeWithText("순서 정하기") },
+        "hasStarterIdeas" to { hasAnyNodeWithText("아이디어 모으기") },
     )
 
     private fun assertHomeReady(
@@ -530,8 +513,8 @@ class ShellAndApprovalsRealServerE2eTest {
         }
 
         waitForText("연결됨", timeoutMs = 15_000L)
-        waitForScrollableText("홈으로", timeoutMs = 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로 가기", timeoutMs = 15_000L)
+        scrollToAndClick("대화로 가기")
     }
 
     private fun postControl(baseUrl: String, path: String) {

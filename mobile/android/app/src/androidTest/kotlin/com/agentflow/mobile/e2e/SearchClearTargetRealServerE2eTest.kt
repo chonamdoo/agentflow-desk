@@ -57,14 +57,13 @@ class SearchClearTargetRealServerE2eTest {
             logSafeScreen("after_pairing_home")
 
             waitForTag("home-project-target-picker", timeoutMs = 20_000L)
-            composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
-            composeRule.onNodeWithContentDescription("프로젝트 선택")
+            composeRule.onNodeWithTag("home-project-target-picker")
                 .assertIsDisplayed()
                 .assertHasClickAction()
                 .assertWidthIsAtLeast(48.dp)
                 .assertHeightIsAtLeast(48.dp)
                 .performClick()
-            composeRule.onNodeWithText("홈 전체").assertIsDisplayed()
+            composeRule.onNodeWithText("프로젝트 바꾸기").assertIsDisplayed()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("project-target-query").assertIsDisplayed().performTextInput("atlas")
             composeRule.waitForIdle()
@@ -238,8 +237,8 @@ class SearchClearTargetRealServerE2eTest {
 
         waitForText("연결됨", timeoutMs = 15_000L)
         logSafeScreen("step5_connected")
-        waitForScrollableText("홈으로", timeoutMs = 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로 가기", timeoutMs = 15_000L)
+        scrollToAndClick("대화로 가기")
         logSafeScreen("after_home_cta")
     }
 
