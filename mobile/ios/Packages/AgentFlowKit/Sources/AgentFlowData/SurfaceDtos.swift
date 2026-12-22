@@ -1103,6 +1103,7 @@ enum SurfaceMapper {
             createdAt: dto.createdAt?.date,
             rawKind: rawKind,
             isApproval: dto.kind == "approval",
+            needsYou: dto.status == "open" && dto.notify == "needs_you",
             sessionId: dto.sessionId.flatMap { $0.isEmpty ? nil : $0 },
             projectId: dto.projectId
         )
