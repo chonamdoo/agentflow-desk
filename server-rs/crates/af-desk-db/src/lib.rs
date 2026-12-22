@@ -131,12 +131,13 @@ pub use direct_api_binding::{
     DirectApiBindingAuthorization, DirectApiBindingSnapshot, DirectApiBindingStore,
 };
 pub use direct_api_ledger::{
-    DIRECT_API_BUDGET_EXCEEDED, DIRECT_API_BUDGET_UNAVAILABLE, DIRECT_API_CALL_CONFLICT,
-    DIRECT_API_INVALID_INPUT, DIRECT_API_PRICING_UNAVAILABLE, DIRECT_API_RELEASE_FORBIDDEN,
-    DIRECT_API_SETTLEMENT_CONFLICT, DirectApiBudgetSnapshot, DirectApiCallId, DirectApiCallLedger,
-    DirectApiCallRecord, DirectApiCallStatus, DirectApiReleaseReason, DirectApiReservation,
-    DirectApiReserveOutcome, DirectApiSendPermit, DirectApiSettleOutcome, DirectApiSettlement,
-    DirectApiTokenRates, DirectApiTokenUsage, MICRO_USD_PER_USD,
+    DIRECT_API_BINDING_CHANGED, DIRECT_API_BUDGET_EXCEEDED, DIRECT_API_BUDGET_UNAVAILABLE,
+    DIRECT_API_CALL_CONFLICT, DIRECT_API_INVALID_BUDGET, DIRECT_API_INVALID_INPUT,
+    DIRECT_API_PRICING_UNAVAILABLE, DIRECT_API_RELEASE_FORBIDDEN, DIRECT_API_SETTLEMENT_CONFLICT,
+    DirectApiBudgetSnapshot, DirectApiCallId, DirectApiCallLedger, DirectApiCallRecord,
+    DirectApiCallStatus, DirectApiReleaseReason, DirectApiReservation, DirectApiReserveOutcome,
+    DirectApiSendPermit, DirectApiSettleOutcome, DirectApiSettlement, DirectApiTokenRates,
+    DirectApiTokenUsage, MICRO_USD_PER_USD,
 };
 pub use doctor_probe::{
     DbProbeReport, DoctorMetadataSnapshot, DoctorObservedTableCounts, DoctorStorageStats,

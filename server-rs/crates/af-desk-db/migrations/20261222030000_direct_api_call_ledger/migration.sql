@@ -30,11 +30,11 @@ CREATE TABLE `direct_api_call_reservations` (
 	`updated_at` text NOT NULL CHECK(length(`updated_at`) > 0),
 	PRIMARY KEY(`bot_id`, `turn_id`, `call_index`),
 	CHECK((`status` = 'RELEASED') = (`release_reason` IS NOT NULL)),
-	CHECK((`status` = 'SETTLED') = (`input_tokens` IS NOT NULL)),
-	CHECK((`status` = 'SETTLED') = (`cache_read_tokens` IS NOT NULL)),
-	CHECK((`status` = 'SETTLED') = (`cache_write_tokens` IS NOT NULL)),
-	CHECK((`status` = 'SETTLED') = (`output_tokens` IS NOT NULL)),
-	CHECK((`status` = 'SETTLED') = (`reasoning_tokens` IS NOT NULL)),
+	CHECK((`status` = 'SETTLED' OR (`status` = 'UNKNOWN_OUTCOME' AND `actual_micro_usd` IS NOT NULL)) = (`input_tokens` IS NOT NULL)),
+	CHECK((`status` = 'SETTLED' OR (`status` = 'UNKNOWN_OUTCOME' AND `actual_micro_usd` IS NOT NULL)) = (`cache_read_tokens` IS NOT NULL)),
+	CHECK((`status` = 'SETTLED' OR (`status` = 'UNKNOWN_OUTCOME' AND `actual_micro_usd` IS NOT NULL)) = (`cache_write_tokens` IS NOT NULL)),
+	CHECK((`status` = 'SETTLED' OR (`status` = 'UNKNOWN_OUTCOME' AND `actual_micro_usd` IS NOT NULL)) = (`output_tokens` IS NOT NULL)),
+	CHECK((`status` = 'SETTLED' OR (`status` = 'UNKNOWN_OUTCOME' AND `actual_micro_usd` IS NOT NULL)) = (`reasoning_tokens` IS NOT NULL)),
 	CHECK(`status` IN ('SETTLED', 'UNKNOWN_OUTCOME') OR `actual_micro_usd` IS NULL),
 	CHECK(`status` <> 'SETTLED' OR (`actual_micro_usd` IS NOT NULL AND `actual_micro_usd` <= `reserved_micro_usd`))
 ) STRICT;--> statement-breakpoint

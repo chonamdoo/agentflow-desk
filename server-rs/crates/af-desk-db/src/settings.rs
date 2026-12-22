@@ -671,17 +671,17 @@ pub(crate) fn validate_provider_policy_patch(patch: &Value) -> Result<(), DbErro
                 ));
             }
             if is_direct_api {
-                let account = obj
+                if obj
                     .get("account")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-                    .ok_or_else(|| {
-                        invalid_account_failover(
-                            "Direct API providers.allowlist entry requires an explicit account",
-                        )
-                    })?;
-                let _ = account;
+                    .is_none()
+                {
+                    return Err(invalid_account_failover(
+                        "Direct API providers.allowlist entry requires an explicit account",
+                    ));
+                }
             } else if let Some(acc_val) = obj.get("account")
                 && !acc_val.is_null()
                 && acc_val.as_str().map(str::trim).is_none_or(str::is_empty)

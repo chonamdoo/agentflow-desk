@@ -598,8 +598,15 @@ pub(crate) fn record_turn_usage_on_conn(
     let cache_read_tokens = input.cache_read_tokens.max(0);
     let cache_write_tokens = input.cache_write_tokens.max(0);
     let reasoning_tokens = input.reasoning_tokens.max(0);
-    let total_tokens =
-        input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens;
+    let total_tokens = input_tokens
+        .checked_add(output_tokens)
+        .and_then(|v| v.checked_add(cache_read_tokens))
+        .and_then(|v| v.checked_add(cache_write_tokens))
+        .and_then(|v| v.checked_add(reasoning_tokens))
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_usage_record",
+            message: "token count sum overflowed i64".to_string(),
+        })?;
     let reported_cost_usd = normalize_reported_cost(input.reported_cost_usd, total_tokens);
     let ts = non_empty_trimmed(input.ts.as_deref()).unwrap_or_else(now_iso);
     let turn_kind =

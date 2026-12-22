@@ -392,7 +392,7 @@ pub(crate) fn bot_runtime_selection_on_conn(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectApiBindingAuthorization {
-    pub actor: String,
+    actor: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,7 +408,28 @@ pub struct DirectApiBindingSnapshot {
     pub key_generation: i64,
 }
 
+fn validate_owner_actor(raw: &str) -> Result<String, DbError> {
+    let actor = raw.trim();
+    let Some(suffix) = actor.strip_prefix("desktop_owner:") else {
+        return Err(DbError::Forbidden {
+            code: "owner_required",
+            message: "Direct API binding writes require a desktop owner actor".to_string(),
+        });
+    };
+    if suffix.trim().is_empty() {
+        return Err(DbError::Forbidden {
+            code: "owner_required",
+            message: "Direct API binding writes require a non-empty desktop owner actor"
+                .to_string(),
+        });
+    }
+    inspect_text_clean(actor)?;
+    Ok(actor.to_string())
+}
+
 pub trait DirectApiBindingStore {
+    fn owner_authorization(actor: &str) -> Result<DirectApiBindingAuthorization, DbError>;
+
     fn upsert_verified_direct_api_binding(
         &self,
         binding_id: &str,
@@ -423,19 +444,19 @@ pub trait DirectApiBindingStore {
 }
 
 impl DirectApiBindingStore for DeskDb {
+    fn owner_authorization(actor: &str) -> Result<DirectApiBindingAuthorization, DbError> {
+        Ok(DirectApiBindingAuthorization {
+            actor: validate_owner_actor(actor)?,
+        })
+    }
+
     fn upsert_verified_direct_api_binding(
         &self,
         binding_id: &str,
         body: &Value,
         authorization: &DirectApiBindingAuthorization,
     ) -> Result<Value, DbError> {
-        let actor = authorization.actor.trim();
-        if actor.is_empty() {
-            return Err(invalid(
-                "Direct API binding authorization actor is required",
-            ));
-        }
-        inspect_text_clean(actor)?;
+        let actor = validate_owner_actor(&authorization.actor)?;
         let request = parse_direct_binding_request(binding_id, body)?;
         let bid = binding_id.trim().to_string();
         let vault_ref = direct_api_vault_ref(&request.account_id);
@@ -467,7 +488,7 @@ impl DirectApiBindingStore for DeskDb {
                         adapter: None,
                         account_id: Some(&request.account_id),
                         account_key_present: true,
-                        write_mode_actor: Some(actor),
+                        write_mode_actor: Some(&actor),
                     },
                     now,
                 )
@@ -492,22 +513,35 @@ impl DirectApiBindingStore for DeskDb {
     ) -> Result<DirectApiBindingSnapshot, DbError> {
         let host_check_dir = self.data_dir();
         self.with_conn(|conn| {
-            let bot_row: Option<(String, Option<String>, i64, i64)> = conn
+            let bot_row: Option<(String, String, Option<String>, i64, i64)> = conn
                 .query_row(
-                    "SELECT bot_id, binding_id, binding_generation, policy_epoch \
+                    "SELECT bot_id, state, binding_id, binding_generation, policy_epoch \
                      FROM bots WHERE bot_id = ?1 OR slug = ?1 \
                      ORDER BY bot_id = ?1 DESC LIMIT 1",
                     [bot_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((canonical_bot_id, binding_id, binding_generation, policy_epoch)) = bot_row
+            let Some((canonical_bot_id, bot_state, binding_id, binding_generation, policy_epoch)) =
+                bot_row
             else {
                 return Err(DbError::NotFound {
                     code: "bot_not_found",
                     message: format!("Bot {bot_id} not found"),
                 });
             };
+            if bot_state == "archived" {
+                return Err(DbError::Conflict {
+                    code: "bot_archived",
+                    message: format!("Bot {canonical_bot_id} is archived"),
+                });
+            }
+            if bot_state == "estopped" {
+                return Err(DbError::Forbidden {
+                    code: "estop_active",
+                    message: format!("Bot {canonical_bot_id} is estopped"),
+                });
+            }
             let Some(binding_id) = binding_id.filter(|s| !s.trim().is_empty()) else {
                 return Err(DbError::Conflict {
                     code: "bot_binding_missing",

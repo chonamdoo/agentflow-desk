@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::direct_api_binding::direct_api_fixed_host;
 use crate::migrate::{DbError, DeskDb};
 use crate::write::with_write_tx;
-use crate::write_bots::inspect_text_clean;
+use crate::write_bots::{estop_epoch_on_conn, inspect_text_clean};
 use crate::write_usage::{RecordTurnUsageInput, UsageInitiatorKind, record_turn_usage_on_conn};
 
 pub const MICRO_USD_PER_USD: i128 = 1_000_000;
@@ -15,6 +15,8 @@ pub const DIRECT_API_CALL_CONFLICT: &str = "direct_api_call_conflict";
 pub const DIRECT_API_SETTLEMENT_CONFLICT: &str = "direct_api_settlement_conflict";
 pub const DIRECT_API_RELEASE_FORBIDDEN: &str = "direct_api_release_forbidden";
 pub const DIRECT_API_INVALID_INPUT: &str = "direct_api_invalid_input";
+pub const DIRECT_API_INVALID_BUDGET: &str = "invalid_direct_api_budget";
+pub const DIRECT_API_BINDING_CHANGED: &str = "binding_changed";
 
 const RESERVATION_SELECT_COLUMNS: &str = "\
     bot_id, turn_id, call_index, runtime, model, account_id, \
@@ -122,8 +124,8 @@ pub struct DirectApiReservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectApiSettlement {
-    pub actual_micro_usd: i64,
     pub usage: DirectApiTokenUsage,
+    pub rates: DirectApiTokenRates,
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
     pub initiator_kind: UsageInitiatorKind,
@@ -349,7 +351,15 @@ fn validate_call_id(id: &DirectApiCallId) -> Result<(String, String, i64), DbErr
     Ok((bot_id, turn_id, i64::from(id.call_index)))
 }
 
+fn invalid_budget(message: impl Into<String>) -> DbError {
+    DbError::InvalidInput {
+        code: DIRECT_API_INVALID_BUDGET,
+        message: message.into(),
+    }
+}
+
 fn validate_usage(usage: &DirectApiTokenUsage) -> Result<(), DbError> {
+    let mut total: i64 = 0;
     for (val, label) in [
         (usage.input_tokens, "input_tokens"),
         (usage.cache_read_tokens, "cache_read_tokens"),
@@ -360,6 +370,9 @@ fn validate_usage(usage: &DirectApiTokenUsage) -> Result<(), DbError> {
         if val < 0 {
             return Err(pricing_error(format!("{label} must be non-negative")));
         }
+        total = total
+            .checked_add(val)
+            .ok_or_else(|| pricing_error("direct API token count sum overflowed i64"))?;
     }
     Ok(())
 }
@@ -422,6 +435,20 @@ fn resolve_canonical_bot_id(conn: &Connection, bot_id_or_slug: &str) -> Result<S
         )
         .optional()?;
     Ok(found.unwrap_or_else(|| bot_id_or_slug.to_string()))
+}
+
+fn resolve_existing_bot_id(conn: &Connection, bot_id_or_slug: &str) -> Result<String, DbError> {
+    conn.query_row(
+        "SELECT bot_id FROM bots WHERE bot_id = ?1 OR slug = ?1 \
+         ORDER BY bot_id = ?1 DESC LIMIT 1",
+        [bot_id_or_slug],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "bot_not_found",
+        message: format!("Bot {bot_id_or_slug} not found"),
+    })
 }
 
 fn map_reservation_row(row: &Row<'_>) -> Result<DirectApiCallRecord, DbError> {
@@ -582,10 +609,7 @@ fn build_budget_snapshot(
     })
 }
 
-fn matches_immutable_reservation(
-    existing: &DirectApiCallRecord,
-    req: &DirectApiReservation,
-) -> bool {
+fn matches_turn_pin(existing: &DirectApiCallRecord, req: &DirectApiReservation) -> bool {
     existing.runtime == req.runtime
         && existing.model == req.model
         && existing.account_id == req.account_id
@@ -593,16 +617,26 @@ fn matches_immutable_reservation(
         && existing.key_generation == req.key_generation
         && existing.estop_epoch == req.estop_epoch
         && existing.rate_revision == req.rate_revision
-        && existing.reserved_micro_usd == req.reserved_micro_usd
 }
 
-fn matches_settlement(existing: &DirectApiCallRecord, settlement: &DirectApiSettlement) -> bool {
-    existing.actual_micro_usd == Some(settlement.actual_micro_usd)
-        && existing.input_tokens == Some(settlement.usage.input_tokens)
-        && existing.cache_read_tokens == Some(settlement.usage.cache_read_tokens)
-        && existing.cache_write_tokens == Some(settlement.usage.cache_write_tokens)
-        && existing.output_tokens == Some(settlement.usage.output_tokens)
-        && existing.reasoning_tokens == Some(settlement.usage.reasoning_tokens)
+fn matches_immutable_reservation(
+    existing: &DirectApiCallRecord,
+    req: &DirectApiReservation,
+) -> bool {
+    matches_turn_pin(existing, req) && existing.reserved_micro_usd == req.reserved_micro_usd
+}
+
+fn matches_settlement(
+    existing: &DirectApiCallRecord,
+    actual_micro_usd: i64,
+    usage: &DirectApiTokenUsage,
+) -> bool {
+    existing.actual_micro_usd == Some(actual_micro_usd)
+        && existing.input_tokens == Some(usage.input_tokens)
+        && existing.cache_read_tokens == Some(usage.cache_read_tokens)
+        && existing.cache_write_tokens == Some(usage.cache_write_tokens)
+        && existing.output_tokens == Some(usage.output_tokens)
+        && existing.reasoning_tokens == Some(usage.reasoning_tokens)
 }
 
 impl DirectApiCallLedger for DeskDb {
@@ -651,20 +685,41 @@ impl DirectApiCallLedger for DeskDb {
                         message: format!("Direct API budget is locked for bot {bot_id}"),
                     });
                 }
+                let current_estop_epoch = estop_epoch_on_conn(tx)?;
+                if req.estop_epoch != current_estop_epoch {
+                    return Err(DbError::Conflict {
+                        code: DIRECT_API_BINDING_CHANGED,
+                        message: format!(
+                            "Request estop_epoch {} does not match current epoch {}",
+                            req.estop_epoch, current_estop_epoch
+                        ),
+                    });
+                }
                 if req.id.call_index > 0 {
-                    let prev_status: Option<String> = tx
-                        .query_row(
-                            "SELECT status FROM direct_api_call_reservations \
-                             WHERE bot_id = ?1 AND turn_id = ?2 AND call_index = ?3 LIMIT 1",
-                            params![bot_id, req.id.turn_id, call_index_i64 - 1],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if prev_status.as_deref() != Some(DirectApiCallStatus::Settled.as_str()) {
+                    let prev = load_call_on_conn(tx, &bot_id, &req.id.turn_id, call_index_i64 - 1)?
+                        .ok_or_else(|| DbError::Conflict {
+                            code: DIRECT_API_CALL_CONFLICT,
+                            message: format!(
+                                "Previous call_index {} must be SETTLED before reserving {}",
+                                req.id.call_index - 1,
+                                req.id.call_index
+                            ),
+                        })?;
+                    if prev.status != DirectApiCallStatus::Settled {
                         return Err(DbError::Conflict {
                             code: DIRECT_API_CALL_CONFLICT,
                             message: format!(
                                 "Previous call_index {} must be SETTLED before reserving {}",
+                                req.id.call_index - 1,
+                                req.id.call_index
+                            ),
+                        });
+                    }
+                    if !matches_turn_pin(&prev, &req) {
+                        return Err(DbError::Conflict {
+                            code: DIRECT_API_BINDING_CHANGED,
+                            message: format!(
+                                "Turn-pinned attributes changed between call_index {} and {}",
                                 req.id.call_index - 1,
                                 req.id.call_index
                             ),
@@ -722,10 +777,8 @@ impl DirectApiCallLedger for DeskDb {
         settlement: &DirectApiSettlement,
     ) -> Result<DirectApiSettleOutcome, DbError> {
         let (raw_bot_id, turn_id, call_index_i64) = validate_call_id(id)?;
-        if settlement.actual_micro_usd < 0 {
-            return Err(pricing_error("actual_micro_usd must be non-negative"));
-        }
         validate_usage(&settlement.usage)?;
+        let actual_micro_usd = compute_charge_micro_usd(&settlement.usage, &settlement.rates)?;
         let now = now_rfc3339();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -738,8 +791,17 @@ impl DirectApiCallLedger for DeskDb {
                             id.call_index
                         ),
                     })?;
+                if settlement.rates.rate_revision != existing.rate_revision {
+                    return Err(DbError::Conflict {
+                        code: DIRECT_API_SETTLEMENT_CONFLICT,
+                        message: format!(
+                            "Settlement rate_revision {} does not match reserved {}",
+                            settlement.rates.rate_revision, existing.rate_revision
+                        ),
+                    });
+                }
                 if existing.status == DirectApiCallStatus::Settled {
-                    if matches_settlement(&existing, settlement) {
+                    if matches_settlement(&existing, actual_micro_usd, &settlement.usage) {
                         return Ok(DirectApiSettleOutcome::Settled(existing));
                     }
                     return Err(DbError::Conflict {
@@ -759,16 +821,23 @@ impl DirectApiCallLedger for DeskDb {
                         ),
                     });
                 }
-                if settlement.actual_micro_usd > existing.reserved_micro_usd {
+                if actual_micro_usd > existing.reserved_micro_usd {
                     let changed = tx.execute(
                         "UPDATE direct_api_call_reservations \
-                         SET status = 'UNKNOWN_OUTCOME', actual_micro_usd = ?4, updated_at = ?5 \
+                         SET status = 'UNKNOWN_OUTCOME', actual_micro_usd = ?4, \
+                             input_tokens = ?5, cache_read_tokens = ?6, cache_write_tokens = ?7, \
+                             output_tokens = ?8, reasoning_tokens = ?9, updated_at = ?10 \
                          WHERE bot_id = ?1 AND turn_id = ?2 AND call_index = ?3 AND status = 'RESERVED'",
                         params![
                             bot_id,
                             turn_id,
                             call_index_i64,
-                            settlement.actual_micro_usd,
+                            actual_micro_usd,
+                            settlement.usage.input_tokens,
+                            settlement.usage.cache_read_tokens,
+                            settlement.usage.cache_write_tokens,
+                            settlement.usage.output_tokens,
+                            settlement.usage.reasoning_tokens,
                             now,
                         ],
                     )?;
@@ -802,7 +871,7 @@ impl DirectApiCallLedger for DeskDb {
                         bot_id,
                         turn_id,
                         call_index_i64,
-                        settlement.actual_micro_usd,
+                        actual_micro_usd,
                         settlement.usage.input_tokens,
                         settlement.usage.cache_read_tokens,
                         settlement.usage.cache_write_tokens,
@@ -997,15 +1066,15 @@ impl DirectApiCallLedger for DeskDb {
     ) -> Result<DirectApiBudgetSnapshot, DbError> {
         let raw_bot_id = validate_non_empty_clean(bot_id, "bot_id")?;
         if cap_micro_usd < 0 {
-            return Err(pricing_error("cap_micro_usd must be non-negative"));
+            return Err(invalid_budget("cap_micro_usd must be non-negative"));
         }
         if expected_revision < 0 {
-            return Err(invalid_input("expected_revision must be non-negative"));
+            return Err(invalid_budget("expected_revision must be non-negative"));
         }
         let now = now_rfc3339();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let canonical_id = resolve_canonical_bot_id(tx, &raw_bot_id)?;
+                let canonical_id = resolve_existing_bot_id(tx, &raw_bot_id)?;
                 let existing = load_budget_on_conn(tx, &canonical_id)?;
                 let totals = load_budget_totals_on_conn(tx, &canonical_id)?;
                 let committed = totals.committed()?;
