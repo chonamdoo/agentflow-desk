@@ -2,7 +2,7 @@ use crate::automation_engine::{
     automation_to_list_item, normalize_trigger_for_contract, parse_markdown_automation_item,
     slugify, validate_trigger_spec,
 };
-use crate::schedule::{ParsedCron, resolve_timezone_offset};
+use crate::schedule::ParsedCron;
 use af_desk_db::models::AutomationRecord;
 use af_desk_db::{DbError, DeskDb, read_automations_enabled, read_settings_json};
 use chrono::SecondsFormat;
@@ -472,9 +472,8 @@ pub(crate) fn upcoming_for_automations(
                     .as_deref()
                     .and_then(|pid| project_tz.get(pid).and_then(|t| t.as_deref()))
             });
-            let offset = resolve_timezone_offset(tz_name, 0);
             let want = if has_skip { 2 } else { 1 };
-            let timestamps = parsed.expand_in_range(start_ms, end_ms, offset, want);
+            let timestamps = parsed.expand_in_range_tz(start_ms, end_ms, tz_name, want);
 
             for (idx, ts) in timestamps.into_iter().enumerate() {
                 let Some(at) = chrono::DateTime::from_timestamp_millis(ts)

@@ -159,7 +159,6 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
                 "enabled": true,
                 "trigger": { "type": "cron", "cron": "* * * * *" },
                 "action": { "type": "prompt", "prompt": "Summarize git status" },
-                "guards": { "maxConcurrent": 2 },
                 "target": { "projectId": pid }
             },
             {
@@ -1060,7 +1059,7 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
         .update_automation(
             &auto.id,
             &json!({
-                "guards": { "overlapPolicy": "run-anyway", "maxConcurrent": 2 }
+                "guards": { "overlapPolicy": "run-anyway" }
             }),
         )
         .expect("explicit overlap");
@@ -1585,6 +1584,72 @@ async fn g05_catch_up_after_restart_executes_single_latest_slot_and_dedups() {
         run_automation_scheduler_tick(&runtime, &gate, &mut restarted, t_after_quiet + 15_000)
             .await;
     assert!(replay.iter().all(|r| r.automation_id != auto.id));
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_manual_run_bypasses_quiet_hours_while_cron_skips() {
+    let (root, port, state, srv_task, pid) = start_test_server("quiet-manual-e2e").await;
+    let db = state.db.as_ref().expect("db");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let hour = now_ms.div_euclid(3_600_000).rem_euclid(24);
+    let start_h = (hour + 22).rem_euclid(24);
+    let end_h = (hour + 2).rem_euclid(24);
+    let auto = db
+        .create_automation(&json!({
+            "name": "Quiet Hours Manual Allowed",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "* * * * *", "timezone": "UTC" },
+            "action": { "type": "start_session", "prompt": "run" },
+            "guards": {
+                "overlapPolicy": "skip-if-running",
+                "maxConcurrent": 1,
+                "catchUpMissed": false,
+                "quietHours": {
+                    "start": format!("{start_h:02}:00"),
+                    "end": format!("{end_h:02}:00"),
+                    "timezone": "UTC"
+                }
+            },
+            "target": { "type": "project", "projectId": pid }
+        }))
+        .expect("create auto");
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let slot_base = now_ms.div_euclid(60_000) * 60_000;
+    let mut sched = AutomationSchedulerState::new(slot_base - 1_000);
+    let cron_runs =
+        run_automation_scheduler_tick(&runtime, &gate, &mut sched, slot_base + 1_000).await;
+    let cron_auto_runs: Vec<_> = cron_runs
+        .iter()
+        .filter(|r| r.automation_id == auto.id)
+        .collect();
+    assert_eq!(cron_auto_runs.len(), 1);
+    assert_eq!(cron_auto_runs[0].status, "skipped");
+    assert_eq!(
+        cron_auto_runs[0].skip_reason.as_deref(),
+        Some("quiet_hours")
+    );
+
+    let (st, manual) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{}/run", auto.id),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{manual}");
+    assert_eq!(manual["status"], "started");
+    assert_eq!(manual["run"]["status"], "running");
+    assert_eq!(manual["run"]["triggeredBy"], "manual");
 
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();

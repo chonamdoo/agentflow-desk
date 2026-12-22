@@ -319,37 +319,135 @@ fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
         .map(|d| d.day())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CronTimezone {
+    Iana(chrono_tz::Tz),
+    Local,
+    Fixed(FixedOffset),
+}
+
+impl CronTimezone {
+    fn resolve(tz_name: Option<&str>) -> Self {
+        let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(name) = trimmed {
+            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
+                return Self::Iana(tz);
+            }
+            return Self::Fixed(resolve_timezone_offset(Some(name), 0));
+        }
+        if let Ok(env_tz) = std::env::var("TZ")
+            && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
+        {
+            return Self::Iana(tz);
+        }
+        Self::Local
+    }
+
+    fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
+        match self {
+            Self::Iana(tz) => {
+                let local = dt_utc.with_timezone(&tz);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Local => {
+                let local = dt_utc.with_timezone(&chrono::Local);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Fixed(offset) => {
+                let local = dt_utc.with_timezone(&offset);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+        }
+    }
+}
+
 impl ParsedCron {
+    pub(crate) fn expand_in_range_tz(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        tz_name: Option<&str>,
+        limit: usize,
+    ) -> Vec<i64> {
+        if end_ms < start_ms || limit == 0 {
+            return Vec::new();
+        }
+        let mut cur_ms = start_ms.div_euclid(60_000) * 60_000;
+        if cur_ms < start_ms {
+            cur_ms += 60_000;
+        }
+        let end_min = end_ms.div_euclid(60_000) * 60_000;
+        if cur_ms > end_min {
+            return Vec::new();
+        }
+        let tz = CronTimezone::resolve(tz_name);
+        let mut out = Vec::new();
+        let mut steps = 0usize;
+        let max_steps = 527_040_usize;
+        while cur_ms <= end_min && out.len() < limit && steps < max_steps {
+            steps += 1;
+            let Some(dt_utc) = DateTime::from_timestamp_millis(cur_ms) else {
+                cur_ms += 60_000;
+                continue;
+            };
+            let (month, dom, dow, hour, minute) = tz.components(dt_utc);
+            if self.months[month]
+                && self.matches_day(dom, dow)
+                && self.hours[hour]
+                && self.minutes[minute]
+            {
+                out.push(cur_ms);
+                cur_ms += 60_000;
+            } else if !self.minutes[minute] && minute < 59 {
+                if let Some(next_m) = ((minute + 1)..60).find(|&m| self.minutes[m]) {
+                    let delta = (next_m - minute) as i64;
+                    cur_ms += delta * 60_000;
+                } else {
+                    cur_ms += ((60 - minute) as i64) * 60_000;
+                }
+            } else {
+                cur_ms += 60_000;
+            }
+        }
+        out
+    }
+
     pub(crate) fn latest_due_in_range_tz(
         &self,
         start_ms_exclusive: i64,
         end_ms_inclusive: i64,
         tz_name: Option<&str>,
-    ) -> (Option<i64>, bool) {
+    ) -> (Option<i64>, usize) {
         if end_ms_inclusive <= start_ms_exclusive {
-            return (None, false);
+            return (None, 0);
         }
         let end_min = end_ms_inclusive.div_euclid(60_000) * 60_000;
         let start_min = start_ms_exclusive.div_euclid(60_000) * 60_000 + 60_000;
         if end_min < start_min {
-            return (None, false);
+            return (None, 0);
         }
-        let iana_tz = tz_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<chrono_tz::Tz>().ok())
-            .or_else(|| {
-                tz_name.is_none().then(|| {
-                    std::env::var("TZ")
-                        .ok()
-                        .and_then(|env_tz| env_tz.trim().parse::<chrono_tz::Tz>().ok())
-                })?
-            });
-        let use_local = tz_name.is_none() && iana_tz.is_none();
-        let fixed_offset = resolve_timezone_offset(tz_name, 0);
+        let tz = CronTimezone::resolve(tz_name);
 
         let mut latest: Option<i64> = None;
-        let mut has_earlier = false;
+        let mut count = 0usize;
         let mut cur_ms = end_min;
         let mut steps = 0usize;
         let max_steps = 527_040_usize;
@@ -359,38 +457,7 @@ impl ParsedCron {
                 cur_ms -= 60_000;
                 continue;
             };
-            let (month, dom, dow, hour, minute) = match iana_tz {
-                Some(tz) => {
-                    let local = dt_utc.with_timezone(&tz);
-                    (
-                        local.month() as usize,
-                        local.day(),
-                        local.weekday().num_days_from_sunday(),
-                        local.hour() as usize,
-                        local.minute() as usize,
-                    )
-                }
-                None if use_local => {
-                    let local = dt_utc.with_timezone(&chrono::Local);
-                    (
-                        local.month() as usize,
-                        local.day(),
-                        local.weekday().num_days_from_sunday(),
-                        local.hour() as usize,
-                        local.minute() as usize,
-                    )
-                }
-                None => {
-                    let local = dt_utc.with_timezone(&fixed_offset);
-                    (
-                        local.month() as usize,
-                        local.day(),
-                        local.weekday().num_days_from_sunday(),
-                        local.hour() as usize,
-                        local.minute() as usize,
-                    )
-                }
-            };
+            let (month, dom, dow, hour, minute) = tz.components(dt_utc);
             if self.months[month]
                 && self.matches_day(dom, dow)
                 && self.hours[hour]
@@ -398,10 +465,8 @@ impl ParsedCron {
             {
                 if latest.is_none() {
                     latest = Some(cur_ms);
-                } else {
-                    has_earlier = true;
-                    break;
                 }
+                count += 1;
             } else if !self.minutes[minute] && minute > 0 {
                 if let Some(prev_m) = (0..minute).rev().find(|&m| self.minutes[m]) {
                     let delta = (minute - prev_m) as i64;
@@ -413,7 +478,7 @@ impl ParsedCron {
             }
             cur_ms -= 60_000;
         }
-        (latest, has_earlier)
+        (latest, count)
     }
 }
 
@@ -6350,5 +6415,63 @@ mod tests {
 
         drop(db2);
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn cron_preview_and_scheduler_share_iana_dst_timezone() {
+        let parsed = ParsedCron::parse("0 9 * * *").expect("parse cron");
+        let summer_start = DateTime::parse_from_rfc3339("2026-07-15T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let summer_end = DateTime::parse_from_rfc3339("2026-07-16T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let expected_summer_edt = DateTime::parse_from_rfc3339("2026-07-15T13:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let preview_summer =
+            parsed.expand_in_range_tz(summer_start, summer_end, Some("America/New_York"), 1);
+        let (sched_summer, summer_count) =
+            parsed.latest_due_in_range_tz(summer_start, summer_end, Some("America/New_York"));
+        assert_eq!(preview_summer, vec![expected_summer_edt]);
+        assert_eq!(sched_summer, Some(expected_summer_edt));
+        assert_eq!(summer_count, 1);
+
+        let winter_start = DateTime::parse_from_rfc3339("2026-01-15T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let winter_end = DateTime::parse_from_rfc3339("2026-01-16T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let expected_winter_est = DateTime::parse_from_rfc3339("2026-01-15T14:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let preview_winter =
+            parsed.expand_in_range_tz(winter_start, winter_end, Some("America/New_York"), 1);
+        let (sched_winter, winter_count) =
+            parsed.latest_due_in_range_tz(winter_start, winter_end, Some("America/New_York"));
+        assert_eq!(preview_winter, vec![expected_winter_est]);
+        assert_eq!(sched_winter, Some(expected_winter_est));
+        assert_eq!(winter_count, 1);
+
+        let hourly = ParsedCron::parse("0 * * * *").expect("parse hourly");
+        let (latest_hourly, hourly_count) = hourly.latest_due_in_range_tz(
+            DateTime::parse_from_rfc3339("2026-06-10T00:00:00Z")
+                .unwrap()
+                .timestamp_millis(),
+            DateTime::parse_from_rfc3339("2026-06-10T05:30:00Z")
+                .unwrap()
+                .timestamp_millis(),
+            Some("UTC"),
+        );
+        assert_eq!(
+            latest_hourly,
+            Some(
+                DateTime::parse_from_rfc3339("2026-06-10T05:00:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(hourly_count, 5);
     }
 }

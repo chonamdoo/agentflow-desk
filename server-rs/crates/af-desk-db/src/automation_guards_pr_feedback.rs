@@ -329,31 +329,33 @@ fn has_duplicate_slot(
     Ok(count > 0)
 }
 
-fn count_active_concurrent_slots(
-    tx: &Connection,
+pub fn count_active_concurrent_slots_on_conn(
+    conn: &Connection,
     automation_id: &str,
+    project_id: Option<&str>,
     exclude_run_id: Option<&str>,
 ) -> Result<i64, DbError> {
-    let count: i64 = tx.query_row(
+    let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM automation_runs
          WHERE automation_id = ?1
            AND status IN ('queued', 'running')
            AND admission_state = 'reserved'
-           AND (?2 IS NULL OR id != ?2)",
-        params![automation_id, exclude_run_id],
+           AND (?2 IS NULL OR project_id IS NULL OR project_id = ?2)
+           AND (?3 IS NULL OR id != ?3)",
+        params![automation_id, project_id, exclude_run_id],
         |row| row.get(0),
     )?;
     Ok(count)
 }
 
-fn count_active_overlapping_slots(
-    tx: &Connection,
+pub fn count_active_overlapping_slots_on_conn(
+    conn: &Connection,
     automation_id: &str,
     work_key: &str,
     project_id: Option<&str>,
     exclude_run_id: Option<&str>,
 ) -> Result<i64, DbError> {
-    let count: i64 = tx.query_row(
+    let count: i64 = conn.query_row(
         "SELECT COUNT(*)
          FROM automation_runs r
          LEFT JOIN automations a ON a.id = r.automation_id
@@ -372,14 +374,14 @@ fn count_active_overlapping_slots(
     Ok(count)
 }
 
-fn count_utc_day_runs(
-    tx: &Connection,
+pub fn count_utc_day_runs_on_conn(
+    conn: &Connection,
     automation_id: &str,
     now_ms: i64,
     exclude_run_id: Option<&str>,
 ) -> Result<i64, DbError> {
     let (day_start_ms, next_day_start_ms) = utc_calendar_day_bounds_ms(now_ms);
-    let mut stmt = tx.prepare(
+    let mut stmt = conn.prepare(
         "SELECT status, admission_state, slot_started_at_ms, started_at, session_id
          FROM automation_runs
          WHERE automation_id = ?1
@@ -733,9 +735,14 @@ impl AutomationGuardAdmissionStore for DeskDb {
                     );
                 }
 
-                let active_concurrent =
-                    count_active_concurrent_slots(tx, automation_id, promote_run_id)?;
-                let used_today = count_utc_day_runs(tx, automation_id, req.now_ms, promote_run_id)?;
+                let active_concurrent = count_active_concurrent_slots_on_conn(
+                    tx,
+                    automation_id,
+                    project_id,
+                    promote_run_id,
+                )?;
+                let used_today =
+                    count_utc_day_runs_on_conn(tx, automation_id, req.now_ms, promote_run_id)?;
 
                 if req.mode == AutomationAdmissionMode::EnqueueWait {
                     let run_id = new_uuid();
@@ -823,7 +830,7 @@ impl AutomationGuardAdmissionStore for DeskDb {
                 }
 
                 if req.overlap_policy_skip && !req.force {
-                    let overlap_count = count_active_overlapping_slots(
+                    let overlap_count = count_active_overlapping_slots_on_conn(
                         tx,
                         automation_id,
                         base_work_key,
@@ -2938,5 +2945,67 @@ mod automation_guards_pr_feedback_tests {
         drop(reopened_db);
         let _ = fs::remove_dir_all(&boot_dir);
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn max_concurrent_counts_per_effective_project() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        seed_automation(&db, "a-multi", true, Some("wk:multi"));
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 22, 12, 0, 0)
+            .single()
+            .expect("utc")
+            .timestamp_millis();
+
+        let mut p1_req = base_admission_req("a-multi", now_ms);
+        p1_req.project_id = Some("p1");
+        p1_req.max_concurrent = 1;
+        p1_req.overlap_policy_skip = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&p1_req).expect("admit p1"),
+            AutomationAdmissionOutcome::Admitted { .. }
+        ));
+
+        let mut p1_second = base_admission_req("a-multi", now_ms + 1_000);
+        p1_second.project_id = Some("p1");
+        p1_second.max_concurrent = 1;
+        p1_second.overlap_policy_skip = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&p1_second)
+                .expect("deny p1 second"),
+            AutomationAdmissionOutcome::Denied(AutomationAdmissionAudit {
+                reason: AutomationGuardDenyReason::MaxConcurrent,
+                limit: Some(1),
+                observed: Some(1),
+                ..
+            })
+        ));
+
+        let mut p2_req = base_admission_req("a-multi", now_ms + 2_000);
+        p2_req.project_id = Some("p2");
+        p2_req.max_concurrent = 1;
+        p2_req.overlap_policy_skip = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&p2_req).expect("admit p2"),
+            AutomationAdmissionOutcome::Admitted {
+                active_concurrent: 1,
+                ..
+            }
+        ));
+
+        let mut global_req = base_admission_req("a-multi", now_ms + 3_000);
+        global_req.project_id = None;
+        global_req.max_concurrent = 1;
+        global_req.overlap_policy_skip = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&global_req)
+                .expect("deny global when projects active"),
+            AutomationAdmissionOutcome::Denied(AutomationAdmissionAudit {
+                reason: AutomationGuardDenyReason::MaxConcurrent,
+                limit: Some(1),
+                observed: Some(2),
+                ..
+            })
+        ));
     }
 }
