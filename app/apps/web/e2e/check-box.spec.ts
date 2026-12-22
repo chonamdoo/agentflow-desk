@@ -13,11 +13,11 @@ test("a check box has the shared size and colours in both themes", async ({ page
       });
       expect(saved.ok(), await saved.text()).toBe(true);
       await page.goto(server.launchUrl);
-      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      await expect(page.locator("html")).toHaveCSS("color-scheme", theme);
       await page.getByRole("button", { name: "Add project" }).first().click();
       const box = page.getByRole("dialog").getByRole("checkbox", { name: "hidden" });
       const look = () =>
-        box.evaluate((element) => {
+        box.evaluate((element: HTMLInputElement) => {
           const probe = document.createElement("i");
           probe.style.cssText = "background:var(--action);color:var(--action-ink)";
           element.after(probe);
@@ -26,9 +26,8 @@ test("a check box has the shared size and colours in both themes", async ({ page
           probe.remove();
           const own = getComputedStyle(element);
           const mark = getComputedStyle(element, "::after");
-          const { width, height } = element.getBoundingClientRect();
           return {
-            size: [width, height],
+            size: [element.offsetWidth, element.offsetHeight],
             radius: Number.parseFloat(own.borderRadius),
             action,
             fill: own.backgroundColor,
