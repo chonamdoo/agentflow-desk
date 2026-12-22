@@ -264,11 +264,13 @@ fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
             "connector_read" => &["connectorId", "operation", "outputKey"],
             "decide_rule" => {
                 req_pred(o.get("predicate"))?;
-                let ti = o["thenNextIndex"]
-                    .as_u64()
+                let ti = o
+                    .get("thenNextIndex")
+                    .and_then(Value::as_u64)
                     .ok_or_else(|| bd("thenNextIndex"))? as usize;
-                let ei = o["elseNextIndex"]
-                    .as_u64()
+                let ei = o
+                    .get("elseNextIndex")
+                    .and_then(Value::as_u64)
                     .ok_or_else(|| bd("elseNextIndex"))? as usize;
                 if ti <= idx
                     || ti > steps.len()
@@ -4828,6 +4830,106 @@ mod handoff_guard_tests {
             fail_code.as_deref(),
             Some("E_WORKFLOW_CANNOT_SKIP_DELEGATE")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decide_rule_rejects_missing_or_wrong_typed_jump_indexes() {
+        let (root, db) = open_test_db("decide-index");
+        let (bot, wf) = ("decide-index-bot", "decide-index-wf");
+        seed_bot_only(&db, bot);
+        let valid_steps = json!([
+            {
+                "stepName": "branch",
+                "kind": "decide_rule",
+                "predicate": { "stateKey": "flag", "op": "equals", "expected": true },
+                "thenNextIndex": 2,
+                "elseNextIndex": 1
+            },
+            {
+                "stepName": "confirm",
+                "kind": "ask_owner",
+                "question": "Continue?",
+                "outputKey": "confirmed"
+            },
+            {
+                "stepName": "done",
+                "kind": "ask_owner",
+                "question": "Done?",
+                "outputKey": "ok"
+            }
+        ]);
+        let created = db
+            .create_bot_workflow_definition(
+                bot,
+                &json!({ "workflowId": wf, "name": "Decide Index", "steps": valid_steps }),
+            )
+            .expect("valid decide_rule must be accepted on create");
+        assert_eq!(created["definition"]["steps"], valid_steps);
+
+        let replacements = [
+            None,
+            Some(Value::Null),
+            Some(json!("2")),
+            Some(json!(-1)),
+            Some(json!(1.5)),
+            Some(json!(true)),
+        ];
+        for key in ["thenNextIndex", "elseNextIndex"] {
+            for replacement in &replacements {
+                let mut steps = valid_steps.clone();
+                let branch = steps[0].as_object_mut().expect("branch object");
+                if let Some(value) = replacement {
+                    branch.insert(key.into(), value.clone());
+                } else {
+                    branch.remove(key);
+                }
+                let create = db.create_bot_workflow_definition(
+                    bot,
+                    &json!({ "workflowId": "decide-index-bad", "name": "Bad", "steps": steps }),
+                );
+                let patch = json!({ "steps": steps });
+                let update = db.update_bot_workflow_definition(bot, wf, &patch);
+
+                let mut stored = created["definition"].clone();
+                stored["steps"] = steps;
+                let raw = serde_json::to_string(&stored).expect("definition json");
+                let sha = sha256_lower_hex(raw.as_bytes());
+                db.with_conn(|c| {
+                    c.execute(
+                        "UPDATE workflow_definitions SET definition_sha256=?1,definition_json=?2 WHERE workflow_id=?3",
+                        params![sha, raw, wf],
+                    )?;
+                    Ok(())
+                })
+                .expect("store invalid definition");
+                let preview = db.dry_run_bot_workflow_definition(bot, wf);
+
+                for (path, res) in [
+                    ("create", create),
+                    ("update", update),
+                    ("dry-run preview", preview),
+                ] {
+                    let Err(DbError::InvalidInput { code, message }) = &res else {
+                        panic!("{path} {key} {replacement:?} must be rejected: {res:?}");
+                    };
+                    assert_eq!(
+                        (*code, message.as_str()),
+                        ("invalid_workflow_definition", key),
+                        "{path} {key} {replacement:?}"
+                    );
+                }
+            }
+        }
+        assert!(matches!(
+            db.get_bot_workflow_definition(bot, "decide-index-bad"),
+            Err(DbError::NotFound { .. })
+        ));
+
+        let repaired = db
+            .update_bot_workflow_definition(bot, wf, &json!({ "steps": valid_steps }))
+            .expect("valid decide_rule must be accepted on update");
+        assert_eq!(repaired["definition"]["steps"], valid_steps);
         let _ = fs::remove_dir_all(&root);
     }
 
