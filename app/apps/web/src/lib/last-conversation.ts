@@ -9,6 +9,7 @@ export type ConversationTarget =
   | { readonly kind: "session"; readonly sessionId: string }
   | { readonly kind: "project"; readonly projectId: string };
 
+const WORK_TASK_PURPOSE = "work_task";
 const PROJECT_PATH = /^\/projects\/[^/]+(\/pm)?\/?$/;
 
 function isProjectConversation(session: Session): boolean {
@@ -16,7 +17,8 @@ function isProjectConversation(session: Session): boolean {
     !session.archivedAt &&
     Boolean(session.projectId) &&
     session.role !== "orchestrator" &&
-    !isSideChatSession(session)
+    !isSideChatSession(session) &&
+    !(session.purpose === WORK_TASK_PURPOSE && session.parentSessionId)
   );
 }
 

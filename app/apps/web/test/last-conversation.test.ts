@@ -29,6 +29,7 @@ const snapshot = {
     session("b1", "b", 40),
     session("b-pm", "b", 5, { role: "pm" }),
     session("g1", "gone", 58),
+    session("b-work", "b", 57, { purpose: "work_task", parentSessionId: "b-pm" }),
   ],
 };
 
