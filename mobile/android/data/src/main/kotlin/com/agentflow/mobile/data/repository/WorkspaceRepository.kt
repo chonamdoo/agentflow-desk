@@ -18,6 +18,9 @@ import com.agentflow.mobile.domain.repository.AnswerTone
 import com.agentflow.mobile.domain.repository.AnswerTonePreset
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.ChannelTicket
+import com.agentflow.mobile.domain.repository.CompactionChange
+import com.agentflow.mobile.domain.repository.CompactionPolicy
+import com.agentflow.mobile.domain.repository.IdleCompaction
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.OpenTasksException
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -263,6 +266,21 @@ class WorkspaceRepository @Inject constructor(
         enabled
     }
 
+    override suspend fun compaction(host: HostProfile) = request(host) { binding ->
+        compactionPolicy(api.settings(binding).value())
+    }
+
+    override suspend fun changeCompaction(host: HostProfile, change: CompactionChange) = request(host, write = true) { binding ->
+        val saved = compactionPolicy(changedSettings(binding, compactionPatch(change)))
+        val applied = when (change) {
+            is CompactionChange.Auto -> saved.autoPercent == change.percent
+            is CompactionChange.IdleEnabled -> saved.idle?.enabled == change.enabled
+            is CompactionChange.IdlePercent -> saved.idle?.minUsedPercent == change.percent
+        }
+        if (!applied) throw Rejected("압축 설정이 저장되지 않았어요. 다시 확인해 주세요.")
+        saved
+    }
+
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {
             is WorkspaceEdit.Add -> api.create(binding, buildJsonObject {
@@ -347,6 +365,27 @@ internal fun answerTonePatch(tone: AnswerTone) = buildJsonObject {
 
 internal fun limitRetry(settings: JsonObject): Boolean? =
     ((settings["sessions"] as? JsonObject)?.get("autoRetry") as? JsonPrimitive)?.booleanOrNull
+
+internal fun compactionPolicy(settings: JsonObject): CompactionPolicy {
+    val compaction = settings["compaction"] as? JsonObject
+    val enabled = (compaction?.get("idleCompactEnabled") as? JsonPrimitive)?.booleanOrNull
+    val percent = (compaction?.get("idleCompactMinUsedPercent") as? JsonPrimitive)?.intOrNull
+    val auto = compaction?.get("autoCompactThresholdPercent") ?: settings["autoCompactThresholdPercent"]
+    return CompactionPolicy(
+        autoPercent = (auto as? JsonPrimitive)?.intOrNull?.takeIf { it in CompactionPolicy.PERCENT_RANGE },
+        idle = if (enabled != null && percent != null) IdleCompaction(enabled, percent) else null,
+    )
+}
+
+internal fun compactionPatch(change: CompactionChange) = buildJsonObject {
+    putJsonObject("compaction") {
+        when (change) {
+            is CompactionChange.Auto -> put("autoCompactThresholdPercent", change.percent)
+            is CompactionChange.IdleEnabled -> put("idleCompactEnabled", change.enabled)
+            is CompactionChange.IdlePercent -> put("idleCompactMinUsedPercent", change.percent)
+        }
+    }
+}
 
 internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
     put("projectId", change.project.projectId)

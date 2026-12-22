@@ -81,6 +81,7 @@ import com.agentflow.mobile.personal.SelectedContactReadResult
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
 import com.agentflow.mobile.ui.screens.AnswerToneSettings
+import com.agentflow.mobile.ui.screens.CompactionSettings
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
@@ -358,6 +359,44 @@ class AndroidWiringServerTest {
             INSERT INTO bot_conversations(conversation_id, bot_id, title, created_at, updated_at) VALUES ('conv-2559', 'bot-a', '개인 대화', 1, 1);
         """.trimIndent(),
     )
+
+    @Test
+    fun theRealServerSavesThePhonesCompactionSettingAndRefusesAReadonlyPhone() {
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val refused = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        var device by mutableStateOf(refused)
+        compose.setContent {
+            AgentFlowTheme {
+                key(device) {
+                    CompactionSettings(device.host, device.workspace, writable = true)
+                }
+            }
+        }
+        fun saved() = call("GET", "/api/settings")["compaction"]?.jsonObject
+        fun choose(level: String) {
+            await { compose.onAllNodesWithText("모델에 맡겨요.", substring = true).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("compaction-auto").performClick()
+            compose.onNodeWithText(level).performScrollTo().performClick()
+            compose.onNodeWithText("저장").performClick()
+        }
+        val before = saved()
+        choose("75%")
+        await { compose.onAllNodesWithText("Mac에서 바꿔 주세요.", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(before, saved())
+
+        compose.runOnIdle { device = owner }
+        compose.waitForIdle()
+        choose("75%")
+        await { compose.onAllNodesWithText("75%가 차면", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("75", saved()!!.text("autoCompactThresholdPercent"))
+        val idleOffered = compose.onAllNodesWithTag("compaction-idle-switch").fetchSemanticsNodes().isNotEmpty()
+        assertEquals("idleCompactEnabled" in saved()!!, idleOffered)
+        if (idleOffered) {
+            compose.onNodeWithTag("compaction-idle-switch").performClick()
+            await { compose.onAllNodesWithTag("compaction-idle-percent").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals("true", saved()!!.text("idleCompactEnabled"))
+        }
+    }
 
     @Test
     fun theRealServerSavesThePhonesAnswerToneAndRefusesAReadonlyPhone() {

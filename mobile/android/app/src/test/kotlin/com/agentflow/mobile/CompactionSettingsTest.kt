@@ -1,0 +1,234 @@
+package com.agentflow.mobile
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertHasNoClickAction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ComposerUsage
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.repository.WorkspaceRepository
+import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.components.ComposerUsageSource
+import com.agentflow.mobile.ui.components.LocalComposerUsage
+import com.agentflow.mobile.ui.screens.CompactionSettings
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.SessionCompactAction
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import java.util.Collections
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w320dp-h900dp-xhdpi")
+class CompactionSettingsTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val server = MockWebServer()
+    private val patches = Collections.synchronizedList(mutableListOf<String>())
+
+    @Volatile private var compaction = """{"idleCompactEnabled":false,"idleCompactMinUsedPercent":50}"""
+    @Volatile private var patchStatus = 200
+    @Volatile private var keepsChanges = true
+
+    @Before
+    fun startServer() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path != "/api/settings") return MockResponse().setResponseCode(404)
+                if (request.method == "PATCH") {
+                    val body = request.body.readUtf8()
+                    patches += body
+                    if (patchStatus != 200) return MockResponse().setResponseCode(patchStatus).setBody("{}")
+                    if (keepsChanges) {
+                        val change = Json.parseToJsonElement(body).jsonObject.getValue("compaction").jsonObject
+                        compaction = JsonObject(Json.parseToJsonElement(compaction).jsonObject + change).toString()
+                    }
+                }
+                return MockResponse().setBody("""{"compaction":$compaction}""")
+            }
+        }
+        server.start()
+    }
+
+    @After
+    fun stopServer() = server.shutdown()
+
+    private fun open(writable: Boolean = true) {
+        val host = HostProfile(
+            id = "host",
+            displayName = "Desk",
+            baseUrl = server.url("/").toString().trimEnd('/'),
+            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+            scope = (if (writable) MobileScope.MOBILE_STANDARD else MobileScope.MOBILE_READONLY).wire,
+            isActive = true,
+            pairedAtEpochMs = 1L,
+        )
+        val registry = ActiveHostRegistry().apply { update(host.baseUrl, null, host.id, host.pairedAtEpochMs) }
+        val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+        val repository = WorkspaceRepository(InMemoryHostRepository(listOf(host)), registry, api, SessionExpiry()) { error("Unexpected note") }
+        val workspace = WorkspaceViewModel(repository, DevicePrefs(RuntimeEnvironment.getApplication()))
+        compose.setContent {
+            AgentFlowTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) { CompactionSettings(host, workspace, writable) }
+            }
+        }
+    }
+
+    private fun awaitText(text: String) = compose.waitUntil(10_000) {
+        compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    @Test
+    fun turningIdleCompactionOnShowsItsLevelAndSavesOnlyTheChangedField() {
+        open()
+        awaitText("모델에 맡겨요.")
+        compose.onNodeWithText("1시간 캐시를 기록한 Claude 대화에서만 작동해요.", substring = true).performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("compaction-idle-percent").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+        compose.onNodeWithTag("compaction-idle-switch").assertIsOff().performClick()
+        awaitText("50% 이상 찬 대화")
+        compose.onNodeWithTag("compaction-idle-switch").assertIsOn()
+        compose.onNodeWithTag("compaction-idle-percent").performScrollTo().performClick()
+        compose.onNodeWithTag("compaction-percent-input").performScrollTo().performTextInput("39")
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        compose.onNodeWithText("75%").performScrollTo().performClick()
+        compose.onNodeWithText("저장").performClick()
+        awaitText("75% 이상 찬 대화")
+        assertEquals(
+            listOf("""{"compaction":{"idleCompactEnabled":true}}""", """{"compaction":{"idleCompactMinUsedPercent":75}}"""),
+            patches.toList(),
+        )
+    }
+
+    @Test
+    fun theAutomaticLevelCanBeTypedAndHandedBackToTheModel() {
+        open()
+        awaitText("모델에 맡겨요.")
+        compose.onNodeWithTag("compaction-auto").performClick()
+        compose.onNodeWithTag("compaction-percent-input").performScrollTo().performTextInput("63")
+        compose.onNodeWithText("저장").performClick()
+        awaitText("63%가 차면")
+        compose.onNodeWithTag("compaction-auto").performClick()
+        compose.onNodeWithTag("compaction-percent-input").performScrollTo().assertTextContains("63")
+        compose.onNodeWithText("모델에 맡기기").performScrollTo().performClick()
+        compose.onNodeWithText("저장").performClick()
+        awaitText("모델에 맡겨요.")
+        assertEquals(
+            listOf("""{"compaction":{"autoCompactThresholdPercent":63}}""", """{"compaction":{"autoCompactThresholdPercent":null}}"""),
+            patches.toList(),
+        )
+    }
+
+    @Test
+    fun aServerWithoutIdleCompactionOnlyOffersTheAutomaticLevel() {
+        compaction = """{"autoCompactThresholdPercent":85}"""
+        open()
+        awaitText("85%가 차면")
+        compose.onNodeWithText("쉬는 대화 미리 압축").assertDoesNotExist()
+        compose.onNodeWithTag("compaction-idle-switch").assertDoesNotExist()
+    }
+
+    @Test
+    fun aReadonlyDeviceSeesTheValuesAndIsSentToTheMac() {
+        compaction = """{"idleCompactEnabled":true,"idleCompactMinUsedPercent":60}"""
+        open(writable = false)
+        awaitText("60% 이상 찬 대화")
+        compose.onNodeWithText("Mac에서 바꾸기").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("compaction-idle-switch").assertIsOn().assertIsNotEnabled()
+        compose.onNodeWithTag("compaction-auto").assertHasNoClickAction()
+        compose.onNodeWithTag("compaction-idle-percent").assertHasNoClickAction()
+        assertTrue(patches.isEmpty())
+    }
+
+    @Test
+    fun aRefusedOrIgnoredChangeKeepsTheSavedValueAndSaysSo() {
+        patchStatus = 403
+        open()
+        awaitText("모델에 맡겨요.")
+        compose.onNodeWithTag("compaction-idle-switch").performScrollTo().performClick()
+        awaitText("Mac에서 바꿔 주세요.")
+        compose.onNodeWithTag("compaction-idle-switch").assertIsOff()
+        patchStatus = 200
+        keepsChanges = false
+        compose.onNodeWithTag("compaction-idle-switch").performScrollTo().performClick()
+        awaitText("압축 설정이 저장되지 않았어요.")
+        compose.onNodeWithTag("compaction-idle-switch").assertIsOff()
+        assertEquals(2, patches.size)
+    }
+
+    @Test
+    fun compactNowLivesInTheComposerUsageSheetAndRunsAfterConfirmation() {
+        var runs = 0
+        val source = ComposerUsageSource("host", "local", 1L) { Result.success(ComposerUsage(64000, 136000, 200000, 32.0)) }
+        compose.setContent {
+            AgentFlowTheme {
+                CompositionLocalProvider(LocalComposerUsage provides source) {
+                    ProjectSessionScreen(
+                        state = ProjectSessionUiState(sessionId = "s1"),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        compactAction = {
+                            SessionCompactAction(true, false, null, null, onCompact = { runs += 1 })
+                        },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("project-session-compact-button").assertDoesNotExist()
+        compose.onNodeWithTag("composer-plus-button").performClick()
+        compose.onNodeWithTag("composer-usage").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithTag("project-session-compact-button").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(0, runs)
+        compose.onNodeWithText("압축 실행").performClick()
+        compose.runOnIdle { assertEquals(1, runs) }
+    }
+}

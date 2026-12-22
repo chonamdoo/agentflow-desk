@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.AnswerTone
+import com.agentflow.mobile.domain.repository.CompactionChange
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
@@ -75,6 +76,11 @@ class WorkspaceViewModel @Inject constructor(
     suspend fun limitRetry(host: HostProfile) = repository.limitRetry(host)
 
     suspend fun changeLimitRetry(host: HostProfile, enabled: Boolean) = exclusively { repository.changeLimitRetry(host, enabled) }
+
+    suspend fun compaction(host: HostProfile) = repository.compaction(host)
+
+    suspend fun changeCompaction(host: HostProfile, change: CompactionChange) =
+        exclusively { repository.changeCompaction(host, change) }
 
     suspend fun apply(host: HostProfile, change: WorkspaceEdit): Result<String> =
         exclusively { repository.edit(host, change) }

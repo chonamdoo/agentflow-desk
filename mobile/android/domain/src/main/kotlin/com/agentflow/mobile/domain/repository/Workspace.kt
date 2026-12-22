@@ -24,6 +24,24 @@ data class AnswerTone(val preset: AnswerTonePreset, val customText: String) {
     }
 }
 
+data class IdleCompaction(val enabled: Boolean, val minUsedPercent: Int) {
+    companion object {
+        val PERCENT_RANGE = 40..90
+    }
+}
+
+data class CompactionPolicy(val autoPercent: Int?, val idle: IdleCompaction?) {
+    companion object {
+        val PERCENT_RANGE = 1..100
+    }
+}
+
+sealed interface CompactionChange {
+    data class Auto(val percent: Int?) : CompactionChange
+    data class IdleEnabled(val enabled: Boolean) : CompactionChange
+    data class IdlePercent(val percent: Int) : CompactionChange
+}
+
 data class WorkspacePage<T>(val records: List<T>, val cursor: String?)
 
 enum class OpenTasksChoice(val wire: String) { KEEP("keep"), STOP("stop") }
@@ -124,6 +142,8 @@ interface Workspace {
     suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone): Result<AnswerTone>
     suspend fun limitRetry(host: HostProfile): Result<Boolean?>
     suspend fun changeLimitRetry(host: HostProfile, enabled: Boolean): Result<Boolean>
+    suspend fun compaction(host: HostProfile): Result<CompactionPolicy>
+    suspend fun changeCompaction(host: HostProfile, change: CompactionChange): Result<CompactionPolicy>
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>>
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>
     suspend fun vision(host: HostProfile, project: String): Result<String>
