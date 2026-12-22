@@ -23,6 +23,10 @@ import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
+import com.agentflow.mobile.core.model.BotDashboardEvidence
+import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
+import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceCalendarOption
 import com.agentflow.mobile.core.model.DevicePermissionStatus
@@ -45,6 +49,7 @@ import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
+import com.agentflow.mobile.data.repository.BotParityRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
@@ -61,11 +66,13 @@ import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
@@ -129,6 +136,7 @@ class AndroidWiringServerTest {
         val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
+        val bots = BotParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
         val rooms = RoomRepositoryImpl(
             hosts,
@@ -480,6 +488,81 @@ class AndroidWiringServerTest {
         assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, stored().effectiveState)
         val attempts = call("GET", "/api/personal-connections/actions/$actionId/audit").toString()
         assertEquals(attempts, 1, Regex("\"dispatch_attempted\"").findAll(attempts).count())
+    }
+
+    @Test
+    fun aRealBotDecisionIsConfirmedAloneFromTheScreenAndRefusedForReadonly() {
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        val botId = call(
+            "POST",
+            "/api/bots",
+            """{"slug":"decision-bot","displayName":"결정 봇","kind":"specialist","role":"ops"}""",
+        ).getValue("bot").jsonObject.text("botId")
+        fun save(vararg drafts: BotDashboardDecisionDraft) = runBlocking {
+            owner.bots.updateDecisions(owner.host, botId, drafts.toList()).getOrThrow()
+        }
+        fun stored() = (runBlocking { owner.bots.loadDashboard(owner.host, botId).getOrThrow() } as BotDashboardSnapshot.Active)
+            .decisionItems.sortedBy { it.title }
+        runBlocking {
+            val previewed = owner.bots.previewDashboard(
+                owner.host,
+                botId,
+                "봄 모집",
+                listOf(BotDashboardMilestoneDraft("m1", "문구", "in_progress")),
+                null,
+                null,
+            ).getOrThrow() as BotDashboardSnapshot.Active
+            val sha = requireNotNull(previewed.preview).previewSha256
+            owner.bots.confirmDashboard(owner.host, botId, sha, "confirm-1", null).getOrThrow()
+        }
+        val runId = call("POST", "/api/bots/$botId/runs", """{"prompt":"날짜 확인"}""").text("runId")
+        val link = BotDashboardEvidence("bot_run", runId, "날짜 확인", verified = true)
+        val first = save(
+            BotDashboardDecisionDraft(title = "가격", reason = "회의", status = "open"),
+            BotDashboardDecisionDraft(title = "날짜", reason = "회의", status = "open", evidenceLinks = listOf(link)),
+        )
+        val price = first.single { it.title == "가격" }
+
+        val refusedVm = BotParityViewModel(staleReadonly.bots).apply { bind(staleReadonly.host, botId) }
+        val ownerVm = BotParityViewModel(owner.bots).apply { bind(owner.host, botId) }
+        var vm by mutableStateOf(refusedVm)
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                BotParitySection(
+                    state = state,
+                    onRefresh = {},
+                    onOpenPage = {},
+                    onClosePage = {},
+                    onRevokePage = {},
+                    onConfirmDashboard = {},
+                    onConfirmDecision = vm::confirmDecision,
+                    onEditMemoryDraft = {},
+                    onSaveMemoryDraft = {},
+                    onApproveMemory = {},
+                    onForgetMemory = {},
+                    onToggleChecklistItem = { _, _, _ -> },
+                )
+            }
+        }
+        val confirm = "bot-decision-confirm-${price.itemId}"
+        await { listOf(refusedVm, ownerVm).all { it.state.value.dashboard is BotDashboardSnapshot.Active } }
+        compose.onNodeWithTag(confirm).performClick()
+        await { refusedVm.state.value.dashboardError != null && !refusedVm.state.value.mutatingDashboard }
+        assertEquals(listOf("open", "open"), stored().map { it.status })
+
+        save(
+            *first.map { BotDashboardDecisionDraft(it.itemId, it.title, it.reason, it.status, it.evidenceLinks) }.toTypedArray(),
+            BotDashboardDecisionDraft(title = "장소", reason = "나중에 더함", status = "open"),
+        )
+        compose.runOnIdle { vm = ownerVm }
+        compose.onNodeWithTag(confirm).performClick()
+        await { stored().first().status == "resolved" && !ownerVm.state.value.mutatingDashboard }
+        val after = stored()
+        assertEquals(listOf("가격" to "resolved", "날짜" to "open", "장소" to "open"), after.map { it.title to it.status })
+        assertEquals(listOf(link), after[1].evidenceLinks)
+        compose.onNodeWithTag(confirm).assertDoesNotExist()
     }
 
     @Test
