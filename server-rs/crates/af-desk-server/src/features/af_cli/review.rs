@@ -19,6 +19,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
 
+use crate::capability::FeatureSupport;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body};
@@ -287,18 +288,16 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                     )
                     .await;
                 if caps.executable_path != launch.0 {
-                    super::cli_capabilities::FeatureSupport::ProbeFailed
+                    FeatureSupport::ProbeFailed
                 } else {
                     caps.parallel_review
                 }
             }
-            None => super::cli_capabilities::FeatureSupport::Unsupported,
+            None => FeatureSupport::Unsupported,
         };
-        if parallel_support != super::cli_capabilities::FeatureSupport::Supported {
+        if parallel_support != FeatureSupport::Supported {
             let reason = match parallel_support {
-                super::cli_capabilities::FeatureSupport::Unsupported => {
-                    crate::capability::Reason::Disabled
-                }
+                FeatureSupport::Unsupported => crate::capability::Reason::Disabled,
                 _ => crate::capability::Reason::MissingDependency,
             };
             return crate::capability::unavailable_response(

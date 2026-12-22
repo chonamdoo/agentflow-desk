@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use super::cli_capabilities::{EffortMaxSyntax, FeatureSupport, StageModelSyntax};
+use super::cli_capabilities::{EffortMaxSyntax, StageModelSyntax};
 use super::grade_d_model_preset::{
     GradeDExecResolution, GradeDModelSpec, GradeDPresetError,
     build_grade_d_exec_args_with_passthrough, is_class_b_off,
@@ -30,6 +30,7 @@ use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, is_valid_managed_worker_model_name,
     requested_start_model, select_start_model,
 };
+use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{

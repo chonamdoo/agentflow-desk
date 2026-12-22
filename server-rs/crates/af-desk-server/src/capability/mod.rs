@@ -51,6 +51,34 @@ pub enum State {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureSupport {
+    Supported,
+    Unsupported,
+    MissingDependency,
+    ProbeFailed,
+}
+
+impl FeatureSupport {
+    pub(crate) fn to_capability_state(self) -> State {
+        match self {
+            Self::Supported => State::Available,
+            Self::Unsupported => State::Unavailable(Reason::Disabled),
+            Self::MissingDependency | Self::ProbeFailed => {
+                State::Unavailable(Reason::MissingDependency)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AfCliCapabilitySummary {
+    pub(crate) stage_models: FeatureSupport,
+    pub(crate) parallel_review: FeatureSupport,
+    pub(crate) effort_max: FeatureSupport,
+    pub(crate) managed_cost_observation: FeatureSupport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
     Get,
     Post,
@@ -109,7 +137,7 @@ pub struct ProbeCtx<'a> {
     db: Option<&'a af_desk_db::DeskDb>,
     personal_device_query: Option<State>,
     cli_auto_update: Option<State>,
-    af_cli_capabilities: Option<crate::features::af_cli::cli_capabilities::AfCliCapabilitySummary>,
+    af_cli_capabilities: Option<AfCliCapabilitySummary>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -213,19 +241,14 @@ impl<'a> ProbeCtx<'a> {
             .unwrap_or(State::Unavailable(Reason::Disabled))
     }
 
-    pub(crate) fn with_af_cli_capabilities(
-        self,
-        caps: Option<crate::features::af_cli::cli_capabilities::AfCliCapabilitySummary>,
-    ) -> Self {
+    pub(crate) fn with_af_cli_capabilities(self, caps: Option<AfCliCapabilitySummary>) -> Self {
         Self {
             af_cli_capabilities: caps,
             ..self
         }
     }
 
-    pub(crate) fn af_cli_capabilities(
-        &self,
-    ) -> Option<crate::features::af_cli::cli_capabilities::AfCliCapabilitySummary> {
+    pub(crate) fn af_cli_capabilities(&self) -> Option<AfCliCapabilitySummary> {
         self.af_cli_capabilities
     }
 
