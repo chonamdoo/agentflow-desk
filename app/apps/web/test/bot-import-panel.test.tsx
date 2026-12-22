@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { BotImportPanel } from "@/components/bots/bot-import-panel";
+import { BotTemplatesModal } from "@/components/bots/bot-templates-modal";
 
 const PROHIBITED_PRIMARY_UI_RE =
   /\b(?:L0|L1|L2|L3|Class\s+B|(?:Input)?Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/;
@@ -242,6 +243,74 @@ describe("BP-3: BotImportPanel", () => {
         expect(onClose).toHaveBeenCalledTimes(1);
       });
       expect(container.textContent ?? "").not.toMatch(PROHIBITED_PRIMARY_UI_RE);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("clears a successful link preview after reject and reopen inside the same modal without installing", async () => {
+    const onClose = vi.fn();
+    const onPreviewReady = vi.fn();
+    const { result, installPreview, files } = makeCleanBundleResponse();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).includes("/api/bots/templates/link/preview")) {
+        return new Response(JSON.stringify({ ...result, installPreview, files }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    try {
+      render(
+        <BotTemplatesModal
+          open
+          data={{ categories: [{ id: "all", labelKo: "전체", count: 0 }], templates: [] }}
+          onClose={onClose}
+          onOpenBlankBot={() => {}}
+          onPreviewReady={onPreviewReady}
+        />,
+      );
+      const modal = screen.getByTestId("bot-templates-modal");
+      fireEvent.click(screen.getByTestId("templates-from-link-toggle"));
+      fireEvent.change(screen.getByLabelText("링크 URL"), {
+        target: { value: "https://example.com/agents.yaml" },
+      });
+      fireEvent.change(screen.getByLabelText("선택적 무결성 해시"), {
+        target: { value: "a".repeat(64) },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "안전 미리보기" }));
+
+      const summary = await screen.findByTestId("import-authority-summary");
+      expect(summary.textContent).toContain("리서치 데스크");
+      expect(summary.textContent).toContain("권한 0개 활성");
+      expect(screen.getByTestId("import-untrusted-prose").textContent).toContain("외부 지침 본문");
+      expect((screen.getByTestId("import-approve-btn") as HTMLButtonElement).disabled).toBe(false);
+      const panelText = screen.getByTestId("bot-import-panel").textContent ?? "";
+      expect(panelText).not.toContain("SHA-256");
+      expect(panelText).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
+
+      fireEvent.click(screen.getByRole("button", { name: "거절" }));
+      expect(screen.queryByTestId("bot-import-panel")).toBeNull();
+      expect(screen.getByTestId("bot-templates-modal")).toBe(modal);
+
+      fireEvent.click(screen.getByTestId("templates-from-link-toggle"));
+      expect(screen.getByTestId("bot-templates-modal")).toBe(modal);
+      expect((screen.getByLabelText("링크 URL") as HTMLInputElement).value).toBe("");
+      expect((screen.getByLabelText("선택적 무결성 해시") as HTMLInputElement).value).toBe("");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByTestId("import-authority-summary")).toBeNull();
+      expect(screen.queryByTestId("import-untrusted-prose")).toBeNull();
+      expect(screen.queryByTestId("openbot-split-agent-picker")).toBeNull();
+      expect(screen.queryByTestId("import-approve-btn")).toBeNull();
+
+      const postedPaths = fetchSpy.mock.calls
+        .filter(([, init]) => init?.method === "POST")
+        .map(([input]) => new URL(String(input), "http://localhost").pathname);
+      expect(postedPaths).toEqual(["/api/bots/templates/link/preview"]);
+      expect(onPreviewReady).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }

@@ -238,11 +238,13 @@ export function BotTemplatesModal({
           </div>
         </header>
 
-        <BotImportPanel
-          open={linkImportOpen}
-          onPreviewReady={handleLinkPreviewReady}
-          onClose={() => setLinkImportOpen(false)}
-        />
+        {linkImportOpen ? (
+          <BotImportPanel
+            open
+            onPreviewReady={handleLinkPreviewReady}
+            onClose={() => setLinkImportOpen(false)}
+          />
+        ) : null}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-1.5">
