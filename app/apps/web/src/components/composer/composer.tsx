@@ -46,7 +46,7 @@ import { ComposerSubmitButton } from "./composer-frame";
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
-import { SideChatMenuItem } from "./side-chat-item";
+import { PastSideChats, SideChatMenuItem } from "./side-chat-item";
 import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { useComposerSuggestions } from "./use-composer-suggestions";
@@ -735,7 +735,10 @@ export function SessionComposer({
         }
         toolItems={
           !compact && allowSideChat !== false && sideChatEntry.available ? (
-            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
+            <>
+              <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
+              <PastSideChats parentId={session.id} />
+            </>
           ) : undefined
         }
         aboveBox={compact ? undefined : aboveBox}

@@ -1,5 +1,6 @@
 import { isSideChatSession, type Session } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { hasCompletedAssistantReply } from "@/components/composer/side-chat-command";
 import { supportsReadOnly } from "@/components/thread/autonomy";
@@ -23,10 +24,55 @@ function useSideChatBlock(session: Session): string | null {
   return replied ? null : t("composer.sideChatNeedsReply");
 }
 
-const isUnused = (session: Session) => {
-  const transcript = useTranscriptsStore.getState().byId[session.id];
+const isUnused = (sessionId: string) => {
+  const transcript = useTranscriptsStore.getState().byId[sessionId];
   return transcript !== undefined && Object.keys(transcript.turns).length === 0;
 };
+
+export function useSideChats(parentId: string): Session[] {
+  return useSnapshotData(
+    (s) =>
+      s.sessions
+        .filter(
+          (other) =>
+            isSideChatSession(other) &&
+            other.forkedFrom?.sessionId === parentId &&
+            !other.archivedAt,
+        )
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    [],
+  );
+}
+
+const UNTITLED = "Side chat";
+
+export function useSideChatTitle(
+  untitled: "sideChat.title" | "sideChat.untitled" = "sideChat.title",
+) {
+  const { t } = useI18n();
+  return (session: Session | undefined) =>
+    session?.title && session.title !== UNTITLED ? session.title : t(untitled);
+}
+
+export function useSideChatClosedNote() {
+  const navigate = useNavigate();
+  const { t } = useI18n();
+  return (parentId: string, sessionId: string) => {
+    if (isUnused(sessionId)) return;
+    toast(t("sideChat.closed"), {
+      description: t("sideChat.closedKept"),
+      action: {
+        label: t("sideChat.reopen"),
+        onClick: () => {
+          const { activeRightSessionId, openSideChat } = useLayoutStore.getState();
+          if (activeRightSessionId !== parentId)
+            void navigate({ to: "/sessions/$sessionId", params: { sessionId: parentId } });
+          openSideChat(parentId, sessionId);
+        },
+      },
+    });
+  };
+}
 
 export interface SideChatEntry {
   available: boolean;
@@ -43,16 +89,7 @@ export function useSideChatEntry(session: Session): SideChatEntry {
   const onScreen = useLayoutStore((s) => s.activeRightSessionId === session.id);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const reason = useSideChatBlock(session);
-  const siblings = useSnapshotData(
-    (s) =>
-      s.sessions.filter(
-        (other) =>
-          isSideChatSession(other) &&
-          other.forkedFrom?.sessionId === session.id &&
-          !other.archivedAt,
-      ),
-    [],
-  );
+  const siblings = useSideChats(session.id);
   const start = useMutation({
     networkMode: "always",
     retry: false,
@@ -61,7 +98,7 @@ export function useSideChatEntry(session: Session): SideChatEntry {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       const epoch = getComposerDraftAuthEpoch();
       const unused = siblings.find(
-        (other) => (other.forkedFrom?.turnId ?? undefined) === turnId && isUnused(other),
+        (other) => (other.forkedFrom?.turnId ?? undefined) === turnId && isUnused(other.id),
       );
       const sessionId =
         unused?.id ?? (await client.startSideChat(session.id, turnId ? { turnId } : {})).sessionId;

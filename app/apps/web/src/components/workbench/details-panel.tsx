@@ -1,10 +1,9 @@
-import {
-  type ForkOrigin,
-  isSideChatSession,
-  type Session,
-  type SessionChecks,
-  type SessionStatus,
-  type StartedBy,
+import type {
+  ForkOrigin,
+  Session,
+  SessionChecks,
+  SessionStatus,
+  StartedBy,
 } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Brain, ChevronDown, MessageSquareText } from "lucide-react";
@@ -17,7 +16,8 @@ import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { agoLocalized, duration } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { useSession, useSnapshotData } from "@/lib/queries";
+import { useSession } from "@/lib/queries";
+import { useSideChats, useSideChatTitle } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
 import { useVoiceStore } from "@/stores/voice";
 import { LoadedConfig } from "./loaded-config";
@@ -166,18 +166,8 @@ export function DetailsPanel({ session }: { session: Session }) {
   const muted = useVoiceStore((s) => Boolean(s.muted[session.id]));
   const setMuted = useVoiceStore((s) => s.setMuted);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
-  const sideChats = useSnapshotData(
-    (s) =>
-      s.sessions
-        .filter(
-          (candidate) =>
-            isSideChatSession(candidate) &&
-            candidate.forkedFrom?.sessionId === session.id &&
-            !candidate.archivedAt,
-        )
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    [],
-  );
+  const sideChats = useSideChats(session.id);
+  const titleOf = useSideChatTitle("sideChat.untitled");
   const statusText = t(STATUS_KEYS[session.status]);
 
   return (
@@ -314,9 +304,7 @@ export function DetailsPanel({ session }: { session: Session }) {
                   className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--s2,var(--accent))]"
                 >
                   <StatusDot status={sc.status} />
-                  <span className="min-w-0 flex-1 truncate">
-                    {sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
-                  </span>
+                  <span className="min-w-0 flex-1 truncate">{titleOf(sc)}</span>
                   <span className="shrink-0 text-3xs text-muted-foreground">
                     {agoLocalized(sc.updatedAt, lang)}
                   </span>
