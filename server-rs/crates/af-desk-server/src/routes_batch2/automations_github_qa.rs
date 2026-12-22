@@ -1678,12 +1678,6 @@ async fn handle_automations(
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
-            if let Some(req_pid) = project_id.as_deref()
-                && scope.is_restricted()
-                && !scope.allows(Some(req_pid), &aliases)
-            {
-                return Ok(json!([]));
-            }
             let project_id = storage_filter(&aliases, project_id);
             let mut upcoming = crate::automations_catalog::list_upcoming_runs(
                 db,
@@ -1749,12 +1743,6 @@ async fn handle_automations(
             .filter(|s| !s.is_empty());
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
-            if let Some(req_pid) = project_filter.as_deref()
-                && scope.is_restricted()
-                && !scope.allows(Some(req_pid), &aliases)
-            {
-                return Ok(Vec::new());
-            }
             let project_filter = storage_filter(&aliases, project_filter);
             let mut runs = db.list_scheduled_runs_filtered(
                 project_filter.as_deref(),

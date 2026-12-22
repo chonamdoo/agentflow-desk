@@ -5300,12 +5300,6 @@ async fn handle_orchestration(
         let pid = q.get("projectId").cloned();
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            if let Some(req_pid) = pid.as_deref()
-                && scope.is_restricted()
-                && !scope.allows(Some(req_pid), &registry)
-            {
-                return Ok(Vec::new());
-            }
             let db_pid = pid.clone().map(|mut id| {
                 registry.storage_id(&mut id);
                 id

@@ -2811,6 +2811,9 @@ async fn scoped_phone_lists_keep_allowed_rows_and_drop_foreign_rows() {
                 !restricted,
                 "{token} {path}: {raw}"
             );
+            if restricted {
+                fx.assert_no_foreign_data(&format!("{token} {path}"), &raw);
+            }
         }
         let (_, export, raw) = fx.get(token, "/api/automations/export").await;
         let (_, status, _) = fx.get(token, "/api/bots/status").await;
