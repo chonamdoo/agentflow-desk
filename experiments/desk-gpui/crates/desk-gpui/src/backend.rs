@@ -135,6 +135,7 @@ pub struct ThreadLoadedPayload {
     pub archived: bool,
     pub project_archived: bool,
     pub project_id: Option<String>,
+    pub work_owner: Option<String>,
     pub last_user_prompt: Option<(String, String)>,
     pub subagents: Option<desk_protocol::SubagentParentProjection>,
     pub user_questions: Vec<desk_protocol::UserQuestionItemFields>,
@@ -580,6 +581,10 @@ pub enum BackendMsg {
         project_id: String,
         session_id: String,
         result: Result<(), ArchiveFailure>,
+    },
+    SessionUnarchived {
+        session_id: String,
+        result: Result<(), &'static str>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -3143,6 +3148,7 @@ impl BackendController {
                         .is_some_and(|v| !v.trim().is_empty());
                     let project_archived = snap.project_archived;
                     let project_id = snap.session.project_id.clone();
+                    let work_owner = crate::work_board::board_owner(&snap.session);
                     Ok(ThreadLoadedPayload {
                         title,
                         status,
@@ -3155,6 +3161,7 @@ impl BackendController {
                         archived,
                         project_archived,
                         project_id,
+                        work_owner,
                         last_user_prompt,
                         subagents,
                         user_questions,
@@ -4464,6 +4471,30 @@ impl BackendController {
                     session_id,
                     result,
                 })
+                .await;
+        });
+    }
+
+    pub fn unarchive_session(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionUnarchived {
+                session_id,
+                result: Err("서버에 연결한 뒤 다시 눌러 주세요."),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client.unarchive_session(&session_id).await {
+                Ok(_) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(())
+                }
+                Err(err) => Err(unarchive_failure(&err)),
+            };
+            let _ = tx
+                .send(BackendMsg::SessionUnarchived { session_id, result })
                 .await;
         });
     }
@@ -12064,6 +12095,18 @@ fn archive_failure(err: &DeskError) -> ArchiveFailure {
     )
 }
 
+fn unarchive_failure(err: &DeskError) -> &'static str {
+    match err.api_error_code().as_deref() {
+        Some("worktree_identity_mismatch") => "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.",
+        Some("worktree_retiring") => "작업 폴더를 정리하고 있어요. 잠시 뒤에 다시 눌러 주세요.",
+        Some("session_not_found") => "이 대화를 찾을 수 없어요. 보관함을 다시 열어 주세요.",
+        _ if matches!(err, DeskError::Transport(_)) => {
+            "서버에 연결하지 못했어요. 연결을 확인하고 다시 눌러 주세요."
+        }
+        _ => "되돌리지 못했어요. 잠시 뒤에 다시 눌러 주세요.",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeFailure {
     NothingToResume(&'static str),
@@ -16310,6 +16353,30 @@ Idle: 2
             archive_failure(&other),
             ArchiveFailure::Refused(reason) if reason.contains("진행 중인 작업")
         ));
+    }
+
+    #[test]
+    fn a_refused_restore_says_why_in_plain_words() {
+        for (code, reason) in [
+            (
+                "worktree_identity_mismatch",
+                "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.",
+            ),
+            (
+                "worktree_retiring",
+                "작업 폴더를 정리하고 있어요. 잠시 뒤에 다시 눌러 주세요.",
+            ),
+            (
+                "something_new",
+                "되돌리지 못했어요. 잠시 뒤에 다시 눌러 주세요.",
+            ),
+        ] {
+            assert_eq!(
+                unarchive_failure(&conflict(serde_json::json!({"error": {"code": code}}))),
+                reason
+            );
+        }
+        assert!(unarchive_failure(&DeskError::Transport("refused".into())).contains("연결을 확인"));
     }
 
     #[test]

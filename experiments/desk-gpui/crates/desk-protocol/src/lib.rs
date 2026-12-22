@@ -365,10 +365,10 @@ pub use session_question::{
     validate_session_question_identifier, verify_session_question_target,
 };
 pub use sessions::{
-    ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
-    MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
-    SendMessageModelSelection, StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
-    WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+    ArchiveSessionRequest, ArchiveSessionResponse, ArchivedSession, FileAttachmentSource,
+    ImageAttachmentSource, MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse,
+    ResumeRecoveryResponse, SendMessageModelSelection, StartSessionOutcome, StartSessionRequest,
+    UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use settings_ext::{
     ActiveImageEngine, AppearanceSettings, AutomationsSettings, AutonomySettings,

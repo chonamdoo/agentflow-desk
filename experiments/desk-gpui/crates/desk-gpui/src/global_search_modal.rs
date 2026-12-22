@@ -1,4 +1,5 @@
 pub(crate) mod recall;
+mod restore;
 use crate::theme::{component_size, dim};
 use crate::ui_components::{render_fill_row, render_wrap_row_tight_clamped};
 use std::cell::RefCell;
@@ -561,6 +562,7 @@ struct Directory {
     pick: Option<DirectoryPick>,
     load: Option<Task<()>>,
     load_error: Option<&'static str>,
+    restore: Option<restore::DirectoryRestore>,
 }
 
 impl Directory {
@@ -660,6 +662,7 @@ impl GlobalSearchModal {
             pick,
             load: None,
             load_error: None,
+            restore: None,
         });
         cx.notify();
     }
@@ -921,7 +924,7 @@ impl GlobalSearchModal {
         cx.notify();
     }
 
-    fn cancel_directory(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_directory(&mut self, cx: &mut Context<Self>) {
         if self.leave_directory().is_some_and(|d| d.pick.is_none()) {
             self.trigger_search(None, false, cx);
             cx.notify();
@@ -1450,12 +1453,24 @@ impl GlobalSearchModal {
                     format!("{} · {count}개", directory.title)
                 },
             );
+        let restored = directory
+            .restore
+            .as_ref()
+            .and_then(|restore| restore.restored())
+            .map(|text| restore::render_restored_note(text.to_string(), palette));
+        let heading = div()
+            .w_full()
+            .flex_shrink_0()
+            .child(heading)
+            .children(restored);
         let body = div().flex_1().min_h_0().w_full().overflow_hidden();
         let body = if count == 0 {
             let message = if directory.load.is_some() {
                 "보관한 대화를 불러오는 중입니다."
             } else if let Some(error) = directory.load_error {
                 error
+            } else if directory.entries.is_empty() && directory.restore.is_some() {
+                "보관한 대화가 없어요."
             } else if directory.entries.is_empty() {
                 "표시할 항목이 없습니다."
             } else {
@@ -1474,10 +1489,18 @@ impl GlobalSearchModal {
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         let mut rows = Vec::with_capacity(range.len());
                         for ix in range {
-                            let Some(entry) = this.directory.as_ref().and_then(|d| d.entry(ix))
+                            let Some((directory, entry)) = this
+                                .directory
+                                .as_ref()
+                                .and_then(|d| d.entry(ix).map(|entry| (d, entry)))
                             else {
                                 continue;
                             };
+                            let restore = directory.restore.as_ref();
+                            let refusal = restore.and_then(|restore| restore.refusal(&entry.id));
+                            let actions = restore.map(|restore| {
+                                this.render_restore_actions(ix, &entry.id, restore, palette, cx)
+                            });
                             let id = entry.id.clone();
                             let selected = ix == this.selected_index;
                             rows.push(
@@ -1488,8 +1511,8 @@ impl GlobalSearchModal {
                                     .px(px(space::S4U))
                                     .py(px(space::S2U))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(space::S1U))
+                                    .items_center()
+                                    .gap(px(space::S3U))
                                     .bg(if selected {
                                         rgb(palette.s2)
                                     } else {
@@ -1508,19 +1531,35 @@ impl GlobalSearchModal {
                                     }))
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_size(px(type_scale::BODY))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.fg))
-                                            .child(directory_label(&entry.title)),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(space::S1U))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(type_scale::BODY))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(palette.fg))
+                                                    .child(directory_label(&entry.title)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(type_scale::XS2))
+                                                    .text_color(rgb(if refusal.is_some() {
+                                                        palette.failed
+                                                    } else {
+                                                        palette.fg2
+                                                    }))
+                                                    .child(refusal.map_or_else(
+                                                        || entry.detail.clone(),
+                                                        str::to_string,
+                                                    )),
+                                            ),
                                     )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(entry.detail.clone()),
-                                    ),
+                                    .children(actions),
                             );
                         }
                         rows

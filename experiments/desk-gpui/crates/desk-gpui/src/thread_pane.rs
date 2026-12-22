@@ -103,6 +103,8 @@ use slash_commands::{
 };
 
 pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
+const ARCHIVED_THREAD_NOTE: &str =
+    "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.";
 const THREAD_COMPOSER_FONT_SIZE_PX: f32 = type_scale::MESSAGE;
 const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = crate::theme::voice_toolbar::LINE_HEIGHT;
 const THREAD_COMPOSER_PAD_X_PX: f32 = 0.0;
@@ -4345,7 +4347,7 @@ impl ThreadPane {
             || can_interrupt_session(&self.session_status)
     }
 
-    fn can_stop_composer_turn(&self) -> bool {
+    pub(crate) fn can_stop_composer_turn(&self) -> bool {
         is_composer_turn_stoppable(
             self.controls_ready(),
             &self.session_status,
@@ -4457,7 +4459,7 @@ impl ThreadPane {
         }
     }
 
-    fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(started) = self.working_started_at
             && self.working_final_elapsed_ms.is_none()
         {
@@ -8058,7 +8060,7 @@ impl Render for ThreadPane {
                             }
                         })
                     })
-                    .child("보관한 대화 · 읽기 전용"),
+                    .child(ARCHIVED_THREAD_NOTE),
             );
         }
 

@@ -401,6 +401,17 @@ impl Server<'_> {
             .ok_or_else(|| format!("no {name} in the list: {status} {board}"))
     }
 
+    fn archived(&self, project: &Value) -> Vec<Value> {
+        let path = format!(
+            "/api/projects/{}/sessions/archived",
+            project.as_str().unwrap_or_default()
+        );
+        self.ok("GET", &path, None)["sessions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn session(&self, id: &str) -> Value {
         self.ok("GET", &format!("/api/sessions/{id}"), None)["session"].clone()
     }
@@ -409,6 +420,14 @@ impl Server<'_> {
         self.task(pm, name)
             .is_ok_and(|task| task["status"] == "done")
     }
+}
+
+fn created_id(created: &Value) -> String {
+    created["sessionId"]
+        .as_str()
+        .or_else(|| created["session"]["id"].as_str())
+        .expect("session id")
+        .to_string()
 }
 
 struct World<'a> {
@@ -483,11 +502,7 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
                 "autonomy": "supervised", "role": "pm", "title": title
             })),
         );
-        let id = created["sessionId"]
-            .as_str()
-            .or_else(|| created["session"]["id"].as_str())
-            .expect("session id")
-            .to_string();
+        let id = created_id(&created);
         server.ok(
             "POST",
             &format!("/api/sessions/{id}/messages"),
@@ -845,6 +860,21 @@ impl Stage<'_> {
             return Err(format!("{err}: {cards:?}; board: {board:?}"));
         }
         Ok(self.read(|app, _| find(app))?.unwrap_or_default())
+    }
+
+    async fn reading_an_archived_conversation(&mut self, session: &str) -> Result<(), String> {
+        self.until("the archived conversation to read", |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            !app.show_global_search_modal
+                && app.active_session_id.as_deref() == Some(session)
+                && pane.displayed_session_id.as_deref() == Some(session)
+                && pane.is_session_archived()
+        })
+        .await?;
+        self.shows(
+            &["보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."],
+            &["thread-send-btn", "thread-composer-card"],
+        )
     }
 
     async fn viewing(&mut self, session: &str) -> Result<(), String> {
@@ -1306,6 +1336,15 @@ async fn kept_work_still_asks_after_its_conversation_is_archived(
     let shown = stage.ready_request("올릴 글을 확인해 주세요").await?;
     check(shown == request, "the inbox must open the same request")?;
     stage.capture("11-kept-work")?;
+    stage.press_pm_row()?;
+    stage.reading_an_archived_conversation(&world.pm).await?;
+    let shown = stage.ready_request("올릴 글을 확인해 주세요").await?;
+    check(
+        shown == request,
+        "the archived conversation must show the same request",
+    )?;
+    stage.shows(&["올릴 글을 확인해 주세요", POST], &[])?;
+    stage.capture("19-kept-in-the-archived-conversation")?;
     stage.press_request(
         "allow",
         &request,
@@ -1493,6 +1532,276 @@ async fn removing_a_project_stops_all_its_work(
     stage.capture("15-project-removed")
 }
 
+async fn open_archive(stage: &mut Stage<'_>, count: usize) -> Result<(), String> {
+    stage.update(|app, cx| {
+        app.show_global_search_modal = false;
+        app.open_project_archive(cx);
+    })?;
+    stage
+        .until("the archive list", |app, cx| {
+            app.global_search_modal.read(cx).directory_count() == Some(count)
+        })
+        .await?;
+    draw_window(stage.window, stage.cx)
+}
+
+fn restore(stage: &mut Stage<'_>, id: &str) -> Result<(), String> {
+    let at = stage
+        .read(|app, cx| app.global_search_modal.read(cx).directory_position(id))?
+        .ok_or_else(|| format!("{id} is not in the archive"))?;
+    let id = id.to_string();
+    stage.press(&format!("directory-restore-{at}"), move |app, cx| {
+        app.global_search_modal
+            .update(cx, |modal, cx| modal.restore_entry(&id, cx));
+    })
+}
+
+fn open_archived(stage: &mut Stage<'_>, project: &Value, id: &str) -> Result<(), String> {
+    let at = stage
+        .read(|app, cx| app.global_search_modal.read(cx).directory_position(id))?
+        .ok_or_else(|| format!("{id} is not in the archive"))?;
+    let (id, project) = (
+        id.to_string(),
+        project.as_str().unwrap_or_default().to_string(),
+    );
+    stage.press(&format!("directory-open-{at}"), move |app, cx| {
+        app.show_global_search_modal = false;
+        app.view_archived_session(&project, &id, cx);
+    })
+}
+
+async fn work_of_an_archived_conversation_can_be_controlled(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let (server, provider) = (&world.server, world.provider);
+    provider.rule(
+        "61-guide-again",
+        "이어서",
+        json!([{"hold": "guide-again"}]),
+        "이어서 썼어요.",
+    );
+    let project = server.session(&world.plain)["projectId"].clone();
+    open_archived(stage, &project, &world.plain)?;
+    stage.reading_an_archived_conversation(&world.plain).await?;
+    stage
+        .until("the work of the archived conversation", |app, cx| {
+            app.right_panel_visible(cx)
+                && app.work_board().is_some_and(|board| {
+                    board.session_id == world.plain
+                        && board.tasks.len() == 2
+                        && board.tasks.iter().all(|task| task.can_resume)
+                })
+        })
+        .await?;
+    stage.shows(&[GUIDE, PHOTO], &[])?;
+    stage.capture("20-stopped-in-the-archived-conversation")?;
+
+    let task = server.task(&world.plain, "guide")?;
+    let id = task["id"].as_str().unwrap_or_default().to_string();
+    let session = task["sessionId"].as_str().unwrap_or_default().to_string();
+    stage.press_row(&id, &session)?;
+    stage.viewing(&session).await?;
+    stage
+        .until("the stopped work", |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            pane.displayed_session_id.as_deref() == Some(session.as_str())
+                && !pane.is_session_archived()
+        })
+        .await?;
+    stage.press("work-resume", |app, cx| app.resume_viewed_work(cx))?;
+    stage
+        .until_real("the work started again", || provider.holds("guide-again"))
+        .await?;
+    stage
+        .until("the button that stops the work", |app, cx| {
+            app.thread_pane.read(cx).can_stop_composer_turn()
+        })
+        .await?;
+    stage.capture("21-started-again")?;
+    stage.press("thread-send-btn", |app, cx| {
+        app.thread_pane
+            .update(cx, |pane, cx| pane.stop_active_working_turn(cx));
+    })?;
+    let stopped = stage
+        .until_real("the work stopped again", || {
+            server
+                .task(&world.plain, "guide")
+                .is_ok_and(|task| task["status"] == "paused" && task["canResume"] == true)
+        })
+        .await;
+    stopped.map_err(|err| format!("{err}: {:?}", server.task(&world.plain, "guide")))?;
+    provider.release("guide-again");
+    check(
+        !server.session(&world.plain)["archivedAt"].is_null(),
+        "using the work must leave its conversation archived",
+    )
+}
+
+async fn archived_conversations_can_be_restored(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let server = &world.server;
+    let project = server.session(&world.pm)["projectId"].clone();
+    let agent = |title: &str, folder: Option<&Path>| {
+        let mut body = json!({
+            "projectId": project, "provider": "claude", "model": MODEL,
+            "autonomy": "supervised", "role": "agent", "title": title
+        });
+        if let Some(folder) = folder {
+            body["cwd"] = json!(folder);
+            body["worktreePath"] = json!(folder);
+        }
+        created_id(&server.ok("POST", "/api/sessions", Some(body)))
+    };
+    let source = agent("로그인 화면", None);
+    server.ok(
+        "POST",
+        &format!("/api/sessions/{source}/messages"),
+        Some(json!({"text": "로그인 문구를 봐 주세요"})),
+    );
+    stage
+        .until_real("the first conversation to answer", || {
+            server.session(&source)["status"] == "idle"
+        })
+        .await?;
+    let handed_off = server.ok(
+        "POST",
+        &format!("/api/sessions/{source}/handoff"),
+        Some(
+            json!({"provider": "claude", "title": "로그인 문구 정리", "note": "이어서 봐 주세요"}),
+        ),
+    );
+    let cleaned = created_id(&handed_off);
+    stage
+        .until_real("the handed off conversation to answer", || {
+            server.session(&cleaned)["status"] == "idle"
+        })
+        .await?;
+    let cleaned_folder = PathBuf::from(
+        server.session(&cleaned)["worktreePath"]
+            .as_str()
+            .expect("handed off folder"),
+    );
+    let workspace = PathBuf::from(server.session(&source)["cwd"].as_str().expect("cwd"));
+    let replaced_folder = world.provider.root.join("replaced-folder");
+    output_of(
+        "git",
+        &workspace,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            replaced_folder.to_str().expect("folder"),
+            "HEAD",
+        ],
+    );
+    let replaced = agent("폴더가 바뀐 대화", Some(&replaced_folder));
+    for id in [&cleaned, &replaced] {
+        server.ok(
+            "POST",
+            &format!("/api/sessions/{id}/archive"),
+            Some(json!({"force": false})),
+        );
+    }
+    check(
+        !cleaned_folder.exists() && replaced_folder.exists(),
+        "the server must clean only the folder it made",
+    )?;
+    std::fs::rename(&replaced_folder, replaced_folder.with_extension("moved"))
+        .map_err(|err| err.to_string())?;
+    std::fs::create_dir(&replaced_folder).map_err(|err| err.to_string())?;
+
+    let count = server.archived(&project).len();
+    open_archive(stage, count).await?;
+    stage.shows(
+        &[
+            "보관 해제",
+            "열기",
+            "작업 폴더는 정리됨",
+            "폴더가 바뀐 대화",
+        ],
+        &[],
+    )?;
+
+    restore(stage, &replaced)?;
+    let refused = "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.";
+    stage
+        .until("why the conversation stays archived", |app, cx| {
+            let modal = app.global_search_modal.read(cx);
+            modal.restore_note(&replaced).as_deref() == Some(refused)
+                && modal.directory_count() == Some(count)
+        })
+        .await?;
+    check(
+        !server.session(&replaced)["archivedAt"].is_null(),
+        "a refused restore must leave the conversation archived",
+    )?;
+    stage.shows(&[refused], &[])?;
+    stage.capture("16-restore-refused")?;
+
+    restore(stage, &replaced)?;
+    stage.press("directory-close", |app, cx| {
+        app.global_search_modal
+            .update(cx, |modal, cx| modal.cancel_directory(cx));
+    })?;
+    stage
+        .until("the reason after the archive list closed", |app, _| {
+            app.action_notice == Some((refused.to_string(), true))
+        })
+        .await?;
+    open_archive(stage, count).await?;
+
+    let folded = project.as_str().unwrap_or_default().to_string();
+    let open_before = stage.update(|app, cx| {
+        app.task_pane
+            .update(cx, |pane, cx| pane.toggle_project_collapse(&folded, cx));
+        app.active_session_id.clone()
+    })?;
+    restore(stage, &cleaned)?;
+    stage
+        .until("the restored conversation", |app, cx| {
+            app.global_search_modal.read(cx).directory_count() == Some(count - 1)
+                && app
+                    .task_pane
+                    .read(cx)
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == cleaned)
+        })
+        .await?;
+    check(
+        server.session(&cleaned)["archivedAt"].is_null(),
+        "the server must restore the conversation",
+    )?;
+    check(
+        stage.read(|app, cx| {
+            !app.task_pane.read(cx).collapsed_projects.contains(&folded)
+                && app.active_session_id == open_before
+        })?,
+        "restoring must unfold the project and keep the open conversation",
+    )?;
+    stage.shows(
+        &["로그인 문구 정리 대화를 되돌렸어요. 대화 목록에서 열 수 있어요."],
+        &[],
+    )?;
+    stage.capture("17-restored")?;
+
+    open_archived(stage, &project, &world.pm)?;
+    stage.reading_an_archived_conversation(&world.pm).await?;
+    stage.capture("18-archived-read-only")?;
+
+    open_archive(stage, count - 1).await?;
+    restore(stage, &world.pm)?;
+    stage
+        .until("the open conversation can be used again", |app, cx| {
+            !app.thread_pane.read(cx).is_session_archived()
+                && app.global_search_modal.read(cx).directory_count() == Some(count - 2)
+        })
+        .await
+}
+
 async fn narrow_window_folds_the_panel(stage: &mut Stage<'_>) -> Result<(), String> {
     stage.resize(SIDE_PANEL_MIN_WINDOW - 1.0).await?;
     check(
@@ -1560,6 +1869,10 @@ async fn run_journey(
     println!("work_panel_journey: archive and keep the work PASSED");
     archiving_a_conversation_can_stop_its_work(stage, world).await?;
     println!("work_panel_journey: archive and stop the work PASSED");
+    work_of_an_archived_conversation_can_be_controlled(stage, world).await?;
+    println!("work_panel_journey: control the work of an archived conversation PASSED");
+    archived_conversations_can_be_restored(stage, world).await?;
+    println!("work_panel_journey: restore a conversation PASSED");
     removing_a_project_stops_all_its_work(stage, world).await?;
     println!("work_panel_journey: remove a project and stop its work PASSED");
     Ok(())

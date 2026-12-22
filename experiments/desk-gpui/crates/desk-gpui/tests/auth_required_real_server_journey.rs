@@ -583,6 +583,7 @@ fn resolved_thread_loaded(
             archived: false,
             project_archived: false,
             project_id: None,
+            work_owner: None,
             last_user_prompt: None,
             subagents: None,
             user_questions: Vec::new(),

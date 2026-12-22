@@ -534,7 +534,9 @@ async fn project_archive_entries(
         if backend.connection_generation() != generation {
             return Err("연결이 변경됐습니다. 보관함을 다시 여세요.");
         }
-        entries.extend(sessions.into_iter().map(|session| {
+        entries.extend(sessions.into_iter().map(|archived| {
+            let detail = archived_detail(&archived, reports_pane::local_tz_offset_minutes());
+            let session = archived.session;
             let title = session
                 .title
                 .filter(|t| !t.trim().is_empty())
@@ -546,11 +548,7 @@ async fn project_archive_entries(
                 } else {
                     normalize_session_title(&title)
                 },
-                detail: format!(
-                    "{} · {}",
-                    session.provider,
-                    session.archived_at.unwrap_or_default()
-                ),
+                detail,
             }
         }));
         let Some(next) = next else {
@@ -561,6 +559,32 @@ async fn project_archive_entries(
         }
         cursor = Some(next);
     }
+}
+
+fn archived_detail(archived: &desk_protocol::ArchivedSession, tz_offset_minutes: i32) -> String {
+    let session = &archived.session;
+    let when = session
+        .archived_at
+        .as_deref()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| {
+            let (date, _, _) = schedule_pane::local_date_time_from_utc_ms(
+                at.timestamp_millis(),
+                tz_offset_minutes,
+            );
+            format!("{}월 {}일에 보관", date.month, date.day)
+        });
+    [
+        when,
+        Some(session.provider.clone()),
+        archived
+            .worktree_removed()
+            .then(|| "작업 폴더는 정리됨".to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 fn project_directory(
@@ -11154,7 +11178,7 @@ impl DeskApp {
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
                         }
-                        self.push_work_view(cx);
+                        self.note_work_owner(&session_id, payload.work_owner, cx);
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
                             generation,
@@ -15276,6 +15300,21 @@ impl DeskApp {
                         }
                         cx.notify();
                     }
+                }
+            }
+            BackendMsg::SessionUnarchived { session_id, result } => {
+                let listed = result.is_ok()
+                    && self
+                        .task_pane
+                        .update(cx, |pane, cx| pane.show_session(&session_id, cx));
+                let shown = self.global_search_modal.update(cx, |modal, cx| {
+                    modal.finish_restore(&session_id, result.map(|()| listed), cx)
+                });
+                if let Err(reason) = result
+                    && !shown
+                {
+                    self.action_notice = Some((reason.to_string(), true));
+                    cx.notify();
                 }
             }
             BackendMsg::RequestRemoveProject(project_id) => {
@@ -19793,11 +19832,11 @@ impl DeskApp {
     }
 
     fn view_archived_session(&mut self, pid: &str, sid: &str, cx: &mut Context<Self>) {
-        if self.center_mode == CenterMode::Project
-            && self.active_project_id.as_deref() == Some(pid)
-            && self.has_project(pid)
-        {
+        if self.has_project(pid) {
             self.search_return_focus = None;
+            self.active_project_id = Some(pid.to_owned());
+            self.center_mode = CenterMode::Project;
+            self.last_workspace_mode = CenterMode::Project;
             self.project_tab = ProjectTab::Chat;
             self.select_session(sid.to_owned(), cx);
             self.thread_pane.update(cx, |pane, cx| {
@@ -19821,13 +19860,19 @@ impl DeskApp {
             self.backend.connection_generation(),
         );
         if self.open_directory(
-            "보관함 · 읽기 전용 대화",
+            "보관함",
             Vec::new(),
             move |this, id, _, cx| this.view_archived_session(&pid, id, cx),
             cx,
         ) {
-            self.global_search_modal
-                .update(cx, |modal, cx| modal.load_directory(load, cx));
+            let backend = Arc::clone(&self.backend);
+            self.global_search_modal.update(cx, |modal, cx| {
+                modal.allow_restore(
+                    std::rc::Rc::new(move |id, _| backend.unarchive_session(id.to_string())),
+                    cx,
+                );
+                modal.load_directory(load, cx);
+            });
         }
     }
 
