@@ -1,4 +1,3 @@
-experiments/desk-gpui/crates/desk-protocol/tests/think_session_real_server_e2e.rs
 server-rs/crates/af-desk-server#lib
 server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs
 server-rs/crates/af-desk-server/tests/account_failover_session_e2e.rs
