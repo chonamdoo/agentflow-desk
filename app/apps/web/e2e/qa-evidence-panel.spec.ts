@@ -229,7 +229,7 @@ test("task QA tab shows manual evidence from the real server as observations, no
     });
     const otherRun = await submit("run-qa-evidence-2", "release_build", {});
     expect(android.verdict.status).toBe("observed_valid");
-    expect(manual.verdict.status).toBe("observed_valid");
+    expect(manual.verdict.status).toBe("build_unverified");
     const legacyRecord = {
       projectId: project.id,
       runId: RUN_ID,
@@ -269,11 +269,10 @@ test("task QA tab shows manual evidence from the real server as observations, no
     await expect(panel.getByTestId("qa-non-approval-disclaimer")).toContainText(
       "최종 완료 검증 및 스토어 승인 아님",
     );
-    for (const { evidenceId } of [android, manual]) {
-      await expect(panel.getByTestId(`qa-verdict-${evidenceId}`)).toHaveText(
-        "관찰 기록됨 · 승인 아님",
-      );
-    }
+    await expect(panel.getByTestId(`qa-verdict-${android.evidenceId}`)).toHaveText(
+      "관찰 기록됨 · 승인 아님",
+    );
+    await expect(panel.getByTestId(`qa-verdict-${manual.evidenceId}`)).toHaveText("빌드 미확인");
     await expect(card(android.evidenceId)).toContainText(LONG_PACKAGE);
     await expect(card(manual.evidenceId)).toContainText(
       `제출된 소스 커밋: ${SUBMITTED_SHA.slice(0, 12)}`,
