@@ -17,7 +17,7 @@ use crate::features::af_cli::cli::{
     resolve_af_project_cwd,
 };
 use crate::features::read_api::registry::Registry;
-use crate::orchestration::pm_work::READ_BOARD_MAX_AGE;
+use crate::orchestration::pm_work::{READ_BOARD_MAX_AGE, holds_work_tasks};
 use crate::orchestration::pm_work_view::WorkSnapshot;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
@@ -181,11 +181,9 @@ pub(crate) async fn change_pause(
     task: &PmWorkTask,
     pause: bool,
 ) -> Result<(), DbError> {
-    if !pause && run_db(ctx.db, |db| db.is_estop_active()).await? {
-        return Err(DbError::Conflict {
-            code: "estop_active",
-            message: "Desk emergency stop is active".to_string(),
-        });
+    if !pause {
+        let task_id = task.slice.slice_id.clone();
+        run_db(ctx.db, move |db| db.check_pm_work_task_resumable(&task_id)).await?;
     }
     if !task.runs_in_session() && task.slice.state != SliceState::Approved {
         change_run_pause(ctx, task, pause).await?;
@@ -401,19 +399,23 @@ where
     let mut snapshots = Vec::new();
     let mut archived = Vec::new();
     for session_id in &leaving.parents {
+        let id = session_id.clone();
+        let session = match run_db(ctx.db, move |db| db.get_session(&id)).await {
+            Ok(session) => session,
+            Err(err) => return db_reply(err),
+        };
+        if !holds_work_tasks(&session) {
+            continue;
+        }
+        if let Err(reply) = check_scope(ctx, session_id).await {
+            return Some(reply);
+        }
         match load_snapshot(ctx, session_id, Duration::ZERO).await {
             Ok(Some(snapshot)) => snapshots.push(snapshot),
             Ok(None) => continue,
             Err(err) => return db_reply(err),
         }
-        if let Err(reply) = check_scope(ctx, session_id).await {
-            return Some(reply);
-        }
-        let id = session_id.clone();
-        match run_db(ctx.db, move |db| Ok(db.get_session(&id)?.archived_at)).await {
-            Ok(archived_at) => archived.push(archived_at.is_some()),
-            Err(err) => return db_reply(err),
-        }
+        archived.push(session.archived_at.is_some());
     }
     let now = chrono::Utc::now();
     let open: Vec<(&PmWorkTask, Option<Value>)> = snapshots
@@ -1106,6 +1108,65 @@ mod tests {
             "served:\n{}",
             serde_json::to_string_pretty(&served).expect("pretty")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_phone_outside_the_project_is_refused_before_the_board_is_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut run = planned("run");
+        run.completion = WorkCompletion::Checks;
+        run.slice.declared_owned_paths_json = json!(["src/a.rs"]).to_string();
+        let bench = Bench::new(vec![run, planned("copy")]);
+        bench
+            .db
+            .claim_pm_work_run("slice-run", &[])
+            .expect("claim the run");
+        bench
+            .db
+            .recover_pm_swarm_slices_on_restart()
+            .expect("lose the start");
+        let log = bench.dir.join("af.log");
+        let af = bench.dir.join("af");
+        std::fs::write(
+            &af,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+                log.display()
+            ),
+        )
+        .expect("fake af");
+        std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(
+            bench.dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af.display().to_string() } }).to_string(),
+        )
+        .expect("tools lock");
+        let board_reads = || {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.starts_with("status "))
+                .count()
+        };
+
+        let archive = format!("/api/sessions/{}/archive", bench.pm);
+        let body = json!({});
+        let (status, denied) = bench
+            .call("mobile:standard", Method::POST, &archive, Some(&body))
+            .await;
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "{status}: {denied}"
+        );
+        assert!(denied.get("tasks").is_none(), "{denied}");
+        assert_eq!(board_reads(), 0);
+
+        let (status, blocked) = bench.call(OWNER, Method::POST, &archive, Some(&body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+        assert_eq!(blocked["error"]["code"], "work_tasks_active", "{blocked}");
+        assert_eq!(board_reads(), 1);
     }
 
     #[test]

@@ -135,6 +135,7 @@ case "${1:-}" in
   host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
   state-root) exit 1 ;;
   start)
+    if [ -f "__ROOT__/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "__ROOT__/af.log")
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"__ROOT__/wt"}\n' "$n" "$n"
     ;;
@@ -1966,9 +1967,26 @@ async fn requests_of_a_kept_conversation_stay_answerable() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(answered["idempotentReplay"], false, "{answered}");
     fx.held("two").await;
-    fx.until_status(&desk, &[("one", "done", None), ("two", "running", None)])
+    let view = fx
+        .until_status(&desk, &[("one", "done", None), ("two", "running", None)])
         .await;
+    let (status, replayed) = fx
+        .answer(
+            &one,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["idempotentReplay"], true, "{replayed}");
+    assert_eq!(replayed["seq"], answered["seq"], "{replayed}");
+    let (status, late) = fx
+        .answer(&one, json!({ "kind": "approval", "decision": "deny" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+    assert_eq!(late["error"]["code"], "request_already_settled", "{late}");
+    assert_eq!(fx.tasks(&desk).await["revision"], view["revision"]);
 
     let removal = "/api/af/project-remove";
     let blocked = fx
@@ -2084,4 +2102,108 @@ async fn a_run_that_just_finished_is_not_paused_from_an_old_board() {
     )
     .await;
     assert!(fx.af_calls("pause").is_empty());
+}
+
+fn a_run_and_a_draft() -> Value {
+    json!([
+        slice(
+            "app",
+            "claude",
+            json!({
+                "completion": "checks",
+                "ownedPaths": ["src/a.rs"],
+                "acceptanceCommand": "cargo test"
+            })
+        ),
+        slice("copy", "codex", json!({ "completion": "human_approval" })),
+    ])
+}
+
+#[tokio::test]
+async fn blocked_cancelled_and_refused_runs_are_not_shown_as_running() {
+    let fx = Fx::start("blocked").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    fx.held("copy").await;
+    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&started, "app");
+    let id = app["id"].as_str().unwrap();
+
+    fx.board(&desk, id, "run-1", json!({ "card_state": "BLOCKED" }));
+    let view = fx
+        .until_status(&desk, &[("app", "needs_review", Some("run_blocked"))])
+        .await;
+    let blocked = task(&view, "app");
+    assert_eq!(blocked["canPause"], false, "{blocked}");
+    assert_eq!(blocked["canResume"], false, "{blocked}");
+
+    fx.board(&desk, id, "run-1", json!({ "card_state": "CANCELLED" }));
+    fx.until_status(&desk, &[("app", "failed", Some("cancelled"))])
+        .await;
+}
+
+#[tokio::test]
+async fn a_start_the_core_refused_later_is_shown_as_a_failed_start() {
+    let fx = Fx::start("late-refusal").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fs::write(fx.root.join("no-answer"), "1").unwrap();
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    fx.held("copy").await;
+    let view = fx
+        .until_status(&desk, &[("app", "needs_review", Some("start_unknown"))])
+        .await;
+    let app = task(&view, "app");
+    let origin = format!("card:{}", app["id"].as_str().unwrap());
+    let mut board = json!([{
+        "id": desk.project_id,
+        "path": desk.dir.display().to_string(),
+        "runs": [],
+        "cards": [{ "key": origin, "origin": origin, "card_state": "CANCELLED", "run": null }],
+        "requests": [{ "origin": origin, "state": "cancelled", "run": null }],
+    }]);
+    fx.write_board(board.clone());
+    fx.until_status(&desk, &[("app", "failed", Some("cancelled"))])
+        .await;
+    board[0]["requests"][0]["refused"] = json!("capacity_exceeded");
+    fx.write_board(board);
+    fx.until_status(&desk, &[("app", "failed", Some("start_failed"))])
+        .await;
+}
+
+#[tokio::test]
+async fn a_run_of_a_removed_project_is_refused_before_the_core_resumes_it() {
+    let fx = Fx::start("removed").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    fx.held("copy").await;
+    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&started, "app");
+    let id = app["id"].as_str().unwrap();
+    fx.board(&desk, id, "run-1", json!({ "card_state": "WORKING" }));
+    fx.until(&desk, "the run on the board", |view| {
+        task(view, "app")["runId"] == "run-1"
+    })
+    .await;
+
+    fx.ok(
+        Method::DELETE,
+        &format!("/api/projects/{}", desk.project_id),
+        Some(json!({ "workTasks": "stop" })),
+    )
+    .await;
+    assert_eq!(fx.af_calls("pause").len(), 1);
+    fx.refused(
+        Method::POST,
+        &desk.action(&app, "resume"),
+        None,
+        (StatusCode::CONFLICT, "project_archived"),
+    )
+    .await;
+    assert!(fx.af_calls("resume").is_empty());
 }

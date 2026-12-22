@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
-    DbError, DeskDb, PmWorkTask, SliceState, WorkCompletion, WorkRequestPhase, WorkSendOutcome,
+    DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion, WorkRequestPhase,
+    WorkSendOutcome,
 };
 use af_protocol::host_mode::HostMode;
 use serde_json::{Value, json};
@@ -52,6 +53,10 @@ pub(crate) struct WorkTasks {
     finished: Mutex<HashMap<String, RunFacts>>,
     published: Mutex<HashMap<String, String>>,
     running: Mutex<JoinSet<()>>,
+}
+
+pub(crate) fn holds_work_tasks(session: &SessionRecord) -> bool {
+    session.role == "pm" && session.project_id.is_some()
 }
 
 impl WorkTasks {
@@ -160,7 +165,10 @@ impl WorkTasks {
         let parent = parent_session_id.to_string();
         let loaded = run_db(db, move |db| {
             let session = db.get_session(&parent)?;
-            let Some(mut project_id) = session.project_id.clone().filter(|_| session.role == "pm")
+            let Some(mut project_id) = session
+                .project_id
+                .clone()
+                .filter(|_| holds_work_tasks(&session))
             else {
                 return Ok(None);
             };
