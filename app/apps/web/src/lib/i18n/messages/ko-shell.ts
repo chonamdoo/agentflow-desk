@@ -43,8 +43,15 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "hostHold.unfold": "펼치기",
   "hostHold.resume": "다시 시작",
   "hostHold.resuming": "다시 시작하는 중…",
-  "hostHold.resumed": "다시 시작을 요청했어요. 서버가 새로 켜지는 동안 연결이 잠깐 끊겨요.",
-  "hostHold.resumeError": "다시 시작하지 못했어요",
+  "hostHold.resumed":
+    "다시 시작을 요청했어요. 서버가 새로 켜지는 동안 연결이 잠깐 끊겨요. 멈춘 대화는 이어서 시키면 돼요.",
+  "hostHold.failed":
+    "다시 시작하는 명령이 실패했어요. 서버가 있는 컴퓨터를 확인하고 다시 눌러 주세요.",
+  "hostHold.lost": "서버의 답을 받지 못했어요. 연결을 확인하고, 아직 멈춰 있으면 다시 눌러 주세요.",
+  "hostHold.outside":
+    "이 서버는 앱에서 다시 시작할 수 없어요. 서버가 있는 컴퓨터에서 다시 시작해 주세요.",
+  "hostHold.busy": "이미 다시 시작하는 중이거나 멈춰 있지 않아요. 잠시 뒤 상태를 확인해 주세요.",
+  "hostHold.refused": "다시 시작하지 못했어요. 서버가 {status}번 오류로 답했어요.",
   "hostHold.lockedTitle": "읽기만 할 수 있어요",
   "hostHold.lockedBody":
     "저장 공간이 다른 컴퓨터의 것이에요. 여기서는 풀 수 없어요. 원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요. 그다음 원격 컴퓨터에서 AgentFlow 서버를 멈추고 터미널에서 실행하세요.",

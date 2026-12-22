@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("the stopped note folds to one line and still says the server is stopped", async ({
+test("the stopped note folds to one line and says why it can't start again", async ({
   page,
 }, info) => {
   const server = await startE2eServer({
@@ -35,6 +35,20 @@ test("the stopped note folds to one line and still says the server is stopped", 
     await page.screenshot({ path: info.outputPath("folded-narrow.png") });
     await note.getByRole("button", { name: "펼치기" }).click();
     await page.screenshot({ path: info.outputPath("open-narrow.png") });
+
+    const restart = note.getByRole("button", { name: "다시 시작" });
+    await page.route("**/api/host/resume", (route) => route.abort());
+    await restart.click();
+    await expect(note).toContainText("서버의 답을 받지 못했어요");
+    await expect(restart).toBeEnabled();
+    await page.screenshot({ path: info.outputPath("lost-narrow.png") });
+    await page.unroute("**/api/host/resume");
+    await restart.click();
+    await expect(note).toContainText("이 서버는 앱에서 다시 시작할 수 없어요");
+    await expect(restart).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("outside-narrow.png") });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.screenshot({ path: info.outputPath("outside.png") });
   } finally {
     await server.stop();
   }

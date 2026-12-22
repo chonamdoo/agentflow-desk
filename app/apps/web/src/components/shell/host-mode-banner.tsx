@@ -4,6 +4,7 @@ import { Fragment, useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { HostMode } from "@/generated/contracts";
 import { useClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { formatDisconnectClock, probeHostHealth } from "@/lib/host-connection";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -102,17 +103,99 @@ function HostCommands({ commands }: { commands: readonly (readonly string[])[] }
   );
 }
 
-export function HostModeBanner() {
+const RESUME_FAILURES = {
+  host_resume_failed: "failed",
+  host_resume_unavailable: "outside",
+  host_resume_forbidden: "busy",
+} as const;
+
+function resumeFailure(
+  err: unknown,
+  t: ReturnType<typeof useI18n>["t"],
+): { outside: boolean; text: string } {
+  if (!(err instanceof ApiRequestError) || err.status === 0) {
+    return { outside: false, text: t("hostHold.lost") };
+  }
+  const kind = RESUME_FAILURES[err.code as keyof typeof RESUME_FAILURES];
+  return kind
+    ? { outside: kind === "outside", text: t(`hostHold.${kind}`) }
+    : { outside: false, text: t("hostHold.refused", { status: err.status }) };
+}
+
+function BootHoldNote({ canResume }: { canResume: boolean | undefined }) {
   const client = useClient();
   const { t } = useI18n();
   const queryClient = useQueryClient();
+  const disconnected = useConnectionStore((s) => s.disconnected);
+  const [resuming, setResuming] = useState(false);
+  const [folded, setFolded] = useState(false);
+  const [error, setError] = useState<{ cause: unknown } | null>(null);
+  const failure = error && resumeFailure(error.cause, t);
+  const outside = canResume === false || failure?.outside === true;
+  const body = outside ? t("hostHold.outside") : (failure?.text ?? t("hostHold.body"));
+
+  const onResume = async () => {
+    setResuming(true);
+    setError(null);
+    try {
+      await client.resumeHost();
+      toast.success(t("hostHold.resumed"));
+    } catch (err) {
+      setError({ cause: err });
+      setFolded(false);
+    } finally {
+      setResuming(false);
+      void queryClient.invalidateQueries({ queryKey: hostStatusQueryKey });
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    }
+  };
+
+  return (
+    <div
+      role="status"
+      data-testid="host-mode-banner"
+      data-mode="boot-hold"
+      data-m="hold"
+      className="rm-mode animate-rise shrink-0"
+    >
+      <span className="g">
+        <PauseCircle className="size-4" aria-hidden="true" />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="font-semibold text-[var(--fg)]">{t("hostHold.title")}</div>
+        {!folded && <p className="mt-0.5 text-3xs text-[var(--fg3)]">{body}</p>}
+      </div>
+      <button
+        type="button"
+        aria-expanded={!folded}
+        onClick={() => setFolded(!folded)}
+        className="btn sm shrink-0"
+      >
+        {t(folded ? "hostHold.unfold" : "hostHold.fold")}
+      </button>
+      {canResume && !outside && (
+        <button
+          type="button"
+          data-testid="host-mode-resume-button"
+          disabled={resuming || disconnected}
+          onClick={() => void onResume()}
+          className="btn action sm shrink-0"
+        >
+          <Play className="size-3 fill-current" aria-hidden="true" />
+          <span>{t(resuming ? "hostHold.resuming" : "hostHold.resume")}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function HostModeBanner() {
+  const client = useClient();
+  const { t } = useI18n();
   const snapshotHostMode = useSnapshotData((s) => s.hostMode, undefined);
   const storeHostMode = useConnectionStore((s) => s.hostMode);
   const storeCanResume = useConnectionStore((s) => s.hostCanResume);
-  const disconnected = useConnectionStore((s) => s.disconnected);
   const setHostStatus = useConnectionStore((s) => s.setHostStatus);
-  const [resuming, setResuming] = useState(false);
-  const [folded, setFolded] = useState(false);
 
   const shouldQueryHostStatus =
     client.kind === "http" && (snapshotHostMode !== undefined || storeHostMode !== "normal");
@@ -136,66 +219,9 @@ export function HostModeBanner() {
 
   if (effectiveMode === "normal") return null;
 
-  const canResume =
-    effectiveMode === "boot-hold" &&
-    (hostStatusQuery.data ? hostStatusQuery.data.canResume : storeCanResume);
-
-  const onResume = async () => {
-    if (!canResume || disconnected) return;
-    setResuming(true);
-    try {
-      await client.resumeHost();
-      toast.success(t("hostHold.resumed"));
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: hostStatusQueryKey }),
-        queryClient.invalidateQueries({ queryKey: snapshotKey }),
-      ]);
-    } catch (err) {
-      toast.error(t("hostHold.resumeError"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setResuming(false);
-    }
-  };
-
   if (effectiveMode === "boot-hold") {
     return (
-      <div
-        role="status"
-        data-testid="host-mode-banner"
-        data-mode="boot-hold"
-        data-m="hold"
-        className="rm-mode animate-rise shrink-0"
-      >
-        <span className="g">
-          <PauseCircle className="size-4" aria-hidden="true" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="font-semibold text-[var(--fg)]">{t("hostHold.title")}</div>
-          {!folded && <p className="mt-0.5 text-3xs text-[var(--fg3)]">{t("hostHold.body")}</p>}
-        </div>
-        <button
-          type="button"
-          aria-expanded={!folded}
-          onClick={() => setFolded(!folded)}
-          className="btn sm shrink-0"
-        >
-          {t(folded ? "hostHold.unfold" : "hostHold.fold")}
-        </button>
-        {canResume && (
-          <button
-            type="button"
-            data-testid="host-mode-resume-button"
-            disabled={resuming || disconnected}
-            onClick={() => void onResume()}
-            className="btn action sm shrink-0"
-          >
-            <Play className="size-3 fill-current" aria-hidden="true" />
-            <span>{t(resuming ? "hostHold.resuming" : "hostHold.resume")}</span>
-          </button>
-        )}
-      </div>
+      <BootHoldNote canResume={hostStatusQuery.data?.canResume ?? (storeCanResume || undefined)} />
     );
   }
 

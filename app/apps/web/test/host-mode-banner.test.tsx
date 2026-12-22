@@ -143,6 +143,44 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       expect(useConnectionStore.getState().hostInstanceId).toBe("inst-ro");
     });
     expect(screen.queryByTestId("host-mode-resume-button")).toBeNull();
+    expect(banner.textContent).toContain("이 서버는 앱에서 다시 시작할 수 없어요");
+  });
+
+  it.each([
+    [502, "host_resume_failed", "다시 시작하는 명령이 실패했어요", true],
+    [500, "host_resume_unavailable", "이 서버는 앱에서 다시 시작할 수 없어요", false],
+    [409, "host_resume_forbidden", "이미 다시 시작하는 중이거나 멈춰 있지 않아요", true],
+    [503, "something_new", "서버가 503번 오류로 답했어요", true],
+    [0, "", "서버의 답을 받지 못했어요", true],
+  ])("tells a %i %s refusal without the raw server answer", async (status, code, text, retry) => {
+    const snap = await snapshotWithMode("boot-hold");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snap);
+        if (url.endsWith("/api/host/status")) {
+          return Response.json({
+            mode: "boot-hold",
+            headlessHost: true,
+            canResume: true,
+            instanceId: "inst-1",
+          });
+        }
+        if (status === 0) throw new TypeError("Network unreachable");
+        return Response.json(
+          { error: { code, message: "Command failed: /bin/sh -c secret" } },
+          { status },
+        );
+      }),
+    );
+
+    renderWithClient(<HostModeBanner />, createHttpClient("http://desk"));
+    const banner = await screen.findByTestId("host-mode-banner");
+    fireEvent.click(await within(banner).findByTestId("host-mode-resume-button"));
+    await waitFor(() => expect(banner.textContent).toContain(text));
+    expect(banner.textContent).toContain("컴퓨터를 다시 켠 뒤 멈춰 있어요");
+    expect(document.body.textContent).not.toContain("secret");
+    expect(screen.queryByTestId("host-mode-resume-button") !== null).toBe(retry);
   });
 
   it("renders quarantine banner as read-only with af-desk-host host adopt guidance and no resume button", async () => {

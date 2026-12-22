@@ -39,8 +39,15 @@ export const enShell = {
   "hostHold.resume": "Start again",
   "hostHold.resuming": "Starting again…",
   "hostHold.resumed":
-    "Asked the server to start again. The connection drops for a moment while it restarts.",
-  "hostHold.resumeError": "Couldn't start again",
+    "Asked the server to start again. The connection drops for a moment while it restarts. Continue stopped chats where you left off.",
+  "hostHold.failed":
+    "The command to start again failed. Check the computer the server is on, then try again.",
+  "hostHold.lost":
+    "No answer from the server. Check the connection, and if it is still stopped, try again.",
+  "hostHold.outside":
+    "This server can't be started again from the app. Start it again on the computer it is on.",
+  "hostHold.busy": "It is already starting again, or it isn't stopped. Check again in a moment.",
+  "hostHold.refused": "Couldn't start again. The server answered with error {status}.",
   "hostHold.lockedTitle": "Read-only for now",
   "hostHold.lockedBody":
     "This storage belongs to another computer, and you can't unlock it from here. Retire the original computer, then revoke its GitHub sign-in and Tailscale connection. After that, stop the AgentFlow server on the remote computer and run this in its terminal.",
