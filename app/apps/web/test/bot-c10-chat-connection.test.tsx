@@ -1726,7 +1726,10 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     [
       "nothing back after the account changed",
       () => {
-        act(() => useConnectionStore.setState({ accountScope: "user-2" }));
+        act(() => {
+          useConnectionStore.setState({ accountScope: "user-2" });
+          useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
+        });
       },
       false,
     ],

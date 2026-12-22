@@ -538,6 +538,10 @@ useConnectionStore.subscribe((next, prev) => {
 
 let verifiedScope = useConnectionStore.getState().draftScope;
 useConnectionStore.subscribe((next, prev) => {
+  if (next.auth !== "ok") {
+    verifiedScope = null;
+    return;
+  }
   const settled = next.draftScope !== null || (prev.checkingDrafts && !next.checkingDrafts);
   if (!settled || next.draftScope === verifiedScope) return;
   const changed =
