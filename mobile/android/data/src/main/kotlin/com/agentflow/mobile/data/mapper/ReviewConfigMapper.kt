@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.model.ReviewPolicyDraft
 import com.agentflow.mobile.core.model.ReviewPolicyDrafts
 import com.agentflow.mobile.core.model.ReviewPolicySlot
 import com.agentflow.mobile.core.model.ReviewUnit
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.dto.AfRunDto
 import com.agentflow.mobile.core.network.dto.RateLimitWindowDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
@@ -177,7 +178,7 @@ object ReviewConfigMapper {
         val parsed = body?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
         val error = parsed?.obj("error")
         val code = error?.str("code") ?: parsed?.str("code") ?: "http_$httpStatus"
-        val message = error?.str("message") ?: parsed?.str("message") ?: "HTTP $httpStatus"
+        val message = serverErrorMessageKo(code, error?.str("message") ?: parsed?.str("message")) ?: "HTTP $httpStatus"
         return ReviewPolicyDrafts.describeError(code, message)
     }
 

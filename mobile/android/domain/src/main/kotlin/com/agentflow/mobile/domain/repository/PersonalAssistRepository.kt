@@ -63,6 +63,8 @@ interface PersonalAssistRepository {
         action: PersonalActionSummaryModel,
     ): PersonalAssistResult<PersonalActionSummaryModel>
 
+    suspend fun reconcilePersonalAction(actionId: String): PersonalAssistResult<PersonalActionSummaryModel>
+
     suspend fun fetchWebHandoffSessionStatus(
         sessionId: String,
     ): PersonalAssistResult<PersonalWebHandoffStatusModel>

@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.A2UiSurfaceReader
 import com.agentflow.mobile.core.model.A2UiValidationResult
 import com.agentflow.mobile.core.model.BotBrowserActivityState
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
@@ -141,7 +142,7 @@ object AgUiStateReducer {
                     threadId = event.threadId,
                     activeRunId = event.runId,
                     isRunning = false,
-                    lastError = if (event.code != null) "${event.code}: ${event.message}" else event.message,
+                    lastError = serverErrorMessageKo(event.code, event.message) ?: "명령 또는 도구 실행을 완료하지 못했습니다.",
                     activeSteps = if (state.activeInterrupt == null) persistentListOf() else state.activeSteps,
                     liveProgressLabel = null,
                     liveProgressPhase = null,

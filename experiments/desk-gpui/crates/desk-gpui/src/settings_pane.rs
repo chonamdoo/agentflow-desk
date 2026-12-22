@@ -766,6 +766,7 @@ pub struct SettingsPane {
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
     pub raw_providers: Vec<PickerProvider>,
+    one_shot_provider_ids: Vec<String>,
     pub role_providers: Vec<PickerProvider>,
     pub projects: Vec<Project>,
     pub project_ci_env: HashMap<String, bool>,
@@ -839,6 +840,7 @@ impl SettingsPane {
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
             raw_providers: Vec::new(),
+            one_shot_provider_ids: Vec::new(),
             role_providers: Vec::new(),
             projects: Vec::new(),
             project_ci_env: HashMap::new(),
@@ -1048,6 +1050,7 @@ impl SettingsPane {
             self.sync_compaction_input();
         }
         self.raw_providers = parse_picker_providers(raw_providers);
+        self.one_shot_provider_ids = Self::one_shot_provider_ids(raw_providers);
         self.role_providers = crate::model_picker::parse_picker_providers_with_settings(
             raw_providers,
             &self.settings.models,
@@ -2095,17 +2098,31 @@ impl SettingsPane {
         controls
     }
 
+    fn one_shot_provider_ids(providers: &[ProviderInfo]) -> Vec<String> {
+        providers
+            .iter()
+            .filter(|p| p.capabilities.get("oneShot").and_then(Value::as_bool) == Some(true))
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
     fn resolve_next_utility_model_choice(
         capabilities: Option<&Capabilities>,
         current_provider: &str,
         enabled_providers: &[&PickerProvider],
+        one_shot_provider_ids: &[String],
     ) -> Option<(String, Option<String>)> {
         if !desk_protocol::is_capability_available(capabilities, CapabilityId::SettingsUtilityModel)
         {
             return None;
         }
         let mut choices = vec!["auto".to_string()];
-        choices.extend(enabled_providers.iter().map(|p| p.id.clone()));
+        choices.extend(
+            enabled_providers
+                .iter()
+                .filter(|p| one_shot_provider_ids.contains(&p.id))
+                .map(|p| p.id.clone()),
+        );
         let next_idx = choices
             .iter()
             .position(|c| c == current_provider)
@@ -2130,6 +2147,7 @@ impl SettingsPane {
             self.capabilities.as_ref(),
             &self.settings.utility_model.provider,
             &enabled,
+            &self.one_shot_provider_ids,
         ) else {
             return;
         };
@@ -3095,7 +3113,7 @@ impl SettingsPane {
                         palette,
                         "PR 검사 실패 · 리뷰 자동 전달",
                         Some(
-                            "세션이 연 PR의 CI 실패나 리뷰 요청을 자동으로 전달합니다.".to_string(),
+                            "직접 시작한 세션의 PR에서 검사 실패·신뢰된 수정 요청·충돌이 생기면 확인 항목과 PR 피드백 자동화 이벤트를 만듭니다. 커밋당 1회, PR당 최대 3회이며 세션에는 직접 보내지 않습니다.".to_string(),
                         ),
                         Self::render_toggle_button(
                             "settings-sessions-pr-feedback",
@@ -3628,16 +3646,29 @@ impl SettingsPane {
                 .utility_model
                 .model
                 .clone()
-                .unwrap_or_else(|| "가장 작은 모델 자동 선택".to_string());
+                .unwrap_or_else(|| {
+                    if util_prov == "auto" {
+                        "모델 없이 로컬 규칙만 사용".to_string()
+                    } else {
+                        "기본 모델".to_string()
+                    }
+                });
             let mut util_card = Self::render_section_card(
                 palette,
                 "보조(Utility) 모델",
-                Some("제목 생성, 요약 등 보조 작업에 사용하는 가벼운 모델입니다."),
+                Some("제목·후속 제안·요약에 쓸 모델입니다. auto에서는 모델을 부르지 않습니다."),
             );
+            let util_detail = match self.raw_providers.iter().find(|p| p.id == util_prov) {
+                Some(p) if !self.one_shot_provider_ids.contains(&p.id) => format!(
+                    "현재: {} · 단발 글 호출을 지원하지 않아 모델을 부르지 않습니다. 다른 모델을 고르세요.",
+                    p.display_name
+                ),
+                _ => format!("현재: {util_prov} · {util_model}"),
+            };
             util_card = util_card.child(Self::render_setting_row(
                 palette,
                 "보조 모델 선택",
-                Some(format!("현재: {util_prov} · {util_model}")),
+                Some(util_detail),
                 Self::render_action_button(
                     "settings-utility-provider-cycle",
                     format!("전환: {util_prov}"),
@@ -3651,11 +3682,7 @@ impl SettingsPane {
             for (job_key, job_label, checked) in [
                 ("followups", "후속 제안 생성", jobs.followups),
                 ("sessionTitles", "세션 제목 자동 생성", jobs.session_titles),
-                (
-                    "noticeSummaries",
-                    "PM 알림 한 줄 요약",
-                    jobs.notice_summaries,
-                ),
+                ("noticeSummaries", "확인 알림 요약", jobs.notice_summaries),
                 ("handoffSummaries", "핸드오프 요약", jobs.handoff_summaries),
             ] {
                 util_card = util_card.child(Self::render_setting_row(
@@ -6409,7 +6436,7 @@ pub fn measure_settings_pane_layout_in_window(
         ProviderInfo {
             id: "claude".to_string(),
             display_name: "Claude".to_string(),
-            capabilities: json!({ "reasoningEffort": true }),
+            capabilities: json!({ "reasoningEffort": true, "oneShot": true }),
             models: vec![
                 json!({
                     "id": "opus",
@@ -7157,6 +7184,13 @@ pub fn measure_settings_pane_layout_in_window(
             enabled_ok.settings.utility_model.provider
         ));
     }
+    gated_pane.update(cx, |p, cx| p.cycle_utility_provider(cx));
+    if gated_pane.read(cx).settings.utility_model.provider != "auto" {
+        return Err(
+            "SettingsPane must not offer providers without one-shot calls as utility model"
+                .to_string(),
+        );
+    }
 
     Ok(measurements)
 }
@@ -7712,19 +7746,26 @@ mod tests {
 
         use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityUnavailableReason};
 
-        let providers = crate::model_picker::parse_picker_providers(&[ProviderInfo {
-            id: "claude".to_string(),
-            display_name: "Claude".to_string(),
-            capabilities: json!({ "reasoningEffort": true }),
+        let info = |id: &str, capabilities| ProviderInfo {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            capabilities,
             models: vec![
-                json!({ "id": "opus", "label": "Opus" }),
-                json!({ "id": "sonnet", "label": "Sonnet" }),
+                json!({ "id": "large", "label": "Large" }),
+                json!({ "id": "small", "label": "Small" }),
             ],
-        }]);
+        };
+        let infos = [
+            info("future-c", json!({})),
+            info("future-b", json!({ "oneShot": false })),
+            info("future-a", json!({ "oneShot": true })),
+        ];
+        let one_shot = SettingsPane::one_shot_provider_ids(&infos);
+        let providers = crate::model_picker::parse_picker_providers(&infos);
         let refs: Vec<&PickerProvider> = providers.iter().collect();
 
         assert_eq!(
-            SettingsPane::resolve_next_utility_model_choice(None, "auto", &refs),
+            SettingsPane::resolve_next_utility_model_choice(None, "auto", &refs, &one_shot),
             None
         );
 
@@ -7746,7 +7787,12 @@ mod tests {
             ]),
         };
         assert_eq!(
-            SettingsPane::resolve_next_utility_model_choice(Some(&disabled_caps), "auto", &refs),
+            SettingsPane::resolve_next_utility_model_choice(
+                Some(&disabled_caps),
+                "auto",
+                &refs,
+                &one_shot
+            ),
             None
         );
 
@@ -7764,8 +7810,22 @@ mod tests {
             ]),
         };
         assert_eq!(
-            SettingsPane::resolve_next_utility_model_choice(Some(&enabled_caps), "auto", &refs),
-            Some(("claude".to_string(), Some("sonnet".to_string())))
+            SettingsPane::resolve_next_utility_model_choice(
+                Some(&enabled_caps),
+                "auto",
+                &refs,
+                &one_shot
+            ),
+            Some(("future-a".to_string(), Some("small".to_string())))
+        );
+        assert_eq!(
+            SettingsPane::resolve_next_utility_model_choice(
+                Some(&enabled_caps),
+                "future-a",
+                &refs,
+                &one_shot
+            ),
+            Some(("auto".to_string(), None))
         );
     }
 
