@@ -283,7 +283,7 @@ describe("Shell and page controls", () => {
       },
     );
     fireEvent.click(await screen.findByTestId("ambient-actions"));
-    expect(await screen.findByText("전체 봇 멈춤")).toBeTruthy();
+    expect(await screen.findByText("전체 정지")).toBeTruthy();
     bar.unmount();
 
     renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
