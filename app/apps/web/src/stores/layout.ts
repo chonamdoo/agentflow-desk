@@ -122,7 +122,7 @@ export const useLayoutStore = create<LayoutState>()(
       rightTab: "diff",
       childThread: null,
       sideChat: null,
-      expandedProjects: { "p-storefront": true, "p-billing": true },
+      expandedProjects: {},
       activeRightSessionId: null,
       dismissedRightForSession: {},
       setSidebarWidth: (w) =>

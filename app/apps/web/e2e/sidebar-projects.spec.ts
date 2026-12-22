@@ -66,7 +66,7 @@ test("sidebar keeps the active project, filters pinned rows and restores the old
     await expect(projects).toContainText("· 1");
     await search.clear();
     await expect(rows).toHaveCount(24);
-    await active.click();
+    await expect(active).toHaveAttribute("aria-expanded", "true");
     const tasks = sidebar.getByTestId(`sidebar-project-tasks-${projectId}`);
     await expect(tasks.getByRole("link")).toHaveCount(40);
     await tasks.hover();

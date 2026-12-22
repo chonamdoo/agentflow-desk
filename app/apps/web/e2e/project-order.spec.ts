@@ -95,11 +95,11 @@ test("pin a project, reorder by drag, and keep the order after a reload", async 
 
   await test.step("a click still expands a project after dragging", async () => {
     const toggle = head(beta).getByTestId(`sidebar-project-toggle-${beta}`);
-    await expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
   });
 
   await test.step("the order and the pin survive a reload", async () => {
