@@ -582,7 +582,17 @@ data class SnapshotResponseDto(
     val af: AfStateDto? = null,
     val hostMode: String? = null,
     val capabilities: CapabilitiesSnapshotDto? = null,
+    val runner: RunnerSnapshotDto? = null,
 )
+
+@Serializable
+data class RunnerSnapshotDto(val providers: List<RunnerProviderDto>? = null)
+
+@Serializable
+data class RunnerProviderDto(val id: String = "", val capabilities: RunnerProviderCapabilitiesDto? = null)
+
+@Serializable
+data class RunnerProviderCapabilitiesDto(val readOnly: Boolean? = null)
 
 @Serializable
 data class RoomMemberDto(

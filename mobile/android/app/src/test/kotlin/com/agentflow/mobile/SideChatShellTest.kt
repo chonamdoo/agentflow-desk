@@ -53,12 +53,15 @@ class SideChatShellTest {
     private var capability = "available"
 
     @Volatile
+    private var readOnlyProviders = true
+
+    @Volatile
     private var refusal: MockResponse? = null
     private val store by lazy {
         EncryptedHostProfileStore(RuntimeEnvironment.getApplication(), KeystoreTokenCipher(), NetworkModule.provideJson())
     }
 
-    private val main = """{"id":"s-main","projectId":"p-alpha","title":"신청 화면","status":"running","role":"pm","updatedAt":"2026-12-01T00:00:00Z"}"""
+    private val main = """{"id":"s-main","projectId":"p-alpha","title":"신청 화면","status":"running","role":"pm","provider":"runner-a","updatedAt":"2026-12-01T00:00:00Z"}"""
     private val side = """{"id":"s-side","projectId":"p-alpha","title":"남은 자리는 어디에서 계산해?","status":"idle","role":"agent",
         "parentSessionId":"s-main","forkedFrom":{"sessionId":"s-main","checkpoint":null,"kind":"side_chat"},"updatedAt":"2026-12-05T00:00:00Z"}"""
 
@@ -78,6 +81,7 @@ class SideChatShellTest {
                     "/api/snapshot" -> MockResponse().setBody(
                         """{"seq":1,"projects":[{"id":"p-alpha","name":"Alpha"}],
                            "sessions":[${listOfNotNull(main, side.takeIf { asked.isNotEmpty() }).joinToString(",")}],
+                           "runner":{"providers":[{"id":"runner-a","capabilities":{"readOnly":$readOnlyProviders}},{"id":"runner-b","capabilities":{"readOnly":false}}]},
                            "capabilities":{"schema":1,"items":{"sessions.side_chat":{"state":"$capability"}}}}""",
                     )
                     "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
@@ -213,6 +217,16 @@ class SideChatShellTest {
         ask("남은 자리는 어디에서 계산해?")
         await("보관한 대화예요")
         composeRule.onNode(sideInput).assertTextContains("남은 자리는 어디에서 계산해?")
+    }
+
+    @Test
+    fun theEntryExplainsWhyThisConversationCannotTakeASideQuestion() {
+        readOnlyProviders = false
+        launch()
+        openTools()
+        composeRule.onNodeWithTag("composer-side-chat-option").assertIsNotEnabled()
+        composeRule.onNodeWithText("읽기만 하게 할 수 없어서", substring = true).assertIsDisplayed()
+        assertTrue(writes.none { it.first.startsWith("/api/sessions/") })
     }
 
     @Test

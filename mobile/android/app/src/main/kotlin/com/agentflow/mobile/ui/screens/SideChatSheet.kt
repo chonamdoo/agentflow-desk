@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.ui.components.AskAside
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.viewmodel.SideChatUiState
 import kotlinx.collections.immutable.ImmutableList
@@ -42,7 +43,7 @@ import kotlinx.collections.immutable.ImmutableList
 internal data class SideChatUi(
     val state: SideChatUiState,
     val past: ImmutableList<ProjectSessionSummary>,
-    val onOpen: () -> Unit,
+    val entry: AskAside,
     val onClose: () -> Unit,
     val onEdit: (String) -> Unit,
     val onAsk: () -> Unit,

@@ -586,7 +586,7 @@ internal fun ProjectSessionScreen(
                     onPickPhoto = picker.launchPhotoPicker,
                     onPickFile = picker.launchFilePicker,
                     onOpenRecallQuote = recallActions.onOpenSearchSheet,
-                    onAskAside = sideChat?.takeIf { session != null && !session.isArchived && session.sideChatOf == null }?.onOpen,
+                    askAside = sideChat?.takeIf { session != null && !session.isArchived && session.sideChatOf == null }?.entry,
                 )
             }
         }

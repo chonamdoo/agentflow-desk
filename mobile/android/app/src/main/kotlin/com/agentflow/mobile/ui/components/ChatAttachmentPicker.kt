@@ -206,6 +206,8 @@ internal fun rememberChatAttachmentPicker(
     }
 }
 
+internal class AskAside(val blockedReason: String?, val onOpen: () -> Unit)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatAttachmentSheet(
@@ -214,7 +216,7 @@ internal fun ChatAttachmentSheet(
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
     onOpenRecallQuote: (() -> Unit)? = null,
-    onAskAside: (() -> Unit)? = null,
+    askAside: AskAside? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     ModalBottomSheet(
@@ -274,15 +276,16 @@ internal fun ChatAttachmentSheet(
                     },
                 )
             }
-            if (onAskAside != null) {
+            if (askAside != null) {
                 AttachmentSheetOption(
                     icon = Icons.Rounded.QuestionAnswer,
                     title = "잠깐 물어보기",
-                    subtitle = "하던 대화를 건드리지 않고 따로 물어봅니다",
+                    subtitle = askAside.blockedReason ?: "하던 대화를 건드리지 않고 따로 물어봅니다",
+                    enabled = askAside.blockedReason == null,
                     modifier = Modifier.testTag("composer-side-chat-option"),
                     onClick = {
                         onDismiss()
-                        onAskAside()
+                        askAside.onOpen()
                     },
                 )
             }
@@ -297,6 +300,7 @@ private fun AttachmentSheetOption(
     subtitle: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
@@ -306,7 +310,7 @@ private fun AttachmentSheetOption(
             .clip(shape)
             .background(tokens.s2, shape)
             .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .clickable(role = Role.Button, onClickLabel = title, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = title, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
@@ -321,7 +325,7 @@ private fun AttachmentSheetOption(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
-                color = tokens.fg,
+                color = if (enabled) tokens.fg else tokens.fg3,
             )
             Text(
                 text = subtitle,

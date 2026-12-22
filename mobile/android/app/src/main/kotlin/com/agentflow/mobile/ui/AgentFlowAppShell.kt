@@ -61,6 +61,7 @@ import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.resolveChatStart
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.navigation.showChat
+import com.agentflow.mobile.ui.components.AskAside
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -987,7 +988,12 @@ fun AgentFlowAppShell(
                             SideChatUi(
                                 state = sideChatState,
                                 past = pastSideChats,
-                                onOpen = sideChatViewModel::open,
+                                entry = AskAside(
+                                    blockedReason = "이 대화의 AI는 읽기만 하게 할 수 없어서 따로 물어볼 수 없어요.".takeIf {
+                                        projectSessionState.session?.provider?.trim()?.lowercase() in snapshot?.providersWithoutReadOnly.orEmpty()
+                                    },
+                                    onOpen = sideChatViewModel::open,
+                                ),
                                 onClose = sideChatViewModel::close,
                                 onEdit = sideChatViewModel::edit,
                                 onAsk = { sideChatViewModel.ask(homeViewModel::refresh) },
