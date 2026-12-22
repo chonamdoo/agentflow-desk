@@ -62,7 +62,7 @@ fn delegate_af_unavailable() -> DbError {
     }
 }
 
-fn jstr<'a>(v: &'a Value, k: &str) -> &'a str {
+pub(crate) fn jstr<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 fn jlen(v: &Value) -> usize {
@@ -103,7 +103,7 @@ fn has_row(c: &Connection, tbl: &str, col: &str, id: &str) -> Result<bool, DbErr
         .is_some())
 }
 
-fn check_estop(c: &Connection) -> Result<(), DbError> {
+pub(crate) fn check_estop(c: &Connection) -> Result<(), DbError> {
     let f: Option<String> = c
         .query_row(
             "SELECT value FROM desk_flags WHERE key='estop' LIMIT 1",
@@ -133,7 +133,7 @@ fn bot_info(c: &Connection, bot_id: &str) -> Result<(String, i64), DbError> {
     ))
 }
 
-fn effective_policy_epoch(c: &Connection, bot_epoch: i64) -> Result<i64, DbError> {
+pub(crate) fn effective_policy_epoch(c: &Connection, bot_epoch: i64) -> Result<i64, DbError> {
     let estop_epoch = estop_epoch_on_conn(c)?.max(0);
     Ok(bot_epoch.max(1).saturating_add(estop_epoch))
 }
@@ -379,7 +379,7 @@ pub(crate) fn get_definition_steps_on_conn(
         .and_then(|v| v["steps"].as_array().cloned()))
 }
 
-fn load_pinned_workflow_steps_on_conn(
+pub(crate) fn load_pinned_workflow_steps_on_conn(
     tx: &Connection,
     run: &Value,
     rs: &RunState,
@@ -434,7 +434,7 @@ fn load_pinned_workflow_steps_on_conn(
     Ok(steps)
 }
 
-fn validate_handoff_matches_step(
+pub(crate) fn validate_handoff_matches_step(
     steps: &[Value],
     cur: usize,
     kind: &str,
@@ -635,7 +635,7 @@ pub(crate) fn has_workflow_af_delegation_link_on_conn(
         .is_some())
 }
 
-fn latest_handoff_generation_on_conn(
+pub(crate) fn latest_handoff_generation_on_conn(
     conn: &Connection,
     workflow_run_id: &str,
     step_index: i64,
@@ -1619,7 +1619,7 @@ fn execute_tabular_query(
     ))
 }
 
-fn cap_value(value: Value, max_bytes: usize) -> (Value, usize, bool) {
+pub(crate) fn cap_value(value: Value, max_bytes: usize) -> (Value, usize, bool) {
     let raw = serde_json::to_string(&value).unwrap_or_else(|_| "null".into());
     if raw.len() <= max_bytes {
         return (value, raw.len(), false);
@@ -1706,22 +1706,22 @@ fn exec_file_step_with_home(
     Ok(out)
 }
 
-struct RunState {
-    run_id: String,
-    bot_id: String,
-    wf_id: String,
-    count: i64,
-    comp: usize,
-    cur: usize,
-    seq: i64,
-    state: Map<String, Value>,
-    taint: i64,
-    ceil: i64,
-    policy_epoch: i64,
+pub(crate) struct RunState {
+    pub(crate) run_id: String,
+    pub(crate) bot_id: String,
+    pub(crate) wf_id: String,
+    pub(crate) count: i64,
+    pub(crate) comp: usize,
+    pub(crate) cur: usize,
+    pub(crate) seq: i64,
+    pub(crate) state: Map<String, Value>,
+    pub(crate) taint: i64,
+    pub(crate) ceil: i64,
+    pub(crate) policy_epoch: i64,
 }
 
 impl RunState {
-    fn load(c: &Connection, rid: &str) -> Result<(Value, Self), DbError> {
+    pub(crate) fn load(c: &Connection, rid: &str) -> Result<(Value, Self), DbError> {
         let q = "SELECT workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1";
         let Some(run) = c.query_row(q, [rid], row_to_workflow_run_json).optional()? else {
             return Err(nf("workflow_run_not_found", format!("Run {rid} not found")));
@@ -1810,7 +1810,7 @@ impl RunState {
         Ok((run, rs))
     }
 
-    fn rec(
+    pub(crate) fn rec(
         &self,
         c: &Connection,
         idx: usize,
@@ -1832,7 +1832,7 @@ impl RunState {
         Ok(())
     }
 
-    fn save(
+    pub(crate) fn save(
         &self,
         c: &Connection,
         st: &str,
@@ -1891,7 +1891,7 @@ impl RunState {
     }
 }
 
-fn execute_steps(
+pub(crate) fn execute_steps(
     c: &Connection,
     dir: Option<&Path>,
     rid: &str,

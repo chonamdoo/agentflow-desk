@@ -118,6 +118,125 @@ fn is_lower_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub(crate) fn record_signed_webhook_delivery_on_tx(
+    tx: &rusqlite::Connection,
+    input: RecordSignedWebhookDeliveryInput<'_>,
+    now_ms: i64,
+) -> Result<(bool, String), DbError> {
+    let RecordSignedWebhookDeliveryInput {
+        provider,
+        connector_id,
+        envelope_digest,
+        body_digest,
+        explicit_delivery_id,
+        body_event_id,
+        ttl_ms,
+    } = input;
+    let expires_at = now_ms + ttl_ms.max(60_000);
+    let env_key = format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:env:{envelope_digest}");
+    let body_key = format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:body:{body_digest}");
+    let nohdr_body_key =
+        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:nohdr:{body_digest}");
+    let id_key = explicit_delivery_id.map(|deliv| {
+        let digest = sha256_lower_hex(deliv.as_bytes());
+        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:id:{digest}")
+    });
+    let body_id_key = body_event_id.map(|body_id| {
+        let digest = sha256_lower_hex(body_id.as_bytes());
+        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:bodyid:{digest}")
+    });
+
+    let mut check_keys = Vec::with_capacity(4);
+    check_keys.push(env_key.clone());
+    if let Some(ref k) = id_key {
+        check_keys.push(k.clone());
+        check_keys.push(nohdr_body_key.clone());
+    } else {
+        check_keys.push(body_key.clone());
+        if let Some(ref k) = body_id_key {
+            check_keys.push(k.clone());
+        }
+    }
+
+    let mut primary_keys = Vec::with_capacity(2);
+    primary_keys.push(env_key);
+    if let Some(ref k) = id_key {
+        primary_keys.push(k.clone());
+    }
+
+    let mut secondary_keys = Vec::with_capacity(3);
+    secondary_keys.push(body_key);
+    if id_key.is_none() {
+        secondary_keys.push(nohdr_body_key);
+    }
+    if let Some(k) = body_id_key {
+        secondary_keys.push(k);
+    }
+
+    let reported_delivery_id = explicit_delivery_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(envelope_digest)
+        .to_string();
+
+    tx.execute(
+        "DELETE FROM desk_flags \
+         WHERE key >= ?1 AND key < ?2 AND CAST(value AS INTEGER) <= ?3",
+        params![WEBHOOK_DEDUP_PREFIX, WEBHOOK_DEDUP_UPPER, now_ms],
+    )?;
+    for key in &check_keys {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok((false, reported_delivery_id));
+        }
+    }
+    let active_events: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM desk_flags \
+         WHERE key >= ?1 AND key < ?2 AND key LIKE '%:env:%'",
+        params![WEBHOOK_DEDUP_PREFIX, WEBHOOK_DEDUP_UPPER],
+        |r| r.get(0),
+    )?;
+    if active_events >= MAX_WEBHOOK_DEDUP_ENTRIES {
+        return Err(DbError::Conflict {
+            code: "webhook_dedup_capacity_exceeded",
+            message: "Signed webhook deduplication window is at capacity".to_string(),
+        });
+    }
+    let exp_str = expires_at.to_string();
+    for key in &primary_keys {
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![key, &exp_str, now_ms],
+        )?;
+        if inserted != 1 {
+            return Ok((false, reported_delivery_id));
+        }
+    }
+    for key in &secondary_keys {
+        tx.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, &exp_str, now_ms],
+        )?;
+    }
+    append_event_on_conn(
+        tx,
+        None,
+        "webhook.verified",
+        &json!({
+            "provider": provider,
+            "connectorId": connector_id,
+            "deliveryId": reported_delivery_id,
+        }),
+    )?;
+    Ok((true, reported_delivery_id))
+}
+
 fn ensure_pairing_record_active_on_tx(
     tx: &rusqlite::Connection,
     record_id: &str,
@@ -917,119 +1036,11 @@ impl DeskDb {
         &self,
         input: RecordSignedWebhookDeliveryInput<'_>,
     ) -> Result<bool, DbError> {
-        let RecordSignedWebhookDeliveryInput {
-            provider,
-            connector_id,
-            envelope_digest,
-            body_digest,
-            explicit_delivery_id,
-            body_event_id,
-            ttl_ms,
-        } = input;
         let now_ms = now_millis();
-        let expires_at = now_ms + ttl_ms.max(60_000);
-        let env_key =
-            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:env:{envelope_digest}");
-        let body_key =
-            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:body:{body_digest}");
-        let nohdr_body_key =
-            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:nohdr:{body_digest}");
-        let id_key = explicit_delivery_id.map(|deliv| {
-            let digest = sha256_lower_hex(deliv.as_bytes());
-            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:id:{digest}")
-        });
-        let body_id_key = body_event_id.map(|body_id| {
-            let digest = sha256_lower_hex(body_id.as_bytes());
-            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:bodyid:{digest}")
-        });
-
-        let mut check_keys = Vec::with_capacity(4);
-        check_keys.push(env_key.clone());
-        if let Some(ref k) = id_key {
-            check_keys.push(k.clone());
-            check_keys.push(nohdr_body_key.clone());
-        } else {
-            check_keys.push(body_key.clone());
-            if let Some(ref k) = body_id_key {
-                check_keys.push(k.clone());
-            }
-        }
-
-        let mut primary_keys = Vec::with_capacity(2);
-        primary_keys.push(env_key);
-        if let Some(ref k) = id_key {
-            primary_keys.push(k.clone());
-        }
-
-        let mut secondary_keys = Vec::with_capacity(3);
-        secondary_keys.push(body_key);
-        if id_key.is_none() {
-            secondary_keys.push(nohdr_body_key);
-        }
-        if let Some(k) = body_id_key {
-            secondary_keys.push(k);
-        }
-
-        let reported_delivery_id = explicit_delivery_id.unwrap_or(envelope_digest);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "DELETE FROM desk_flags \
-                     WHERE key >= ?1 AND key < ?2 AND CAST(value AS INTEGER) <= ?3",
-                    params![WEBHOOK_DEDUP_PREFIX, WEBHOOK_DEDUP_UPPER, now_ms],
-                )?;
-                for key in &check_keys {
-                    let existing: Option<String> = tx
-                        .query_row(
-                            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
-                            [key],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if existing.is_some() {
-                        return Ok(false);
-                    }
-                }
-                let active_events: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM desk_flags \
-                     WHERE key >= ?1 AND key < ?2 AND key LIKE '%:env:%'",
-                    params![WEBHOOK_DEDUP_PREFIX, WEBHOOK_DEDUP_UPPER],
-                    |r| r.get(0),
-                )?;
-                if active_events >= MAX_WEBHOOK_DEDUP_ENTRIES {
-                    return Err(DbError::Conflict {
-                        code: "webhook_dedup_capacity_exceeded",
-                        message: "Signed webhook deduplication window is at capacity".to_string(),
-                    });
-                }
-                let exp_str = expires_at.to_string();
-                for key in &primary_keys {
-                    let inserted = tx.execute(
-                        "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
-                        params![key, &exp_str, now_ms],
-                    )?;
-                    if inserted != 1 {
-                        return Ok(false);
-                    }
-                }
-                for key in &secondary_keys {
-                    tx.execute(
-                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                        params![key, &exp_str, now_ms],
-                    )?;
-                }
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "webhook.verified",
-                    &json!({
-                        "provider": provider,
-                        "connectorId": connector_id,
-                        "deliveryId": reported_delivery_id,
-                    }),
-                )?;
-                Ok(true)
+                record_signed_webhook_delivery_on_tx(tx, input, now_ms)
+                    .map(|(inserted, _)| inserted)
             })
         })
     }
