@@ -1,0 +1,458 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use af_desk_db::migrate::DbError;
+use af_desk_db::write::{new_uuid, sha256_lower_hex};
+use af_desk_db::{
+    BotWorkflowTriggerDedupStore, ClaimWorkflowTriggerInput, DeskDb, WorkflowTriggerClaimOutcome,
+    WorkflowTriggerKind,
+};
+use serde_json::{Value, json};
+
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::routes_batch1::run_db;
+use crate::schedule::{ParsedCron, resolve_timezone_offset};
+
+#[derive(Debug, Clone)]
+pub struct WorkflowTriggerEvent {
+    pub event_id: String,
+    pub event_type: String,
+    pub scope_project_id: Option<String>,
+    pub origin_workflow_run_id: Option<String>,
+    pub payload: Value,
+    pub occurred_at_ms: i64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WorkflowTriggerCursors {
+    pub last_event_seq: i64,
+    pub last_schedule_eval_ms: HashMap<String, i64>,
+}
+
+impl WorkflowTriggerCursors {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EnabledWorkflowDef {
+    workflow_id: String,
+    bot_id: String,
+    version: i64,
+    trigger: Value,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+fn list_enabled_workflow_definitions(db: &DeskDb) -> Result<Vec<EnabledWorkflowDef>, DbError> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT workflow_id, bot_id, version, trigger_json, created_at, updated_at \
+             FROM workflow_definitions \
+             WHERE enabled = 1 \
+             ORDER BY updated_at ASC, workflow_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let trig_raw: String = r.get(3)?;
+                let trigger =
+                    serde_json::from_str(&trig_raw).unwrap_or_else(|_| json!({ "type": "manual" }));
+                Ok(EnabledWorkflowDef {
+                    workflow_id: r.get(0)?,
+                    bot_id: r.get(1)?,
+                    version: r.get(2)?,
+                    trigger,
+                    created_at_ms: r.get(4)?,
+                    updated_at_ms: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+}
+
+fn registration_watermark_ms(def: &EnabledWorkflowDef) -> i64 {
+    def.created_at_ms.max(def.updated_at_ms)
+}
+
+fn claim_and_start_triggered_run(
+    db: &DeskDb,
+    def: &EnabledWorkflowDef,
+    trigger_kind: WorkflowTriggerKind,
+    dedup_key: &str,
+    origin_workflow_run_id: Option<&str>,
+    initial_state: Value,
+    now_ms: i64,
+) -> Result<Option<String>, DbError> {
+    let proposed_run_id = format!("wfr_trg_{}", new_uuid());
+    let claim_outcome = db.try_claim_workflow_trigger_firing(&ClaimWorkflowTriggerInput {
+        workflow_id: def.workflow_id.clone(),
+        workflow_version: def.version,
+        trigger_kind,
+        dedup_key: dedup_key.to_string(),
+        bot_id: def.bot_id.clone(),
+        origin_workflow_run_id: origin_workflow_run_id.map(ToString::to_string),
+        claimed_workflow_run_id: Some(proposed_run_id.clone()),
+        now_ms,
+    })?;
+    match claim_outcome {
+        WorkflowTriggerClaimOutcome::Claimed(_) => {}
+        WorkflowTriggerClaimOutcome::Duplicate(_)
+        | WorkflowTriggerClaimOutcome::SelfTriggerRejected { .. } => {
+            return Ok(None);
+        }
+    }
+    let start_body = json!({
+        "workflowRunId": proposed_run_id,
+        "initialState": initial_state,
+        "taint": if trigger_kind == WorkflowTriggerKind::Manual { 0 } else { 1 },
+        "authorityCeiling": if trigger_kind == WorkflowTriggerKind::Manual { 3 } else { 1 },
+    });
+    match db.start_bot_workflow_run_with_delegate_af(&def.bot_id, &def.workflow_id, &start_body) {
+        Ok(_) => Ok(Some(proposed_run_id)),
+        Err(err) => {
+            let _ = db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE workflow_trigger_firings SET status = 'failed', updated_at = ?4 \
+                     WHERE workflow_id = ?1 AND workflow_version = ?2 AND dedup_key = ?3",
+                    af_desk_db::rusqlite::params![def.workflow_id, def.version, dedup_key, now_ms],
+                )?;
+                Ok(())
+            });
+            Err(err)
+        }
+    }
+}
+
+pub fn is_workflow_or_webhook_origin_event(event_type: &str, payload: &Value) -> bool {
+    if payload
+        .get("workflowRunId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if event_type == "bot.chat.message" {
+        let conv_id = payload
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if conv_id.starts_with("wf-run-") || conv_id.starts_with("webhook-") {
+            return true;
+        }
+    }
+    false
+}
+
+pub async fn dispatch_workflow_event_trigger(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    event: WorkflowTriggerEvent,
+) -> Result<Vec<String>, DbError> {
+    if is_workflow_or_webhook_origin_event(&event.event_type, &event.payload)
+        && event.origin_workflow_run_id.is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let db_run = Arc::clone(db);
+    let started = run_db(&db_run, move |d| {
+        let defs = list_enabled_workflow_definitions(d)?;
+        let mut started_runs = Vec::new();
+        for def in defs {
+            if def.trigger.get("type").and_then(Value::as_str) != Some("event") {
+                continue;
+            }
+            if event.occurred_at_ms < registration_watermark_ms(&def) {
+                continue;
+            }
+            let Some(expected_event) = def.trigger.get("event").and_then(Value::as_str) else {
+                continue;
+            };
+            if expected_event != event.event_type {
+                continue;
+            }
+            if let Some(expected_scope) = def.trigger.get("scope").and_then(Value::as_str)
+                && !expected_scope.trim().is_empty()
+                && event.scope_project_id.as_deref() != Some(expected_scope)
+            {
+                continue;
+            }
+            let dedup_key = sha256_lower_hex(
+                format!(
+                    "event:{}:{}:{}",
+                    def.workflow_id, def.version, event.event_id
+                )
+                .as_bytes(),
+            );
+            let initial_state = json!({
+                "trigger": {
+                    "type": "event",
+                    "event": event.event_type,
+                    "eventId": event.event_id,
+                    "scope": event.scope_project_id,
+                    "payload": event.payload,
+                }
+            });
+            if let Ok(Some(run_id)) = claim_and_start_triggered_run(
+                d,
+                &def,
+                WorkflowTriggerKind::Event,
+                &dedup_key,
+                event.origin_workflow_run_id.as_deref(),
+                initial_state,
+                event.occurred_at_ms,
+            ) {
+                started_runs.push(run_id);
+            }
+        }
+        Ok(started_runs)
+    })
+    .await?;
+    if !started.is_empty() {
+        sync_db_events_and_notify(db, realtime).await;
+    }
+    Ok(started)
+}
+
+pub async fn dispatch_workflow_watch_triggers(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    now_ms: i64,
+) -> Result<Vec<String>, DbError> {
+    let db_run = Arc::clone(db);
+    let started = run_db(&db_run, move |d| {
+        let defs = list_enabled_workflow_definitions(d)?;
+        let mut started_runs = Vec::new();
+        let mut cache: HashMap<String, Vec<Value>> = HashMap::new();
+        for def in defs {
+            if def.trigger.get("type").and_then(Value::as_str) != Some("watch") {
+                continue;
+            }
+            let Some(watch_id) = def.trigger.get("watchId").and_then(Value::as_str) else {
+                continue;
+            };
+            let cursors = match cache.get(&def.bot_id) {
+                Some(list) => list,
+                None => {
+                    let loaded = d.list_bot_watch_cursors(Some(&def.bot_id))?;
+                    cache.entry(def.bot_id.clone()).or_insert(loaded)
+                }
+            };
+            let Some(cursor) = cursors
+                .iter()
+                .find(|c| c.get("watchId").and_then(Value::as_str) == Some(watch_id))
+            else {
+                continue;
+            };
+            let baseline_recorded = cursor
+                .get("baselineRecorded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let watch_disabled = cursor
+                .get("watchDisabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let change_seq = cursor.get("changeSeq").and_then(Value::as_i64).unwrap_or(0);
+            let updated_at = cursor.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+            if !baseline_recorded || watch_disabled || change_seq <= 0 {
+                continue;
+            }
+            if updated_at < registration_watermark_ms(&def) {
+                continue;
+            }
+            let dedup_key = sha256_lower_hex(
+                format!(
+                    "watch:{}:{}:{watch_id}:{change_seq}",
+                    def.workflow_id, def.version
+                )
+                .as_bytes(),
+            );
+            let initial_state = json!({
+                "trigger": {
+                    "type": "watch",
+                    "watchId": watch_id,
+                    "changeSeq": change_seq,
+                    "digest": cursor.get("lastDigestSha256"),
+                }
+            });
+            if let Ok(Some(run_id)) = claim_and_start_triggered_run(
+                d,
+                &def,
+                WorkflowTriggerKind::Watch,
+                &dedup_key,
+                None,
+                initial_state,
+                now_ms,
+            ) {
+                started_runs.push(run_id);
+            }
+        }
+        Ok(started_runs)
+    })
+    .await?;
+    if !started.is_empty() {
+        sync_db_events_and_notify(db, realtime).await;
+    }
+    Ok(started)
+}
+
+pub async fn evaluate_workflow_schedule_triggers(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    cursors: &mut WorkflowTriggerCursors,
+    now_ms: i64,
+) -> Result<Vec<String>, DbError> {
+    let prev_map = cursors.last_schedule_eval_ms.clone();
+    let db_run = Arc::clone(db);
+    let (next_map, started) = run_db(&db_run, move |d| {
+        let defs = list_enabled_workflow_definitions(d)?;
+        let mut updated_map = prev_map;
+        let mut started_runs = Vec::new();
+        for def in defs {
+            if def.trigger.get("type").and_then(Value::as_str) != Some("schedule") {
+                continue;
+            }
+            let Some(cron_expr) = def.trigger.get("cron").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(parsed) = ParsedCron::parse(cron_expr) else {
+                continue;
+            };
+            let offset =
+                resolve_timezone_offset(def.trigger.get("timezone").and_then(Value::as_str), 0);
+            let watermark = registration_watermark_ms(&def);
+            let key = format!("{}:{}", def.workflow_id, def.version);
+            let since = updated_map
+                .get(&key)
+                .copied()
+                .unwrap_or(watermark)
+                .max(watermark);
+            if now_ms <= since {
+                updated_map.insert(key, since);
+                continue;
+            }
+            if let Some(slot_ms) = parsed.latest_in_range(since.saturating_add(1), now_ms, offset) {
+                let dedup_key = sha256_lower_hex(
+                    format!("schedule:{}:{}:{slot_ms}", def.workflow_id, def.version).as_bytes(),
+                );
+                let initial_state = json!({
+                    "trigger": {
+                        "type": "schedule",
+                        "cron": cron_expr,
+                        "timezone": def.trigger.get("timezone"),
+                        "slotMs": slot_ms,
+                    }
+                });
+                if let Ok(Some(run_id)) = claim_and_start_triggered_run(
+                    d,
+                    &def,
+                    WorkflowTriggerKind::Schedule,
+                    &dedup_key,
+                    None,
+                    initial_state,
+                    now_ms,
+                ) {
+                    started_runs.push(run_id);
+                }
+            }
+            updated_map.insert(key, now_ms);
+        }
+        Ok((updated_map, started_runs))
+    })
+    .await?;
+    cursors.last_schedule_eval_ms = next_map;
+    if !started.is_empty() {
+        sync_db_events_and_notify(db, realtime).await;
+    }
+    Ok(started)
+}
+
+pub async fn replay_workflow_events_from_cursor(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    cursors: &mut WorkflowTriggerCursors,
+    now_ms: i64,
+) -> Result<Vec<String>, DbError> {
+    let since_seq = cursors.last_event_seq;
+    let db_load = Arc::clone(db);
+    let events = run_db(&db_load, move |d| {
+        d.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, type, payload, ts \
+                 FROM events \
+                 WHERE seq > ?1 \
+                 ORDER BY seq ASC LIMIT 200",
+            )?;
+            let rows = stmt
+                .query_map([since_seq], |r| {
+                    let seq: i64 = r.get(0)?;
+                    let event_type: String = r.get(1)?;
+                    let raw_payload: String = r.get(2)?;
+                    let ts: i64 = match r.get_ref(3)? {
+                        af_desk_db::rusqlite::types::ValueRef::Integer(n) => n,
+                        af_desk_db::rusqlite::types::ValueRef::Text(bytes) => {
+                            let s = std::str::from_utf8(bytes).unwrap_or("");
+                            s.parse::<i64>()
+                                .ok()
+                                .or_else(|| {
+                                    chrono::DateTime::parse_from_rfc3339(s)
+                                        .ok()
+                                        .map(|dt| dt.timestamp_millis())
+                                })
+                                .unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
+                    let payload: Value =
+                        serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
+                    Ok((seq, event_type, payload, ts))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    })
+    .await?;
+    let mut started = Vec::new();
+    for (seq, event_type, payload, ts) in events {
+        if seq > cursors.last_event_seq {
+            cursors.last_event_seq = seq;
+        }
+        let scope = payload
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let origin_run = payload
+            .get("workflowRunId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let mut runs = dispatch_workflow_event_trigger(
+            db,
+            realtime,
+            WorkflowTriggerEvent {
+                event_id: format!("db:{seq}"),
+                event_type,
+                scope_project_id: scope,
+                origin_workflow_run_id: origin_run,
+                payload,
+                occurred_at_ms: if ts > 0 { ts } else { now_ms },
+            },
+        )
+        .await?;
+        started.append(&mut runs);
+    }
+    Ok(started)
+}
+
+pub async fn evaluate_workflow_triggers_tick(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    cursors: &mut WorkflowTriggerCursors,
+    now_ms: i64,
+) -> Result<Vec<String>, DbError> {
+    let mut started = Vec::new();
+    started.extend(evaluate_workflow_schedule_triggers(db, realtime, cursors, now_ms).await?);
+    started.extend(dispatch_workflow_watch_triggers(db, realtime, now_ms).await?);
+    started.extend(replay_workflow_events_from_cursor(db, realtime, cursors, now_ms).await?);
+    Ok(started)
+}

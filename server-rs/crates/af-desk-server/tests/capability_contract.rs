@@ -263,6 +263,17 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "bots.workflow_definitions",
     ),
     ("GET", "/api/bots/workflows", "bots.workflow_handoff_steps"),
+    (
+        "GET",
+        "/api/bots/workflows",
+        "bots.workflow_triggers_skills",
+    ),
+    (
+        "GET",
+        "/api/bots/workflows",
+        "bots.routine_run_once_on_wake",
+    ),
+    ("GET", "/api/webhooks/status", "channels.webhook_bot_wake"),
     ("GET", "/api/providers/codex/history", "providers.history"),
     (
         "POST",

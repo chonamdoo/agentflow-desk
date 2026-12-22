@@ -1259,7 +1259,7 @@ fn persist_failure_reason(err: &DbError) -> (&'static str, String) {
 pub fn workflow_step_executable(kind: &str, delegation_available: bool) -> bool {
     match kind {
         "delegate_af" => delegation_available,
-        "ai" | "review" => false,
+        "ai" | "review" => true,
         _ => true,
     }
 }
@@ -4317,12 +4317,12 @@ mod tests {
     }
 
     #[test]
-    fn workflow_step_executable_keeps_ai_and_review_closed() {
+    fn workflow_step_executable_keeps_ai_and_review_open_and_gates_delegate_af() {
         assert!(workflow_step_executable("ask_owner", false));
         assert!(workflow_step_executable("delegate_af", true));
         assert!(!workflow_step_executable("delegate_af", false));
-        assert!(!workflow_step_executable("ai", true));
-        assert!(!workflow_step_executable("review", true));
+        assert!(workflow_step_executable("ai", true));
+        assert!(workflow_step_executable("review", true));
     }
 
     #[test]

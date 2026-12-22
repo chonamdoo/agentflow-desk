@@ -399,6 +399,9 @@ pub async fn handle_bot_workflows_subroute(
             db.start_bot_workflow_run_with_delegate_af(&bid, &wf_id, &body)
         })
         .await;
+        if r.is_ok() {
+            ctx.state.workflow_notify.notify_one();
+        }
         return Some(reply(ctx, StatusCode::CREATED, true, r).await);
     }
     let (notify, res) = match *method {
@@ -447,6 +450,20 @@ fn parse_optional_generation(v: Option<&Value>) -> Result<Option<i64>, &'static 
             .map(Some)
             .ok_or("Field `generation` must be a positive integer"),
     }
+}
+
+fn check_handoff_step_executable(
+    kind: &str,
+    delegation_available: bool,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    if !crate::features::af_cli::delegation::workflow_step_executable(kind, delegation_available) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "workflow_step_unavailable",
+            format!("Workflow step kind `{kind}` is not available yet"),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn handle_workflow_handoff_complete(
@@ -500,6 +517,19 @@ pub async fn handle_workflow_handoff_complete(
             "Conflicting `generation` values in request body",
         );
     }
+    let has_forged_model_fields = {
+        let top_obj = body.as_object();
+        let out_obj = body.get("output").and_then(Value::as_object);
+        let top_has_forged = top_obj.is_some_and(|m| {
+            m.keys()
+                .any(|k| matches!(k.as_str(), "result" | "summary" | "verdict" | "findings"))
+        });
+        let out_has_forged = out_obj.is_some_and(|m| {
+            m.keys()
+                .any(|k| !matches!(k.as_str(), "approved" | "generation"))
+        });
+        top_has_forged || out_has_forged
+    };
     let mut out = body.get("output").cloned().unwrap_or(body);
     if out.get("approved").and_then(Value::as_bool).is_none() {
         return ctx.err(
@@ -616,74 +646,118 @@ pub async fn handle_workflow_handoff_complete(
         Ok(meta) => meta,
         Err(e) => return db_error_response(e, &ctx.as_batch1()),
     };
-    if approved
-        && let Some((bot_id_opt, Some(kind), handoff_gen_opt, repo_opt, task_opt)) = handoff_meta
-    {
-        let delegation_available = matches!(
-            crate::capability::capability_state(
-                crate::capability::Capability::BotsWorkflowHandoffSteps,
-                &crate::capability::ProbeCtx::default(),
-            ),
-            crate::capability::State::Available
-        );
-        if !crate::features::af_cli::delegation::workflow_step_executable(
-            &kind,
-            delegation_available,
-        ) {
+    if let Some((bot_id_opt, Some(kind), handoff_gen_opt, repo_opt, task_opt)) = handoff_meta {
+        if matches!(kind.as_str(), "ai" | "review") && has_forged_model_fields {
             return ctx.err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "workflow_step_unavailable",
-                &format!("Workflow step kind `{kind}` is not available yet"),
+                StatusCode::FORBIDDEN,
+                "workflow_model_result_forbidden",
+                "External HTTP requests cannot submit or forge AI/review model execution results",
             );
         }
-        if kind == "delegate_af" {
-            let Some(bot_id) = bot_id_opt else {
+        if approved {
+            let delegation_available = matches!(
+                crate::capability::capability_state(
+                    crate::capability::Capability::BotsWorkflowHandoffSteps,
+                    &crate::capability::ProbeCtx::default(),
+                ),
+                crate::capability::State::Available
+            );
+            if let Err((st, code, msg)) = check_handoff_step_executable(&kind, delegation_available)
+            {
+                return ctx.err(st, code, &msg);
+            }
+            if kind == "ai" {
                 return ctx.err(
-                    StatusCode::CONFLICT,
-                    "workflow_state_conflict",
-                    "Workflow run missing botId",
+                    StatusCode::FORBIDDEN,
+                    "workflow_model_completion_forbidden",
+                    "AI workflow steps can only be completed by the claimed internal WorkflowExecutor",
                 );
-            };
-            let Some(handoff_gen) = handoff_gen_opt else {
-                return ctx.err(
-                    StatusCode::CONFLICT,
-                    "workflow_state_conflict",
-                    "Workflow handoff missing generation",
-                );
-            };
-            let Some(repo_id) = repo_opt.filter(|s| !s.trim().is_empty()) else {
-                return ctx.err(
-                    StatusCode::CONFLICT,
-                    "handoff_stale_step",
-                    "Workflow handoff missing repoId",
-                );
-            };
-            let Some(task_summary) = task_opt.filter(|s| !s.trim().is_empty()) else {
-                return ctx.err(
-                    StatusCode::CONFLICT,
-                    "handoff_stale_step",
-                    "Workflow handoff missing taskSummary",
-                );
-            };
-            let generation = requested_generation.unwrap_or(handoff_gen);
-            let res =
-                crate::features::af_cli::delegation::approve_and_spawn_workflow_af_delegation(
-                    ctx.db,
-                    ctx.realtime,
-                    ctx.data_dir,
-                    crate::features::af_cli::delegation::WorkflowDelegationApproveRequest {
-                        workflow_run_id: rid,
-                        handoff_id: hid,
+            }
+            if kind == "review" {
+                let Some(bot_id) = bot_id_opt else {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "workflow_state_conflict",
+                        "Workflow run missing botId",
+                    );
+                };
+                let Some(handoff_gen) = handoff_gen_opt else {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "workflow_state_conflict",
+                        "Workflow handoff missing generation",
+                    );
+                };
+                let generation = requested_generation.unwrap_or(handoff_gen);
+                let actor = ctx.actor.to_string();
+                let rid_ap = rid.clone();
+                let hid_ap = hid.clone();
+                let res = run_db(ctx.db, move |db| {
+                    crate::workflow_runtime::approve_review_handoff_for_execution(
+                        db,
+                        &bot_id,
+                        &rid_ap,
+                        &hid_ap,
                         generation,
-                        bot_id,
-                        repo_id,
-                        task_summary,
-                        actor: ctx.actor.to_string(),
-                    },
-                    ctx.state.subscribe_shutdown(),
-                )
+                        &actor,
+                        af_desk_db::write::now_millis(),
+                    )
+                })
                 .await;
-            return reply(ctx, StatusCode::OK, false, res).await;
+                if res.is_ok() {
+                    ctx.state.workflow_notify.notify_one();
+                }
+                return reply(ctx, StatusCode::OK, true, res).await;
+            }
+            if kind == "delegate_af" {
+                let Some(bot_id) = bot_id_opt else {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "workflow_state_conflict",
+                        "Workflow run missing botId",
+                    );
+                };
+                let Some(handoff_gen) = handoff_gen_opt else {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "workflow_state_conflict",
+                        "Workflow handoff missing generation",
+                    );
+                };
+                let Some(repo_id) = repo_opt.filter(|s| !s.trim().is_empty()) else {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "handoff_stale_step",
+                        "Workflow handoff missing repoId",
+                    );
+                };
+                let Some(task_summary) = task_opt.filter(|s| !s.trim().is_empty()) else {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "handoff_stale_step",
+                        "Workflow handoff missing taskSummary",
+                    );
+                };
+                let generation = requested_generation.unwrap_or(handoff_gen);
+                let res =
+                    crate::features::af_cli::delegation::approve_and_spawn_workflow_af_delegation(
+                        ctx.db,
+                        ctx.realtime,
+                        ctx.data_dir,
+                        crate::features::af_cli::delegation::WorkflowDelegationApproveRequest {
+                            workflow_run_id: rid,
+                            handoff_id: hid,
+                            generation,
+                            bot_id,
+                            repo_id,
+                            task_summary,
+                            actor: ctx.actor.to_string(),
+                        },
+                        ctx.state.subscribe_shutdown(),
+                    )
+                    .await;
+                return reply(ctx, StatusCode::OK, false, res).await;
+            }
         }
     }
     let shadow_rid = rid.clone();
@@ -747,4 +821,19 @@ pub async fn handle_workflow_handoff_complete(
         });
     }
     reply(ctx, StatusCode::OK, true, r).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_handoff_step_executable_rejects_unavailable_delegate_af() {
+        let err = check_handoff_step_executable("delegate_af", false).expect_err("must reject");
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.1, "workflow_step_unavailable");
+        assert!(check_handoff_step_executable("delegate_af", true).is_ok());
+        assert!(check_handoff_step_executable("ai", true).is_ok());
+        assert!(check_handoff_step_executable("review", true).is_ok());
+    }
 }
