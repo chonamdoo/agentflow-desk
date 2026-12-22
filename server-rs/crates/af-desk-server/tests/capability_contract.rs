@@ -108,7 +108,11 @@ const EXPECTED_IDS: &[&str] = &[
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
 
-const ROUTE_LESS_AVAILABLE_IDS: &[&str] = &["automations.extended_guards"];
+const ROUTE_LESS_AVAILABLE_IDS: &[&str] = &[
+    "automations.extended_guards",
+    "sessions.pr_feedback",
+    "settings.utility_model",
+];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
     "workbench.browser",

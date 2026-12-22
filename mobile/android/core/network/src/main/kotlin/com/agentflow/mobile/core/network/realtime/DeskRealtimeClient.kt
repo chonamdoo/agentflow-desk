@@ -358,6 +358,9 @@ object DeskRealtimeEventParser {
                 )
             }
 
+            "bots.estop.updated" -> (payload.optionalBoolean("estop") ?: payload.optionalBoolean("active"))
+                ?.let { DeskRealtimeEvent.EstopChanged(it, timestampMs) }
+
             "personal_assist.style_changed" -> DeskRealtimeEvent.PersonalStyleChanged(timestampMs)
 
             "personal_assist.access_revoked" -> DeskRealtimeEvent.PersonalAccessRevoked(timestampMs)
