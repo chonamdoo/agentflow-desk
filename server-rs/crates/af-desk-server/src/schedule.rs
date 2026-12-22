@@ -1835,6 +1835,13 @@ impl RoutineSchedulerState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWakeClaim {
+    pub schedule_version: i64,
+    pub candidate_slot_ms: Option<i64>,
+    pub eval_now_ms: i64,
+}
+
 /// Due routine execution slot produced by evaluating scheduler tick windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueRoutineSlot {
@@ -1845,6 +1852,7 @@ pub struct DueRoutineSlot {
     pub overlap_policy: String,
     pub workflow_id: Option<String>,
     pub trigger_source: String,
+    pub wake_claim: Option<PendingWakeClaim>,
 }
 
 fn routine_queue_notify() -> &'static Notify {
@@ -1940,19 +1948,29 @@ pub fn restore_pending_run_once_on_wake_slot(
     db: &DeskDb,
     bot_id: &str,
     routine_id: &str,
+    schedule_version: i64,
     slot_ms: i64,
+    claimed_run_id: &str,
     now_ms: i64,
-) {
-    let _ = db.with_conn(|conn| {
-        conn.execute(
+) -> Result<bool, DbError> {
+    db.with_conn(|conn| {
+        let changed = conn.execute(
             "UPDATE routine_wake_cursors \
-             SET last_claimed_slot_ms = NULL, pending_slot_ms = ?3, \
-                 claimed_run_id = NULL, status = 'deferred_quiet', updated_at = ?4 \
-             WHERE bot_id = ?1 AND routine_id = ?2 AND last_claimed_slot_ms = ?3",
-            af_desk_db::rusqlite::params![bot_id, routine_id, slot_ms, now_ms],
+             SET last_claimed_slot_ms = NULL, pending_slot_ms = ?4, \
+                 claimed_run_id = NULL, status = 'deferred_quiet', updated_at = ?6 \
+             WHERE bot_id = ?1 AND routine_id = ?2 AND schedule_version = ?3 \
+               AND last_claimed_slot_ms = ?4 AND claimed_run_id = ?5",
+            af_desk_db::rusqlite::params![
+                bot_id,
+                routine_id,
+                schedule_version,
+                slot_ms,
+                claimed_run_id,
+                now_ms
+            ],
         )?;
-        Ok(())
-    });
+        Ok(changed == 1)
+    })
 }
 
 /// Collects due routine slots while honoring `settings.automations.enabled`.
@@ -2111,6 +2129,7 @@ pub fn collect_due_routine_slots(
                 overlap_policy,
                 workflow_id,
                 trigger_source: "first_chat".to_string(),
+                wake_claim: None,
             });
             continue;
         }
@@ -2122,9 +2141,7 @@ pub fn collect_due_routine_slots(
             .trim()
             .eq_ignore_ascii_case("run_once_on_wake")
         {
-            use af_desk_db::{
-                ClaimRoutineWakeSlotInput, RoutineWakeClaimOutcome, RoutineWakeCursorStore,
-            };
+            use af_desk_db::{ClaimRoutineWakeSlotInput, RoutineWakeCursorStore};
             let sched_ver = routine_schedule_version(&meta);
             let cursor =
                 db.load_or_init_routine_wake_cursor(bot_id, routine_id, sched_ver, true, now_ms)?;
@@ -2141,18 +2158,31 @@ pub fn collect_due_routine_slots(
             if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
                 continue;
             }
-            let claim = db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
-                bot_id: bot_id.to_string(),
-                routine_id: routine_id.to_string(),
-                schedule_version: sched_ver,
-                enabled: true,
-                now_ms,
-                candidate_slot_ms,
-                quiet_hours: in_quiet,
-                dark_wake: false,
-                proposed_run_id: None,
-            })?;
-            if let RoutineWakeClaimOutcome::Claimed { slot_ms, .. } = claim {
+            if in_quiet {
+                let _ = db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                    bot_id: bot_id.to_string(),
+                    routine_id: routine_id.to_string(),
+                    schedule_version: sched_ver,
+                    enabled: true,
+                    now_ms,
+                    candidate_slot_ms,
+                    quiet_hours: true,
+                    dark_wake: false,
+                    proposed_run_id: None,
+                })?;
+                continue;
+            }
+            let fresh_candidate = candidate_slot_ms.filter(|&s| s > eval_from && s <= now_ms);
+            let pending_slot = cursor.pending_slot_ms.filter(|&s| s <= now_ms);
+            let effective_slot = match (fresh_candidate, pending_slot) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(slot_ms) =
+                effective_slot.filter(|&s| cursor.last_claimed_slot_ms.is_none_or(|prev| s > prev))
+            {
                 let prompt = resolve_routine_prompt(routine_id, &meta);
                 due.push(DueRoutineSlot {
                     bot_id: bot_id.to_string(),
@@ -2162,8 +2192,12 @@ pub fn collect_due_routine_slots(
                     overlap_policy,
                     workflow_id,
                     trigger_source: "run_once_on_wake".to_string(),
+                    wake_claim: Some(PendingWakeClaim {
+                        schedule_version: sched_ver,
+                        candidate_slot_ms,
+                        eval_now_ms: now_ms,
+                    }),
                 });
-                state.last_dispatched_slot_ms.insert(cursor_key, slot_ms);
             }
             continue;
         }
@@ -2224,6 +2258,7 @@ pub fn collect_due_routine_slots(
                 overlap_policy: overlap_policy.clone(),
                 workflow_id: workflow_id.clone(),
                 trigger_source: "schedule".to_string(),
+                wake_claim: None,
             });
             state
                 .last_dispatched_slot_ms
@@ -2262,6 +2297,29 @@ pub fn run_scheduler_tick_sync(
         {
             continue;
         }
+        let claimed_wake = if let Some(wake_spec) = &slot.wake_claim {
+            use af_desk_db::{
+                ClaimRoutineWakeSlotInput, RoutineWakeClaimOutcome, RoutineWakeCursorStore,
+            };
+            match db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                bot_id: slot.bot_id.clone(),
+                routine_id: slot.routine_id.clone(),
+                schedule_version: wake_spec.schedule_version,
+                enabled: true,
+                now_ms: wake_spec.eval_now_ms,
+                candidate_slot_ms: wake_spec.candidate_slot_ms,
+                quiet_hours: false,
+                dark_wake: false,
+                proposed_run_id: None,
+            })? {
+                RoutineWakeClaimOutcome::Claimed {
+                    slot_ms, run_id, ..
+                } => Some((wake_spec.schedule_version, slot_ms, run_id)),
+                _ => continue,
+            }
+        } else {
+            None
+        };
         let run_input = json!({
             "domain": "custom",
             "routineId": slot.routine_id,
@@ -2274,7 +2332,22 @@ pub fn run_scheduler_tick_sync(
             .create_bot_run(&slot.bot_id, &run_input, UsageInitiatorKind::OwnerRoutine)
             .is_ok()
         {
+            if let Some((_, slot_ms, _)) = claimed_wake {
+                state
+                    .last_dispatched_slot_ms
+                    .insert((slot.bot_id.clone(), slot.routine_id.clone()), slot_ms);
+            }
             started += 1;
+        } else if let Some((sched_ver, slot_ms, run_id)) = claimed_wake {
+            let _ = restore_pending_run_once_on_wake_slot(
+                db,
+                &slot.bot_id,
+                &slot.routine_id,
+                sched_ver,
+                slot_ms,
+                &run_id,
+                now_ms,
+            )?;
         }
     }
     Ok(started)
@@ -3727,42 +3800,68 @@ pub async fn run_routine_scheduler_tick(
     power_gate.refresh().await;
     let current_power = power_gate.power();
     if !current_power.check_full_wake() || current_power.current_epoch() != initial_epoch {
-        for slot in &due_slots {
-            if slot.trigger_source == "run_once_on_wake" {
-                restore_pending_run_once_on_wake_slot(
-                    &runtime.db,
-                    &slot.bot_id,
-                    &slot.routine_id,
-                    slot.slot_ms,
-                    now_millis(),
-                );
-            }
-        }
         return;
     }
     let mut interrupted = false;
     for slot in due_slots {
+        if *shutdown_rx.borrow()
+            || !current_power.check_full_wake()
+            || current_power.current_epoch() != initial_epoch
+        {
+            interrupted = true;
+            break;
+        }
         let reason = format!("routine:{}:{}", slot.bot_id, slot.routine_id);
-        let Ok(lease) = (!*shutdown_rx.borrow())
-            .then(|| current_power.begin_run(&reason).ok())
-            .flatten()
-            .ok_or(())
-        else {
-            if slot.trigger_source == "run_once_on_wake" {
-                restore_pending_run_once_on_wake_slot(
-                    &runtime.db,
-                    &slot.bot_id,
-                    &slot.routine_id,
-                    slot.slot_ms,
-                    now_millis(),
-                );
-            }
+        let Ok(lease) = current_power.begin_run(&reason) else {
             interrupted = true;
             break;
         };
+        let claimed_wake = if let Some(wake_spec) = slot.wake_claim.clone() {
+            let db_claim = Arc::clone(&runtime.db);
+            let bid_c = slot.bot_id.clone();
+            let rid_c = slot.routine_id.clone();
+            let claim_res = run_db(&db_claim, move |db| {
+                use af_desk_db::{
+                    ClaimRoutineWakeSlotInput, RoutineWakeClaimOutcome, RoutineWakeCursorStore,
+                };
+                match db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                    bot_id: bid_c,
+                    routine_id: rid_c,
+                    schedule_version: wake_spec.schedule_version,
+                    enabled: true,
+                    now_ms: wake_spec.eval_now_ms,
+                    candidate_slot_ms: wake_spec.candidate_slot_ms,
+                    quiet_hours: false,
+                    dark_wake: false,
+                    proposed_run_id: None,
+                })? {
+                    RoutineWakeClaimOutcome::Claimed {
+                        slot_ms, run_id, ..
+                    } => Ok(Some((wake_spec.schedule_version, slot_ms, run_id))),
+                    _ => Ok(None),
+                }
+            })
+            .await;
+            match claim_res {
+                Ok(Some(claimed)) => Some(claimed),
+                Ok(None) => {
+                    drop(lease);
+                    continue;
+                }
+                Err(_) => {
+                    drop(lease);
+                    interrupted = true;
+                    break;
+                }
+            }
+        } else {
+            None
+        };
         let slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
-        let slot_ms = slot.slot_ms;
-        let is_wake_once = slot.trigger_source == "run_once_on_wake";
+        let slot_ms = claimed_wake
+            .as_ref()
+            .map(|(_, s, _)| *s)
+            .unwrap_or(slot.slot_ms);
         let rt = BotChatRuntime {
             db: Arc::clone(&runtime.db),
             state: Arc::clone(&runtime.state),
@@ -3786,14 +3885,24 @@ pub async fn run_routine_scheduler_tick(
                 .entry(slot_key)
                 .and_modify(|prev| *prev = (*prev).max(slot_ms))
                 .or_insert(slot_ms);
-        } else if is_wake_once {
-            restore_pending_run_once_on_wake_slot(
-                &runtime.db,
-                &slot_key.0,
-                &slot_key.1,
-                slot_ms,
-                now_millis(),
-            );
+        } else if let Some((sched_ver, claimed_slot_ms, run_id)) = claimed_wake {
+            let db_res = Arc::clone(&runtime.db);
+            let bid_r = slot_key.0;
+            let rid_r = slot_key.1;
+            let restore_now = now_millis();
+            let _ = run_db(&db_res, move |db| {
+                let _ = restore_pending_run_once_on_wake_slot(
+                    db,
+                    &bid_r,
+                    &rid_r,
+                    sched_ver,
+                    claimed_slot_ms,
+                    &run_id,
+                    restore_now,
+                )?;
+                Ok(())
+            })
+            .await;
         }
     }
     if !interrupted {
@@ -5751,6 +5860,61 @@ mod tests {
         );
         assert_eq!(wake[0].slot_ms, after_100_missed);
         assert_eq!(wake[0].trigger_source, "run_once_on_wake");
+        let wake_spec = wake[0].wake_claim.clone().expect("pending wake claim");
+
+        let cursor_before_claim = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT last_claimed_slot_ms FROM routine_wake_cursors WHERE bot_id = ?1 AND routine_id = ?2",
+                    af_desk_db::rusqlite::params![bot_id, routine_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .map_err(af_desk_db::migrate::DbError::from)
+            })
+            .expect("read cursor before claim");
+        assert_eq!(
+            cursor_before_claim, None,
+            "collect must not commit claim upfront"
+        );
+
+        use af_desk_db::{
+            ClaimRoutineWakeSlotInput, RoutineWakeClaimOutcome, RoutineWakeCursorStore,
+        };
+        let claimed = db
+            .claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                bot_id: bot_id.clone(),
+                routine_id: routine_id.clone(),
+                schedule_version: wake_spec.schedule_version,
+                enabled: true,
+                now_ms: wake_spec.eval_now_ms,
+                candidate_slot_ms: wake_spec.candidate_slot_ms,
+                quiet_hours: false,
+                dark_wake: false,
+                proposed_run_id: None,
+            })
+            .expect("claim slot");
+        let run_id_1 = match claimed {
+            RoutineWakeClaimOutcome::Claimed { run_id, .. } => run_id,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+
+        let dup_claim = db
+            .claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                bot_id: bot_id.clone(),
+                routine_id: routine_id.clone(),
+                schedule_version: wake_spec.schedule_version,
+                enabled: true,
+                now_ms: wake_spec.eval_now_ms,
+                candidate_slot_ms: wake_spec.candidate_slot_ms,
+                quiet_hours: false,
+                dark_wake: false,
+                proposed_run_id: None,
+            })
+            .expect("dup claim");
+        assert!(
+            matches!(dup_claim, RoutineWakeClaimOutcome::NoDueSlot { .. }),
+            "duplicate claim race must have exactly 1 winner"
+        );
 
         let mut s3 = RoutineSchedulerState::new(after_100_missed);
         let after_restart =
@@ -5760,15 +5924,41 @@ mod tests {
             "restart at same time must execute 0 times"
         );
 
-        super::restore_pending_run_once_on_wake_slot(
+        let stale_restored = super::restore_pending_run_once_on_wake_slot(
             &db,
             &bot_id,
             &routine_id,
+            wake_spec.schedule_version,
             after_100_missed,
+            "stale-run-id-mismatch",
             after_100_missed + 1_000,
+        )
+        .expect("stale restore query ok");
+        assert!(
+            !stale_restored,
+            "stale restore must not clobber a newer claim"
         );
+
+        let restored = super::restore_pending_run_once_on_wake_slot(
+            &db,
+            &bot_id,
+            &routine_id,
+            wake_spec.schedule_version,
+            after_100_missed,
+            &run_id_1,
+            after_100_missed + 1_000,
+        )
+        .expect("restore query ok");
+        assert!(restored);
+        drop(db);
+
+        let db_reopen = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("reopen db");
         let mut s_retry = RoutineSchedulerState::new(after_100_missed + 2_000);
-        let retried = collect_due_routine_slots(&db, &mut s_retry, after_100_missed + 2_000)
+        let retried = collect_due_routine_slots(&db_reopen, &mut s_retry, after_100_missed + 2_000)
             .expect("retry wake tick");
         assert_eq!(retried.len(), 1, "restored pending slot must re-fire once");
         assert_eq!(retried[0].slot_ms, after_100_missed);
@@ -5776,11 +5966,12 @@ mod tests {
         let mut qh_meta = meta.clone();
         qh_meta["quietHours"] = json!({ "start": "00:00", "end": "23:59", "timezone": "UTC" });
         let qh_ms = after_100_missed + 5 * 60_000;
-        db.patch_bot_routine(&bot_id, &routine_id, &qh_meta)
+        db_reopen
+            .patch_bot_routine(&bot_id, &routine_id, &qh_meta)
             .expect("patch quiet hours");
         let mut s4 = RoutineSchedulerState::new(qh_ms);
         assert!(
-            collect_due_routine_slots(&db, &mut s4, qh_ms)
+            collect_due_routine_slots(&db_reopen, &mut s4, qh_ms)
                 .expect("quiet init")
                 .is_empty()
         );
@@ -5790,7 +5981,113 @@ mod tests {
         let latest = cron.latest_in_range(start_ms, start_ms + 30 * 24 * 3_600_000, offset);
         assert_eq!(latest, Some(start_ms + 30 * 24 * 3_600_000));
 
+        drop(db_reopen);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn run_once_on_wake_multi_routine_lease_failure_preserves_remaining_slots() {
+        use std::fs;
+        use std::sync::Arc;
+
+        use tokio::sync::watch;
+
+        use super::{BotChatRuntime, RoutineSchedulerState, run_routine_scheduler_tick};
+        use crate::event_hub::Batch4State;
+        use crate::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
+        use crate::routes_batch3::Batch3State;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-sched-multi-wake-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("desk.db");
+        let db = Arc::new(
+            DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+        let bot = db
+            .create_bot(&json!({ "displayName": "Multi Wake Bot", "role": "assistant" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        let mut rids = Vec::new();
+        for name in ["A", "B", "C"] {
+            let rt = db
+                .create_bot_routine(
+                    &bot_id,
+                    &json!({
+                        "title": format!("Wake {name}"),
+                        "scheduleMode": "interval",
+                        "intervalMinutes": 1,
+                        "missedPolicy": "run_once_on_wake",
+                        "timezone": "UTC",
+                        "paused": false,
+                        "promptMd": format!("ping {name}")
+                    }),
+                )
+                .expect("create routine");
+            rids.push(rt["routineId"].as_str().expect("rid").to_string());
+        }
+
+        let start_ms = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .expect("parse")
+            .timestamp_millis();
+        let wake_ms = start_ms + 10 * 60_000;
+        let awake_fake = FakePowerStateProvider::new(false, true, 1);
+        let awake_gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&awake_fake) as Arc<dyn PowerStateProvider>
+        ));
+        let (_tx, rx) = watch::channel(false);
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let mut init_state = RoutineSchedulerState::new(start_ms);
+        run_routine_scheduler_tick(&runtime, &awake_gate, &mut init_state, start_ms, &rx).await;
+
+        let dark_fake = FakePowerStateProvider::new(true, true, 2);
+        let dark_gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&dark_fake) as Arc<dyn PowerStateProvider>
+        ));
+        let mut wake_state = RoutineSchedulerState::new(wake_ms);
+        run_routine_scheduler_tick(&runtime, &dark_gate, &mut wake_state, wake_ms, &rx).await;
+
+        let claimed_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM routine_wake_cursors WHERE bot_id = ?1 AND last_claimed_slot_ms IS NOT NULL",
+                    [bot_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(af_desk_db::migrate::DbError::from)
+            })
+            .expect("count claimed");
+        assert_eq!(
+            claimed_count, 0,
+            "failed wake/lease must commit 0 claims for A, B, and C"
+        );
+
+        drop(runtime);
         drop(db);
+        let db2 = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("reopen db");
+        let mut recover_state = RoutineSchedulerState::new(wake_ms);
+        let due_after_reopen = super::collect_due_routine_slots(&db2, &mut recover_state, wake_ms)
+            .expect("collect after reopen");
+        assert_eq!(
+            due_after_reopen.len(),
+            3,
+            "all 3 routines A, B, C must remain preserved across reopen"
+        );
+
+        drop(db2);
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

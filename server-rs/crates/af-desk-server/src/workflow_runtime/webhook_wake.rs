@@ -321,6 +321,7 @@ impl WebhookWakeWorker {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mark_in_flight_for_test(&self, delivery_key: &str) {
         self.in_flight
             .lock()
