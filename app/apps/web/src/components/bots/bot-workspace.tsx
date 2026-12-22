@@ -163,6 +163,7 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotForgottenMemory } from "./bot-forgotten-memory";
 import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageSearch } from "./bot-message-search";
 import { BotModelPicker } from "./bot-model-picker";
@@ -6757,6 +6758,15 @@ export function BotWorkspace({
                     fallbackNotes={activeBot.memoryNotes}
                     onMemoryChanged={() => onRefreshWorkspace?.()}
                   />
+                  {viewOnly ? null : (
+                    <BotForgottenMemory
+                      key={`forgotten:${activeBot.botId}`}
+                      botId={activeBot.botId}
+                      noteCount={activeBot.memoryNotes.length}
+                      locked={changesLocked || Boolean(bootHold)}
+                      onRestored={() => onRefreshWorkspace?.()}
+                    />
+                  )}
                 </details>
 
                 <details
