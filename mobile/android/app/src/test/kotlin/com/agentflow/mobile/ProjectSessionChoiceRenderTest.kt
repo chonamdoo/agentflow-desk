@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -21,6 +22,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -278,13 +280,19 @@ class ProjectSessionChoiceRenderTest {
         assertTrue(submitted.isEmpty())
     }
 
-    private fun setScreen(state: () -> ProjectSessionUiState, submitted: MutableList<String>) {
+    private fun setScreen(
+        state: () -> ProjectSessionUiState,
+        submitted: MutableList<String>,
+        scope: String = MobileScope.MOBILE_STANDARD.wire,
+        onQuoteAnswer: ((String) -> Unit)? = null,
+    ) {
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
                 Box(Modifier.width(360.dp).height(760.dp)) {
                     ProjectSessionScreen(
                         state = state(),
-                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        scope = scope,
+                        onQuoteAnswer = onQuoteAnswer,
                         estopActive = false,
                         hostMode = HostMode.NORMAL,
                         onEditInput = {},
@@ -308,6 +316,36 @@ class ProjectSessionChoiceRenderTest {
             isSending = isSending,
             inputText = draft,
         )
+
+    @Test
+    fun onlyAnswersOfferTheQuoteButton() {
+        val quoted = mutableListOf<String>()
+        val messages = listOf(
+            ProjectSessionMessage("u1", BotChatRole.USER, "질문"),
+            ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "답"),
+            ProjectSessionMessage("e1", BotChatRole.ASSISTANT, "오류", isError = true),
+        )
+        var state by mutableStateOf(screenState("running", messages))
+        setScreen({ state }, mutableListOf(), onQuoteAnswer = { quoted += it })
+
+        composeRule.onNodeWithTag("answer-more-e1").assertDoesNotExist()
+        composeRule.onNodeWithTag("answer-more-a1").performScrollTo().assertHeightIsAtLeast(44.dp).performClick()
+        composeRule.onNodeWithText("하던 일은 두고 잠깐 물어보기").assertDoesNotExist()
+        composeRule.onNodeWithText("이 답변으로 이어 묻기").performClick()
+        assertEquals(listOf("a1"), quoted)
+        composeRule.onNodeWithText("이 답변으로 이어 묻기").assertDoesNotExist()
+        state = screenState("archived", messages)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("answer-more-a1").assertDoesNotExist()
+    }
+
+    @Test
+    fun aReadOnlyPhoneHasNoQuoteButton() {
+        val messages = listOf(ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "답"))
+        setScreen({ screenState("idle", messages) }, mutableListOf(), MobileScope.MOBILE_READONLY.wire, onQuoteAnswer = {})
+        composeRule.onNodeWithTag("answer-copy-a1").assertExists()
+        composeRule.onNodeWithTag("answer-more-a1").assertDoesNotExist()
+    }
 
     @Test
     fun screenSubmitsTheChosenNameFromTheLastAssistantCard() {

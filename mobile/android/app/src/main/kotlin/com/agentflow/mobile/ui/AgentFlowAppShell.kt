@@ -984,6 +984,7 @@ fun AgentFlowAppShell(
                         onOpenDrawer = if (chatRoot) ({ drawer = ProjectDrawer.MENU }) else null,
                         onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                         headerStatus = chatStatus,
+                        onQuoteAnswer = projectSessionViewModel::quoteAnswer,
                         sideChat = if (sideChatParent != null && sideChatState.parentSessionId == sideChatParent) {
                             SideChatUi(
                                 state = sideChatState,

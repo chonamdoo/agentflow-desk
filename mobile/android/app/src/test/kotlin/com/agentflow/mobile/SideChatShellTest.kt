@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -85,7 +86,10 @@ class SideChatShellTest {
                            "capabilities":{"schema":1,"items":{"sessions.side_chat":{"state":"$capability"}}}}""",
                     )
                     "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
-                    "/api/sessions/s-main" -> MockResponse().setBody("""{"session":$main,"items":[]}""")
+                    "/api/sessions/s-main" -> MockResponse().setBody(
+                        """{"session":$main,"items":[{"sessionId":"s-main","threadId":"t","turnId":"turn-m","position":1,
+                           "item":{"id":"main-answer","kind":"assistant_message","text":"모집 기간을 넣었어요."}}]}""",
+                    )
                     "/api/sessions/s-main/side-chat" -> refusal ?: run {
                         asked += "남은 자리는 어디에서 계산해?"
                         MockResponse().setResponseCode(201).setBody("""{"sessionId":"s-side","session":$side,"seq":2}""")
@@ -207,6 +211,24 @@ class SideChatShellTest {
         composeRule.onNode(isSelectable() and hasText("프로젝트")).performClick()
         await("Alpha")
         composeRule.onNode(hasText("남은 자리는 어디에서 계산해?", substring = true)).assertDoesNotExist()
+    }
+
+    @Test
+    fun anAnswerMenuOpensTheSideQuestionAndKeepsTheDraft() {
+        launch()
+        await("모집 기간을 넣었어요.")
+        composeRule.onNodeWithContentDescription("더 보기").performClick()
+        composeRule.onNodeWithText("이 답변으로 이어 묻기").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasSetTextAction()).assertTextContains("> 모집 기간을 넣었어요.", substring = true)
+        composeRule.onNodeWithContentDescription("더 보기").performClick()
+        composeRule.onNodeWithText("하던 일은 두고 잠깐 물어보기").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("side-chat-sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("side-chat-close").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasSetTextAction()).assertTextContains("> 모집 기간을 넣었어요.", substring = true)
+        assertTrue(writes.none { it.first.startsWith("/api/sessions/") })
     }
 
     @Test

@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import com.agentflow.mobile.viewmodel.quotedDraft
 import java.io.IOException
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CancellationException
@@ -46,6 +47,43 @@ class ProjectSessionViewModelTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun quotingAnAnswerKeepsTheDraftAndSendsNothing() = runTest(testDispatcher) {
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId = sessionId, projectId = "p", title = "대화", status = "idle"),
+                    messages = listOf(
+                        ProjectSessionMessage("m1", BotChatRole.USER, "내 말"),
+                        ProjectSessionMessage("m2", BotChatRole.ASSISTANT, "첫 줄\n\n둘째 줄"),
+                        ProjectSessionMessage("m3", BotChatRole.ASSISTANT, "실패", isError = true),
+                    ).toImmutableList(),
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> = error("unexpected")
+        }
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("sess-1")
+        runCurrent()
+        vm.editInput("쓰던 글")
+        vm.quoteAnswer("m1")
+        vm.quoteAnswer("m3")
+        assertEquals("쓰던 글", vm.state.value.inputText)
+        val cursor = vm.state.value.starter.cursorToEndRevision
+        vm.quoteAnswer("m2")
+        assertEquals("쓰던 글\n\n> 첫 줄\n> 둘째 줄\n\n", vm.state.value.inputText)
+        assertEquals(cursor + 1, vm.state.value.starter.cursorToEndRevision)
+        vm.closeSession("sess-1")
+        runCurrent()
+    }
+
+    @Test
+    fun aLongAnswerIsCutWithoutSplittingACharacter() {
+        assertEquals("> " + "가".repeat(280) + "\n\n", quotedDraft("", "가".repeat(280)))
+        assertEquals("> " + "😀".repeat(280) + "…\n\n", quotedDraft("", "😀".repeat(281)))
     }
 
     @Test

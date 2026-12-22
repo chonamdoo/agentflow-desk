@@ -40,7 +40,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
-import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -68,6 +67,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
+import com.agentflow.mobile.ui.components.AskAside
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ConversationHeader
@@ -79,6 +79,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
+import com.agentflow.mobile.viewmodel.canBeQuoted
 
 internal enum class ProjectSessionComposerLockReason {
     ESTOP,
@@ -149,8 +150,12 @@ internal fun ProjectSessionScreen(
     onSwitchProject: (() -> Unit)? = null,
     headerStatus: (@Composable () -> Unit)? = null,
     sideChat: SideChatUi? = null,
+    onQuoteAnswer: ((messageId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val askAside = sideChat?.takeIf {
+        state.session?.isArchived == false && state.session.sideChatOf == null
+    }?.entry
     val tokens = AgentFlowTokens.colors
     val session = state.session
     val effectiveOffline = isOffline ||
@@ -374,6 +379,10 @@ internal fun ProjectSessionScreen(
                 SessionMessageRow(
                     state.messages[index],
                     onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    onQuote = onQuoteAnswer?.takeIf {
+                        canSendRole && session?.isArchived != true && !state.isSending && state.messages[index].canBeQuoted
+                    },
+                    askAside = askAside,
                 )
             }
             if (state.isSending) {
@@ -586,7 +595,7 @@ internal fun ProjectSessionScreen(
                     onPickPhoto = picker.launchPhotoPicker,
                     onPickFile = picker.launchFilePicker,
                     onOpenRecallQuote = recallActions.onOpenSearchSheet,
-                    askAside = sideChat?.takeIf { session != null && !session.isArchived && session.sideChatOf == null }?.entry,
+                    askAside = askAside,
                 )
             }
         }
@@ -607,7 +616,12 @@ internal fun ProjectSessionScreen(
 }
 
 @Composable
-internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: ((String) -> Unit)?) {
+internal fun SessionMessageRow(
+    message: ProjectSessionMessage,
+    onChoiceSubmit: ((String) -> Unit)?,
+    onQuote: ((messageId: String) -> Unit)? = null,
+    askAside: AskAside? = null,
+) {
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
@@ -647,20 +661,11 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
         }
         else -> {
             DsCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "어시스턴트",
-                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.fg3,
-                    )
-                    if (message.content.isNotBlank()) {
-                        CopyTextButton(text = message.content)
-                    }
-                }
+                Text(
+                    text = "어시스턴트",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = tokens.fg3,
+                )
                 SelectionContainer {
                     MarkdownText(
                         text = message.displayContent,
@@ -671,6 +676,12 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
                 message.genuiBlocks.forEach { block ->
                     SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
                 }
+                AnswerActions(
+                    messageId = message.messageId,
+                    copyText = message.content,
+                    onQuote = onQuote?.let { quote -> { quote(message.messageId) } },
+                    askAside = askAside,
+                )
             }
         }
     }
