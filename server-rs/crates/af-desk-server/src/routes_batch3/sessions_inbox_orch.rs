@@ -1865,6 +1865,48 @@ async fn deliver_home_binding(
     }
 }
 
+fn swarm_batch_decision_denial(
+    actor: &str,
+    mode: crate::config::HostMode,
+    owner_message: &'static str,
+    require_normal_host_mode: bool,
+) -> Option<(StatusCode, &'static str, &'static str)> {
+    if !crate::oncall_repro::is_owner_approval_actor(actor) {
+        return Some((StatusCode::FORBIDDEN, "owner_required", owner_message));
+    }
+    match mode {
+        crate::config::HostMode::Normal => None,
+        crate::config::HostMode::BootHold if !require_normal_host_mode => None,
+        crate::config::HostMode::BootHold => Some((
+            StatusCode::CONFLICT,
+            "host_boot_hold",
+            "Host is in boot-hold mode; resume the host before starting new work.",
+        )),
+        crate::config::HostMode::Quarantine | crate::config::HostMode::Adopting => Some((
+            StatusCode::CONFLICT,
+            "host_boot_hold",
+            "Operation is blocked in current host mode",
+        )),
+    }
+}
+
+fn authorize_swarm_batch_decision(
+    ctx: &Batch3Context<'_>,
+    owner_message: &'static str,
+    require_normal_host_mode: bool,
+) -> Option<Response<Full<Bytes>>> {
+    let mode = ctx.host_state.current_mode();
+    let (status, code, message) =
+        swarm_batch_decision_denial(ctx.actor, mode, owner_message, require_normal_host_mode)?;
+    if code == "host_boot_hold" && mode == crate::config::HostMode::BootHold {
+        return Some(crate::boot_hold::boot_hold_response(
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    Some(ctx.err(status, code, message))
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -1973,12 +2015,10 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches", batch] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
-        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-            return Some(ctx.err(
-                StatusCode::FORBIDDEN,
-                "owner_required",
-                "Only a human owner can revise a batch",
-            ));
+        if let Some(resp) =
+            authorize_swarm_batch_decision(ctx, "Only a human owner can revise a batch", true)
+        {
+            return Some(resp);
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2110,12 +2150,10 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches", batch, "retry"] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
-        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-            return Some(ctx.err(
-                StatusCode::FORBIDDEN,
-                "owner_required",
-                "Only a human owner can retry a batch",
-            ));
+        if let Some(resp) =
+            authorize_swarm_batch_decision(ctx, "Only a human owner can retry a batch", true)
+        {
+            return Some(resp);
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2187,12 +2225,11 @@ pub async fn handle(
             action @ ("approve" | "reject"),
         ] = path.split('/').collect::<Vec<_>>().as_slice()
     {
-        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-            return Some(ctx.err(
-                StatusCode::FORBIDDEN,
-                "owner_required",
-                "Only a human owner can decide a batch",
-            ));
+        let approve = *action == "approve";
+        if let Some(resp) =
+            authorize_swarm_batch_decision(ctx, "Only a human owner can decide a batch", approve)
+        {
+            return Some(resp);
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2220,7 +2257,6 @@ pub async fn handle(
             None,
         );
         let batch_id = batch.to_string();
-        let approve = *action == "approve";
         let decision =
             tokio::spawn(
                 async move { backend.decide_batch(batch_id, body.plan_sha, approve).await },
@@ -5352,6 +5388,62 @@ mod tests {
         run_git_sync(&repo, &["add", "README.md"]);
         run_git_sync(&repo, &["commit", "-m", "init"]);
         repo
+    }
+
+    #[test]
+    fn swarm_batch_decision_auth_and_host_mode_matrix() {
+        use crate::config::HostMode;
+        use http::StatusCode;
+
+        for owner in ["desktop_owner:local", "ssh_attach:session-1"] {
+            assert_eq!(
+                super::swarm_batch_decision_denial(owner, HostMode::Normal, "owner only", true),
+                None
+            );
+            assert_eq!(
+                super::swarm_batch_decision_denial(owner, HostMode::Normal, "owner only", false),
+                None
+            );
+            assert_eq!(
+                super::swarm_batch_decision_denial(owner, HostMode::BootHold, "owner only", false),
+                None
+            );
+            assert_eq!(
+                super::swarm_batch_decision_denial(owner, HostMode::BootHold, "owner only", true)
+                    .map(|(status, code, _)| (status, code)),
+                Some((StatusCode::CONFLICT, "host_boot_hold"))
+            );
+            for mode in [HostMode::Quarantine, HostMode::Adopting] {
+                for require_normal in [true, false] {
+                    assert_eq!(
+                        super::swarm_batch_decision_denial(
+                            owner,
+                            mode,
+                            "owner only",
+                            require_normal
+                        )
+                        .map(|(status, code, _)| (status, code)),
+                        Some((StatusCode::CONFLICT, "host_boot_hold"))
+                    );
+                }
+            }
+        }
+        for actor in [
+            "session:abc",
+            "pm:proj-1",
+            "bot:bot-1",
+            "mobile:device-1",
+            "system:role_wake",
+            "",
+        ] {
+            for mode in [HostMode::Normal, HostMode::BootHold] {
+                assert_eq!(
+                    super::swarm_batch_decision_denial(actor, mode, "owner only", true)
+                        .map(|(status, code, _)| (status, code)),
+                    Some((StatusCode::FORBIDDEN, "owner_required"))
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -534,6 +534,58 @@ pub struct DeskPmBackend {
     session_id: Option<String>,
 }
 
+fn validated_dispatch_task<'a>(
+    slice: &PmSwarmSlice,
+    project_id: &str,
+    plan_id: &str,
+    plan_sha: &str,
+    tasks: &'a BTreeMap<String, String>,
+) -> Result<&'a str, PmToolError> {
+    if slice.state != SliceState::Approved {
+        return Err(PmToolError::new(
+            "plan_not_approved",
+            "Slice is not approved for dispatch",
+        ));
+    }
+    if slice.mode != SliceMode::Plan {
+        return Err(PmToolError::new(
+            "invalid_plan",
+            "Slice mode does not match plan batch dispatch",
+        ));
+    }
+    if slice.project_id != project_id
+        || slice.plan_id.as_deref() != Some(plan_id)
+        || slice.plan_sha.as_deref() != Some(plan_sha)
+    {
+        return Err(PmToolError::new(
+            "batch_plan_mismatch",
+            "Slice metadata does not match the approved plan",
+        ));
+    }
+    let task = slice_ref_for_plan(plan_id, &slice.request_id)
+        .and_then(|slice_ref| tasks.get(slice_ref))
+        .map(String::as_str)
+        .filter(|task| !task.trim().is_empty())
+        .ok_or_else(|| PmToolError::new("invalid_plan", "Missing slice task"))?;
+    Ok(task)
+}
+
+fn prepare_batch_dispatch<'a>(
+    slices: &'a [PmSwarmSlice],
+    project_id: &str,
+    plan_id: &str,
+    plan_sha: &str,
+    tasks: &'a BTreeMap<String, String>,
+) -> Result<Vec<(&'a PmSwarmSlice, &'a str)>, PmToolError> {
+    slices
+        .iter()
+        .map(|slice| {
+            let task = validated_dispatch_task(slice, project_id, plan_id, plan_sha, tasks)?;
+            Ok((slice, task))
+        })
+        .collect()
+}
+
 impl DeskPmBackend {
     pub fn new(
         db: Arc<DeskDb>,
@@ -802,6 +854,16 @@ impl DeskPmBackend {
         }
         let project_id = self.project_id.clone();
         if !approve {
+            if matches!(
+                self.state.current_host_mode(),
+                af_protocol::host_mode::HostMode::Quarantine
+                    | af_protocol::host_mode::HostMode::Adopting
+            ) {
+                return Err(PmToolError::new(
+                    "host_boot_hold",
+                    "Operation is blocked in current host mode",
+                ));
+            }
             let reject_plan_id = plan_id.clone();
             let reject_sha = sha.clone();
             let slices = run_db(&self.db, move |db| {
@@ -933,62 +995,88 @@ impl DeskPmBackend {
         })
         .await
         .map_err(db_error)?;
-        let mut submitted = Vec::new();
-        for (index, slice) in slices.iter().enumerate() {
-            let result = match slice_ref_for_plan(&dispatch_plan_id, &slice.request_id)
-                .and_then(|slice_ref| tasks.get(slice_ref))
-            {
-                Some(task) => self.dispatch_batch_slice(slice, task).await,
-                None => Err(PmToolError::new("invalid_plan", "Missing slice task")),
-            };
-            match result {
-                Ok(slice) => submitted.push(slice),
-                Err(err) => {
-                    let remaining = slices[index..].to_vec();
-                    run_db(&self.db, move |db| {
-                        for slice in remaining {
-                            if db
-                                .get_pm_swarm_slice(&slice.slice_id)?
-                                .is_some_and(|s| s.state == SliceState::Approved)
-                            {
-                                db.transition_pm_swarm_slice(
-                                    &slice.slice_id,
-                                    SliceState::Approved,
-                                    SliceState::Withdrawn,
-                                )?;
-                            }
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(db_error)?;
-                    let ids = slices
-                        .iter()
-                        .map(|s| s.slice_id.clone())
-                        .collect::<Vec<_>>();
-                    let outcomes = run_db(&self.db, move |db| {
-                        ids.into_iter()
-                            .map(|id| db.get_pm_swarm_slice(&id))
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .await
-                    .map_err(db_error)?;
-                    self.publish_swarm_batch_frame(
-                        "approved",
+        let dispatch_plan = match prepare_batch_dispatch(
+            &slices,
+            &self.project_id,
+            &dispatch_plan_id,
+            &dispatch_sha,
+            &tasks,
+        ) {
+            Ok(plan) => plan,
+            Err(err) => {
+                return self
+                    .withdraw_and_report_partial_failure(
+                        &slices,
+                        0,
                         &dispatch_plan_id,
                         &dispatch_sha,
-                        "partial_failure",
+                        err,
                     )
                     .await;
-                    return Ok(
-                        json!({"slices":outcomes,"dispatchError":{"code":err.code,"message":err.message}}),
-                    );
+            }
+        };
+        let mut submitted = Vec::new();
+        for (index, (slice, task)) in dispatch_plan.into_iter().enumerate() {
+            match self.dispatch_batch_slice(slice, task).await {
+                Ok(slice) => submitted.push(slice),
+                Err(err) => {
+                    return self
+                        .withdraw_and_report_partial_failure(
+                            &slices,
+                            index,
+                            &dispatch_plan_id,
+                            &dispatch_sha,
+                            err,
+                        )
+                        .await;
                 }
             }
         }
         self.publish_swarm_batch_frame("approved", &dispatch_plan_id, &dispatch_sha, "active")
             .await;
         Ok(json!({"slices":submitted}))
+    }
+
+    async fn withdraw_and_report_partial_failure(
+        &self,
+        slices: &[PmSwarmSlice],
+        start_index: usize,
+        plan_id: &str,
+        plan_sha: &str,
+        err: PmToolError,
+    ) -> Result<serde_json::Value, PmToolError> {
+        let remaining = slices[start_index..].to_vec();
+        run_db(&self.db, move |db| {
+            for slice in remaining {
+                if db
+                    .get_pm_swarm_slice(&slice.slice_id)?
+                    .is_some_and(|s| s.state == SliceState::Approved)
+                {
+                    db.transition_pm_swarm_slice(
+                        &slice.slice_id,
+                        SliceState::Approved,
+                        SliceState::Withdrawn,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_error)?;
+        let ids = slices
+            .iter()
+            .map(|s| s.slice_id.clone())
+            .collect::<Vec<_>>();
+        let outcomes = run_db(&self.db, move |db| {
+            ids.into_iter()
+                .map(|id| db.get_pm_swarm_slice(&id))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(db_error)?;
+        self.publish_swarm_batch_frame("approved", plan_id, plan_sha, "partial_failure")
+            .await;
+        Ok(json!({"slices":outcomes,"dispatchError":{"code":err.code,"message":err.message}}))
     }
 
     async fn publish_swarm_batch_frame(
@@ -3044,5 +3132,156 @@ mod tests {
             "{reply}"
         );
         assert!(db.list_pm_swarm_slices(&project_id).unwrap().is_empty());
+    }
+
+    fn approved_plan_slice(slice_ref: &str) -> PmSwarmSlice {
+        PmSwarmSlice {
+            slice_id: format!("slice-{slice_ref}"),
+            project_id: "proj-1".to_string(),
+            mode: SliceMode::Plan,
+            state: SliceState::Approved,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: "[\"src/a.rs\"]".to_string(),
+            plan_id: Some("plan-1".to_string()),
+            plan_sha: Some("sha-1".to_string()),
+            authorized_estop_epoch: 1,
+            start_attempted: false,
+            request_id: plan_slice_request_id("plan-1", slice_ref, 0),
+            af_run_id: None,
+            pinned_provider: "claude".to_string(),
+            pinned_model: "claude-sonnet-4-5".to_string(),
+            pinned_effort: None,
+            model_observation_status: "unobserved".to_string(),
+            created_at: "2026-12-22T00:00:00Z".to_string(),
+            updated_at: "2026-12-22T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn prepare_batch_dispatch_rejects_unapproved_or_mismatched_slices_before_dispatch() {
+        let mut tasks = BTreeMap::new();
+        tasks.insert("a".to_string(), "Task A".to_string());
+        tasks.insert("b".to_string(), "Task B".to_string());
+
+        let valid = vec![approved_plan_slice("a"), approved_plan_slice("b")];
+        let prepared = prepare_batch_dispatch(&valid, "proj-1", "plan-1", "sha-1", &tasks)
+            .expect("valid batch");
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].1, "Task A");
+        assert_eq!(prepared[1].1, "Task B");
+
+        for state in [
+            SliceState::Draft,
+            SliceState::Scoped,
+            SliceState::Submitting,
+            SliceState::Submitted,
+            SliceState::Unknown,
+            SliceState::Withdrawn,
+        ] {
+            let mut second = approved_plan_slice("b");
+            second.state = state;
+            let err = prepare_batch_dispatch(
+                &[approved_plan_slice("a"), second],
+                "proj-1",
+                "plan-1",
+                "sha-1",
+                &tasks,
+            )
+            .expect_err("unapproved slice must fail closed");
+            assert_eq!(err.code, "plan_not_approved", "state={state:?}");
+        }
+
+        let mut single = approved_plan_slice("b");
+        single.mode = SliceMode::Single;
+        assert_eq!(
+            prepare_batch_dispatch(
+                &[approved_plan_slice("a"), single],
+                "proj-1",
+                "plan-1",
+                "sha-1",
+                &tasks
+            )
+            .expect_err("single mode must fail closed")
+            .code,
+            "invalid_plan"
+        );
+
+        let mut wrong_project = approved_plan_slice("b");
+        wrong_project.project_id = "proj-2".to_string();
+        assert_eq!(
+            prepare_batch_dispatch(
+                &[approved_plan_slice("a"), wrong_project],
+                "proj-1",
+                "plan-1",
+                "sha-1",
+                &tasks
+            )
+            .expect_err("wrong project must fail closed")
+            .code,
+            "batch_plan_mismatch"
+        );
+
+        let mut wrong_plan = approved_plan_slice("b");
+        wrong_plan.plan_id = Some("plan-2".to_string());
+        assert_eq!(
+            prepare_batch_dispatch(
+                &[approved_plan_slice("a"), wrong_plan],
+                "proj-1",
+                "plan-1",
+                "sha-1",
+                &tasks
+            )
+            .expect_err("wrong plan id must fail closed")
+            .code,
+            "batch_plan_mismatch"
+        );
+
+        let mut missing_sha = approved_plan_slice("b");
+        missing_sha.plan_sha = None;
+        assert_eq!(
+            prepare_batch_dispatch(
+                &[approved_plan_slice("a"), missing_sha],
+                "proj-1",
+                "plan-1",
+                "sha-1",
+                &tasks
+            )
+            .expect_err("missing plan sha must fail closed")
+            .code,
+            "batch_plan_mismatch"
+        );
+
+        let mut wrong_sha = approved_plan_slice("b");
+        wrong_sha.plan_sha = Some("sha-stale".to_string());
+        assert_eq!(
+            prepare_batch_dispatch(
+                &[approved_plan_slice("a"), wrong_sha],
+                "proj-1",
+                "plan-1",
+                "sha-1",
+                &tasks
+            )
+            .expect_err("wrong plan sha must fail closed")
+            .code,
+            "batch_plan_mismatch"
+        );
+
+        let mut incomplete_tasks = tasks.clone();
+        incomplete_tasks.remove("b");
+        assert_eq!(
+            prepare_batch_dispatch(&valid, "proj-1", "plan-1", "sha-1", &incomplete_tasks)
+                .expect_err("missing task must fail closed")
+                .code,
+            "invalid_plan"
+        );
+
+        let mut blank_tasks = tasks;
+        blank_tasks.insert("b".to_string(), "   ".to_string());
+        assert_eq!(
+            prepare_batch_dispatch(&valid, "proj-1", "plan-1", "sha-1", &blank_tasks)
+                .expect_err("blank task must fail closed")
+                .code,
+            "invalid_plan"
+        );
     }
 }

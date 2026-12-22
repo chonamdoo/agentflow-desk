@@ -127,6 +127,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
                 "factory",
                 "tick" | "scout" | "admit" | "resume"
             ]
+            | ["projects", _, "swarm", "batches", _, "approve" | "retry"]
             | ["projects", _, "self-improvement", ..]
             | [
                 "sessions",
@@ -370,6 +371,35 @@ mod tests {
             let path = format!("/api/providers/{provider}/update");
             assert!(is_boot_hold_blocked_start_path("POST", &path));
             assert!(!is_boot_hold_blocked_start_path("GET", &path));
+        }
+    }
+
+    #[test]
+    fn swarm_batch_approve_and_retry_blocked_in_boot_hold_reject_allowed() {
+        for path in [
+            "/api/projects/proj-1/swarm/batches/batch-1/approve",
+            "/api/projects/proj-1/swarm/batches/batch-1/retry",
+        ] {
+            assert!(
+                is_boot_hold_blocked_start_path("POST", path),
+                "expected POST {path} blocked in boot-hold"
+            );
+            assert!(
+                !is_boot_hold_blocked_start_path("GET", path),
+                "expected GET {path} allowed in boot-hold"
+            );
+        }
+        for allowed in [
+            "/api/projects/proj-1/swarm/batches/batch-1/reject",
+            "/api/projects/proj-1/swarm/batches/batch-1/approve/extra",
+            "/api/projects/proj-1/swarm/batches/approve",
+            "/api/projects/proj-1/swarm/batches//approve",
+            "/api/projects/proj-1/swarm/batches/batch-1/approve/",
+        ] {
+            assert!(
+                !is_boot_hold_blocked_start_path("POST", allowed),
+                "expected POST {allowed} not matched by start blocker"
+            );
         }
     }
 }

@@ -200,6 +200,10 @@ impl Fx {
     }
 
     async fn spawn_child_at(root: &Path) -> (Child, u16) {
+        Self::spawn_child_at_args(root, &[]).await
+    }
+
+    async fn spawn_child_at_args(root: &Path, extra_args: &[&str]) -> (Child, u16) {
         let token_path = root.join("token.txt");
         if !token_path.exists() {
             fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("token");
@@ -225,6 +229,7 @@ impl Fx {
             .args(["--token-file", token_path.to_str().unwrap()])
             .args(["--lock-home", root.join("lock").to_str().unwrap()])
             .args(["--data-dir", root.join("data").to_str().unwrap()])
+            .args(extra_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr))
@@ -232,7 +237,12 @@ impl Fx {
             .expect("spawn");
         let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
         let mut line = String::new();
-        assert!(reader.read_line(&mut line).expect("ready") > 0);
+        let read = reader.read_line(&mut line).expect("ready");
+        assert!(
+            read > 0,
+            "server exited before ready; stderr={}",
+            fs::read_to_string(root.join("server.stderr")).unwrap_or_default()
+        );
         let v: Value = serde_json::from_str(line.trim()).unwrap();
         let port = v["port"].as_u64().unwrap() as u16;
         std::thread::spawn(move || {
@@ -268,9 +278,13 @@ impl Fx {
     }
 
     async fn restart(&mut self) {
+        self.restart_with_args(&[]).await;
+    }
+
+    async fn restart_with_args(&mut self, extra_args: &[&str]) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let (child, port) = Self::spawn_child_at(&self.root).await;
+        let (child, port) = Self::spawn_child_at_args(&self.root, extra_args).await;
         self.child = child;
         self.port = port;
         self.wait_healthy().await;
@@ -2918,4 +2932,112 @@ async fn c21_c53_partial_retry_ws_frame_matches_authoritative_state_e2e() {
         .await;
     assert_eq!(st, StatusCode::OK, "{partial_detail_after}");
     assert_eq!(partial_detail_after["state"], "partial_failure");
+}
+
+#[tokio::test]
+async fn c53_boot_hold_blocks_approve_retry_revise_allows_reject() {
+    let mut fx = Fx::start("boot-hold").await;
+    let seeded = fx.seed().await;
+    let proposed = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec(
+                    "a",
+                    "src/a.rs",
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "Boot hold a"
+                ),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Boot hold b"),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = proposed["plan_id"].as_str().unwrap();
+    let plan_sha = proposed["plan_sha"].as_str().unwrap();
+    let batch_path = format!(
+        "/api/projects/{}/swarm/batches/{plan_id}",
+        seeded.project_id
+    );
+
+    let mode_file = fx.root.join("host-mode");
+    fs::write(&mode_file, "boot-hold\n").expect("write host mode file");
+    let mode_file_arg = mode_file.to_str().unwrap().to_string();
+    fx.restart_with_args(&[
+        "--headless-host",
+        "--host-mode",
+        "boot-hold",
+        "--host-mode-file",
+        &mode_file_arg,
+    ])
+    .await;
+
+    let (st, detail) = fx.api(Method::GET, &batch_path, None).await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+
+    let (st, approve_err) = fx
+        .api(
+            Method::POST,
+            &format!("{batch_path}/approve"),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{approve_err}");
+    assert_eq!(
+        approve_err["error"]["code"], "host_boot_hold",
+        "{approve_err}"
+    );
+
+    let (st, retry_err) = fx
+        .api(
+            Method::POST,
+            &format!("{batch_path}/retry"),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{retry_err}");
+    assert_eq!(retry_err["error"]["code"], "host_boot_hold", "{retry_err}");
+
+    let (st, revise_err) = fx
+        .api(
+            Method::PATCH,
+            &batch_path,
+            Some(json!({
+                "planSha": plan_sha,
+                "slices": [
+                    slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Revised a"),
+                    slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Revised b"),
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{revise_err}");
+    assert_eq!(
+        revise_err["error"]["code"], "host_boot_hold",
+        "{revise_err}"
+    );
+
+    assert!(fx.af_start_lines().is_empty());
+
+    let (st, rejected) = fx
+        .api(
+            Method::POST,
+            &format!("{batch_path}/reject"),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{rejected}");
+    assert!(
+        rejected["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["state"] == "withdrawn" && s["startAttempted"] == false),
+        "{rejected}"
+    );
+    let plan = fx.db().get_pm_plan(plan_id).unwrap().unwrap();
+    assert!(plan.consumed_at.is_some());
+    assert!(plan.approved_at.is_none());
+    assert!(fx.af_start_lines().is_empty());
 }
