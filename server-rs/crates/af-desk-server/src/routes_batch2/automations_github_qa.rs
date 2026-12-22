@@ -18,6 +18,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use url::{Host, Url};
 
+use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{
     content_disposition_header, validate_artifact_upload, with_sandboxed_artifact_headers,
 };
@@ -3023,12 +3024,22 @@ async fn handle_qa(
         });
     }
     if path == "/qa/requests" {
+        let scope = match &b1.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         return match *method {
             Method::GET => {
                 let query = parse_query_map(ctx.raw_query);
                 let project_id = query.get("projectId").filter(|s| !s.is_empty()).cloned();
                 let af_run = query.get("afRun").filter(|s| !s.is_empty()).cloned();
-                let res = run_db(ctx.db, |db| db.list_qa_requests()).await;
+                let res = run_db(ctx.db, move |db| {
+                    let project_visible = scope.project_filter(db)?;
+                    let mut list = db.list_qa_requests()?;
+                    list.retain(|item| item["projectId"].as_str().is_some_and(&project_visible));
+                    Ok(list)
+                })
+                .await;
                 Some(match res {
                     Ok(mut list) => {
                         if let Some(pid) = project_id.as_deref() {
@@ -3058,6 +3069,16 @@ async fn handle_qa(
                 };
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
+                    let project_visible = scope.project_filter(db)?;
+                    if body["projectId"]
+                        .as_str()
+                        .is_some_and(|project_id| !project_visible(project_id.trim()))
+                    {
+                        return Err(DbError::Forbidden {
+                            code: "forbidden",
+                            message: "Project access denied for QA request".to_string(),
+                        });
+                    }
                     db.create_or_group_qa_request_with_projection(&body, &data_dir)
                 })
                 .await;
@@ -3094,6 +3115,28 @@ async fn handle_qa(
     }
 
     if let Some(rest) = path.strip_prefix("/qa/requests/") {
+        let scope = match &b1.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        if matches!(scope, RecallProjectScope::Projects(_)) {
+            let req_id = rest.split('/').next().unwrap_or_default().to_string();
+            let res = run_db(ctx.db, move |db| {
+                let project_visible = scope.project_filter(db)?;
+                let request = db.get_qa_request(&req_id)?;
+                if request["projectId"].as_str().is_some_and(project_visible) {
+                    return Ok(());
+                }
+                Err(DbError::NotFound {
+                    code: "qa_request_not_found",
+                    message: format!("No QA request {req_id}"),
+                })
+            })
+            .await;
+            if let Err(err) = res {
+                return Some(db_error_response(err, &b1));
+            }
+        }
         if let Some(rid) = rest.strip_suffix("/approve")
             && !rid.contains('/')
             && *method == Method::POST
