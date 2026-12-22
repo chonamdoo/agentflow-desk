@@ -86,9 +86,8 @@ export function useSessionBrowser(sessionId: string): SessionBrowser {
     };
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `generation` reconnects after close.
   useEffect(() => {
-    // Frame size and quality follow the panel's viewport (runner defaults).
+    if (generation < 0) return;
     const ch = client.browser.openChannel(sessionId);
     setChannel(ch);
     setOpen(null);

@@ -27,7 +27,8 @@ const ENGINES: ImageEnginesResponse = {
 function setup(overrides: object = {}) {
   const client = createMockClient();
   const engines = vi.fn(async () => ImageEnginesSchema.parse(ENGINES));
-  const updateSettings = vi.fn(async () => {});
+  const baseUpdate = client.updateSettings.bind(client);
+  const updateSettings = vi.fn(baseUpdate);
   Object.assign(client, {
     images: { ...client.images, engines, ...overrides },
     updateSettings,
