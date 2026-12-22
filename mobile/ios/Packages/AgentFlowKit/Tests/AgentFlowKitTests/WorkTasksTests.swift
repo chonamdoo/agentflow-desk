@@ -14,6 +14,28 @@ private struct ScriptedRealtimeClient: RoomRealtimeClient {
     func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent> { events }
 }
 
+private actor RecordingAlertCenter: LocalAlertCenter {
+    struct Alert: Equatable {
+        let identifier: String
+        let body: String
+        let userInfo: [String: String]
+    }
+
+    private(set) var posted: [Alert] = []
+    private(set) var delivered: [String]
+    private var authorized = true
+
+    init(delivered: [String] = []) { self.delivered = delivered }
+    func setAuthorized(_ value: Bool) { authorized = value }
+    func isAuthorized() -> Bool { authorized }
+    func add(identifier: String, body: String, userInfo: [String: String]) {
+        posted.append(Alert(identifier: identifier, body: body, userInfo: userInfo))
+        delivered.append(identifier)
+    }
+    func deliveredIdentifiers() -> [String] { delivered }
+    func remove(identifiers: [String]) { delivered.removeAll { identifiers.contains($0) } }
+}
+
 @MainActor
 final class WorkTasksTests: XCTestCase {
     private let list = "GET /api/sessions/s-pm/work-tasks"
@@ -542,7 +564,9 @@ final class WorkTasksTests: XCTestCase {
         } catch {}
     }
 
-    private func openApp(capability: String) async throws -> (desk: ScreenActionDesk, stores: AppStores, router: AppRouter, screen: HostedScreen) {
+    private func openApp(
+        capability: String, alertCenter: (any LocalAlertCenter)? = nil
+    ) async throws -> (desk: ScreenActionDesk, stores: AppStores, router: AppRouter, screen: HostedScreen) {
         let desk = try await ScreenActionDesk()
         replyWithSessions(desk)
         let sessions = [("s-pm", "봄 모집 준비"), ("s-copy", "모집 문구"), ("s-poster", "포스터 시안")].map(sessionJSON).joined(separator: ",")
@@ -557,7 +581,7 @@ final class WorkTasksTests: XCTestCase {
         Container.shared.remoteProfileStore.register { desk.profiles }
         Container.shared.biometricSigner.register { ScreenActionSigner() }
         Container.shared.roomRealtimeClient.register { ScriptedRealtimeClient(events: AsyncStream { $0.finish() }) }
-        let stores = AppStores(receivesSystemNotifications: false)
+        let stores = AppStores(receivesSystemNotifications: false, alertCenter: alertCenter)
         let router = AppRouter()
         return (desk, stores, router, HostedScreen(RootView(router: router, stores: stores), height: 844))
     }
@@ -670,6 +694,87 @@ final class WorkTasksTests: XCTestCase {
             .workTask(projectId: "p", sessionId: "s-poster", projectName: "", title: "책방 메일로 보낼까요?"),
             .workTask(projectId: "p", sessionId: "s-copy", projectName: "", title: "시안을 골라 주세요")
         ])
+    }
+
+    func testEachWorkRequestAlertsOnceWithoutItsContentsAndLeavesWhenAnswered() async throws {
+        func request(_ id: String, approval: Bool) -> NotificationItem {
+            NotificationItem(
+                id: id, title: "reader@example.com에게 보낼까요?", kind: .needsYou, isError: false, createdAt: nil,
+                isApproval: approval, needsYou: true, sessionId: "s-\(id)", projectId: "p"
+            )
+        }
+        let suite = "work-request-alerts-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let noon = try XCTUnwrap(Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()))
+        let night = try XCTUnwrap(Calendar.current.date(bySettingHour: 23, minute: 0, second: 0, of: Date()))
+        let center = RecordingAlertCenter(delivered: ["approval-other", AppLink.workRequestIdentifier("wreq-old")])
+        let alerts = WorkRequestAlertService(center: center, suiteName: suite)
+
+        await alerts.observe([request("wreq-0", approval: true)], now: noon)
+        var delivered = await center.delivered
+        XCTAssertEqual(delivered, ["approval-other"])
+
+        let open = [
+            request("wreq-0", approval: true), request("wreq-1", approval: true),
+            request("wreq-2", approval: false), request("n-1", approval: true)
+        ]
+        await alerts.observe(open, now: night)
+        await center.setAuthorized(false)
+        await alerts.observe(open, now: noon)
+        delivered = await center.delivered
+        XCTAssertEqual(delivered, ["approval-other"])
+        await center.setAuthorized(true)
+        await alerts.observe(open, now: noon)
+        await alerts.observe(open, now: noon)
+        let posted = await center.posted
+        XCTAssertEqual(posted, [
+            .init(identifier: "work-request-wreq-1", body: "나눈 작업: 승인 필요", userInfo: ["sessionId": "s-wreq-1", "projectId": "p"]),
+            .init(identifier: "work-request-wreq-2", body: "나눈 작업: 답변 필요", userInfo: ["sessionId": "s-wreq-2", "projectId": "p"])
+        ])
+
+        await alerts.observe([request("wreq-2", approval: false)], now: noon)
+        delivered = await center.delivered
+        XCTAssertEqual(delivered, ["approval-other", "work-request-wreq-2"])
+
+        let profile = try await ScreenActionDesk().profile
+        let connection = ConnectionState(profiles: [profile], activeProfileId: profile.id)
+        let router = AppRouter()
+        let last = try XCTUnwrap(posted.last)
+        let tap = try XCTUnwrap(NotificationTap.parse(identifier: last.identifier, userInfo: last.userInfo))
+        for _ in 0..<2 {
+            router.handleNotificationTap(tap)
+            router.openPendingAppLink(connection: connection, bots: [], projects: [])
+        }
+        XCTAssertEqual(router.homePath, [.workTask(projectId: "p", sessionId: "s-wreq-2", projectName: "", title: "나눈 작업")])
+        XCTAssertNil(NotificationTap.parse(identifier: "work-request-wreq-1", userInfo: [:]))
+    }
+
+    func testTheAppAlertsForANewWorkRequestItReadsFromTheServer() async throws {
+        let key = DevicePreferences.quietEnabledKey
+        let quiet = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(false, forKey: key)
+        defer { UserDefaults.standard.set(quiet, forKey: key) }
+        let center = RecordingAlertCenter()
+        let (desk, stores, _, app) = try await openApp(capability: "available", alertCenter: center)
+        defer { app.close() }
+        desk.server.reply("GET /api/bots/approvals", #"{"approvals":[]}"#)
+        desk.server.reply("GET /api/inbox", "[]")
+        await waitForScreen("연결") { stores.connection.state.canEditWorkspace }
+        stores.inbox.send(.load)
+        await waitForScreen("빈 목록") { !desk.server.requests("GET /api/inbox").isEmpty && !stores.inbox.state.isLoading }
+
+        desk.server.reply("GET /api/inbox", #"""
+        [{"id":"wreq-1","kind":"question","status":"open","notify":"needs_you","title":"시안을 골라 주세요","projectId":"p","sessionId":"s-copy"}]
+        """#)
+        var bodies: [String] = []
+        for _ in 0..<40 where bodies.isEmpty {
+            stores.inbox.send(.load)
+            await waitForScreen("다시 읽기") { !stores.inbox.state.isLoading }
+            bodies = await center.posted.map(\.body)
+        }
+        XCTAssertEqual(bodies, ["나눈 작업: 답변 필요"])
+        XCTAssertTrue(stores.inbox.state.approvals.isEmpty)
     }
 
     func testAnArchiveRefusedForAnotherReasonSaysWhyWithoutAskingAboutTasks() async throws {

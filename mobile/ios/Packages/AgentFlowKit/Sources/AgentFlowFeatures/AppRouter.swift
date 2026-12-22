@@ -269,7 +269,7 @@ public final class AppRouter {
     func handleNotificationTap(_ tap: NotificationTap) {
         switch tap {
         case .qa(let payload): handleQaPushPayload(payload)
-        case .approval(let link): receive(link)
+        case .approval(let link), .workRequest(let link): receive(link)
         }
     }
 
@@ -309,6 +309,9 @@ public final class AppRouter {
             open(Self.botRoute(id: id, bots: bots))
         case .session(let id, let projectName):
             open(Self.sessionRoute(id: id, projectName: projectName, projects: projects))
+        case .workTask(let projectId, let sessionId):
+            if case .workTask(_, sessionId, _, _) = self[keyPath: selectedPath].last { return }
+            open(Self.workTaskRoute(sessionId: sessionId, projectId: projectId, title: "나눈 작업", projects: projects))
         case .room(let id):
             open(.roomDetail(roomId: id, roomName: "그룹 대화"))
         case .notifications:
