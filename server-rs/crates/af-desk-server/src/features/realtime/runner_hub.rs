@@ -68,6 +68,7 @@ pub struct TurnCancelFrame<'a> {
     pub reason: Option<&'a str>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn base_turn_frame(kind: &str, ctx: &RunnerTurnContext<'_>) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("type".to_string(), json!(kind));
@@ -85,6 +86,7 @@ fn base_turn_frame(kind: &str, ctx: &RunnerTurnContext<'_>) -> Map<String, Value
     map
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn insert_optional_str(map: &mut Map<String, Value>, key: &str, value: Option<&str>) {
     if let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) {
         map.insert(key.to_string(), json!(v));
@@ -92,6 +94,7 @@ fn insert_optional_str(map: &mut Map<String, Value>, key: &str, value: Option<&s
 }
 
 /// Builds an outbound `turn.open` frame from Desk to Runner.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_turn_open_frame(frame: &TurnOpenFrame<'_>) -> Value {
     let mut map = base_turn_frame("turn.open", frame.ctx);
     insert_optional_str(&mut map, "runId", frame.run_id);
@@ -111,6 +114,7 @@ pub fn build_turn_open_frame(frame: &TurnOpenFrame<'_>) -> Value {
 }
 
 /// Builds an outbound `tool.result` frame from Desk to Runner.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_tool_result_frame(frame: &ToolResultFrame<'_>) -> Value {
     let mut map = base_turn_frame("tool.result", frame.ctx);
     insert_optional_str(&mut map, "runId", frame.run_id);
@@ -122,6 +126,7 @@ pub fn build_tool_result_frame(frame: &ToolResultFrame<'_>) -> Value {
 }
 
 /// Builds an outbound `turn.cancel` frame from Desk to Runner.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_turn_cancel_frame(frame: &TurnCancelFrame<'_>) -> Value {
     let mut map = base_turn_frame("turn.cancel", frame.ctx);
     insert_optional_str(&mut map, "runId", frame.run_id);

@@ -494,6 +494,8 @@ pub struct FactorySupervisor {
     server_shutdown_rx: watch::Receiver<bool>,
     projects: Mutex<HashMap<String, Arc<ProjectWorkerHandle>>>,
     reconciler_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    on_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 impl FactorySupervisor {
@@ -524,6 +526,8 @@ impl FactorySupervisor {
             server_shutdown_rx,
             projects: Mutex::new(HashMap::new()),
             reconciler_task: Mutex::new(None),
+            #[cfg(test)]
+            on_test_hook: None,
         })
     }
 
@@ -2614,7 +2618,15 @@ impl FactorySupervisor {
                         }
                         let (comment_policy_violations, comment_policy_summary) =
                             if ctx.project.no_comment_policy {
-                                evaluate_diff_comment_policy(diff_text.clone()).await?
+                                let res = evaluate_diff_comment_policy(diff_text.clone()).await?;
+                                #[cfg(test)]
+                                if let Some(hook) = &self.on_test_hook {
+                                    hook("comment_policy");
+                                }
+                                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                                    return Ok(Some(report));
+                                }
+                                res
                             } else {
                                 (0, Vec::new())
                             };
@@ -2941,7 +2953,14 @@ impl FactorySupervisor {
                 }
                 _ => Err("invalid_target"),
             };
+            #[cfg(test)]
+            if let Some(hook) = &self.on_test_hook {
+                hook("readiness");
+            }
             if let Err(reason) = check {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(Some(report));
+                }
                 record_error(
                     ctx.last_error,
                     format!("factory_readiness: PR {pr_number} {reason}"),
@@ -7849,6 +7868,348 @@ mod tests {
             reports.is_empty(),
             "mid-pass stop on NotFound must abort before persisting fail-closed GateReport"
         );
+    }
+
+    #[tokio::test]
+    async fn ready_revoked_proof_mid_pass_stop_keeps_ready_until_resumed() {
+        use super::super::signed_readiness::test_support::make_private_dir;
+
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "ready-revoked-proof-stop",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            shutdown_rx,
+        );
+
+        let history_root = h.root.join("history-root");
+        make_private_dir(&history_root);
+        let project_hash = af_review_gate::sha256_hex(h.project_id.as_bytes());
+        let signed_dir = h.data_dir.join("verified-projects").join(&project_hash);
+        let history_dir = history_root.join(&project_hash);
+        make_private_dir(&signed_dir);
+        make_private_dir(&history_dir);
+
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_once = Arc::new(AtomicBool::new(true));
+        let db_for_hook = Arc::clone(&h.db);
+        let project_id_for_hook = h.project_id.clone();
+        let hook_calls_ref = Arc::clone(&hook_calls);
+        let stop_once_ref = Arc::clone(&stop_once);
+        {
+            let sup_mut = Arc::get_mut(&mut sup).expect("unique supervisor");
+            sup_mut.history_root = Some(history_root);
+            sup_mut.on_test_hook = Some(Arc::new(move |stage| {
+                if stage != "readiness" {
+                    return;
+                }
+                hook_calls_ref.fetch_add(1, Ordering::SeqCst);
+                if stop_once_ref.swap(false, Ordering::SeqCst) {
+                    let _ = db_for_hook.set_project_kill_switch(&project_id_for_hook, true);
+                }
+            }));
+        }
+
+        let sha_head = "a".repeat(40);
+        let sha_base = "f".repeat(40);
+        let issue_snap = sample_issue(702, "maintainer", "Ready revoked proof stop", base_ts);
+        let pr = PrRef {
+            number: 702,
+            url: "https://github.com/acme/demo/pull/702".to_string(),
+            head_sha: sha_head.clone(),
+        };
+        let item = ItemState {
+            id: "ready-stop-702".to_string(),
+            issue: issue_snap.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-702".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            spec_approval: None,
+            data: StageData::Ready {
+                run: "run-702".to_string(),
+                done_sha: sha_head.clone(),
+                pr,
+                head_sha: sha_head.clone(),
+            },
+        };
+        let inserted =
+            h.db.insert_factory_item_from_issue(
+                &h.project_id,
+                &item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-702".to_string()),
+                },
+                "2026-12-06T00:00:00Z",
+            )
+            .expect("insert 702");
+        let initial_rev = inserted.rev;
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), sha_base)),
+                number: 702,
+                url: "https://github.com/acme/demo/pull/702".to_string(),
+                state: PrState::Open,
+                head_sha: sha_head,
+                mergeable: PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+
+        let r1 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("first pass");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.phase, LoopPhase::Stopped);
+        assert_eq!(r1.stop_reason, Some(StopReason::ProjectKillSwitch));
+        let row1 =
+            h.db.get_factory_item_state(&h.project_id, "ready-stop-702")
+                .expect("get 702 after stop")
+                .expect("item 702 exists");
+        assert_eq!(row1.rev, initial_rev);
+        assert!(matches!(row1.state.data, StageData::Ready { .. }));
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        let loop1 =
+            h.db.get_factory_loop_row(&h.project_id)
+                .expect("get loop row")
+                .expect("loop row exists");
+        assert!(loop1.loop_data.get("lastError").is_none_or(Value::is_null));
+
+        h.db.set_project_kill_switch(&h.project_id, false)
+            .expect("clear kill switch");
+        let r2 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("second pass");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r2.stop_reason, None);
+        let row2 =
+            h.db.get_factory_item_state(&h.project_id, "ready-stop-702")
+                .expect("get 702 after resume")
+                .expect("item 702 exists");
+        assert_eq!(row2.rev, initial_rev + 1);
+        assert!(matches!(
+            row2.state.data,
+            StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                ..
+            }
+        ));
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn gates_comment_policy_mid_pass_stop_keeps_gates_until_resumed() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "gates-comment-policy-stop",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let vision_dir = h.root.join("repo").join(".agent-flow");
+        fs::create_dir_all(&vision_dir).expect("mkdir .agent-flow");
+        fs::write(vision_dir.join("VISION.md"), "# Goals\n- Safe gates\n")
+            .expect("write VISION.md");
+        let proj =
+            h.db.update_project(&h.project_id, &json!({ "noCommentPolicy": true }))
+                .expect("enable noCommentPolicy");
+        let base_branch = proj
+            .default_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+
+        let sha_head = "a".repeat(40);
+        let sha_base = "f".repeat(40);
+        let diff_text = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn f() -> u8 { 1 }\n+pub fn f() -> u8 { 2 }\n";
+        h.af.set_diff(
+            &h.project_id,
+            base_branch,
+            &sha_head,
+            Ok(diff_text.to_string()),
+        );
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            shutdown_rx,
+        );
+
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_once = Arc::new(AtomicBool::new(true));
+        let db_for_hook = Arc::clone(&h.db);
+        let project_id_for_hook = h.project_id.clone();
+        let hook_calls_ref = Arc::clone(&hook_calls);
+        let stop_once_ref = Arc::clone(&stop_once);
+        Arc::get_mut(&mut sup)
+            .expect("unique supervisor")
+            .on_test_hook = Some(Arc::new(move |stage| {
+            if stage != "comment_policy" {
+                return;
+            }
+            hook_calls_ref.fetch_add(1, Ordering::SeqCst);
+            if stop_once_ref.swap(false, Ordering::SeqCst) {
+                let _ = db_for_hook.set_project_kill_switch(&project_id_for_hook, true);
+            }
+        }));
+
+        let issue_snap = sample_issue(703, "maintainer", "Gates comment policy stop", base_ts);
+        let item = ItemState {
+            id: "gates-stop-703".to_string(),
+            issue: issue_snap.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-703".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            spec_approval: None,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                run: "run-703".to_string(),
+                done_sha: sha_head.clone(),
+                pr: Some(PrRef {
+                    number: 703,
+                    url: "https://github.com/acme/demo/pull/703".to_string(),
+                    head_sha: sha_head.clone(),
+                }),
+                gates: None,
+                ci_wait_since: None,
+            },
+        };
+        let inserted =
+            h.db.insert_factory_item_from_issue(
+                &h.project_id,
+                &item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-703".to_string()),
+                },
+                "2026-12-06T00:00:00Z",
+            )
+            .expect("insert 703");
+        let initial_rev = inserted.rev;
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                base: Some((base_branch.to_string(), sha_base)),
+                number: 703,
+                url: "https://github.com/acme/demo/pull/703".to_string(),
+                state: PrState::Open,
+                head_sha: sha_head,
+                mergeable: PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+
+        let r1 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("first pass");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.phase, LoopPhase::Stopped);
+        assert_eq!(r1.stop_reason, Some(StopReason::ProjectKillSwitch));
+        assert_eq!(r1.gates_evaluated, 0);
+        let row1 =
+            h.db.get_factory_item_state(&h.project_id, "gates-stop-703")
+                .expect("get 703 after stop")
+                .expect("item 703 exists");
+        assert_eq!(row1.rev, initial_rev);
+        assert!(matches!(
+            row1.state.data,
+            StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                ..
+            }
+        ));
+        let reports1 =
+            h.db.list_factory_review_gate_reports(&h.project_id, "gates-stop-703")
+                .expect("reports after stop");
+        assert!(reports1.is_empty());
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+
+        h.db.set_project_kill_switch(&h.project_id, false)
+            .expect("clear kill switch");
+        let r2 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("second pass");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r2.stop_reason, None);
+        assert_eq!(r2.gates_evaluated, 1);
+        let reports2 =
+            h.db.list_factory_review_gate_reports(&h.project_id, "gates-stop-703")
+                .expect("reports after resume");
+        assert_eq!(reports2.len(), 1);
+        let row2 =
+            h.db.get_factory_item_state(&h.project_id, "gates-stop-703")
+                .expect("get 703 after resume")
+                .expect("item 703 exists");
+        assert_eq!(row2.rev, initial_rev + 1);
+        assert!(matches!(
+            row2.state.data,
+            StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

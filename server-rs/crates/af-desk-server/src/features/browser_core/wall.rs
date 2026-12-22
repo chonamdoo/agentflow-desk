@@ -70,6 +70,7 @@ impl WallTerminalState {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub const fn as_resolve_outcome(self) -> &'static str {
         match self {
             Self::Done => "DONE",
