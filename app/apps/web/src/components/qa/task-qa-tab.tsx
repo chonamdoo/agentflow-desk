@@ -406,11 +406,11 @@ export function TaskQaTab({
       client.qa.listEvidence(
         {
           projectId: normalizedProjectId,
-          ...(normalizedAfRun ? { runId: normalizedAfRun } : {}),
+          runId: normalizedAfRun,
         },
         { signal },
       ),
-    enabled: Boolean(normalizedProjectId),
+    enabled: Boolean(normalizedProjectId && normalizedAfRun),
     gcTime: 0,
     retry: false,
     refetchOnMount: "always",
@@ -1035,9 +1035,10 @@ export function TaskQaTab({
         sessionScope={sessionScope}
       />
       <QaLocalSessionsPanel projectId={normalizedProjectId} canMutate={canMutate} />
-      {normalizedProjectId ? (
-        evidenceQuery.isPending ? (
+      {normalizedProjectId && normalizedAfRun ? (
+        evidenceQuery.isPending || (evidenceQuery.isFetching && evidenceQuery.isError) ? (
           <section
+            role="status"
             data-testid="qa-manual-evidence-loading"
             className="rounded-xl border border-border bg-card px-3.5 py-3 text-xs text-muted-foreground"
           >
@@ -1047,11 +1048,22 @@ export function TaskQaTab({
           <section
             role="alert"
             data-testid="qa-manual-evidence-error"
-            className="rounded-xl border border-status-failed/40 bg-status-failed/10 px-3.5 py-3 text-xs text-status-failed"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-failed/40 bg-status-failed/10 px-3.5 py-3 text-xs text-status-failed"
           >
-            {evidenceQuery.error instanceof Error && evidenceQuery.error.name === "ZodError"
-              ? "수동 관찰·심사 자료 응답 형식을 확인하지 못했습니다."
-              : "수동 관찰·심사 자료를 불러오지 못했습니다."}
+            <span>
+              {evidenceQuery.error instanceof Error && evidenceQuery.error.name === "ZodError"
+                ? "수동 관찰·심사 자료 응답 형식을 확인하지 못했습니다."
+                : "수동 관찰·심사 자료를 불러오지 못했습니다."}
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              data-testid="qa-manual-evidence-retry-btn"
+              onClick={() => void evidenceQuery.refetch()}
+            >
+              <RotateCcw className="size-3" />
+              <span>다시 시도</span>
+            </button>
           </section>
         ) : (
           <QaEvidencePanel

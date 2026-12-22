@@ -293,6 +293,25 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function EvidenceScopeHarness() {
+  const [pid, setPid] = useState("proj-1");
+  const [rid, setRid] = useState("run-1");
+  return (
+    <div>
+      <button type="button" data-testid="ev-proj-2" onClick={() => setPid("proj-2")}>
+        proj-2
+      </button>
+      <button type="button" data-testid="ev-proj-1" onClick={() => setPid("proj-1")}>
+        proj-1
+      </button>
+      <button type="button" data-testid="ev-run-2" onClick={() => setRid("run-2")}>
+        run-2
+      </button>
+      <TaskQaTab projectId={pid} afRun={rid} prs={[]} />
+    </div>
+  );
+}
+
 describe("QA-3 verdict & helper invariants", () => {
   it("prevents overall PASS when any required platform is BLOCKED, unknown, or missing", () => {
     const androidPass = makeAttempt({ platform: "android", attempt: 1 });
@@ -1893,5 +1912,311 @@ describe("TaskQaTab UI", () => {
     renderWithClient(<TaskQaTab projectId="proj-1" afRun="run-1" prs={[]} />, failingClient);
     expect(await screen.findByTestId("qa-manual-evidence-error")).toBeTruthy();
     expect(screen.queryByTestId("qa-evidence-panel")).toBeNull();
+  });
+
+  it("never queries or renders manual evidence when afRun is blank", async () => {
+    const listEvidence = vi.fn(async () => ({
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      generatedAt: "2026-12-22T02:00:00.000Z",
+      countsByLayer: {
+        release_build: 0,
+        android_qa_observation: 0,
+        static_preflight: 0,
+        manual_verification: 0,
+        store_decision: 0,
+      },
+      records: [],
+    }));
+    const client = makeClientWithQa([], { listEvidence }, [makeQaNode()]);
+
+    const empty = renderWithClient(<TaskQaTab projectId="proj-1" afRun="" prs={[]} />, client);
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(listEvidence).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("qa-manual-evidence-loading")).toBeNull();
+    expect(screen.queryByTestId("qa-manual-evidence-error")).toBeNull();
+    expect(screen.queryByTestId("qa-evidence-panel")).toBeNull();
+    empty.unmount();
+
+    renderWithClient(<TaskQaTab projectId="proj-1" afRun="   " prs={[]} />, client);
+    await waitFor(() => {
+      expect(screen.getByTestId("qa-node-status-bar").getAttribute("data-node-status")).toBe(
+        "online",
+      );
+    });
+    expect(listEvidence).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("qa-manual-evidence-loading")).toBeNull();
+    expect(screen.queryByTestId("qa-manual-evidence-error")).toBeNull();
+    expect(screen.queryByTestId("qa-evidence-panel")).toBeNull();
+  });
+
+  it("renders loading status, empty state with filter group, wrapping styles, and error retry including ZodError", async () => {
+    const deferred = Promise.withResolvers<QaEvidenceListResponse>();
+    const longAlias =
+      "pixel-lab-01-very-long-unbroken-device-alias-identifier-for-narrow-drawer-wrap-check";
+    const longReason = "unbroken_reason_token_".repeat(4);
+    const makeEmptyResponse = (): QaEvidenceListResponse => ({
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      generatedAt: "2026-12-22T02:00:00.000Z",
+      countsByLayer: {
+        release_build: 0,
+        android_qa_observation: 0,
+        static_preflight: 0,
+        manual_verification: 0,
+        store_decision: 0,
+      },
+      records: [],
+    });
+    const makeLongRecordResponse = (): QaEvidenceListResponse => ({
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      generatedAt: "2026-12-22T02:00:00.000Z",
+      countsByLayer: {
+        release_build: 0,
+        android_qa_observation: 1,
+        static_preflight: 0,
+        manual_verification: 0,
+        store_decision: 0,
+      },
+      records: [
+        {
+          schema: QA_EVIDENCE_SCHEMA_VERSION,
+          evidenceId: "qa-wrap-1",
+          projectId: "proj-1",
+          runId: "run-1",
+          layer: "android_qa_observation",
+          hostCli: "manual_external",
+          externalManualHandoff: true,
+          submittedBy: "desktop_owner:local-human",
+          submittedAt: "2026-12-22T02:00:00.000Z",
+          build: {
+            platform: "android",
+            packageName: "com.example.desk",
+            sourceCommitSha: "a".repeat(40),
+            artifactSha256: "b".repeat(64),
+            versionCode: 12,
+            versionName: "1.0.12",
+            buildVariant: "release",
+            producer: "ci",
+          },
+          device: {
+            deviceAlias: longAlias,
+            deviceSerialHash: "b".repeat(64),
+            dedicatedTestDevice: true,
+            dedicatedTestAccount: true,
+            notificationsDisabled: true,
+            preCaptureConsentRecorded: true,
+            screenWidthPx: 1080,
+            screenHeightPx: 2400,
+            resetAfterRunStatus: "pending_human_reset",
+          },
+          triage: null,
+          transitions: [],
+          staticPreflight: null,
+          manualVerification: null,
+          storeDecision: null,
+          artifacts: [],
+          unverifiedScopeNote: null,
+          verdict: {
+            status: "observed_valid",
+            reasons: [longReason],
+            blockingAndIncompleteCoexist: false,
+            isStoreApproval: false,
+            isAfRunDone: false,
+            isM6ObserveGate: false,
+          },
+        },
+      ],
+    });
+
+    const emptyClient = makeClientWithQa([], { listEvidence: vi.fn(() => deferred.promise) }, [
+      makeQaNode(),
+    ]);
+    const emptyView = renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-1" prs={[]} />,
+      emptyClient,
+    );
+    const loading = await screen.findByTestId("qa-manual-evidence-loading");
+    expect(loading.getAttribute("role")).toBe("status");
+    deferred.resolve(makeEmptyResponse());
+    const panel = await screen.findByTestId("qa-evidence-panel");
+    expect(within(panel).getByRole("group", { name: "자료 계층 필터" })).toBeTruthy();
+    expect(within(panel).getByTestId("qa-layer-filter-all").textContent).toContain("전체 (0)");
+    expect(within(panel).getByText("등록된 관찰·심사 자료가 없습니다.")).toBeTruthy();
+    emptyView.unmount();
+
+    const retryDeferred = Promise.withResolvers<QaEvidenceListResponse>();
+    let callIndex = 0;
+    const retryListEvidence = vi.fn(async () => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        const zodErr = new Error("invalid schema");
+        zodErr.name = "ZodError";
+        throw zodErr;
+      }
+      return retryDeferred.promise;
+    });
+    const retryClient = makeClientWithQa([], { listEvidence: retryListEvidence }, [makeQaNode()]);
+    renderWithClient(<TaskQaTab projectId="proj-1" afRun="run-1" prs={[]} />, retryClient);
+
+    const errBanner = await screen.findByTestId("qa-manual-evidence-error");
+    expect(errBanner.getAttribute("role")).toBe("alert");
+    expect(errBanner.textContent).toContain("수동 관찰·심사 자료 응답 형식을 확인하지 못했습니다.");
+    fireEvent.click(within(errBanner).getByTestId("qa-manual-evidence-retry-btn"));
+    expect((await screen.findByTestId("qa-manual-evidence-loading")).getAttribute("role")).toBe(
+      "status",
+    );
+    retryDeferred.resolve(makeLongRecordResponse());
+    await screen.findByTestId("qa-evidence-panel");
+    expect(retryListEvidence).toHaveBeenCalledTimes(2);
+    const aliasEl = screen.getByText(longAlias);
+    expect(aliasEl.className).toContain("[overflow-wrap:anywhere]");
+    expect(aliasEl.parentElement?.className).toContain("min-w-0");
+    expect(screen.getByText(longReason).className).toContain("[overflow-wrap:anywhere]");
+  });
+
+  it("resets manual evidence filter on project, run, auth epoch scope changes and tab re-entry", async () => {
+    const makeRecord = (
+      id: string,
+      projectId: string,
+      runId: string,
+      layer: "android_qa_observation" | "static_preflight",
+    ) => ({
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      evidenceId: id,
+      projectId,
+      runId,
+      layer,
+      hostCli: "manual_external" as const,
+      externalManualHandoff: true,
+      submittedBy: "desktop_owner:local-human",
+      submittedAt: "2026-12-22T02:00:00.000Z",
+      build: {
+        platform: "android" as const,
+        packageName: "com.example.desk",
+        sourceCommitSha: "a".repeat(40),
+        artifactSha256: null,
+        versionCode: 12,
+        versionName: "1.0.12",
+        buildVariant: "release" as const,
+        producer: "ci",
+      },
+      device: null,
+      triage: null,
+      transitions: [],
+      staticPreflight: null,
+      manualVerification: null,
+      storeDecision: null,
+      artifacts: [],
+      unverifiedScopeNote: null,
+      verdict: {
+        status: "observed_valid" as const,
+        reasons: [],
+        blockingAndIncompleteCoexist: false,
+        isStoreApproval: false as const,
+        isAfRunDone: false as const,
+        isM6ObserveGate: false as const,
+      },
+    });
+    const makeResp = (records: ReturnType<typeof makeRecord>[]): QaEvidenceListResponse => ({
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      generatedAt: "2026-12-22T02:00:00.000Z",
+      countsByLayer: {
+        release_build: 0,
+        android_qa_observation: records.filter((r) => r.layer === "android_qa_observation").length,
+        static_preflight: records.filter((r) => r.layer === "static_preflight").length,
+        manual_verification: 0,
+        store_decision: 0,
+      },
+      records,
+    });
+
+    const proj2Deferred = Promise.withResolvers<QaEvidenceListResponse>();
+    let holdProj2 = true;
+    const listEvidence = vi.fn(async (query?: { projectId?: string; runId?: string }) => {
+      if (query?.projectId === "proj-2" && holdProj2) {
+        return proj2Deferred.promise;
+      }
+      const pid = query?.projectId ?? "proj-1";
+      const rid = query?.runId ?? "run-1";
+      return makeResp([
+        makeRecord(`ev-a-${pid}-${rid}`, pid, rid, "android_qa_observation"),
+        makeRecord(`ev-s-${pid}-${rid}`, pid, rid, "static_preflight"),
+      ]);
+    });
+    const client = makeClientWithQa([], { listEvidence }, [makeQaNode()]);
+
+    const scopeView = renderWithClient(<EvidenceScopeHarness />, client);
+    expect(await screen.findByTestId("qa-evidence-card-ev-a-proj-1-run-1")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("qa-layer-filter-static_preflight"));
+    expect(screen.queryByTestId("qa-evidence-card-ev-a-proj-1-run-1")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("ev-proj-2"));
+    expect((await screen.findByTestId("qa-manual-evidence-loading")).getAttribute("role")).toBe(
+      "status",
+    );
+    expect(screen.queryByTestId("qa-evidence-card-ev-s-proj-1-run-1")).toBeNull();
+    proj2Deferred.resolve(
+      makeResp([makeRecord("ev-p2-a", "proj-2", "run-1", "android_qa_observation")]),
+    );
+    expect(await screen.findByTestId("qa-evidence-card-ev-p2-a")).toBeTruthy();
+    expect(screen.getByTestId("qa-layer-filter-all").getAttribute("aria-pressed")).toBe("true");
+    expect(
+      screen.getByTestId("qa-layer-filter-static_preflight").getAttribute("aria-pressed"),
+    ).toBe("false");
+
+    holdProj2 = false;
+    fireEvent.click(screen.getByTestId("ev-proj-1"));
+    expect(await screen.findByTestId("qa-evidence-card-ev-a-proj-1-run-1")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("qa-layer-filter-static_preflight"));
+    expect(screen.queryByTestId("qa-evidence-card-ev-a-proj-1-run-1")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("ev-run-2"));
+    expect(await screen.findByTestId("qa-evidence-card-ev-a-proj-1-run-2")).toBeTruthy();
+    expect(screen.getByTestId("qa-layer-filter-all").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByTestId("qa-layer-filter-static_preflight"));
+    expect(screen.queryByTestId("qa-evidence-card-ev-a-proj-1-run-2")).toBeNull();
+
+    const callsBeforeEpoch = listEvidence.mock.calls.length;
+    act(() => {
+      clearScopedComposerDraftStorage();
+    });
+    expect(await screen.findByTestId("qa-evidence-card-ev-a-proj-1-run-2")).toBeTruthy();
+    expect(screen.getByTestId("qa-layer-filter-all").getAttribute("aria-pressed")).toBe("true");
+    expect(
+      screen.getByTestId("qa-layer-filter-static_preflight").getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(listEvidence.mock.calls.length).toBe(callsBeforeEpoch + 1);
+    scopeView.unmount();
+
+    const reentryCallsBefore = listEvidence.mock.calls.length;
+    const run: AfRun = {
+      run: "run-1",
+      project: "proj-1",
+      card_state: "WORKING",
+      worktree: "/tmp/wt/run-1",
+    };
+    renderWithClient(
+      <AfRunPanel run={run} projectId="proj-1" prs={[]} onClose={() => {}} />,
+      client,
+    );
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    expect(await screen.findByTestId("qa-evidence-card-ev-a-proj-1-run-1")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("qa-layer-filter-static_preflight"));
+    expect(screen.queryByTestId("qa-evidence-card-ev-a-proj-1-run-1")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("af-run-tab-overview"));
+    expect(screen.queryByTestId("qa-evidence-panel")).toBeNull();
+    fireEvent.click(screen.getByTestId("af-run-tab-qa"));
+    expect(await screen.findByTestId("qa-evidence-card-ev-a-proj-1-run-1")).toBeTruthy();
+    expect(screen.getByTestId("qa-evidence-card-ev-s-proj-1-run-1")).toBeTruthy();
+    expect(screen.getByTestId("qa-layer-filter-all").getAttribute("aria-pressed")).toBe("true");
+    expect(
+      screen.getByTestId("qa-layer-filter-static_preflight").getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(listEvidence.mock.calls.length).toBe(reentryCallsBefore + 2);
   });
 });

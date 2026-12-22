@@ -63,7 +63,8 @@ test("QaEvidencePanel loads real server manual evidence in TaskQaTab, restores l
           producer: "ci",
         },
         device: {
-          deviceAlias: "pixel-lab-01",
+          deviceAlias:
+            "pixel-lab-01-very-long-unbroken-device-alias-identifier-for-narrow-drawer-wrap-check",
           deviceSerialHash: pngSha,
           dedicatedTestDevice: true,
           dedicatedTestAccount: true,
@@ -88,11 +89,6 @@ test("QaEvidencePanel loads real server manual evidence in TaskQaTab, restores l
             fps: 2,
           },
         ],
-        verdict: {
-          status: "observed_valid",
-          reasons: ["Device QA observation recorded"],
-          blockingAndIncompleteCoexist: false,
-        },
       },
     });
     expect(postAndroid.status()).toBe(201);
@@ -116,12 +112,23 @@ test("QaEvidencePanel loads real server manual evidence in TaskQaTab, restores l
           buildVariant: "release",
           producer: "ci",
         },
-        artifacts: [],
-        verdict: {
-          status: "blocked_or_incomplete",
-          reasons: ["Blocking issues found (1)", "Incomplete scan coverage (unchecked: 2)"],
-          blockingAndIncompleteCoexist: true,
+        staticPreflight: {
+          toolName: "app-store-compliance-guard",
+          toolVersion: "45248a7",
+          invocationMode: "standalone_guard",
+          appDirId: "android",
+          expectedPlatform: "android",
+          actualPlatform: "android",
+          exitCode: 2,
+          blockingCount: 1,
+          highSeverityRemaining: 1,
+          uncheckedCount: 2,
+          exceptionCount: 0,
+          coverageComplete: false,
+          executedAt: "2026-12-22T02:00:00.000Z",
+          excludeFromModelMemoryAndRag: true,
         },
+        artifacts: [],
       },
     });
     expect(postStatic.status()).toBe(201);
@@ -186,6 +193,7 @@ test("QaEvidencePanel loads real server manual evidence in TaskQaTab, restores l
     await expect(panel.getByTestId("qa-non-approval-disclaimer")).toContainText(
       "관찰·참고 자료 전용 · 최종 완료 검증 및 스토어 승인 아님",
     );
+    await expect(panel.getByRole("group", { name: "자료 계층 필터" })).toBeVisible();
     await expect(panel.getByTestId("qa-layer-filter-all")).toContainText("전체 (2)");
     await expect(panel.getByTestId("qa-layer-filter-all")).toHaveAttribute("aria-pressed", "true");
     await expect(panel.getByTestId(`qa-evidence-card-${androidRec.evidenceId}`)).toBeVisible();
@@ -200,11 +208,10 @@ test("QaEvidencePanel loads real server manual evidence in TaskQaTab, restores l
     await panel.getByTestId("qa-layer-filter-static_preflight").click();
     await expect(panel.getByTestId(`qa-evidence-card-${androidRec.evidenceId}`)).toHaveCount(0);
     await expect(panel.getByTestId(`qa-evidence-card-${staticRec.evidenceId}`)).toBeVisible();
-
-    await panel.getByTestId("qa-layer-filter-all").click();
-    await expect(panel.getByTestId(`qa-evidence-card-${androidRec.evidenceId}`)).toBeVisible();
-    await expect(panel.getByTestId(`qa-evidence-card-${staticRec.evidenceId}`)).toBeVisible();
-    await expect(panel.getByTestId("qa-layer-filter-all")).toHaveAttribute("aria-pressed", "true");
+    await expect(panel.getByTestId("qa-layer-filter-static_preflight")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
 
     await runPanel.getByTestId("af-run-tab-overview").click();
     await expect(runPanel.getByTestId("qa-evidence-panel")).toHaveCount(0);
@@ -214,13 +221,23 @@ test("QaEvidencePanel loads real server manual evidence in TaskQaTab, restores l
       "aria-pressed",
       "true",
     );
+    await expect(runPanel.getByTestId("qa-layer-filter-static_preflight")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
     await expect(runPanel.getByTestId(`qa-evidence-card-${androidRec.evidenceId}`)).toBeVisible();
     await expect(runPanel.getByTestId(`qa-evidence-card-${staticRec.evidenceId}`)).toBeVisible();
 
-    for (const width of [1280, 390]) {
+    await panel.getByTestId("qa-layer-filter-static_preflight").click();
+    await expect(panel.getByTestId(`qa-evidence-card-${androidRec.evidenceId}`)).toHaveCount(0);
+    await panel.getByTestId("qa-layer-filter-all").click();
+    await expect(panel.getByTestId(`qa-evidence-card-${androidRec.evidenceId}`)).toBeVisible();
+    await expect(panel.getByTestId("qa-layer-filter-all")).toHaveAttribute("aria-pressed", "true");
+
+    for (const width of [1280, 767, 390]) {
       await page.setViewportSize({ width, height: 800 });
       const activeRunPanel =
-        width <= 640
+        width <= 767
           ? page.getByRole("dialog", { name: "작업 상세 서랍" }).getByTestId("af-run-panel")
           : page.getByTestId("af-run-panel");
       await expect(activeRunPanel).toBeVisible();

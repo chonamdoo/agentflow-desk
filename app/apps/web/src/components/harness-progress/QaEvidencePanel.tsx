@@ -101,7 +101,7 @@ export function QaEvidencePanel({
         </span>
       </header>
 
-      <div className="flex flex-wrap gap-1.5">
+      <fieldset aria-label="자료 계층 필터" className="flex min-w-0 flex-wrap gap-1.5">
         <button
           type="button"
           data-testid="qa-layer-filter-all"
@@ -136,7 +136,7 @@ export function QaEvidencePanel({
             </button>
           );
         })}
-      </div>
+      </fieldset>
 
       {visibleRecords.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border/70 px-3 py-4 text-center text-xs text-muted-foreground">
@@ -195,7 +195,7 @@ export function QaEvidencePanel({
               )}
 
               <div className="grid grid-cols-1 gap-1 text-2xs text-muted-foreground sm:grid-cols-2">
-                <div>
+                <div className="min-w-0">
                   <span>소스 커밋: </span>
                   <span className="font-mono text-foreground">
                     {record.build.sourceCommitSha
@@ -204,9 +204,11 @@ export function QaEvidencePanel({
                   </span>
                 </div>
                 {record.device && (
-                  <div>
+                  <div className="min-w-0">
                     <span>단말 별칭: </span>
-                    <span className="font-mono text-foreground">{record.device.deviceAlias}</span>
+                    <span className="font-mono text-foreground [overflow-wrap:anywhere]">
+                      {record.device.deviceAlias}
+                    </span>
                   </div>
                 )}
               </div>
@@ -214,7 +216,9 @@ export function QaEvidencePanel({
               {record.verdict.reasons.length > 0 && (
                 <ul className="list-inside list-disc space-y-0.5 text-2xs text-muted-foreground">
                   {record.verdict.reasons.map((reason) => (
-                    <li key={`${record.evidenceId}-${reason}`}>{reason}</li>
+                    <li key={`${record.evidenceId}-${reason}`} className="[overflow-wrap:anywhere]">
+                      {reason}
+                    </li>
                   ))}
                 </ul>
               )}
