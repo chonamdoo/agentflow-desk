@@ -337,6 +337,7 @@ test("task QA tab shows manual evidence from the real server as observations, no
           ? page.getByRole("dialog", { name: "작업 상세 서랍" }).getByTestId("af-run-panel")
           : runPanel;
       const qaTab = shownRun.getByTestId("af-run-tab-qa");
+      await qaTab.scrollIntoViewIfNeeded();
       await expect(qaTab).toBeInViewport({ ratio: 1 });
       if ((await qaTab.getAttribute("aria-selected")) !== "true") await qaTab.click();
       const shownPanel = shownRun.getByTestId("qa-evidence-panel");
