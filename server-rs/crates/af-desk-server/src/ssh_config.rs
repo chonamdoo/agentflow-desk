@@ -28,6 +28,7 @@ pub enum SshHostMatch {
 }
 
 /// Parses an OpenSSH directive path token supporting single quotes, double quotes, and backslash-escaped spaces.
+#[cfg(test)]
 pub fn parse_ssh_path_token(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -86,6 +87,7 @@ pub fn parse_ssh_path_token(raw: &str) -> String {
 }
 
 /// Formats a filesystem path safely for an OpenSSH config `IdentityFile` or path directive.
+#[cfg(test)]
 pub fn format_ssh_path_token(path: &str) -> String {
     if path.is_empty() {
         return "\"\"".to_string();
@@ -104,6 +106,7 @@ pub fn format_ssh_path_token(path: &str) -> String {
 }
 
 /// Parses OpenSSH config text into structured `Host` entries.
+#[cfg(test)]
 pub fn parse_ssh_config_hosts(content: &str) -> Vec<SshHostEntry> {
     let mut entries = Vec::new();
     let mut current: Option<SshHostEntry> = None;
@@ -164,6 +167,7 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<SshHostEntry> {
     entries
 }
 
+#[cfg(test)]
 fn split_ssh_directive(line: &str) -> Option<(&str, &str)> {
     let mut split_at = None;
     for (idx, ch) in line.char_indices() {
@@ -183,6 +187,7 @@ fn split_ssh_directive(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Builds a normalized endpoint key (`host_name`, `port`, `user`) for an SSH host entry.
+#[cfg(test)]
 pub fn ssh_endpoint_key(entry: &SshHostEntry) -> Option<SshEndpointKey> {
     let host = entry
         .host_name
@@ -207,6 +212,7 @@ pub fn ssh_endpoint_key(entry: &SshHostEntry) -> Option<SshEndpointKey> {
 }
 
 /// Checks whether a candidate SSH entry matches an existing alias or duplicates an existing endpoint.
+#[cfg(test)]
 pub fn match_ssh_host_entry(existing: &[SshHostEntry], candidate: &SshHostEntry) -> SshHostMatch {
     for item in existing {
         for cand_alias in &candidate.aliases {
@@ -236,33 +242,8 @@ pub fn match_ssh_host_entry(existing: &[SshHostEntry], candidate: &SshHostEntry)
     SshHostMatch::Distinct
 }
 
-/// Formats an SSH host block deterministically using safe path quoting.
-pub fn format_ssh_host_block(entry: &SshHostEntry) -> String {
-    let mut lines = Vec::new();
-    let aliases = if entry.aliases.is_empty() {
-        "default".to_string()
-    } else {
-        entry.aliases.join(" ")
-    };
-    lines.push(format!("Host {aliases}"));
-    if let Some(host_name) = entry.host_name.as_deref().filter(|s| !s.is_empty()) {
-        lines.push(format!("  HostName {host_name}"));
-    }
-    if let Some(user) = entry.user.as_deref().filter(|s| !s.is_empty()) {
-        lines.push(format!("  User {user}"));
-    }
-    if entry.port != 22 && entry.port > 0 {
-        lines.push(format!("  Port {}", entry.port));
-    }
-    for id_file in &entry.identity_files {
-        if !id_file.trim().is_empty() {
-            lines.push(format!("  IdentityFile {}", format_ssh_path_token(id_file)));
-        }
-    }
-    lines.join("\n")
-}
-
 /// Assembles a UTF-8 safe sanitized filename capped at `max_bytes` without splitting multibyte characters.
+#[cfg(test)]
 pub fn assemble_utf8_safe_filename(
     prefix: &str,
     label: &str,

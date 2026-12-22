@@ -141,6 +141,53 @@ STAGE10_DESK_PROTOCOL_UNIT_TARGETS=(
   "protocol_unit"
   "realtime_sync_regressions"
 )
+STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
+  "agent_config_unified_api"
+  "artifact_security"
+  "automations_engine_g05_g59_e2e"
+  "automations_starter_templates_upcoming_e2e"
+  "batch1_reads"
+  "batch3_sessions_bots"
+  "batch4_realtime_cutover"
+  "bot_approvals_g10_e2e"
+  "bot_channel_owner_only"
+  "bot_runtime_4axis_routes"
+  "bot_skill_health_api"
+  "bot_templates_g15_e2e"
+  "bot_workflows_g11_g39_e2e"
+  "bots_backup_onboarding_e2e"
+  "bots_fail_closed"
+  "bots_library_integrity"
+  "channel_pairings_security"
+  "channels_connectors_p3_e2e"
+  "channels_ops_tickets_inbound_g32_e2e"
+  "codeden_678_685_http"
+  "codeden_679_provider_disable"
+  "codeden_684_project_config_http"
+  "dark_factory_integration"
+  "decision_evidence_e2e"
+  "factory_admit_issue_key"
+  "fix_rust_agy_codex_audit"
+  "fix_rust_effort_validation"
+  "history_paging"
+  "market_research_skill_e2e"
+  "mcp_png_boundary"
+  "mcp_security_p0"
+  "mobile_auth_surface"
+  "mobile_parity_e2e"
+  "mobile_qa_contract"
+  "project_add_diagnostic"
+  "projects_create_contract_e2e"
+  "qa_build_binding_regression"
+  "qa_commit_sha_and_artifact_g4"
+  "qa_node_lease_and_room_dedup"
+  "qa_node_security_and_artifacts"
+  "qa_summary_e2e"
+  "schedule_calendar"
+  "security_fs_cors_repairing"
+  "settings_g48_e2e"
+  "w8_ux_2b_e2e"
+)
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
 
@@ -304,6 +351,7 @@ SERVER_LIB_TEST_FILTERS_SUMMARY="$(join_by '+' ${SERVER_LIB_TEST_FILTERS[@]+"${S
 STAGE10_PKGS_SUMMARY="$(join_stage10_pkgs ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"})"
 STAGE10_JOURNEY_RUNNER_E2E_SUMMARY="$(join_by '+' ${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]+"${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]}"})"
 STAGE10_DESK_PROTOCOL_UNIT_SUMMARY="$(join_by '+' ${STAGE10_DESK_PROTOCOL_UNIT_TARGETS[@]+"${STAGE10_DESK_PROTOCOL_UNIT_TARGETS[@]}"})"
+STAGE10_SERVER_ISOLATED_E2E_SUMMARY="$(join_by '+' ${STAGE10_SERVER_ISOLATED_E2E_TARGETS[@]+"${STAGE10_SERVER_ISOLATED_E2E_TARGETS[@]}"})"
 
 ci_test_run() {
   local manifest="$1" pkg="$2"
@@ -327,6 +375,10 @@ build_ci_test_args() {
   for target in "${STAGE10_DESK_PROTOCOL_UNIT_TARGETS[@]}"; do
     STAGE10_DESK_PROTOCOL_UNIT_ARGS+=(--test "$target")
   done
+  STAGE10_SERVER_ISOLATED_E2E_ARGS=()
+  for target in "${STAGE10_SERVER_ISOLATED_E2E_TARGETS[@]}"; do
+    STAGE10_SERVER_ISOLATED_E2E_ARGS+=(--test "$target")
+  done
   STAGE11_SERVER_TEST_ARGS=(--test "$G1_WIRING_TEST_TARGET")
   STAGE11_GPUI_TEST_ARGS=()
   for target in "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}"; do
@@ -345,6 +397,7 @@ build_ci_test_args() {
     ci_test_run "$SERVER_MANIFEST_REL" "$pkg" ${flag_arr[@]+"${flag_arr[@]}"}
   done
   ci_test_run "$SERVER_MANIFEST_REL" "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test provider_conformance -- property_routes::
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" --test property_client
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}"
@@ -362,7 +415,7 @@ CI_STAGE_INVENTORY=(
   "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
   "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
-  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}::${STAGE10_JOURNEY_RUNNER_E2E_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client+${STAGE10_DESK_PROTOCOL_UNIT_SUMMARY},app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
+  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}::${STAGE10_JOURNEY_RUNNER_E2E_SUMMARY},${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${STAGE10_SERVER_ISOLATED_E2E_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client+${STAGE10_DESK_PROTOCOL_UNIT_SUMMARY},app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
   "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::lib+$(join_by '+' "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}")"
   "12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}+${DESK_SERVER_PKG},tests/journeys,tests/journeys-redlist"
 )
@@ -587,6 +640,7 @@ run_stage_10() {
     pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
   AFDESK_SERVER_BIN="$desk_server_bin" \
     cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
 
   if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-ts-contracts \
@@ -808,6 +862,7 @@ validate_ssot_inventory() {
   require_nonempty_unique_list "STAGE10_CARGO_TEST_SPECS" ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"}
   require_nonempty_unique_list "STAGE10_JOURNEY_RUNNER_E2E_TARGETS" ${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]+"${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]}"}
   require_nonempty_unique_list "STAGE10_DESK_PROTOCOL_UNIT_TARGETS" ${STAGE10_DESK_PROTOCOL_UNIT_TARGETS[@]+"${STAGE10_DESK_PROTOCOL_UNIT_TARGETS[@]}"}
+  require_nonempty_unique_list "STAGE10_SERVER_ISOLATED_E2E_TARGETS" ${STAGE10_SERVER_ISOLATED_E2E_TARGETS[@]+"${STAGE10_SERVER_ISOLATED_E2E_TARGETS[@]}"}
 
   local seen_stage10_pkgs=" "
   local spec pkg extra_flags spec_extra

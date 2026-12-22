@@ -1,0 +1,134 @@
+use std::collections::BTreeMap;
+
+use af_desk_db::{
+    DIRECT_API_PRICING_UNAVAILABLE, DeskDb, DirectApiCallLedger, DirectApiTokenRates,
+    DirectApiTokenUsage,
+};
+
+use super::types::{DirectApiError, DirectApiRuntime};
+
+const IMPLICIT_TOOL_OVERHEAD_TOKENS: i64 = 256;
+
+pub trait DirectApiPricingCatalog: Send + Sync {
+    fn lookup_rates(&self, runtime: DirectApiRuntime, model: &str) -> Option<DirectApiTokenRates>;
+}
+
+#[derive(Default)]
+pub struct StaticDirectApiPricingCatalog {
+    entries: BTreeMap<(&'static str, String), DirectApiTokenRates>,
+}
+
+impl FromIterator<(DirectApiRuntime, String, DirectApiTokenRates)>
+    for StaticDirectApiPricingCatalog
+{
+    fn from_iter<T: IntoIterator<Item = (DirectApiRuntime, String, DirectApiTokenRates)>>(
+        iter: T,
+    ) -> Self {
+        let mut entries = BTreeMap::new();
+        for (runtime, model, rates) in iter {
+            entries.insert((runtime.as_str(), model), rates);
+        }
+        Self { entries }
+    }
+}
+
+impl DirectApiPricingCatalog for StaticDirectApiPricingCatalog {
+    fn lookup_rates(&self, runtime: DirectApiRuntime, model: &str) -> Option<DirectApiTokenRates> {
+        self.entries
+            .get(&(runtime.as_str(), model.to_string()))
+            .copied()
+    }
+}
+
+pub(crate) fn pricing_unavailable(message: impl Into<String>) -> DirectApiError {
+    DirectApiError::new(DIRECT_API_PRICING_UNAVAILABLE, 503, message)
+}
+
+pub(crate) fn validate_rates(rates: &DirectApiTokenRates) -> Result<(), DirectApiError> {
+    if rates.rate_revision <= 0 {
+        return Err(pricing_unavailable("rate_revision must be positive"));
+    }
+    if rates.input_micro_usd_per_m <= 0 {
+        return Err(pricing_unavailable("input rate must be positive"));
+    }
+    if rates.output_micro_usd_per_m <= 0 {
+        return Err(pricing_unavailable("output rate must be positive"));
+    }
+    for (rate, label) in [
+        (rates.cache_read_micro_usd_per_m, "cache_read"),
+        (rates.cache_write_micro_usd_per_m, "cache_write"),
+        (rates.reasoning_micro_usd_per_m, "reasoning"),
+    ] {
+        if rate < 0 {
+            return Err(pricing_unavailable(format!(
+                "{label} rate must be non-negative"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn compute_max_reservation_micro_usd(
+    request_body_bytes: usize,
+    explicit_max_input_tokens: Option<i64>,
+    max_output_tokens: u32,
+    rates: &DirectApiTokenRates,
+) -> Result<i64, DirectApiError> {
+    validate_rates(rates)?;
+    if max_output_tokens == 0 {
+        return Err(pricing_unavailable("max_output_tokens must be positive"));
+    }
+    let max_input_tokens = match explicit_max_input_tokens {
+        Some(limit) if limit > 0 => {
+            let body_len = i64::try_from(request_body_bytes)
+                .map_err(|_| pricing_unavailable("request body size overflowed i64"))?;
+            if body_len > limit {
+                return Err(pricing_unavailable(
+                    "request body exceeds declared max_input_tokens bound",
+                ));
+            }
+            limit
+        }
+        Some(_) => {
+            return Err(pricing_unavailable("max_input_tokens must be positive"));
+        }
+        None => {
+            let body_len = i64::try_from(request_body_bytes)
+                .map_err(|_| pricing_unavailable("request body size overflowed i64"))?;
+            body_len
+                .max(1)
+                .checked_add(IMPLICIT_TOOL_OVERHEAD_TOKENS)
+                .ok_or_else(|| pricing_unavailable("implicit input token bound overflowed i64"))?
+        }
+    };
+    let worst_input_rate = rates
+        .input_micro_usd_per_m
+        .max(rates.cache_read_micro_usd_per_m)
+        .max(rates.cache_write_micro_usd_per_m);
+    let worst_output_rate = rates
+        .output_micro_usd_per_m
+        .max(rates.reasoning_micro_usd_per_m);
+    let worst_rates = DirectApiTokenRates {
+        rate_revision: rates.rate_revision,
+        input_micro_usd_per_m: worst_input_rate,
+        cache_read_micro_usd_per_m: 0,
+        cache_write_micro_usd_per_m: 0,
+        output_micro_usd_per_m: worst_output_rate,
+        reasoning_micro_usd_per_m: 0,
+    };
+    let ceiling_usage = DirectApiTokenUsage {
+        input_tokens: max_input_tokens,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: i64::from(max_output_tokens),
+        reasoning_tokens: 0,
+    };
+    let ceiling = DeskDb::compute_direct_api_charge_micro_usd(&ceiling_usage, &worst_rates)
+        .map_err(DirectApiError::from_db)?;
+    if ceiling <= 0 {
+        return Err(pricing_unavailable(
+            "computed direct API reservation ceiling must be positive",
+        ));
+    }
+    Ok(ceiling)
+}

@@ -487,6 +487,9 @@ impl ServerState {
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
                     let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
+                    let _ = af_desk_db::DirectApiCallLedger::reconcile_direct_api_calls_on_boot(
+                        &opened,
+                    )?;
                     let _ = opened.expire_pending_session_tool_approvals(
                         false,
                         "server_restarted",
@@ -932,6 +935,24 @@ impl ServerState {
                         Arc::clone(&batch4_state),
                         dir.clone(),
                         Arc::clone(&power_gate),
+                        shutdown_tx.subscribe(),
+                    );
+                }
+                if std::env::var("AFDESK_DISABLE_WORKFLOW_RUNTIME").as_deref() != Ok("1") {
+                    crate::workflow_runtime::spawn_workflow_runtime(
+                        Arc::clone(sched_db),
+                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch4_state),
+                        dir.clone(),
+                        shutdown_tx.subscribe(),
+                    );
+                }
+                if std::env::var("AFDESK_DISABLE_WEBHOOK_WAKE_WORKER").as_deref() != Ok("1") {
+                    crate::workflow_runtime::spawn_webhook_wake_worker(
+                        Arc::clone(sched_db),
+                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch4_state),
+                        dir.clone(),
                         shutdown_tx.subscribe(),
                     );
                 }
@@ -1385,6 +1406,42 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_voice_config(&self, cfg: Option<crate::routes_batch3::voice::VoiceTestConfig>) {
         self.state.batch3_state.voice_state.set_test_config(cfg);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_workflow_step_runner(
+        &self,
+        runner: Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>,
+    ) {
+        *self
+            .state
+            .batch3_state
+            .test_workflow_step_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = runner;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_webhook_wake_runner(
+        &self,
+        runner: Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>,
+    ) {
+        *self
+            .state
+            .batch3_state
+            .test_webhook_wake_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = runner;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_workflow_runtime(&self) {
+        self.state.batch3_state.workflow_notify.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_webhook_wake_worker(&self) {
+        self.state.batch3_state.webhook_wake_notify.notify_one();
     }
 
     #[cfg(any(test, feature = "test-support"))]

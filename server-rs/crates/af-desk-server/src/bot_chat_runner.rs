@@ -1249,6 +1249,14 @@ pub struct BotChatRuntime {
 pub enum BotChatOrigin {
     Direct,
     Routine,
+    WorkflowStep {
+        workflow_run_id: String,
+        handoff_id: String,
+        step_index: i64,
+        generation: i64,
+        taint: i64,
+        authority_ceiling: i64,
+    },
     Session {
         session_id: String,
         project_id: Option<String>,
@@ -1270,13 +1278,13 @@ impl BotChatOrigin {
         match self {
             Self::Session { cwd_kind, .. } if cwd.is_dir() => *cwd_kind,
             Self::Session { .. } => BotCwdKind::Unverified,
-            Self::Direct | Self::Routine => classify_executed_cwd(cwd),
+            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => classify_executed_cwd(cwd),
         }
     }
 
     pub(crate) fn project_read_dir(&self) -> Option<&Path> {
         match self {
-            Self::Direct | Self::Routine => None,
+            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => None,
             Self::Session {
                 project_read_dir, ..
             } => project_read_dir.as_deref(),
@@ -1286,7 +1294,7 @@ impl BotChatOrigin {
     pub(crate) fn turn_context(&self) -> BotTurnContext {
         match self {
             Self::Direct => BotTurnContext::Direct,
-            Self::Routine => BotTurnContext::Routine,
+            Self::Routine | Self::WorkflowStep { .. } => BotTurnContext::Routine,
             Self::Session {
                 session_permission,
                 plan_mode,
@@ -1309,6 +1317,7 @@ struct BotTurnModelOverride {
     extra_readable_dirs: Vec<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
     pinned_skill: Option<(String, String)>,
+    pinned_skills: Vec<(String, String)>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
 }
@@ -1325,6 +1334,7 @@ impl Default for BotTurnModelOverride {
             extra_readable_dirs: Vec::new(),
             file_sink: None,
             pinned_skill: None,
+            pinned_skills: Vec::new(),
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Unknown,
         }
@@ -1387,6 +1397,7 @@ pub struct BotChatTurn {
     pub(crate) attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
+    pub(crate) pinned_skills: Vec<(String, String)>,
     pub(crate) elevation_grant: af_protocol::policy::ElevationGrant,
     pub(crate) initiator_kind: UsageInitiatorKind,
     direct_cwd: Option<PathBuf>,
@@ -1416,7 +1427,9 @@ impl BotChatTurn {
 
     fn base_turn_id(&self) -> &str {
         match &self.origin {
-            BotChatOrigin::Direct | BotChatOrigin::Routine => &self.message_id,
+            BotChatOrigin::Direct | BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. } => {
+                &self.message_id
+            }
             BotChatOrigin::Session { turn_id, .. } => turn_id,
         }
     }
@@ -1447,6 +1460,7 @@ impl BotChatTurn {
             attachments: self.attachments.clone(),
             file_sink: Arc::clone(&self.file_sink),
             pinned_skill: self.pinned_skill.clone(),
+            pinned_skills: self.pinned_skills.clone(),
             direct_cwd: self.direct_cwd.clone(),
             memory_boundary: MemoryInjectionBoundary::Forbidden,
             bot: self.bot.clone(),
@@ -1500,6 +1514,23 @@ pub(crate) fn apply_direct_turn_options(
         if pinned_skill.is_some() {
             turn.pinned_skill = pinned_skill;
         }
+    }
+}
+
+pub(crate) fn apply_workflow_turn_options(
+    turn: Option<&mut BotChatTurn>,
+    pinned_skills: Vec<(String, String)>,
+) {
+    if let Some(turn) = turn {
+        let mut seen = std::collections::BTreeSet::new();
+        let deduped: Vec<(String, String)> = pinned_skills
+            .into_iter()
+            .filter(|(label, _)| {
+                let key = label.trim().to_string();
+                !key.is_empty() && seen.insert(key)
+            })
+            .collect();
+        turn.pinned_skills = deduped;
     }
 }
 
@@ -1676,7 +1707,10 @@ fn prepare_chat_turn(
     } else {
         SINGLE_PASS_PENDING
     };
-    let direct_cwd = if matches!(origin, BotChatOrigin::Direct | BotChatOrigin::Routine) {
+    let direct_cwd = if matches!(
+        origin,
+        BotChatOrigin::Direct | BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. }
+    ) {
         db.resolve_bot_project_dir(&canonical_id)?
     } else {
         None
@@ -1747,7 +1781,9 @@ fn prepare_chat_turn(
         return Ok((result, None));
     };
     let trace = match &origin {
-        BotChatOrigin::Direct | BotChatOrigin::Routine => InvocationTrace::root(),
+        BotChatOrigin::Direct | BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. } => {
+            InvocationTrace::root()
+        }
         BotChatOrigin::Session {
             parent_invocation_id,
             ..
@@ -1756,6 +1792,15 @@ fn prepare_chat_turn(
     let elevation_grant = match (direct, &origin) {
         (Some(actor), _) => actor,
         (_, BotChatOrigin::Routine) => af_protocol::policy::ElevationGrant::Absent,
+        (
+            _,
+            BotChatOrigin::WorkflowStep {
+                taint,
+                authority_ceiling,
+                ..
+            },
+        ) if *taint > 0 || *authority_ceiling <= 1 => af_protocol::policy::ElevationGrant::Absent,
+        (_, BotChatOrigin::WorkflowStep { .. }) => af_protocol::policy::ElevationGrant::Absent,
         _ => af_protocol::policy::ElevationGrant::Owner,
     };
     let initiator_kind = direct.map_or(UsageInitiatorKind::Unknown, UsageInitiatorKind::from_grant);
@@ -1784,6 +1829,7 @@ fn prepare_chat_turn(
         attachments,
         file_sink: FileEvidenceSink::default(),
         pinned_skill: None,
+        pinned_skills: Vec::new(),
         elevation_grant,
         initiator_kind,
         direct_cwd,
@@ -2404,6 +2450,22 @@ impl BotUsageAttribution {
                     bot_id: bot_id.to_string(),
                 },
             },
+            BotChatOrigin::WorkflowStep {
+                workflow_run_id,
+                handoff_id,
+                ..
+            } => Self {
+                session_id: format!("bot:{bot_id}"),
+                project_id: None,
+                thread_id_override: Some(workflow_run_id.clone()),
+                turn_id_override: Some(handoff_id.clone()),
+                role: "bot".to_string(),
+                source: "workflow".to_string(),
+                initiator_kind,
+                compaction_scope: BotCompactionScope::RoutineRun {
+                    bot_id: bot_id.to_string(),
+                },
+            },
             BotChatOrigin::Session {
                 session_id,
                 project_id,
@@ -2431,16 +2493,18 @@ impl BotUsageAttribution {
         initiator_kind: UsageInitiatorKind,
     ) -> Self {
         match origin {
-            BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
-                session_id: format!("bot:{bot_id}"),
-                project_id: None,
-                thread_id_override: None,
-                turn_id_override: None,
-                role: format!("bot:{bot_id}:subagent"),
-                source: "bot".to_string(),
-                initiator_kind,
-                compaction_scope: BotCompactionScope::Subagent,
-            },
+            BotChatOrigin::Direct | BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. } => {
+                Self {
+                    session_id: format!("bot:{bot_id}"),
+                    project_id: None,
+                    thread_id_override: None,
+                    turn_id_override: None,
+                    role: format!("bot:{bot_id}:subagent"),
+                    source: "bot".to_string(),
+                    initiator_kind,
+                    compaction_scope: BotCompactionScope::Subagent,
+                }
+            }
             BotChatOrigin::Session {
                 session_id,
                 project_id,
@@ -3278,6 +3342,7 @@ impl BotCliTurn {
         let extra_readable_dirs = model_override.extra_readable_dirs;
         let file_sink = model_override.file_sink;
         let pinned_skill = model_override.pinned_skill;
+        let pinned_skills = model_override.pinned_skills;
         let caller_grant = model_override.elevation_grant;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
@@ -3343,21 +3408,40 @@ impl BotCliTurn {
                     .get_bot_tone_file(&bot_id_for_db)?
                     .as_ref()
                     .map(format_bot_tone_section);
-                let instructions = match pinned_skill {
-                    Some((skill_label, skill_body)) => {
+                let mut ordered_skills = Vec::new();
+                let mut seen_skill_labels = std::collections::BTreeSet::new();
+                if let Some((skill_label, skill_body)) = pinned_skill {
+                    let key = skill_label.trim().to_string();
+                    if !key.is_empty() && seen_skill_labels.insert(key) {
+                        ordered_skills.push((skill_label, skill_body));
+                    }
+                }
+                for (skill_label, skill_body) in pinned_skills {
+                    let key = skill_label.trim().to_string();
+                    if !key.is_empty() && seen_skill_labels.insert(key) {
+                        ordered_skills.push((skill_label, skill_body));
+                    }
+                }
+                let instructions = if !ordered_skills.is_empty() {
+                    let mut sections = Vec::with_capacity(ordered_skills.len());
+                    for (skill_label, skill_body) in ordered_skills {
                         push_activity_event(
                             &mut skill_events,
                             "skill",
                             &skill_label,
                             "고정 릴리스",
                         );
-                        let section = format!("[Active Pinned Skill: {skill_label}]\n{skill_body}");
-                        Some(match base_instructions {
-                            Some(base) if !base.trim().is_empty() => format!("{base}\n\n{section}"),
-                            _ => section,
-                        })
+                        sections.push(format!(
+                            "[Active Pinned Skill: {skill_label}]\n{skill_body}"
+                        ));
                     }
-                    None => base_instructions,
+                    let combined = sections.join("\n\n");
+                    Some(match base_instructions {
+                        Some(base) if !base.trim().is_empty() => format!("{base}\n\n{combined}"),
+                        _ => combined,
+                    })
+                } else {
+                    base_instructions
                 };
                 Ok((
                     resolved.resolved_model.provider,
@@ -3446,6 +3530,7 @@ impl BotCliTurn {
                 extra_readable_dirs,
                 file_sink: Some(Arc::clone(&turn.file_sink)),
                 pinned_skill: turn.pinned_skill.clone(),
+                pinned_skills: turn.pinned_skills.clone(),
                 elevation_grant: turn.elevation_grant,
                 initiator_kind: turn.initiator_kind,
             },
@@ -3475,6 +3560,7 @@ impl BotCliTurn {
                 extra_readable_dirs,
                 file_sink: Some(Arc::clone(&turn.file_sink)),
                 pinned_skill: turn.pinned_skill.clone(),
+                pinned_skills: turn.pinned_skills.clone(),
                 elevation_grant: turn.elevation_grant,
                 initiator_kind: turn.initiator_kind,
             },
@@ -6078,7 +6164,7 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
                 session_id,
             )
         }
-        BotChatOrigin::Direct | BotChatOrigin::Routine => {
+        BotChatOrigin::Direct | BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. } => {
             crate::chat_attachments::bot_conversation_attachments_dir_if_exists(
                 &runtime.data_dir,
                 turn.bot_id(),
@@ -6101,13 +6187,15 @@ fn planned_turn_cwd(
     bot_id: &str,
 ) -> (PathBuf, bool) {
     match origin {
-        BotChatOrigin::Direct | BotChatOrigin::Routine => match direct_cwd {
-            Some(cwd) => (cwd, true),
-            None => (
-                crate::workspace_isolation::planned_bot_workspace_dir(data_dir, bot_id),
-                false,
-            ),
-        },
+        BotChatOrigin::Direct | BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. } => {
+            match direct_cwd {
+                Some(cwd) => (cwd, true),
+                None => (
+                    crate::workspace_isolation::planned_bot_workspace_dir(data_dir, bot_id),
+                    false,
+                ),
+            }
+        }
         BotChatOrigin::Session {
             cwd,
             is_bound_project,
@@ -7523,7 +7611,7 @@ async fn run_bot_passes(
         BotChatOrigin::Session { context, .. } => {
             cli.context = merge_optional_context(context.clone(), merged_extra.clone());
         }
-        BotChatOrigin::Routine => {
+        BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. } => {
             cli.context = merged_extra.clone();
         }
         BotChatOrigin::Direct => {

@@ -153,6 +153,15 @@ pub struct Batch3State {
     pub session_switch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
+    pub workflow_notify: Arc<tokio::sync::Notify>,
+    pub webhook_wake_notify: Arc<tokio::sync::Notify>,
+    pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_workflow_step_runner:
+        Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_webhook_wake_runner:
+        Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1311,17 +1320,6 @@ pub(crate) fn parse_turn_effort_patch(
             }
         }
     }
-}
-
-pub fn check_opt_ssrf_url(body: &Value, keys: &[&str]) -> Result<(), String> {
-    for key in keys {
-        if let Some(url_str) = body.get(*key).and_then(Value::as_str)
-            && !url_str.trim().is_empty()
-        {
-            crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url(url_str)?;
-        }
-    }
-    Ok(())
 }
 
 pub async fn try_handle_batch3(
