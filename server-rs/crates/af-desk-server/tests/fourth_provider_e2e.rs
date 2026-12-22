@@ -189,7 +189,7 @@ async fn a_removed_fourth_provider_stays_refused_after_a_restart() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    drop(srv);
+    srv.shutdown().await;
 
     let srv = install.boot().await;
     assert_eq!(install.allowlist_ids(), ["claude"]);
