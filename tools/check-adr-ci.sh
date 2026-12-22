@@ -118,6 +118,7 @@ GENERATED_CONTRACTS_DIR="$REPO_ROOT/$GENERATED_CONTRACTS_REL"
 ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
+DESK_SERVER_TEST_FEATURES=(--features test-support)
 PINNED_AF_TEST_TARGET="pinned_af_capability_contract"
 G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
@@ -369,6 +370,7 @@ STAGE10_SERVER_ISOLATED_E2E_SUMMARY="$(join_by '+' ${STAGE10_SERVER_ISOLATED_E2E
 ci_test_run() {
   local manifest="$1" pkg="$2"
   shift 2
+  [ "$pkg" != "$DESK_SERVER_PKG" ] || set -- "${DESK_SERVER_TEST_FEATURES[@]}" ${1+"$@"}
   CI_TEST_RUNS+=("${manifest}|${pkg}|flags:$(join_by '+' ${1+"$@"})")
 }
 
@@ -530,8 +532,12 @@ EOF
   fi
 }
 
+desk_server_test() {
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${DESK_SERVER_TEST_FEATURES[@]}" "$@"
+}
+
 run_stage_4() {
-  cargo clippy --manifest-path "$SERVER_MANIFEST" --workspace --tests -- -D warnings
+  cargo clippy --manifest-path "$SERVER_MANIFEST" --workspace --tests --features "$DESK_SERVER_PKG/test-support" -- -D warnings
 }
 
 run_stage_5() {
@@ -581,7 +587,7 @@ run_stage_7() {
 run_stage_8() {
   local filter listed
   for filter in "${SERVER_LIB_TEST_FILTERS[@]}"; do
-    listed="$(cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --lib -- "$filter" --list)"
+    listed="$(desk_server_test --lib -- "$filter" --list)"
     case "$listed" in
       *": test"*) ;;
       *)
@@ -590,8 +596,8 @@ run_stage_8() {
         ;;
     esac
   done
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  desk_server_test "${SERVER_TEST_ARGS[@]}"
+  desk_server_test "${SERVER_LIB_TEST_ARGS[@]}"
 }
 
 run_stage_9() {
@@ -629,7 +635,9 @@ run_stage_10() {
     if [ -n "$extra_flags" ]; then
       flag_arr=()
       read -r -a flag_arr <<< "$extra_flags"
-      if [ "${#flag_arr[@]}" -gt 0 ]; then
+      if [ "$pkg" = "$DESK_SERVER_PKG" ]; then
+        desk_server_test "${flag_arr[@]}"
+      elif [ "${#flag_arr[@]}" -gt 0 ]; then
         cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg" "${flag_arr[@]}"
       else
         cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg"
@@ -639,7 +647,7 @@ run_stage_10() {
     fi
   done
 
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test provider_conformance -- property_routes:: || return 1
+  desk_server_test --test provider_conformance -- property_routes:: || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}" || return 1
   pnpm --dir "$REPO_ROOT/app/apps/web" exec vitest run test/property-client.test.ts || return 1
@@ -653,7 +661,7 @@ run_stage_10() {
     pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
   AFDESK_SERVER_BIN="$desk_server_bin" \
     cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
+  desk_server_test "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
 
   if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-ts-contracts \
@@ -739,7 +747,7 @@ run_stage_10() {
 }
 
 run_stage_11() {
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
+  desk_server_test "${STAGE11_SERVER_TEST_ARGS[@]}"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- settings-effect-gate --repo-root "$REPO_ROOT"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
@@ -998,7 +1006,7 @@ main() {
 
   if [ "$ONLY_STAGE" = "pinned-af" ]; then
     echo "[pinned-af] Verifying the pinned host binary"
-    cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
+    desk_server_test --test "$PINNED_AF_TEST_TARGET"
     return
   fi
 
