@@ -953,6 +953,7 @@ object DeskMappers {
             cardState = state,
             sessionId = dto.sessionId,
             needsYou = dto.status == "open" && dto.notify == "needs_you",
+            isApproval = dto.kind == "approval",
         )
     }
 

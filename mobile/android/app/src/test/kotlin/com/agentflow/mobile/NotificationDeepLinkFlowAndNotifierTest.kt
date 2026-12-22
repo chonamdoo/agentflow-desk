@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EstopState
@@ -34,6 +35,7 @@ import com.agentflow.mobile.core.model.NotificationDeepLinkGateState
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
 import com.agentflow.mobile.core.model.NotificationDeepLinkRequest
 import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
+import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
@@ -225,6 +227,76 @@ class NotificationDeepLinkFlowAndNotifierTest {
         assertEquals("host-1", parsed?.expectedHostId)
         assertEquals("env-1", parsed?.expectedEnvironmentId)
         assertEquals("dev-1", parsed?.expectedDeviceId)
+    }
+
+    @Test
+    fun eachWorkRequestAlertsOnceWithoutItsContentsAndLeavesWhenAnswered() {
+        val app = RuntimeEnvironment.getApplication()
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val posted = Shadows.shadowOf(nm)
+        nm.cancelAll()
+        val notifier = ApprovalNotifier(app)
+        val prefs = DevicePrefs(app)
+        prefs.setNotifiedApprovalIds(emptySet())
+        prefs.setNotifiedWorkRequestIds(emptySet())
+        fun request(id: String, approval: Boolean) = NotificationEntry(
+            id = id,
+            title = "reader@example.com에게 보낼까요?",
+            kindTag = "확인",
+            createdAtEpochMs = 1_000L,
+            isOpen = true,
+            isError = false,
+            cardState = CardState.NEEDS_YOU,
+            sessionId = "s-$id",
+            isApproval = approval,
+        )
+        fun observe(vararg requests: NotificationEntry, allowed: Boolean = true) = HomeViewModel.alertNewWorkRequests(
+            requests = requests.toList(),
+            allowAlerts = allowed,
+            devicePrefs = prefs,
+            approvalNotifier = notifier,
+            hostId = "host-1",
+            environmentId = "env-1",
+            deviceId = "dev-1",
+        )
+        fun titles() = posted.allNotifications.map { it.extras.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString() }
+
+        val send = request("wreq-1", approval = true)
+        val question = request("wreq-2", approval = false)
+        observe(send, question, allowed = false)
+        assertEquals(emptyList<String>(), titles())
+        observe(send, question)
+        assertEquals(setOf("나눈 작업: 승인 필요", "나눈 작업: 답변 필요"), titles().toSet())
+        posted.allNotifications.forEach { alert ->
+            assertEquals(NotificationCompat.VISIBILITY_PRIVATE, alert.visibility)
+            assertEquals(
+                "AgentFlow · 확인 필요",
+                alert.publicVersion.extras.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString(),
+            )
+            assertEquals(null, alert.actions)
+        }
+
+        nm.cancel("wreq-1".hashCode())
+        observe(send, question)
+        assertEquals(listOf("나눈 작업: 답변 필요"), titles())
+        val link = Shadows.shadowOf(posted.allNotifications.single().contentIntent).savedIntent.dataString
+        val parsed = requireNotNull(NotificationDeepLinkParser.parseUri(requireNotNull(link)))
+        assertEquals("s-wreq-2", (parsed.target as NotificationDeepLinkTarget.ProjectSession).sessionId)
+        assertEquals("host-1", parsed.expectedHostId)
+        assertEquals("env-1", parsed.expectedEnvironmentId)
+        assertEquals("dev-1", parsed.expectedDeviceId)
+
+        HomeViewModel.alertNewApprovals(
+            approvals = emptyList(),
+            allowAlerts = true,
+            devicePrefs = prefs,
+            approvalNotifier = notifier,
+        )
+        assertEquals(1, titles().size)
+        observe(send)
+        assertEquals(emptyList<String>(), titles())
+        assertEquals(setOf("wreq-1"), prefs.notifiedWorkRequestIds())
     }
 
     @Test

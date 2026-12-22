@@ -98,6 +98,12 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         prefs.edit().putStringSet("notified_approvals", ids).apply()
     }
 
+    fun notifiedWorkRequestIds(): Set<String> = prefs.getStringSet("notified_work_requests", emptySet()).orEmpty().toSet()
+
+    fun setNotifiedWorkRequestIds(ids: Set<String>) {
+        prefs.edit().putStringSet("notified_work_requests", ids).apply()
+    }
+
     private fun update(key: String, value: Boolean, transform: (DevicePrefsState) -> DevicePrefsState) {
         prefs.edit().putBoolean(key, value).apply()
         mutable.value = transform(mutable.value)

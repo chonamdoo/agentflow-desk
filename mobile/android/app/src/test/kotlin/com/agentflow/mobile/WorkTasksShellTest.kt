@@ -1,5 +1,7 @@
 package com.agentflow.mobile
 
+import android.Manifest
+import android.app.NotificationManager
 import android.net.Uri
 import android.webkit.WebResourceRequest
 import androidx.compose.ui.test.assertIsDisplayed
@@ -26,6 +28,7 @@ import com.agentflow.mobile.core.model.WorkDocumentFormat
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
+import com.agentflow.mobile.notification.ApprovalNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
 import com.agentflow.mobile.ui.screens.LockedWebViewClient
@@ -51,6 +54,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -473,8 +477,13 @@ class WorkTasksShellTest {
     @Test
     fun aRequestOfAnArchivedConversationStaysInConfirmationsAndOpensItsTask() {
         archived = true
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val alerts = shadowOf(app.getSystemService(NotificationManager::class.java))
+        DevicePrefs(app).setNotifiedWorkRequestIds(emptySet())
         scenario = ActivityScenario.launch(MainActivity::class.java)
         composeRule.waitUntil(30_000) { "GET /api/snapshot" in requests }
+        composeRule.waitUntil(10_000) { alerts.allNotifications.any { it.channelId == ApprovalNotifier.WORK_REQUEST_CHANNEL_ID } }
         composeRule.onNode(isSelectable() and hasText("확인")).performClick()
         awaitText("시안을 골라 주세요")
         composeRule.onNodeWithText("시안을 골라 주세요").performClick()

@@ -254,7 +254,11 @@ data class NotificationEntry(
     val cardState: CardState,
     val sessionId: String? = null,
     val needsYou: Boolean = false,
-)
+    val isApproval: Boolean = false,
+) {
+    val isWorkRequest: Boolean
+        get() = isOpen && id.startsWith(WORK_REQUEST_ID_PREFIX) && !sessionId.isNullOrBlank()
+}
 
 data class NotificationChip(val filter: NotificationFilter, val count: Int)
 
@@ -293,6 +297,8 @@ object NotificationProjection {
 
     /** Fixed push body: no amounts, recipients or hashes. */
     fun pushBody(botName: String, kindLabel: String): String = "$botName: $kindLabel 승인 필요"
+
+    fun workRequestBody(isApproval: Boolean): String = if (isApproval) "나눈 작업: 승인 필요" else "나눈 작업: 답변 필요"
 }
 
 data class EvidenceTarget(
