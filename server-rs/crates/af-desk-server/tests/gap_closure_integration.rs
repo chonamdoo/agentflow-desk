@@ -1683,3 +1683,225 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     srv2.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[tokio::test]
+async fn qa_evidence_list_and_detail_conform_to_strict_contract() {
+    let temp = unique_temp_dir("qa-evidence-contract");
+    let data_dir = temp.join("data");
+    let lock_home = temp.join("lock-home");
+    let qa_root = data_dir.join("qa-evidence");
+    fs::create_dir_all(qa_root.join("qa")).expect("mkdir qa");
+
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+    fs::write(qa_root.join("qa/frames.png"), png_bytes).expect("write frames");
+    let png_sha = sha256_lower_hex(png_bytes);
+    let sha40 = "a".repeat(40);
+    let sha40_next = "b".repeat(40);
+    let token = "qa-evidence-contract-token-0123456789abcdef";
+
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.10-test".to_string(),
+        instance_id: "qa-evidence-contract".to_string(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_without_af_projector(config, None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, empty_list) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/qa-evidence?projectId=scope-probe",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{empty_list}");
+    assert_eq!(empty_list["schema"], "mobile-qa-evidence/1");
+    assert!(empty_list.get("items").is_none());
+    assert!(
+        empty_list["generatedAt"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z'))
+    );
+    assert_eq!(empty_list["records"].as_array().map(Vec::len), Some(0));
+    assert_eq!(empty_list["countsByLayer"]["release_build"], 0);
+    assert_eq!(empty_list["countsByLayer"]["android_qa_observation"], 0);
+    assert_eq!(empty_list["countsByLayer"]["static_preflight"], 0);
+    assert_eq!(empty_list["countsByLayer"]["manual_verification"], 0);
+    assert_eq!(empty_list["countsByLayer"]["store_decision"], 0);
+
+    let (st, bad_layer) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/qa-evidence?layer=not_a_layer",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_layer}");
+    assert_eq!(bad_layer["error"]["code"], "invalid_request");
+
+    let (st, bad_unknown) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/qa-evidence?unknownParam=1",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_unknown}");
+    assert_eq!(bad_unknown["error"]["code"], "invalid_request");
+
+    let (st, created_android) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-1",
+            "runId": "run-qa-1",
+            "layer": "android_qa_observation",
+            "hostCli": "manual_external",
+            "externalManualHandoff": true,
+            "build": {
+                "platform": "android",
+                "packageName": "com.example.desk",
+                "sourceCommitSha": sha40,
+                "artifactSha256": png_sha,
+                "versionCode": 12,
+                "versionName": "1.0.12",
+                "buildVariant": "release",
+                "producer": "ci"
+            },
+            "artifacts": [{
+                "artifactId": "art-strip",
+                "kind": "moru_record_frames_png_strip",
+                "relativePath": "qa/frames.png",
+                "mimeType": "image/png",
+                "sha256": png_sha,
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T02:00:00.000Z",
+                "humanExportApproved": false,
+                "frameCount": 12,
+                "durationSec": 6,
+                "fps": 2
+            }],
+            "verdict": {
+                "status": "observed_valid",
+                "reasons": ["Device observation recorded"],
+                "blockingAndIncompleteCoexist": false,
+                "isStoreApproval": true,
+                "isAfRunDone": true,
+                "isM6ObserveGate": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_android}");
+    assert!(created_android.get("id").is_none());
+    assert_eq!(created_android["schema"], "mobile-qa-evidence/1");
+    assert_eq!(created_android["verdict"]["isStoreApproval"], false);
+    assert_eq!(created_android["verdict"]["isAfRunDone"], false);
+    assert_eq!(created_android["verdict"]["isM6ObserveGate"], false);
+    let eid = created_android["evidenceId"]
+        .as_str()
+        .expect("evidenceId")
+        .to_string();
+
+    let (st, created_manual) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-1",
+            "runId": "run-qa-1",
+            "layer": "manual_verification",
+            "hostCli": "manual_external",
+            "externalManualHandoff": true,
+            "build": {
+                "platform": "android",
+                "packageName": "com.example.desk",
+                "sourceCommitSha": sha40,
+                "artifactSha256": null,
+                "versionCode": 12,
+                "versionName": "1.0.12",
+                "buildVariant": "release",
+                "producer": "ci"
+            },
+            "manualVerification": {
+                "checkKind": "in_app_account_deletion",
+                "checkedAt": "2026-12-22T02:00:00.000Z",
+                "targetBuildSha": sha40,
+                "targetBuildArtifactSha256": null,
+                "declarationVersion": "v1",
+                "deviceAlias": "pixel-lab-01",
+                "webUrl": null,
+                "verifiedByHuman": true,
+                "summary": "Checked account deletion path"
+            },
+            "artifacts": [],
+            "verdict": {
+                "status": "observed_valid",
+                "reasons": ["Human verified"],
+                "blockingAndIncompleteCoexist": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_manual}");
+
+    let (st, filtered) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!(
+            "/api/qa-evidence?projectId=proj-qa-1&runId=run-qa-1&currentBuildSha={sha40_next}"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{filtered}");
+    assert!(filtered.get("items").is_none());
+    assert_eq!(filtered["records"].as_array().map(Vec::len), Some(2));
+    assert_eq!(filtered["countsByLayer"]["android_qa_observation"], 1);
+    assert_eq!(filtered["countsByLayer"]["manual_verification"], 1);
+    let manual_rec = filtered["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .find(|r| r["layer"] == "manual_verification")
+        .expect("manual record");
+    assert_eq!(manual_rec["verdict"]["status"], "superseded_previous_build");
+
+    let (st, detail) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/qa-evidence/{eid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert!(detail.get("id").is_none());
+    assert_eq!(detail["schema"], "mobile-qa-evidence/1");
+    assert_eq!(detail["artifacts"][0]["frameCount"], 12);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}

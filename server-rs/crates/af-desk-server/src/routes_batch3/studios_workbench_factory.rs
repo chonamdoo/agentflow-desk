@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::qa_evidence_contract::{
+    build_qa_evidence_list_response, normalize_qa_evidence_record, parse_qa_evidence_list_query,
+};
 use crate::routes_wave0::json_response_opts;
 
 pub async fn handle(
@@ -2240,20 +2243,24 @@ async fn handle_harness_qa_evidence(
 
     if path == "/qa-evidence" {
         if *method == Method::GET {
-            let pid = q.get("projectId").filter(|s| !s.is_empty()).cloned();
-            let rid = q.get("runId").filter(|s| !s.is_empty()).cloned();
-            let lyr = q.get("layer").filter(|s| !s.is_empty()).cloned();
+            let query = match parse_qa_evidence_list_query(&q) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &msg));
+                }
+            };
+            let pid = query.project_id.clone();
+            let rid = query.run_id.clone();
+            let lyr = query.layer.clone();
             let res = run_db(ctx.db, move |db| {
                 db.list_qa_evidence(pid.as_deref(), rid.as_deref(), lyr.as_deref())
             })
             .await;
             return Some(match res {
-                Ok(items) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "items": items, "records": items }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(items) => {
+                    let payload = build_qa_evidence_list_response(&items, &query);
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -2297,7 +2304,8 @@ async fn handle_harness_qa_evidence(
             .await;
             return Some(match res {
                 Ok(record) => {
-                    json_response_opts(StatusCode::CREATED, &record, ctx.csp_host, ctx.skip_csp)
+                    let normalized = normalize_qa_evidence_record(&record, None);
+                    json_response_opts(StatusCode::CREATED, &normalized, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -2436,7 +2444,8 @@ async fn handle_harness_qa_evidence(
             let res = run_db(ctx.db, move |db| db.get_qa_evidence(&eid)).await;
             return Some(match res {
                 Ok(record) => {
-                    json_response_opts(StatusCode::OK, &record, ctx.csp_host, ctx.skip_csp)
+                    let normalized = normalize_qa_evidence_record(&record, None);
+                    json_response_opts(StatusCode::OK, &normalized, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
             });
