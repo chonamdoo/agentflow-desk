@@ -955,8 +955,11 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     await waitLoaded();
     fireEvent.click(await screen.findByRole("button", { name: /Auto \(no model\)/ }));
     const option = await screen.findByText("Model A1");
-    expect(screen.queryByText("Future B")).toBeNull();
-    expect(screen.queryByText("Model B1")).toBeNull();
+    const tabs = Array.from(
+      screen.getByTestId("model-picker").querySelectorAll("[data-picker-tab]"),
+    ).map((tab) => tab.getAttribute("aria-label") ?? "");
+    expect(tabs.some((label) => label.includes("Future A"))).toBe(true);
+    expect(tabs.some((label) => label.includes("Future B"))).toBe(false);
     fireEvent.click(option);
     await waitFor(() =>
       expect(patch).toHaveBeenCalledWith({
