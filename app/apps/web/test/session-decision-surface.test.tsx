@@ -10,6 +10,7 @@ import {
 } from "@/components/thread/session-decision-surface";
 import { hasChoiceOptions } from "@/components/ui/core-choice-surface";
 import { createMockClient } from "@/lib/api/mock";
+import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -96,6 +97,47 @@ describe("session inline decision surface from core genuiBlocks", () => {
     await waitFor(() => expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "안 A" }, "send"));
     await waitFor(() => expect(surface.textContent).toContain("전송됨"));
     expect(confirmOf(surface).disabled).toBe(true);
+  });
+
+  it("moves to the chat box without sending when the reader wants to write the answer", () => {
+    const { sendMessage, surface } = mount(wire());
+    fireEvent.click(within(surface).getByRole("button", { name: "직접 쓸게요" }));
+    expect(useComposerStore.getState().pendingFocus?.draftKey).toBe("s-1");
+    expect(sendMessage).not.toHaveBeenCalled();
+    cleanup();
+    const past = mount(wire(), { current: false }).surface;
+    expect(within(past).queryByRole("button", { name: "직접 쓸게요" })).toBeNull();
+  });
+
+  it("draws check boxes as check boxes and sends each one as yes or no", async () => {
+    const { sendMessage, surface } = mount([
+      {
+        blockId: "it-1:0",
+        fenceIndex: 0,
+        block: {
+          kind: "form",
+          title: "준비한 것",
+          fields: [
+            { id: "place", label: "장소 예약", type: "checkbox", defaultValue: true },
+            { id: "notice", label: "안내문", type: "Boolean" },
+            { id: "food", label: "다과", type: "checkbox", required: true },
+            { id: "count", label: "몇 명이 오나요" },
+          ],
+        },
+      },
+    ]);
+    const boxes = within(surface).getAllByRole("checkbox") as HTMLInputElement[];
+    expect(boxes.map((box) => box.checked)).toEqual([true, false, false]);
+    fireEvent.click(within(surface).getByRole("checkbox", { name: "안내문" }));
+    fireEvent.change(within(surface).getByRole("textbox"), { target: { value: "12명" } });
+    fireEvent.click(within(surface).getByRole("button", { name: /보내기|제출/ }));
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith(
+        "s-1",
+        { text: "준비한 것\n장소 예약: 예\n안내문: 예\n다과: 아니요\n몇 명이 오나요: 12명" },
+        "send",
+      ),
+    );
   });
 
   it("takes the [미확인] heading from the surface expression, not from the stored block", () => {

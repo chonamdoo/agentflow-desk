@@ -12,6 +12,7 @@ import {
 import { stripA2UiFencesByIndex } from "@/lib/a2ui-fences";
 import { useClient } from "@/lib/api";
 import { useProjectArchived, useSession } from "@/lib/queries";
+import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 
 export interface RenderedDecisionEntry {
@@ -32,6 +33,10 @@ function formatSessionFormReply(
   for (const [index, field] of block.fields.entries()) {
     const key = field.name || field.id || `field_${index}`;
     const label = field.label.trim() || key;
+    if (field.control === "checkbox") {
+      lines.push(`${label}: ${values[key] === "true" ? "예" : "아니요"}`);
+      continue;
+    }
     const raw = (values[key] ?? field.value ?? field.defaultValue ?? "").trim();
     if (raw.length > 0) {
       lines.push(`${label}: ${raw}`);
@@ -163,6 +168,9 @@ export function SessionDecisionSurfaces({
             submitted={submitted.has(entry.blockId)}
             error={failedBlock === entry.blockId}
             onConfirm={(text) => submitReply(entry.blockId, text)}
+            onWriteOwn={() =>
+              useComposerStore.getState().requestPendingFocus(sessionId, "choice_write_own")
+            }
           />
         );
       })}
