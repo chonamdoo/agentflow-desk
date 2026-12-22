@@ -39,6 +39,7 @@ import { cn } from "@/lib/utils";
 import { DeviceQuerySupport } from "./device-query-support";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
 import { PersonalStyleDevices } from "./personal-style-devices";
+import { QaNodes, useConnectedQaNodes } from "./qa-nodes";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 export const TAILSCALE_KEY = ["network", "tailscale"] as const;
@@ -639,6 +640,7 @@ export function NetworkSettings() {
     queryFn: () => client.network.status(),
     refetchInterval: 15_000,
   });
+  const qaNodes = useConnectedQaNodes(status?.remote === false);
   const apply = (next: NetworkStatus) => {
     queryClient.setQueryData(NETWORK_KEY, next);
     void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
@@ -690,7 +692,10 @@ export function NetworkSettings() {
   if (!status) return null;
   const remote = status.remote;
   const addresses = status.enabled ? status.addresses : status.candidates;
-  const mobileDevices = status.devices.filter((d) => classifyRemoteDevice(d) === "mobile");
+  const qaNodeSessions = new Set(qaNodes.map((node) => node.sessionId));
+  const mobileDevices = status.devices.filter(
+    (d) => classifyRemoteDevice(d) === "mobile" && !qaNodeSessions.has(d.id),
+  );
   const sshAttachDevices = status.devices.filter((d) => classifyRemoteDevice(d) === "ssh-attach");
   const lanDevices = status.devices.filter((d) => classifyRemoteDevice(d) === "lan");
   const nonMobileDevices = [...sshAttachDevices, ...lanDevices];
@@ -703,6 +708,7 @@ export function NetworkSettings() {
         revoking={signOut.isPending}
         onRevokeDevice={(id) => signOut.mutate(id)}
       />
+      <QaNodes nodes={qaNodes} />
 
       {!remote && !signOut.isPending && <PersonalStyleDevices status={status} />}
       {!remote && !signOut.isPending && <DeviceQuerySupport status={status} />}
