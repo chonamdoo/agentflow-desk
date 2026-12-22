@@ -14,10 +14,10 @@ use super::{
     DbError, Migration, configure_connection, find_migrations_dir, migrate_schema, read_migrations,
 };
 
-struct PrivateDir(PathBuf);
+pub(super) struct PrivateDir(pub(super) PathBuf);
 
 impl PrivateDir {
-    fn new() -> io::Result<Self> {
+    pub(super) fn new() -> io::Result<Self> {
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
