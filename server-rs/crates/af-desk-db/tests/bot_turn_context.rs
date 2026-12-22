@@ -1021,3 +1021,40 @@ fn direct_bot_memory_enforces_structured_dedup_scope_and_config_preservation() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn every_registered_provider_is_accepted_as_bot_binding_harness() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-reg",
+        "slug": "bot-reg",
+        "displayName": "Registry Bot"
+    }))
+    .expect("create bot");
+
+    for provider in af_protocol::providers::ProviderId::ALL {
+        let registration = provider.registration();
+        for harness in std::iter::once(&registration.id).chain(registration.aliases) {
+            db.with_conn(|conn| {
+                conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO provider_bindings (binding_id, harness, model, auth_mode) \
+                     VALUES ('bind-reg', ?1, 'model-1', 'none')",
+                    [harness],
+                )?;
+                conn.execute(
+                    "UPDATE bots SET binding_id = 'bind-reg' WHERE bot_id = 'bot-reg'",
+                    [],
+                )?;
+                conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
+                Ok(())
+            })
+            .expect("seed registry binding");
+
+            let prepared = db
+                .prepare_bot_turn_context("bot-reg", &json!({ "turnKey": format!("t-{harness}") }))
+                .unwrap_or_else(|err| panic!("registered harness {harness} failed: {err:?}"));
+            assert_eq!(prepared["binding"]["harness"], *harness);
+        }
+    }
+}

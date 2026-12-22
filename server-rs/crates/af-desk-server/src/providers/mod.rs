@@ -2573,14 +2573,70 @@ mod tests {
 
     #[test]
     fn declared_fields_match_the_rules_the_current_consumers_apply() {
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db");
         for provider in SupportedProvider::ALL {
             let descriptor = provider.descriptor();
+            let dto = descriptor.to_dto(true);
+            assert_eq!(dto.limit_scope, descriptor.limit_scope.as_str());
+            assert_eq!(dto.usage_mode, descriptor.capabilities.usage_mode.as_str());
+            assert_eq!(
+                dto.usage_tokens.input_includes_cache_writes,
+                descriptor
+                    .capabilities
+                    .usage_tokens
+                    .input_includes_cache_writes
+            );
+            assert_eq!(
+                dto.usage_tokens.reasoning_outside_output,
+                descriptor
+                    .capabilities
+                    .usage_tokens
+                    .reasoning_outside_output
+            );
+            assert_eq!(
+                dto.min_usage_interval_secs,
+                descriptor.min_usage_interval_secs
+            );
+            assert_eq!(
+                provider.min_usage_fetch_interval_secs(),
+                descriptor.min_usage_interval_secs
+            );
+            assert_eq!(
+                dto.capabilities.interactive_question,
+                descriptor.capabilities.interactive_question
+            );
+            assert_eq!(
+                dto.capabilities.subagent_stop,
+                descriptor.capabilities.subagent_stop
+            );
+            assert_eq!(
+                dto.capabilities.history_hide,
+                descriptor.capabilities.history_hide
+            );
+            assert_eq!(dto.capabilities.hooks, descriptor.capabilities.hooks);
+            assert_eq!(
+                dto.capabilities.skill_switches,
+                descriptor.capabilities.skill_switches
+            );
+            assert_eq!(
+                dto.capabilities.visual_decision,
+                descriptor.models.visual_decision
+            );
+
             for model in ["opus", "sonnet", "claude-opus-4-6", "gpt-5.4", "never-seen"] {
                 let window = crate::account_failover::model_window_id_for(provider.id(), model);
                 let scope = window.and_then(|id| descriptor.limit_scope.model_scope(id));
                 assert_eq!(
                     window.is_some(),
                     scope.is_some_and(|scope| model.contains(scope)),
+                    "{} {model}",
+                    provider.id()
+                );
+                assert_eq!(
+                    af_desk_db::resolve_known_model_context_window(provider.id(), Some(model)),
+                    af_protocol::providers::model_traits(model).context_window,
                     "{} {model}",
                     provider.id()
                 );
@@ -2608,7 +2664,146 @@ mod tests {
                     provider.id()
                 );
             }
+
+            let sid = format!("declared-usage-{}", provider.id());
+            db.record_turn_usage(af_desk_db::RecordTurnUsageInput {
+                session_id: sid.clone(),
+                turn_id: "turn-1".to_string(),
+                thread_id: "thread-1".to_string(),
+                project_id: None,
+                provider: provider.id().to_string(),
+                account_id: None,
+                model: "test-model".to_string(),
+                role: "worker".to_string(),
+                source: "session".to_string(),
+                automation_id: None,
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_write_tokens: 30,
+                reasoning_tokens: 15,
+                reported_cost_usd: None,
+                ts: Some("2026-12-22T00:00:00Z".to_string()),
+                turn_kind: None,
+                api_request_count: None,
+                last_context_tokens: None,
+                cache_write_5m_tokens: None,
+                cache_write_1h_tokens: None,
+                idle_gap_ms: None,
+                prefix_sha256: None,
+                peak_context_tokens: None,
+                started_at: None,
+                usage_observed: true,
+                initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
+            })
+            .expect("record turn usage");
+            let summary = db.usage_session(&sid).expect("usage summary");
+            let expected_input = if descriptor
+                .capabilities
+                .usage_tokens
+                .input_includes_cache_writes
+            {
+                70
+            } else {
+                100
+            };
+            let expected_total = expected_input
+                + 20
+                + 30
+                + if descriptor
+                    .capabilities
+                    .usage_tokens
+                    .reasoning_outside_output
+                {
+                    15
+                } else {
+                    0
+                };
+            assert_eq!(
+                summary.totals.input_tokens,
+                expected_input,
+                "{}",
+                provider.id()
+            );
+            assert_eq!(
+                summary.totals.total_tokens,
+                expected_total,
+                "{}",
+                provider.id()
+            );
+
+            let expected_min_interval = match provider {
+                SupportedProvider::Agy => crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS,
+                SupportedProvider::Claude | SupportedProvider::Codex => {
+                    crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
+                }
+                #[cfg(feature = "synthetic-provider")]
+                SupportedProvider::Synthetic => {
+                    crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
+                }
+            };
+            assert_eq!(
+                descriptor.min_usage_interval_secs,
+                expected_min_interval,
+                "{}",
+                provider.id()
+            );
+
+            let (
+                expected_usage_mode,
+                expected_question,
+                expected_subagent_stop,
+                expected_history_hide,
+                expected_hooks,
+                expected_skill_switches,
+            ) = match provider {
+                SupportedProvider::Claude => {
+                    (UsageMode::PerTurnDelta, true, true, false, true, true)
+                }
+                SupportedProvider::Codex => {
+                    (UsageMode::CumulativeThread, false, false, true, false, true)
+                }
+                SupportedProvider::Agy => (
+                    UsageMode::DeduplicatedAcpSession,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+                #[cfg(feature = "synthetic-provider")]
+                SupportedProvider::Synthetic => {
+                    (UsageMode::PerTurnDelta, false, false, false, false, false)
+                }
+            };
+            assert_eq!(descriptor.capabilities.usage_mode, expected_usage_mode);
+            assert_eq!(
+                descriptor.capabilities.interactive_question,
+                expected_question
+            );
+            assert_eq!(
+                descriptor.capabilities.subagent_stop,
+                expected_subagent_stop
+            );
+            assert_eq!(descriptor.capabilities.history_hide, expected_history_hide);
+            assert_eq!(descriptor.capabilities.hooks, expected_hooks);
+            assert_eq!(
+                descriptor.capabilities.skill_switches,
+                expected_skill_switches
+            );
         }
+    }
+
+    #[cfg(not(feature = "synthetic-provider"))]
+    #[test]
+    fn default_server_build_excludes_synthetic_provider() {
+        assert!(SupportedProvider::from_id("synthetic").is_err());
+        assert!(SupportedProvider::from_id("synthetic-cli").is_err());
+        assert!(
+            all_provider_dtos(None, &[])
+                .iter()
+                .all(|dto| dto.id != "synthetic")
+        );
     }
 
     #[test]

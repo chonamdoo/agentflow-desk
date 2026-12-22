@@ -542,3 +542,36 @@ fn registered_managed_clis_accept_the_auto_update_opt_in_and_other_ids_are_refus
     assert_eq!(accepted, managed);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn owner_enable_without_allowlist_records_seed_so_removed_providers_stay_out_on_reboot() {
+    let dir = temp_dir("owner-enable-seed-record");
+    let db = open_db(&dir);
+    write_settings(&dir, &json!({"providers":{"disabled":["codex"]}}));
+    db.patch_settings_json_for_actor(
+        &dir,
+        &json!({"providers":{"disabled":[]}}),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .expect("owner enables codex without prior allowlist");
+    let recorded = seed_record(&db);
+    for provider in af_desk_db::settings::TRANSIT_PROVIDER_IDS {
+        assert!(
+            recorded.iter().any(|id| id == provider),
+            "missing {provider} in seed record: {recorded:?}"
+        );
+    }
+    for provider in ProviderId::ALL.iter().map(|p| p.id()) {
+        assert!(allows(&dir, provider), "{provider} should be seeded");
+        remove_provider_from_allowlist(&db, &dir, provider);
+    }
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("reboot after removing providers");
+    for provider in ProviderId::ALL.iter().map(|p| p.id()) {
+        assert!(
+            !allows(&dir, provider),
+            "{provider} came back on reboot after owner enable seeded allowlist"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

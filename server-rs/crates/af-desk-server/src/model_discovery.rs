@@ -1058,25 +1058,34 @@ fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec
         let Some(entry) = model.as_object_mut() else {
             continue;
         };
-        let name = ["resolvedId", "id"]
-            .into_iter()
-            .find_map(|key| non_empty_str(entry.get(key)))
-            .unwrap_or_default()
-            .to_string();
-        let traits = af_protocol::providers::model_traits(&name);
+        let id_name = non_empty_str(entry.get("id")).map(ToString::to_string);
+        let resolved_name = non_empty_str(entry.get("resolvedId")).map(ToString::to_string);
+        let id_traits = id_name.as_deref().map(af_protocol::providers::model_traits);
+        let resolved_traits = resolved_name
+            .as_deref()
+            .map(af_protocol::providers::model_traits);
+        let context_window = id_traits
+            .and_then(|t| t.context_window)
+            .or_else(|| resolved_traits.and_then(|t| t.context_window));
+        let family = resolved_traits
+            .and_then(|t| t.family)
+            .or_else(|| id_traits.and_then(|t| t.family));
+        let visual_decision = resolved_name
+            .as_deref()
+            .is_some_and(|name| provider.supports_visual_decision(name))
+            || id_name
+                .as_deref()
+                .is_some_and(|name| provider.supports_visual_decision(name));
         if entry.get("contextWindow").is_none_or(Value::is_null) {
             entry.remove("contextWindow");
-            if let Some(tokens) = traits.context_window {
+            if let Some(tokens) = context_window {
                 entry.insert("contextWindow".to_string(), json!(tokens));
             }
         }
-        if let Some(family) = traits.family {
+        if let Some(family) = family {
             entry.insert("family".to_string(), json!(family));
         }
-        entry.insert(
-            "visualDecision".to_string(),
-            json!(provider.supports_visual_decision(&name)),
-        );
+        entry.insert("visualDecision".to_string(), json!(visual_decision));
     }
     models
 }
@@ -2112,6 +2121,43 @@ mod tests {
                 VisualDecisionSupport::Unsupported => vec![false, false, false],
             };
             assert_eq!(visual, expected, "{}", provider.id());
+        }
+    }
+
+    #[test]
+    fn context_window_matches_execution_when_id_and_resolved_id_disagree_on_1m() {
+        use crate::providers::SupportedProvider;
+
+        let models = super::with_model_traits(
+            SupportedProvider::Claude,
+            vec![
+                json!({ "id": "claude-opus-4-6[1m]", "resolvedId": "claude-opus-4-6" }),
+                json!({ "id": "opus[1m]", "resolvedId": "claude-opus-4-6" }),
+                json!({ "id": "default[1m]", "resolvedId": "claude-opus-4-6" }),
+                json!({ "id": "default", "resolvedId": "claude-opus-4-6[1m]" }),
+                json!({ "id": "claude-opus-4-6", "resolvedId": "claude-opus-4-6" }),
+            ],
+        );
+
+        for (index, exec_model, expected_tokens) in [
+            (0, "claude-opus-4-6[1m]", 1_000_000_i64),
+            (1, "opus[1m]", 1_000_000_i64),
+            (2, "default[1m]", 1_000_000_i64),
+            (3, "claude-opus-4-6[1m]", 1_000_000_i64),
+            (4, "claude-opus-4-6", 200_000_i64),
+        ] {
+            let ui_window = models[index]["contextWindow"]
+                .as_i64()
+                .expect("ui contextWindow");
+            let db_window =
+                af_desk_db::resolve_known_model_context_window("claude", Some(exec_model))
+                    .expect("db contextWindow");
+            let runtime_window =
+                crate::bot_chat_runner::model_context_window_for_id(Some(exec_model));
+            assert_eq!(ui_window, expected_tokens, "index {index}");
+            assert_eq!(ui_window, db_window, "index {index}");
+            assert_eq!(ui_window, runtime_window, "index {index}");
+            assert_eq!(models[index]["family"], "claude", "index {index}");
         }
     }
 

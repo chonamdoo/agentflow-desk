@@ -1,3 +1,6 @@
+#[cfg(all(feature = "synthetic-provider", not(debug_assertions)))]
+compile_error!("synthetic-provider is test-only and must never be enabled in release builds");
+
 /// How a turn's usage report relates to the turns before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageMode {
@@ -480,5 +483,16 @@ mod tests {
                 visual_decision: false,
             }
         );
+    }
+
+    #[cfg(not(feature = "synthetic-provider"))]
+    #[test]
+    fn synthetic_provider_is_off_in_default_builds() {
+        assert!(ProviderId::resolve("synthetic").is_none());
+        assert!(ProviderId::resolve("synthetic-cli").is_none());
+        assert!(!KNOWN_PROVIDER_IDS.contains(&"synthetic"));
+        assert!(!TRANSIT_PROVIDER_IDS.contains(&"synthetic"));
+        assert!(!CLI_AUTO_UPDATE_PROVIDERS.contains(&"synthetic"));
+        assert!(!ACCOUNT_FAILOVER_PROVIDERS.contains(&"synthetic"));
     }
 }

@@ -51,12 +51,16 @@ pub struct RegisteredName {
 pub fn registered_names(registry_source: &str) -> Vec<RegisteredName> {
     let lexed = lex_source(Language::Rust, registry_source);
     let mut names: Vec<RegisteredName> = Vec::new();
+    let mut in_id = false;
+    let mut in_aliases = false;
     for view in &lexed.line_views {
         if lexed.is_line_in_test(view.line_no) {
             continue;
         }
         let code = view.code_no_strings.trim();
         if let Some((variant, _)) = code.split_once("=> ProviderRegistration {") {
+            in_id = false;
+            in_aliases = false;
             names.push(RegisteredName {
                 variant: variant.trim().to_string(),
                 id: String::new(),
@@ -72,10 +76,33 @@ pub fn registered_names(registry_source: &str) -> Vec<RegisteredName> {
             .iter()
             .filter(|literal| literal.start_line == view.line_no)
             .map(|literal| literal.value.clone());
+        if in_id {
+            if let Some(id) = literals.next() {
+                current.id = id;
+                in_id = false;
+            } else if code.contains(',') {
+                in_id = false;
+            }
+            continue;
+        }
+        if in_aliases {
+            current.aliases.extend(literals);
+            if code.contains(']') {
+                in_aliases = false;
+            }
+            continue;
+        }
         if code.starts_with("id:") && current.id.is_empty() {
-            current.id = literals.next().unwrap_or_default();
+            if let Some(id) = literals.next() {
+                current.id = id;
+            } else {
+                in_id = true;
+            }
         } else if code.starts_with("aliases:") && current.aliases.is_empty() {
             current.aliases = literals.collect();
+            if !code.contains(']') {
+                in_aliases = true;
+            }
         }
     }
     names.retain(|name| !name.id.is_empty());
@@ -190,6 +217,18 @@ pub struct ProviderNameUse {
     pub first_line: usize,
 }
 
+fn may_contain_provider_name(source: &str, names: &[RegisteredName]) -> bool {
+    let lower = source.to_ascii_lowercase();
+    names.iter().any(|name| {
+        lower.contains(&name.id.to_ascii_lowercase())
+            || lower.contains(&name.variant.to_ascii_lowercase())
+            || name
+                .aliases
+                .iter()
+                .any(|alias| lower.contains(&alias.to_ascii_lowercase()))
+    })
+}
+
 pub fn collect_provider_name_uses(
     repo_root: &Path,
     tracked: &[String],
@@ -206,8 +245,7 @@ pub fn collect_provider_name_uses(
         let Ok(source) = fs::read_to_string(repo_root.join(path)) else {
             continue;
         };
-        let lower = source.to_ascii_lowercase();
-        if !names.iter().any(|name| lower.contains(name.id.as_str())) {
+        if !may_contain_provider_name(&source, names) {
             continue;
         }
         let (count, first_line) = count_provider_names(language, &source, names);
@@ -422,6 +460,28 @@ mod tests {
         assert_eq!(ids, ["foo", "bar"]);
         assert_eq!(names[0].aliases, ["foo-code"]);
         assert_eq!(names[1].variant, "Bar");
+    }
+
+    #[test]
+    fn multiline_aliases_and_precheck_cover_aliases_and_variants() {
+        let multiline = "provider_registry! {\n    AgyVariant => ProviderRegistration {\n        id:\n            \"agy\",\n        aliases: &[\n            \"antigravity\",\n            \"agy-legacy\",\n        ],\n    },\n}\n";
+        let names = registered_names(multiline);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].variant, "AgyVariant");
+        assert_eq!(names[0].id, "agy");
+        assert_eq!(names[0].aliases, ["antigravity", "agy-legacy"]);
+        assert!(super::may_contain_provider_name(
+            "const s = \"antigravity\";",
+            &names
+        ));
+        assert!(super::may_contain_provider_name(
+            "fn f(p: P) -> bool { p == P::AgyVariant }",
+            &names
+        ));
+        assert!(!super::may_contain_provider_name(
+            "fn f() -> bool { true }",
+            &names
+        ));
     }
 
     #[test]

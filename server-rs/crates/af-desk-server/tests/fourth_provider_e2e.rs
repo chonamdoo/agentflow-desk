@@ -229,3 +229,106 @@ fn a_fourth_provider_never_receives_the_permission_flags_of_the_cli_whose_output
         assert!(preset.exec_args(NEW).is_empty(), "{preset:?}");
     }
 }
+
+#[tokio::test]
+async fn owner_enable_without_allowlist_records_seed_so_removed_fourth_provider_stays_refused_after_restart()
+ {
+    let install = Install::existing_before_the_provider_was_registered("owner-enable-seed");
+    let repo = install.root.join("repo");
+    fs::write(
+        install.root.join("data/settings.json"),
+        json!({"providers": {"disabled": ["codex"]}}).to_string(),
+    )
+    .expect("write settings without allowlist");
+    let db = af_desk_db::DeskDb::open(
+        &install.root.join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    db.patch_settings_json_for_actor(
+        &install.root.join("data"),
+        &json!({"providers": {"disabled": []}}),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .expect("owner enables codex without allowlist");
+    assert!(install.allowlist_ids().contains(&NEW.id().to_string()));
+    let kept: Vec<Value> = af_desk_db::settings::read_provider_allowlist(
+        &af_desk_db::read_settings_json(&install.root.join("data")),
+    )
+    .expect("allowlist")
+    .into_iter()
+    .filter(|entry| entry.provider != NEW.id())
+    .map(|entry| {
+        json!({
+            "provider": entry.provider,
+            "model": entry.model,
+            "account": entry.account,
+        })
+    })
+    .collect();
+    db.patch_settings_json_for_actor(
+        &install.root.join("data"),
+        &json!({"providers": {"allowlist": kept}}),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .expect("owner removes fourth provider");
+    drop(db);
+
+    let srv = install.boot().await;
+    assert!(!install.allowlist_ids().contains(&NEW.id().to_string()));
+    assert_eq!(
+        first_answer(srv.port(), &repo).await,
+        Err((StatusCode::CONFLICT, json!("model_not_allowed")))
+    );
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
+
+#[test]
+fn fourth_provider_is_accepted_by_db_binding_and_subscription_checks() {
+    let db = af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+        .expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-fourth",
+        "slug": "bot-fourth",
+        "displayName": "Fourth Bot"
+    }))
+    .expect("create bot");
+    db.with_conn(|conn| {
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+        conn.execute(
+            "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) \
+             VALUES ('bind-fourth', ?1, 'synthetic-1', 'none')",
+            [NEW.id()],
+        )?;
+        conn.execute(
+            "UPDATE bots SET binding_id = 'bind-fourth' WHERE bot_id = 'bot-fourth'",
+            [],
+        )?;
+        conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
+        Ok(())
+    })
+    .expect("attach fourth provider binding");
+    let prepared = db
+        .prepare_bot_turn_context("bot-fourth", &json!({ "turnKey": "turn-fourth" }))
+        .expect("fourth provider binding must be supported from registry");
+    assert_eq!(prepared["binding"]["harness"], NEW.id());
+
+    let upsert_err = db
+        .upsert_provider_binding(
+            "bind-fourth-upsert",
+            &json!({ "harness": NEW.id(), "model": "synthetic-1", "authMode": "none" }),
+        )
+        .expect_err("sqlite CHECK constraint still guards table schema");
+    assert!(
+        !matches!(
+            upsert_err,
+            af_desk_db::DbError::InvalidInput {
+                code: "unsupported_harness",
+                ..
+            }
+        ),
+        "registry-backed harness check must not reject {}: {upsert_err:?}",
+        NEW.id()
+    );
+}

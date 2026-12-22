@@ -154,3 +154,34 @@ fn a_provider_added_to_the_registry_is_covered_without_changing_the_rule() {
         [WEB]
     );
 }
+
+#[test]
+fn new_file_with_only_alias_or_variant_is_caught_even_when_aliases_span_lines() {
+    let repo = TempRepo::new("alias-only");
+    let alias_file = "server-rs/crates/af-desk-server/src/alias_only.rs";
+    let variant_file = "server-rs/crates/af-desk-server/src/variant_only.rs";
+    assert_eq!(
+        repo.staged(&[(
+            PROVIDER_REGISTRY_SOURCE,
+            "provider_registry! {\n    Foo => ProviderRegistration {\n        id: \"foo\",\n        aliases: &[\"foo-code\"],\n    },\n    AgyVariant => ProviderRegistration {\n        id: \"agy\",\n        aliases: &[\n            \"antigravity\",\n        ],\n    },\n}\n",
+        )]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        repo.staged(&[(
+            alias_file,
+            "pub fn f(id: &str) -> bool {\n    id == \"antigravity\"\n}\n",
+        )]),
+        [alias_file]
+    );
+    assert_eq!(
+        repo.staged(&[
+            (alias_file, NO_BRANCH),
+            (
+                variant_file,
+                "pub fn g(p: P) -> bool {\n    p == P::AgyVariant\n}\n",
+            ),
+        ]),
+        [variant_file]
+    );
+}

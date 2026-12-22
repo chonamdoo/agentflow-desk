@@ -6098,19 +6098,7 @@ impl DeskDb {
                 message: format!("Harness '{harness}' bindings cannot be stored yet"),
             });
         }
-        if !matches!(
-            harness.as_str(),
-            "claude-code"
-                | "codex"
-                | "agy"
-                | "gemini"
-                | "grok"
-                | "ollama"
-                | "lmstudio"
-                | "acp"
-                | "openai-compat"
-                | "http-media"
-        ) {
+        if !crate::bot_turn_context::is_supported_binding_harness(&harness) {
             return Err(DbError::InvalidInput {
                 code: "unsupported_harness",
                 message: format!("Harness '{harness}' is not supported"),
