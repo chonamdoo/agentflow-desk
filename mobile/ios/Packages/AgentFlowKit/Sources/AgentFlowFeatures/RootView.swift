@@ -978,7 +978,10 @@ public struct RootView: View {
             IncidentsView(store: stores.incidents).onAppear { stores.incidents.send(.load) }
         case .halt:
             GlobalHaltView(state: stores.halt.state) { stores.halt.send($0) }
-                .onAppear { stores.halt.send(.refresh) }
+                .onAppear {
+                    stores.halt.send(.cancelRelease)
+                    stores.halt.send(.refresh)
+                }
         case .capabilities:
             CapabilitiesView()
         case .resultCodes:

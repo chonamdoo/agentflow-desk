@@ -42,10 +42,10 @@ public struct GlobalHaltView: View {
                 }
 
                 if let error = state.errorMessage {
-                    RefusalNoticeBanner(
-                        title: state.statusKnown ? "처리하지 못했습니다" : "정지 상태를 확인하지 못했습니다",
-                        detail: error
-                    )
+                    RefusalNoticeBanner(title: "처리하지 못했습니다", detail: error)
+                }
+                if let error = state.statusError {
+                    RefusalNoticeBanner(title: "정지 상태를 확인하지 못했습니다", detail: error)
                 }
 
                 InlineNotice(
@@ -88,7 +88,7 @@ public struct GlobalHaltView: View {
         .toolbarBackground(palette.bg, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         #endif
-        .confirmationDialog("전체 정지를 해제할까요?", isPresented: $confirmingIntent, titleVisibility: .visible) {
+        .alert("전체 정지를 해제할까요?", isPresented: $confirmingIntent) {
             Button("멈춤 해제 진행") {
                 onIntent(.beginReleaseStep1)
                 onIntent(.advanceReleaseStep2)
@@ -104,7 +104,7 @@ public struct GlobalHaltView: View {
             Text("전체 정지 상태를 아직 모릅니다")
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
-            Text(state.errorMessage == nil ? "호스트에 상태를 묻는 중입니다." : "호스트가 응답하기 전에는 멈춤 여부를 알 수 없습니다. 연결을 확인하고 다시 시도해 주세요.")
+            Text(state.statusError == nil ? "호스트에 상태를 묻는 중입니다." : "호스트가 응답하기 전에는 멈춤 여부를 알 수 없습니다. 연결을 확인하고 다시 시도해 주세요.")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg2)
             Button { onIntent(.refresh) } label: {

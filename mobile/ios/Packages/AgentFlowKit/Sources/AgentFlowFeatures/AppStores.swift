@@ -1826,13 +1826,13 @@ public final class AppStores {
                 switch effect {
                 case .fetchEstop:
                     do {
-                        dispatch(.updated(try await estopRepo.fetchEstopState()))
+                        dispatch(.statusLoaded(try await estopRepo.fetchEstopState()))
                         if scope.isCurrent { onStatusChange() }
                     } catch DomainError.noActiveProfile {
                         return
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.failed("정지 상태를 확인하지 못했습니다: \(Self.errorMessage(error))"))
+                        dispatch(.statusFailed(Self.errorMessage(error)))
                     }
                 case .engageEstop(let reason):
                     do {

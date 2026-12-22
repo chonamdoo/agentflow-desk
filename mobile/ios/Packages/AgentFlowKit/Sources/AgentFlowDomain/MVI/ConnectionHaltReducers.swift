@@ -687,6 +687,7 @@ public struct GlobalHaltState: Sendable, Equatable {
     public var releaseStep: ReleaseStep
     public var isSubmitting: Bool
     public var errorMessage: String?
+    public var statusError: String?
     /// False until the server has answered once; `estop` is a placeholder before that.
     public var statusKnown: Bool
 
@@ -695,6 +696,7 @@ public struct GlobalHaltState: Sendable, Equatable {
         releaseStep: ReleaseStep = .idle,
         isSubmitting: Bool = false,
         errorMessage: String? = nil,
+        statusError: String? = nil,
         statusKnown: Bool = false
     ) {
         self.statusKnown = statusKnown
@@ -702,6 +704,7 @@ public struct GlobalHaltState: Sendable, Equatable {
         self.releaseStep = releaseStep
         self.isSubmitting = isSubmitting
         self.errorMessage = errorMessage
+        self.statusError = statusError
     }
 }
 
@@ -713,6 +716,8 @@ public enum GlobalHaltIntent: Sendable, Equatable {
     case confirmRelease
     case cancelRelease
     case resetForConnectionChange
+    case statusLoaded(EstopState)
+    case statusFailed(String)
     case updated(EstopState)
     case failed(String)
 }
@@ -770,12 +775,29 @@ public struct GlobalHaltReducer: MviReducer {
         case .resetForConnectionChange:
             return ReduceResult(state: GlobalHaltState())
 
+        case .statusLoaded(let estop):
+            guard !next.isSubmitting else { return ReduceResult(state: next) }
+            if estop.active != next.estop.active || estop.estopEpoch != next.estop.estopEpoch {
+                next.releaseStep = .idle
+                next.errorMessage = nil
+            }
+            next.estop = estop
+            next.statusKnown = true
+            next.statusError = nil
+            return ReduceResult(state: next)
+
+        case .statusFailed(let message):
+            guard !next.isSubmitting else { return ReduceResult(state: next) }
+            next.statusError = message
+            return ReduceResult(state: next)
+
         case .updated(let estop):
             next.estop = estop
             next.statusKnown = true
             next.isSubmitting = false
             next.releaseStep = .idle
             next.errorMessage = nil
+            next.statusError = nil
             return ReduceResult(state: next)
 
         case .failed(let message):
