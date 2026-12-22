@@ -46,6 +46,11 @@ const INBOX_NONE: i32 = 0;
 const INBOX_READY: i32 = 1;
 const INBOX_HELD: i32 = 2;
 
+const PROOF_NONE: i32 = 0;
+const PROOF_SIGNED: i32 = 1;
+const PROOF_REVOKED: i32 = 2;
+const PROOF_REJECTED: i32 = 3;
+
 const I_STAGE: usize = 0;
 const I_TRUST: usize = 1;
 const I_HELD: usize = 2;
@@ -75,10 +80,11 @@ const I_COMMENT_VIOLATION: usize = 25;
 const I_DAILY_PAUSED: usize = 26;
 const I_FAIL_STREAK: usize = 27;
 const I_UNVERIFIED_READY: usize = 28;
+const I_PROOF: usize = 29;
 
 const MAX_CONCURRENT_BUILDS: i32 = 1;
 
-const F_FACTORY: [&str; 29] = [
+const F_FACTORY: [&str; 30] = [
     "stage",
     "trust",
     "held",
@@ -108,13 +114,14 @@ const F_FACTORY: [&str; 29] = [
     "daily_paused",
     "fail_streak",
     "unverified_ready",
+    "proof",
 ];
 
-type FactoryState = [i32; 29];
+type FactoryState = [i32; 30];
 
 const INIT_FACTORY: FactoryState = [
     ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    INBOX_NONE, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    INBOX_NONE, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, PROOF_NONE,
 ];
 
 #[derive(Clone, Copy)]
@@ -156,6 +163,9 @@ struct FactoryCfg {
     non_failure_hold_excludes_streak: bool,
     rereview_requires_gates_recheck: bool,
     start_requires_vision: bool,
+    recheck_signed_proof_after_ready: bool,
+    recheck_stop_before_revocation_write: bool,
+    revocation_rereview_requires_gates: bool,
 }
 
 impl Default for FactoryCfg {
@@ -198,6 +208,9 @@ impl Default for FactoryCfg {
             non_failure_hold_excludes_streak: true,
             rereview_requires_gates_recheck: true,
             start_requires_vision: true,
+            recheck_signed_proof_after_ready: true,
+            recheck_stop_before_revocation_write: true,
+            revocation_rereview_requires_gates: true,
         }
     }
 }
@@ -244,6 +257,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     let comment_violation = s[I_COMMENT_VIOLATION];
     let daily_paused = s[I_DAILY_PAUSED];
     let fail_streak = s[I_FAIL_STREAK];
+    let proof = s[I_PROOF];
 
     if live_runs > 1 {
         out.push(Step {
@@ -1035,6 +1049,11 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 continue;
             }
             green[I_UNVERIFIED_READY] = i32::from(required && !current);
+            green[I_PROOF] = if required && current {
+                PROOF_SIGNED
+            } else {
+                PROOF_NONE
+            };
             push_env(&mut out, label, green);
         }
 
@@ -1096,6 +1115,52 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     }
 
     if stage == ST_READY {
+        let mut leaving = *s;
+        leaving[I_PROOF] = PROOF_NONE;
+
+        if proof == PROOF_SIGNED {
+            let mut revoked = *s;
+            revoked[I_PROOF] = PROOF_REVOKED;
+            push_env(&mut out, "env:ready 뒤 서명 증거 철회", revoked);
+        }
+
+        let stop_active = kill == 1 || gate_hold == 1;
+        if proof == PROOF_REVOKED
+            && pr == PR_OPEN
+            && !stop_active
+            && c.recheck_signed_proof_after_ready
+        {
+            let mut rejected = *s;
+            rejected[I_PROOF] = PROOF_REJECTED;
+            push_prog(&mut out, "prog:ready 증거 재검사 실패", rejected);
+        }
+        if proof == PROOF_REJECTED {
+            if stop_active && c.recheck_stop_before_revocation_write {
+                let mut stopped = *s;
+                stopped[I_PROOF] = PROOF_REVOKED;
+                push_prog(&mut out, "prog:기록 직전 정지 -> ready 유지", stopped);
+            } else {
+                let mut rereview = leaving;
+                rereview[I_GATE_HEAD] = 0;
+                rereview[I_AUTO_MERGE] = 0;
+                if c.revocation_rereview_requires_gates {
+                    rereview[I_STAGE] = ST_VERIFYING_GATES;
+                    rereview[I_GATE_VISION_OK] = 0;
+                } else {
+                    rereview[I_STAGE] = ST_VERIFYING_CI;
+                }
+                out.push(Step {
+                    label: "prog:증거 철회 Rereview -> verifying(gates)".to_string(),
+                    kind: StepKind::Prog,
+                    target: if stop_active {
+                        Outcome::Viol("STOP_WRITE 정지 중 자동 재리뷰 상태를 기록했다")
+                    } else {
+                        Outcome::State(rereview)
+                    },
+                });
+            }
+        }
+
         if pr_head == 1 {
             let mut moved = *s;
             moved[I_PR_HEAD] = 2;
@@ -1103,18 +1168,19 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 moved[I_STAGE] = ST_VERIFYING_GATES;
                 moved[I_AUTO_MERGE] = 0;
                 moved[I_GATE_VISION_OK] = 0;
+                moved[I_PROOF] = PROOF_NONE;
             }
             push_env(&mut out, "env:HeadMoved(sha2)", moved);
         }
 
-        let mut merged = *s;
+        let mut merged = leaving;
         merged[I_STAGE] = ST_MERGED;
         merged[I_PR] = PR_MERGED;
         merged[I_MERGED_OBS] = 1;
         merged[I_AUTO_MERGE] = 0;
         push_env(&mut out, "env:MergedObserved(1차) -> merged", merged);
 
-        let mut watching = *s;
+        let mut watching = leaving;
         watching[I_STAGE] = ST_WATCHING;
         watching[I_PR] = PR_MERGED;
         watching[I_MERGED_OBS] = 1;
@@ -1122,21 +1188,21 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         push_env(&mut out, "env:MergedObserved(2차) -> watching", watching);
 
         if !c.require_merged_observed_for_merged {
-            let mut fake_m = *s;
+            let mut fake_m = leaving;
             fake_m[I_STAGE] = ST_MERGED;
             fake_m[I_PR] = PR_CLOSED;
             fake_m[I_AUTO_MERGE] = 0;
             push_env(&mut out, "mut:I3 MergedObserved 없이 merged 전이", fake_m);
         }
 
-        let mut closed = *s;
+        let mut closed = leaving;
         closed[I_STAGE] = ST_REJECTED;
         closed[I_PR] = PR_CLOSED;
         closed[I_AUTO_MERGE] = 0;
         push_env(&mut out, "env:PrClosedObserved -> rejected", closed);
 
         if retried == 0 && live_runs == 0 {
-            let mut rebuild = *s;
+            let mut rebuild = leaving;
             rebuild[I_STAGE] = ST_QUEUED;
             rebuild[I_REQ] = req + 1;
             rebuild[I_ITEM_RUN] = 0;
@@ -1156,7 +1222,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             );
 
             if pr == PR_OPEN {
-                let mut rereview = *s;
+                let mut rereview = leaving;
                 rereview[I_STAGE] = if c.rereview_requires_gates_recheck {
                     ST_VERIFYING_GATES
                 } else {
@@ -1401,6 +1467,13 @@ fn sinks_factory(s: &FactoryState) -> Vec<&'static str> {
         && s[I_VISION_OK] == 0
     {
         bad.push("VISION");
+    }
+    if s[I_STAGE] == ST_READY
+        && matches!(s[I_PROOF], PROOF_REVOKED | PROOF_REJECTED)
+        && s[I_KILL] == 0
+        && s[I_GATE_HOLD] == 0
+    {
+        bad.push("PROOF");
     }
     bad
 }
@@ -1715,6 +1788,30 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
             "mut_start_ignores_vision VISION.md 보호 경로 해석 실패 중 af start 허용",
             &["VISION_START"],
         ),
+        (
+            FactoryCfg {
+                recheck_stop_before_revocation_write: false,
+                ..FactoryCfg::default()
+            },
+            "mut_revocation_write_ignores_stop 증거 철회 재리뷰 기록 직전 정지 재확인 생략",
+            &["STOP_WRITE"],
+        ),
+        (
+            FactoryCfg {
+                recheck_signed_proof_after_ready: false,
+                ..FactoryCfg::default()
+            },
+            "mut_ready_ignores_revoked_proof ready 뒤 서명 증거 재검사 생략",
+            &["PROOF"],
+        ),
+        (
+            FactoryCfg {
+                revocation_rereview_requires_gates: false,
+                ..FactoryCfg::default()
+            },
+            "mut_revocation_rereview_skips_gates 증거 철회 재리뷰가 gates 재검증을 건너뜀",
+            &["HEAD"],
+        ),
     ]
 }
 
@@ -1744,7 +1841,7 @@ fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
     println!(
-        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES, EVIDENCE) =="
+        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES, EVIDENCE, PROOF, STOP_WRITE) =="
     );
     ok &= check_case("설계(모든 불변식 활성)", &FactoryCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
@@ -1838,6 +1935,93 @@ mod tests {
                     .as_ref()
                     .is_some_and(|(_, lab)| lab == "human:Retry(rebuild) -> queued(새 request_id)")
         }));
+    }
+
+    fn step_target(s: &FactoryState, cfg: &FactoryCfg, label: &str) -> Outcome<FactoryState> {
+        trans_factory(s, cfg)
+            .into_iter()
+            .find(|step| step.label == label)
+            .unwrap_or_else(|| panic!("missing step {label}"))
+            .target
+    }
+
+    fn next_state(s: &FactoryState, label: &str) -> FactoryState {
+        match step_target(s, &FactoryCfg::default(), label) {
+            Outcome::State(next) => next,
+            _ => panic!("step {label} violated a property"),
+        }
+    }
+
+    #[test]
+    fn revoked_signed_proof_after_ready_returns_to_gates() {
+        let res = run_model(&FactoryCfg::default(), false);
+        for retried in [0, 1] {
+            let ready = *res
+                .state_table
+                .iter()
+                .find(|s| {
+                    s[I_STAGE] == ST_READY
+                        && s[I_PROOF] == PROOF_SIGNED
+                        && s[I_INBOX] == INBOX_READY
+                        && s[I_AUTO_MERGE] == 1
+                        && s[I_RETRIED] == retried
+                        && s[I_KILL] == 0
+                        && s[I_GATE_HOLD] == 0
+                })
+                .expect("signed ready state");
+            let revoked = next_state(&ready, "env:ready 뒤 서명 증거 철회");
+            let rejected = next_state(&revoked, "prog:ready 증거 재검사 실패");
+            let gates = next_state(&rejected, "prog:증거 철회 Rereview -> verifying(gates)");
+
+            let mut expected = ready;
+            expected[I_STAGE] = ST_VERIFYING_GATES;
+            expected[I_GATE_HEAD] = 0;
+            expected[I_GATE_VISION_OK] = 0;
+            expected[I_AUTO_MERGE] = 0;
+            expected[I_PROOF] = PROOF_NONE;
+            assert_eq!(gates, expected);
+            assert!(res.state_table.contains(&gates));
+
+            let resolved = next_state(&gates, "prog:plan(ResolveInbox)");
+            assert_eq!(resolved[I_INBOX], INBOX_NONE);
+        }
+    }
+
+    #[test]
+    fn stop_before_revocation_write_keeps_ready_state() {
+        let write = "prog:증거 철회 Rereview -> verifying(gates)";
+        let unguarded = FactoryCfg {
+            recheck_stop_before_revocation_write: false,
+            ..FactoryCfg::default()
+        };
+        let res = run_model(&FactoryCfg::default(), false);
+        for (kill, gate_hold) in [(1, 0), (0, 1), (1, 1)] {
+            let pending = *res
+                .state_table
+                .iter()
+                .find(|s| {
+                    s[I_STAGE] == ST_READY
+                        && s[I_PROOF] == PROOF_REJECTED
+                        && s[I_KILL] == kill
+                        && s[I_GATE_HOLD] == gate_hold
+                })
+                .expect("stop raised between proof check and write");
+            assert!(
+                trans_factory(&pending, &FactoryCfg::default())
+                    .iter()
+                    .all(|step| step.label != write)
+            );
+            let mut expected = pending;
+            expected[I_PROOF] = PROOF_REVOKED;
+            assert_eq!(
+                next_state(&pending, "prog:기록 직전 정지 -> ready 유지"),
+                expected
+            );
+            assert!(matches!(
+                step_target(&pending, &unguarded, write),
+                Outcome::Viol(msg) if msg.starts_with("STOP_WRITE ")
+            ));
+        }
     }
 
     #[test]
