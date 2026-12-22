@@ -1097,6 +1097,16 @@ export interface BotUpload {
 
 export type BotModelSelection = Pick<BrowserDecisionModel, "provider" | "accountId" | "model">;
 
+export const BOT_MESSAGE_SEND_TIMEOUT_MS = 30_000;
+export const BOT_MESSAGE_TIMEOUT_ERROR = "Send bot message timed out";
+
+class BotMessageTimeoutError extends Error {
+  constructor() {
+    super(BOT_MESSAGE_TIMEOUT_ERROR);
+    this.name = "TimeoutError";
+  }
+}
+
 export async function postBotMessage(
   botId: string,
   payload: {
@@ -1107,6 +1117,7 @@ export async function postBotMessage(
     readonly projectId?: string;
     readonly materialRef?: MaterialRef;
     readonly modelSelection?: BotModelSelection | null;
+    readonly timeoutMs?: number;
   },
 ): Promise<
   | BotSendMessageResult
@@ -1118,10 +1129,19 @@ export async function postBotMessage(
       fallbackToRuns?: boolean;
     }
 > {
+  const timeoutMs = payload.timeoutMs ?? BOT_MESSAGE_SEND_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new BotMessageTimeoutError());
+    }, timeoutMs);
+  });
   try {
-    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
+    const fetchPromise = fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
       method: "POST",
-      ...(payload.attachments?.length ? { signal: AbortSignal.timeout(30_000) } : {}),
+      signal: controller.signal,
       credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -1143,6 +1163,8 @@ export async function postBotMessage(
           : {}),
       }),
     });
+    fetchPromise.catch(() => undefined);
+    const res = await Promise.race([fetchPromise, timeoutPromise]);
     if (res.status === 404 || res.status === 405) {
       const parsedErr = await readApiErrorDetails(res, "Bot chat route unavailable");
       return {
@@ -1192,8 +1214,15 @@ export async function postBotMessage(
       statusCode: body.statusCode,
       reasonCode: body.reasonCode,
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof BotMessageTimeoutError) {
+      return { ok: false, error: BOT_MESSAGE_TIMEOUT_ERROR, code: "send_timeout" };
+    }
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 }
 

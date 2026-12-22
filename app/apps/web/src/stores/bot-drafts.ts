@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { serverOrigin } from "@/lib/api";
+import { useBotConversationSendStore } from "./bot-conversation-send";
 import type { ComposerAttachment } from "./composer";
 import { useConnectionStore } from "./connection";
 
@@ -39,6 +40,10 @@ let composingSlot: ComposingSlot | null = null;
 let focusedHandle: BotDraftHandle | null = null;
 const activeEditGenByBot = new Map<string, number>();
 const rekeyedScopeMap = new Map<string, string>();
+
+function isBotSendLocked(botId: string): boolean {
+  return useBotConversationSendStore.getState().hasPendingSendForBot(botId);
+}
 
 function buildBotDraftScopeKey(host: string, account: string, botId: string): string {
   return JSON.stringify([host, account, `bot:${botId}`]);
@@ -150,7 +155,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   writeDraft: (handle, text, caret, attachments) => {
     const state = get();
     const key = resolveValidHandleKey(handle, state, true);
-    if (!key || !handle) return 0;
+    if (!key || !handle || isBotSendLocked(handle.botId)) return 0;
     if (composingSlot && composingSlot.handle === handle) {
       composingSlot = null;
     }
@@ -174,7 +179,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   },
   writeAttachments: (handle, attachments) => {
     const key = resolveValidHandleKey(handle, get());
-    if (!key) return;
+    if (!key || !handle || isBotSendLocked(handle.botId)) return;
     set(({ entries }) => {
       const prev = entries[key];
       return {
@@ -240,7 +245,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   clearDraftWithHandle: (handle) => {
     const state = get();
     const key = resolveValidHandleKey(handle, state, true);
-    if (!key || !handle) return 0;
+    if (!key || !handle || isBotSendLocked(handle.botId)) return 0;
     if (composingSlot && composingSlot.handle === handle) {
       composingSlot = null;
     }
@@ -262,7 +267,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   },
   beginComposition: (handle, text, caret) => {
     const key = resolveValidHandleKey(handle, get(), true);
-    if (!key || !handle) return false;
+    if (!key || !handle || isBotSendLocked(handle.botId)) return false;
     composingSlot = {
       handle,
       text,
@@ -272,7 +277,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   },
   updateComposition: (handle, text, caret) => {
     const key = resolveValidHandleKey(handle, get(), true);
-    if (!key || !handle) return false;
+    if (!key || !handle || isBotSendLocked(handle.botId)) return false;
     composingSlot = {
       handle,
       text,
@@ -283,7 +288,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   endComposition: (handle, text, caret) => {
     const state = get();
     const key = resolveValidHandleKey(handle, state, true);
-    if (!key || !handle) {
+    if (!key || !handle || isBotSendLocked(handle.botId)) {
       if (composingSlot && composingSlot.handle === handle) {
         composingSlot = null;
       }
@@ -317,7 +322,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     composingSlot = null;
     const state = get();
     const key = resolveValidHandleKey(handle, state, true);
-    if (!key) return false;
+    if (!key || isBotSendLocked(handle.botId)) return false;
     const prev = state.entries[key];
     const nextGeneration = (prev?.generation ?? 0) + 1;
     set((current) => ({
@@ -337,7 +342,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
   beginSubmit: (handle) => {
     const state = get();
     const key = resolveValidHandleKey(handle, state, true);
-    if (!key || !handle) return null;
+    if (!key || !handle || isBotSendLocked(handle.botId)) return null;
     if (composingSlot && composingSlot.handle === handle) {
       composingSlot = null;
     }
@@ -370,7 +375,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     if (!token) return false;
     const state = get();
     const key = resolveValidHandleKey(token.handle, state, false);
-    if (!key) return false;
+    if (!key || isBotSendLocked(token.handle.botId)) return false;
     const current = state.entries[key];
     if (!current || current.generation !== token.generation) return false;
     if (current.text.length > 0 || current.attachments.length > 0) return false;
@@ -393,6 +398,9 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     const state = get();
     const callerKey = resolveValidHandleKey(callerHandle, state, true);
     if (!callerKey || !callerHandle) return { applied: false, existingNonEmpty: false };
+    if (isBotSendLocked(targetBotId)) {
+      return { applied: false, existingNonEmpty: false };
+    }
     const [host, account] = JSON.parse(callerKey) as [string, string, string];
     const targetKey = buildBotDraftScopeKey(host, account, targetBotId);
     const prev = state.entries[targetKey];

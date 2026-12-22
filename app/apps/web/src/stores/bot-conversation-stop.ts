@@ -2,8 +2,15 @@ import { create } from "zustand";
 import { isSameBotTurnMessageId } from "@/components/bots/bot-chat-progress";
 import { compareBotChatMessages, isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
-import { serverOrigin } from "@/lib/api";
-import { sameDraftScope, useComposerDraftAuthEpoch } from "./composer-draft-storage";
+import {
+  buildBotConversationScopeKey,
+  createBotConversationScopeRekeyTracker,
+  entryMatchesBotConversationScope,
+  resolveBotConversationAccount,
+  resolveBotConversationHost,
+  resolveBotConversationScopeFromConnection,
+  subscribeBotConversationAuthAndScope,
+} from "./bot-conversation-scope";
 import { useConnectionStore } from "./connection";
 
 export type BotConversationStopState = "requested" | "accepted";
@@ -34,53 +41,12 @@ export interface BotConversationStopHandle {
 type StopEntryRecord = Readonly<Record<string, BotConversationStopEntry>>;
 
 let nextStopToken = 1;
-const rekeyedScopeMap = new Map<string, string>();
+const rekeyTracker = createBotConversationScopeRekeyTracker();
 
-export function resolveBotStopHost(hostInstanceId?: string | null, origin = serverOrigin): string {
-  return `${origin}|${hostInstanceId ?? "local"}`;
-}
-
-function resolveCurrentAccount(accountScope: string | null): string {
-  return accountScope ?? "default";
-}
-
-function buildBotStopScopeKey(
-  host: string,
-  account: string,
-  botId: string,
-  conversationId: string,
-): string {
-  return JSON.stringify([host, account, botId, conversationId]);
-}
-
-function resolveCurrentScopeKey(scopeKey: string): string {
-  let cursor = scopeKey;
-  let hops = 0;
-  while (rekeyedScopeMap.has(cursor) && hops < 4) {
-    const next = rekeyedScopeMap.get(cursor);
-    if (!next || next === cursor) break;
-    cursor = next;
-    hops += 1;
-  }
-  return cursor;
-}
+export const resolveBotStopHost = resolveBotConversationHost;
 
 function resolveScopeFromConnection(botId: string, conversationId: string) {
-  const conn = useConnectionStore.getState();
-  if (conn.auth === "unauthorized") return null;
-  const trimmedBotId = botId.trim();
-  const trimmedConversationId = conversationId.trim();
-  if (!trimmedBotId || !trimmedConversationId) return null;
-  const host = resolveBotStopHost(conn.hostInstanceId);
-  const account = resolveCurrentAccount(conn.accountScope);
-  const scopeKey = buildBotStopScopeKey(host, account, trimmedBotId, trimmedConversationId);
-  return {
-    host,
-    account,
-    botId: trimmedBotId,
-    conversationId: trimmedConversationId,
-    scopeKey,
-  };
+  return resolveBotConversationScopeFromConnection(botId, conversationId);
 }
 
 export function isBotStopEntryLockedForTurn(
@@ -94,22 +60,7 @@ export function isBotStopEntryLockedForTurn(
   return isSameBotTurnMessageId(entry.messageId, trimmedActive);
 }
 
-function entryMatchesScope(
-  entry: BotConversationStopEntry,
-  authEpoch: number,
-  host: string,
-  account: string,
-  botId: string,
-  conversationId: string,
-): boolean {
-  return (
-    entry.authEpoch === authEpoch &&
-    entry.host === host &&
-    entry.account === account &&
-    entry.botId === botId &&
-    entry.conversationId === conversationId
-  );
-}
+const entryMatchesScope = entryMatchesBotConversationScope;
 
 function sameMessageId(a: string | null, b: string | null): boolean {
   if (!a || !b) return false;
@@ -202,7 +153,7 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
     if (useConnectionStore.getState().auth === "unauthorized") return false;
     const state = get();
     if (handle.authEpoch !== state.authEpoch) return false;
-    const key = resolveCurrentScopeKey(handle.scopeKey);
+    const key = rekeyTracker.resolve(handle.scopeKey);
     const existing = state.entries[key];
     if (!existing) return false;
     if (
@@ -231,7 +182,7 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
   releaseStopOnFailure: (handle) => {
     const state = get();
     if (handle.authEpoch !== state.authEpoch) return false;
-    const key = resolveCurrentScopeKey(handle.scopeKey);
+    const key = rekeyTracker.resolve(handle.scopeKey);
     const existing = state.entries[key];
     if (!existing) return false;
     if (existing.token !== handle.token || existing.authEpoch !== state.authEpoch) {
@@ -305,7 +256,7 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
     const conn = useConnectionStore.getState();
     if (conn.auth === "unauthorized") return;
     const host = resolveBotStopHost(conn.hostInstanceId);
-    const account = resolveCurrentAccount(conn.accountScope);
+    const account = resolveBotConversationAccount(conn.accountScope);
     const state = get();
     const keysToDelete: string[] = [];
     for (const [key, entry] of Object.entries(state.entries)) {
@@ -509,7 +460,7 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
         next[key] = entry;
         continue;
       }
-      const nextKey = buildBotStopScopeKey(
+      const nextKey = buildBotConversationScopeKey(
         toHost,
         entry.account,
         entry.botId,
@@ -518,7 +469,7 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
       if (!(nextKey in next)) {
         next[nextKey] = { ...entry, host: toHost };
       }
-      rekeyedScopeMap.set(key, nextKey);
+      rekeyTracker.record(key, nextKey);
       changed = true;
     }
     if (changed) {
@@ -526,7 +477,7 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
     }
   },
   purgeAll: () => {
-    rekeyedScopeMap.clear();
+    rekeyTracker.clear();
     set((prev) => ({
       authEpoch: prev.authEpoch + 1,
       entries: {},
@@ -548,8 +499,8 @@ export function useBotConversationStopLocked(
     const trimmedConversationId = conversationId.trim();
     if (!trimmedBotId || !trimmedConversationId) return false;
     const host = resolveBotStopHost(hostInstanceId);
-    const account = resolveCurrentAccount(accountScope);
-    const key = buildBotStopScopeKey(host, account, trimmedBotId, trimmedConversationId);
+    const account = resolveBotConversationAccount(accountScope);
+    const key = buildBotConversationScopeKey(host, account, trimmedBotId, trimmedConversationId);
     const entry = state.entries[key];
     if (
       !entry ||
@@ -561,35 +512,8 @@ export function useBotConversationStopLocked(
   });
 }
 
-useComposerDraftAuthEpoch.subscribe(() => {
-  useBotConversationStopStore.getState().purgeAll();
-});
-
-useConnectionStore.subscribe((next, prev) => {
-  if (next.auth === "unauthorized" || prev.auth === "unauthorized") {
-    useBotConversationStopStore.getState().purgeAll();
-    return;
-  }
-  if (prev.auth === "ok" && next.auth !== "ok") {
-    useBotConversationStopStore.getState().purgeAll();
-    return;
-  }
-  const hostChanged = prev.hostInstanceId !== next.hostInstanceId;
-  const accountChanged = prev.accountScope !== next.accountScope;
-  const draftScopeChanged =
-    prev.draftScope !== null &&
-    (next.draftScope === null || !sameDraftScope(prev.draftScope, next.draftScope));
-  if (
-    (hostChanged && (prev.hostInstanceId !== null || next.hostInstanceId === null)) ||
-    accountChanged ||
-    draftScopeChanged
-  ) {
-    useBotConversationStopStore.getState().purgeAll();
-    return;
-  }
-  if (hostChanged && prev.hostInstanceId === null && next.hostInstanceId !== null) {
-    useBotConversationStopStore
-      .getState()
-      .rekeyHostSegment(resolveBotStopHost(null), resolveBotStopHost(next.hostInstanceId));
-  }
+subscribeBotConversationAuthAndScope({
+  purgeAll: () => useBotConversationStopStore.getState().purgeAll(),
+  rekeyHostSegment: (fromHost, toHost) =>
+    useBotConversationStopStore.getState().rekeyHostSegment(fromHost, toHost),
 });

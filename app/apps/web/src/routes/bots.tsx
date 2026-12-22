@@ -97,6 +97,10 @@ import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
+import {
+  useBotConversationSendError,
+  useBotConversationSendStore,
+} from "@/stores/bot-conversation-send";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import {
   getComposerDraftAuthEpoch,
@@ -513,6 +517,14 @@ function ScopedBotsPage({
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
+  const activeSelectedConversationId = effectiveSelectedBotId
+    ? (botTranscriptsByBotId[effectiveSelectedBotId]?.conversationId ?? null)
+    : null;
+  const activeBotSendError = useBotConversationSendError(
+    selectedRoomId ? null : effectiveSelectedBotId,
+    selectedRoomId ? null : activeSelectedConversationId,
+  );
+  const displayedDispatchError = dispatchError ?? activeBotSendError;
   const libraryEntries = effectiveSelectedBotId
     ? scopedLibrary?.botId === effectiveSelectedBotId
       ? scopedLibrary.entries
@@ -716,6 +728,11 @@ function ScopedBotsPage({
       const result = applyLatestBotMessagesPage(latest, req, messagesRes);
       if (!result.applied) return;
       commitTranscript(botId, result.state);
+      if (current.conversationId === null && result.state.conversationId !== null) {
+        useBotConversationSendStore
+          .getState()
+          .rekeyDefaultConversation(botId, result.state.conversationId);
+      }
       if (result.state.conversationId) {
         useBotConversationStopStore
           .getState()
@@ -788,6 +805,11 @@ function ScopedBotsPage({
         const result = applyLatestBotMessagesPage(latest, messagesReq, messagesRes);
         if (result.applied) {
           commitTranscript(botId, result.state);
+          if (current.conversationId === null && result.state.conversationId !== null) {
+            useBotConversationSendStore
+              .getState()
+              .rekeyDefaultConversation(botId, result.state.conversationId);
+          }
           if (result.state.conversationId) {
             useBotConversationStopStore
               .getState()
@@ -1527,13 +1549,17 @@ function ScopedBotsPage({
       setBotRunBusy(botId, true);
       setDispatchError(null);
       const authEpoch = getComposerDraftAuthEpoch();
+      const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
+      const pendingSend = useBotConversationSendStore
+        .getState()
+        .getEntry(botId, currentConversationId);
       const clientMessageId =
         upload?.clientMessageId ??
+        (pendingSend?.state === "pending" ? pendingSend.clientMessageId : null) ??
         (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `web-${crypto.randomUUID()}`
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       try {
-        const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
         const outcome = await dispatchBotMessageOrFallback(botId, trimmed, {
           conversationId: currentConversationId,
           clientMessageId,
@@ -1575,10 +1601,7 @@ function ScopedBotsPage({
           }
           return false;
         }
-        if (!mountedRef.current) return false;
         if (outcome.kind === "error") {
-          setDispatchError(outcome.error);
-          if (!outcome.fromChat) return false;
           return {
             ok: false,
             error: outcome.error,
@@ -1586,6 +1609,7 @@ function ScopedBotsPage({
             statusCode: outcome.statusCode,
           };
         }
+        if (!mountedRef.current) return true;
         const result = outcome.result;
         if (mountedRef.current) {
           setBotRunsByBotId((prev) => {
@@ -1706,7 +1730,7 @@ function ScopedBotsPage({
 
   useLayoutEffect(() => {
     const el = dispatchErrorRef.current;
-    if (!dispatchError || !el) {
+    if (!displayedDispatchError || !el) {
       setDispatchErrorOverflow(false);
       setDispatchErrorOpen(false);
       return;
@@ -1716,7 +1740,7 @@ function ScopedBotsPage({
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [dispatchError]);
+  }, [displayedDispatchError]);
 
   const estopBusyRef = useRef(false);
   const handleToggleEstop = useCallback(
@@ -2032,7 +2056,7 @@ function ScopedBotsPage({
           )}
         </div>
       </div>
-      {dispatchError ? (
+      {displayedDispatchError ? (
         <div
           data-keep-focus
           className="flex shrink-0 items-start gap-[var(--s2u)] px-[var(--s4u)] py-[var(--s1u)]"
@@ -2044,7 +2068,7 @@ function ScopedBotsPage({
             data-testid="bots-dispatch-error"
             className="line-clamp-2 min-w-0 flex-1 wrap-anywhere text-xs font-medium text-destructive"
           >
-            {dispatchError}
+            {displayedDispatchError}
           </div>
           {dispatchErrorOverflow ? (
             <Button
@@ -2481,7 +2505,7 @@ function ScopedBotsPage({
           </form>
         </ActionSheetDialog>
         <ActionSheetDialog
-          open={dispatchErrorOpen && dispatchError !== null}
+          open={dispatchErrorOpen && displayedDispatchError !== null}
           onOpenChange={setDispatchErrorOpen}
           testId="bots-dispatch-error-dialog"
           title="운영 오류"
@@ -2491,7 +2515,7 @@ function ScopedBotsPage({
             readOnly
             aria-label="운영 오류 전체 내용"
             data-testid="bots-dispatch-error-text"
-            value={dispatchError ?? ""}
+            value={displayedDispatchError ?? ""}
             className="h-[50dvh] resize-none field-sizing-fixed text-xs wrap-anywhere"
           />
         </ActionSheetDialog>

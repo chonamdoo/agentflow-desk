@@ -1,5 +1,6 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import {
@@ -14,9 +15,25 @@ import { ApiRequestError, ClientProvider } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 
-const clientWrapper = ({ children }: { children: ReactNode }) => (
-  <ClientProvider client={createMockClient()}>{children}</ClientProvider>
-);
+function ClientWrapper({ children }: { children: ReactNode }) {
+  const [client] = useState(() => createMockClient());
+  const [queryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: false },
+        },
+      }),
+  );
+  return (
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    </ClientProvider>
+  );
+}
+
+const clientWrapper = ClientWrapper;
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
   return {

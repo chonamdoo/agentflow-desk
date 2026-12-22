@@ -490,8 +490,9 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     });
     const detailInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
     expect(detailInput.value).toBe("");
+    expect(detailInput.disabled).toBe(true);
     fireEvent.change(detailInput, { target: { value: "새로 작성 중인 다음 초안" } });
-    expect(detailInput.value).toBe("새로 작성 중인 다음 초안");
+    expect(detailInput.value).toBe("");
 
     const restoreSpy = vi.spyOn(useBotDraftStore.getState(), "restoreFailedSubmit");
     await act(async () => {
@@ -506,8 +507,12 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     await waitFor(() => {
       expect(restoreSpy).toHaveBeenCalled();
     });
-    expect(restoreSpy).toHaveLastReturnedWith(false);
-    expect(detailInput.value).toBe("새로 작성 중인 다음 초안");
+    expect(restoreSpy).toHaveLastReturnedWith(true);
+    await waitFor(() => {
+      expect(detailInput.disabled).toBe(false);
+    });
+    expect(detailInput.value).toBe("지연 실패 예정 초안");
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("stale failure");
     view.unmount();
   });
 
