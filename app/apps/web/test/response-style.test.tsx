@@ -183,15 +183,13 @@ describe("ResponseStyleSettingsSection", () => {
     const textarea = (await within(section).findByTestId(
       "response-style-custom-textarea",
     )) as HTMLTextAreaElement;
-    const saveBtn = within(section).getByTestId(
-      "response-style-save-button",
-    ) as HTMLButtonElement;
+    const saveBtn = within(section).getByTestId("response-style-save-button") as HTMLButtonElement;
     expect(saveBtn.disabled).toBe(true);
 
     fireEvent.change(textarea, {
       target: { value: "  핵심 3줄 요약 후 변경 파일만 목록으로 알려줘.  " },
     });
-    expect(saveBtn.disabled).toBe(false);
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
 
     fireEvent.click(saveBtn);
     await waitFor(() => {
