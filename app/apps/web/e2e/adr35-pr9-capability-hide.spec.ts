@@ -4,17 +4,21 @@ import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
-const PR9_CAPABILITY_IDS = [
+const AVAILABLE_CAPABILITY_IDS = [
   "bots.workflow_handoff_steps",
   "bots.workflow_triggers_skills",
   "bots.routine_run_once_on_wake",
+  "automations.extended_guards",
+  "channels.webhook_bot_wake",
+] as const;
+
+const DISABLED_CAPABILITY_IDS = [
   "af.stage_models",
   "af.parallel_review",
   "af.effort_max",
   "af.unverified_start_models",
   "sessions.pr_feedback",
   "settings.utility_model",
-  "channels.webhook_bot_wake",
 ] as const;
 
 async function api<T>(server: E2eServer, page: Page, method: string, path: string, body?: unknown) {
@@ -28,7 +32,7 @@ async function api<T>(server: E2eServer, page: Page, method: string, path: strin
   return json;
 }
 
-test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hides those surfaces", async ({
+test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces the web shows", async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -42,15 +46,15 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
     const snap = await api<{
       capabilities?: { items?: Record<string, { state: string; reason?: string }> };
     }>(server, page, "GET", "/snapshot");
-    for (const id of PR9_CAPABILITY_IDS) {
+    for (const id of DISABLED_CAPABILITY_IDS) {
       expect(snap.capabilities?.items?.[id]).toEqual({
         state: "unavailable",
         reason: "disabled",
       });
     }
-    expect(snap.capabilities?.items?.["automations.extended_guards"]).toEqual({
-      state: "available",
-    });
+    for (const id of AVAILABLE_CAPABILITY_IDS) {
+      expect(snap.capabilities?.items?.[id]).toEqual({ state: "available" });
+    }
 
     const createdProject = await api<{ project?: { id: string }; id?: string }>(
       server,
@@ -207,11 +211,11 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       await page.keyboard.press("Escape");
     });
 
-    await test.step("Channels catalog hides webhook ingress card while keeping inbound email card visible", async () => {
+    await test.step("Channels catalog shows the webhook ingress card and the inbound email card", async () => {
       await page.goto(`${server.url}/channels`);
       await page.getByTestId("channels-tab-catalog").click();
       await expect(page.getByTestId("catalog-inbound-email-card")).toBeVisible();
-      await expect(page.getByTestId("catalog-webhook-ingress-card")).toHaveCount(0);
+      await expect(page.getByTestId("catalog-webhook-ingress-card")).toBeVisible();
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-channels.png"),
@@ -220,7 +224,7 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       }
     });
 
-    await test.step("Bots inspector hides workflow handoff steps, trigger/skills sections, and routine run_once_on_wake with skip default", async () => {
+    await test.step("Bots inspector shows delegate steps, trigger/skills sections, and the run_once_on_wake routine default", async () => {
       await page.goto(`${server.url}/bots`);
       await expect(page.getByTestId("bot-workspace")).toBeVisible();
       const botLink = page
@@ -242,11 +246,11 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
         await wfDisclosure.locator("summary").click();
       }
       await expect(inspector.getByTestId("workflow-card-wf_delegate_blocked")).toBeVisible();
-      await expect(inspector.getByTestId("workflow-run-wf_delegate_blocked")).toBeDisabled();
+      await expect(inspector.getByTestId("workflow-run-wf_delegate_blocked")).toBeEnabled();
       await expect(inspector.getByTestId("workflow-dry-run-wf_delegate_blocked")).toBeEnabled();
       await expect(
         inspector.getByTestId("workflow-delegate-blocked-wf_delegate_blocked"),
-      ).toContainText("코딩 위임을 아직 실행할 수 없습니다.");
+      ).toHaveCount(0);
       await inspector.getByTestId("workflow-create-btn").click();
       const stepKinds = await inspector
         .getByTestId("workflow-add-step-kind")
@@ -254,9 +258,9 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
         .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
       expect(stepKinds).not.toContain("ai");
       expect(stepKinds).not.toContain("review");
-      expect(stepKinds).not.toContain("delegate_af");
-      await expect(inspector.getByTestId("workflow-trigger-section")).toHaveCount(0);
-      await expect(inspector.getByTestId("workflow-skills-section")).toHaveCount(0);
+      expect(stepKinds).toContain("delegate_af");
+      await expect(inspector.getByTestId("workflow-trigger-section")).toBeVisible();
+      await expect(inspector.getByTestId("workflow-skills-section")).toBeVisible();
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-bots-workflow.png"),
@@ -270,11 +274,11 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       }
       await inspector.getByTestId("routine-create-btn").click();
       const missedSelect = inspector.getByTestId("routine-missed-policy-select");
-      await expect(missedSelect).toHaveValue("skip");
+      await expect(missedSelect).toHaveValue("run_once_on_wake");
       const missedValues = await missedSelect
         .locator("option")
         .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
-      expect(missedValues).not.toContain("run_once_on_wake");
+      expect(missedValues).toContain("run_once_on_wake");
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-bots-routine.png"),
@@ -283,18 +287,66 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       }
     });
 
-    await test.step("Automations editor shows extended guards when capability is available", async () => {
+    await test.step("Automations editor shows extended guards and saves every guard value it offers", async () => {
       await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/automations`);
       await page
         .getByRole("link", { name: /New automation|새 자동화/ })
         .first()
         .click();
       await expect(page.getByTestId("automation-editor")).toBeVisible();
-      await expect(page.getByTestId("automation-extended-guards")).toBeVisible();
+      await page.getByTestId("advanced").locator("summary").click();
+      const extendedGuards = page.getByTestId("automation-extended-guards");
+      await expect(extendedGuards).toBeVisible();
+      await expect(extendedGuards).toContainText(/UTC/);
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-automations.png"),
           fullPage: true,
+        });
+      }
+
+      const storedGuards = async (automationId: string) => {
+        const item = await api<{ automation: { guards: unknown } }>(
+          server,
+          page,
+          "GET",
+          `/automations/${encodeURIComponent(automationId)}?format=list`,
+        );
+        return item.automation.guards;
+      };
+      const policies = [
+        { label: "Skip if running", value: "skip-if-running" },
+        { label: "Queue behind", value: "queue" },
+        { label: "Run anyway", value: "run-anyway" },
+      ];
+      for (const [index, policy] of policies.entries()) {
+        await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/automations/new`);
+        await page.getByRole("textbox", { name: "Name" }).fill(`Guards ${policy.value}`);
+        await page.locator('[contenteditable="true"]').first().click();
+        await page.keyboard.type("Run deterministic check.");
+        await page.getByTestId("advanced").locator("summary").click();
+        await page.getByRole("button", { name: policy.label, exact: true }).click();
+        const custom = index > 0;
+        if (custom) {
+          await page.getByLabel("Concurrent runs").fill("2");
+          await page.getByLabel("Most runs per day").fill("3");
+          await page.getByRole("switch", { name: "Quiet hours" }).click();
+          await page.getByRole("switch", { name: "Catch up a missed run" }).click();
+        }
+        const created = page.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api/automations" && res.request().method() === "POST",
+        );
+        await page.getByRole("button", { name: /^Save$/i }).click();
+        const response = await created;
+        expect(response.status()).toBe(201);
+        const { automation } = (await response.json()) as { automation: { id: string } };
+        expect(await storedGuards(automation.id)).toEqual({
+          overlapPolicy: policy.value,
+          maxConcurrent: custom ? 2 : 1,
+          maxPerDay: custom ? 3 : null,
+          quietHours: custom ? { start: "22:00", end: "07:00" } : null,
+          catchUpMissed: custom,
         });
       }
     });

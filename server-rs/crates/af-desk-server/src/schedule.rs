@@ -496,13 +496,10 @@ pub(crate) fn validate_quiet_hours_config(quiet: &Value) -> Result<(), String> {
     let obj = quiet
         .as_object()
         .ok_or_else(|| "quietHours must be an object or null".to_string())?;
-    let start = parse_time_of_day(obj.get("start").and_then(Value::as_str))
+    parse_time_of_day(obj.get("start").and_then(Value::as_str))
         .ok_or_else(|| "quietHours.start must be HH:MM".to_string())?;
-    let end = parse_time_of_day(obj.get("end").and_then(Value::as_str))
+    parse_time_of_day(obj.get("end").and_then(Value::as_str))
         .ok_or_else(|| "quietHours.end must be HH:MM".to_string())?;
-    if start == end {
-        return Err("quietHours start and end must differ".to_string());
-    }
     if let Some(tz_val) = obj.get("timezone").filter(|v| !v.is_null()) {
         let tz_str = tz_val
             .as_str()
@@ -557,7 +554,7 @@ pub(crate) fn is_in_quiet_hours_tz(
         .or(default_tz);
     let (h, m, _) = local_hour_minute_for_tz(now_ms, tz_name)?;
     let now_mins = h * 60 + m;
-    if start_mins < end_mins {
+    if start_mins <= end_mins {
         Ok(now_mins >= start_mins && now_mins < end_mins)
     } else {
         Ok(now_mins >= start_mins || now_mins < end_mins)

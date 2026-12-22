@@ -319,7 +319,8 @@
 자동화 확장 가드(`automations.extended_guards`, ADR-0035 §5.1 (L191–L192))는 조건부 표시이므로 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/misc.rs`)의 상태는 `available`입니다(`routes: []`).
 
 - `testid:automation-extended-guards`는 `isCapabilityAvailable`이 `automations.extended_guards`를 `available`로 판정할 때만 보입니다.
-- `maxConcurrent`는 유효 프로젝트별 동시 실행 수, `maxPerDay`는 UTC 달력일 기준, `quietHours`는 기본 프로젝트 시간대의 일정·이벤트 실행 전용(`catchUpMissed=false`일 때 건너뛴 크론 슬롯을 `skipped`로 기록, 수동 실행·수동 대기 승격 제외), `catchUpMissed`는 비활성화 시간을 제외한 다운타임 복구입니다.
+- `overlapPolicy`의 `queue`는 크론·이벤트 겹침을 `skip-if-running`처럼 `overlap`으로 건너뜁니다. 자동 대기 실행은 아직 없습니다.
+- `maxConcurrent`는 유효 프로젝트별 동시 실행 수(저장값 `1`은 `run-anyway`와 수동 `force`를 막지 않음), `maxPerDay`는 UTC 달력일 기준, `quietHours`는 기본 프로젝트 시간대의 일정·이벤트 실행 전용(`catchUpMissed=false`일 때 건너뛴 크론 슬롯을 `skipped`로 기록, 수동 실행·수동 대기 승격 제외, 시작과 끝이 같으면 빈 구간), `catchUpMissed`는 비활성화 시간을 제외한 다운타임 복구입니다.
 
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|

@@ -2503,7 +2503,9 @@ impl DeskDb {
     ) -> Result<Vec<AutomationRunRecord>, DbError> {
         self.query_automation_runs(
             "WHERE status IN ('queued', 'running')
-               AND (automation_id = ?1 OR work_key = ?2)
+               AND (automation_id = ?1 OR work_key = ?2 OR automation_id IN (
+                     SELECT id FROM automations
+                     WHERE COALESCE(work_key, 'automation:' || id) = ?2))
                AND (?3 IS NULL OR project_id IS NULL OR project_id = ?3)
              ORDER BY started_at DESC",
             params![automation_id, work_key, project_id],
