@@ -1322,3 +1322,377 @@ fn adopt_preserves_corrupt_remote_access_backup_and_fails_on_corrupt_runner_lock
     .expect_err("corrupt runner.json must fail fast instead of being silently swallowed");
     assert_eq!(err.code, HostAdoptErrorCode::AdoptStagingFailed);
 }
+
+fn seed_d2_recovery_rows(db_path: &Path, bot_id: &str, old_ts: i64) {
+    let conn = Connection::open(db_path).expect("open d2 db");
+    let sha = "d".repeat(64);
+    conn.execute(
+        "INSERT INTO bot_runs (
+            run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling,
+            policy_epoch, state, token_budget, created_at, updated_at
+         ) VALUES (
+            'run-d2-1', ?1, 'research', 'chain-d2-1', 'owner', 0, 1,
+            7, 'RUNNING', 1000, ?2, ?2
+         )",
+        params![bot_id, old_ts],
+    )
+    .expect("insert bot_run");
+    conn.execute(
+        "INSERT INTO bot_runs (
+            run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling,
+            policy_epoch, state, token_budget, created_at, updated_at
+         ) VALUES (
+            'run-d2-2', ?1, 'research', 'chain-d2-2', 'owner', 0, 1,
+            7, 'RUNNING', 1000, ?2, ?2
+         )",
+        params![bot_id, old_ts],
+    )
+    .expect("insert second bot_run");
+    conn.execute(
+        "INSERT INTO p4_rooms (
+            room_id, name, mode, state, turn_owner, turn_seq, turn_deadline, policy_epoch,
+            max_hops, chain_token_budget, active_chain_id, active_turn_body,
+            active_turn_envelope_xml, pending_bot_id, pending_from_bot_id,
+            pending_delivery_body, pending_delivery_envelope_xml, pending_is_lease_retry,
+            pending_pipeline_targets_json, pending_pipeline_index, standup_next_index,
+            lease_retry_count, interrupt_requested, ingress_queue_json,
+            recent_route_timestamps_json
+         ) VALUES (
+            'room-d2-1', 'D2 Room', 'pipeline', 'TURN_ACTIVE', ?1, 3, ?2, 4,
+            5, 2000, 'chain-room-1', 'SECRET_BODY_SENTINEL_9911',
+            '<env>SECRET_BODY_SENTINEL_9911</env>', ?1, 'bot-sender-1',
+            'SECRET_PENDING_BODY_9911', '<env>SECRET_PENDING_BODY_9911</env>', 0,
+            '[\"bot-next\"]', 1, 0,
+            0, 0, '[{\"body\":\"SECRET_QUEUE_BODY_9911\"}]',
+            '[]'
+         )",
+        params![bot_id, old_ts + 60_000],
+    )
+    .expect("insert p4_room");
+    conn.execute(
+        "INSERT INTO bot_external_effects (
+            effect_id, bot_id, run_id, slot_index, kind, state, account_id, target_channel,
+            approved_intent_sha256, artifact_sha256, estimated_cost_micros,
+            pending_cost_micros, confirmed_cost_micros, updated_at
+         ) VALUES (
+            'eff-res-1', ?1, 'run-d2-1', 0, 'publish', 'reserved', 'acc-1', 'chan-1',
+            ?2, ?2, 500, 300, 200, ?3
+         )",
+        params![bot_id, sha, old_ts],
+    )
+    .expect("insert reserved effect");
+    conn.execute(
+        "INSERT INTO bot_external_effects (
+            effect_id, bot_id, run_id, slot_index, kind, state, account_id, target_channel,
+            approved_intent_sha256, artifact_sha256, estimated_cost_micros,
+            pending_cost_micros, confirmed_cost_micros, updated_at
+         ) VALUES (
+            'eff-sub-1', ?1, 'run-d2-1', 1, 'publish', 'submitted', 'acc-1', 'chan-1',
+            ?2, ?2, 500, 400, 0, ?3
+         )",
+        params![bot_id, sha, old_ts],
+    )
+    .expect("insert submitted effect");
+    conn.execute(
+        "INSERT INTO bot_occurrences (
+            occurrence_id, bot_id, routine_id, routine_rev, source, external_key,
+            taint, authority_ceiling, run_id, state, payload_json, created_at, updated_at
+         ) VALUES (
+            'occ-d2-1', ?1, 'rt-adopt-1', 1, 'schedule', 'ext-1',
+            0, 1, 'run-d2-1', 'claimed', '{\"secret\":\"OCC_SECRET_9911\"}', ?2, ?2
+         )",
+        params![bot_id, old_ts],
+    )
+    .expect("insert claimed occurrence");
+    conn.execute(
+        "INSERT INTO bot_occurrences (
+            occurrence_id, bot_id, routine_id, routine_rev, source, external_key,
+            taint, authority_ceiling, run_id, state, payload_json, created_at, updated_at
+         ) VALUES (
+            'occ-d2-2', ?1, 'rt-adopt-1', 1, 'schedule', 'ext-2',
+            0, 1, 'run-d2-2', 'failed', '{}', ?2, ?2
+         )",
+        params![bot_id, old_ts],
+    )
+    .expect("insert failed occurrence");
+    conn.execute(
+        "INSERT INTO bot_outbox_deliveries (
+            delivery_id, occurrence_id, consumer_lease_owner, lease_until,
+            state, created_at, updated_at
+         ) VALUES (
+            'del-d2-1', 'occ-d2-1', 'worker-a', ?1, 'claimed', ?2, ?2
+         )",
+        params![old_ts + 30_000, old_ts],
+    )
+    .expect("insert claimed delivery");
+    conn.execute(
+        "INSERT INTO bot_outbox_deliveries (
+            delivery_id, occurrence_id, consumer_lease_owner, lease_until,
+            state, created_at, updated_at
+         ) VALUES (
+            'del-d2-2', 'occ-d2-2', 'worker-stale', ?1, 'failed', ?2, ?2
+         )",
+        params![old_ts + 30_000, old_ts],
+    )
+    .expect("insert stale failed delivery");
+    conn.execute(
+        "INSERT INTO bot_mcp_tasks (
+            server_id, task_id, bot_id, run_id, step_id, tool_name, route_mode,
+            protocol_version, status, effective_poll_interval_ms, next_poll_at,
+            send_intent_state, created_at, updated_at
+         ) VALUES (
+            'srv-1', 'task-d2-1', ?1, 'run-d2-1', 'step-1', 'tool-1', 'native',
+            '2025-11-25', 'working', 500, ?2, 'pending', ?2, ?2
+         )",
+        params![bot_id, old_ts],
+    )
+    .expect("insert bot_mcp_task");
+}
+
+#[test]
+fn adopt_sanitizes_and_verifies_d2_tables_zero_replay_and_atomic_rollback() {
+    let old_ts = 1_700_000_000_000i64;
+    let now_ms = 1_796_000_000_000i64;
+
+    let env_ok = TestEnv::new("adopt-d2-ok");
+    let (bot_id, _, _) = seed_adopt_home(&env_ok.home);
+    let db_ok = env_ok.home.join("agentflow.db");
+    seed_d2_recovery_rows(&db_ok, &bot_id, old_ts);
+
+    let mut opts_ok = AdoptRestoredHostOptions::new(
+        env_ok.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts_ok.now_ms = Some(now_ms);
+    let res = adopt_restored_host(opts_ok).expect("d2 adopt must succeed");
+    assert!(res.ok);
+
+    let verify =
+        Connection::open_with_flags(&db_ok, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open db");
+    let (
+        room_state,
+        room_epoch,
+        turn_owner,
+        turn_deadline,
+        active_chain_id,
+        active_turn_body,
+        active_turn_envelope_xml,
+        pending_bot_id,
+        pending_from_bot_id,
+        pending_delivery_body,
+        pending_delivery_envelope_xml,
+        pending_pipeline_targets_json,
+        pending_pipeline_index,
+        ingress_queue_json,
+    ): (
+        String,
+        i64,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        String,
+    ) = verify
+        .query_row(
+            "SELECT state, policy_epoch, turn_owner, turn_deadline, active_chain_id,
+                    active_turn_body, active_turn_envelope_xml, pending_bot_id,
+                    pending_from_bot_id, pending_delivery_body, pending_delivery_envelope_xml,
+                    pending_pipeline_targets_json, pending_pipeline_index, ingress_queue_json
+             FROM p4_rooms WHERE room_id = 'room-d2-1'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                ))
+            },
+        )
+        .expect("query p4_rooms");
+    assert_eq!(room_state, "ESTOPPED");
+    assert_eq!(room_epoch, 5);
+    assert!(turn_owner.is_none());
+    assert!(turn_deadline.is_none());
+    assert!(active_chain_id.is_none());
+    assert!(active_turn_body.is_none());
+    assert!(active_turn_envelope_xml.is_none());
+    assert!(pending_bot_id.is_none());
+    assert!(pending_from_bot_id.is_none());
+    assert!(pending_delivery_body.is_none());
+    assert!(pending_delivery_envelope_xml.is_none());
+    assert_eq!(pending_pipeline_targets_json, "[]");
+    assert_eq!(pending_pipeline_index, 0);
+    assert_eq!(ingress_queue_json, "[]");
+
+    let (eff_state, pending_cost, confirmed_cost, eff_updated): (String, i64, i64, i64) = verify
+        .query_row(
+            "SELECT state, pending_cost_micros, confirmed_cost_micros, updated_at
+             FROM bot_external_effects WHERE effect_id = 'eff-res-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("query eff-res-1");
+    assert_eq!(eff_state, "released");
+    assert_eq!(pending_cost, 0);
+    assert_eq!(confirmed_cost, 0);
+    assert_eq!(eff_updated, now_ms);
+
+    let (sub_state, sub_updated): (String, i64) = verify
+        .query_row(
+            "SELECT state, updated_at FROM bot_external_effects WHERE effect_id = 'eff-sub-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query eff-sub-1");
+    assert_eq!(sub_state, "uncertain");
+    assert_eq!(sub_updated, now_ms);
+
+    let (occ_state, occ_updated): (String, i64) = verify
+        .query_row(
+            "SELECT state, updated_at FROM bot_occurrences WHERE occurrence_id = 'occ-d2-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query occ-d2-1");
+    assert_eq!(occ_state, "failed");
+    assert_eq!(occ_updated, now_ms);
+
+    for del_id in ["del-d2-1", "del-d2-2"] {
+        let (owner, until, state, updated): (Option<String>, Option<i64>, String, i64) = verify
+            .query_row(
+                "SELECT consumer_lease_owner, lease_until, state, updated_at
+                 FROM bot_outbox_deliveries WHERE delivery_id = ?1",
+                params![del_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("query delivery");
+        assert!(owner.is_none(), "{del_id} lease owner must be cleared");
+        assert!(until.is_none(), "{del_id} lease_until must be cleared");
+        assert_eq!(state, "failed");
+        assert_eq!(updated, now_ms);
+    }
+
+    let (intent_state, task_updated): (String, i64) = verify
+        .query_row(
+            "SELECT send_intent_state, updated_at FROM bot_mcp_tasks WHERE task_id = 'task-d2-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query bot_mcp_tasks");
+    assert_eq!(intent_state, "reconcile_required");
+    assert_eq!(task_updated, now_ms);
+
+    let env_count = TestEnv::new("adopt-d2-verify-count");
+    let (bot_id_c, _, _) = seed_adopt_home(&env_count.home);
+    let db_count = env_count.home.join("agentflow.db");
+    seed_d2_recovery_rows(&db_count, &bot_id_c, old_ts);
+    {
+        let conn = Connection::open(&db_count).expect("open count db");
+        conn.execute_batch(
+            "CREATE TRIGGER block_room_reset BEFORE UPDATE ON p4_rooms
+             BEGIN
+               SELECT RAISE(IGNORE);
+             END;",
+        )
+        .expect("create ignore trigger");
+    }
+    let mut opts_count = AdoptRestoredHostOptions::new(
+        env_count.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts_count.now_ms = Some(now_ms);
+    let count_err =
+        adopt_restored_host(opts_count).expect_err("leftover room body must fail verification");
+    assert_eq!(count_err.code, HostAdoptErrorCode::AdoptVerificationFailed);
+    assert!(
+        count_err.message.contains("(violations=1)"),
+        "expected violation count only, got: {}",
+        count_err.message
+    );
+    assert!(
+        !count_err.message.contains("SECRET_BODY_SENTINEL_9911"),
+        "error message must never leak raw room body"
+    );
+    assert!(
+        !count_err.message.contains("SECRET_PENDING_BODY_9911"),
+        "error message must never leak pending delivery body"
+    );
+    assert!(
+        !count_err.message.contains("SECRET_QUEUE_BODY_9911"),
+        "error message must never leak ingress queue body"
+    );
+
+    let env_rb = TestEnv::new("adopt-d2-rollback");
+    let (bot_id_r, _, _) = seed_adopt_home(&env_rb.home);
+    let db_rb = env_rb.home.join("agentflow.db");
+    seed_d2_recovery_rows(&db_rb, &bot_id_r, old_ts);
+    {
+        let conn = Connection::open(&db_rb).expect("open rb db");
+        conn.execute_batch(
+            "CREATE TRIGGER abort_outbox_reset BEFORE UPDATE ON bot_outbox_deliveries
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated outbox failure');
+             END;",
+        )
+        .expect("create abort trigger");
+    }
+    let mut opts_rb = AdoptRestoredHostOptions::new(
+        env_rb.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts_rb.now_ms = Some(now_ms);
+    let rb_err = adopt_restored_host(opts_rb).expect_err("mid-tx abort must fail adopt");
+    assert_eq!(rb_err.code, HostAdoptErrorCode::AdoptStagingFailed);
+
+    let rb_verify =
+        Connection::open_with_flags(&db_rb, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open rb db");
+    let rb_room_state: String = rb_verify
+        .query_row(
+            "SELECT state FROM p4_rooms WHERE room_id = 'room-d2-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read room state");
+    assert_eq!(
+        rb_room_state, "TURN_ACTIVE",
+        "failed adopt must leave original room state intact"
+    );
+    let (rb_eff_state, rb_pending, rb_confirmed): (String, i64, i64) = rb_verify
+        .query_row(
+            "SELECT state, pending_cost_micros, confirmed_cost_micros
+             FROM bot_external_effects WHERE effect_id = 'eff-res-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("read effect state");
+    assert_eq!(rb_eff_state, "reserved");
+    assert_eq!(rb_pending, 300);
+    assert_eq!(rb_confirmed, 200);
+}

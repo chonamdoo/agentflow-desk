@@ -17,7 +17,10 @@ use af_desk_db::migrate::DbError;
 use af_desk_db::self_improvement::{
     ProposalAuditUpdate, ReplayAttemptInput, validate_proposal_status_or_stage,
 };
-use af_desk_db::{SelfImprovementSettingsData, read_self_improvement_settings, read_settings_json};
+use af_desk_db::{
+    SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY, SelfImprovementSettingsData,
+    read_self_improvement_settings, read_settings_json,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -436,14 +439,42 @@ fn mask_install_token(text: &str, token: &str) -> String {
     }
 }
 
+fn raw_proposal_mode_is_non_draft(data_dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(data_dir.join("settings.json")) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(mode_val) = parsed
+        .get("selfImprovement")
+        .and_then(|section| section.get("proposalMode"))
+    else {
+        return false;
+    };
+    mode_val.as_str() != Some(SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY)
+}
+
 fn loop_settings(
     data_dir: &Path,
 ) -> Result<SelfImprovementSettingsData, (&'static str, &'static str)> {
+    if raw_proposal_mode_is_non_draft(data_dir) {
+        return Err((
+            "promotion_gated_by_m7_g7",
+            "Proposal mode must remain draft_only before M7/G7",
+        ));
+    }
     let settings = read_self_improvement_settings(&read_settings_json(data_dir));
     if !settings.enabled {
         return Err((
             "self_improvement_disabled",
             "Self-improvement is disabled in Settings",
+        ));
+    }
+    if settings.proposal_mode != SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY {
+        return Err((
+            "promotion_gated_by_m7_g7",
+            "Proposal mode must remain draft_only before M7/G7",
         ));
     }
     Ok(settings)
@@ -979,8 +1010,14 @@ fn render_replay_spec(mut spec: Value, payload: &Value) -> Value {
 fn require_self_improvement_enabled(
     ctx: &Batch3Context<'_>,
 ) -> Result<af_desk_db::SelfImprovementSettingsData, Box<Response<Full<Bytes>>>> {
-    loop_settings(ctx.data_dir)
-        .map_err(|(code, msg)| Box::new(ctx.err(StatusCode::CONFLICT, code, msg)))
+    loop_settings(ctx.data_dir).map_err(|(code, msg)| {
+        let status = if code == "promotion_gated_by_m7_g7" {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::CONFLICT
+        };
+        Box::new(ctx.err(status, code, msg))
+    })
 }
 
 pub async fn handle_project_route(
@@ -1098,6 +1135,13 @@ pub async fn handle_project_route(
             ));
         }
         if *method == Method::POST {
+            if class_b_off() {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "class_b_disabled",
+                    "Class B is disabled",
+                ));
+            }
             let settings = match require_self_improvement_enabled(ctx) {
                 Ok(s) => s,
                 Err(resp) => return Some(*resp),
@@ -1721,7 +1765,7 @@ async fn handle_project_refresh(
         Err(err) => return db_error_response(err, &b1),
     };
 
-    if settings.capture_review_lessons {
+    if settings.capture_review_lessons && !class_b_off() {
         let extracted = extract_review_lessons_from_retro(&report);
         if !extracted.is_empty() {
             let pid_cap = project_id.to_string();

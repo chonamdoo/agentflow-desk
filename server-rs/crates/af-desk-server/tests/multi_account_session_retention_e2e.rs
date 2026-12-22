@@ -927,6 +927,11 @@ async fn mobile_section_7_6_403_layers_and_readonly_defense_in_depth() {
         "mobile:readonly must always receive 403 forbidden even when allowConversationAccountSwitch is true"
     );
 
+    let (active_env_st, active_env_before) = fx
+        .api(Method::GET, "/api/provider-accounts/active-env", None)
+        .await;
+    assert_eq!(active_env_st, StatusCode::OK, "{active_env_before}");
+
     let (ok_st, ok_body) = fx
         .api_bearer(
             Method::POST,
@@ -937,6 +942,36 @@ async fn mobile_section_7_6_403_layers_and_readonly_defense_in_depth() {
         .await;
     assert_eq!(ok_st, StatusCode::OK, "{ok_body}");
     assert_eq!(ok_body["accountId"], "acc-mob-2");
+
+    let (active_env_after_st, active_env_after) = fx
+        .api(Method::GET, "/api/provider-accounts/active-env", None)
+        .await;
+    assert_eq!(active_env_after_st, StatusCode::OK, "{active_env_after}");
+    assert_eq!(active_env_after, active_env_before);
+
+    let (dis_st, dis_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowConversationAccountSwitch": false } })),
+        )
+        .await;
+    assert_eq!(dis_st, StatusCode::OK, "{dis_body}");
+    assert_eq!(dis_body["mobile"]["allowConversationAccountSwitch"], false);
+
+    let (false_st, false_err) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/switch-account"),
+            Some(json!({ "accountId": "acc-mob-1" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(false_st, StatusCode::FORBIDDEN, "{false_err}");
+    assert_eq!(
+        false_err["error"]["code"],
+        "mobile_account_switch_forbidden"
+    );
 
     let (rev_st, rev_body) = fx
         .api(
