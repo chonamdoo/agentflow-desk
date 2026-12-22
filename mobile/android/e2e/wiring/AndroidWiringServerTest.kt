@@ -30,6 +30,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.MainActivity
@@ -339,20 +340,22 @@ class AndroidWiringServerTest {
         }
     }
 
-    private fun seedPersonalConnection() {
-        val sql = """
-            .timeout 10000
+    private fun editDatabase(sql: String) {
+        val sqlite = ProcessBuilder("sqlite3", "-bail", File(root, "data/agentflow.db").absolutePath).redirectErrorStream(true).start()
+        sqlite.outputStream.bufferedWriter().use { it.write(".timeout 10000\n$sql") }
+        val output = sqlite.inputStream.bufferedReader().readText()
+        check(sqlite.waitFor() == 0) { output }
+    }
+
+    private fun seedPersonalConnection() = editDatabase(
+        """
             INSERT INTO personal_assist_install_owner(singleton, account_id) VALUES (1, 'owner-2559') ON CONFLICT(singleton) DO NOTHING;
             INSERT INTO personal_connections(id, owner, binding, connector, account, status)
               SELECT 'pc-2559', account_id, binding_id, 'slack-2559', 'team-2559', 'active' FROM personal_assist_install_owner;
             INSERT INTO personal_connection_display(connection_id) VALUES ('pc-2559');
             INSERT INTO bot_conversations(conversation_id, bot_id, title, created_at, updated_at) VALUES ('conv-2559', 'bot-a', '개인 대화', 1, 1);
-        """.trimIndent()
-        val sqlite = ProcessBuilder("sqlite3", "-bail", File(root, "data/agentflow.db").absolutePath).redirectErrorStream(true).start()
-        sqlite.outputStream.bufferedWriter().use { it.write(sql) }
-        val output = sqlite.inputStream.bufferedReader().readText()
-        check(sqlite.waitFor() == 0) { output }
-    }
+        """.trimIndent(),
+    )
 
     @Test
     fun theRealServerSavesThePhonesAnswerToneAndRefusesAReadonlyPhone() {
@@ -716,6 +719,21 @@ class AndroidWiringServerTest {
         }
         val asked = savedItems(session, "user_message").last().toString()
         assertTrue(asked, "> 모집 기간을 넣었어요." in asked && "언제까지야?" in asked)
+    }
+
+    @Test
+    fun aConversationRemovedFromTheRealServerIsNoLongerShown() {
+        val project = newProject("reading-club")
+        val session = newConversation(project, "모임 준비")
+        onPhone(LastChat(project, session)) { app, _ ->
+            awaitText("모임 준비")
+            await { compose.onAllNodesWithTag("composer-input").fetchSemanticsNodes().isNotEmpty() }
+            editDatabase("DELETE FROM sessions WHERE id = '$session';")
+            app.moveToState(Lifecycle.State.CREATED)
+            app.moveToState(Lifecycle.State.RESUMED)
+            awaitText("이 휴대폰에서 볼 수 없거나 없어진 대화예요.")
+            compose.onAllNodesWithTag("composer-input").assertCountEquals(0)
+        }
     }
 
     @Test

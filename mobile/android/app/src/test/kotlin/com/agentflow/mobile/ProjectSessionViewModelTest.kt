@@ -148,6 +148,9 @@ class ProjectSessionViewModelTest {
                     ),
                 )
             }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                error("Unexpected sendMessage($sessionId)")
         }
         val vm = ProjectSessionViewModel(repo)
         vm.openSession("s-1", projectName = "비공개")
