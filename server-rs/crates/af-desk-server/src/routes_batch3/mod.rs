@@ -118,6 +118,9 @@ pub struct Batch3State {
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) test_utility_executor:
+        Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub(crate) report_mcp_host: Option<Arc<crate::self_improvement::report_mcp::ReportMcpHost>>,
     pub local_mcp_endpoint: Mutex<Option<String>>,

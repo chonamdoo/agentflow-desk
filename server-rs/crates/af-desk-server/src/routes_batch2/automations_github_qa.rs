@@ -2760,13 +2760,27 @@ async fn handle_github(
                 Ok(list) => list,
                 Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
             };
-            let prs = match gh.sync_project_prs(&repo).await {
+            let mut prs = match gh.sync_project_prs(&repo).await {
                 Ok(list) => list,
                 Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
             };
+            if let Err(err) = crate::session_pr_feedback::discover_verified_project_pr_owners(
+                ctx.db,
+                &project_id,
+                &repo,
+                &mut prs,
+            )
+            .await
+            {
+                return Some(db_error_response(err, &b1));
+            }
+            let fresh_prs = prs.clone();
             let pid_save = project_id.clone();
             let res = run_db(ctx.db, move |db| {
                 let (saved_issues, saved_prs) = db.sync_github_cache(&pid_save, &issues, &prs)?;
+                crate::session_pr_feedback::bind_verified_synced_project_prs(
+                    db, &pid_save, &fresh_prs,
+                )?;
                 Ok((
                     saved_issues,
                     saved_prs,

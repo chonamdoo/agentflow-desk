@@ -108,6 +108,8 @@ const EXPECTED_IDS: &[&str] = &[
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
 
+const ROUTE_LESS_AVAILABLE_IDS: &[&str] = &["sessions.pr_feedback", "settings.utility_model"];
+
 const RUNTIME_PROBED_IDS: &[&str] = &[
     "workbench.browser",
     "bots.browser",
@@ -727,6 +729,11 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
         }
         if BUILT_PROBES.iter().any(|(_, _, built)| *built == id) {
             assert_eq!(*item, json!({ "state": "available" }), "{id}");
+            continue;
+        }
+        if ROUTE_LESS_AVAILABLE_IDS.contains(&id) {
+            assert_eq!(*item, json!({ "state": "available" }), "{id}");
+            assert!(row.routes.is_empty(), "{id}");
             continue;
         }
         assert_eq!(

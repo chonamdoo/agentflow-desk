@@ -3070,3 +3070,193 @@ async fn handoff_worktree_setup_failure_preserves_created_directory_and_branch()
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn handoff_brief_uses_utility_model_summary_and_falls_back_when_disabled() {
+    let harness = DerivedHarness::start("utility-handoff").await;
+    harness.install_provider(SupportedProvider::Codex);
+    harness.install_provider(SupportedProvider::Claude);
+    init_git_repo(&harness.repo_dir);
+
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "demo", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"].as_str().expect("project id");
+
+    let (st, sess) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Utility handoff test",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Do initial step" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let source_sid = sess["sessionId"].as_str().expect("source sid");
+    let _ = wait_for_session_idle(&harness, source_sid).await;
+
+    let (st, _) = harness
+        .call(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+                "utilityModel": {
+                    "provider": "claude",
+                    "model": "haiku-4.5",
+                    "jobs": { "handoffSummaries": true }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let enabled_calls = harness
+        .server()
+        .set_test_utility_model_outcome(Some(Ok("E2E_UTILITY_HANDOFF_SUMMARY_OK".to_string())));
+
+    let (st, ho_enabled) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{source_sid}/handoff"),
+            Some(json!({ "provider": "claude", "model": "haiku-4.5" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ho_enabled}");
+    assert!(
+        enabled_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "expected utility executor call when handoffSummaries enabled"
+    );
+    let ho_enabled_sid = ho_enabled["sessionId"].as_str().expect("handoff sid");
+    let (_, snap_enabled) = harness
+        .call(
+            Method::GET,
+            &format!("/api/sessions/{ho_enabled_sid}"),
+            None,
+        )
+        .await;
+    let enabled_text = serde_json::to_string(&snap_enabled).unwrap();
+    assert!(
+        enabled_text.contains("E2E_UTILITY_HANDOFF_SUMMARY_OK"),
+        "expected utility summary in handoff brief: {enabled_text}"
+    );
+    let _ = wait_for_session_idle(&harness, ho_enabled_sid).await;
+    let _ = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ho_enabled_sid}/archive"),
+            Some(json!({})),
+        )
+        .await;
+
+    let (st, _) = harness
+        .call(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "utilityModel": {
+                    "provider": "claude",
+                    "model": "haiku-4.5",
+                    "jobs": { "handoffSummaries": false }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let disabled_calls = harness
+        .server()
+        .set_test_utility_model_outcome(Some(Ok("SHOULD_NOT_BE_CALLED".to_string())));
+    let (st, ho_disabled) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{source_sid}/handoff"),
+            Some(json!({ "provider": "claude", "model": "haiku-4.5" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ho_disabled}");
+    assert_eq!(
+        disabled_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "disabled handoffSummaries must make 0 calls"
+    );
+    let ho_disabled_sid = ho_disabled["sessionId"].as_str().expect("disabled sid");
+    let (_, snap_disabled) = harness
+        .call(
+            Method::GET,
+            &format!("/api/sessions/{ho_disabled_sid}"),
+            None,
+        )
+        .await;
+    let disabled_text = serde_json::to_string(&snap_disabled).unwrap();
+    assert!(
+        disabled_text.contains("Its last reply:"),
+        "disabled handoffSummaries must fall back to last reply quote: {disabled_text}"
+    );
+    assert!(
+        !disabled_text.contains("SHOULD_NOT_BE_CALLED"),
+        "disabled handoffSummaries leaked mock text: {disabled_text}"
+    );
+    let _ = wait_for_session_idle(&harness, ho_disabled_sid).await;
+    let _ = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ho_disabled_sid}/archive"),
+            Some(json!({})),
+        )
+        .await;
+
+    let (st, _) = harness
+        .call(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "utilityModel": {
+                    "provider": "claude",
+                    "model": "haiku-4.5",
+                    "jobs": { "handoffSummaries": true }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let timeout_calls = harness
+        .server()
+        .set_test_utility_model_outcome(Some(Err("timeout")));
+    let (st, ho_timeout) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{source_sid}/handoff"),
+            Some(json!({ "provider": "claude", "model": "haiku-4.5" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ho_timeout}");
+    assert!(
+        timeout_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "expected executor call before timeout fallback"
+    );
+    let ho_timeout_sid = ho_timeout["sessionId"].as_str().expect("timeout sid");
+    let (_, snap_timeout) = harness
+        .call(
+            Method::GET,
+            &format!("/api/sessions/{ho_timeout_sid}"),
+            None,
+        )
+        .await;
+    let timeout_text = serde_json::to_string(&snap_timeout).unwrap();
+    assert!(
+        timeout_text.contains("Its last reply:"),
+        "timeout must fall back to last reply quote: {timeout_text}"
+    );
+
+    harness.shutdown().await;
+}

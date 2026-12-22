@@ -567,6 +567,25 @@ pub fn render_handoff_summary_block(
     format!("[Conversation Summary]\n{}", parts.join("\n\n"))
 }
 
+pub(crate) async fn render_handoff_summary_block_with_executor(
+    open_items: &[LiveOpenItemRef],
+    checkpoint_summary: &str,
+    settings: &serde_json::Value,
+    dedup_key: &str,
+    executor: Option<&std::sync::Arc<dyn crate::utility_model::UtilityModelExecutor>>,
+    dedup: Option<&crate::utility_model::UtilityDedupCache>,
+) -> String {
+    let routed = crate::utility_model::resolve_handoff_summary_with_executor(
+        settings,
+        dedup_key,
+        checkpoint_summary,
+        dedup,
+        executor,
+    )
+    .await;
+    render_handoff_summary_block(open_items, &routed)
+}
+
 /// Single clean DB seam called by `bot_chat_runner` to persist a DC1-safe, watermarked `af-checkpoint/2` checkpoint.
 #[cfg(any(test, feature = "test-support"))]
 pub fn compact_bot_conversation_checkpoint_structured(

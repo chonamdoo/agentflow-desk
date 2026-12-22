@@ -3035,8 +3035,36 @@ impl FactorySupervisor {
                         kind,
                         priority,
                     } => {
-                        let notice =
+                        let mut notice =
                             build_inbox_notice(project_id, &row.state, &item_id, kind, priority);
+                        let already_open = self
+                            .ports
+                            .inbox
+                            .open_kind(project_id, &item_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if !already_open
+                            && let Some(detail_text) = notice.detail.as_deref()
+                            && detail_text.chars().count() > 200
+                        {
+                            let settings = af_desk_db::read_settings_json(&self.data_dir);
+                            let first_line = detail_text
+                                .lines()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("");
+                            if let Some(summary) = crate::utility_model::resolve_notice_summary(
+                                &settings,
+                                &format!("factory:{project_id}:{item_id}"),
+                                detail_text,
+                            ) && summary.trim() != first_line
+                                && !detail_text.starts_with(summary.trim())
+                            {
+                                notice.detail = Some(format!("{summary}\n\n{detail_text}"));
+                            }
+                        }
                         match self.ports.inbox.raise(notice).await {
                             Ok(()) => {
                                 raised = raised.saturating_add(1);
@@ -4305,7 +4333,7 @@ fn parse_github_origin_from_git_config(repo_root: &Path) -> Option<RepoRef> {
     None
 }
 
-fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
+pub(crate) fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
     let stripped = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("http://github.com/"))

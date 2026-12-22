@@ -956,6 +956,18 @@ impl ServerState {
                         shutdown_tx.subscribe(),
                     );
                 }
+                if config.host_mode == HostMode::Normal
+                    && config.legacy_upstream.is_none()
+                    && std::env::var("AFDESK_DISABLE_PR_FEEDBACK_POLL").as_deref() != Ok("1")
+                {
+                    crate::session_pr_feedback::spawn_session_pr_feedback_poller(
+                        Arc::clone(sched_db),
+                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch4_state),
+                        dir.clone(),
+                        shutdown_tx.subscribe(),
+                    );
+                }
             }
             if config.host_mode == HostMode::Normal
                 && let Some(fleet_db) = &db
@@ -1535,6 +1547,49 @@ impl RunningServer {
             .test_provider_exec_env
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = env;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_utility_model_outcome(
+        &self,
+        outcome: Option<Result<String, &'static str>>,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        struct TestUtilityExec {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            outcome: Result<String, &'static str>,
+        }
+        impl crate::utility_model::UtilityModelExecutor for TestUtilityExec {
+            fn execute<'a>(
+                &'a self,
+                _provider: &'a str,
+                _model: Option<&'a str>,
+                _request: &'a crate::utility_model::UtilityModelRequest,
+            ) -> crate::utility_model::UtilityModelFuture<'a> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let res = match &self.outcome {
+                    Ok(text) => Ok(text.clone()),
+                    Err("timeout") => Err(crate::utility_model::UtilityModelError::Timeout),
+                    Err(code) => Err(crate::utility_model::UtilityModelError::Failed(
+                        (*code).to_string(),
+                    )),
+                };
+                Box::pin(async move { res })
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exec = outcome.map(|o| {
+            Arc::new(TestUtilityExec {
+                calls: Arc::clone(&calls),
+                outcome: o,
+            }) as Arc<dyn crate::utility_model::UtilityModelExecutor>
+        });
+        *self
+            .state
+            .batch3_state
+            .test_utility_executor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = exec;
+        calls
     }
 
     #[cfg(any(test, feature = "test-support"))]

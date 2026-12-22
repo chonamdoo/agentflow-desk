@@ -147,7 +147,10 @@ fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {
         .env("GIT_TERMINAL_PROMPT", "0");
 }
 
-async fn run_isolated_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+pub(crate) async fn run_isolated_git(
+    workdir: &Path,
+    args: &[&str],
+) -> Result<std::process::Output, String> {
     let mut cmd = crate::git_env::git_tokio_command();
     configure_isolated_git_cmd(&mut cmd, workdir);
     cmd.args(args)
@@ -648,6 +651,7 @@ struct DerivedBriefParams<'a> {
     last_turn: Option<&'a TurnRecord>,
     edited_paths: &'a [String],
     extra_user_text: Option<&'a str>,
+    handoff_summary: Option<&'a str>,
     install_token: &'a str,
 }
 
@@ -765,9 +769,12 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
             .collect();
         sections.push(format!("## Later requests\n\n{}", later.join("\n")));
     }
-    let mut progress = vec![match last_reply {
-        Some(reply) => format!("Its last reply:\n\n{}", clip_str(&reply, 4_000)),
-        None => "It didn't reply yet.".to_string(),
+    let mut progress = vec![match (kind, p.handoff_summary, last_reply) {
+        (DerivedKind::Handoff, Some(summary), _) if !summary.trim().is_empty() => {
+            format!("Where it got to:\n\n{}", clip_str(summary.trim(), 4_000))
+        }
+        (_, _, Some(reply)) => format!("Its last reply:\n\n{}", clip_str(&reply, 4_000)),
+        (_, _, None) => "It didn't reply yet.".to_string(),
     }];
     if let Some(turn) = last_turn
         && (turn.status == "failed" || turn.status == "interrupted")
@@ -1405,6 +1412,48 @@ async fn run_handoff_or_review(
         forked_from["reviewedSha"] = json!(head);
         review.instructions(&base_branch, head, ctx.install_token)
     });
+    let handoff_summary = if kind == DerivedKind::Handoff {
+        let last_reply = snapshot.root_items.iter().rev().find_map(|item| {
+            (item.get("kind").and_then(Value::as_str) == Some("assistant_message"))
+                .then(|| item.get("text").and_then(Value::as_str))
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_redacted_text(s, ctx.install_token))
+        });
+        if let Some(reply) = last_reply {
+            let settings = af_desk_db::read_settings_json(ctx.data_dir);
+            let cp_label = latest_cp
+                .as_ref()
+                .map(|c| c.index.to_string())
+                .or_else(|| snapshot.last_turn.as_ref().map(|t| t.id.clone()))
+                .unwrap_or_else(|| "none".to_string());
+            let dedup_key = format!(
+                "handoff:derived:{}:{cp_label}:{}",
+                source.id,
+                crate::utility_model::digest_hex(&reply)
+            );
+            let exec = crate::utility_model::make_utility_executor(
+                Arc::clone(ctx.db),
+                Arc::clone(ctx.state),
+                ctx.data_dir.to_path_buf(),
+            );
+            let resolved = crate::utility_model::resolve_handoff_summary_with_executor(
+                &settings,
+                &dedup_key,
+                &reply,
+                None,
+                Some(&exec),
+            )
+            .await;
+            let trimmed = resolved.trim();
+            (!trimmed.is_empty() && trimmed != reply.trim()).then(|| trimmed.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let brief = build_derived_brief(DerivedBriefParams {
         kind,
         source: &source,
@@ -1418,6 +1467,7 @@ async fn run_handoff_or_review(
         last_turn: snapshot.last_turn.as_ref(),
         edited_paths: &snapshot.edited_paths,
         extra_user_text: extra_text.as_deref(),
+        handoff_summary: handoff_summary.as_deref(),
         install_token: ctx.install_token,
     });
 

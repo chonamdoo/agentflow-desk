@@ -141,7 +141,42 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
     let state = normalize_github_pr_state(str_field(item, "state", None), is_draft);
     let head_sha = str_field(item, "headRefOid", Some("headSha"))
         .or_else(|| str_field(item, "head_sha", None));
-    Some(serde_json::json!({
+    let head_repository = item
+        .get("headRepository")
+        .and_then(|hr| {
+            let name = hr
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let owner = item
+                .get("headRepositoryOwner")
+                .and_then(|o| o.get("login").and_then(Value::as_str))
+                .or_else(|| {
+                    hr.get("owner")
+                        .and_then(|o| o.get("login").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (owner, name) {
+                (Some(o), Some(n)) => Some(format!("{o}/{n}").to_ascii_lowercase()),
+                _ => hr
+                    .get("nameWithOwner")
+                    .or_else(|| hr.get("full_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase()),
+            }
+        })
+        .or_else(|| {
+            item.get("headRepository")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+        });
+    let mut pr = serde_json::json!({
         "number": number, "title": title, "state": state, "isDraft": is_draft, "url": url,
         "headBranch": item["headRefName"].as_str().unwrap_or(""), "baseBranch": item["baseRefName"].as_str().unwrap_or(""),
         "headSha": head_sha,
@@ -151,7 +186,13 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
         "mergeable": normalize_github_mergeable(item["mergeable"].as_str()),
         "createdAt": item["createdAt"].as_str(), "updatedAt": item["updatedAt"].as_str(),
         "mergedAt": item["mergedAt"].as_str(), "closedAt": item["closedAt"].as_str(),
-    }))
+    });
+    if let Some(hr) = head_repository
+        && let Some(obj) = pr.as_object_mut()
+    {
+        obj.insert("headRepository".into(), Value::String(hr));
+    }
+    Some(pr)
 }
 
 fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
@@ -428,7 +469,7 @@ impl GhCli {
 
     pub async fn sync_project_prs(&self, repo: &RepoRef) -> Result<Vec<Value>, PortError> {
         let slug = repo.slug();
-        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,statusCheckRollup,author,reviewDecision,mergeable,createdAt,updatedAt,mergedAt,closedAt";
+        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,author,reviewDecision,mergeable,createdAt,updatedAt,mergedAt,closedAt";
         self.run_gh_list(
             &[
                 "pr", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,
@@ -441,7 +482,7 @@ impl GhCli {
 
     pub async fn view_pr_details(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {
         let (num_s, slug) = (number.to_string(), repo.slug());
-        let f = "number,title,state,isDraft,url,author,headRefName,baseRefName,headRefOid,statusCheckRollup,reviewDecision,reviews,mergeable,mergeStateStatus,commits,body,additions,deletions,changedFiles,files,createdAt,updatedAt,mergedAt,closedAt";
+        let f = "number,title,state,isDraft,url,author,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,reviewDecision,reviews,mergeable,mergeStateStatus,commits,body,additions,deletions,changedFiles,files,createdAt,updatedAt,mergedAt,closedAt";
         let raw = self
             .run_gh_json(
                 &["pr", "view", &num_s, "--repo", &slug, "--json", f],
@@ -487,6 +528,21 @@ impl GhCli {
             }
         }
         Ok(pr)
+    }
+
+    pub(crate) async fn view_pr_review_comments(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+    ) -> Result<Vec<Value>, PortError> {
+        if number == 0 {
+            return Err(PortError::ParseError("PR number must be positive".into()));
+        }
+        let path = format!("repos/{}/pulls/{number}/comments?per_page=30", repo.slug());
+        let raw = self
+            .run_gh_json(&["api", &path], "gh pr review comments")
+            .await?;
+        Ok(raw.as_array().cloned().unwrap_or_default())
     }
 
     pub(super) async fn check_spot_check_label(
