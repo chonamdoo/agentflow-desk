@@ -110,11 +110,13 @@ impl AgyUsageProbeOptions {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_class_b_off(mut self, off: bool) -> Self {
         self.class_b_off = Some(off);
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_isolated_accounts(mut self, allow: bool) -> Self {
         self.allow_isolated_accounts = allow;
         self

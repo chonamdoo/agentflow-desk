@@ -506,6 +506,7 @@ fn add_abs_deny_target(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_claude_session_isolation_settings_json_for_env(
     synthetic_home: Option<&Path>,
     claude_config_dir: Option<&Path>,
@@ -585,6 +586,7 @@ pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_claude_session_isolation_settings_json(
     synthetic_home: Option<&Path>,
 ) -> Result<String, ProviderError> {

@@ -183,23 +183,21 @@ impl SetupProbeEnv {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_agy_usage_probe(mut self, enabled: bool) -> Self {
         self.agy_usage_probe_enabled = enabled;
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_agy_usage_probe_timeout(mut self, timeout: Duration) -> Self {
         self.agy_usage_probe_timeout = timeout;
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_class_b_off(mut self, off: bool) -> Self {
         self.class_b_off_override = Some(off);
-        self
-    }
-
-    pub fn with_agy_home(mut self, agy_home: PathBuf) -> Self {
-        self.agy_home_override = Some(agy_home);
         self
     }
 
