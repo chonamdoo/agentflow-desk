@@ -270,7 +270,7 @@ fn qa_evidence_reads_prefer_structured_host_columns_over_record_json() {
             rusqlite::params![
                 "ev-conflict-1",
                 json!({
-                    "evidenceId": "ev-conflict-1",
+                    "evidenceId": "spoofed-id",
                     "hostCli": "spoofed-cli",
                     "externalManualHandoff": false,
                     "submittedBy": "spoofed-user",
@@ -287,6 +287,7 @@ fn qa_evidence_reads_prefer_structured_host_columns_over_record_json() {
     let one = db
         .get_qa_evidence("ev-conflict-1")
         .expect("get_qa_evidence");
+    assert_eq!(one["evidenceId"], "ev-conflict-1");
     assert_eq!(one["hostCli"], "codex");
     assert_eq!(one["externalManualHandoff"], true);
     assert_eq!(one["submittedBy"], "owner-host");
@@ -297,9 +298,15 @@ fn qa_evidence_reads_prefer_structured_host_columns_over_record_json() {
         .list_qa_evidence(Some("proj-ev"), Some("run-ev"), Some("release_build"))
         .expect("list_qa_evidence");
     assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["evidenceId"], "ev-conflict-1");
     assert_eq!(listed[0]["hostCli"], "codex");
     assert_eq!(listed[0]["externalManualHandoff"], true);
     assert_eq!(listed[0]["submittedBy"], "owner-host");
     assert_ne!(listed[0]["submittedAt"], "1970-01-01T00:00:00Z");
     assert_eq!(listed[0]["verdict"]["status"], "pass");
+
+    let matched = db
+        .find_qa_evidence_ids_matching(|id| id == "ev-conflict-1")
+        .expect("find matching");
+    assert_eq!(matched, vec!["ev-conflict-1".to_string()]);
 }

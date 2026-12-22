@@ -12,6 +12,7 @@ const MAX_MORU_FRAME_STRIP_FRAMES: u64 = 16;
 const MAX_MORU_FRAME_STRIP_DURATION_SEC: f64 = 10.0;
 const MAX_MORU_FRAME_STRIP_FPS: f64 = 4.0;
 const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const LEGACY_EVIDENCE_ID_PREFIX: &str = "qa-legacy-";
 
 const QA_EVIDENCE_LAYERS: [&str; 5] = [
     "release_build",
@@ -62,19 +63,6 @@ const QA_MANUAL_CHECK_KINDS: [&str; 4] = [
 const QA_STORES: [&str; 2] = ["google_play", "apple_app_store"];
 const QA_STORE_DECISIONS: [&str; 5] = ["approved", "rejected", "in_review", "pending", "unknown"];
 const QA_STORE_ATTRIBUTIONS: [&str; 2] = ["official_notice_verified", "user_reported_unverified"];
-
-const QA_VERDICT_STATUSES: [&str; 10] = [
-    "observed_valid",
-    "transition_unconfirmed",
-    "not_comparable",
-    "build_unverified",
-    "blocked_or_incomplete",
-    "human_play_required",
-    "superseded_previous_build",
-    "device_policy_rejected",
-    "unverified_source",
-    "user_reported_unverified",
-];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct QaEvidenceListQueryParams {
@@ -157,7 +145,7 @@ pub(crate) fn prepare_qa_evidence_submission(body: &mut Value) -> Result<(), Str
         return Err("Expected a JSON object".to_string());
     };
     if let Some(evidence_id) = obj.get("evidenceId") {
-        let Some(s) = evidence_id.as_str().filter(|v| is_safe_segment_id(v)) else {
+        let Some(s) = evidence_id.as_str().filter(|v| is_canonical_evidence_id(v)) else {
             return Err("Invalid evidenceId".to_string());
         };
         obj.insert("evidenceId".to_string(), Value::String(s.to_string()));
@@ -193,6 +181,7 @@ pub(crate) fn prepare_qa_evidence_submission(body: &mut Value) -> Result<(), Str
     if !obj.contains_key("externalManualHandoff") {
         obj.insert("externalManualHandoff".to_string(), Value::Bool(true));
     }
+    obj.remove("verdict");
     let serial_hash = obj
         .remove("rawDeviceSerial")
         .and_then(|v| v.as_str().map(str::trim).map(ToString::to_string))
@@ -248,11 +237,10 @@ pub(crate) fn normalize_qa_evidence_record(
         .or_else(|| raw.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let evidence_id = if is_safe_segment_id(raw_evidence_id) {
+    let evidence_id = if is_canonical_evidence_id(raw_evidence_id) {
         raw_evidence_id.to_string()
     } else {
-        let digest = sha256_lower_hex(raw_evidence_id.as_bytes());
-        format!("qa-legacy-{}", &digest[..16])
+        legacy_evidence_alias(raw_evidence_id)
     };
     let project_id = raw
         .get("projectId")
@@ -303,11 +291,17 @@ pub(crate) fn normalize_qa_evidence_record(
         .get("unverifiedScopeNote")
         .and_then(Value::as_str)
         .and_then(|s| sanitize_trimmed_text(s, 400));
-    let verdict = normalize_verdict(
-        raw.get("verdict"),
-        layer,
-        &build,
-        manual_verification.as_ref(),
+    let verdict = compute_qa_evidence_verdict(
+        &QaEvidenceVerdictInput {
+            layer,
+            build: &build,
+            device: device.as_ref(),
+            triage: triage.as_ref(),
+            transitions: &transitions,
+            static_preflight: static_preflight.as_ref(),
+            manual_verification: manual_verification.as_ref(),
+            store_decision: store_decision.as_ref(),
+        },
         query,
     );
 
@@ -392,6 +386,30 @@ fn sanitize_trimmed_text(value: &str, max_len: usize) -> Option<String> {
     } else {
         Some(final_trimmed.to_string())
     }
+}
+
+pub(crate) fn is_legacy_evidence_alias(value: &str) -> bool {
+    value
+        .strip_prefix(LEGACY_EVIDENCE_ID_PREFIX)
+        .is_some_and(|hex| is_lower_hex_len(hex, 64))
+}
+
+pub(crate) fn is_canonical_evidence_id(value: &str) -> bool {
+    is_safe_segment_id(value) && !value.contains("..") && !is_legacy_evidence_alias(value)
+}
+
+pub(crate) fn legacy_evidence_alias(raw_id: &str) -> String {
+    format!(
+        "{LEGACY_EVIDENCE_ID_PREFIX}{}",
+        sha256_lower_hex(raw_id.as_bytes())
+    )
+}
+
+pub(crate) fn artifact_relative_path(obj: &Map<String, Value>) -> Option<&str> {
+    obj.get("relativePath")
+        .or_else(|| obj.get("relPath"))
+        .or_else(|| obj.get("path"))
+        .and_then(Value::as_str)
 }
 
 fn is_safe_segment_id(value: &str) -> bool {
@@ -483,7 +501,7 @@ fn is_ntfs_short_name(stem: &str) -> bool {
     !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_safe_relative_evidence_path(path: &str) -> bool {
+pub(crate) fn is_safe_relative_evidence_path(path: &str) -> bool {
     if path.is_empty() || path.encode_utf16().count() > 256 || path != path.trim() {
         return false;
     }
@@ -789,23 +807,19 @@ fn normalize_static_preflight(raw: Option<&Value>, fallback_ts: &str) -> Option<
     let blocking_count = obj
         .get("blockingCount")
         .and_then(Value::as_u64)
-        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)
-        .unwrap_or(0);
+        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)?;
     let high_severity_remaining = obj
         .get("highSeverityRemaining")
         .and_then(Value::as_u64)
-        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)
-        .unwrap_or(0);
+        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)?;
     let unchecked_count = obj
         .get("uncheckedCount")
         .and_then(Value::as_u64)
-        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)
-        .unwrap_or(0);
+        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)?;
     let exception_count = obj
         .get("exceptionCount")
         .and_then(Value::as_u64)
-        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)
-        .unwrap_or(0);
+        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)?;
     let coverage_complete = obj
         .get("coverageComplete")
         .and_then(Value::as_bool)
@@ -988,26 +1002,20 @@ fn normalize_artifacts(raw: Option<&Value>, fallback_ts: &str) -> Vec<Value> {
         if !artifact_mime_allowed_for_kind(kind, mime_type) {
             continue;
         }
-        let Some(relative_path) = obj
-            .get("relativePath")
-            .or_else(|| obj.get("relPath"))
-            .or_else(|| obj.get("path"))
-            .and_then(Value::as_str)
-            .filter(|p| {
-                is_safe_relative_evidence_path(p) && artifact_extension_matches_mime(p, mime_type)
-            })
-        else {
+        let Some(relative_path) = artifact_relative_path(obj).filter(|p| {
+            is_safe_relative_evidence_path(p) && artifact_extension_matches_mime(p, mime_type)
+        }) else {
             continue;
         };
         let Some(sha256) = normalize_lower_hex(obj.get("sha256"), 64) else {
             continue;
         };
-        let size_bytes = match obj.get("sizeBytes") {
-            Some(v) => match v.as_u64().filter(|n| *n <= MAX_QA_ARTIFACT_SIZE_BYTES) {
-                Some(n) => n,
-                None => continue,
-            },
-            None => 0,
+        let Some(size_bytes) = obj
+            .get("sizeBytes")
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= MAX_QA_ARTIFACT_SIZE_BYTES)
+        else {
+            continue;
         };
         let captured_at = obj
             .get("capturedAt")
@@ -1063,77 +1071,486 @@ fn normalize_artifacts(raw: Option<&Value>, fallback_ts: &str) -> Vec<Value> {
     out
 }
 
-fn normalize_verdict(
-    raw: Option<&Value>,
-    layer: &str,
-    build: &Value,
-    manual_verification: Option<&Value>,
-    query: Option<&QaEvidenceListQueryParams>,
+fn make_verdict(
+    status: &str,
+    reasons: Vec<String>,
+    blocking_and_incomplete_coexist: bool,
 ) -> Value {
-    let obj = raw.and_then(Value::as_object);
-    let mut status = obj
-        .and_then(|m| m.get("status"))
-        .and_then(Value::as_str)
-        .filter(|s| QA_VERDICT_STATUSES.contains(s))
-        .unwrap_or_else(|| {
-            if build
-                .get("sourceCommitSha")
-                .and_then(Value::as_str)
-                .is_none()
-            {
-                "build_unverified"
-            } else {
-                "unverified_source"
-            }
-        });
-    let mut reasons: Vec<String> = obj
-        .and_then(|m| m.get("reasons"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter_map(|s| sanitize_trimmed_text(s, 200))
-                .take(MAX_QA_VERDICT_REASONS)
-                .collect()
-        })
-        .unwrap_or_default();
-    let blocking_and_incomplete_coexist = obj
-        .and_then(|m| m.get("blockingAndIncompleteCoexist"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    if layer == "manual_verification"
-        && let Some(q) = query
-    {
-        let build_stale = q.current_build_sha.as_deref().is_some_and(|cur| {
-            manual_verification
-                .and_then(|m| m.get("targetBuildSha"))
-                .and_then(Value::as_str)
-                != Some(cur)
-        });
-        let decl_stale = q.current_declaration_version.as_deref().is_some_and(|cur| {
-            manual_verification
-                .and_then(|m| m.get("declarationVersion"))
-                .and_then(Value::as_str)
-                != Some(cur)
-        });
-        if build_stale || decl_stale {
-            status = "superseded_previous_build";
-            let reason = "Manual verification targeted an earlier build or declaration".to_string();
-            if !reasons.contains(&reason) && reasons.len() < MAX_QA_VERDICT_REASONS {
-                reasons.push(reason);
-            }
-        }
-    }
-
+    let sanitized_reasons: Vec<String> = reasons
+        .into_iter()
+        .filter_map(|r| sanitize_trimmed_text(&r, 200))
+        .take(MAX_QA_VERDICT_REASONS)
+        .collect();
     json!({
         "status": status,
-        "reasons": reasons,
+        "reasons": sanitized_reasons,
         "blockingAndIncompleteCoexist": blocking_and_incomplete_coexist,
         "isStoreApproval": false,
         "isAfRunDone": false,
         "isM6ObserveGate": false,
     })
+}
+
+fn verdict_for_release_build(build: &Value) -> Value {
+    let mut reasons = Vec::new();
+    if build
+        .get("sourceCommitSha")
+        .and_then(Value::as_str)
+        .is_none()
+    {
+        reasons.push("Missing source commit SHA".to_string());
+    }
+    if build
+        .get("artifactSha256")
+        .and_then(Value::as_str)
+        .is_none()
+    {
+        reasons.push("Missing release artifact SHA-256 digest".to_string());
+    }
+    if build.get("versionCode").and_then(Value::as_u64).is_none() {
+        reasons.push("Missing versionCode".to_string());
+    }
+    let variant = build
+        .get("buildVariant")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if !matches!(variant, "release" | "internal_test") {
+        reasons.push("Debug or unknown build cannot serve as release build evidence".to_string());
+    }
+    if !reasons.is_empty() {
+        return make_verdict("build_unverified", reasons, false);
+    }
+    make_verdict(
+        "observed_valid",
+        vec!["Release build identity recorded (not store approval)".to_string()],
+        false,
+    )
+}
+
+fn verdict_for_android_qa(
+    build: &Value,
+    device: Option<&Value>,
+    triage: Option<&Value>,
+    transitions: &[Value],
+) -> Value {
+    if build
+        .get("sourceCommitSha")
+        .and_then(Value::as_str)
+        .is_none()
+    {
+        return make_verdict(
+            "build_unverified",
+            vec!["Installed build cannot be matched to a verified source commit SHA".to_string()],
+            false,
+        );
+    }
+    let Some(dev) = device else {
+        return make_verdict(
+            "device_policy_rejected",
+            vec!["Missing test device context".to_string()],
+            false,
+        );
+    };
+    let mut device_reasons = Vec::new();
+    if !dev
+        .get("dedicatedTestDevice")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        device_reasons
+            .push("Personal or non-dedicated device is rejected for QA evidence".to_string());
+    }
+    if !dev
+        .get("dedicatedTestAccount")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        device_reasons.push("Dedicated test account is required".to_string());
+    }
+    if !dev
+        .get("preCaptureConsentRecorded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        device_reasons.push(
+            "Pre-capture consent for screen transmission to host model is missing".to_string(),
+        );
+    }
+    if !device_reasons.is_empty() {
+        return make_verdict("device_policy_rejected", device_reasons, false);
+    }
+    if let Some(tr) = triage {
+        let access_status = tr
+            .get("accessStatus")
+            .and_then(Value::as_str)
+            .unwrap_or("unavailable");
+        if access_status != "matched" {
+            return make_verdict(
+                "build_unverified",
+                vec![format!("Triage correlation status is {access_status}")],
+                false,
+            );
+        }
+    }
+    for step in transitions {
+        let step_id = step
+            .get("stepId")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if !step
+            .get("baselinePresent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return make_verdict(
+                "not_comparable",
+                vec![format!(
+                    "Step {step_id}: baseline missing or lost after restart"
+                )],
+                false,
+            );
+        }
+        let base_serial = step.get("baselineSerialHash").and_then(Value::as_str);
+        let cand_serial = step.get("candidateSerialHash").and_then(Value::as_str);
+        if let (Some(b), Some(c)) = (base_serial, cand_serial)
+            && b != c
+        {
+            return make_verdict(
+                "not_comparable",
+                vec![format!(
+                    "Step {step_id}: baseline and candidate device serial mismatch"
+                )],
+                false,
+            );
+        }
+        let base_vp = step.get("baselineViewport").and_then(Value::as_str);
+        let cand_vp = step.get("candidateViewport").and_then(Value::as_str);
+        if let (Some(b), Some(c)) = (base_vp, cand_vp)
+            && b != c
+        {
+            return make_verdict(
+                "not_comparable",
+                vec![format!(
+                    "Step {step_id}: baseline and candidate screen resolution mismatch"
+                )],
+                false,
+            );
+        }
+    }
+    if transitions.iter().any(|step| {
+        !step
+            .get("uiNodesAvailable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }) {
+        return make_verdict(
+            "human_play_required",
+            vec![
+                "UI hierarchy lacks meaningful nodes for game canvas; human play verification required"
+                    .to_string(),
+            ],
+            false,
+        );
+    }
+    let mut unconfirmed_reasons = Vec::new();
+    for step in transitions {
+        let step_id = step
+            .get("stepId")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let preexisting = step
+            .get("conditionPreexistingTrue")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let action_sent = step
+            .get("actionSent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let matched = step
+            .get("verificationMatched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let confirmed = step
+            .get("observedBehaviorConfirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if preexisting {
+            unconfirmed_reasons.push(format!(
+                "Step {step_id}: condition was already true prior to action (not transition evidence)"
+            ));
+        } else if action_sent && (!matched || !confirmed) {
+            unconfirmed_reasons.push(format!(
+                "Step {step_id}: action sent without confirmed matching transition"
+            ));
+        }
+    }
+    if !unconfirmed_reasons.is_empty() {
+        return make_verdict("transition_unconfirmed", unconfirmed_reasons, false);
+    }
+    make_verdict(
+        "observed_valid",
+        vec![
+            "Device QA observation recorded (external observation only; not af run.done or M6 observe gate)"
+                .to_string(),
+        ],
+        false,
+    )
+}
+
+fn verdict_for_static_preflight(build: &Value, static_preflight: Option<&Value>) -> Value {
+    let Some(scan) = static_preflight else {
+        return make_verdict(
+            "unverified_source",
+            vec!["Missing static preflight summary".to_string()],
+            false,
+        );
+    };
+    let invocation_mode = scan
+        .get("invocationMode")
+        .and_then(Value::as_str)
+        .unwrap_or("other");
+    if invocation_mode != "standalone_guard" {
+        return make_verdict(
+            "unverified_source",
+            vec![format!(
+                "Invocation mode {invocation_mode} does not match standalone guard contract"
+            )],
+            false,
+        );
+    }
+    let expected_platform = scan
+        .get("expectedPlatform")
+        .and_then(Value::as_str)
+        .unwrap_or("both");
+    let actual_platform = scan
+        .get("actualPlatform")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut reasons = Vec::new();
+    if actual_platform == "web_only" {
+        reasons.push(format!(
+            "Web-only scan cannot satisfy {expected_platform} readiness"
+        ));
+    } else if actual_platform == "unknown"
+        || (expected_platform == "android" && actual_platform == "ios")
+        || (expected_platform == "ios" && actual_platform == "android")
+    {
+        reasons.push(format!(
+            "Platform mismatch: expected {expected_platform}, scanned {actual_platform}"
+        ));
+    }
+    let exit_code = scan.get("exitCode").and_then(Value::as_u64).unwrap_or(2);
+    let blocking_count = scan
+        .get("blockingCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let high_severity_remaining = scan
+        .get("highSeverityRemaining")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let unchecked_count = scan
+        .get("uncheckedCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let exception_count = scan
+        .get("exceptionCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let coverage_complete = scan
+        .get("coverageComplete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let has_blocking = blocking_count > 0 || exit_code == 2;
+    let has_incomplete = !coverage_complete || unchecked_count > 0 || exit_code == 1;
+    let coexist = has_blocking && has_incomplete;
+
+    if has_blocking {
+        reasons.push(format!("Blocking issues found ({blocking_count})"));
+    }
+    if has_incomplete {
+        reasons.push(format!(
+            "Incomplete scan coverage (unchecked: {unchecked_count})"
+        ));
+    }
+    if high_severity_remaining > 0 {
+        reasons.push(format!(
+            "High-severity findings remain ({high_severity_remaining})"
+        ));
+    }
+    if exception_count > 0 {
+        reasons.push(format!(
+            "Active scanner exceptions ({exception_count}) prevent automatic clear"
+        ));
+    }
+    if exit_code != 0 && !has_blocking && !has_incomplete {
+        reasons.push(format!("Non-zero exit code ({exit_code})"));
+    }
+    if !reasons.is_empty() {
+        return make_verdict("blocked_or_incomplete", reasons, coexist);
+    }
+    if build
+        .get("sourceCommitSha")
+        .and_then(Value::as_str)
+        .is_none()
+    {
+        return make_verdict(
+            "build_unverified",
+            vec!["Missing source commit SHA".to_string()],
+            false,
+        );
+    }
+    make_verdict(
+        "observed_valid",
+        vec!["Standalone static preflight clear (not runtime or store approval)".to_string()],
+        false,
+    )
+}
+
+fn verdict_for_manual_verification(
+    manual_verification: Option<&Value>,
+    query: Option<&QaEvidenceListQueryParams>,
+) -> Value {
+    let Some(manual) = manual_verification else {
+        return make_verdict(
+            "unverified_source",
+            vec!["Missing manual verification payload".to_string()],
+            false,
+        );
+    };
+    if !manual
+        .get("verifiedByHuman")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return make_verdict(
+            "unverified_source",
+            vec!["Manual check is not confirmed by a human".to_string()],
+            false,
+        );
+    }
+    if let Some(q) = query {
+        let build_stale = q
+            .current_build_sha
+            .as_deref()
+            .is_some_and(|cur| manual.get("targetBuildSha").and_then(Value::as_str) != Some(cur));
+        let decl_stale = q.current_declaration_version.as_deref().is_some_and(|cur| {
+            manual.get("declarationVersion").and_then(Value::as_str) != Some(cur)
+        });
+        if build_stale || decl_stale {
+            return make_verdict(
+                "superseded_previous_build",
+                vec!["Manual verification targeted an earlier build or declaration".to_string()],
+                false,
+            );
+        }
+    }
+    let has_target_build = manual
+        .get("targetBuildSha")
+        .and_then(Value::as_str)
+        .is_some();
+    let has_target_artifact = manual
+        .get("targetBuildArtifactSha256")
+        .and_then(Value::as_str)
+        .is_some();
+    if !has_target_build && !has_target_artifact {
+        return make_verdict(
+            "build_unverified",
+            vec!["Manual pass without target build SHA or artifact digest is rejected".to_string()],
+            false,
+        );
+    }
+    let check_kind = manual.get("checkKind").and_then(Value::as_str);
+    let web_url = manual.get("webUrl").and_then(Value::as_str);
+    if check_kind == Some("play_external_web_deletion") && web_url.is_none() {
+        return make_verdict(
+            "unverified_source",
+            vec!["Google Play external web deletion check requires a web URL".to_string()],
+            false,
+        );
+    }
+    make_verdict(
+        "observed_valid",
+        vec![
+            "Human manual verification recorded for target build (not store approval)".to_string(),
+        ],
+        false,
+    )
+}
+
+fn verdict_for_store_decision(store_decision: Option<&Value>) -> Value {
+    let Some(decision) = store_decision else {
+        return make_verdict(
+            "user_reported_unverified",
+            vec!["Missing store decision payload".to_string()],
+            false,
+        );
+    };
+    let has_ref = decision
+        .get("officialNoticeRef")
+        .and_then(Value::as_str)
+        .is_some();
+    let has_date = decision.get("noticeDate").and_then(Value::as_str).is_some();
+    let attribution = decision
+        .get("attribution")
+        .and_then(Value::as_str)
+        .unwrap_or("user_reported_unverified");
+    if !has_ref || !has_date || attribution == "user_reported_unverified" {
+        return make_verdict(
+            "user_reported_unverified",
+            vec![
+                "Store decision without official notice reference and date is marked user-reported (unverified)"
+                    .to_string(),
+            ],
+            false,
+        );
+    }
+    let store = decision
+        .get("store")
+        .and_then(Value::as_str)
+        .unwrap_or("store");
+    let outcome = decision
+        .get("decision")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    make_verdict(
+        "observed_valid",
+        vec![format!(
+            "External {store} notice recorded by human ({outcome})"
+        )],
+        false,
+    )
+}
+
+struct QaEvidenceVerdictInput<'a> {
+    layer: &'a str,
+    build: &'a Value,
+    device: Option<&'a Value>,
+    triage: Option<&'a Value>,
+    transitions: &'a [Value],
+    static_preflight: Option<&'a Value>,
+    manual_verification: Option<&'a Value>,
+    store_decision: Option<&'a Value>,
+}
+
+fn compute_qa_evidence_verdict(
+    input: &QaEvidenceVerdictInput<'_>,
+    query: Option<&QaEvidenceListQueryParams>,
+) -> Value {
+    match input.layer {
+        "release_build" => verdict_for_release_build(input.build),
+        "android_qa_observation" => {
+            verdict_for_android_qa(input.build, input.device, input.triage, input.transitions)
+        }
+        "static_preflight" => verdict_for_static_preflight(input.build, input.static_preflight),
+        "manual_verification" => verdict_for_manual_verification(input.manual_verification, query),
+        "store_decision" => verdict_for_store_decision(input.store_decision),
+        _ => make_verdict(
+            "unverified_source",
+            vec!["Unsupported QA evidence layer".to_string()],
+            false,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1142,7 +1559,8 @@ mod tests {
 
     use super::{
         JS_MAX_SAFE_INTEGER, QA_EVIDENCE_SCHEMA_VERSION, QaEvidenceListQueryParams,
-        build_qa_evidence_list_response, is_safe_relative_evidence_path, normalize_iso_utc,
+        build_qa_evidence_list_response, is_canonical_evidence_id, is_legacy_evidence_alias,
+        is_safe_relative_evidence_path, legacy_evidence_alias, normalize_iso_utc,
         normalize_qa_evidence_record, parse_qa_evidence_list_raw_query,
         prepare_qa_evidence_submission,
     };
@@ -1150,6 +1568,7 @@ mod tests {
     #[test]
     fn query_parser_accepts_valid_filters_and_rejects_empty_duplicate_or_unknown() {
         let sha40 = "a".repeat(40);
+        let sha40_alt = "b".repeat(40);
         let qs = format!(
             "projectId=proj-1&runId=run_1:a&layer=static_preflight&currentBuildSha={sha40}&currentDeclarationVersion=v2.1"
         );
@@ -1162,6 +1581,24 @@ mod tests {
         assert!(parse_qa_evidence_list_raw_query(Some("layer=")).is_err());
         assert!(parse_qa_evidence_list_raw_query(Some("unknown=")).is_err());
         assert!(parse_qa_evidence_list_raw_query(Some("layer=bad&layer=release_build")).is_err());
+        assert!(
+            parse_qa_evidence_list_raw_query(Some("layer=release_build&layer=static_preflight"))
+                .is_err()
+        );
+        assert!(parse_qa_evidence_list_raw_query(Some("projectId=p1&projectId=p2")).is_err());
+        assert!(parse_qa_evidence_list_raw_query(Some("runId=r1&runId=r2")).is_err());
+        assert!(
+            parse_qa_evidence_list_raw_query(Some(&format!(
+                "currentBuildSha={sha40}&currentBuildSha={sha40_alt}"
+            )))
+            .is_err()
+        );
+        assert!(
+            parse_qa_evidence_list_raw_query(Some(
+                "currentDeclarationVersion=v1&currentDeclarationVersion=v2"
+            ))
+            .is_err()
+        );
         assert!(parse_qa_evidence_list_raw_query(Some("layer=bogus_layer")).is_err());
         assert!(parse_qa_evidence_list_raw_query(Some("projectId=../escape")).is_err());
         assert!(parse_qa_evidence_list_raw_query(Some("extra=1")).is_err());
@@ -1209,6 +1646,13 @@ mod tests {
 
         let mut bad_id = json!({ "evidenceId": "ev@1" });
         assert!(prepare_qa_evidence_submission(&mut bad_id).is_err());
+
+        let mut dotdot_id = json!({ "evidenceId": "ev..1" });
+        assert!(prepare_qa_evidence_submission(&mut dotdot_id).is_err());
+
+        let reserved_alias = legacy_evidence_alias("ev@1");
+        let mut alias_id = json!({ "evidenceId": reserved_alias });
+        assert!(prepare_qa_evidence_submission(&mut alias_id).is_err());
     }
 
     #[test]
@@ -1343,6 +1787,344 @@ mod tests {
     fn invalid_legacy_evidence_ids_do_not_collapse_to_same_constant() {
         let r1 = normalize_qa_evidence_record(&json!({ "evidenceId": "ev@1" }), None);
         let r2 = normalize_qa_evidence_record(&json!({ "evidenceId": "ev@2" }), None);
-        assert_ne!(r1["evidenceId"], r2["evidenceId"]);
+        let id1 = r1["evidenceId"].as_str().expect("alias 1");
+        let id2 = r2["evidenceId"].as_str().expect("alias 2");
+        assert_ne!(id1, id2);
+        assert!(is_legacy_evidence_alias(id1));
+        assert!(is_legacy_evidence_alias(id2));
+        assert!(!is_canonical_evidence_id(id1));
+        assert!(!is_canonical_evidence_id("ev..1"));
+
+        let colliding_row = normalize_qa_evidence_record(&json!({ "evidenceId": id1 }), None);
+        let colliding_id = colliding_row["evidenceId"].as_str().expect("double alias");
+        assert_ne!(colliding_id, id1);
+        assert!(is_legacy_evidence_alias(colliding_id));
+    }
+
+    #[test]
+    fn static_preflight_drops_summary_and_artifacts_drop_missing_size_without_fabricating_zero() {
+        let base_preflight = json!({
+            "toolName": "guard",
+            "toolVersion": "1.0",
+            "appDirId": "android",
+            "exitCode": 0,
+            "blockingCount": 0,
+            "highSeverityRemaining": 0,
+            "uncheckedCount": 0,
+            "exceptionCount": 0
+        });
+        let valid_rec = normalize_qa_evidence_record(
+            &json!({ "evidenceId": "qa-pf-ok", "staticPreflight": base_preflight }),
+            None,
+        );
+        assert_eq!(valid_rec["staticPreflight"]["blockingCount"], 0);
+
+        for field in [
+            "blockingCount",
+            "highSeverityRemaining",
+            "uncheckedCount",
+            "exceptionCount",
+        ] {
+            let mut overflow = base_preflight.clone();
+            overflow[field] = json!(JS_MAX_SAFE_INTEGER + 1);
+            let rec = normalize_qa_evidence_record(
+                &json!({ "evidenceId": "qa-pf-overflow", "staticPreflight": overflow }),
+                None,
+            );
+            assert!(rec["staticPreflight"].is_null(), "overflow {field}");
+
+            let mut missing = base_preflight.clone();
+            missing.as_object_mut().expect("obj").remove(field);
+            let rec = normalize_qa_evidence_record(
+                &json!({ "evidenceId": "qa-pf-missing", "staticPreflight": missing }),
+                None,
+            );
+            assert!(rec["staticPreflight"].is_null(), "missing {field}");
+
+            let mut negative = base_preflight.clone();
+            negative[field] = json!(-1);
+            let rec = normalize_qa_evidence_record(
+                &json!({ "evidenceId": "qa-pf-neg", "staticPreflight": negative }),
+                None,
+            );
+            assert!(rec["staticPreflight"].is_null(), "negative {field}");
+        }
+
+        let sha64 = "c".repeat(64);
+        let rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-art-nosize",
+                "artifacts": [{
+                    "artifactId": "shot-nosize",
+                    "kind": "screenshot",
+                    "relativePath": "shots/ok.png",
+                    "mimeType": "image/png",
+                    "sha256": sha64
+                }]
+            }),
+            None,
+        );
+        assert_eq!(rec["artifacts"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn submission_prep_strips_client_supplied_verdict() {
+        let mut body = json!({
+            "projectId": "proj-1",
+            "layer": "static_preflight",
+            "verdict": {
+                "status": "observed_valid",
+                "reasons": ["forged"],
+                "blockingAndIncompleteCoexist": false,
+                "isStoreApproval": true,
+                "isAfRunDone": true,
+                "isM6ObserveGate": true
+            }
+        });
+        prepare_qa_evidence_submission(&mut body).expect("valid submission");
+        assert!(body.get("verdict").is_none());
+    }
+
+    #[test]
+    fn static_preflight_verdict_covers_coexist_incomplete_blocking_clean_missing_commit_and_forged()
+    {
+        let sha40 = "a".repeat(40);
+        let base_build = json!({
+            "platform": "android",
+            "packageName": "com.example.app",
+            "sourceCommitSha": sha40,
+            "artifactSha256": null,
+            "versionCode": 12,
+            "versionName": "1.0.12",
+            "buildVariant": "release",
+            "producer": "ci"
+        });
+        let clean_pf = json!({
+            "toolName": "compliance-guard",
+            "toolVersion": "1.0",
+            "invocationMode": "standalone_guard",
+            "appDirId": "android",
+            "expectedPlatform": "android",
+            "actualPlatform": "android",
+            "exitCode": 0,
+            "blockingCount": 0,
+            "highSeverityRemaining": 0,
+            "uncheckedCount": 0,
+            "exceptionCount": 0,
+            "coverageComplete": true
+        });
+
+        let mut coexist_pf = clean_pf.clone();
+        coexist_pf["blockingCount"] = json!(1);
+        coexist_pf["uncheckedCount"] = json!(2);
+        coexist_pf["coverageComplete"] = json!(false);
+        coexist_pf["exitCode"] = json!(2);
+        let coexist_rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-pf-coexist",
+                "layer": "static_preflight",
+                "build": base_build,
+                "staticPreflight": coexist_pf
+            }),
+            None,
+        );
+        assert_eq!(coexist_rec["verdict"]["status"], "blocked_or_incomplete");
+        assert_eq!(coexist_rec["verdict"]["blockingAndIncompleteCoexist"], true);
+
+        let mut incomplete_pf = clean_pf.clone();
+        incomplete_pf["uncheckedCount"] = json!(2);
+        incomplete_pf["coverageComplete"] = json!(false);
+        incomplete_pf["exitCode"] = json!(1);
+        let incomplete_rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-pf-incomplete",
+                "layer": "static_preflight",
+                "build": base_build,
+                "staticPreflight": incomplete_pf
+            }),
+            None,
+        );
+        assert_eq!(incomplete_rec["verdict"]["status"], "blocked_or_incomplete");
+        assert_eq!(
+            incomplete_rec["verdict"]["blockingAndIncompleteCoexist"],
+            false
+        );
+
+        let mut blocking_pf = clean_pf.clone();
+        blocking_pf["blockingCount"] = json!(1);
+        blocking_pf["exitCode"] = json!(2);
+        let blocking_rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-pf-blocking",
+                "layer": "static_preflight",
+                "build": base_build,
+                "staticPreflight": blocking_pf
+            }),
+            None,
+        );
+        assert_eq!(blocking_rec["verdict"]["status"], "blocked_or_incomplete");
+        assert_eq!(
+            blocking_rec["verdict"]["blockingAndIncompleteCoexist"],
+            false
+        );
+
+        let clean_rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-pf-clean",
+                "layer": "static_preflight",
+                "build": base_build,
+                "staticPreflight": clean_pf
+            }),
+            None,
+        );
+        assert_eq!(clean_rec["verdict"]["status"], "observed_valid");
+        assert_eq!(clean_rec["verdict"]["blockingAndIncompleteCoexist"], false);
+        assert_eq!(clean_rec["verdict"]["isStoreApproval"], false);
+        assert_eq!(clean_rec["verdict"]["isAfRunDone"], false);
+        assert_eq!(clean_rec["verdict"]["isM6ObserveGate"], false);
+
+        let mut no_commit_build = base_build.clone();
+        no_commit_build["sourceCommitSha"] = json!(null);
+        let no_commit_rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-pf-nocommit",
+                "layer": "static_preflight",
+                "build": no_commit_build,
+                "staticPreflight": clean_pf
+            }),
+            None,
+        );
+        assert_eq!(no_commit_rec["verdict"]["status"], "build_unverified");
+
+        let forged_rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-pf-forged",
+                "layer": "static_preflight",
+                "build": base_build,
+                "staticPreflight": coexist_pf,
+                "verdict": {
+                    "status": "observed_valid",
+                    "reasons": ["forged pass"],
+                    "blockingAndIncompleteCoexist": false,
+                    "isStoreApproval": true,
+                    "isAfRunDone": true,
+                    "isM6ObserveGate": true
+                }
+            }),
+            None,
+        );
+        assert_eq!(forged_rec["verdict"]["status"], "blocked_or_incomplete");
+        assert_eq!(forged_rec["verdict"]["blockingAndIncompleteCoexist"], true);
+        assert_eq!(forged_rec["verdict"]["isStoreApproval"], false);
+        assert_eq!(forged_rec["verdict"]["isAfRunDone"], false);
+        assert_eq!(forged_rec["verdict"]["isM6ObserveGate"], false);
+        assert!(
+            !forged_rec["verdict"]["reasons"]
+                .as_array()
+                .expect("reasons")
+                .iter()
+                .any(|r| r.as_str() == Some("forged pass"))
+        );
+
+        let mut hook_pf = clean_pf.clone();
+        hook_pf["invocationMode"] = json!("hook");
+        let hook_rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-pf-hook",
+                "layer": "static_preflight",
+                "build": base_build,
+                "staticPreflight": hook_pf
+            }),
+            None,
+        );
+        assert_eq!(hook_rec["verdict"]["status"], "unverified_source");
+
+        let mut web_only_pf = clean_pf;
+        web_only_pf["expectedPlatform"] = json!("both");
+        web_only_pf["actualPlatform"] = json!("web_only");
+        let web_only_rec = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-pf-webonly",
+                "layer": "static_preflight",
+                "build": base_build,
+                "staticPreflight": web_only_pf
+            }),
+            None,
+        );
+        assert_eq!(web_only_rec["verdict"]["status"], "blocked_or_incomplete");
+    }
+
+    #[test]
+    fn manual_and_other_layers_compute_conservative_verdicts_without_trusting_raw_verdict() {
+        let sha40 = "a".repeat(40);
+        let other_sha40 = "b".repeat(40);
+        let sha64 = "c".repeat(64);
+
+        let manual = json!({
+            "evidenceId": "qa-man-1",
+            "layer": "manual_verification",
+            "manualVerification": {
+                "checkKind": "in_app_account_deletion",
+                "checkedAt": "2026-12-22T02:00:00.000Z",
+                "targetBuildSha": sha40,
+                "targetBuildArtifactSha256": sha64,
+                "declarationVersion": "v1",
+                "deviceAlias": "pixel-1",
+                "webUrl": null,
+                "verifiedByHuman": true,
+                "summary": "Verified deletion"
+            }
+        });
+        let current_ok = normalize_qa_evidence_record(
+            &manual,
+            Some(&QaEvidenceListQueryParams {
+                current_build_sha: Some(sha40),
+                current_declaration_version: Some("v1".to_string()),
+                ..QaEvidenceListQueryParams::default()
+            }),
+        );
+        assert_eq!(current_ok["verdict"]["status"], "observed_valid");
+
+        let superseded = normalize_qa_evidence_record(
+            &manual,
+            Some(&QaEvidenceListQueryParams {
+                current_build_sha: Some(other_sha40),
+                ..QaEvidenceListQueryParams::default()
+            }),
+        );
+        assert_eq!(superseded["verdict"]["status"], "superseded_previous_build");
+
+        let unverified_release = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-rel-1",
+                "layer": "release_build",
+                "build": {
+                    "platform": "android",
+                    "packageName": "com.example.app",
+                    "buildVariant": "debug"
+                },
+                "verdict": { "status": "observed_valid" }
+            }),
+            None,
+        );
+        assert_eq!(unverified_release["verdict"]["status"], "build_unverified");
+
+        let missing_device_android = normalize_qa_evidence_record(
+            &json!({
+                "evidenceId": "qa-and-nodev",
+                "layer": "android_qa_observation",
+                "build": {
+                    "platform": "android",
+                    "packageName": "com.example.app",
+                    "sourceCommitSha": "a".repeat(40)
+                },
+                "verdict": { "status": "observed_valid" }
+            }),
+            None,
+        );
+        assert_eq!(
+            missing_device_android["verdict"]["status"],
+            "device_policy_rejected"
+        );
     }
 }

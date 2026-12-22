@@ -36,6 +36,7 @@ fn parse_json_str(raw: &str, fallback: Value) -> Value {
 }
 
 fn merge_qa_evidence_row(
+    evidence_id: String,
     record_json: &str,
     host_cli: String,
     external_manual_handoff: i64,
@@ -45,6 +46,7 @@ fn merge_qa_evidence_row(
 ) -> Value {
     let mut value = parse_json_str(record_json, json!({}));
     if let Some(obj) = value.as_object_mut() {
+        obj.insert("evidenceId".to_string(), Value::String(evidence_id));
         obj.insert("hostCli".to_string(), Value::String(host_cli));
         obj.insert(
             "externalManualHandoff".to_string(),
@@ -2186,7 +2188,7 @@ impl DeskDb {
         let lyr = layer.map(ToString::to_string);
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT record_json, host_cli, external_manual_handoff, \
+                "SELECT evidence_id, record_json, host_cli, external_manual_handoff, \
                  submitted_by, submitted_at, verdict_status \
                  FROM qa_evidence_records \
                  WHERE (?1 IS NULL OR project_id = ?1) \
@@ -2199,12 +2201,13 @@ impl DeskDb {
                     params![pid.as_deref(), rid.as_deref(), lyr.as_deref()],
                     |r| {
                         Ok(merge_qa_evidence_row(
-                            &r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(0)?,
+                            &r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
                             r.get::<_, String>(4)?,
-                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ))
                     },
                 )?
@@ -2213,11 +2216,33 @@ impl DeskDb {
         })
     }
 
+    pub fn find_qa_evidence_ids_matching<F>(&self, mut matches: F) -> Result<Vec<String>, DbError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT evidence_id FROM qa_evidence_records ORDER BY created_seq DESC")?;
+            let mut found = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let evidence_id: String = row.get(0)?;
+                if matches(&evidence_id) {
+                    found.push(evidence_id);
+                    if found.len() > 1 {
+                        break;
+                    }
+                }
+            }
+            Ok(found)
+        })
+    }
+
     pub fn get_qa_evidence(&self, evidence_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT record_json, host_cli, external_manual_handoff, \
+                    "SELECT evidence_id, record_json, host_cli, external_manual_handoff, \
                      submitted_by, submitted_at, verdict_status \
                      FROM qa_evidence_records WHERE evidence_id = ?1 LIMIT 1",
                     [evidence_id],
@@ -2225,15 +2250,17 @@ impl DeskDb {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
                             r.get::<_, String>(4)?,
-                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ))
                     },
                 )
                 .optional()?;
             let Some((
+                row_evidence_id,
                 raw,
                 host_cli,
                 external_manual_handoff,
@@ -2248,6 +2275,7 @@ impl DeskDb {
                 });
             };
             Ok(merge_qa_evidence_row(
+                row_evidence_id,
                 &raw,
                 host_cli,
                 external_manual_handoff,

@@ -15,8 +15,9 @@ use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_evidence_contract::{
-    build_qa_evidence_list_response, normalize_qa_evidence_record,
-    parse_qa_evidence_list_raw_query, prepare_qa_evidence_submission,
+    artifact_relative_path, build_qa_evidence_list_response, is_canonical_evidence_id,
+    is_legacy_evidence_alias, is_safe_relative_evidence_path, legacy_evidence_alias,
+    normalize_qa_evidence_record, parse_qa_evidence_list_raw_query, prepare_qa_evidence_submission,
 };
 use crate::routes_wave0::json_response_opts;
 
@@ -1979,13 +1980,11 @@ fn resolve_strict_qa_artifact_path(
     root: &Path,
     rel: &str,
 ) -> Result<PathBuf, (&'static str, String)> {
-    if rel.is_empty()
-        || rel.contains('\0')
-        || rel.starts_with('/')
-        || rel.starts_with('\\')
-        || Path::new(rel).is_absolute()
-    {
-        return Err(("invalid_path", "Artifact path must be relative".to_string()));
+    if !is_safe_relative_evidence_path(rel) || Path::new(rel).is_absolute() {
+        return Err((
+            "invalid_path",
+            "Artifact path is invalid or unsafe".to_string(),
+        ));
     }
     let canon_root = fs::canonicalize(root).map_err(|_| {
         (
@@ -2128,13 +2127,7 @@ fn verify_and_normalize_qa_submission_artifacts(
                 "Each artifact must be a JSON object".to_string(),
             ));
         };
-        let rel_path = aobj
-            .get("relativePath")
-            .or_else(|| aobj.get("relPath"))
-            .or_else(|| aobj.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let rel_path = artifact_relative_path(aobj).unwrap_or("").to_string();
         let bytes = read_strict_qa_artifact_bytes(
             root,
             &rel_path,
@@ -2181,6 +2174,45 @@ fn qa_evidence_artifact_root(ctx: &Batch3Context<'_>) -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.data_dir.join("qa-evidence"))
+}
+
+async fn fetch_qa_evidence_by_route_id(
+    ctx: &Batch3Context<'_>,
+    route_id: &str,
+) -> Result<Value, Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if is_legacy_evidence_alias(route_id) {
+        let target = route_id.to_string();
+        let matches = run_db(ctx.db, move |db| {
+            db.find_qa_evidence_ids_matching(|row_id| {
+                !is_canonical_evidence_id(row_id) && legacy_evidence_alias(row_id) == target
+            })
+        })
+        .await
+        .map_err(|err| db_error_response(err, &b1))?;
+        return match matches.as_slice() {
+            [] => Err(ctx.err(
+                StatusCode::NOT_FOUND,
+                "evidence_not_found",
+                &format!("QA evidence not found: {route_id}"),
+            )),
+            [resolved_id] => {
+                let eid = resolved_id.clone();
+                run_db(ctx.db, move |db| db.get_qa_evidence(&eid))
+                    .await
+                    .map_err(|err| db_error_response(err, &b1))
+            }
+            _ => Err(ctx.err(
+                StatusCode::CONFLICT,
+                "evidence_id_ambiguous",
+                "Multiple legacy QA evidence records share this alias",
+            )),
+        };
+    }
+    let eid = route_id.to_string();
+    run_db(ctx.db, move |db| db.get_qa_evidence(&eid))
+        .await
+        .map_err(|err| db_error_response(err, &b1))
 }
 
 async fn handle_harness_qa_evidence(
@@ -2291,7 +2323,7 @@ async fn handle_harness_qa_evidence(
                 .map(|()| body)
             })
             .await;
-            let body = match verified_body {
+            let mut body = match verified_body {
                 Ok(Ok(v)) => v,
                 Ok(Err((status, code, msg))) => return Some(ctx.err(status, code, &msg)),
                 Err(_) => {
@@ -2302,6 +2334,10 @@ async fn handle_harness_qa_evidence(
                     ));
                 }
             };
+            let computed_verdict = normalize_qa_evidence_record(&body, None)["verdict"].clone();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("verdict".to_string(), computed_verdict);
+            }
             let submitted_by = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
                 db.create_qa_evidence(&body, &submitted_by)
@@ -2338,10 +2374,9 @@ async fn handle_harness_qa_evidence(
                     "Invalid artifactId",
                 ));
             }
-            let eid = evidence_id.to_string();
-            let record = match run_db(ctx.db, move |db| db.get_qa_evidence(&eid)).await {
+            let record = match fetch_qa_evidence_by_route_id(ctx, evidence_id).await {
                 Ok(r) => r,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(resp) => return Some(resp),
             };
             let artifacts = record
                 .get("artifacts")
@@ -2369,10 +2404,8 @@ async fn handle_harness_qa_evidence(
                 ));
             };
             let rel_path = artifact
-                .get("relativePath")
-                .or_else(|| artifact.get("relPath"))
-                .or_else(|| artifact.get("path"))
-                .and_then(Value::as_str)
+                .as_object()
+                .and_then(artifact_relative_path)
                 .unwrap_or("");
             if rel_path.is_empty() {
                 return Some(ctx.err(
@@ -2445,14 +2478,12 @@ async fn handle_harness_qa_evidence(
                     "Invalid evidenceId",
                 ));
             }
-            let eid = rest.to_string();
-            let res = run_db(ctx.db, move |db| db.get_qa_evidence(&eid)).await;
-            return Some(match res {
+            return Some(match fetch_qa_evidence_by_route_id(ctx, rest).await {
                 Ok(record) => {
                     let normalized = normalize_qa_evidence_record(&record, None);
                     json_response_opts(StatusCode::OK, &normalized, ctx.csp_host, ctx.skip_csp)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(resp) => resp,
             });
         }
     }
@@ -2523,6 +2554,24 @@ mod qa_evidence_security_tests {
             .expect_err("nul rejected");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert_eq!(err.1, "invalid_path");
+
+        for unsafe_path in [
+            "shots/CON.png",
+            "shots/PROGRA~1.png",
+            ".agent-flow/ok.png",
+            "shots/./ok.png",
+        ] {
+            let mut unsafe_body = json!({
+                "artifacts": [{
+                    "relativePath": unsafe_path,
+                    "sha256": lower_sha
+                }]
+            });
+            let err = verify_and_normalize_qa_submission_artifacts(&root, &mut unsafe_body, 64)
+                .expect_err("unsafe path rejected");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{unsafe_path}");
+            assert_eq!(err.1, "invalid_path", "{unsafe_path}");
+        }
 
         #[cfg(unix)]
         {

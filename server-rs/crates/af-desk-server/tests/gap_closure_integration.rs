@@ -1694,6 +1694,11 @@ async fn qa_evidence_list_and_detail_conform_to_strict_contract() {
 
     let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
     fs::write(qa_root.join("qa/frames.png"), png_bytes).expect("write frames");
+    #[cfg(unix)]
+    {
+        fs::write(qa_root.join("qa/CON.png"), png_bytes).expect("write CON.png");
+        fs::write(qa_root.join("qa/PROGRA~1.png"), png_bytes).expect("write PROGRA~1.png");
+    }
     let png_sha = sha256_lower_hex(png_bytes);
     let sha40 = "a".repeat(40);
     let sha40_next = "b".repeat(40);
@@ -1707,7 +1712,7 @@ async fn qa_evidence_list_and_detail_conform_to_strict_contract() {
         legacy_upstream: None,
         shadow_log: None,
         lock_home,
-        data_dir: Some(data_dir),
+        data_dir: Some(data_dir.clone()),
         web_dir: None,
         migrations_dir: Some(migrations_dir()),
         version: "0.7.10-test".to_string(),
@@ -1783,6 +1788,17 @@ async fn qa_evidence_list_and_detail_conform_to_strict_contract() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_dup_layer}");
     assert_eq!(bad_dup_layer["error"]["code"], "invalid_request");
 
+    let (st, bad_dup_valid_layer) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/qa-evidence?layer=release_build&layer=static_preflight",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_dup_valid_layer}");
+    assert_eq!(bad_dup_valid_layer["error"]["code"], "invalid_request");
+
     let (st, bad_post_id) = http_req(
         port,
         token,
@@ -1793,6 +1809,96 @@ async fn qa_evidence_list_and_detail_conform_to_strict_contract() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_post_id}");
     assert_eq!(bad_post_id["error"]["code"], "invalid_request");
+
+    let (st, bad_dotdot_id) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({ "evidenceId": "ev..1", "projectId": "proj-qa-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_dotdot_id}");
+    assert_eq!(bad_dotdot_id["error"]["code"], "invalid_request");
+
+    let reserved_alias_id = format!("qa-legacy-{}", sha256_lower_hex(b"ev@legacy"));
+    let (st, bad_alias_id) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({ "evidenceId": reserved_alias_id, "projectId": "proj-qa-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_alias_id}");
+    assert_eq!(bad_alias_id["error"]["code"], "invalid_request");
+
+    for bad_path in ["qa/CON.png", "qa/PROGRA~1.png", "qa/./frames.png"] {
+        let (st, rejected) = http_req(
+            port,
+            token,
+            Method::POST,
+            "/api/qa-evidence",
+            Some(json!({
+                "projectId": "proj-qa-rejected",
+                "layer": "release_build",
+                "artifacts": [{
+                    "artifactId": "bad-path",
+                    "kind": "moru_screenshot_jpeg",
+                    "relativePath": bad_path,
+                    "mimeType": "image/png",
+                    "sha256": png_sha,
+                    "sizeBytes": png_bytes.len()
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_path}: {rejected}");
+        assert_eq!(rejected["error"]["code"], "invalid_path", "{bad_path}");
+    }
+
+    let (st, mixed_rejected) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-rejected",
+            "layer": "release_build",
+            "artifacts": [
+                {
+                    "artifactId": "good-path",
+                    "kind": "moru_screenshot_jpeg",
+                    "relativePath": "qa/frames.png",
+                    "mimeType": "image/png",
+                    "sha256": png_sha,
+                    "sizeBytes": png_bytes.len()
+                },
+                {
+                    "artifactId": "bad-path",
+                    "kind": "moru_screenshot_jpeg",
+                    "relativePath": "qa/CON.png",
+                    "mimeType": "image/png",
+                    "sha256": png_sha,
+                    "sizeBytes": png_bytes.len()
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{mixed_rejected}");
+    assert_eq!(mixed_rejected["error"]["code"], "invalid_path");
+
+    let (st, rejected_list) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/qa-evidence?projectId=proj-qa-rejected",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rejected_list}");
+    assert_eq!(rejected_list["records"].as_array().map(Vec::len), Some(0));
 
     let (st, created_legacy_relpath) = http_req(
         port,
@@ -1893,6 +1999,10 @@ async fn qa_evidence_list_and_detail_conform_to_strict_contract() {
     assert_eq!(st, StatusCode::CREATED, "{created_android}");
     assert!(created_android.get("id").is_none());
     assert_eq!(created_android["schema"], "mobile-qa-evidence/1");
+    assert_eq!(
+        created_android["verdict"]["status"],
+        "device_policy_rejected"
+    );
     assert_eq!(created_android["verdict"]["isStoreApproval"], false);
     assert_eq!(created_android["verdict"]["isAfRunDone"], false);
     assert_eq!(created_android["verdict"]["isM6ObserveGate"], false);
@@ -1979,6 +2089,327 @@ async fn qa_evidence_list_and_detail_conform_to_strict_contract() {
     assert!(detail.get("id").is_none());
     assert_eq!(detail["schema"], "mobile-qa-evidence/1");
     assert_eq!(detail["artifacts"][0]["frameCount"], 12);
+
+    let (st, overflow_pf) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-pf",
+            "layer": "static_preflight",
+            "staticPreflight": {
+                "toolName": "guard",
+                "toolVersion": "1.0",
+                "appDirId": "android",
+                "exitCode": 0,
+                "blockingCount": 9_007_199_254_740_992u64,
+                "highSeverityRemaining": 0,
+                "uncheckedCount": 0,
+                "exceptionCount": 0
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{overflow_pf}");
+    assert!(overflow_pf["staticPreflight"].is_null(), "{overflow_pf}");
+    assert_eq!(overflow_pf["verdict"]["status"], "unverified_source");
+
+    let base_pf_build = json!({
+        "platform": "android",
+        "packageName": "com.example.desk",
+        "sourceCommitSha": sha40,
+        "artifactSha256": png_sha,
+        "versionCode": 12,
+        "versionName": "1.0.12",
+        "buildVariant": "release",
+        "producer": "ci"
+    });
+    let clean_pf_summary = json!({
+        "toolName": "compliance-guard",
+        "toolVersion": "1.0",
+        "invocationMode": "standalone_guard",
+        "appDirId": "android",
+        "expectedPlatform": "android",
+        "actualPlatform": "android",
+        "exitCode": 0,
+        "blockingCount": 0,
+        "highSeverityRemaining": 0,
+        "uncheckedCount": 0,
+        "exceptionCount": 0,
+        "coverageComplete": true
+    });
+
+    let mut coexist_pf_summary = clean_pf_summary.clone();
+    coexist_pf_summary["blockingCount"] = json!(1);
+    coexist_pf_summary["uncheckedCount"] = json!(2);
+    coexist_pf_summary["coverageComplete"] = json!(false);
+    coexist_pf_summary["exitCode"] = json!(2);
+
+    let (st, pf_coexist) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-verdict",
+            "layer": "static_preflight",
+            "build": base_pf_build,
+            "staticPreflight": coexist_pf_summary
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pf_coexist}");
+    assert_eq!(pf_coexist["verdict"]["status"], "blocked_or_incomplete");
+    assert_eq!(pf_coexist["verdict"]["blockingAndIncompleteCoexist"], true);
+
+    let mut incomplete_pf_summary = clean_pf_summary.clone();
+    incomplete_pf_summary["uncheckedCount"] = json!(2);
+    incomplete_pf_summary["coverageComplete"] = json!(false);
+    incomplete_pf_summary["exitCode"] = json!(1);
+    let (st, pf_incomplete) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-verdict",
+            "layer": "static_preflight",
+            "build": base_pf_build,
+            "staticPreflight": incomplete_pf_summary
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pf_incomplete}");
+    assert_eq!(pf_incomplete["verdict"]["status"], "blocked_or_incomplete");
+    assert_eq!(
+        pf_incomplete["verdict"]["blockingAndIncompleteCoexist"],
+        false
+    );
+
+    let mut blocking_pf_summary = clean_pf_summary.clone();
+    blocking_pf_summary["blockingCount"] = json!(1);
+    blocking_pf_summary["exitCode"] = json!(2);
+    let (st, pf_blocking) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-verdict",
+            "layer": "static_preflight",
+            "build": base_pf_build,
+            "staticPreflight": blocking_pf_summary
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pf_blocking}");
+    assert_eq!(pf_blocking["verdict"]["status"], "blocked_or_incomplete");
+    assert_eq!(
+        pf_blocking["verdict"]["blockingAndIncompleteCoexist"],
+        false
+    );
+
+    let (st, pf_clean) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-verdict",
+            "layer": "static_preflight",
+            "build": base_pf_build,
+            "staticPreflight": clean_pf_summary
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pf_clean}");
+    assert_eq!(pf_clean["verdict"]["status"], "observed_valid");
+    assert_eq!(pf_clean["verdict"]["blockingAndIncompleteCoexist"], false);
+    assert_eq!(pf_clean["verdict"]["isStoreApproval"], false);
+    assert_eq!(pf_clean["verdict"]["isAfRunDone"], false);
+    assert_eq!(pf_clean["verdict"]["isM6ObserveGate"], false);
+
+    let mut no_commit_build = base_pf_build.clone();
+    no_commit_build["sourceCommitSha"] = json!(null);
+    let (st, pf_no_commit) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-verdict",
+            "layer": "static_preflight",
+            "build": no_commit_build,
+            "staticPreflight": clean_pf_summary
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pf_no_commit}");
+    assert_eq!(pf_no_commit["verdict"]["status"], "build_unverified");
+
+    let (st, pf_forged) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-verdict",
+            "layer": "static_preflight",
+            "build": base_pf_build,
+            "staticPreflight": coexist_pf_summary,
+            "verdict": {
+                "status": "observed_valid",
+                "reasons": ["forged pass"],
+                "blockingAndIncompleteCoexist": false,
+                "isStoreApproval": true,
+                "isAfRunDone": true,
+                "isM6ObserveGate": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pf_forged}");
+    assert_eq!(pf_forged["verdict"]["status"], "blocked_or_incomplete");
+    assert_eq!(pf_forged["verdict"]["blockingAndIncompleteCoexist"], true);
+    assert_eq!(pf_forged["verdict"]["isStoreApproval"], false);
+    assert_eq!(pf_forged["verdict"]["isAfRunDone"], false);
+    assert_eq!(pf_forged["verdict"]["isM6ObserveGate"], false);
+    let forged_id = pf_forged["evidenceId"]
+        .as_str()
+        .expect("forged id")
+        .to_string();
+
+    let (st, pf_forged_detail) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/qa-evidence/{forged_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pf_forged_detail}");
+    assert_eq!(
+        pf_forged_detail["verdict"]["status"],
+        "blocked_or_incomplete"
+    );
+    assert_eq!(
+        pf_forged_detail["verdict"]["blockingAndIncompleteCoexist"],
+        true
+    );
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    let persisted_status: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT verdict_status FROM qa_evidence_records WHERE evidence_id = ?1",
+                [&forged_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("query verdict_status");
+    assert_eq!(persisted_status, "blocked_or_incomplete");
+    let legacy_alias = format!("qa-legacy-{}", sha256_lower_hex(b"ev@legacy"));
+    db.create_qa_evidence(
+        &json!({
+            "evidenceId": "ev@legacy",
+            "projectId": "proj-qa-alias",
+            "layer": "android_qa_observation",
+            "unverifiedScopeNote": "note-a",
+            "artifacts": [{
+                "artifactId": "legacy-img",
+                "kind": "moru_screenshot_jpeg",
+                "relativePath": "qa/frames.png",
+                "mimeType": "image/png",
+                "sha256": png_sha,
+                "sizeBytes": png_bytes.len()
+            }]
+        }),
+        "desktop_owner:local-human",
+    )
+    .expect("insert legacy invalid id");
+    db.create_qa_evidence(
+        &json!({
+            "evidenceId": "ev..dotdot",
+            "projectId": "proj-qa-alias",
+            "layer": "release_build",
+            "unverifiedScopeNote": "note-b"
+        }),
+        "desktop_owner:local-human",
+    )
+    .expect("insert legacy dotdot id");
+    db.create_qa_evidence(
+        &json!({
+            "evidenceId": legacy_alias,
+            "projectId": "proj-qa-alias",
+            "layer": "release_build",
+            "unverifiedScopeNote": "note-c"
+        }),
+        "desktop_owner:local-human",
+    )
+    .expect("insert colliding alias id");
+
+    let (st, alias_list) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/qa-evidence?projectId=proj-qa-alias",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{alias_list}");
+    let alias_records = alias_list["records"].as_array().expect("alias records");
+    assert_eq!(alias_records.len(), 3);
+    let mut returned_ids = std::collections::HashSet::new();
+    for rec in alias_records {
+        let rid = rec["evidenceId"].as_str().expect("returned evidenceId");
+        assert!(returned_ids.insert(rid.to_string()), "duplicate id {rid}");
+        let note = rec["unverifiedScopeNote"].as_str().expect("note");
+        let (st, resolved) = http_req(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/qa-evidence/{rid}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rid}: {resolved}");
+        assert_eq!(resolved["evidenceId"], rid);
+        assert_eq!(resolved["unverifiedScopeNote"], note);
+        if note == "note-a" {
+            assert_eq!(rid, legacy_alias);
+        }
+        if note == "note-c" {
+            assert_ne!(rid, legacy_alias);
+        }
+    }
+
+    let (st, legacy_img_bytes) = http_req_raw(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/qa-evidence/{legacy_alias}/image?artifactId=legacy-img"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(legacy_img_bytes.as_slice(), png_bytes);
+
+    let (st, raw_dotdot) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/qa-evidence/ev..dotdot",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{raw_dotdot}");
+    assert_eq!(raw_dotdot["error"]["code"], "invalid_request");
+
+    let (st, raw_at) = http_req(port, token, Method::GET, "/api/qa-evidence/ev@legacy", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{raw_at}");
+    assert_eq!(raw_at["error"]["code"], "invalid_request");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
