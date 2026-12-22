@@ -4243,6 +4243,120 @@ async fn workflow_ai_review_executes_and_persists_verified_output() {
     h.shutdown().await;
 }
 
+#[test]
+fn workflow_review_approval_refuses_stop_flag_alone_then_accepts_once() {
+    let root = std::env::temp_dir().join(format!(
+        "af-wf-rev-stop-flag-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).expect("root");
+    let db = DeskDb::open(
+        &root.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let bot = db
+        .create_bot(&json!({
+            "slug": "bot-wf-stop-flag",
+            "displayName": "Workflow Bot",
+            "role": "ops",
+            "autonomyLevel": 2
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+    let workflow = db
+        .create_bot_workflow_definition(
+            &bot_id,
+            &json!({
+                "name": "Review Workflow",
+                "trigger": { "type": "manual" },
+                "steps": [
+                    { "kind": "review", "stepName": "gate", "goalPrompt": "Review report", "outputKey": "out" }
+                ]
+            }),
+        )
+        .expect("create workflow");
+    let workflow_id = workflow["workflowId"].as_str().expect("workflow id");
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, workflow_id, &json!({ "dryRun": false }))
+        .expect("start run");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run id");
+    let handoff_id = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("handoff id");
+
+    let set_stop_flag = |value: &str| {
+        db.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE desk_flags SET value = ?1 WHERE key = 'estop'",
+                [value],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .expect("set stop flag");
+    };
+    let bot_gate = || {
+        let bot = db.get_bot(&bot_id).expect("get bot");
+        (
+            bot["state"].clone(),
+            bot["policyEpoch"].clone(),
+            db.get_estop_epoch().expect("stop epoch"),
+        )
+    };
+    let approvals = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM bot_approvals WHERE run_id = ?1",
+                [run_id],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .expect("count approvals")
+    };
+    let approve = || {
+        af_desk_server::workflow_runtime::approve_review_handoff_for_execution(
+            &db,
+            &bot_id,
+            run_id,
+            handoff_id,
+            1,
+            "owner",
+            now_millis(),
+        )
+    };
+
+    let gate_before = bot_gate();
+    assert_eq!(gate_before.0, "active");
+    for stopped in ["true", "1"] {
+        set_stop_flag(stopped);
+        assert_eq!(bot_gate(), gate_before);
+        let refused = approve();
+        assert!(
+            matches!(
+                refused,
+                Err(af_desk_db::migrate::DbError::Forbidden {
+                    code: "estop_active",
+                    ..
+                })
+            ),
+            "{stopped}: {refused:?}"
+        );
+        assert_eq!(approvals(), 0);
+    }
+
+    set_stop_flag("false");
+    assert_eq!(bot_gate(), gate_before);
+    let accepted = approve().expect("approve after the stop flag is cleared");
+    assert_eq!(accepted["status"], "queued_for_review_execution");
+    assert_eq!(approvals(), 1);
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn workflow_review_rejection_never_advances() {
     let h = TestHarness::start("rev-reject", HostMode::Normal).await;
