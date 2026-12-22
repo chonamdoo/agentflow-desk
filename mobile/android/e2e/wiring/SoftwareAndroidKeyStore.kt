@@ -16,7 +16,7 @@ import javax.crypto.KeyGeneratorSpi
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
-internal object SoftwareAndroidKeyStore : Provider("AndroidKeyStore", "1.0", "") {
+internal object SoftwareAndroidKeyStore : Provider("AndroidKeyStore", 1.0, "") {
     private fun readResolve(): Any = SoftwareAndroidKeyStore
 
     val key = AtomicReference<SecretKey?>()
