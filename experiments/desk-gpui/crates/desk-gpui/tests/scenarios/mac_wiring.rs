@@ -1018,6 +1018,9 @@ async fn followups(
         })
         .await?;
     screen.capture(cx, "7-followups-error")?;
+    expect(screen.shows(cx, Target::Id("thread-send-btn"))?, || {
+        "follow-up chips pushed the composer off screen".into()
+    })?;
     expect(screen.relay.requests(&send) == 0, || {
         "a chip without a model sent a message".into()
     })?;

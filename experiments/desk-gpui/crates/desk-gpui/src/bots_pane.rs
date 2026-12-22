@@ -1451,7 +1451,7 @@ pub(crate) struct BotPromptTicket {
     pub scope: Arc<str>,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "gallery-observe"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LateBlock {
     Answered,
@@ -1464,7 +1464,7 @@ pub(crate) enum LateBlock {
     Unsupported,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "gallery-observe"))]
 pub(crate) struct LateActions<'a> {
     pub(crate) bot: &'a str,
     pub(crate) choice: &'a str,
@@ -7637,7 +7637,7 @@ impl BotsPane {
         (self.read_only_send && self.connected).then_some(READ_ONLY_SEND_NOTICE)
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
     pub(crate) fn late_stored_actions(
         &mut self,
         blocked: LateBlock,

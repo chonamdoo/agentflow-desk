@@ -8475,7 +8475,8 @@ impl Render for ThreadPane {
         if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
             let mut approvals_col = div()
                 .w_full()
-                .flex_shrink_0()
+                .flex_shrink()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(px(space::S2U));
@@ -8627,7 +8628,9 @@ impl Render for ThreadPane {
                     .block()
                     .w_full()
                     .when(subagent_layout.is_none(), |list| {
-                        list.track_scroll(&self.approvals_scroll_handle)
+                        list.flex_shrink()
+                            .min_h_0()
+                            .track_scroll(&self.approvals_scroll_handle)
                             .max_h(px(dim::legacy::D220))
                             .overflow_y_scroll()
                     })
@@ -8637,10 +8640,32 @@ impl Render for ThreadPane {
             root = root.child(
                 div()
                     .w_full()
-                    .flex_shrink_0()
+                    .when(subagent_layout.is_none(), |el| {
+                        el.flex_shrink().min_h_0().flex().flex_col()
+                    })
+                    .when(subagent_layout.is_some(), |el| el.flex_shrink_0())
                     .pt(px(space::S2U))
                     .bg(rgb(palette.bg))
-                    .child(centered_reading_row(approvals_col)),
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h_0()
+                            .flex_shrink()
+                            .px(px(space::S6U))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(approvals_col),
+                            ),
+                    ),
             );
         }
 
