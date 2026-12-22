@@ -108,9 +108,17 @@ impl Env {
         F: FnOnce(&KeychainOnlyFile) -> Result<T, VaultError> + Send + 'static,
     {
         let file = KeychainOnlyFile::new(&self.data_dir, self.state.direct_api_keystore());
-        tokio::task::spawn_blocking(move || op(&file))
+        let res = tokio::task::spawn_blocking(move || op(&file))
             .await
-            .map_err(|err| VaultError::IoFailure(err.to_string()))?
+            .map_err(|err| VaultError::IoFailure(err.to_string()))?;
+        match &res {
+            Ok(_) => self.state.direct_api.mark_vault_accessible(true),
+            Err(VaultError::ProtectedStorageUnavailable(_)) => {
+                self.state.direct_api.mark_vault_accessible(false);
+            }
+            Err(_) => {}
+        }
+        res
     }
 
     async fn restore(&self, name: String, previous: Option<KeyEntry>) -> Result<(), VaultError> {
