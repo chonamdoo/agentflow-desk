@@ -451,16 +451,12 @@ async fn result_checklist(
 ) -> Result<(), String> {
     let save = format!("PATCH /api/bots/{bot}/result-checklists/{CHECKLIST}/items/lint");
     screen
-        .wait(cx, "checklist loaded", |cx| {
-            screen.shows(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
-        })
+        .place(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
         .await?;
     screen.relay.set_cut(true);
     connected(cx, screen.win, false).await?;
     screen
-        .wait(cx, "offline checklist notice", |cx| {
-            screen.shows(cx, Target::Text(crate::result_checklist::OFFLINE_NOTICE))
-        })
+        .place(cx, Target::Text(crate::result_checklist::OFFLINE_NOTICE))
         .await?;
     screen.capture(cx, "2-checklist-offline")?;
     screen.place(cx, Target::Text("린트 통과 확인")).await?;
@@ -472,9 +468,7 @@ async fn result_checklist(
     screen.relay.set_cut(false);
     connected(cx, screen.win, true).await?;
     screen
-        .wait(cx, "checklist after reconnect", |cx| {
-            screen.shows(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
-        })
+        .place(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
         .await?;
     let before = screen.relay.requests(&save);
     expect(before == 0, || format!("{before} offline saves were sent"))?;
@@ -1111,17 +1105,32 @@ async fn readonly_state(
     connect(screen.win, &screen.relay.url, &ro_token)?;
     connected(cx, screen.win, true).await?;
     open(cx, screen.win, BackendMsg::SelectBot(bot.to_owned())).await?;
+    if screen.shows(cx, Target::Id("bots-inspector-close-btn"))? {
+        screen
+            .click(cx, Target::Id("bots-inspector-close-btn"))
+            .await?;
+    }
     screen
         .wait(cx, "readonly checklist loaded", |cx| {
-            screen.shows(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
+            let nodes = screen.nodes(cx)?;
+            if Screen::find(
+                &nodes,
+                Target::Text(crate::result_checklist::NON_TRUTH_NOTE),
+            )
+            .is_some()
+            {
+                return Ok(true);
+            }
+            if let Some(scroll_at) = Screen::find(&nodes, Target::Id("bots-runs-scroll")) {
+                screen.scroll(cx, scroll_at, 320.)?;
+            }
+            Ok(false)
         })
         .await?;
     screen.place(cx, Target::Text("린트 통과 확인")).await?;
     screen.click_at(cx, toggle_position(probe).ok_or("no toggle")?)?;
     screen
-        .wait(cx, "readonly checklist refusal", |cx| {
-            screen.shows(cx, Target::Text(crate::result_checklist::READ_ONLY_NOTICE))
-        })
+        .place(cx, Target::Text(crate::result_checklist::READ_ONLY_NOTICE))
         .await?;
     screen.capture(cx, "9-readonly-checklist")?;
     if !screen.shows(cx, Target::Id("bots-inspector-tab-1"))? {
