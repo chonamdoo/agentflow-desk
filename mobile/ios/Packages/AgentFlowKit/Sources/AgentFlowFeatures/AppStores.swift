@@ -151,6 +151,7 @@ public final class AppStores {
     }
     public let projects: ProjectsStore
     public let projectSession: ProjectSessionStore
+    let workTasks = WorkTasksModel()
     public let connection: ConnectionStore
     public let halt: HaltStore
     public let orchestrator: OrchestratorStore

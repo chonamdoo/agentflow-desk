@@ -16,6 +16,8 @@ public enum DeskRealtimeFrameParser {
         let type: String
         let payload: JsonValue?
         let ts: EventTime?
+        let sessionId: String?
+        let revision: String?
     }
 
     private struct EventTime: Decodable {
@@ -230,6 +232,7 @@ public enum DeskRealtimeFrameParser {
             case progress(DeskSessionEvent)
             case explicitTerminal(DeskSessionEvent)
             case subagentUpdated(DeskSessionEvent)
+            case workTasksUpdated(DeskSessionEvent)
             case sessionNonActiveTerminal
             case resyncSignal
         }
@@ -289,6 +292,9 @@ public enum DeskRealtimeFrameParser {
                     hasNonActiveSessionUpdate = true
                     signals.append(.sessionNonActiveTerminal)
                 }
+            case "work_tasks":
+                guard let pmSessionId = envelope.sessionId else { continue }
+                signals.append(.workTasksUpdated(.workTasksUpdated(sessionId: pmSessionId, revision: envelope.revision)))
             case "agent.item.started", "agent.item.updated":
                 guard let obj = envelope.payload?.objectValue,
                       obj["sessionId"]?.stringValue == sessionId,
@@ -327,7 +333,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .subagentUpdated(let event):
+            case .progress(let event), .explicitTerminal(let event), .subagentUpdated(let event), .workTasksUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {

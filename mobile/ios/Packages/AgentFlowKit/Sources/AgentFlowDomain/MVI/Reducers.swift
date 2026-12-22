@@ -2979,6 +2979,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var subagentStopPhases: [String: SubagentStopPhase]
     public var expiredSubagentControlIds: Set<String>
     public var userQuestions: [SessionUserQuestion]
+    public var taskQuestion: SessionUserQuestion?
     public var questionDrafts: [String: SessionQuestionDraft]
     public var questionPhases: [String: SessionQuestionPhase]
     public var isRealtimeConnected: Bool
@@ -3103,6 +3104,10 @@ public struct ProjectSessionState: Sendable, Equatable {
             || (liveProgressLabel?.isEmpty == false)
     }
 
+    public var openQuestions: [SessionUserQuestion] {
+        userQuestions + [taskQuestion].compactMap { $0 }
+    }
+
     public func acceptsQuestionInput(_ question: SessionUserQuestion) -> Bool {
         question.status == .pending
             && session?.isArchived != true
@@ -3194,6 +3199,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     )
     case toggleQuestionOption(requestId: String, questionId: String, optionId: String)
     case updateQuestionText(requestId: String, questionId: String, text: String)
+    case setTaskQuestion(SessionUserQuestion?)
     case answerQuestion(requestId: String)
     case dismissQuestion(requestId: String)
     case questionSettled(sessionId: String, requestId: String)
@@ -3308,6 +3314,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.subagentStopPhases = [:]
                 next.expiredSubagentControlIds = []
                 next.userQuestions = []
+                next.taskQuestion = nil
                 next.questionDrafts = [:]
                 next.questionPhases = [:]
                 next.isRealtimeConnected = true
@@ -3405,7 +3412,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.messages = detail.messages
             next.reportedTodoLists = detail.reportedTodoLists
             next.userQuestions = detail.userQuestions
-            let pendingRequestIds = Set(detail.userQuestions.filter { $0.status == .pending }.map(\.requestId))
+            let pendingRequestIds = Set(next.openQuestions.filter { $0.status == .pending }.map(\.requestId))
             next.questionDrafts = next.questionDrafts.filter { pendingRequestIds.contains($0.key) }
             next.questionPhases = next.questionPhases.filter { pendingRequestIds.contains($0.key) }
             Self.reconcileObservedSubagents(in: &next, incoming: detail.observedSubagents, sessionId: detail.session.id)
@@ -3908,8 +3915,12 @@ public struct ProjectSessionReducer: MviReducer {
             next.questionDrafts[requestId, default: SessionQuestionDraft()].setText(text, in: question)
             return ReduceResult(state: next)
 
+        case .setTaskQuestion(let question):
+            next.taskQuestion = question
+            return ReduceResult(state: next)
+
         case .answerQuestion(let requestId):
-            guard let item = next.userQuestions.first(where: { $0.requestId == requestId }),
+            guard let item = next.openQuestions.first(where: { $0.requestId == requestId }),
                   next.acceptsQuestionInput(item),
                   let answers = next.questionDrafts[requestId]?.answers(for: item.questions) else {
                 return ReduceResult(state: next)
@@ -4014,7 +4025,7 @@ public struct ProjectSessionReducer: MviReducer {
         requestId: String,
         questionId: String
     ) -> SessionQuestion? {
-        guard let item = state.userQuestions.first(where: { $0.requestId == requestId }),
+        guard let item = state.openQuestions.first(where: { $0.requestId == requestId }),
               state.acceptsQuestionInput(item) else {
             return nil
         }

@@ -444,6 +444,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeSubagentUpdated(sessionId: sid, subagent: subagent)).state
             case .disconnected(let sid):
                 state = reducer.reduce(state: state, intent: .realtimeDisconnected(sessionId: sid)).state
+            case .workTasksUpdated:
+                XCTFail("작업 목록 이벤트는 보내지 않았습니다")
             }
         }
         XCTAssertTrue(state.livenessGuard.isTurnTerminal("turn-A"))

@@ -302,7 +302,7 @@ public struct RootView: View {
 
     private func sessionView(projectId: String, sessionId: String, projectName: String, title: String) -> some View {
         let connection = stores.connection.state
-        return ProjectSessionView(
+        var view = ProjectSessionView(
             sessionId: sessionId,
             projectName: projectName,
             initialTitle: title,
@@ -323,6 +323,32 @@ public struct RootView: View {
             projectsStore: stores.projects,
             connectionStore: stores.connection,
             recallClient: connection.workspace?.conversationRecallClient()
+        )
+        view.workTasks = workTasks(projectId: projectId, projectName: projectName)
+        return view
+    }
+
+    private func workTasks(projectId: String, projectName: String) -> WorkTasksUi? {
+        let connection = stores.connection.state
+        guard stores.projects.state.serverCapabilities.supportsWorkTasks,
+              let profile = connection.activeProfile, let workspace = connection.workspace else { return nil }
+        return WorkTasksUi(
+            model: stores.workTasks,
+            repository: workspace,
+            contextKey: "\(profile.id):\(connection.pairedGeneration)",
+            openTask: { task, sessionId in
+                guard stores.projectSession.state.sessionId != sessionId else { return }
+                router.openWorkTask(
+                    .workTask(projectId: projectId, sessionId: sessionId, projectName: projectName, title: task.title)
+                )
+            },
+            openPm: { pmSessionId in
+                guard stores.projectSession.state.sessionId != pmSessionId else { return }
+                router.returnToPm(.session(
+                    projectId: projectId, sessionId: pmSessionId, projectName: projectName,
+                    title: cachedSession(pmSessionId)?.title ?? "PM 대화"
+                ))
+            }
         )
     }
 
@@ -802,7 +828,8 @@ public struct RootView: View {
                 ),
                 work: true
             )
-        case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
+        case .projectSession(let projectId, let sessionId, let projectName, let initialTitle),
+             .workTask(let projectId, let sessionId, let projectName, let initialTitle):
             let titles = conversationTitles(sessionId, projectName: projectName, fallback: initialTitle)
             sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: initialTitle)
                 .toolbar {
