@@ -122,7 +122,15 @@ emit({"type": "result", "subtype": "success", "session_id": sid, "result": text}
 "##;
 
 const FAKE_AF: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "__ROOT__/af.log"
 case "${1:-}" in
+  start) printf '%s\n' '{"run":"run-map","branch":"af/run-map","worktree":"__ROOT__/wt"}' ;;
+  pause)
+    if [ -f "__ROOT__/refuse-pause" ]; then
+      printf '%s\n' 'the run did not answer' >&2
+      exit 2
+    fi
+    ;;
   host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
   state-root) exit 1 ;;
   status)
@@ -187,6 +195,23 @@ impl Provider {
         Self {
             root: root.to_path_buf(),
         }
+    }
+
+    fn refuse_pause(&self, refuse: bool) {
+        let mark = self.root.join("refuse-pause");
+        if refuse {
+            std::fs::write(mark, "1").expect("refuse the pause");
+        } else {
+            std::fs::remove_file(mark).expect("allow the pause");
+        }
+    }
+
+    fn af_calls(&self, command: &str) -> usize {
+        std::fs::read_to_string(self.root.join("af.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == command)
+            .count()
     }
 
     fn write(&self, name: &str, body: &Value) {
@@ -337,7 +362,11 @@ fn write_rules(provider: &Provider, head: &str) {
             "server": "afdesk_pm", "tool": "plan_slices",
             "arguments": {"baseOid": head, "slices": [
                 slice("leaves", LEAVES, "human_approval", &[]),
-                slice("map", MAP, "human_approval", &[])
+                {
+                    "ref": "map", "task": format!("{MAP} 작업을 해요"), "title": MAP,
+                    "provider": "claude", "model": MODEL, "kind": "dev", "completion": "checks",
+                    "ownedPaths": ["src/a.rs"], "acceptanceCommand": "true"
+                }
             ]}
         }]),
         "두 가지로 나눴어요. 계획을 보고 승인해 주세요.",
@@ -347,12 +376,6 @@ fn write_rules(provider: &Provider, head: &str) {
         &format!("# {LEAVES}"),
         json!([{"hold": "leaves"}]),
         "가을 글을 썼어요.",
-    );
-    provider.rule(
-        "83-map",
-        &format!("# {MAP}"),
-        json!([{"hold": "map"}]),
-        "지도를 그렸어요.",
     );
     provider.rule(
         "80-guide",
@@ -1443,9 +1466,7 @@ async fn removing_a_project_stops_all_its_work(
     approve_plan(stage)?;
     let provider = world.provider;
     let working = stage
-        .until_real("the third work", || {
-            provider.holds("leaves") && provider.holds("map")
-        })
+        .until_real("the third work", || provider.holds("leaves"))
         .await;
     working.map_err(|err| world.explain(&err, &world.late))?;
     let project = stage
@@ -1508,16 +1529,57 @@ async fn removing_a_project_stops_all_its_work(
         &["work-archive-keep"],
     )?;
     stage.capture("14-project-unfinished")?;
-    stage.press("work-archive-stop", |app, cx| {
-        app.act_on_archive_card(ArchiveAction::Choose(UnfinishedWork::Stop), cx);
-    })?;
+    let stop = |stage: &mut Stage<'_>| {
+        stage.press("work-archive-stop", |app, cx| {
+            app.act_on_archive_card(ArchiveAction::Choose(UnfinishedWork::Stop), cx);
+        })
+    };
+    let removal = format!("project remove {project}");
+    provider.refuse_pause(true);
+    stop(stage)?;
+    stage
+        .until("the work that did not stop", |app, _| {
+            matches!(
+                app.archive_card(),
+                Some(ArchiveCard::Ask(question))
+                    if question.step == ArchiveStep::NotStopped
+                        && question.tasks.len() == 1
+                        && question.tasks[0].title.as_deref() == Some(MAP)
+            )
+        })
+        .await?;
+    let left = server.task(&world.late, "map")?;
+    check(
+        listed() && left["status"] == "running" && provider.af_calls(&removal) == 0,
+        &format!("work that did not stop must keep the project: {left}"),
+    )?;
+    let stopped = server.task(&world.late, "leaves")?;
+    check(
+        stopped["status"] == "paused" && stopped["reason"] == "user",
+        &format!("the other work must stop: {stopped}"),
+    )?;
+    stage.shows(
+        &[
+            "작업 1개를 멈추지 못해서 프로젝트를 제거하지 못했어요",
+            "나머지 작업 3개는 멈췄어요.",
+            "다시 시도",
+            MAP,
+        ],
+        &["work-archive-keep", GUIDE, LEAVES],
+    )?;
+    stage.capture("14b-project-not-stopped")?;
+    provider.refuse_pause(false);
+    stop(stage)?;
     stage
         .until("the removed project", |app, _| {
             matches!(app.archive_card(), Some(ArchiveCard::Done { .. }))
                 && app.projects.iter().all(|row| row.id != project)
         })
         .await?;
-    check(!listed(), "the server must drop the project")?;
+    check(
+        !listed() && provider.af_calls(&removal) == 1,
+        "the server must drop the project through af, once",
+    )?;
     for name in ["leaves", "map"] {
         let stopped = server.task(&world.late, name)?;
         check(
