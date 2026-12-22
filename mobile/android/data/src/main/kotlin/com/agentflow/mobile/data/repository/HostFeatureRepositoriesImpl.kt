@@ -199,7 +199,7 @@ class GenUiRepositoryImpl @Inject constructor(
             }
             val binding = requireBinding(active)
             if (authority.isSubmitted(thread, blockId)) {
-                val message = submitFailure(409, ALREADY_SUBMITTED, null)
+                val message = submitFailure(409, ALREADY_SUBMITTED)
                 throw GenUiAlreadySubmittedException(blockId, ALREADY_SUBMITTED, message)
             }
             if (!authority.beginSubmit(thread, blockId)) {
@@ -233,7 +233,7 @@ class GenUiRepositoryImpl @Inject constructor(
             }
             val error = parseApiError(response.errorBody()?.string())
             val code = error?.code?.trim()?.takeIf { it.isNotEmpty() }
-            val message = submitFailure(response.code(), code, error?.message)
+            val message = submitFailure(response.code(), code)
             if (code == ALREADY_SUBMITTED || code == "block_not_open") {
                 outcome = GenUiSubmitOutcome.SETTLED
                 throw GenUiAlreadySubmittedException(blockId, code, message)
@@ -247,15 +247,15 @@ class GenUiRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun submitFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
+    private fun submitFailure(httpCode: Int, code: String?): String = when (code) {
         "mobile_scope_denied", "mobile_readonly" -> "거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 ($code)"
         "block_already_submitted", "block_not_open" -> "이미 보낸 폼입니다 ($code)"
         "block_not_found" -> "이 폼은 더 이상 열려 있지 않습니다 ($code)"
         "block_not_form" -> "보낼 수 있는 폼이 아닙니다 ($code)"
         "bot_not_active" -> "봇이 활성 상태가 아니라 보낼 수 없습니다 ($code)"
         "run_bot_mismatch" -> "실행 대상 봇과 일치하지 않아 보낼 수 없습니다 ($code)"
-        "invalid_values", "invalid_genui_submit" -> "입력값을 확인하세요${serverMessage?.let { " — $it" }.orEmpty()} ($code)"
-        "invalid_datetime" -> mapInvalidDateTimeError(code, serverMessage) ?: "날짜 또는 시각이 올바르지 않습니다 ($code)"
+        "invalid_values", "invalid_genui_submit" -> "입력값을 확인하세요 ($code)"
+        "invalid_datetime" -> mapInvalidDateTimeError(code) ?: "날짜 또는 시각이 올바르지 않습니다 ($code)"
         "E_ESTOP", "estop_active" -> "전체 봇 멈춤 중이라 보낼 수 없습니다 ($code)"
         else -> when {
             httpCode == 403 -> "거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 (HTTP 403)"
@@ -599,7 +599,7 @@ class BotChatRepositoryImpl @Inject constructor(
         "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" -> "거부 — 보기만 권한으로는 변경할 수 없습니다"
         "E_ESTOP" -> "전체 봇 멈춤 중이라 메시지를 보낼 수 없습니다"
         "bot_not_found" -> "이 봇을 찾을 수 없습니다"
-        "invalid_datetime" -> mapInvalidDateTimeError(code, serverMessage) ?: "날짜 또는 시각이 올바르지 않습니다"
+        "invalid_datetime" -> mapInvalidDateTimeError(code) ?: "날짜 또는 시각이 올바르지 않습니다"
         else -> serverMessage?.takeIf { it.isNotBlank() }
             ?: if (code != null) "메시지를 보내지 못했습니다 (HTTP $httpCode · $code)" else "메시지를 보내지 못했습니다 (HTTP $httpCode)"
     }

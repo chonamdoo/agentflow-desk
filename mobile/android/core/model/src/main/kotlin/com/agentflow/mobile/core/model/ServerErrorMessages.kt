@@ -1,0 +1,70 @@
+package com.agentflow.mobile.core.model
+
+private const val READ_ONLY_CONNECTION_KO = "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
+private const val ESTOP_KO = "전체 봇 멈춤이 켜져 있어 할 수 없습니다. 멈춤을 해제한 뒤 다시 시도해 주세요."
+private const val HOST_HOLD_KO = "컴퓨터가 재개 대기 상태라 지금은 할 수 없습니다. 컴퓨터에서 재개한 뒤 다시 시도해 주세요."
+private const val INVALID_INPUT_KO = "보낸 내용이 올바르지 않습니다. 입력한 내용을 확인해 주세요."
+private const val NOT_FOUND_KO = "대상을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요."
+private const val OWNER_ONLY_KO = "이 작업은 컴퓨터에서만 할 수 있습니다."
+private const val SETTLED_KO = "이미 처리된 요청입니다. 새로 고쳐 최신 상태를 확인해 주세요."
+
+private val SERVER_ERROR_REASONS_KO = mapOf(
+    "forbidden" to "이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.",
+    "unauthorized" to "기기 인증이 만료되었습니다. 기기를 다시 연결해 주세요.",
+    "session_revoked" to "기기 인증이 만료되었습니다. 기기를 다시 연결해 주세요.",
+    "project_forbidden" to "이 프로젝트에 접근할 권한이 없습니다.",
+    "mobile_readonly" to READ_ONLY_CONNECTION_KO,
+    "mobile_scope_denied" to READ_ONLY_CONNECTION_KO,
+    "mobile_forbidden" to READ_ONLY_CONNECTION_KO,
+    "readonly_forbidden" to READ_ONLY_CONNECTION_KO,
+    "readonly_scope" to READ_ONLY_CONNECTION_KO,
+    "session_read_only" to "읽기 전용 대화에서는 할 수 없습니다.",
+    "owner_required" to OWNER_ONLY_KO,
+    "desktop_owner_required" to OWNER_ONLY_KO,
+    "owner_approval_required" to OWNER_ONLY_KO,
+    "local_confirmation_required" to OWNER_ONLY_KO,
+    "local_ingress_required" to OWNER_ONLY_KO,
+    "estop_active" to ESTOP_KO,
+    "e_estop" to ESTOP_KO,
+    "host_boot_hold" to HOST_HOLD_KO,
+    "model_not_allowed" to "이 모델은 허용되지 않아 실행하지 않았습니다. 다른 모델을 골라 주세요.",
+    "provider_disabled" to "이 프로바이더가 꺼져 있습니다. 컴퓨터 설정에서 켜 주세요.",
+    "account_unavailable" to "선택한 계정을 사용할 수 없습니다. 다른 계정을 골라 주세요.",
+    "auth_required" to "프로바이더 로그인이 필요합니다. 컴퓨터에서 로그인해 주세요.",
+    "policy_denied" to "안전 규칙에 막혀 실행하지 않았습니다.",
+    "capability_unavailable" to "컴퓨터에서 이 기능이 꺼져 있습니다.",
+    "session_not_found" to "대화를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+    "project_not_found" to "프로젝트를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+    "bot_not_found" to "봇을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+    "conversation_not_found" to "대화를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+    "not_found" to NOT_FOUND_KO,
+    "request_not_found" to "이 질문을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+    "request_already_settled" to "이미 처리된 질문입니다. 새로 고쳐 최신 상태를 확인해 주세요.",
+    "turn_not_active" to "대화가 이미 끝나 보내지 않았습니다. 새로 고쳐 최신 상태를 확인해 주세요.",
+    "turn_running" to "이미 답변을 만드는 중입니다. 끝난 뒤 다시 시도해 주세요.",
+    "turn_timeout" to "정해진 시간 안에 끝나지 않아 멈췄습니다.",
+    "turn_cancelled" to "실행이 취소되었습니다.",
+    "approval_already_decided" to SETTLED_KO,
+    "approval_not_pending" to SETTLED_KO,
+    "ticket_already_consumed" to SETTLED_KO,
+    "approval_already_consumed" to SETTLED_KO,
+    "approval_expired" to "승인 시간이 지났습니다. 새 요청을 확인해 주세요.",
+    "approval_not_found" to "승인 요청을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+    "invalid_request" to INVALID_INPUT_KO,
+    "invalid_input" to INVALID_INPUT_KO,
+    "invalid_json" to INVALID_INPUT_KO,
+    "bad_request" to INVALID_INPUT_KO,
+    "payload_too_large" to "보낸 내용이 너무 큽니다. 크기를 줄여 다시 보내 주세요.",
+    "attachment_too_large" to "첨부 파일이 너무 큽니다. 크기를 줄여 다시 보내 주세요.",
+    "unsupported_attachment_type" to "지원하지 않는 첨부 파일입니다.",
+    "shutting_down" to "컴퓨터의 서버가 꺼지는 중입니다. 잠시 후 다시 시도해 주세요.",
+)
+
+private val KOREAN_SENTENCE = Regex("^[^A-Za-z]*[가-힣]|[가-힣](니다|세요|시오|아요|어요|해요|예요|에요)")
+
+fun serverErrorMessageKo(code: String?, message: String?): String? {
+    val text = message?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (KOREAN_SENTENCE.containsMatchIn(text)) return text
+    val cleanCode = code?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return SERVER_ERROR_REASONS_KO[cleanCode.lowercase()] ?: "처리하지 못했습니다 ($cleanCode)"
+}

@@ -22,6 +22,7 @@ import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.NotificationEntryRoute
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.ui.UiFormat
@@ -36,7 +37,8 @@ fun NotificationsScreen(
     nowMs: Long,
     onSelectFilter: (NotificationFilter) -> Unit,
     onMarkAllRead: () -> Unit,
-    onOpenEntry: (NotificationEntry) -> Unit,
+    routeFor: (NotificationEntry) -> NotificationEntryRoute?,
+    onOpenRoute: (NotificationEntryRoute) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -76,7 +78,8 @@ fun NotificationsScreen(
         items(view.entries.size, key = { view.entries[it].id }) { index ->
             val entry = view.entries[index]
             val unread = NotificationProjection.isUnread(entry, lastReadEpochMs)
-            DsCard(onClick = { onOpenEntry(entry) }) {
+            val route = routeFor(entry)
+            DsCard(onClick = route?.let { { onOpenRoute(it) } }) {
                 Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     Text(
                         entry.title,
