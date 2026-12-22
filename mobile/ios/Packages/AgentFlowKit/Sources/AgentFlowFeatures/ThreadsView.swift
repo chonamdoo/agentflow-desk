@@ -967,6 +967,14 @@ public struct BotLiveRunView: View {
         return (.idle, .idle)
     }
 
+    nonisolated static func headerBadge(for card: CardState, isKnownBot: Bool) -> CardState? {
+        card == .idle && !isKnownBot ? nil : card
+    }
+
+    nonisolated static func composerPlaceholder(botName: String, isKnownBot: Bool) -> String {
+        isKnownBot ? "\(botName)에게 말하기" : "봇에게 말하기"
+    }
+
     public nonisolated static func shouldAnchorToBottom(
         persistedCount: Int,
         streamCount: Int,
@@ -1003,7 +1011,9 @@ public struct BotLiveRunView: View {
                             .foregroundStyle(palette.fg3)
                     }
                     Spacer(minLength: 0)
-                    CardStateBadge(state: header.card)
+                    if let badge = Self.headerBadge(for: header.card, isKnownBot: botSummary != nil) {
+                        CardStateBadge(state: badge)
+                    }
                 }
 
                 if let botSummary {
@@ -1428,7 +1438,7 @@ public struct BotLiveRunView: View {
                 UnifiedChatComposer(
                     text: $draft,
                     voiceContext: [botId, activeConversationId, hostId, dashboardAuthContextKey],
-                    placeholder: "\(botName)에게 말하기",
+                    placeholder: Self.composerPlaceholder(botName: botName, isKnownBot: botSummary != nil),
                     compactPlaceholder: "봇과 대화",
                     isSending: sending,
                     canSend: canSend,

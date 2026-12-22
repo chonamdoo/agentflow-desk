@@ -302,6 +302,22 @@ final class VisibleCopyAndRecoveryTests: XCTestCase {
         XCTAssertTrue(BotLiveRunView.connectionLabel(.failed("The request timed out.")).contains("시간이 초과"))
     }
 
+    func testOwnerOnlyRefusalSaysWhereToDoIt() {
+        let message = UserFacingCopy.refusalMessageKo(
+            code: "owner_approval_required", fallback: "Only an owner session may run this af operation."
+        )
+        assertPlain(message)
+        XCTAssertTrue(message.contains("데스크톱"), message)
+    }
+
+    func testMissingBotIsNotShownAsResting() {
+        XCTAssertNil(BotLiveRunView.headerBadge(for: .idle, isKnownBot: false))
+        XCTAssertEqual(BotLiveRunView.headerBadge(for: .idle, isKnownBot: true), .idle)
+        XCTAssertEqual(BotLiveRunView.headerBadge(for: .working, isKnownBot: false), .working)
+        XCTAssertEqual(BotLiveRunView.composerPlaceholder(botName: "봇 대화", isKnownBot: false), "봇에게 말하기")
+        XCTAssertEqual(BotLiveRunView.composerPlaceholder(botName: "주간 보고 봇", isKnownBot: true), "주간 보고 봇에게 말하기")
+    }
+
     func testRunStatesAndChannelScopesAreKorean() {
         for state in ["RUNNING", "running", "HALTED_LOOP", "HALTED_BUDGET", "WAITING_APPROVAL", "NEEDS_YOU", "completed", "SOMETHING_NEW"] {
             assertPlain(UserFacingCopy.runStateLabelKo(state))
