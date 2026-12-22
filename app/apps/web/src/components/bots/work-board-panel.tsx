@@ -1,6 +1,6 @@
 import type { WorkBoardBucket, WorkBoardRow, WorkBoardSnapshot } from "@codeden/contracts";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { CARD_STATE_SPEC } from "@/components/ui/badge";
 import { BOT_RUN_STATES, type BotRunState } from "@/components/ui/fsm";
 import {
@@ -580,6 +580,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
   const [error, setError] = useState<string | null>(null);
   const queueRef = useRef({
     filter: WORK_BOARD_NO_FILTER,
+    searchTimer: undefined as ReturnType<typeof setTimeout> | undefined,
     running: false,
     refresh: false,
     more: false,
@@ -638,23 +639,26 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     return drain();
   }, [drain]);
 
-  useEffect(() => {
-    const queue = queueRef.current;
-    if (isSameFilter(filter, queue.filter)) return;
-    const search = filter.search.trim();
-    const timer = setTimeout(
-      () => {
-        queue.filter = { bucket: filter.bucket, search };
+  const changeFilter = useCallback(
+    (next: WorkBoardFilter) => {
+      const queue = queueRef.current;
+      setFilter(next);
+      clearTimeout(queue.searchTimer);
+      if (isSameFilter(next, queue.filter)) return;
+      const search = next.search.trim();
+      const load = () => {
+        queue.filter = { bucket: next.bucket, search };
         queue.rowLimit = WORK_BOARD_PAGE_SIZE;
         queue.more = false;
         queue.moreFailed = false;
         setError(null);
         void refresh();
-      },
-      search === queue.filter.search ? 0 : WORK_BOARD_SEARCH_DELAY_MS,
-    );
-    return () => clearTimeout(timer);
-  }, [filter, refresh]);
+      };
+      if (search === queue.filter.search) load();
+      else queue.searchTimer = setTimeout(load, WORK_BOARD_SEARCH_DELAY_MS);
+    },
+    [refresh],
+  );
 
   const loadMore = useCallback(() => {
     queueRef.current.more = true;
@@ -689,7 +693,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     snapshot,
     filter,
     filterReady,
-    setFilter,
+    setFilter: changeFilter,
     loading: requesting || (!filterReady && !error),
     error,
     refresh,
