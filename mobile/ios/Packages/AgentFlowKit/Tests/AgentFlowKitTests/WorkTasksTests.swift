@@ -794,6 +794,23 @@ final class WorkTasksTests: XCTestCase {
         }
     }
 
+    func testAnArchivedConversationKeepsItsTasksWithinReach() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let screen = screen("s-pm", desk, store, ui(desk, WorkTasksModel()))
+        defer { screen.close() }
+        await appeared("project-composer-field", on: screen)
+        desk.server.reply(
+            "GET /api/sessions/s-pm",
+            #"{"session":{"id":"s-pm","projectId":"p","title":"봄 모집 준비","status":"archived","role":"pm","archivedAt":"2026-12-23T00:00:00Z"},"items":[]}"#
+        )
+        store.send(.forceRefresh)
+        await appeared("project-composer-notice", on: screen)
+        XCTAssertNil(screen.element("project-composer-field"))
+        XCTAssertNotNil(screen.element("work-tasks-strip"))
+    }
+
     func testReturningToThePmKeepsOneCopyOfEachConversation() {
         func task(_ id: String) -> AppRoute { .workTask(projectId: "p", sessionId: id, projectName: "독서 모임", title: id) }
         let pm = ChatRoot.session(projectId: "p", sessionId: "s-pm", projectName: "독서 모임", title: "봄 모집 준비")
