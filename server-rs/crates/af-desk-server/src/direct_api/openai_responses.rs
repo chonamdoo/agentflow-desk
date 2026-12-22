@@ -17,6 +17,26 @@ pub(crate) fn build_target(
     validate_target(DirectApiRuntime::OpenaiResponses, &url, allowed_hosts)
 }
 
+fn is_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("gpt-5")
+}
+
+fn has_reasoning_item(messages: &[DirectApiMessage]) -> bool {
+    messages.iter().any(|msg| match msg {
+        DirectApiMessage::Assistant {
+            provider_payload: Some(Value::Array(items)),
+            ..
+        } => items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
+        _ => false,
+    })
+}
+
 pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, DirectApiError> {
     let model = request.model.trim();
     if model.is_empty() || model.eq_ignore_ascii_case("default") {
@@ -85,10 +105,13 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         "model": model,
         "store": false,
         "stream": false,
+        "service_tier": "default",
         "max_output_tokens": request.max_output_tokens,
-        "include": ["reasoning.encrypted_content"],
         "input": input_items,
     });
+    if is_reasoning_model(model) || has_reasoning_item(&request.messages) {
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
     if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
         body["instructions"] = Value::String(system.to_string());
     }
@@ -171,6 +194,13 @@ pub(crate) fn parse_response(
             "direct_api_provider_error",
             502,
             "OpenAI Responses returned failed status",
+        ));
+    }
+    if let Some(tier) = root.get("service_tier").filter(|v| !v.is_null())
+        && tier.as_str() != Some("default")
+    {
+        return Err(DirectApiError::invalid_response(
+            "Unexpected OpenAI service_tier in response",
         ));
     }
     let is_incomplete = status == Some("incomplete");
