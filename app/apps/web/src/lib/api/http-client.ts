@@ -89,6 +89,7 @@ import {
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
+import { httpBotBackupsApi } from "./bot-backups-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpDecisionMetricsApi } from "./decision-metrics-api";
 import { httpDiagnosticsApi } from "./diagnostics-api";
@@ -648,6 +649,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     qa: httpQaApi(http, origin),
     studios: httpStudiosApi(http),
     decisionMetrics: httpDecisionMetricsApi(http),
+    botBackups: httpBotBackupsApi(http),
     diagnostics: httpDiagnosticsApi(
       http,
       origin,

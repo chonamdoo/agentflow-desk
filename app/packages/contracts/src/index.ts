@@ -16,6 +16,7 @@ export * from "./agent-events";
 export * from "./api";
 export * from "./automations-api";
 export * from "./automations-sharing";
+export * from "./bot-backups";
 export * from "./bots/browser";
 export * from "./bots/room-delivery";
 export * from "./bots/tone";

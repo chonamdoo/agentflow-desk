@@ -9,6 +9,7 @@ import {
   ChartColumnBig,
   ChevronRight,
   Cpu,
+  DatabaseBackup,
   GitBranch,
   GitPullRequest,
   Home,
@@ -36,6 +37,7 @@ import {
 } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
+import { BotBackupsSettings } from "@/components/settings/bot-backups";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
 import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
@@ -370,6 +372,15 @@ const SECTIONS: SettingsSectionDef[] = [
       ]
     : []),
   {
+    id: "backup",
+    group: "system",
+    labelKey: "settings.nav.backup",
+    descKey: "settings.desc.backup",
+    keywords: "백업 복원 봇 데이터베이스 backup restore bots database",
+    icon: DatabaseBackup,
+    render: () => <BotBackupsSettings />,
+  },
+  {
     id: "about",
     group: "system",
     labelKey: "settings.nav.about",
@@ -481,7 +492,9 @@ export function SettingsPage({
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
   const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const backupAvailable = isCapabilityAvailable(capabilities, "bots.backup_restore");
   const visibleSections = SECTIONS.filter((s) => {
+    if (s.id === "backup" && !backupAvailable) return false;
     if (s.id === "utility" && !utilityModelAvailable) return false;
     if (s.id === "code-review" && !parallelReviewAvailable) return false;
     return true;

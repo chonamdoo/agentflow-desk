@@ -15,6 +15,7 @@ import {
   utf8ByteLength,
 } from "@codeden/contracts";
 import { providerAvailability } from "@/components/composer/model-picker/logic";
+import { mockBotBackupsApi } from "../bot-backups-api";
 import type { CodeDenClient } from "../client";
 import { mockDecisionMetricsApi } from "../decision-metrics-api";
 import { mockDiagnosticsApi } from "../diagnostics-api";
@@ -910,6 +911,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     studios: mockStudiosApi(),
     decisionMetrics: mockDecisionMetricsApi(),
     diagnostics: mockDiagnosticsApi(),
+    botBackups: mockBotBackupsApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
     ...mockAfCompositionsApi(world),
