@@ -990,38 +990,6 @@ async fn active_update_blocks_same_provider_turns_and_automations_but_allows_oth
             .and_then(Value::as_str),
         Some("provider_update_in_progress")
     );
-
-    for event in ["inbox.created", "session.pr_feedback"] {
-        let (st, created) = fx
-            .req(
-                Method::POST,
-                "/api/automations",
-                Some(json!({
-                    "name": format!("P6 {event}"),
-                    "enabled": true,
-                    "trigger": { "type": "event", "event": event },
-                    "action": { "type": "start_session", "provider": "claude", "prompt": "run check" }
-                })),
-            )
-            .await;
-        assert_eq!(st, StatusCode::CREATED, "{created}");
-    }
-    let inbox_runs = dispatch_automation_event(&rt, "inbox.created", None, &json!({})).await;
-    assert_eq!(inbox_runs.len(), 1, "{inbox_runs:?}");
-    assert_eq!(inbox_runs[0].status, "failed");
-    let pr_runs = dispatch_automation_event(
-        &rt,
-        "session.pr_feedback",
-        None,
-        &json!({
-            "sessionId": "s-1",
-            "repository": "acme/demo",
-            "prNumber": 7,
-            "headSha": "abc",
-        }),
-    )
-    .await;
-    assert!(pr_runs.is_empty(), "{pr_runs:?}");
     assert_eq!(claude.turn_lines().len(), 0);
 
     let (st, _) = fx
@@ -1086,6 +1054,69 @@ async fn active_update_blocks_same_provider_turns_and_automations_but_allows_oth
     let second_done = fx.wait_update_idle("claude").await;
     assert_eq!(second_done["lastUpdate"]["outcome"], "updated");
     assert_eq!(second_done["lastUpdate"]["afterVersion"], "1.2.0");
+
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn active_update_defers_pr_feedback_events_but_records_other_event_runs_as_failed() {
+    let mut fx = UpdateFx::start(HostMode::Normal).await;
+    let claude = fx.install_fake_provider(
+        "claude",
+        &FakeProviderConfig {
+            initial_version: "1.0.0",
+            next_version: "1.1.0",
+        },
+    );
+    fs::write(&claude.gate_file, "hold").expect("gate update");
+    let (st, updating) = fx
+        .req(Method::POST, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{updating}");
+    assert_eq!(updating["state"], "updating");
+
+    let srv_state = fx.server().state();
+    let rt = AutomationRuntime {
+        db: Arc::clone(srv_state.db.as_ref().expect("db")),
+        state: Arc::clone(&srv_state.batch3_state),
+        realtime: Arc::clone(&srv_state.batch4_state),
+        data_dir: srv_state.data_dir.clone().expect("data_dir"),
+    };
+    for event in ["inbox.created", "session.pr_feedback"] {
+        let (st, created) = fx
+            .req(
+                Method::POST,
+                "/api/automations",
+                Some(json!({
+                    "name": format!("P6 {event}"),
+                    "enabled": true,
+                    "trigger": { "type": "event", "event": event },
+                    "action": { "type": "start_session", "provider": "claude", "prompt": "run check" }
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+    let inbox_runs = dispatch_automation_event(&rt, "inbox.created", None, &json!({})).await;
+    assert_eq!(inbox_runs.len(), 1, "{inbox_runs:?}");
+    assert_eq!(inbox_runs[0].status, "failed");
+    let pr_event = json!({
+        "sessionId": "s-1",
+        "repository": "acme/demo",
+        "prNumber": 7,
+        "headSha": "abc",
+    });
+    let pr_runs = dispatch_automation_event(&rt, "session.pr_feedback", None, &pr_event).await;
+    assert!(pr_runs.is_empty(), "{pr_runs:?}");
+    assert_eq!(claude.turn_lines().len(), 0);
+
+    let _ = fs::remove_file(&claude.gate_file);
+    let done = fx.wait_update_idle("claude").await;
+    assert_eq!(done["lastUpdate"]["outcome"], "updated");
+    let pr_runs = dispatch_automation_event(&rt, "session.pr_feedback", None, &pr_event).await;
+    assert_eq!(pr_runs.len(), 1, "{pr_runs:?}");
+    assert_eq!(pr_runs[0].status, "running");
+    let _ = wait_for_file(&claude.turn_log).await;
 
     fx.shutdown_server().await;
 }
