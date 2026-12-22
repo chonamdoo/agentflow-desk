@@ -2089,24 +2089,23 @@ impl SettingsPane {
             .collect()
     }
 
-    fn enabled_one_shot_providers(&self) -> Vec<&PickerProvider> {
-        self.enabled_raw_providers()
-            .into_iter()
-            .filter(|p| self.one_shot_provider_ids.contains(&p.id))
-            .collect()
-    }
-
     fn resolve_next_utility_model_choice(
         capabilities: Option<&Capabilities>,
         current_provider: &str,
         enabled_providers: &[&PickerProvider],
+        one_shot_provider_ids: &[String],
     ) -> Option<(String, Option<String>)> {
         if !desk_protocol::is_capability_available(capabilities, CapabilityId::SettingsUtilityModel)
         {
             return None;
         }
         let mut choices = vec!["auto".to_string()];
-        choices.extend(enabled_providers.iter().map(|p| p.id.clone()));
+        choices.extend(
+            enabled_providers
+                .iter()
+                .filter(|p| one_shot_provider_ids.contains(&p.id))
+                .map(|p| p.id.clone()),
+        );
         let next_idx = choices
             .iter()
             .position(|c| c == current_provider)
@@ -2126,11 +2125,12 @@ impl SettingsPane {
     }
 
     fn cycle_utility_provider(&mut self, cx: &mut Context<Self>) {
-        let enabled = self.enabled_one_shot_providers();
+        let enabled = self.enabled_raw_providers();
         let Some((next_provider, next_model)) = Self::resolve_next_utility_model_choice(
             self.capabilities.as_ref(),
             &self.settings.utility_model.provider,
             &enabled,
+            &self.one_shot_provider_ids,
         ) else {
             return;
         };
@@ -7718,19 +7718,26 @@ mod tests {
 
         use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityUnavailableReason};
 
-        let providers = crate::model_picker::parse_picker_providers(&[ProviderInfo {
-            id: "claude".to_string(),
-            display_name: "Claude".to_string(),
-            capabilities: json!({ "reasoningEffort": true }),
+        let info = |id: &str, capabilities| ProviderInfo {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            capabilities,
             models: vec![
-                json!({ "id": "opus", "label": "Opus" }),
-                json!({ "id": "sonnet", "label": "Sonnet" }),
+                json!({ "id": "large", "label": "Large" }),
+                json!({ "id": "small", "label": "Small" }),
             ],
-        }]);
+        };
+        let infos = [
+            info("future-c", json!({})),
+            info("future-b", json!({ "oneShot": false })),
+            info("future-a", json!({ "oneShot": true })),
+        ];
+        let one_shot = SettingsPane::one_shot_provider_ids(&infos);
+        let providers = crate::model_picker::parse_picker_providers(&infos);
         let refs: Vec<&PickerProvider> = providers.iter().collect();
 
         assert_eq!(
-            SettingsPane::resolve_next_utility_model_choice(None, "auto", &refs),
+            SettingsPane::resolve_next_utility_model_choice(None, "auto", &refs, &one_shot),
             None
         );
 
@@ -7752,7 +7759,12 @@ mod tests {
             ]),
         };
         assert_eq!(
-            SettingsPane::resolve_next_utility_model_choice(Some(&disabled_caps), "auto", &refs),
+            SettingsPane::resolve_next_utility_model_choice(
+                Some(&disabled_caps),
+                "auto",
+                &refs,
+                &one_shot
+            ),
             None
         );
 
@@ -7770,26 +7782,22 @@ mod tests {
             ]),
         };
         assert_eq!(
-            SettingsPane::resolve_next_utility_model_choice(Some(&enabled_caps), "auto", &refs),
-            Some(("claude".to_string(), Some("sonnet".to_string())))
+            SettingsPane::resolve_next_utility_model_choice(
+                Some(&enabled_caps),
+                "auto",
+                &refs,
+                &one_shot
+            ),
+            Some(("future-a".to_string(), Some("small".to_string())))
         );
-    }
-
-    #[test]
-    fn utility_model_choices_follow_the_one_shot_flag_for_unknown_providers() {
-        let info = |id: &str, capabilities| ProviderInfo {
-            id: id.to_string(),
-            display_name: id.to_string(),
-            capabilities,
-            models: Vec::new(),
-        };
         assert_eq!(
-            SettingsPane::one_shot_provider_ids(&[
-                info("future-a", json!({ "oneShot": true })),
-                info("future-b", json!({ "oneShot": false })),
-                info("future-c", json!({})),
-            ]),
-            ["future-a"]
+            SettingsPane::resolve_next_utility_model_choice(
+                Some(&enabled_caps),
+                "future-a",
+                &refs,
+                &one_shot
+            ),
+            Some(("auto".to_string(), None))
         );
     }
 
