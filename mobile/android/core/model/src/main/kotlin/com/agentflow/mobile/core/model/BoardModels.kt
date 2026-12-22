@@ -17,6 +17,7 @@ data class BoardCard(
     val approvalId: String? = null,
     val avatarSeed: String = id,
     val parallelReview: ParallelReviewProgress? = null,
+    val sessionId: String? = null,
 )
 
 enum class BoardFilter(val kind: WaitingKind?, val labelKo: String) {

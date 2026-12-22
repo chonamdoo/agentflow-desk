@@ -6,6 +6,7 @@ import kotlinx.collections.immutable.persistentListOf
 
 const val WORK_TASKS_CAPABILITY_ID = "sessions.pm_work_tasks"
 const val WORK_TASK_PURPOSE = "work_task"
+const val WORK_REQUEST_ID_PREFIX = "wreq-"
 
 enum class WorkTaskStatus(val wire: String, val label: String, val tone: StatusTone) {
     NOT_STARTED("not_started", "시작 전", StatusTone.IDLE),

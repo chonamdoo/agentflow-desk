@@ -147,6 +147,24 @@ class DeskMappersTest {
     }
 
     @Test
+    fun boardShowsWorkRequestsWithoutTheirConversationAndLeavesOtherNoticesOut() {
+        fun item(id: String, kind: String, status: String = "open", session: String? = "s-work") = InboxItemDto(
+            id = id, kind = kind, status = status, title = "시안을 골라 주세요", projectId = "p", sessionId = session, createdAt = "2023-11-14T22:03:20.123456Z",
+        )
+        val cards = DeskMappers.mapBoard(
+            null, emptyList(), now,
+            inbox = listOf(item("wreq-1", "question"), item("wreq-2", "approval"), item("wreq-3", "question", "resolved"), item("wreq-4", "question", session = null), item("n-1", "question")),
+        )
+        assertEquals(listOf("work:wreq-1", "work:wreq-2"), cards.map { it.id })
+        assertEquals("s-work", cards[0].sessionId)
+        assertEquals("시안을 골라 주세요", cards[0].title)
+        assertTrue(cards[0].meta, cards[0].meta.startsWith("나눈 작업 · ") && cards[0].meta.endsWith(" 대기"))
+        assertEquals("질문", cards[0].kindTag)
+        assertTrue(cards.all { it.approvalId == null })
+        assertEquals(2, BoardProjection.project(cards, BoardFilter.ALL).titleCount)
+    }
+
+    @Test
     fun boardTitleCountsDecisionsNotBackoff() {
         val cards = DeskMappers.mapBoard(af, listOf(approval), now, ZoneOffset.UTC)
         val view = BoardProjection.project(cards, BoardFilter.ALL)

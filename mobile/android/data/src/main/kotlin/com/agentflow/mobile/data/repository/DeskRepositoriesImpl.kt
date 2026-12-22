@@ -179,6 +179,8 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     }
                 }
 
+            val workTasksAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
+                ?.items?.get(WORK_TASKS_CAPABILITY_ID)?.state == "available"
             val parallelReviewAvailable = ParallelReviewMapper.isParallelReviewAvailable(snapBody.capabilities)
             Result.success(
                 DeskSnapshot(
@@ -199,6 +201,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                         approvals = approvals,
                         nowMs = System.currentTimeMillis(),
                         parallelReviewAvailable = parallelReviewAvailable,
+                        inbox = if (workTasksAvailable) snapBody.inbox else emptyList(),
                     ),
                     notifications = snapBody.inbox.map(DeskMappers::mapNotification),
                     evidence = DeskMappers.mapEvidenceTargets(
@@ -218,8 +221,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     providersWithoutReadOnly = snapBody.runner?.providers.orEmpty()
                         .filter { it.capabilities?.readOnly == false }
                         .mapTo(mutableSetOf()) { it.id.trim().lowercase() },
-                    workTasksAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
-                        ?.items?.get(WORK_TASKS_CAPABILITY_ID)?.state == "available",
+                    workTasksAvailable = workTasksAvailable,
                 ),
             )
         } catch (ce: CancellationException) {

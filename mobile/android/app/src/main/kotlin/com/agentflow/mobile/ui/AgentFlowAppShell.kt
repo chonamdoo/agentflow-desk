@@ -818,6 +818,12 @@ fun AgentFlowAppShell(
                             when {
                                 card.approvalId != null -> push(AppDestination.Approval(card.approvalId!!))
                                 card.runId != null -> push(AppDestination.EvidenceDetail(card.runId!!))
+                                card.sessionId != null -> push(
+                                    AppDestination.ProjectSession(
+                                        sessionId = card.sessionId!!,
+                                        projectName = snapshot?.projects?.find { it.projectId == card.projectId }?.name.orEmpty(),
+                                    ),
+                                )
                             }
                         },
                         onRetry = homeViewModel::refresh,

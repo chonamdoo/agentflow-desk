@@ -98,6 +98,7 @@ import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.model.WorkflowDelegationProgress
 import com.agentflow.mobile.core.model.WorkflowHandoffSummary
 import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WORK_REQUEST_ID_PREFIX
 import com.agentflow.mobile.core.model.WORK_TASK_PURPOSE
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.serverErrorMessageKo
@@ -468,8 +469,24 @@ object DeskMappers {
         nowMs: Long,
         zone: ZoneId = ZoneId.systemDefault(),
         parallelReviewAvailable: Boolean = false,
+        inbox: List<InboxItemDto> = emptyList(),
     ): List<BoardCard> {
         val cards = mutableListOf<BoardCard>()
+        inbox.filter { it.status == "open" && it.id.startsWith(WORK_REQUEST_ID_PREFIX) && !it.sessionId.isNullOrBlank() }.forEach { item ->
+            val waited = parseInstantMs(item.createdAt)?.let { " · ${DurationLabel.minutes(((nowMs - it) / 60_000L).coerceAtLeast(0))} 대기" }.orEmpty()
+            cards += BoardCard(
+                id = "work:${item.id}",
+                title = item.title.ifBlank { "확인이 필요해요" },
+                meta = "나눈 작업$waited",
+                cardState = CardState.NEEDS_YOU,
+                waitingKind = WaitingKind.HUMAN,
+                kindTag = PrimaryUiLabels.notificationKindLabelKo(item.kind),
+                source = "확인",
+                projectId = item.projectId,
+                avatarSeed = item.projectId ?: item.id,
+                sessionId = item.sessionId,
+            )
+        }
         approvals.forEach { item ->
             val remainingMin = ((item.expiresAtEpochMs - nowMs) / 60_000L).coerceAtLeast(0)
             val biometric = if (item.descriptor.actionClass.requiresBiometric) " · 지문 인증 필수" else ""

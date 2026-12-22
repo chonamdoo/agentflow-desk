@@ -134,6 +134,8 @@ class WorkTasksShellTest {
         }
     }
 
+    private val inbox = """[{"id":"wreq-2","kind":"question","status":"open","notify":"needs_you","title":"시안을 골라 주세요",
+        "projectId":"p","sessionId":"s-poster","createdAt":"2026-12-23T00:00:00.123456Z"}]"""
     private val archiveRefusal = """{"error":{"code":"work_tasks_active","message":"Some work tasks are not finished"},"tasks":[
         {"id":"t-copy","title":"모집 문구","status":"running","reason":null,"activity":"두 번째 문구 쓰는 중"},
         {"id":"t-poster","title":"포스터 시안","status":"needs_review","reason":"start_unknown"}]}"""
@@ -157,7 +159,8 @@ class WorkTasksShellTest {
                 val detail = sessions[path.removePrefix("/api/sessions/")]
                 return when {
                     path == "/api/snapshot" -> MockResponse().setBody(
-                        """{"seq":1,"projects":[{"id":"p","name":"reading-club"}],"sessions":[${sessions.values.joinToString(",")}],
+                        """{"seq":1,"projects":[{"id":"p","name":"reading-club"}],"sessions":[${(if (archived) sessions - "s-pm" else sessions).values.joinToString(",")}],
+                           "inbox":${if (archived) inbox else "[]"},
                            "capabilities":{"schema":1,"items":{"sessions.pm_work_tasks":{"state":"$capability"}}}}""",
                     )
                     path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
@@ -465,6 +468,21 @@ class WorkTasksShellTest {
         awaitText("이미 끝난 작업이에요.")
         assertTrue(requests.count { it == "GET /api/sessions/s-pm/work-tasks" } > loads)
         assertEquals(1, requests.count { it == "POST /api/sessions/s-pm/work-tasks/t-dev/resume" })
+    }
+
+    @Test
+    fun aRequestOfAnArchivedConversationStaysInConfirmationsAndOpensItsTask() {
+        archived = true
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        composeRule.waitUntil(30_000) { "GET /api/snapshot" in requests }
+        composeRule.onNode(isSelectable() and hasText("확인")).performClick()
+        awaitText("시안을 골라 주세요")
+        composeRule.onNodeWithText("시안을 골라 주세요").performClick()
+        composeRule.waitUntil(10_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("assigned-work-task").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertFalse(requests.any { it.startsWith("POST /api/inbox/") })
     }
 
     private fun askToArchive() {
