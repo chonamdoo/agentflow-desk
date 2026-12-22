@@ -168,6 +168,7 @@ else
 fi
 
 DIAG_TMP=""
+COMPLETE_TMP=""
 if command -v mktemp >/dev/null 2>&1; then
   DIAG_TMP=$(mktemp "${TMPDIR:-/tmp}/af-stop-diag.XXXXXX" 2>/dev/null || true)
 fi
@@ -178,6 +179,9 @@ fi
 cleanup_diag() {
   if [ -n "$DIAG_TMP" ]; then
     rm -f "$DIAG_TMP" 2>/dev/null || true
+  fi
+  if [ -n "$COMPLETE_TMP" ]; then
+    rm -f "$COMPLETE_TMP" 2>/dev/null || true
   fi
 }
 trap cleanup_diag EXIT
@@ -376,9 +380,10 @@ compute_state_hash() {
 
 first_diag_line() {
   FOUND=""
+  DIAG_SRC="${2:-$DIAG_TMP}"
   TAB=$(printf '\t')
   CR=$(printf '\r')
-  if [ -n "$DIAG_TMP" ] && [ -r "$DIAG_TMP" ]; then
+  if [ -n "$DIAG_SRC" ] && [ -r "$DIAG_SRC" ]; then
     while IFS= read -r line; do
       case "$line" in
         *[!" $TAB$CR"]*)
@@ -386,7 +391,7 @@ first_diag_line() {
           break
           ;;
       esac
-    done < "$DIAG_TMP"
+    done < "$DIAG_SRC"
   fi
   if [ -z "$FOUND" ]; then
     FOUND="$1"
@@ -466,18 +471,30 @@ if [ "$MANAGED" -eq 1 ]; then
   if [ ! -f "$COMPLETE_SH" ] || [ ! -r "$COMPLETE_SH" ]; then
     mark_unfixable "tools/local-verification/complete.sh is missing or unreadable"
   else
+    if command -v mktemp >/dev/null 2>&1; then
+      COMPLETE_TMP=$(mktemp "${TMPDIR:-/tmp}/af-stop-complete.XXXXXX" 2>/dev/null || true)
+    fi
+    if [ -z "$COMPLETE_TMP" ]; then
+      COMPLETE_TMP="${TMPDIR:-/tmp}/af-stop-complete.$$"
+      : > "$COMPLETE_TMP" 2>/dev/null || true
+    fi
     COMPLETE_RC=0
-    (cd "$REPO_ROOT" && sh "$COMPLETE_SH" "$PROVIDER") </dev/null >/dev/null 2>>"$DIAG_TMP" || COMPLETE_RC=$?
+    (cd "$REPO_ROOT" && sh "$COMPLETE_SH" "$PROVIDER") </dev/null >/dev/null 2>"$COMPLETE_TMP" || COMPLETE_RC=$?
+    if [ -r "$COMPLETE_TMP" ]; then
+      /bin/cat "$COMPLETE_TMP" >>"$DIAG_TMP" 2>/dev/null || true
+    fi
     case "$COMPLETE_RC" in
       0) ;;
       3)
-        DETAIL=$(first_diag_line "managed verification cannot be fixed in this session")
+        DETAIL=$(first_diag_line "managed verification cannot be fixed in this session" "$COMPLETE_TMP")
         mark_unfixable "$DETAIL"
         ;;
       *)
         add_reason "managed_unverified" "managed task is not verified" "sh tools/local-verification/complete.sh $PROVIDER"
         ;;
     esac
+    rm -f "$COMPLETE_TMP" 2>/dev/null || true
+    COMPLETE_TMP=""
   fi
 fi
 

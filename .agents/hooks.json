@@ -2,14 +2,9 @@
   "agentflow-dev-stop": {
     "Stop": [
       {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c '\nfallback=\"{\\\"decision\\\":\\\"allow_stop\\\"}\"\nroot=$(git rev-parse --show-toplevel 2>/dev/null || pwd)\nhook=\"$root/tools/dev-stop-hook.sh\"\nif [ -f \"$hook\" ] && [ -s \"$hook\" ] && [ -r \"$hook\" ]; then\n  if out=$(sh \"$hook\" agy); then\n    if [ \"$out\" = \"$fallback\" ]; then\n      printf \"%s\\n\" \"$out\"\n      exit 0\n    fi\n    valid=0\n    if command -v node >/dev/null 2>&1; then\n      if printf \"%s\" \"$out\" | node -e \"const d=JSON.parse(require(\\\"fs\\\").readFileSync(0,\\\"utf8\\\")); if(!d||typeof d!==\\\"object\\\"||Array.isArray(d)) process.exit(1);\" 2>/dev/null; then\n        valid=1\n      fi\n    fi\n    if [ \"$valid\" -eq 0 ] && command -v python3 >/dev/null 2>&1; then\n      if printf \"%s\" \"$out\" | PATH=\"$PATH:/usr/bin:/bin\" python3 -I -S -c \"import json,sys; d=json.loads(sys.stdin.buffer.read()); sys.exit(0 if isinstance(d,dict) else 1)\" 2>/dev/null; then\n        valid=1\n      fi\n    fi\n    if [ \"$valid\" -eq 1 ]; then\n      printf \"%s\\n\" \"$out\"\n      exit 0\n    fi\n  fi\nfi\nif [ \"${AF_DESK_DEV_HOOKS:-0}\" != 1 ] && [ \"${AF_VERIFY_REQUIRED-0}\" = 0 ] && [ -z \"${AF_VERIFY_PROJECT+x}${AF_VERIFY_PR+x}${AF_VERIFY_TASK+x}\" ]; then\n  printf \"%s\\n\" \"$fallback\"\n  exit 0\nfi\necho \"dev-stop-hook: agy stop hook unavailable or failed; releasing the session without completion. Report this work as unverified and hand it to the supervisor.\" >&2\nprintf \"%s\\n\" \"$fallback\"\nexit 0\n'",
-            "timeout": 120
-          }
-        ]
+        "type": "command",
+        "command": "sh -c '\nfallback=\"{\\\"decision\\\":\\\"allow_stop\\\"}\"\nroot=$(git rev-parse --show-toplevel 2>/dev/null || pwd)\nhook=\"$root/tools/dev-stop-hook.sh\"\nif [ -f \"$hook\" ] && [ -s \"$hook\" ] && [ -r \"$hook\" ]; then\n  if out=$(sh \"$hook\" agy); then\n    if [ \"$out\" = \"$fallback\" ]; then\n      printf \"%s\\n\" \"$out\"\n      exit 0\n    fi\n    valid=0\n    if command -v node >/dev/null 2>&1; then\n      if printf \"%s\" \"$out\" | node -e \"const d=JSON.parse(require(\\\"fs\\\").readFileSync(0,\\\"utf8\\\")); if(!d||typeof d!==\\\"object\\\"||Array.isArray(d)) process.exit(1);\" 2>/dev/null; then\n        valid=1\n      fi\n    fi\n    if [ \"$valid\" -eq 0 ] && command -v python3 >/dev/null 2>&1; then\n      if printf \"%s\" \"$out\" | PATH=\"$PATH:/usr/bin:/bin\" python3 -I -S -c \"import json,sys; d=json.loads(sys.stdin.buffer.read()); sys.exit(0 if isinstance(d,dict) else 1)\" 2>/dev/null; then\n        valid=1\n      fi\n    fi\n    if [ \"$valid\" -eq 1 ]; then\n      printf \"%s\\n\" \"$out\"\n      exit 0\n    fi\n  fi\nfi\nif [ \"${AF_DESK_DEV_HOOKS:-0}\" != 1 ] && [ \"${AF_VERIFY_REQUIRED-0}\" = 0 ] && [ -z \"${AF_VERIFY_PROJECT+x}${AF_VERIFY_PR+x}${AF_VERIFY_TASK+x}\" ]; then\n  printf \"%s\\n\" \"$fallback\"\n  exit 0\nfi\necho \"dev-stop-hook: agy stop hook unavailable or failed; releasing the session without completion. Report this work as unverified and hand it to the supervisor.\" >&2\nprintf \"%s\\n\" \"$fallback\"\nexit 0\n'",
+        "timeout": 120
       }
     ]
   }

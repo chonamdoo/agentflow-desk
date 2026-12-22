@@ -73,7 +73,7 @@ const specs = [
       const m = src.match(/adapter_for\(\) \{\s*\n\s*case "\$1" in([\s\S]*?)\n\s*esac/)
       assert.ok(m, 'missing adapter_for table in dev-stop-hook.sh')
       const arms = [...m[1].matchAll(/^\s*([a-z0-9_-]+)\)\s*printf '%s' ([a-z0-9_-]+)\s*;;/gm)]
-      const list = sort(arms.filter(([, , target]) => target !== 'none').map(([, name]) => name))
+      const list = sort(arms.map(([, name]) => name))
       assert.ok(list.length > 0, 'empty adapter_for table')
       return list
     }
@@ -112,4 +112,13 @@ test('removing one provider from any list fails parity check', () => {
     assert.notEqual(changed, original, `mutation did not change ${file}`)
     assert.throws(() => checkParity({ file, src: changed }), new RegExp(file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   }
+})
+
+test('a future provider explicitly mapped to none in adapter_for satisfies parity', () => {
+  const withNone = read('tools/dev-stop-hook.sh').replace(
+    '    agy) printf \'%s\' agy ;;',
+    '    agy) printf \'%s\' none ;;'
+  )
+  assert.notEqual(withNone, read('tools/dev-stop-hook.sh'))
+  checkParity({ file: 'tools/dev-stop-hook.sh', src: withNone })
 })

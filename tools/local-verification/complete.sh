@@ -59,7 +59,7 @@ const expected = { number: Number(pr), head, provider, task, project, action: 'c
 const { existsSync, lstatSync, readFileSync, realpathSync } = require('node:fs')
 const { verify } = require('node:crypto')
 const { dirname } = require('node:path')
-const unfixablePattern = /\b(missing_integrity_pin|invalid_integrity_signature|integrity_mismatch|shadow_integrity_mismatch|project_mismatch|missing_managed_context|managed_target_mismatch)\b/
+const unfixablePattern = /(?:^|\n)(alias_already_in_use|ambiguous_history|different_checkout|different_policy|foreign_lock|history_rollback|history_too_large|human_review_required|infra_human_review_required|install_arguments|integrity_mismatch|invalid_arguments|invalid_checkpoint|invalid_checkpoint_signature|invalid_floor|invalid_floor_signature|invalid_history|invalid_history_signature|invalid_integrity_signature|invalid_path|invalid_repository|invalid_signature|key_mismatch|local_only|managed_target_mismatch|merge_in_progress|merge_not_confirmed|merged_unverified_do_not_retry|missing_integrity_pin|missing_managed_context|missing_signing_key|project_mismatch|reservation_not_persisted|shadow_integrity_mismatch|unsafe_directory|wrong_merge|wrong_origin|wrong_parent|wrong_policy)(?::|\r?\n|$)/
 const run = (bin, args) => spawnSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
 const parse = text => { try { return JSON.parse(text) } catch { return null } }
 const reject = (reason, code = 1) => {

@@ -96,7 +96,13 @@ const stopHooks = settings?.hooks?.Stop;
 if (!Array.isArray(stopHooks) || stopHooks.length !== 1) {
   fail(".claude/settings.json hooks.Stop must have 1 group");
 }
-const hookEntry = stopHooks[0]?.hooks?.[0];
+if (typeof stopHooks[0] !== "object" || stopHooks[0] === null || !Array.isArray(stopHooks[0].hooks) || stopHooks[0].hooks.length !== 1) {
+  fail(".claude/settings.json hooks.Stop[0] must use grouped { hooks: [handler] } shape");
+}
+if (Object.hasOwn(stopHooks[0], "command") || Object.hasOwn(stopHooks[0], "type")) {
+  fail(".claude/settings.json hooks.Stop[0] must not be a flat handler");
+}
+const hookEntry = stopHooks[0].hooks[0];
 if (hookEntry?.type !== "command") {
   fail("Claude Stop hook must be command type");
 }
@@ -107,15 +113,40 @@ if (!claudeCmd.includes("tools/dev-stop-hook.sh") || !claudeCmd.includes("CLAUDE
 
 const codexRaw = fs.readFileSync(path.join(root, ".codex/hooks.json"), "utf8");
 const codexCfg = JSON.parse(codexRaw);
-const codexEntry = codexCfg?.hooks?.Stop?.[0]?.hooks?.[0];
+const codexStop = codexCfg?.hooks?.Stop;
+if (!Array.isArray(codexStop) || codexStop.length !== 1) {
+  fail(".codex/hooks.json hooks.Stop must have 1 group");
+}
+if (typeof codexStop[0] !== "object" || codexStop[0] === null || !Array.isArray(codexStop[0].hooks) || codexStop[0].hooks.length !== 1) {
+  fail(".codex/hooks.json hooks.Stop[0] must use grouped { hooks: [handler] } shape");
+}
+if (Object.hasOwn(codexStop[0], "command") || Object.hasOwn(codexStop[0], "type")) {
+  fail(".codex/hooks.json hooks.Stop[0] must not be a flat handler");
+}
+const codexEntry = codexStop[0].hooks[0];
 if (codexEntry?.type !== "command" || !String(codexEntry.command).includes("tools/dev-stop-hook.sh") || !String(codexEntry.command).includes("codex")) {
   fail("unexpected Codex Stop hook config");
 }
 
 const agyRaw = fs.readFileSync(path.join(root, ".agents/hooks.json"), "utf8");
 const agyCfg = JSON.parse(agyRaw);
-const agyEntry = agyCfg?.["agentflow-dev-stop"]?.Stop?.[0]?.hooks?.[0];
-if (agyEntry?.type !== "command" || !String(agyEntry.command).includes("tools/dev-stop-hook.sh") || !String(agyEntry.command).includes("agy")) {
+const agyStop = agyCfg?.["agentflow-dev-stop"]?.Stop;
+if (!Array.isArray(agyStop) || agyStop.length !== 1) {
+  fail(".agents/hooks.json agentflow-dev-stop.Stop must have 1 handler");
+}
+const agyEntry = agyStop[0];
+if (typeof agyEntry !== "object" || agyEntry === null || Array.isArray(agyEntry)) {
+  fail(".agents/hooks.json Stop[0] must be a handler object");
+}
+if (Object.hasOwn(agyEntry, "matcher") || Object.hasOwn(agyEntry, "hooks")) {
+  fail(".agents/hooks.json Stop must use flat handler objects without matcher/hooks wrapper");
+}
+for (const key of Object.keys(agyEntry)) {
+  if (!["type", "command", "timeout"].includes(key)) {
+    fail(".agents/hooks.json Stop[0] has unexpected key: " + key);
+  }
+}
+if (agyEntry.type !== "command" || !String(agyEntry.command).includes("tools/dev-stop-hook.sh") || !String(agyEntry.command).includes("agy")) {
   fail("unexpected agy Stop hook config");
 }
 if (!Number.isInteger(agyEntry.timeout) || agyEntry.timeout < 30) {
@@ -227,9 +258,51 @@ if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
 fi
 cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
 
+cp "$REPO_TMP/.codex/hooks.json" "$TMP_DIR/codex.orig.json"
+cp "$REPO_TMP/.agents/hooks.json" "$TMP_DIR/agy.orig.json"
+
+node -e '
+const fs = require("node:fs");
+const p = process.argv[1];
+const data = JSON.parse(fs.readFileSync(p, "utf8"));
+data["agentflow-dev-stop"].Stop = [{ matcher: "", hooks: data["agentflow-dev-stop"].Stop }];
+fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$REPO_TMP/.agents/hooks.json"
+if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
+  echo "FAIL: wrapped agy Stop hook shape passed unexpectedly" >&2
+  exit 1
+fi
+cp "$TMP_DIR/agy.orig.json" "$REPO_TMP/.agents/hooks.json"
+
+node -e '
+const fs = require("node:fs");
+const p = process.argv[1];
+const data = JSON.parse(fs.readFileSync(p, "utf8"));
+data.hooks.Stop = data.hooks.Stop[0].hooks;
+fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$REPO_TMP/.claude/settings.json"
+if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
+  echo "FAIL: flattened Claude Stop hook shape passed unexpectedly" >&2
+  exit 1
+fi
+cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
+
+node -e '
+const fs = require("node:fs");
+const p = process.argv[1];
+const data = JSON.parse(fs.readFileSync(p, "utf8"));
+data.hooks.Stop = data.hooks.Stop[0].hooks;
+fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$REPO_TMP/.codex/hooks.json"
+if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
+  echo "FAIL: flattened Codex Stop hook shape passed unexpectedly" >&2
+  exit 1
+fi
+cp "$TMP_DIR/codex.orig.json" "$REPO_TMP/.codex/hooks.json"
+
 CLAUDE_CMD=$(node -e 'const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(d.hooks.Stop[0].hooks[0].command);' "$REPO_TMP/.claude/settings.json")
 CODEX_CMD=$(node -e 'const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(d.hooks.Stop[0].hooks[0].command);' "$REPO_TMP/.codex/hooks.json")
-AGY_CMD=$(node -e 'const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(d["agentflow-dev-stop"].Stop[0].hooks[0].command);' "$REPO_TMP/.agents/hooks.json")
+AGY_CMD=$(node -e 'const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(d["agentflow-dev-stop"].Stop[0].command);' "$REPO_TMP/.agents/hooks.json")
 
 HOOK_FILE="$REPO_TMP/tools/dev-stop-hook.sh"
 
@@ -541,7 +614,7 @@ expect_hook "Node read failure first" 2 "$(make_event claude rf-s first)" NODE_O
 bump_state "bn-1"
 expect_hook "broken Node first stop" 2 "$(make_event claude bn-s first)" PATH="$BAD_NODE" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" claude
 bump_state "bn-agy"
-expect_hook "agy wrapper with broken Node" 0 "$(make_event agy bn-a first)" PATH="$BAD_NODE" AF_DESK_DEV_HOOKS=1 sh -c "cd '$REPO_TMP' && $AGY_CMD"
+expect_hook "agy wrapper with broken Node" 0 "$(make_event agy bn-a first)" PATH="$BAD_NODE" AF_DESK_DEV_HOOKS=1 sh -c "cd '$REPO_TMP/.agents' && $AGY_CMD"
 check_agy_json "agy wrapper with broken Node" "continue"
 expect_hook "no parser first stop releases" 1 "$(make_event claude np-s first)" PATH="$NO_PARSER" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" claude
 expect_hook "no parser strict blocks" 2 "$(make_event claude np-s cont)" PATH="$NO_PARSER" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" claude --strict
@@ -686,6 +759,27 @@ for p in claude codex agy; do
     exit 1
   fi
 done
+
+cat > "$REPO_TMP/tools/lint-diff.sh" <<'EOF'
+#!/bin/sh
+echo "stub lint fail: staged diagnostic" >&2
+exit 1
+EOF
+chmod +x "$REPO_TMP/tools/lint-diff.sh"
+printf 'pub fn lint_plus_unfixable() {}\n' >> "$REPO_TMP/server-rs/src/lib.rs"
+git -C "$REPO_TMP" add server-rs/src/lib.rs
+expect_hook "lint fail plus unfixable complete.sh reports complete.sh reason" 1 "$(make_event claude both-fail first)" AF_DESK_DEV_HOOKS=1 STUB_ERR=integrity_mismatch AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE" claude
+grep -q 'integrity_mismatch' "$TMP_DIR/stderr"
+expect_hook "agy lint fail plus unfixable complete.sh reports complete.sh reason" 0 "$(make_event agy both-fail-agy first)" AF_DESK_DEV_HOOKS=1 STUB_ERR=integrity_mismatch AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE" agy
+check_agy_json "agy lint fail plus unfixable complete.sh" "allow_stop"
+grep -q 'integrity_mismatch' "$TMP_DIR/stderr"
+git -C "$REPO_TMP" reset -q HEAD server-rs/src/lib.rs
+git -C "$REPO_TMP" checkout -q -- server-rs/src/lib.rs
+cat > "$REPO_TMP/tools/lint-diff.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$REPO_TMP/tools/lint-diff.sh"
 
 FORGED="$TMP_DIR/forged.sh"
 cat > "$FORGED" <<'EOF'

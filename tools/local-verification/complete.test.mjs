@@ -120,15 +120,172 @@ test('invalid context never reaches the verifier', t => {
   assert.equal(calls(), '')
 })
 
-test('unfixable verifier failures exit 3 while missing evidence exits 1', t => {
+const verifySourcePath = fileURLToPath(new URL('verify.mjs', import.meta.url))
+
+function extractVerifyCodes(src) {
+  const codes = new Set()
+  const scan = (fnName, pick) => {
+    let idx = 0
+    while ((idx = src.indexOf(fnName, idx)) !== -1) {
+      const start = idx + fnName.length
+      if (idx > 0 && /[A-Za-z0-9_$]/.test(src[idx - 1])) { idx = start; continue }
+      let depth = 1, i = start, quote = null, esc = false, firstComma = -1, lastComma = -1
+      while (i < src.length && depth > 0) {
+        const ch = src[i]
+        if (quote) {
+          if (esc) esc = false
+          else if (ch === '\\') esc = true
+          else if (ch === quote) quote = null
+        } else {
+          if (ch === "'" || ch === '"' || ch === '`') quote = ch
+          else if (ch === '(') depth++
+          else if (ch === ')') depth--
+          else if (ch === ',' && depth === 1) {
+            if (firstComma === -1) firstComma = i
+            lastComma = i
+          }
+        }
+        i++
+      }
+      const raw = pick === 'last'
+        ? (lastComma !== -1 ? src.slice(lastComma + 1, i - 1) : '')
+        : pick === 'first'
+          ? (firstComma !== -1 ? src.slice(start, firstComma) : src.slice(start, i - 1))
+          : src.slice(start, i - 1)
+      const trimmed = raw.trim()
+      const m = trimmed.match(/^'([a-z_][a-z0-9_]*)'$/) || trimmed.match(/^"([a-z_][a-z0-9_]*)"$/) || trimmed.match(/^`([a-z_][a-z0-9_]*)[:$]/)
+      if (m) codes.add(m[1])
+      for (const t of trimmed.matchAll(/\?\s*'([a-z_][a-z0-9_]*)'/g)) codes.add(t[1])
+      idx = start
+    }
+  }
+  scan('check(', 'last')
+  scan('fail(', 'first')
+  scan('throw new Error(', 'all')
+  scan('acquire(', 'last')
+  scan('settle(', 'first')
+  for (const m of src.matchAll(/\bsetTimeout\(stop,\s*[^,]+,\s*'([a-z_]+)'\)/g)) codes.add(m[1])
+  for (const m of src.matchAll(/\?\?\s*'([a-z_]+)'/g)) {
+    if (/fail|error/.test(m[1])) codes.add(m[1])
+  }
+  codes.add('merged_unverified_do_not_retry')
+  codes.add('local_verification_failed')
+  return [...codes].sort()
+}
+
+const unfixableCodes = [
+  'alias_already_in_use',
+  'ambiguous_history',
+  'different_checkout',
+  'different_policy',
+  'foreign_lock',
+  'history_rollback',
+  'history_too_large',
+  'human_review_required',
+  'infra_human_review_required',
+  'install_arguments',
+  'integrity_mismatch',
+  'invalid_arguments',
+  'invalid_checkpoint',
+  'invalid_checkpoint_signature',
+  'invalid_floor',
+  'invalid_floor_signature',
+  'invalid_history',
+  'invalid_history_signature',
+  'invalid_integrity_signature',
+  'invalid_path',
+  'invalid_repository',
+  'invalid_signature',
+  'key_mismatch',
+  'local_only',
+  'managed_target_mismatch',
+  'merge_in_progress',
+  'merge_not_confirmed',
+  'merged_unverified_do_not_retry',
+  'missing_integrity_pin',
+  'missing_managed_context',
+  'missing_signing_key',
+  'project_mismatch',
+  'reservation_not_persisted',
+  'shadow_integrity_mismatch',
+  'unsafe_directory',
+  'wrong_merge',
+  'wrong_origin',
+  'wrong_parent',
+  'wrong_policy'
+].sort()
+
+const fixableCodes = [
+  'base_changed',
+  'changes_requested',
+  'dirty_checkout',
+  'head_mismatch',
+  'incomplete_json',
+  'incomplete_pair',
+  'invalid_finding',
+  'invalid_shadow_summary',
+  'invalid_verdict',
+  'local_verification_failed',
+  'malformed_json',
+  'manifest_mismatch',
+  'manual_diff_required',
+  'merge_base_mismatch',
+  'missing_regressions',
+  'no_reviewable_delta',
+  'not_current',
+  'plan_changed',
+  'pr_mismatch',
+  'review_scope_changed',
+  'review_too_large',
+  'round_mismatch',
+  'shadow_interrupted',
+  'shadow_qa_failed',
+  'shadow_timeout',
+  'shadow_worker_stopped',
+  'target_changed',
+  'verification_in_progress',
+  'verification_tool_failed',
+  'wrong_execution',
+  'wrong_report'
+].sort()
+
+const preflightOnlyCodes = ['project_mismatch']
+
+test('every verify.mjs failure code is classified and matches complete.sh', () => {
+  const verifySrc = readFileSync(verifySourcePath, 'utf8')
+  const emitted = extractVerifyCodes(verifySrc)
+  const classified = [...new Set([...unfixableCodes, ...fixableCodes])].sort()
+  const overlap = unfixableCodes.filter(code => fixableCodes.includes(code))
+  assert.deepEqual(overlap, [])
+  const unclassified = emitted.filter(code => !classified.includes(code))
+  assert.deepEqual(unclassified, [], `unclassified verify.mjs failure codes: ${unclassified.join(', ')}`)
+  const stale = classified.filter(code => !emitted.includes(code) && !preflightOnlyCodes.includes(code))
+  assert.deepEqual(stale, [], `stale failure codes not in verify.mjs: ${stale.join(', ')}`)
+
+  const mutated = verifySrc + "\ncheck(ok, 'brand_new_unclassified_code')\n"
+  const mutatedUnclassified = extractVerifyCodes(mutated).filter(code => !classified.includes(code))
+  assert.deepEqual(mutatedUnclassified, ['brand_new_unclassified_code'])
+
+  const adapterSrc = readFileSync(adapter, 'utf8')
+  const match = adapterSrc.match(/const unfixablePattern = \/\(\?:\^\|\\n\)\(([^)]+)\)\(\?::\|\\r\?\\n\|\$\)\//)
+  assert.ok(match, 'missing unfixablePattern in complete.sh')
+  const configured = match[1].split('|').sort()
+  assert.deepEqual(configured, unfixableCodes)
+})
+
+test('unfixable verifier failures exit 3 while fixable failures exit 1', t => {
   const { reject, store } = setup(t)
   const verifierPath = join(store('desk'), 'verify.mjs')
-  for (const code of ['missing_integrity_pin', 'invalid_integrity_signature', 'integrity_mismatch', 'shadow_integrity_mismatch', 'project_mismatch', 'missing_managed_context', 'managed_target_mismatch']) {
-    writeFileSync(verifierPath, `console.error('${code}')\nprocess.exit(1)\n`)
+  const sampleUnfixable = [...unfixableCodes]
+  for (const code of sampleUnfixable) {
+    const emitted = code === 'merged_unverified_do_not_retry' ? `${code}:${'a'.repeat(40)}` : code
+    writeFileSync(verifierPath, `console.error('${emitted}')\nprocess.exit(1)\n`)
     reject(new RegExp(code), { args: ['claude'] }, 3)
   }
-  writeFileSync(verifierPath, `console.error('not_current')\nprocess.exit(1)\n`)
-  reject(/not_current/, { args: ['claude'] }, 1)
+  for (const code of fixableCodes) {
+    writeFileSync(verifierPath, `console.error('${code}')\nprocess.exit(1)\n`)
+    reject(new RegExp(code), { args: ['claude'] }, 1)
+  }
   rmSync(verifierPath)
   reject(/missing or invalid installation/, { args: ['claude'] }, 3)
 })
