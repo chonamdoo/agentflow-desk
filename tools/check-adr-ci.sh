@@ -229,6 +229,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "qa_browser_cdp"
   "qa_build_binding_regression"
   "qa_commit_sha_and_artifact_g4"
+  "qa_evidence_strict_contract"
   "qa_mobile_local_e2e"
   "qa_node_lease_and_room_dedup"
   "qa_node_security_and_artifacts"

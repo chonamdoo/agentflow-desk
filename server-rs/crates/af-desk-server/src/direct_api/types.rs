@@ -17,6 +17,15 @@ pub enum DirectApiRuntime {
 }
 
 impl DirectApiRuntime {
+    pub(crate) fn from_harness(raw: &str) -> Option<Self> {
+        match af_desk_db::direct_api_binding::canonical_direct_api_harness(raw)? {
+            "anthropic-messages" => Some(Self::AnthropicMessages),
+            "openai-responses" => Some(Self::OpenaiResponses),
+            "google-generate-content" => Some(Self::GoogleGenerateContent),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::AnthropicMessages => "anthropic-messages",
