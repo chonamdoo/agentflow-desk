@@ -289,7 +289,6 @@ pub(crate) type PreSendWindowAction = Arc<dyn Fn(&mut Window, &mut App)>;
 pub(crate) struct PreSendBarCallbacks {
     pub on_change_target: Option<PreSendWindowAction>,
     pub on_clear_target: Option<PreSendWindowAction>,
-    pub on_add_project: Option<PreSendWindowAction>,
     pub on_toggle_evidence_panel: Option<PreSendWindowAction>,
     pub on_apply_suggestion: Option<PreSendWindowAction>,
     pub on_dismiss_suggestion: Option<PreSendWindowAction>,
@@ -297,10 +296,9 @@ pub(crate) struct PreSendBarCallbacks {
 
 pub const PRE_SEND_ACTION_TAB_INDEX: isize = 0;
 
-pub const PRE_SEND_ACTION_IDS: [&str; 6] = [
+pub const PRE_SEND_ACTION_IDS: [&str; 5] = [
     "pre-send-change-target",
     "pre-send-clear-target",
-    "home-add-project",
     "pre-send-toggle-evidence-panel",
     "pre-send-apply-suggestion",
     "pre-send-dismiss-suggestion",
@@ -373,16 +371,6 @@ pub(crate) fn render_pre_send_target_bar(
         );
     }
 
-    if let Some(on_add_project) = callbacks.on_add_project {
-        badges_row = badges_row.child(
-            keyboard_action(
-                render_secondary_button(PRE_SEND_ACTION_IDS[2], "프로젝트 추가", palette),
-                palette,
-            )
-            .on_click(move |_, window, cx| on_add_project(window, cx)),
-        );
-    }
-
     let mut top_row = div()
         .w_full()
         .flex()
@@ -401,7 +389,7 @@ pub(crate) fn render_pre_send_target_bar(
             "작업 패널"
         };
         top_row = top_row.child(
-            keyboard_action(div().id(PRE_SEND_ACTION_IDS[3]), palette)
+            keyboard_action(div().id(PRE_SEND_ACTION_IDS[2]), palette)
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px(px(space::S2_5U))
@@ -479,7 +467,7 @@ pub(crate) fn render_pre_send_target_bar(
         if let Some(on_apply) = callbacks.on_apply_suggestion {
             actions = actions.child(
                 keyboard_action(
-                    render_secondary_button(PRE_SEND_ACTION_IDS[4], "제안 적용", palette),
+                    render_secondary_button(PRE_SEND_ACTION_IDS[3], "제안 적용", palette),
                     palette,
                 )
                 .on_click(move |_, window, cx| on_apply(window, cx)),
@@ -488,7 +476,7 @@ pub(crate) fn render_pre_send_target_bar(
         if let Some(on_dismiss) = callbacks.on_dismiss_suggestion {
             actions = actions.child(
                 keyboard_action(
-                    render_secondary_button(PRE_SEND_ACTION_IDS[5], "제안 취소", palette),
+                    render_secondary_button(PRE_SEND_ACTION_IDS[4], "제안 취소", palette),
                     palette,
                 )
                 .on_click(move |_, window, cx| on_dismiss(window, cx)),
@@ -552,8 +540,17 @@ mod tests {
                     .all(|other| other != id)
             );
         }
-        assert!(PRE_SEND_ACTION_IDS.contains(&"pre-send-change-target"));
-        assert!(PRE_SEND_ACTION_IDS.contains(&"pre-send-toggle-evidence-panel"));
+        assert_eq!(
+            PRE_SEND_ACTION_IDS,
+            [
+                "pre-send-change-target",
+                "pre-send-clear-target",
+                "pre-send-toggle-evidence-panel",
+                "pre-send-apply-suggestion",
+                "pre-send-dismiss-suggestion",
+            ]
+        );
+        assert!(!PRE_SEND_ACTION_IDS.contains(&"home-add-project"));
     }
 
     #[test]
