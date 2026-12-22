@@ -114,7 +114,6 @@ if [ "$1" = "state-root" ]; then
   printf '{"resolved":"%s/state-root"}\n' "$dir"
   exit 0
 fi
-case "$1" in --version|capabilities) exit 0 ;; esac
 printf 'ARGV %s\n' "$*" >> "$dir/calls.log"
 case "$3" in
   put)
@@ -606,6 +605,14 @@ fn seed_adopt_home(home_dir: &Path) -> (String, String, String) {
     )
 }
 
+fn unexpected_boot_hold_af_calls(calls_log: &str) -> Vec<&str> {
+    calls_log
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter(|line| !matches!(*line, "ARGV --version" | "ARGV capabilities --json"))
+        .collect()
+}
+
 #[tokio::test]
 async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_normal_resumes_sync() {
     let env = TestEnv::new("boot-hold-allowlist");
@@ -643,10 +650,17 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
 
     tokio::time::sleep(Duration::from_millis(350)).await;
 
+    let boot_hold_calls = env.calls_log();
+    let unexpected_boot_hold_calls = unexpected_boot_hold_af_calls(&boot_hold_calls);
     assert!(
-        env.calls_log().is_empty(),
-        "skills_sync::spawn_loop must NOT run during boot-hold; calls={}",
-        env.calls_log()
+        unexpected_boot_hold_calls.is_empty(),
+        "boot-hold must only allow read-only af capability probes (--version, capabilities --json); unexpected={unexpected_boot_hold_calls:?} all={boot_hold_calls}"
+    );
+    assert_eq!(
+        unexpected_boot_hold_af_calls(
+            "ARGV --version\nARGV capabilities --json\nARGV skill user put alpha\nARGV --help\n"
+        ),
+        vec!["ARGV skill user put alpha", "ARGV --help"]
     );
     assert_eq!(
         server.active_turn_count(),
@@ -711,6 +725,26 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
     assert_eq!(host_body["canResume"], true);
     assert_eq!(host_body["headlessHost"], true);
 
+    let (snap_code, snap_body) =
+        send_json_request(server.port(), Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_code, StatusCode::OK);
+    assert!(snap_body.get("capabilities").is_some(), "{snap_body}");
+    let after_snap_calls = env.calls_log();
+    let unexpected_after_snap = unexpected_boot_hold_af_calls(&after_snap_calls);
+    assert!(
+        unexpected_after_snap.is_empty(),
+        "GET /api/snapshot in boot-hold must only invoke read-only probes; unexpected={unexpected_after_snap:?} all={after_snap_calls}"
+    );
+    assert!(
+        after_snap_calls
+            .lines()
+            .any(|line| line == "ARGV --version")
+            && after_snap_calls
+                .lines()
+                .any(|line| line == "ARGV capabilities --json"),
+        "fake af must log read-only probes without suppressing them; all={after_snap_calls}"
+    );
+
     server.shutdown().await;
 
     let db_check = Connection::open_with_flags(
@@ -770,7 +804,11 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
         );
     }
     #[cfg(not(feature = "skills-sync"))]
-    assert!(env.calls_log().is_empty());
+    assert!(
+        unexpected_boot_hold_af_calls(&env.calls_log()).is_empty(),
+        "unexpected af calls without skills-sync feature: {}",
+        env.calls_log()
+    );
     normal_server.shutdown().await;
 }
 
