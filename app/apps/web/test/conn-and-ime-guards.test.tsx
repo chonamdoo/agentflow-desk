@@ -608,7 +608,7 @@ describe("Direct bot prompt boundaries", () => {
   });
 
   it("recovers a failure held during identity checks and keeps offline edits for manual retry", async () => {
-    const { input, submit, onRunBot } = renderBotPrompt();
+    const { input, onRunBot } = renderBotPrompt();
     const pending = Promise.withResolvers<boolean>();
     onRunBot.mockReturnValueOnce(pending.promise);
     fireEvent.change(input, { target: { value: "  retry me  " } });
@@ -629,7 +629,7 @@ describe("Direct bot prompt boundaries", () => {
     act(() => useConnectionStore.setState({ disconnected: false }));
     expect(input.value).toBe("offline edit");
     expect(onRunBot).toHaveBeenCalledTimes(1);
-    fireEvent.click(submit);
+    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
     expect(onRunBot).toHaveBeenLastCalledWith("bot-a", "offline edit");
   });
 });
