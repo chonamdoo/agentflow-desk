@@ -124,6 +124,7 @@ export function ThreadView({
   empty,
   focusItemId,
   aboveComposer,
+  inTranscript,
   composerAboveBox,
   composerExtraOptions,
   pinnedBanner,
@@ -141,6 +142,7 @@ export function ThreadView({
   empty?: React.ReactNode;
   focusItemId?: string;
   aboveComposer?: React.ReactNode;
+  inTranscript?: React.ReactNode;
   composerAboveBox?: React.ReactNode;
   composerExtraOptions?: React.ReactNode;
   pinnedBanner?: React.ReactNode;
@@ -259,6 +261,7 @@ export function ThreadView({
 
   const decisions = (
     <>
+      {inTranscript}
       <SessionToolApprovalsList sessionId={sessionId} />
       <WorkRequests session={session} />
     </>

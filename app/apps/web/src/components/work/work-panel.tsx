@@ -178,7 +178,9 @@ function LinkedWork({ sessions }: { sessions: readonly Session[] }) {
                 {pr ? (
                   <PrBadge pr={pr} />
                 ) : (
-                  <CircleDot className="size-4 shrink-0 text-done" aria-hidden="true" />
+                  <span className="flex size-6 shrink-0 items-center justify-center">
+                    <CircleDot className="size-4 text-done" aria-hidden="true" />
+                  </span>
                 )}
                 <RowText title={target.title ?? name}>
                   {name} · {t("work.linkFrom", { title: from.title ?? from.purpose })}

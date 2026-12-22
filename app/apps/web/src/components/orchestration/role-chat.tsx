@@ -754,6 +754,11 @@ export function RoleChat({
     <Fragment key={`${epoch}:${activeDraftKey}`}>{empty(activeDraftKey, composing)}</Fragment>
   );
   const isHome = role === "orchestrator";
+  const splitsInChat = useWorkTasksAvailable() && role === "pm";
+  const swarmApproval =
+    session && projectId ? (
+      <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} session={session} />
+    ) : undefined;
   const showHeader = !hideHeader && (!hideDesktopHeader || drawerNav);
   if (session) {
     return (
@@ -776,14 +781,11 @@ export function RoleChat({
                 onConfirmCandidate={homeController.confirmCandidate}
                 onDismiss={homeController.dismiss}
               />
-            ) : projectId ? (
-              <SwarmApproval
-                projectId={projectId}
-                updatedAt={session.updatedAt}
-                session={session}
-              />
-            ) : undefined
+            ) : splitsInChat ? undefined : (
+              swarmApproval
+            )
           }
+          inTranscript={splitsInChat ? swarmApproval : undefined}
           composerAboveBox={
             isHome ? renderHomeTargetSelector(homeController, homeController.isBusy) : undefined
           }

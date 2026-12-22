@@ -166,6 +166,7 @@ describe("work panel", () => {
     expect((await client.getSnapshot()).sessions.some(isWorkTaskSession)).toBe(false);
     await approvePlan();
     await screen.findByTestId("work-pm-chat");
+    expect(screen.queryByText(t("role.swarmStarted", { count: 0 }))).toBeNull();
     expect(row("신청 화면에 모집 기간 표시")).toBeTruthy();
     expect(
       within(screen.getByTestId("work-panel")).getByText(t("work.waitingGroup", { count: 1 })),

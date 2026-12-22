@@ -21,7 +21,6 @@ import {
   settleSwarmBatchesRefresh,
   swarmBatchesQueryKey,
 } from "@/lib/swarm-batch-events";
-import { cn } from "@/lib/utils";
 import { useWorkBoard } from "@/lib/work-tasks";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 
@@ -185,15 +184,20 @@ export function SwarmApproval({
     },
     onSuccess: (result, { action }) => {
       if (result.dispatchError) {
-        toast.error(result.dispatchError.message, {
-          description: t("role.swarmStarted", {
-            count: result.slices.filter((s) => s.afRunId).length,
-          }),
-        });
+        toast.error(
+          result.dispatchError.message,
+          work.ownerId
+            ? undefined
+            : {
+                description: t("role.swarmStarted", {
+                  count: result.slices.filter((s) => s.afRunId).length,
+                }),
+              },
+        );
         return;
       }
       if (action === "reject") toast.success(t("role.swarmRejected"));
-      else {
+      else if (!work.ownerId) {
         toast.info(
           t("role.swarmStarted", { count: result.slices.filter((s) => s.afRunId).length }),
         );
@@ -288,10 +292,11 @@ export function SwarmApproval({
 
   return (
     <section
-      className={cn(
-        "mx-auto w-full max-w-[46rem] overflow-auto px-4",
-        work.ownerId ? "max-h-[50dvh]" : "max-h-72",
-      )}
+      className={
+        work.ownerId
+          ? "mt-[var(--s3u)]"
+          : "mx-auto max-h-72 w-full max-w-[46rem] overflow-auto px-4"
+      }
       data-testid="swarm-batches-panel"
     >
       {loadErrorNotice}
