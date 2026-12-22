@@ -341,6 +341,7 @@ async fn late_actions(
     late: &LateActions<'_>,
     blocks: &[LateBlock],
 ) -> Result<(), String> {
+    let mut leaks = Vec::new();
     for blocked in blocks {
         let before = late_requests(screen, late);
         screen
@@ -353,23 +354,20 @@ async fn late_actions(
             .map_err(text)?;
         screen.settle(cx).await?;
         let after = late_requests(screen, late);
-        expect(before == after, || {
-            format!(
-                "{blocked:?} let a late action through: [choice, checklist, material, mode] {before:?} -> {after:?}"
-            )
-        })?;
+        if before != after {
+            leaks.push(format!("{blocked:?} {before:?} -> {after:?}"));
+        }
     }
-    Ok(())
+    expect(leaks.is_empty(), || {
+        format!("late actions were sent [choice, checklist, material, mode]: {leaks:?}")
+    })
 }
 
-async fn stored_choice(
+async fn late_blocked(
     cx: &mut AsyncApp,
     screen: &Screen<'_>,
-    server: &Server<'_>,
     late: &LateActions<'_>,
 ) -> Result<(), String> {
-    let bot = late.bot;
-    let submit = format!("POST /api/bots/{bot}/genui/{CHOICE}/submit");
     screen
         .wait(cx, "checklist loaded", |cx| {
             screen.shows(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
@@ -386,9 +384,20 @@ async fn stored_choice(
             LateBlock::Estop,
             LateBlock::Busy,
             LateBlock::Paused,
+            LateBlock::Unsupported,
         ],
     )
-    .await?;
+    .await
+}
+
+async fn stored_choice(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    late: &LateActions<'_>,
+) -> Result<(), String> {
+    let bot = late.bot;
+    let submit = format!("POST /api/bots/{bot}/genui/{CHOICE}/submit");
     screen.click(cx, Target::Text("안 B")).await?;
     screen.capture(cx, "1-stored-choice")?;
     screen.relay.set_cut(true);
@@ -536,6 +545,7 @@ async fn material(
     screen: &Screen<'_>,
     server: &Server<'_>,
     bot: &str,
+    project: &str,
 ) -> Result<(), String> {
     let send = format!("POST /api/bots/{bot}/messages");
     let file = server.root.join("repo/docs/설계-메모.md");
@@ -564,6 +574,21 @@ async fn material(
         .await?;
     let turns = || server.sql("SELECT count(*) FROM bot_chat_messages WHERE role='user'");
     expect(turns()? == "0", || "the refused material was stored".into())?;
+    let listed = server.call("GET", &format!("/api/projects/{project}/materials"), None)?;
+    let id = listed["items"][0]["materialId"]
+        .as_str()
+        .ok_or_else(|| format!("no material id in {listed}"))?;
+    screen
+        .win
+        .app
+        .update(cx, |app, cx| {
+            app.bots_pane.update(cx, |pane, cx| {
+                pane.check_material_link(bot, project.to_owned(), id.to_owned(), cx);
+                pane.trigger_submit(cx);
+            })
+        })
+        .map_err(text)?;
+    screen.requested(cx, &send, 1).await?;
     screen
         .click(cx, Target::Id("bots-material-refresh"))
         .await?;
@@ -581,6 +606,17 @@ async fn material(
     expect(turns()? == "1", || {
         format!("{:?} user messages were stored", turns())
     })
+}
+
+async fn connections(cx: &mut AsyncApp, screen: &Screen<'_>) -> Result<(), String> {
+    screen
+        .click(cx, Target::Id("bots-open-mcp-marketplace"))
+        .await?;
+    screen
+        .wait(cx, "connections screen", |cx| {
+            screen.app(cx, |app, _| app.center_mode == CenterMode::Connections)
+        })
+        .await
 }
 
 async fn fresh_pm(
@@ -1086,27 +1122,35 @@ pub(super) async fn run(
         project: &project,
         material: "late-material",
     };
-    stored_choice(cx, &screen, &server, &late).await?;
-    println!("PASS stored choice");
-    result_checklist(cx, &screen, &server, &probe, &bot).await?;
-    println!("PASS result checklist");
-    execution_mode(cx, &screen, &server, &bot).await?;
-    println!("PASS execution mode");
-    material(cx, &screen, &server, &bot).await?;
-    println!("PASS project material");
+    let mut failed = Vec::new();
+    let mut note = |step: &str, result: Result<(), String>| match result {
+        Ok(()) => println!("PASS {step}"),
+        Err(err) => {
+            println!("FAIL {step}: {err}");
+            failed.push(format!("{step}: {err}"));
+        }
+    };
+    note("late actions", late_blocked(cx, &screen, &late).await);
+    note(
+        "stored choice",
+        stored_choice(cx, &screen, &server, &late).await,
+    );
+    note(
+        "result checklist",
+        result_checklist(cx, &screen, &server, &probe, &bot).await,
+    );
+    note(
+        "execution mode",
+        execution_mode(cx, &screen, &server, &bot).await,
+    );
+    note(
+        "project material",
+        material(cx, &screen, &server, &bot, &project).await,
+    );
 
-    screen
-        .click(cx, Target::Id("bots-open-mcp-marketplace"))
-        .await?;
-    screen
-        .wait(cx, "connections screen", |cx| {
-            screen.app(cx, |app, _| app.center_mode == CenterMode::Connections)
-        })
-        .await?;
-    println!("PASS connections");
+    note("connections", connections(cx, &screen).await);
 
-    fresh_pm(cx, &screen, &server, &project).await?;
-    println!("PASS fresh PM");
+    note("fresh PM", fresh_pm(cx, &screen, &server, &project).await);
 
     let outcome = runtime
         .block_on(server.client.start_session(&StartSessionRequest {
@@ -1126,14 +1170,21 @@ pub(super) async fn run(
         })
         .await?;
     cues.take();
-    read_aloud(cx, &screen, &server, &cues, &session_id).await?;
-    println!("PASS read aloud");
-    notifications(cx, &screen, &server, &cues, &session_id).await?;
-    println!("PASS notifications");
-    followups(cx, &screen, &server, &session_id).await?;
-    println!("PASS follow-ups and web language");
+    note(
+        "read aloud",
+        read_aloud(cx, &screen, &server, &cues, &session_id).await,
+    );
+    note(
+        "notifications",
+        notifications(cx, &screen, &server, &cues, &session_id).await,
+    );
+    note(
+        "follow-ups and web language",
+        followups(cx, &screen, &server, &session_id).await,
+    );
 
     win.shutdown(cx);
+    expect(failed.is_empty(), || failed.join("\n"))?;
     println!("GPUI_2561_MAC_WIRING_PASS");
     Ok(())
 }

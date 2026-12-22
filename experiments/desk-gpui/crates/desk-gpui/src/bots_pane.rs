@@ -1461,6 +1461,7 @@ pub(crate) enum LateBlock {
     Estop,
     Busy,
     Paused,
+    Unsupported,
 }
 
 #[cfg(feature = "test-support")]
@@ -7650,6 +7651,7 @@ impl BotsPane {
             self.estop_active,
             self.busy,
             self.bots.clone(),
+            self.parity_capabilities.clone(),
         );
         match blocked {
             LateBlock::Answered => {}
@@ -7658,25 +7660,28 @@ impl BotsPane {
             LateBlock::ReadOnly => self.read_only_send = true,
             LateBlock::Estop => self.estop_active = true,
             LateBlock::Busy => self.busy = true,
+            LateBlock::Unsupported => self.parity_capabilities = None,
             LateBlock::Paused => {
                 for bot in self.bots.iter_mut().filter(|b| b.bot_id == late.bot) {
                     bot.state = "paused".to_owned();
                 }
             }
         }
-        self.handle_inline_a2ui_action(
-            BotInlineA2UiAction::SelectStoredChoice {
-                bot_id: late.bot.to_owned(),
-                block_id: late.choice.to_owned(),
-                choice_id: "a".to_owned(),
-            },
-            cx,
-        );
+        if blocked != LateBlock::Unsupported {
+            self.handle_inline_a2ui_action(
+                BotInlineA2UiAction::SelectStoredChoice {
+                    bot_id: late.bot.to_owned(),
+                    block_id: late.choice.to_owned(),
+                    choice_id: "a".to_owned(),
+                },
+                cx,
+            );
+        }
         let scope_blocked = matches!(
             blocked,
             LateBlock::Offline | LateBlock::HostHeld | LateBlock::ReadOnly
         );
-        if scope_blocked {
+        if scope_blocked || blocked == LateBlock::Unsupported {
             self.handle_inline_a2ui_action(
                 BotInlineA2UiAction::ToggleStored {
                     bot_id: late.bot.to_owned(),
@@ -7703,6 +7708,7 @@ impl BotsPane {
             self.estop_active,
             self.busy,
             self.bots,
+            self.parity_capabilities,
         ) = before;
         cx.notify();
     }
