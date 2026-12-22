@@ -9,9 +9,7 @@ use std::process::{Command, Stdio};
 #[cfg(feature = "skills-sync")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-#[cfg(feature = "skills-sync")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::{Connection, OpenFlags, params};
@@ -118,9 +116,9 @@ fi
 if [ -f "$dir/empty-caps" ]; then
   case "$*" in
     "capabilities --json") printf '{}\n'; exit 0 ;;
-    "--help") printf 'Usage: af [COMMAND]\n'; exit 0 ;;
-    "review set --help") printf 'Usage: af review set\n'; exit 0 ;;
-    "start --help") printf 'Usage: af start\n'; exit 0 ;;
+    "--help") printf 'usage: af [COMMAND]\n'; exit 0 ;;
+    "review set --help") printf 'usage: af review set\n'; exit 0 ;;
+    "start --help") printf 'usage: af start\n'; exit 0 ;;
   esac
 fi
 case "$3" in
