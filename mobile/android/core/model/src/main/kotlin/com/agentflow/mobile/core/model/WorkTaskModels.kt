@@ -44,7 +44,7 @@ data class WorkTaskRequest(
 ) {
     val question: SessionQuestion?
         get() = when (type) {
-            WorkTaskRequestType.QUESTION -> SessionQuestion(id = "answer", question = title, allowFreeText = true)
+            WorkTaskRequestType.QUESTION -> SessionQuestion(id = "answer", question = title, options = options, allowFreeText = true)
             WorkTaskRequestType.SEND_CHECK -> SessionQuestion(
                 id = "choice",
                 question = title,
