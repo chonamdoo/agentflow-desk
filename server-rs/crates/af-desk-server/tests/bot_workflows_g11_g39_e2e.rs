@@ -3472,13 +3472,25 @@ async fn workflow_delegate_af_unobservable_requires_owner() {
 }
 
 #[tokio::test]
-async fn workflow_ai_review_remain_closed_after_delegation_activation() {
+async fn workflow_ai_review_steps_open_and_capabilities_available() {
     let h = TestHarness::start("del-ai-review", HostMode::Normal).await;
     let bot_id = create_test_bot(&h, "bot-wf-ai-review").await;
     let (st, snap) = h.req(Method::GET, "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{snap}");
     assert_eq!(
         snap["capabilities"]["items"]["bots.workflow_handoff_steps"],
+        json!({ "state": "available" })
+    );
+    assert_eq!(
+        snap["capabilities"]["items"]["bots.workflow_triggers_skills"],
+        json!({ "state": "available" })
+    );
+    assert_eq!(
+        snap["capabilities"]["items"]["bots.routine_run_once_on_wake"],
+        json!({ "state": "available" })
+    );
+    assert_eq!(
+        snap["capabilities"]["items"]["channels.webhook_bot_wake"],
         json!({ "state": "available" })
     );
     for kind in ["ai", "review"] {
@@ -3488,7 +3500,7 @@ async fn workflow_ai_review_remain_closed_after_delegation_activation() {
             json!([{
                 "kind": kind,
                 "stepName": format!("step_{kind}"),
-                "goalPrompt": "Should remain blocked",
+                "goalPrompt": "Runs via claimed executor",
                 "outputKey": "out"
             }]),
         )
@@ -3500,18 +3512,9 @@ async fn workflow_ai_review_remain_closed_after_delegation_activation() {
                 Some(json!({ "dryRun": false })),
             )
             .await;
-        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {run_resp}");
-        assert_eq!(run_resp["error"]["code"], "workflow_step_unavailable");
+        assert_eq!(st, StatusCode::CREATED, "{kind}: {run_resp}");
+        assert_eq!(run_resp["workflowRun"]["status"], "WAITING_HANDOFF");
     }
-    let (st, runs) = h
-        .req(
-            Method::GET,
-            &format!("/api/bots/workflows?botId={bot_id}"),
-            None,
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{runs}");
-    assert_eq!(runs["workflows"], json!([]));
     h.shutdown().await;
 }
 
@@ -3813,8 +3816,11 @@ async fn workflow_delegate_af_ignores_client_fields_and_blocks_ai_handoff() {
             Some(json!({ "approved": true, "generation": 1 })),
         )
         .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{ai_err}");
-    assert_eq!(ai_err["error"]["code"], "workflow_step_unavailable");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ai_err}");
+    assert_eq!(
+        ai_err["error"]["code"],
+        "workflow_model_completion_forbidden"
+    );
     h.shutdown().await;
 }
 
@@ -4028,5 +4034,869 @@ async fn workflow_needs_you_pending_delegation_survives_boot_recovery() {
         .get_af_delegation(&started_del.delegation.delegation_id)
         .expect("get delegation");
     assert_eq!(del.status, AF_DELEGATION_STATUS_PENDING);
+    h.shutdown().await;
+}
+
+struct ScriptedWorkflowRunner {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String, i64, String)>>>,
+    responder: std::sync::Arc<
+        dyn Fn(
+                &af_desk_server::workflow_runtime::WorkflowStepExecutionRequest,
+            ) -> Result<
+                af_desk_server::workflow_runtime::WorkflowStepResult,
+                af_desk_server::workflow_runtime::WorkflowStepRunError,
+            > + Send
+            + Sync,
+    >,
+}
+
+impl af_desk_server::workflow_runtime::WorkflowStepRunner for ScriptedWorkflowRunner {
+    fn execute_step<'a>(
+        &'a self,
+        request: &'a af_desk_server::workflow_runtime::WorkflowStepExecutionRequest,
+    ) -> af_desk_server::workflow_runtime::types::WorkflowStepFuture<'a> {
+        let calls = std::sync::Arc::clone(&self.calls);
+        let responder = std::sync::Arc::clone(&self.responder);
+        let req_clone = request.clone();
+        Box::pin(async move {
+            calls.lock().unwrap_or_else(|p| p.into_inner()).push((
+                req_clone.workflow_run_id.clone(),
+                req_clone.step_name.clone(),
+                req_clone.generation,
+                req_clone.prompt.clone(),
+            ));
+            responder(&req_clone)
+        })
+    }
+}
+
+fn install_bot_skill_fixture(
+    db: &DeskDb,
+    data_dir: &Path,
+    bot_id: &str,
+    skill_id: &str,
+    body: &str,
+) -> (String, String) {
+    let skill_dir = data_dir
+        .join("bots")
+        .join(bot_id)
+        .join("skills")
+        .join(skill_id);
+    fs::create_dir_all(&skill_dir).expect("create skill dir");
+    fs::write(skill_dir.join("SKILL.md"), body).expect("write SKILL.md");
+    let (tree_sha, _) =
+        af_desk_db::bot_home_skills::compute_skill_tree_sha256(&skill_dir).expect("tree sha");
+    let commit = "0123456789abcdef0123456789abcdef01234567".to_string();
+    let now = now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+             VALUES (?1, ?2, ?3, ?4, 'owner', ?5)",
+            af_desk_db::rusqlite::params![bot_id, skill_id, commit, tree_sha, now],
+        )?;
+        Ok(())
+    })
+    .expect("pin skill");
+    (commit, tree_sha)
+}
+
+#[tokio::test]
+async fn workflow_ai_review_executes_and_persists_verified_output() {
+    let h = TestHarness::start("ai-rev-ok", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-exec-ok").await;
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::clone(&calls),
+            responder: std::sync::Arc::new(|req| match req.kind {
+                af_desk_db::ModelHandoffKind::Ai => {
+                    Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                        999,
+                        "AI step produced draft",
+                        json!({ "draft": "verified-artifact" }),
+                    ))
+                }
+                af_desk_db::ModelHandoffKind::Review => Ok(
+                    af_desk_server::workflow_runtime::WorkflowStepResult::review(
+                        888,
+                        af_desk_db::ModelHandoffReviewVerdict::Pass,
+                        "Review passed",
+                        vec![json!({ "check": "ok" })],
+                        json!({ "approvedByReview": true }),
+                    ),
+                ),
+            }),
+        })));
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            { "kind": "ai", "stepName": "draft", "goalPrompt": "Draft report", "outputKey": "draftOut" },
+            { "kind": "review", "stepName": "check", "goalPrompt": "Review report", "outputKey": "reviewOut" }
+        ]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    h.server.notify_workflow_runtime();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut review_hid = None;
+    let mut review_gen = 1i64;
+    while Instant::now() < deadline {
+        let (_, trace) = h
+            .req(
+                Method::GET,
+                &format!("/api/bots/workflows/{run_id}/steps"),
+                None,
+            )
+            .await;
+        if let Some(hobj) = trace["handoffs"].as_array().and_then(|arr| {
+            arr.iter().find(|x| {
+                x["kind"] == "review"
+                    && matches!(x["state"].as_str(), Some("queued" | "dispatched"))
+            })
+        }) {
+            review_hid = hobj["handoffId"].as_str().map(ToString::to_string);
+            review_gen = hobj["generation"].as_i64().unwrap_or(1);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let review_hid = review_hid.expect("workflow should advance to review handoff");
+
+    let (st, forged) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{review_hid}/complete"),
+            Some(json!({ "approved": true, "generation": review_gen, "verdict": "pass" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{forged}");
+    assert_eq!(forged["error"]["code"], "workflow_model_result_forbidden");
+
+    let (st, appr) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{review_hid}/complete"),
+            Some(json!({ "approved": true, "generation": review_gen })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{appr}");
+    assert_eq!(appr["status"], "queued_for_review_execution");
+    h.server.notify_workflow_runtime();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut final_trace = json!({});
+    while Instant::now() < deadline {
+        let (_, trace) = h
+            .req(
+                Method::GET,
+                &format!("/api/bots/workflows/{run_id}/steps"),
+                None,
+            )
+            .await;
+        if trace["workflowRun"]["status"] == "SUCCEEDED" {
+            final_trace = trace;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        final_trace["workflowRun"]["status"], "SUCCEEDED",
+        "{final_trace}"
+    );
+    assert_eq!(final_trace["workflowRun"]["completedSteps"], 2);
+    let state_json: Value = serde_json::from_str(
+        final_trace["workflowRun"]["stateJson"]
+            .as_str()
+            .expect("stateJson"),
+    )
+    .expect("parse stateJson");
+    assert_eq!(state_json["draftOut"]["schema"], 1);
+    assert_eq!(state_json["draftOut"]["kind"], "ai");
+    assert_eq!(state_json["draftOut"]["generation"], 1);
+    assert_eq!(
+        state_json["draftOut"]["output"]["draft"],
+        "verified-artifact"
+    );
+    assert_eq!(state_json["reviewOut"]["schema"], 1);
+    assert_eq!(state_json["reviewOut"]["kind"], "review");
+    assert_eq!(state_json["reviewOut"]["verdict"], "pass");
+    let expected_sha = sha256_lower_hex(
+        final_trace["workflowRun"]["stateJson"]
+            .as_str()
+            .expect("stateJson")
+            .as_bytes(),
+    );
+    assert_eq!(final_trace["workflowRun"]["stateSha256"], expected_sha);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_review_rejection_never_advances() {
+    let h = TestHarness::start("rev-reject", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-rev-rej").await;
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::clone(&calls),
+            responder: std::sync::Arc::new(|req| {
+                Ok(
+                    af_desk_server::workflow_runtime::WorkflowStepResult::review(
+                        req.generation,
+                        af_desk_db::ModelHandoffReviewVerdict::ChangesRequested,
+                        "Changes requested",
+                        vec![json!({ "issue": "missing evidence" })],
+                        json!({}),
+                    ),
+                )
+            }),
+        })));
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            { "kind": "review", "stepName": "gate", "goalPrompt": "Check quality", "outputKey": "gateOut" },
+            { "kind": "ask_owner", "stepName": "after", "question": "Never reached?", "outputKey": "afterOut" }
+        ]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid")
+        .to_string();
+    let (st, rej) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "approved": false, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{rej}");
+    h.server.notify_workflow_runtime();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, trace) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(trace["workflowRun"]["status"], "CANCELLED", "{trace}");
+    assert_eq!(trace["workflowRun"]["completedSteps"], 0);
+    assert!(calls.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
+
+    let (st, started2) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started2}");
+    let run_id2 = started2["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run2")
+        .to_string();
+    let hid2 = started2["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid2")
+        .to_string();
+    let (st, appr) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id2}/handoffs/{hid2}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{appr}");
+    h.server.notify_workflow_runtime();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut final_st = String::new();
+    while Instant::now() < deadline {
+        let (_, trace) = h
+            .req(
+                Method::GET,
+                &format!("/api/bots/workflows/{run_id2}/steps"),
+                None,
+            )
+            .await;
+        if trace["workflowRun"]["status"] == "NEEDS_YOU" {
+            final_st = "NEEDS_YOU".to_string();
+            assert_eq!(trace["workflowRun"]["completedSteps"], 0);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_st, "NEEDS_YOU");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_handoff_race_restart_and_cancel() {
+    let h = TestHarness::start("race-restart", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-race").await;
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            { "kind": "ai", "stepName": "race_step", "goalPrompt": "Race once", "outputKey": "out" }
+        ]),
+    )
+    .await;
+    let db = std::sync::Arc::new(h.open_db());
+    let now = now_millis();
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start run");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid")
+        .to_string();
+
+    use af_desk_db::{BotWorkflowModelHandoffStore, ClaimWorkflowModelHandoffInput};
+    let db1 = std::sync::Arc::clone(&db);
+    let db2 = std::sync::Arc::clone(&db);
+    let (r1, h1) = (run_id.clone(), hid.clone());
+    let (r2, h2) = (run_id.clone(), hid.clone());
+    let (c1, c2) = tokio::join!(
+        tokio::task::spawn_blocking(move || db1.claim_workflow_model_handoff(
+            &ClaimWorkflowModelHandoffInput {
+                workflow_run_id: r1,
+                handoff_id: h1,
+                generation: 1,
+                lease_owner: "exec-a".to_string(),
+                lease_ttl_ms: 1_000,
+                owner_approval_id: None,
+                review_payload_sha256: None,
+                now_ms: now,
+            }
+        )),
+        tokio::task::spawn_blocking(move || db2.claim_workflow_model_handoff(
+            &ClaimWorkflowModelHandoffInput {
+                workflow_run_id: r2,
+                handoff_id: h2,
+                generation: 1,
+                lease_owner: "exec-b".to_string(),
+                lease_ttl_ms: 1_000,
+                owner_approval_id: None,
+                review_payload_sha256: None,
+                now_ms: now,
+            }
+        )),
+    );
+    let ok_count = [c1.expect("join1").is_ok(), c2.expect("join2").is_ok()]
+        .into_iter()
+        .filter(|b| *b)
+        .count();
+    assert_eq!(ok_count, 1, "exactly one concurrent claim must succeed");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_model_handoff_claims SET claimed_at = ?2 - 2000, lease_expires_at = ?2 - 1000 WHERE workflow_run_id = ?1",
+            af_desk_db::rusqlite::params![run_id, now],
+        )?;
+        Ok(())
+    })
+    .expect("expire claim lease");
+    drop(db);
+
+    let h = h.restart(HostMode::Normal).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut status = String::new();
+    while Instant::now() < deadline {
+        let (_, trace) = h
+            .req(
+                Method::GET,
+                &format!("/api/bots/workflows/{run_id}/steps"),
+                None,
+            )
+            .await;
+        if trace["workflowRun"]["status"] == "NEEDS_YOU" {
+            status = "NEEDS_YOU".to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        status, "NEEDS_YOU",
+        "stale claimed handoff must recover to NEEDS_YOU without auto-retry"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_rejects_corrupt_state_and_replaced_definition() {
+    let h = TestHarness::start("corrupt-def", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-corrupt").await;
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            { "kind": "ai", "stepName": "s1", "goalPrompt": "Original", "outputKey": "out" }
+        ]),
+    )
+    .await;
+    let db = std::sync::Arc::new(h.open_db());
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid")
+        .to_string();
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_definitions SET version = version + 1 WHERE workflow_id = ?1",
+            [wf_id.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("bump def version");
+
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&rt),
+        h.data_dir.join("bots"),
+        std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(|req| {
+                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                    req.generation,
+                    "never",
+                    json!({}),
+                ))
+            }),
+        }),
+        "test-exec",
+    );
+    let err = exec
+        .execute_handoff(af_desk_server::workflow_runtime::ExecuteHandoffRequest {
+            workflow_run_id: run_id.clone(),
+            handoff_id: hid.clone(),
+            generation: 1,
+            owner_approval_id: None,
+            review_payload_sha256: None,
+            lease_ttl_ms: 10_000,
+            now_ms: now_millis(),
+        })
+        .await;
+    assert!(err.is_err(), "replaced definition must block execution");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_definitions SET version = version - 1 WHERE workflow_id = ?1",
+            [wf_id.as_str()],
+        )?;
+        conn.execute(
+            "UPDATE workflow_runs SET state_json = '{corrupt' WHERE workflow_run_id = ?1",
+            [run_id.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("corrupt state");
+    let err2 = exec
+        .execute_handoff(af_desk_server::workflow_runtime::ExecuteHandoffRequest {
+            workflow_run_id: run_id,
+            handoff_id: hid,
+            generation: 1,
+            owner_approval_id: None,
+            review_payload_sha256: None,
+            lease_ttl_ms: 10_000,
+            now_ms: now_millis(),
+        })
+        .await;
+    assert!(err2.is_err(), "corrupt state_json must block execution");
+    drop(db);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_delegate_af_cannot_complete_via_model_executor() {
+    let h = TestHarness::start("b10-no-bypass", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-b10").await;
+    let (repo, head) = h.init_git_repo("repo-b10-guard");
+    h.register_project("proj-b10-guard", "B10 Guard", &repo)
+        .await;
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            {
+                "kind": "ai",
+                "stepName": "prep",
+                "goalPrompt": "Prepare delegation",
+                "outputKey": "prepOut"
+            },
+            {
+                "kind": "delegate_af",
+                "stepName": "code_step",
+                "repoId": "proj-b10-guard",
+                "taskSummary": "Verified coding step",
+                "outputKey": "delOut"
+            }
+        ]),
+    )
+    .await;
+    let db = std::sync::Arc::new(h.open_db());
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&rt),
+        h.data_dir.join("bots"),
+        std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::clone(&calls),
+            responder: std::sync::Arc::new(|req| {
+                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                    req.generation,
+                    "Prepared for af delegation",
+                    json!({ "ready": true }),
+                ))
+            }),
+        }),
+        "exec-b10",
+    );
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start ai -> delegate_af");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run")
+        .to_string();
+    let ai_hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("ai hid")
+        .to_string();
+    let _ = head;
+    let outcome = exec
+        .execute_handoff(af_desk_server::workflow_runtime::ExecuteHandoffRequest {
+            workflow_run_id: run_id.clone(),
+            handoff_id: ai_hid,
+            generation: 1,
+            owner_approval_id: None,
+            review_payload_sha256: None,
+            lease_ttl_ms: 10_000,
+            now_ms: now_millis(),
+        })
+        .await
+        .expect("ai step should advance to delegate_af");
+    assert!(matches!(
+        outcome,
+        af_desk_db::FinishWorkflowModelHandoffOutcome::Advanced { .. }
+    ));
+
+    let trace = db.list_workflow_steps(&run_id).expect("trace");
+    assert_eq!(trace["workflowRun"]["status"], "WAITING_HANDOFF");
+    assert_eq!(trace["workflowRun"]["completedSteps"], 1);
+    assert_eq!(trace["workflowRun"]["currentStepIndex"], 1);
+    let del_hid = trace["handoffs"]
+        .as_array()
+        .expect("handoffs")
+        .iter()
+        .find(|x| x["kind"] == "delegate_af")
+        .and_then(|x| x["handoffId"].as_str())
+        .expect("delegate_af handoff created")
+        .to_string();
+    let err = exec
+        .execute_handoff(af_desk_server::workflow_runtime::ExecuteHandoffRequest {
+            workflow_run_id: run_id.clone(),
+            handoff_id: del_hid,
+            generation: 1,
+            owner_approval_id: None,
+            review_payload_sha256: None,
+            lease_ttl_ms: 10_000,
+            now_ms: now_millis(),
+        })
+        .await;
+    match err {
+        Err(af_desk_server::workflow_runtime::WorkflowExecutorError::Db(
+            af_desk_db::migrate::DbError::Forbidden { code, .. },
+        )) => assert_eq!(code, "workflow_delegate_af_forbidden"),
+        other => panic!("expected workflow_delegate_af_forbidden, got {other:?}"),
+    }
+    let after = db.list_workflow_steps(&run_id).expect("after");
+    assert_eq!(after["workflowRun"]["completedSteps"], 1);
+    assert_eq!(calls.lock().unwrap_or_else(|p| p.into_inner()).len(), 1);
+    drop(db);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
+    let h = TestHarness::start("trg-skills", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-trg").await;
+    let db = std::sync::Arc::new(h.open_db());
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+
+    let (_c1, sha1) = install_bot_skill_fixture(
+        &db,
+        &h.data_dir,
+        &bot_id,
+        "skill-alpha",
+        "# Alpha\nVerify facts first.",
+    );
+    let (_c2, sha2) = install_bot_skill_fixture(
+        &db,
+        &h.data_dir,
+        &bot_id,
+        "skill-beta",
+        "# Beta\nOutput concise JSON.",
+    );
+
+    let wf_event = db
+        .create_bot_workflow_definition(
+            &bot_id,
+            &json!({
+                "name": "Event Workflow",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "custom.ready" },
+                "skillIds": ["skill-alpha", "skill-alpha", "skill-beta"],
+                "steps": [{ "kind": "ai", "stepName": "ev_ai", "goalPrompt": "Handle event", "outputKey": "out" }]
+            }),
+        )
+        .expect("create event wf");
+    let wf_event_id = wf_event["workflowId"].as_str().expect("wf id").to_string();
+    let wf_created_at = wf_event["createdAt"].as_i64().expect("createdAt");
+
+    let pre_runs = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
+        &db,
+        &rt,
+        af_desk_server::workflow_runtime::WorkflowTriggerEvent {
+            event_id: "ev-pre".to_string(),
+            event_type: "custom.ready".to_string(),
+            scope_project_id: None,
+            origin_workflow_run_id: None,
+            payload: json!({ "k": "old" }),
+            occurred_at_ms: wf_created_at.saturating_sub(1_000),
+        },
+    )
+    .await
+    .expect("pre event");
+    assert!(pre_runs.is_empty(), "pre-registration event must not fire");
+
+    let fresh_runs = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
+        &db,
+        &rt,
+        af_desk_server::workflow_runtime::WorkflowTriggerEvent {
+            event_id: "ev-1".to_string(),
+            event_type: "custom.ready".to_string(),
+            scope_project_id: None,
+            origin_workflow_run_id: None,
+            payload: json!({ "k": "new" }),
+            occurred_at_ms: wf_created_at.saturating_add(1_000),
+        },
+    )
+    .await
+    .expect("fresh event");
+    assert_eq!(fresh_runs.len(), 1);
+    let triggered_run_id = fresh_runs[0].clone();
+
+    let dup_runs = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
+        &db,
+        &rt,
+        af_desk_server::workflow_runtime::WorkflowTriggerEvent {
+            event_id: "ev-1".to_string(),
+            event_type: "custom.ready".to_string(),
+            scope_project_id: None,
+            origin_workflow_run_id: None,
+            payload: json!({ "k": "dup" }),
+            occurred_at_ms: wf_created_at.saturating_add(1_500),
+        },
+    )
+    .await
+    .expect("dup event");
+    assert!(dup_runs.is_empty());
+
+    let self_loop = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
+        &db,
+        &rt,
+        af_desk_server::workflow_runtime::WorkflowTriggerEvent {
+            event_id: "ev-self".to_string(),
+            event_type: "custom.ready".to_string(),
+            scope_project_id: None,
+            origin_workflow_run_id: Some(triggered_run_id.clone()),
+            payload: json!({ "k": "loop" }),
+            occurred_at_ms: wf_created_at.saturating_add(2_000),
+        },
+    )
+    .await
+    .expect("self loop");
+    assert!(self_loop.is_empty());
+
+    let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let prompts_cap = std::sync::Arc::clone(&prompts);
+    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&rt),
+        h.data_dir.join("bots"),
+        std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(move |req| {
+                prompts_cap
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(req.prompt.clone());
+                assert_eq!(req.pinned_skill_pairs.len(), 2);
+                assert_eq!(req.pinned_skill_pairs[0].0, "skill-alpha");
+                assert_eq!(req.pinned_skill_pairs[1].0, "skill-beta");
+                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                    req.generation,
+                    "Skills injected",
+                    json!({ "ok": true }),
+                ))
+            }),
+        }),
+        "exec-skills",
+    );
+    let done = exec.drain_pending_handoffs(10, now_millis()).await;
+    assert_eq!(done, 1);
+    let captured_prompts = prompts.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(captured_prompts[0].contains(&format!("[Pinned Skill id=skill-alpha sha256={sha1}]")));
+    assert!(captured_prompts[0].contains(&format!("[Pinned Skill id=skill-beta sha256={sha2}]")));
+    assert!(captured_prompts[0].contains("UNTRUSTED WORKFLOW STATE DATA"));
+    drop(captured_prompts);
+    let trace = db.list_workflow_steps(&triggered_run_id).expect("trace");
+    assert_eq!(trace["workflowRun"]["status"], "SUCCEEDED");
+    let state_json: Value =
+        serde_json::from_str(trace["workflowRun"]["stateJson"].as_str().expect("state"))
+            .expect("json");
+    assert_eq!(
+        state_json["out"]["output"]["pinnedSkills"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    let _ = wf_event_id;
+    let wf_watch = db
+        .create_bot_workflow_definition(
+            &bot_id,
+            &json!({
+                "name": "Watch Workflow",
+                "enabled": true,
+                "trigger": { "type": "watch", "watchId": "w-1" },
+                "skillIds": [],
+                "steps": [{ "kind": "ai", "stepName": "w_ai", "goalPrompt": "Handle watch", "outputKey": "out" }]
+            }),
+        )
+        .expect("watch wf");
+    let w_created = wf_watch["createdAt"].as_i64().expect("created");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_watch_cursors (watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at) \
+             VALUES ('w-1', ?1, 'rt-1', 0, 0, ?2, '{}', 0, NULL, 0, ?3)",
+            af_desk_db::rusqlite::params![bot_id, sha256_lower_hex(b"base"), w_created + 100],
+        )?;
+        Ok(())
+    })
+    .expect("seed watch baseline");
+    let base_runs = af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(
+        &db,
+        &rt,
+        w_created + 200,
+    )
+    .await
+    .expect("baseline ignored");
+    assert!(base_runs.is_empty());
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_watch_cursors SET baseline_recorded = 1, change_seq = 1, updated_at = ?1 WHERE watch_id = 'w-1'",
+            [w_created + 500],
+        )?;
+        Ok(())
+    })
+    .expect("bump watch seq");
+    let watch_runs = af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(
+        &db,
+        &rt,
+        w_created + 600,
+    )
+    .await
+    .expect("watch change fires");
+    assert_eq!(watch_runs.len(), 1);
+    let watch_dup = af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(
+        &db,
+        &rt,
+        w_created + 700,
+    )
+    .await
+    .expect("watch dedup");
+    assert!(watch_dup.is_empty());
+
+    let wf_sched = db
+        .create_bot_workflow_definition(
+            &bot_id,
+            &json!({
+                "name": "Schedule Workflow",
+                "enabled": true,
+                "trigger": { "type": "schedule", "cron": "* * * * *", "timezone": "UTC" },
+                "skillIds": [],
+                "steps": [{ "kind": "ai", "stepName": "sc_ai", "goalPrompt": "Tick", "outputKey": "out" }]
+            }),
+        )
+        .expect("sched wf");
+    let s_created = wf_sched["createdAt"].as_i64().expect("created");
+    let mut cursors = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let sched_runs = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors,
+        s_created + 120_000,
+    )
+    .await
+    .expect("sched fire");
+    assert_eq!(sched_runs.len(), 1);
+
+    let skill_md_path = h
+        .data_dir
+        .join("bots")
+        .join(&bot_id)
+        .join("skills")
+        .join("skill-alpha")
+        .join("SKILL.md");
+    fs::write(&skill_md_path, "TAMPERED CONTENT").expect("tamper skill");
+    let tamper_err = af_desk_server::workflow_runtime::resolve_and_verify_workflow_skills(
+        &db,
+        &h.data_dir.join("bots"),
+        &bot_id,
+        &["skill-alpha".to_string()],
+    );
+    assert!(tamper_err.is_err(), "tampered skill must fail closed");
+
+    drop(db);
     h.shutdown().await;
 }

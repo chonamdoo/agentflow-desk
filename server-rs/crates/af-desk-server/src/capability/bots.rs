@@ -1,5 +1,5 @@
 use super::{
-    Capability, ProbeCtx, Reason, Row, State, Verb, available, computer_control, disabled,
+    Capability, ProbeCtx, Reason, Row, State, Verb, available, computer_control,
     live_browser_available, route,
 };
 
@@ -97,12 +97,12 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::BotsWorkflowTriggersSkills,
         routes: &[],
-        state: disabled,
+        state: available,
     },
     Row {
         capability: Capability::BotsRoutineRunOnceOnWake,
         routes: &[],
-        state: disabled,
+        state: available,
     },
     Row {
         capability: Capability::BotsResultChecklists,

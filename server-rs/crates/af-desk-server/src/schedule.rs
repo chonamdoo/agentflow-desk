@@ -222,6 +222,101 @@ impl ParsedCron {
         }
         out
     }
+
+    pub fn latest_in_range(&self, start_ms: i64, end_ms: i64, offset: FixedOffset) -> Option<i64> {
+        if end_ms < start_ms {
+            return None;
+        }
+        let start_utc = DateTime::from_timestamp_millis(start_ms)?;
+        let end_utc = DateTime::from_timestamp_millis(end_ms)?;
+        let start_naive = start_utc.with_timezone(&offset).naive_local();
+        let mut cur_naive = end_utc
+            .with_timezone(&offset)
+            .naive_local()
+            .with_second(0)?
+            .with_nanosecond(0)?;
+        let mut steps = 0usize;
+        while cur_naive >= start_naive && steps < MAX_CRON_EXPAND_STEPS {
+            steps += 1;
+            let month = cur_naive.month() as usize;
+            if !self.months[month] {
+                cur_naive = retreat_to_prev_month(cur_naive, &self.months)?;
+                continue;
+            }
+            let dom = cur_naive.day();
+            let dow = cur_naive.weekday().num_days_from_sunday();
+            if !self.matches_day(dom, dow) {
+                cur_naive = retreat_to_prev_day(cur_naive)?;
+                continue;
+            }
+            let hour = cur_naive.hour() as usize;
+            if !self.hours[hour] {
+                if let Some(prev_h) = (0..hour).rev().find(|&h| self.hours[h]) {
+                    cur_naive = cur_naive.date().and_hms_opt(prev_h as u32, 59, 0)?;
+                } else {
+                    cur_naive = retreat_to_prev_day(cur_naive)?;
+                }
+                continue;
+            }
+            let minute = cur_naive.minute() as usize;
+            if !self.minutes[minute] {
+                if let Some(prev_m) = (0..minute).rev().find(|&m| self.minutes[m]) {
+                    cur_naive = cur_naive
+                        .date()
+                        .and_hms_opt(hour as u32, prev_m as u32, 0)?;
+                } else if let Some(prev_h) = (0..hour).rev().find(|&h| self.hours[h]) {
+                    cur_naive = cur_naive.date().and_hms_opt(prev_h as u32, 59, 0)?;
+                } else {
+                    cur_naive = retreat_to_prev_day(cur_naive)?;
+                }
+                continue;
+            }
+            if let Some(dt) = offset.from_local_datetime(&cur_naive).single() {
+                let ts = dt.timestamp_millis();
+                if ts >= start_ms && ts <= end_ms {
+                    return Some(ts);
+                }
+            }
+            cur_naive -= chrono::Duration::minutes(1);
+        }
+        None
+    }
+}
+
+fn retreat_to_prev_day(dt: chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
+    dt.date().pred_opt()?.and_hms_opt(23, 59, 0)
+}
+
+fn retreat_to_prev_month(
+    dt: chrono::NaiveDateTime,
+    months: &[bool; 13],
+) -> Option<chrono::NaiveDateTime> {
+    let mut year = dt.year();
+    let mut month = dt.month();
+    for _ in 0..96 {
+        if month == 1 {
+            month = 12;
+            year = year.checked_sub(1)?;
+        } else {
+            month -= 1;
+        }
+        if months[month as usize] {
+            let last_day = last_day_of_month(year, month)?;
+            return NaiveDate::from_ymd_opt(year, month, last_day)?.and_hms_opt(23, 59, 0);
+        }
+    }
+    None
+}
+
+fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
+    let (ny, nm) = if month == 12 {
+        (year.checked_add(1)?, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(ny, nm, 1)?
+        .pred_opt()
+        .map(|d| d.day())
 }
 
 fn max_days_in_month(month: u32) -> u32 {
@@ -651,6 +746,56 @@ pub fn expand_routine_occurrences(
         return Vec::new();
     };
     parsed.expand_in_range(start_ms, end_ms, offset, capped_limit)
+}
+
+pub fn latest_routine_occurrence_in_window(
+    meta: &Value,
+    start_ms: i64,
+    end_ms: i64,
+    fallback_tz_offset_minutes: i32,
+) -> Option<i64> {
+    if end_ms < start_ms {
+        return None;
+    }
+    let mode = resolve_schedule_mode(meta);
+    let offset = resolve_timezone_offset(
+        meta.get("timezone").and_then(Value::as_str),
+        fallback_tz_offset_minutes,
+    );
+    if mode == "off" || mode == "first_chat" {
+        return None;
+    }
+    if mode == "interval" {
+        let interval_mins = parse_interval_minutes(meta).unwrap_or(60).max(1);
+        let step_ms = i64::from(interval_mins) * 60_000;
+        let offset_ms = i64::from(offset.local_minus_utc()) * 1000;
+        let shifted_end = end_ms.saturating_add(offset_ms);
+        let rem = shifted_end.rem_euclid(step_ms);
+        let slot = shifted_end.saturating_sub(rem).saturating_sub(offset_ms);
+        return (slot >= start_ms && slot <= end_ms).then_some(slot);
+    }
+    let cron_expr = effective_cron_for_preset(&mode, meta)?;
+    let parsed = ParsedCron::parse(&cron_expr).ok()?;
+    parsed.latest_in_range(start_ms, end_ms, offset)
+}
+
+fn routine_schedule_version(meta: &Value) -> i64 {
+    let key = json!({
+        "mode": resolve_schedule_mode(meta),
+        "cron": meta.get("cron"),
+        "timeOfDay": meta.get("timeOfDay"),
+        "daysOfWeek": meta.get("daysOfWeek"),
+        "dayOfMonth": meta.get("dayOfMonth"),
+        "intervalMinutes": meta.get("intervalMinutes"),
+        "timezone": meta.get("timezone"),
+        "missedPolicy": meta.get("missedPolicy"),
+    });
+    let hex = af_desk_db::write::sha256_lower_hex(
+        serde_json::to_string(&key).unwrap_or_default().as_bytes(),
+    );
+    let prefix = &hex[..16];
+    let raw = u64::from_str_radix(prefix, 16).unwrap_or(1) & 0x7fff_ffff_ffff_ffff;
+    (raw as i64).max(1)
 }
 
 /// Formats a concise human-readable Korean schedule summary from `routineMeta`.
@@ -1813,6 +1958,29 @@ pub fn collect_due_routine_slots(
             || routine_state == "paused"
             || matches!(bot_state, "paused" | "estopped" | "archived")
         {
+            if let (Some(bot_id), Some(routine_id)) = (
+                routine.get("botId").and_then(Value::as_str),
+                routine.get("routineId").and_then(Value::as_str),
+            ) {
+                let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+                let missed_policy = meta
+                    .get("missedPolicy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("skip");
+                if missed_policy
+                    .trim()
+                    .eq_ignore_ascii_case("run_once_on_wake")
+                {
+                    use af_desk_db::RoutineWakeCursorStore;
+                    let _ = db.load_or_init_routine_wake_cursor(
+                        bot_id,
+                        routine_id,
+                        routine_schedule_version(&meta),
+                        false,
+                        now_ms,
+                    );
+                }
+            }
             continue;
         }
         let Some(bot_id) = routine.get("botId").and_then(Value::as_str) else {
@@ -1876,6 +2044,60 @@ pub fn collect_due_routine_slots(
             });
             continue;
         }
+        let missed_policy = meta
+            .get("missedPolicy")
+            .and_then(Value::as_str)
+            .unwrap_or("skip");
+        if missed_policy
+            .trim()
+            .eq_ignore_ascii_case("run_once_on_wake")
+        {
+            use af_desk_db::{
+                ClaimRoutineWakeSlotInput, RoutineWakeClaimOutcome, RoutineWakeCursorStore,
+            };
+            let sched_ver = routine_schedule_version(&meta);
+            let cursor =
+                db.load_or_init_routine_wake_cursor(bot_id, routine_id, sched_ver, true, now_ms)?;
+            let eval_from = cursor.evaluated_through_ms;
+            let candidate_slot_ms = if now_ms > eval_from {
+                latest_routine_occurrence_in_window(&meta, eval_from.saturating_add(1), now_ms, 0)
+            } else {
+                None
+            };
+            let in_quiet = !critical
+                && quiet_hours
+                    .as_ref()
+                    .is_some_and(|qh| slot_in_quiet_hours(now_ms, qh, default_offset));
+            let claim = db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                bot_id: bot_id.to_string(),
+                routine_id: routine_id.to_string(),
+                schedule_version: sched_ver,
+                enabled: true,
+                now_ms,
+                candidate_slot_ms,
+                quiet_hours: in_quiet,
+                dark_wake: false,
+                proposed_run_id: None,
+            })?;
+            if let RoutineWakeClaimOutcome::Claimed { slot_ms, .. } = claim {
+                if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
+                    state.last_dispatched_slot_ms.insert(cursor_key, slot_ms);
+                    continue;
+                }
+                let prompt = resolve_routine_prompt(routine_id, &meta);
+                due.push(DueRoutineSlot {
+                    bot_id: bot_id.to_string(),
+                    routine_id: routine_id.to_string(),
+                    prompt,
+                    slot_ms,
+                    overlap_policy,
+                    workflow_id,
+                    trigger_source: "run_once_on_wake".to_string(),
+                });
+                state.last_dispatched_slot_ms.insert(cursor_key, slot_ms);
+            }
+            continue;
+        }
         let since_ms = state
             .last_dispatched_slot_ms
             .get(&cursor_key)
@@ -1884,10 +2106,6 @@ pub fn collect_due_routine_slots(
         if now_ms <= since_ms {
             continue;
         }
-        let missed_policy = meta
-            .get("missedPolicy")
-            .and_then(Value::as_str)
-            .unwrap_or("skip");
         let max_catch_up = meta.get("maxCatchUp").and_then(Value::as_u64).unwrap_or(1) as usize;
         let lookback_floor = match missed_policy.trim().to_ascii_lowercase().as_str() {
             "catch_up" | "run_once" => now_ms.saturating_sub(86_400_000),
@@ -5373,6 +5591,91 @@ mod tests {
             Some("CANCELLED")
         );
         assert_eq!(fake.stats().active_holds, 0);
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn workflow_routine_run_once_on_wake_survives_restart() {
+        use super::{ParsedCron, RoutineSchedulerState, collect_due_routine_slots};
+        use chrono::FixedOffset;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-sched-wake-once-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Wake Bot", "role": "assistant" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+        let start_ms = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .expect("parse")
+            .timestamp_millis();
+        let after_100_missed = start_ms + 100 * 60_000;
+        let meta = json!({
+            "routineId": "rt-wake",
+            "title": "Wake Ping",
+            "scheduleMode": "interval",
+            "intervalMinutes": 1,
+            "missedPolicy": "run_once_on_wake",
+            "timezone": "UTC",
+            "paused": false,
+            "promptMd": "wake ping",
+        });
+        db.create_bot_routine(&bot_id, &meta)
+            .expect("create routine");
+
+        let mut s1 = RoutineSchedulerState::new(start_ms);
+        let first = collect_due_routine_slots(&db, &mut s1, start_ms).expect("init tick");
+        assert!(
+            first.is_empty(),
+            "initial registration must not fire retroactively"
+        );
+
+        let mut s2 = RoutineSchedulerState::new(after_100_missed);
+        let wake = collect_due_routine_slots(&db, &mut s2, after_100_missed).expect("wake tick");
+        assert_eq!(
+            wake.len(),
+            1,
+            "100 missed slots must collapse to exactly 1 run"
+        );
+        assert_eq!(wake[0].slot_ms, after_100_missed);
+        assert_eq!(wake[0].trigger_source, "run_once_on_wake");
+
+        let mut s3 = RoutineSchedulerState::new(after_100_missed);
+        let after_restart =
+            collect_due_routine_slots(&db, &mut s3, after_100_missed).expect("restart tick");
+        assert!(
+            after_restart.is_empty(),
+            "restart at same time must execute 0 times"
+        );
+
+        let mut qh_meta = meta.clone();
+        qh_meta["quietHours"] = json!({ "start": "00:00", "end": "23:59", "timezone": "UTC" });
+        let qh_ms = after_100_missed + 5 * 60_000;
+        db.patch_bot_routine(&bot_id, "rt-wake", &qh_meta)
+            .expect("patch quiet hours");
+        let mut s4 = RoutineSchedulerState::new(qh_ms);
+        assert!(
+            collect_due_routine_slots(&db, &mut s4, qh_ms)
+                .expect("quiet init")
+                .is_empty()
+        );
+
+        let cron = ParsedCron::parse("*/15 * * * *").expect("parse cron");
+        let offset = FixedOffset::east_opt(0).expect("utc");
+        let latest = cron.latest_in_range(start_ms, start_ms + 30 * 24 * 3_600_000, offset);
+        assert_eq!(latest, Some(start_ms + 30 * 24 * 3_600_000));
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");

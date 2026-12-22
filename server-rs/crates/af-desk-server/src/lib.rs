@@ -101,6 +101,7 @@ mod turn_files;
 pub mod vault;
 mod visual_choice;
 pub mod work_items;
+pub mod workflow_runtime;
 pub mod workspace_isolation;
 pub mod worktree_identity;
 pub mod worktree_retirement;

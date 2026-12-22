@@ -1611,22 +1611,259 @@ async fn handle_signed_webhook(
     let body_owned = body_digest;
     let exp_owned = explicit_delivery_id.clone();
     let body_id_owned = body_event_id.clone();
-    let fresh = match run_db(ctx.db, move |db| {
-        db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
-            provider: &prov_owned,
-            connector_id: &cid_owned,
-            envelope_digest: &env_owned,
-            body_digest: &body_owned,
-            explicit_delivery_id: exp_owned.as_deref(),
-            body_event_id: body_id_owned.as_deref(),
-            ttl_ms: WEBHOOK_DEDUP_TTL_MS,
+
+    let cid_bind = connector_id.clone();
+    let bound_bots = match run_db(ctx.db, move |db| {
+        crate::workflow_runtime::resolve_bound_bots_for_connector(db, &cid_bind)
+    })
+    .await
+    {
+        Ok(list) => list,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    if bound_bots.is_empty() {
+        let fresh = match run_db(ctx.db, move |db| {
+            db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                provider: &prov_owned,
+                connector_id: &cid_owned,
+                envelope_digest: &env_owned,
+                body_digest: &body_owned,
+                explicit_delivery_id: exp_owned.as_deref(),
+                body_event_id: body_id_owned.as_deref(),
+                ttl_ms: WEBHOOK_DEDUP_TTL_MS,
+            })
+        })
+        .await
+        {
+            Ok(is_fresh) => is_fresh,
+            Err(err) => return db_error_response(err, &b1),
+        };
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "provider": provider,
+                "connectorId": connector_id,
+                "verified": true,
+                "accepted": fresh,
+                "duplicate": !fresh,
+                "outcome": if fresh { "accepted" } else { "duplicate" },
+                "deliveryId": reported_delivery_id,
+                "receivedAt": millis_to_iso_utc(now_millis()),
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    let payload_json_str = match std::str::from_utf8(ctx.body) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_webhook_payload",
+                "Webhook payload must be valid UTF-8 JSON",
+            );
+        }
+    };
+    let parsed_payload: Value = match serde_json::from_str(&payload_json_str) {
+        Ok(v) => v,
+        Err(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_webhook_payload",
+                "Webhook payload must be valid JSON",
+            );
+        }
+    };
+    let now_ms = now_millis();
+
+    let mut allowed_bots: Vec<String> = Vec::new();
+    let mut first_sender_err: Option<(&'static str, &'static str)> = None;
+    for binding in &bound_bots {
+        let Some(bot_id) = binding.get("botId").and_then(Value::as_str) else {
+            continue;
+        };
+        match crate::workflow_runtime::check_webhook_sender_policy(binding, &parsed_payload) {
+            Ok(()) => {
+                if !allowed_bots.iter().any(|b| b == bot_id) {
+                    allowed_bots.push(bot_id.to_string());
+                }
+            }
+            Err(err) => {
+                if first_sender_err.is_none() {
+                    first_sender_err = Some(err);
+                }
+            }
+        }
+    }
+    if allowed_bots.is_empty() {
+        let (code, msg) = first_sender_err.unwrap_or((
+            "webhook_sender_forbidden",
+            "Webhook sender is not allowed for bound bots",
+        ));
+        if code == "webhook_owner_approval_required" {
+            let fresh = match run_db(ctx.db, move |db| {
+                db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+                    provider: &prov_owned,
+                    connector_id: &cid_owned,
+                    envelope_digest: &env_owned,
+                    body_digest: &body_owned,
+                    explicit_delivery_id: exp_owned.as_deref(),
+                    body_event_id: body_id_owned.as_deref(),
+                    ttl_ms: WEBHOOK_DEDUP_TTL_MS,
+                })
+            })
+            .await
+            {
+                Ok(is_fresh) => is_fresh,
+                Err(err) => return db_error_response(err, &b1),
+            };
+            return json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "provider": provider,
+                    "connectorId": connector_id,
+                    "verified": true,
+                    "accepted": fresh,
+                    "duplicate": !fresh,
+                    "outcome": if fresh { "accepted" } else { "duplicate" },
+                    "deliveryId": reported_delivery_id,
+                    "wokenBots": Vec::<String>::new(),
+                    "wakeSkipped": code,
+                    "receivedAt": millis_to_iso_utc(now_ms),
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        return ctx.err(StatusCode::FORBIDDEN, code, msg);
+    }
+
+    let prov_dup = prov_owned.clone();
+    let cid_dup = cid_owned.clone();
+    let rep_dup = reported_delivery_id.clone();
+    let bots_dup = allowed_bots.clone();
+    let all_existing = match run_db(ctx.db, move |db| {
+        db.with_conn(|conn| {
+            let mut all_present = true;
+            for bid in &bots_dup {
+                let key = format!("{prov_dup}:{cid_dup}:{bid}:{rep_dup}");
+                let exists: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM webhook_bot_wake_jobs WHERE delivery_key = ?1",
+                    [&key],
+                    |r| r.get(0),
+                )?;
+                if exists == 0 {
+                    all_present = false;
+                    break;
+                }
+            }
+            Ok(all_present)
         })
     })
     .await
     {
-        Ok(is_fresh) => is_fresh,
+        Ok(v) => v,
         Err(err) => return db_error_response(err, &b1),
     };
+    if all_existing {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "provider": provider,
+                "connectorId": connector_id,
+                "verified": true,
+                "accepted": false,
+                "duplicate": true,
+                "outcome": "duplicate",
+                "deliveryId": reported_delivery_id,
+                "wokenBots": Vec::<String>::new(),
+                "receivedAt": millis_to_iso_utc(now_ms),
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    if let Err(limit_err) =
+        ctx.state
+            .webhook_rate_limiter
+            .check_and_record(&connector_id, &allowed_bots, now_ms)
+    {
+        let mut resp = ctx.err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "webhook_rate_limited",
+            &format!(
+                "Webhook {} rate limit exceeded; retry after {}s",
+                limit_err.scope, limit_err.retry_after_secs
+            ),
+        );
+        if let Ok(hv) = HeaderValue::from_str(&limit_err.retry_after_secs.to_string()) {
+            resp.headers_mut().insert(http::header::RETRY_AFTER, hv);
+        }
+        return resp;
+    }
+
+    let mut woken_bots = Vec::new();
+    let mut any_fresh = false;
+    let mut any_dup = false;
+    let mut last_err: Option<af_desk_db::migrate::DbError> = None;
+    for bot_id in allowed_bots {
+        let prov_i = prov_owned.clone();
+        let cid_i = cid_owned.clone();
+        let env_i = env_owned.clone();
+        let body_i = body_owned.clone();
+        let exp_i = exp_owned.clone();
+        let body_id_i = body_id_owned.clone();
+        let bid_i = bot_id.clone();
+        let payload_i = payload_json_str.clone();
+        let outcome = run_db(ctx.db, move |db| {
+            use af_desk_db::WebhookBotWakeStore;
+            db.record_signed_webhook_delivery_and_enqueue_wake(
+                af_desk_db::WebhookDeliveryWakeInput {
+                    delivery: RecordSignedWebhookDeliveryInput {
+                        provider: &prov_i,
+                        connector_id: &cid_i,
+                        envelope_digest: &env_i,
+                        body_digest: &body_i,
+                        explicit_delivery_id: exp_i.as_deref(),
+                        body_event_id: body_id_i.as_deref(),
+                        ttl_ms: WEBHOOK_DEDUP_TTL_MS,
+                    },
+                    bot_id: &bid_i,
+                    payload_json: &payload_i,
+                    taint_level: 1,
+                    authority_ceiling: 1,
+                    now_ms,
+                },
+            )
+        })
+        .await;
+        match outcome {
+            Ok(af_desk_db::WebhookBotWakeEnqueueOutcome::Enqueued(_)) => {
+                any_fresh = true;
+                woken_bots.push(bot_id);
+            }
+            Ok(af_desk_db::WebhookBotWakeEnqueueOutcome::Duplicate { .. }) => {
+                any_dup = true;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if !any_fresh && !any_dup {
+        if let Some(err) = last_err {
+            return db_error_response(err, &b1);
+        }
+    }
+    if any_fresh {
+        ctx.state.webhook_wake_notify.notify_one();
+    }
     json_response_opts(
         StatusCode::OK,
         &json!({
@@ -1634,10 +1871,11 @@ async fn handle_signed_webhook(
             "provider": provider,
             "connectorId": connector_id,
             "verified": true,
-            "accepted": fresh,
-            "duplicate": !fresh,
-            "outcome": if fresh { "accepted" } else { "duplicate" },
+            "accepted": any_fresh,
+            "duplicate": !any_fresh && any_dup,
+            "outcome": if any_fresh { "accepted" } else { "duplicate" },
             "deliveryId": reported_delivery_id,
+            "wokenBots": woken_bots,
             "receivedAt": millis_to_iso_utc(now_millis()),
         }),
         ctx.csp_host,

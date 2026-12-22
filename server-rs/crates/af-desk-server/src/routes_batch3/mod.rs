@@ -153,6 +153,15 @@ pub struct Batch3State {
     pub session_switch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
+    pub workflow_notify: Arc<tokio::sync::Notify>,
+    pub webhook_wake_notify: Arc<tokio::sync::Notify>,
+    pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_workflow_step_runner:
+        Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_webhook_wake_runner:
+        Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
