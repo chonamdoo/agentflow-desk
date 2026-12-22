@@ -2138,15 +2138,6 @@ export function BotWorkspace({
   const activeBotIdForStop = activeBot?.botId ?? null;
   const activeBotStopMessageId =
     liveBotProgress?.messageId?.trim() || scopedStreamingChatMessage?.messageId?.trim() || null;
-  const baselineAssistantMessageId = useMemo(() => {
-    return (
-      chronologicalMessages.findLast(
-        (message) =>
-          message.role === "assistant" &&
-          (!stopConversationId || message.conversationId === stopConversationId),
-      )?.messageId ?? null
-    );
-  }, [chronologicalMessages, stopConversationId]);
   const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || runBusy);
   const botStopPending = useBotConversationStopLocked(
     activeBotIdForStop,
@@ -2156,21 +2147,10 @@ export function BotWorkspace({
 
   useLayoutEffect(() => {
     if (activeRoom || !activeBotIdForStop || !stopConversationId) return;
-    const stopStore = useBotConversationStopStore.getState();
-    if (chronologicalMessages.length > 0) {
-      stopStore.reconcileTranscript(activeBotIdForStop, stopConversationId, chronologicalMessages);
-    }
-    if (hasActiveBotAnswer && activeBotStopMessageId) {
-      stopStore.observeActiveTurn(activeBotIdForStop, stopConversationId, activeBotStopMessageId);
-    }
-  }, [
-    activeBotIdForStop,
-    activeBotStopMessageId,
-    activeRoom,
-    chronologicalMessages,
-    hasActiveBotAnswer,
-    stopConversationId,
-  ]);
+    useBotConversationStopStore
+      .getState()
+      .reconcileTranscript(activeBotIdForStop, stopConversationId, chronologicalMessages);
+  }, [activeBotIdForStop, activeRoom, chronologicalMessages, stopConversationId]);
 
   const handleStopActiveBotAnswer = useMemo<(() => void) | undefined>(() => {
     if (!activeBotIdForStop) return undefined;
@@ -2179,22 +2159,14 @@ export function BotWorkspace({
         if (useConnectionStore.getState().viewOnly) return;
         useBotConversationStopStore
           .getState()
-          .requestStop(
-            activeBotIdForStop,
-            stopConversationId,
-            activeBotStopMessageId,
-            baselineAssistantMessageId,
-            async () => {
-              try {
-                return (
-                  (await onStopBotConversation(activeBotIdForStop, stopConversationId)) === true
-                );
-              } catch {
-                toast.error("답변을 멈추지 못했습니다.");
-                return false;
-              }
-            },
-          );
+          .requestStop(activeBotIdForStop, stopConversationId, activeBotStopMessageId, async () => {
+            try {
+              return (await onStopBotConversation(activeBotIdForStop, stopConversationId)) === true;
+            } catch {
+              toast.error("답변을 멈추지 못했습니다.");
+              return false;
+            }
+          });
       };
     }
     if ((!onStopBotConversation || (!stopConversationId && runBusy)) && onToggleBotState) {
@@ -2207,7 +2179,6 @@ export function BotWorkspace({
   }, [
     activeBotIdForStop,
     activeBotStopMessageId,
-    baselineAssistantMessageId,
     onStopBotConversation,
     onToggleBotState,
     runBusy,

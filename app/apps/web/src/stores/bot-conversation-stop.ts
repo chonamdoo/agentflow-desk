@@ -1,21 +1,27 @@
 import { create } from "zustand";
-import { isSameBotTurnMessageId } from "@/components/bots/bot-chat-progress";
-import { compareBotChatMessages, isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
+import { isRememberedTerminal, isSameBotTurnMessageId } from "@/components/bots/bot-chat-progress";
+import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
 import { subscribeBotConversationAuthAndScope } from "./bot-conversation-scope";
 import { useConnectionStore } from "./connection";
 
-export interface BotConversationStopEntry {
+interface StopEntryBase {
   readonly token: number;
   readonly botId: string;
   readonly conversationId: string;
-  readonly messageId: string | null;
-  readonly baselineMessageId: string | null;
-  readonly kind: "intent" | "sent";
-  readonly send: () => Promise<boolean>;
 }
 
+export type BotConversationStopEntry =
+  | (StopEntryBase & {
+      readonly kind: "intent";
+      readonly sendToken: number;
+      readonly send: () => Promise<boolean>;
+    })
+  | (StopEntryBase & { readonly kind: "sent"; readonly messageId: string });
+
 let nextStopToken = 1;
+let nextSendToken = 1;
+const openSendByBot = new Map<string, number>();
 
 function scopeKeyOf(botId: string, conversationId: string): string {
   return `${botId.trim()}\0${conversationId.trim()}`;
@@ -26,14 +32,15 @@ function isEntryLockedForTurn(
   activeMessageId: string | null,
 ): boolean {
   if (!entry) return false;
-  if (entry.kind === "intent" || !entry.messageId) return true;
+  if (entry.kind === "intent") return true;
   const active = activeMessageId?.trim() ?? "";
   return Boolean(active && isSameBotTurnMessageId(entry.messageId, active));
 }
 
-function isBaselineTurn(entry: BotConversationStopEntry, messageId: string): boolean {
-  return Boolean(
-    entry.baselineMessageId && isSameBotTurnMessageId(entry.baselineMessageId, messageId),
+function isStoppableAnswer(answer: BotChatMessageRow): boolean {
+  return (
+    !isBotChatRowTerminal(answer) &&
+    !isRememberedTerminal(answer.botId, answer.conversationId, answer.messageId)
   );
 }
 
@@ -44,11 +51,10 @@ interface BotConversationStopStoreState {
     botId: string,
     conversationId: string,
     messageId: string | null,
-    baselineMessageId: string | null,
     send: () => Promise<boolean>,
   ) => boolean;
-  observeActiveTurn: (botId: string, conversationId: string, messageId: string) => void;
-  dropIntent: (botId: string, conversationId?: string | null) => void;
+  beginSend: (botId: string) => number;
+  endSend: (sendToken: number, answer: BotChatMessageRow | null) => void;
   recordTerminal: (botId: string, conversationId: string, messageId: string) => void;
   reconcileTranscript: (
     botId: string,
@@ -69,6 +75,10 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
     });
   };
 
+  const putEntry = (key: string, entry: BotConversationStopEntry) => {
+    set((prev) => ({ entries: { ...prev.entries, [key]: entry } }));
+  };
+
   const dispatchStop = (key: string, token: number, send: () => Promise<boolean>) => {
     void send().then(
       (ok) => {
@@ -80,28 +90,10 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
     );
   };
 
-  const bindAndDispatch = (key: string, entry: BotConversationStopEntry, messageId: string) => {
-    const token = nextStopToken++;
-    set((prev) => {
-      const current = prev.entries[key];
-      if (!current || current.token !== entry.token || current.kind !== "intent") return prev;
-      return {
-        entries: {
-          ...prev.entries,
-          [key]: { ...current, token, kind: "sent", messageId, baselineMessageId: null },
-        },
-      };
-    });
-    const updated = get().entries[key];
-    if (updated && updated.token === token) {
-      dispatchStop(key, token, updated.send);
-    }
-  };
-
   return {
     authEpoch: 1,
     entries: {},
-    requestStop: (botId, conversationId, messageId, baselineMessageId, send) => {
+    requestStop: (botId, conversationId, messageId, send) => {
       if (useConnectionStore.getState().auth === "unauthorized") return false;
       const trimmedBotId = botId.trim();
       const trimmedConvId = conversationId.trim();
@@ -109,53 +101,51 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
       const key = scopeKeyOf(trimmedBotId, trimmedConvId);
       const trimmedMsgId = messageId?.trim() || null;
       if (isEntryLockedForTurn(get().entries[key], trimmedMsgId)) return false;
-      const token = nextStopToken++;
-      const entry: BotConversationStopEntry = {
-        token,
+      const base = {
+        token: nextStopToken++,
         botId: trimmedBotId,
         conversationId: trimmedConvId,
-        messageId: trimmedMsgId,
-        baselineMessageId: trimmedMsgId ? null : baselineMessageId?.trim() || null,
-        kind: trimmedMsgId ? "sent" : "intent",
-        send,
       };
-      set((prev) => ({ entries: { ...prev.entries, [key]: entry } }));
       if (trimmedMsgId) {
-        dispatchStop(key, token, send);
+        putEntry(key, { ...base, kind: "sent", messageId: trimmedMsgId });
+        dispatchStop(key, base.token, send);
+        return true;
       }
+      const sendToken = openSendByBot.get(trimmedBotId);
+      if (sendToken === undefined) return false;
+      putEntry(key, { ...base, kind: "intent", sendToken, send });
       return true;
     },
-    observeActiveTurn: (botId, conversationId, messageId) => {
-      const trimmedMsgId = messageId.trim();
-      if (!trimmedMsgId || useConnectionStore.getState().auth === "unauthorized") return;
-      const key = scopeKeyOf(botId, conversationId);
-      const entry = get().entries[key];
-      if (!entry) return;
-      if (entry.kind === "intent" || !entry.messageId) {
-        if (!isBaselineTurn(entry, trimmedMsgId)) {
-          bindAndDispatch(key, entry, trimmedMsgId);
-        }
-        return;
-      }
-      if (!isSameBotTurnMessageId(entry.messageId, trimmedMsgId)) {
-        removeEntry(key, entry.token);
-      }
+    beginSend: (botId) => {
+      const sendToken = nextSendToken++;
+      openSendByBot.set(botId.trim(), sendToken);
+      return sendToken;
     },
-    dropIntent: (botId, conversationId = null) => {
-      const trimmedBotId = botId.trim();
-      const trimmedConvId = conversationId?.trim() ?? "";
-      if (!trimmedBotId) return;
-      set((prev) => {
-        const next = { ...prev.entries };
-        let changed = false;
-        for (const [key, entry] of Object.entries(prev.entries)) {
-          if (entry.kind !== "intent" || entry.botId !== trimmedBotId) continue;
-          if (trimmedConvId && entry.conversationId !== trimmedConvId) continue;
-          delete next[key];
-          changed = true;
+    endSend: (sendToken, answer) => {
+      for (const [botId, openToken] of openSendByBot) {
+        if (openToken === sendToken) openSendByBot.delete(botId);
+      }
+      for (const [key, entry] of Object.entries(get().entries)) {
+        if (entry.kind !== "intent" || entry.sendToken !== sendToken) continue;
+        if (
+          answer &&
+          key === scopeKeyOf(answer.botId, answer.conversationId) &&
+          isStoppableAnswer(answer)
+        ) {
+          const { botId, conversationId, send } = entry;
+          const token = nextStopToken++;
+          putEntry(key, {
+            token,
+            botId,
+            conversationId,
+            kind: "sent",
+            messageId: answer.messageId,
+          });
+          dispatchStop(key, token, send);
+        } else {
+          removeEntry(key, entry.token);
         }
-        return changed ? { entries: next } : prev;
-      });
+      }
     },
     recordTerminal: (botId, conversationId, messageId) => {
       const trimmedBotId = botId.trim();
@@ -165,13 +155,9 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
         return;
       }
       for (const [key, entry] of Object.entries(get().entries)) {
-        if (entry.botId !== trimmedBotId) continue;
+        if (entry.kind !== "sent" || entry.botId !== trimmedBotId) continue;
         if (trimmedConvId && entry.conversationId !== trimmedConvId) continue;
-        if (entry.messageId) {
-          if (isSameBotTurnMessageId(entry.messageId, trimmedMsgId)) {
-            removeEntry(key, entry.token);
-          }
-        } else if (trimmedConvId && !isBaselineTurn(entry, trimmedMsgId)) {
+        if (isSameBotTurnMessageId(entry.messageId, trimmedMsgId)) {
           removeEntry(key, entry.token);
         }
       }
@@ -183,44 +169,16 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
       if (!trimmedBotId || !trimmedConvId) return;
       const key = scopeKeyOf(trimmedBotId, trimmedConvId);
       const entry = get().entries[key];
-      if (!entry) return;
-      const assistantRows = rows
-        .filter(
-          (row) =>
-            row.role === "assistant" &&
-            row.botId === trimmedBotId &&
-            row.conversationId === trimmedConvId,
-        )
-        .sort(compareBotChatMessages);
-      if (assistantRows.length === 0) return;
-      if (entry.kind === "intent" || !entry.messageId) {
-        const latest = assistantRows.at(-1);
-        if (!latest || isBaselineTurn(entry, latest.messageId)) return;
-        if (isBotChatRowTerminal(latest)) {
-          removeEntry(key, entry.token);
-        } else {
-          bindAndDispatch(key, entry, latest.messageId);
-        }
-        return;
-      }
-      const targetId = entry.messageId;
-      let lastMatchedIndex = -1;
-      for (let i = 0; i < assistantRows.length; i += 1) {
-        const row = assistantRows[i];
-        if (!row || !isSameBotTurnMessageId(targetId, row.messageId)) continue;
-        if (isBotChatRowTerminal(row)) {
-          removeEntry(key, entry.token);
-          return;
-        }
-        lastMatchedIndex = i;
-      }
-      if (lastMatchedIndex >= 0) {
-        return;
-      }
-      const hasOtherActiveTurn = assistantRows.some(
-        (row) => !isSameBotTurnMessageId(targetId, row.messageId) && !isBotChatRowTerminal(row),
+      if (entry?.kind !== "sent") return;
+      const finished = rows.some(
+        (row) =>
+          row.role === "assistant" &&
+          row.botId === trimmedBotId &&
+          row.conversationId === trimmedConvId &&
+          isSameBotTurnMessageId(entry.messageId, row.messageId) &&
+          isBotChatRowTerminal(row),
       );
-      if (hasOtherActiveTurn) removeEntry(key, entry.token);
+      if (finished) removeEntry(key, entry.token);
     },
     purgeAll: () => {
       set((prev) => ({ authEpoch: prev.authEpoch + 1, entries: {} }));

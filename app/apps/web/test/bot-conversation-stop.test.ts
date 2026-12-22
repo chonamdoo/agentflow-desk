@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  recordBotChatTerminal,
+  resetBotChatProgressStore,
+} from "@/components/bots/bot-chat-progress";
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -54,6 +58,7 @@ function resetStores(): void {
     viewOnly: false,
   });
   useBotConversationStopStore.getState().purgeAll();
+  resetBotChatProgressStore();
 }
 
 describe("bot-conversation-stop shared store", () => {
@@ -70,10 +75,10 @@ describe("bot-conversation-stop shared store", () => {
     const deferred = Promise.withResolvers<boolean>();
     const send = vi.fn(() => deferred.promise);
 
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
     expect(entryAt("bot-A", "conv-A")?.kind).toBe("sent");
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(false);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(false);
     expect(send).toHaveBeenCalledTimes(1);
 
     deferred.resolve(true);
@@ -81,7 +86,7 @@ describe("bot-conversation-stop shared store", () => {
     await Promise.resolve();
 
     expect(entryAt("bot-A", "conv-A")?.kind).toBe("sent");
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(false);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(false);
     expect(send).toHaveBeenCalledTimes(1);
   });
 
@@ -92,21 +97,21 @@ describe("bot-conversation-stop shared store", () => {
     const sendFirst = vi.fn(() => first.promise);
     const sendSecond = vi.fn(() => second.promise);
 
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, sendFirst)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", sendFirst)).toBe(true);
     first.resolve(false);
     await first.promise;
     await Promise.resolve();
 
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
 
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, sendSecond)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", sendSecond)).toBe(true);
     const secondToken = entryAt("bot-A", "conv-A")?.token;
     expect(sendSecond).toHaveBeenCalledTimes(1);
 
     const third = Promise.withResolvers<boolean>();
     const sendThird = vi.fn(() => third.promise);
     store.recordTerminal("bot-A", "conv-A", "m1");
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, sendThird)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", sendThird)).toBe(true);
     const thirdToken = entryAt("bot-A", "conv-A")?.token;
     expect(thirdToken).not.toBe(secondToken);
 
@@ -119,57 +124,83 @@ describe("bot-conversation-stop shared store", () => {
     await third.promise;
   });
 
-  it("records only intent before messageId exists, ignores baseline row, and sends exactly one POST when bound", async () => {
+  it("holds an intent for its own send and posts once for that send's answer only", async () => {
     const store = useBotConversationStopStore.getState();
     const send = vi.fn(() => Promise.resolve(true));
 
-    expect(store.requestStop("bot-A", "conv-A", null, "m0", send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", null, send)).toBe(false);
+    expect(entryAt("bot-A", "conv-A")).toBeUndefined();
+
+    const sendToken = store.beginSend("bot-A");
+    expect(store.requestStop("bot-A", "conv-A", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", null, send)).toBe(false);
     expect(entryAt("bot-A", "conv-A")?.kind).toBe("intent");
-    expect(send).toHaveBeenCalledTimes(0);
-    expect(store.requestStop("bot-A", "conv-A", null, "m0", send)).toBe(false);
 
     store.reconcileTranscript("bot-A", "conv-A", [
       makeRow({ messageId: "m0", phase: "done", isFinal: true, seq: 1 }),
+      makeRow({ messageId: "m-routine", phase: "pending", seq: 2 }),
     ]);
-    store.observeActiveTurn("bot-A", "conv-A", "m0");
-    store.recordTerminal("bot-A", "conv-A", "m0");
+    store.recordTerminal("bot-A", "conv-A", "m-routine");
     expect(entryAt("bot-A", "conv-A")?.kind).toBe("intent");
     expect(send).toHaveBeenCalledTimes(0);
 
-    store.observeActiveTurn("bot-A", "conv-A", "m1");
+    store.endSend(sendToken, makeRow({ messageId: "m1", phase: "pending", seq: 3 }));
     expect(send).toHaveBeenCalledTimes(1);
-    expect(entryAt("bot-A", "conv-A")?.kind).toBe("sent");
-    expect(entryAt("bot-A", "conv-A")?.messageId).toBe("m1");
-
-    store.observeActiveTurn("bot-A", "conv-A", "m1:pass1");
-    expect(send).toHaveBeenCalledTimes(1);
-
+    expect(entryAt("bot-A", "conv-A")).toMatchObject({ kind: "sent", messageId: "m1" });
+    store.endSend(sendToken, makeRow({ messageId: "m1", phase: "pending", seq: 3 }));
     await Promise.resolve();
-    expect(entryAt("bot-A", "conv-A")?.messageId).toBe("m1");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(store.requestStop("bot-A", "conv-A", "m1:pass1", send)).toBe(false);
   });
 
-  it("drops pending intent when send fails or instant terminal reply arrives without posting", () => {
+  it("drops the intent without a POST when its send ends with nothing left to stop", () => {
     const store = useBotConversationStopStore.getState();
     const send = vi.fn(() => Promise.resolve(true));
-
-    expect(store.requestStop("bot-A", "conv-A", null, "m0", send)).toBe(true);
-    store.dropIntent("bot-A", "conv-A");
-    expect(entryAt("bot-A", "conv-A")).toBeUndefined();
+    recordBotChatTerminal("bot-A", "m-seen-done", "conv-A");
+    const endings: (BotChatMessageRow | null)[] = [
+      null,
+      makeRow({ messageId: "m0", phase: "done", isFinal: true }),
+      makeRow({ messageId: "m-seen-done", phase: "pending" }),
+      makeRow({ messageId: "m1", conversationId: "conv-new", phase: "pending" }),
+    ];
+    for (const answer of endings) {
+      const sendToken = store.beginSend("bot-A");
+      expect(store.requestStop("bot-A", "conv-A", null, send)).toBe(true);
+      store.endSend(sendToken, answer);
+      expect(useBotConversationStopStore.getState().entries).toEqual({});
+      expect(store.requestStop("bot-A", "conv-A", null, send)).toBe(false);
+    }
     expect(send).toHaveBeenCalledTimes(0);
+  });
 
-    expect(store.requestStop("bot-A", "conv-A", null, "m0", send)).toBe(true);
-    store.reconcileTranscript("bot-A", "conv-A", [
-      makeRow({ messageId: "m0", phase: "done", isFinal: true, seq: 1 }),
-      makeRow({ messageId: "m1", phase: "failed", isFinal: true, seq: 2 }),
-    ]);
+  it("keeps overlapping sends apart so one send never settles the intent of another", () => {
+    const store = useBotConversationStopStore.getState();
+    const stopFirst = vi.fn(() => Promise.resolve(true));
+    const stopSecond = vi.fn(() => Promise.resolve(true));
+
+    const first = store.beginSend("bot-A");
+    expect(store.requestStop("bot-A", "conv-A", null, stopFirst)).toBe(true);
+    const second = store.beginSend("bot-A");
+    store.endSend(second, makeRow({ messageId: "m2", phase: "pending" }));
+    expect(stopFirst).toHaveBeenCalledTimes(0);
+    store.endSend(first, null);
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
-    expect(send).toHaveBeenCalledTimes(0);
+
+    const third = store.beginSend("bot-A");
+    const fourth = store.beginSend("bot-A");
+    expect(store.requestStop("bot-A", "conv-A", null, stopSecond)).toBe(true);
+    store.endSend(third, makeRow({ messageId: "m3", phase: "pending" }));
+    expect(stopSecond).toHaveBeenCalledTimes(0);
+    store.endSend(fourth, makeRow({ messageId: "m4", phase: "pending" }));
+    expect(stopSecond).toHaveBeenCalledTimes(1);
+    expect(entryAt("bot-A", "conv-A")).toMatchObject({ kind: "sent", messageId: "m4" });
+    expect(stopFirst).toHaveBeenCalledTimes(0);
   });
 
   it("does NOT release on empty loading transcript, user-only rows, older page, or pending re-read", () => {
     const store = useBotConversationStopStore.getState();
     const send = vi.fn(() => Promise.resolve(true));
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
 
     store.reconcileTranscript("bot-A", "conv-A", []);
     expect(entryAt("bot-A", "conv-A")).toBeDefined();
@@ -190,11 +221,11 @@ describe("bot-conversation-stop shared store", () => {
     expect(entryAt("bot-A", "conv-A")).toBeDefined();
   });
 
-  it("releases on terminal event (derived id), missed-event re-read, and next response turn", () => {
+  it("releases on terminal event (derived id) and missed-event re-read, and never locks the next answer", () => {
     const store = useBotConversationStopStore.getState();
     const send = vi.fn(() => Promise.resolve(true));
 
-    expect(store.requestStop("bot-A", "conv-A", "m1:pass1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1:pass1", send)).toBe(true);
     store.recordTerminal("bot-A", "conv-B", "m1");
     store.recordTerminal("bot-B", "conv-A", "m1");
     store.recordTerminal("bot-A", "conv-A", "m0");
@@ -202,19 +233,19 @@ describe("bot-conversation-stop shared store", () => {
     store.recordTerminal("bot-A", "conv-A", "m1");
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
 
-    expect(store.requestStop("bot-A", "conv-A", "m2", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m2", send)).toBe(true);
     store.reconcileTranscript("bot-A", "conv-A", [
       makeRow({ messageId: "m2:pass1", phase: "pass1", isFinal: false, seq: 2 }),
       makeRow({ messageId: "m2", phase: "failed", isFinal: true, seq: 3 }),
     ]);
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
 
-    expect(store.requestStop("bot-A", "conv-A", "m3", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m3", send)).toBe(true);
     store.reconcileTranscript("bot-A", "conv-A", [
       makeRow({ messageId: "m3", phase: "pending", isFinal: false, seq: 4, createdAt: 1000 }),
       makeRow({ messageId: "m4", phase: "pending", isFinal: false, seq: 5, createdAt: 2000 }),
     ]);
-    expect(entryAt("bot-A", "conv-A")?.messageId).toBe("m3");
+    expect(store.requestStop("bot-A", "conv-A", "m3", send)).toBe(false);
 
     store.reconcileTranscript("bot-A", "conv-A", [
       makeRow({ messageId: "m3", phase: "done", isFinal: true, seq: 4, createdAt: 1000 }),
@@ -222,18 +253,16 @@ describe("bot-conversation-stop shared store", () => {
     ]);
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
 
-    expect(store.requestStop("bot-A", "conv-A", "m4", null, send)).toBe(true);
-    store.reconcileTranscript("bot-A", "conv-A", [
-      makeRow({ messageId: "m5", phase: "pending", isFinal: false, seq: 6, createdAt: 3000 }),
-    ]);
-    expect(entryAt("bot-A", "conv-A")).toBeUndefined();
+    expect(store.requestStop("bot-A", "conv-A", "m4", send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m5", send)).toBe(true);
+    expect(entryAt("bot-A", "conv-A")).toMatchObject({ kind: "sent", messageId: "m5" });
   });
 
   it("keeps lock during reconnect null draftScope and purges when verified scope differs or fails", () => {
     const store = useBotConversationStopStore.getState();
     const send = vi.fn(() => Promise.resolve(true));
 
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
 
     useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
     expect(entryAt("bot-A", "conv-A")?.kind).toBe("sent");
@@ -247,7 +276,7 @@ describe("bot-conversation-stop shared store", () => {
     useConnectionStore.setState({ draftScope: SCOPE_T, checkingDrafts: false });
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
 
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
     useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
     expect(entryAt("bot-A", "conv-A")).toBeDefined();
 
@@ -259,26 +288,26 @@ describe("bot-conversation-stop shared store", () => {
     const store = useBotConversationStopStore.getState();
     const send = vi.fn(() => Promise.resolve(true));
 
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
     expect(entryAt("bot-B", "conv-A")).toBeUndefined();
     expect(entryAt("bot-A", "conv-B")).toBeUndefined();
-    expect(store.requestStop("bot-B", "conv-B", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-B", "conv-B", "m1", send)).toBe(true);
 
     useConnectionStore.setState({ accountScope: "user-2" });
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
     expect(entryAt("bot-B", "conv-B")).toBeUndefined();
 
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
     useConnectionStore.setState({ hostInstanceId: "host-2" });
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
 
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
     useConnectionStore.setState({ auth: "unauthorized" });
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(false);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(false);
 
     useConnectionStore.setState({ auth: "ok" });
-    expect(store.requestStop("bot-A", "conv-A", "m1", null, send)).toBe(true);
+    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
     useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
   });
@@ -306,6 +335,7 @@ describe("bot-conversation-stop shared store", () => {
       };
       let turnIdx = 0;
       let idKnown = false;
+      let sendToken: number | null = store.beginSend("bot-A");
       let terminated = false;
       let seq = 1;
       const postsForTurn = new Map<string, number>();
@@ -323,7 +353,6 @@ describe("bot-conversation-stop shared store", () => {
 
         if (r < 0.16 && !terminated && !inflight.current) {
           const activeId = idKnown ? curTurn : null;
-          const prevTurn = turnIdx > 0 ? turnAt(turnIdx - 1) : null;
           const send = () => {
             const k = postKey(curTurn);
             const nextCount = (postsForTurn.get(k) ?? 0) + 1;
@@ -333,9 +362,9 @@ describe("bot-conversation-stop shared store", () => {
             inflight.current = { turn: curTurn, resolve: d.resolve };
             return d.promise;
           };
-          const started = store.requestStop("bot-A", "conv-A", activeId, prevTurn, send);
+          const started = store.requestStop("bot-A", "conv-A", activeId, send);
           if (!started) {
-            expect(entryAt("bot-A", "conv-A")).toBeDefined();
+            expect(entryAt("bot-A", "conv-A") !== undefined || sendToken === null).toBe(true);
           } else if (!idKnown) {
             expect(entryAt("bot-A", "conv-A")?.kind).toBe("intent");
           }
@@ -350,17 +379,16 @@ describe("bot-conversation-stop shared store", () => {
           current.resolve(false);
           await Promise.resolve();
           postsForTurn.set(postKey(current.turn), 0);
-        } else if (r < 0.48 && !idKnown && !terminated) {
+        } else if (r < 0.48 && sendToken !== null && !terminated) {
           idKnown = true;
-          store.observeActiveTurn("bot-A", "conv-A", curTurn);
+          store.endSend(sendToken, makeRow({ messageId: curTurn, phase: "pending" }));
+          sendToken = null;
           const entry = entryAt("bot-A", "conv-A");
-          if (entry) {
-            expect(entry.kind).toBe("sent");
-            expect(entry.messageId).toBe(curTurn);
-          }
-        } else if (r < 0.56 && !idKnown && !terminated) {
-          store.dropIntent("bot-A", "conv-A");
-          expect(entryAt("bot-A", "conv-A")).toBeUndefined();
+          if (entry) expect(entry.kind).toBe("sent");
+        } else if (r < 0.56 && sendToken !== null && !terminated) {
+          store.endSend(sendToken, null);
+          sendToken = null;
+          expect(entryAt("bot-A", "conv-A")?.kind).not.toBe("intent");
         } else if (r < 0.64 && !terminated) {
           const hadEntry = entryAt("bot-A", "conv-A");
           useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
@@ -371,6 +399,11 @@ describe("bot-conversation-stop shared store", () => {
           store.reconcileTranscript("bot-A", "conv-A", []);
         } else if (r < 0.82 && !terminated) {
           terminated = true;
+          idKnown = true;
+          if (sendToken !== null) {
+            store.endSend(sendToken, makeRow({ messageId: curTurn, phase: "pending" }));
+            sendToken = null;
+          }
           if (rand() < 0.5) {
             store.recordTerminal("bot-A", "conv-A", curTurn);
           } else {
@@ -384,14 +417,16 @@ describe("bot-conversation-stop shared store", () => {
               }),
             ]);
           }
-          expect(entryAt("bot-A", "conv-A")).toBeUndefined();
+          const left = entryAt("bot-A", "conv-A");
+          if (left) expect(left).toMatchObject({ kind: "sent" });
+          if (left?.kind === "sent") expect(left.messageId).not.toBe(curTurn);
         } else if (r < 0.92 && turnIdx < turns.length - 1) {
+          if (sendToken !== null) store.endSend(sendToken, null);
           turnIdx += 1;
           terminated = false;
-          idKnown = true;
-          const nextTurn = turnAt(turnIdx);
-          store.observeActiveTurn("bot-A", "conv-A", nextTurn);
-          expect(entryAt("bot-A", "conv-A")).toBeUndefined();
+          idKnown = false;
+          sendToken = store.beginSend("bot-A");
+          expect(entryAt("bot-A", "conv-A")?.kind).not.toBe("intent");
         } else {
           const nextScope =
             useConnectionStore.getState().accountScope === "user-1" ? "user-2" : "user-1";

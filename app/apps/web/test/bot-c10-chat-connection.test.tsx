@@ -23,6 +23,7 @@ import { startRealtime } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useBotDraftStore } from "@/stores/bot-drafts";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -822,7 +823,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
   });
 
   it.each([true, false])(
-    "records stop intent before messageId arrives, sends exactly one POST when bound, and unlocks on termination (idArrivesFirst=%s)",
+    "records stop intent before messageId arrives, sends exactly one POST when its send ends, and unlocks on termination (idArrivesFirst=%s)",
     async (idArrivesFirst) => {
       const firstStop = Promise.withResolvers<boolean>();
       const onStopBotConversation = vi
@@ -858,6 +859,15 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         view.rerender(<BotWorkspace {...baseProps} {...next} />);
       };
 
+      const stopStore = useBotConversationStopStore.getState();
+      const sendToken = stopStore.beginSend("bot-alpha");
+      const ownAnswer = makeMessage({
+        messageId: "m1",
+        conversationId: "conv-A",
+        phase: "pending",
+        isFinal: false,
+      });
+
       expect(stopBtn().disabled).toBe(false);
       fireEvent.click(stopBtn());
       expect(onStopBotConversation).toHaveBeenCalledTimes(0);
@@ -865,19 +875,17 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       expect(onToggleBotState).not.toHaveBeenCalled();
 
       if (idArrivesFirst) {
-        updateTurn({ runBusy: false, streamingChatMessage: stream("m1") });
-        expect(onStopBotConversation).toHaveBeenCalledTimes(1);
-        expect(onStopBotConversation).toHaveBeenCalledWith("bot-alpha", "conv-A");
-        expect(stopBtn().disabled).toBe(true);
-      } else {
-        act(() => {
-          useBotConversationStopStore.getState().observeActiveTurn("bot-alpha", "conv-A", "m1");
-        });
-        expect(onStopBotConversation).toHaveBeenCalledTimes(1);
-        expect(onStopBotConversation).toHaveBeenCalledWith("bot-alpha", "conv-A");
-        updateTurn({ runBusy: false, streamingChatMessage: stream("m1") });
+        updateTurn({ runBusy: true, streamingChatMessage: stream("m1") });
+        expect(onStopBotConversation).toHaveBeenCalledTimes(0);
         expect(stopBtn().disabled).toBe(true);
       }
+      act(() => {
+        stopStore.endSend(sendToken, ownAnswer);
+      });
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+      expect(onStopBotConversation).toHaveBeenCalledWith("bot-alpha", "conv-A");
+      updateTurn({ runBusy: false, streamingChatMessage: stream("m1") });
+      expect(stopBtn().disabled).toBe(true);
 
       await act(async () => {
         firstStop.resolve(true);
@@ -922,12 +930,13 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     const view = render(<BotWorkspace {...baseProps} runBusy={true} streamingChatMessage={null} />);
     const stopBtn = () => screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
 
+    const sendToken = useBotConversationStopStore.getState().beginSend("bot-alpha");
     fireEvent.click(stopBtn());
     expect(stopBtn().disabled).toBe(true);
     expect(onStopBotConversation).toHaveBeenCalledTimes(0);
 
     act(() => {
-      useBotConversationStopStore.getState().dropIntent("bot-alpha", "conv-A");
+      useBotConversationStopStore.getState().endSend(sendToken, null);
     });
     view.rerender(
       <BotWorkspace
@@ -1183,89 +1192,38 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     }
   });
 
-  it("drops stop intent on duplicate 200 for a finished retry so the next message stays stoppable with 0 premature stop POSTs", async () => {
+  function mountBotPage() {
     useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-1", accountScope: "user-1" });
     useBotDraftStore.getState().purgeAll();
-    const u0 = makeMessage({
-      messageId: "u-0",
-      botId: "bot-dup",
-      conversationId: "conv-dup",
-      role: "user",
-      seq: 1,
-      pageSeq: "1",
-      content: "첫 질문",
-      phase: "done",
-      isFinal: true,
-    });
-    const m0 = makeMessage({
-      messageId: "m-0",
-      botId: "bot-dup",
-      conversationId: "conv-dup",
-      role: "assistant",
-      seq: 2,
-      pageSeq: "2",
-      content: "첫 답변",
-      phase: "done",
-      isFinal: true,
-    });
-    const u1 = makeMessage({
-      messageId: "u-1",
-      botId: "bot-dup",
-      conversationId: "conv-dup",
-      role: "user",
-      seq: 3,
-      pageSeq: "3",
-      content: "첨부 질문",
-      phase: "done",
-      isFinal: true,
-    });
-    const m1 = makeMessage({
-      messageId: "m-1",
-      botId: "bot-dup",
-      conversationId: "conv-dup",
-      role: "assistant",
-      seq: 4,
-      pageSeq: "4",
-      content: "완료된 답변",
-      phase: "done",
-      isFinal: true,
-    });
-    const u2 = makeMessage({
-      messageId: "u-2",
-      botId: "bot-dup",
-      conversationId: "conv-dup",
-      role: "user",
-      seq: 5,
-      pageSeq: "5",
-      content: "다음 질문",
-      phase: "done",
-      isFinal: true,
-    });
-    const m2 = makeMessage({
-      messageId: "m-2",
-      botId: "bot-dup",
-      conversationId: "conv-dup",
-      role: "assistant",
-      seq: 6,
-      pageSeq: "6",
-      content: "",
-      phase: "pending",
-      isFinal: false,
-    });
-
-    let serverRows: BotChatMessageRow[] = [u0, m0];
-    let msgPostCount = 0;
-    const seenClientIds: string[] = [];
-    const stopPostPaths: string[] = [];
-    const retryGate = Promise.withResolvers<Response>();
-    const retrySeen = Promise.withResolvers<void>();
-
+    const row = (
+      messageId: string,
+      seq: number,
+      role: "user" | "assistant",
+      pending = false,
+    ): BotChatMessageRow =>
+      makeMessage({
+        messageId,
+        botId: "bot-dup",
+        conversationId: "conv-dup",
+        role,
+        seq,
+        pageSeq: String(seq),
+        content: pending ? "" : `본문 ${messageId}`,
+        phase: pending ? "pending" : "done",
+        isFinal: !pending,
+      });
+    const server = { rows: [row("u-0", 1, "user"), row("m-0", 2, "assistant")] };
+    const sends: {
+      readonly clientMessageId: string;
+      readonly reply: PromiseWithResolvers<Response>;
+    }[] = [];
+    const stopPosts: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const rawUrl =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      const url = new URL(rawUrl, "http://127.0.0.1");
+      const { pathname } = new URL(rawUrl, "http://127.0.0.1");
       const method = (init?.method ?? "GET").toUpperCase();
-      if (url.pathname === "/api/bots" && method === "GET") {
+      if (pathname === "/api/bots" && method === "GET") {
         return jsonResponse({
           bots: [
             {
@@ -1283,120 +1241,251 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
           ],
         });
       }
-      if (url.pathname === "/api/bots/bot-dup/messages" && method === "GET") {
+      if (pathname === "/api/bots/bot-dup/messages" && method === "GET") {
         return jsonResponse({
           ok: true,
           botId: "bot-dup",
           conversationId: "conv-dup",
           hasMore: false,
           nextBeforeSeq: null,
-          messages: serverRows,
+          messages: server.rows,
         });
       }
-      if (url.pathname === "/api/bots/bot-dup/messages" && method === "POST") {
-        msgPostCount += 1;
+      if (pathname === "/api/bots/bot-dup/messages" && method === "POST") {
         const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
-        seenClientIds.push(String(body.clientMessageId ?? ""));
-        if (msgPostCount === 1) {
-          serverRows = [u0, m0, u1, m1];
-          throw new TypeError("network lost after server commit");
-        }
-        if (msgPostCount === 2) {
-          retrySeen.resolve();
-          return retryGate.promise;
-        }
-        serverRows = [u0, m0, u1, m1, u2, m2];
-        return jsonResponse(
-          {
-            ok: true,
-            conversationId: "conv-dup",
-            userMessage: u2,
-            assistantMessage: m2,
-          },
-          201,
-        );
+        const reply = Promise.withResolvers<Response>();
+        sends.push({ clientMessageId: String(body.clientMessageId ?? ""), reply });
+        return reply.promise;
       }
-      if (url.pathname === "/api/bots/bot-dup/conversations/conv-dup/stop" && method === "POST") {
-        stopPostPaths.push(url.pathname);
+      if (pathname === "/api/bots/bot-dup/runs" && method === "POST") {
+        return jsonResponse({
+          run: {
+            runId: "run-1",
+            botId: "bot-dup",
+            state: "queued",
+            prompt: "실패할 질문",
+            summary: null,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        });
+      }
+      if (
+        /^\/api\/bots\/bot-dup\/conversations\/[^/]+\/stop$/.test(pathname) &&
+        method === "POST"
+      ) {
+        stopPosts.push(pathname);
         return jsonResponse({ ok: true, botId: "bot-dup", conversationId: "conv-dup" });
       }
       return jsonResponse({ runs: [], blocks: [], rooms: [], packs: [], cards: [], library: [] });
     });
-
     const view = renderWithClient(<BotsPage routeBotId="bot-dup" />);
-    await waitFor(() => {
-      expect(screen.getByTestId("bot-chat-msg-m-0")).toBeTruthy();
-    });
-
-    const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    const fileInput = screen.getByTestId("bot-attach-input") as HTMLInputElement;
-    const file = new File(["hello"], "note.txt", { type: "text/plain" });
-    fireEvent.change(fileInput, { target: { files: [file] } });
-    fireEvent.change(input, { target: { value: "첨부 질문" } });
-    await waitFor(() => {
-      expect((screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement).disabled).toBe(false);
-    });
-
-    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
-    await waitFor(() => {
-      expect(msgPostCount).toBe(1);
-    });
-
-    await waitFor(() => {
-      expect(input.value).toBe("첨부 질문");
-    });
-
-    act(() => {
-      window.dispatchEvent(new Event("focus"));
-    });
-    await waitFor(() => {
-      expect(screen.getByTestId("bot-chat-msg-m-1")).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
-    await retrySeen.promise;
-    expect(msgPostCount).toBe(2);
-    expect(seenClientIds[1]).toBe(seenClientIds[0]);
-
-    fireEvent.change(input, { target: { value: "" } });
-    const stopDuringRetry = screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
-    expect(stopDuringRetry.disabled).toBe(false);
-    fireEvent.click(stopDuringRetry);
-    expect(stopDuringRetry.disabled).toBe(true);
-    expect(stopPostPaths).toHaveLength(0);
-
-    await act(async () => {
-      retryGate.resolve(
-        jsonResponse(
-          {
-            ok: true,
-            duplicate: true,
-            conversationId: "conv-dup",
-            userMessage: u1,
-            assistantMessage: m1,
-          },
-          200,
-        ),
+    const input = () => screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const stopBtn = () => screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
+    const submit = async (text: string) => {
+      const before = sends.length;
+      fireEvent.change(input(), { target: { value: text } });
+      await waitFor(() => {
+        expect((screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+      });
+      fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+      await waitFor(() => {
+        expect(sends).toHaveLength(before + 1);
+      });
+      return sends[before] as (typeof sends)[number];
+    };
+    const settle = async (send: (typeof sends)[number], reply: Response | Error) => {
+      await act(async () => {
+        if (reply instanceof Error) send.reply.reject(reply);
+        else send.reply.resolve(reply);
+        await send.reply.promise.catch(() => null);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+    const accepted = (user: BotChatMessageRow, assistant: BotChatMessageRow, duplicate = false) =>
+      jsonResponse(
+        {
+          ok: true,
+          ...(duplicate ? { duplicate: true } : {}),
+          conversationId: assistant.conversationId,
+          userMessage: user,
+          assistantMessage: assistant,
+        },
+        duplicate ? 200 : 201,
       );
-      await retryGate.promise;
-      await Promise.resolve();
-    });
+    const refresh = async (rows: BotChatMessageRow[]) => {
+      server.rows = rows;
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId(`bot-chat-msg-${rows.at(-1)?.messageId}`)).toBeTruthy();
+      });
+    };
+    const expectNextAnswerUntouched = async () => {
+      const user = row("u-next", 8, "user");
+      const answer = row("m-next", 9, "assistant", true);
+      const send = await submit("다음 질문");
+      server.rows = [...server.rows, user, answer];
+      await settle(send, accepted(user, answer));
+      await waitFor(() => {
+        expect(screen.getByTestId("bot-chat-progress")).toBeTruthy();
+      });
+      expect(stopPosts).toHaveLength(0);
+      expect(stopBtn().disabled).toBe(false);
+      fireEvent.click(stopBtn());
+      expect(stopPosts).toHaveLength(1);
+      expect(stopBtn().disabled).toBe(true);
+    };
+    return {
+      view,
+      row,
+      server,
+      stopPosts,
+      input,
+      stopBtn,
+      submit,
+      settle,
+      accepted,
+      refresh,
+      expectNextAnswerUntouched,
+      ready: () => waitFor(() => expect(screen.getByTestId("bot-chat-msg-m-0")).toBeTruthy()),
+    };
+  }
 
+  const otherConversationReply = {
+    ok: true,
+    conversationId: "conv-other",
+    userMessage: makeMessage({
+      messageId: "u-other",
+      botId: "bot-dup",
+      conversationId: "conv-other",
+      role: "user",
+    }),
+    assistantMessage: makeMessage({
+      messageId: "m-other",
+      botId: "bot-dup",
+      conversationId: "conv-other",
+      phase: "pending",
+      isFinal: false,
+    }),
+  };
+
+  it("ends the stop intent on duplicate 200 for a finished attachment retry so the next message stays stoppable", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    fireEvent.change(screen.getByTestId("bot-attach-input"), {
+      target: { files: [new File(["hello"], "note.txt", { type: "text/plain" })] },
+    });
+    const first = await page.submit("첨부 질문");
+    const u1 = page.row("u-1", 3, "user");
+    const m1 = page.row("m-1", 4, "assistant");
+    await page.settle(first, new TypeError("network lost after server commit"));
     await waitFor(() => {
-      expect(useBotConversationStopStore.getState().entries["bot-dup\0conv-dup"]).toBeUndefined();
+      expect(page.input().value).toBe("첨부 질문");
     });
-    expect(stopPostPaths).toHaveLength(0);
+    await page.refresh([...page.server.rows, u1, m1]);
 
-    fireEvent.change(input, { target: { value: "다음 질문" } });
-    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+    const retry = await page.submit("첨부 질문");
+    expect(retry.clientMessageId).toBe(first.clientMessageId);
+    fireEvent.change(page.input(), { target: { value: "" } });
+    expect(page.stopBtn().disabled).toBe(false);
+    fireEvent.click(page.stopBtn());
+    expect(page.stopBtn().disabled).toBe(true);
+    expect(page.stopPosts).toHaveLength(0);
+
+    await page.settle(retry, page.accepted(u1, m1, true));
+    expect(useBotConversationStopStore.getState().entries).toEqual({});
+    await page.expectNextAnswerUntouched();
+    page.view.unmount();
+  });
+
+  it.each([
+    ["500", () => jsonResponse({ error: "boom" }, 500)],
+    ["network loss", () => new TypeError("network lost")],
+    ["fallback run", () => jsonResponse({ error: "missing" }, 404)],
+    ["unreadable body", () => jsonResponse({ ok: true }, 200)],
+    ["another conversation", () => jsonResponse(otherConversationReply, 201)],
+  ])("ends the stop intent when the send exits by %s", async (name, reply) => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("실패할 질문");
+    fireEvent.click(page.stopBtn());
+    expect(page.stopBtn().disabled).toBe(true);
+    await page.settle(send, reply());
     await waitFor(() => {
-      expect(msgPostCount).toBe(3);
-      expect(screen.getByTestId("bot-chat-progress")).toBeTruthy();
+      expect(useBotConversationStopStore.getState().entries).toEqual({});
     });
+    expect(page.stopPosts).toHaveLength(0);
+    if (name !== "another conversation") await page.expectNextAnswerUntouched();
+    page.view.unmount();
+  });
 
-    const m2StopBtn = screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
-    expect(m2StopBtn.disabled).toBe(false);
-    expect(stopPostPaths).toHaveLength(0);
-    view.unmount();
+  it("does not spend the stop intent on another answer that shows up during the send", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("내 질문");
+    fireEvent.click(page.stopBtn());
+    const base = page.server.rows;
+    const routine = page.row("m-routine", 3, "assistant", true);
+    await page.refresh([...base, routine]);
+    expect(page.stopPosts).toHaveLength(0);
+
+    const own = page.row("m-own", 5, "assistant", true);
+    const user = page.row("u-own", 4, "user");
+    page.server.rows = [...base, routine, user, own];
+    await page.settle(send, page.accepted(user, own));
+    expect(page.stopPosts).toEqual(["/api/bots/bot-dup/conversations/conv-dup/stop"]);
+    expect(useBotConversationStopStore.getState().entries["bot-dup\0conv-dup"]).toMatchObject({
+      kind: "sent",
+      messageId: "m-own",
+    });
+    page.view.unmount();
+  });
+
+  it("keeps the running answer locked when a queued follow-up is accepted", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const u1 = page.row("u-1", 3, "user");
+    const m1 = page.row("m-1", 4, "assistant", true);
+    const first = await page.submit("첫 질문");
+    page.server.rows = [...page.server.rows, u1, m1];
+    await page.settle(first, page.accepted(u1, m1));
+    fireEvent.click(page.stopBtn());
+    expect(page.stopPosts).toHaveLength(1);
+
+    const u2 = page.row("u-2", 5, "user");
+    const m2 = page.row("m-2", 6, "assistant", true);
+    const followUp = await page.submit("후속 질문");
+    page.server.rows = [...page.server.rows, u2, m2];
+    await page.settle(followUp, page.accepted(u2, m2));
+    expect(useBotConversationStopStore.getState().entries["bot-dup\0conv-dup"]).toMatchObject({
+      kind: "sent",
+      messageId: "m-1",
+    });
+    page.view.unmount();
+  });
+
+  it("does not post a stop for a send that ends after the auth epoch changed", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("이전 계정 질문");
+    const stop = vi.fn(() => Promise.resolve(true));
+    act(() => {
+      useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
+    });
+    expect(
+      useBotConversationStopStore.getState().requestStop("bot-dup", "conv-dup", null, stop),
+    ).toBe(true);
+    await page.settle(
+      send,
+      page.accepted(page.row("u-1", 3, "user"), page.row("m-1", 4, "assistant", true)),
+    );
+    expect(stop).toHaveBeenCalledTimes(0);
+    expect(page.stopPosts).toHaveLength(0);
+    expect(useBotConversationStopStore.getState().entries).toEqual({});
+    page.view.unmount();
   });
 });

@@ -62,7 +62,11 @@ function parseEventEpoch(ts: string): number {
   return Number.isFinite(parsed) ? parsed : Date.now();
 }
 
-function isRememberedTerminal(botId: string, conversationId: string, messageId: string): boolean {
+export function isRememberedTerminal(
+  botId: string,
+  conversationId: string,
+  messageId: string,
+): boolean {
   return terminalEntries.some(
     (entry) =>
       entry.botId === botId &&
@@ -112,12 +116,12 @@ export function formatBotProgressStageLabel(phase: string): string {
   }
 }
 
-export function recordBotChatProgress(event: BotChatProgressEvent): boolean {
+export function recordBotChatProgress(event: BotChatProgressEvent): void {
   const parsed = BotChatProgressEventSchema.safeParse(event);
-  if (!parsed.success) return false;
+  if (!parsed.success) return;
   const p = parsed.data.payload;
   const conversationId = p.conversationId.trim();
-  if (isRememberedTerminal(p.botId, conversationId, p.messageId)) return false;
+  if (isRememberedTerminal(p.botId, conversationId, p.messageId)) return;
   const eventAt = parseEventEpoch(parsed.data.ts);
   const key = scopeKey(p.botId, conversationId);
   const existing = activeByScope.get(key);
@@ -136,7 +140,6 @@ export function recordBotChatProgress(event: BotChatProgressEvent): boolean {
   };
   activeByScope.set(key, next);
   emitChange();
-  return true;
 }
 
 export function recordBotChatTerminal(botId: string, messageId: string, conversationId = ""): void {
