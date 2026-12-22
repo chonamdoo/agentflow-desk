@@ -977,9 +977,11 @@ async fn active_update_blocks_same_provider_turns_and_automations_but_allows_oth
     let awake_provider = FakePowerStateProvider::new(false, true, 1);
     let power_gate =
         PowerGate::from_provider(Arc::clone(&awake_provider) as Arc<dyn PowerStateProvider>);
-    let mut sched_state = AutomationSchedulerState::new(1_760_000_000_000);
+    let cron_slot_ms = (chrono::Utc::now().timestamp_millis().div_euclid(60_000) + 3) * 60_000;
+    let mut sched_state = AutomationSchedulerState::new(cron_slot_ms - 10_000);
     let scheduled =
-        run_automation_scheduler_tick(&rt, &power_gate, &mut sched_state, 1_760_000_180_000).await;
+        run_automation_scheduler_tick(&rt, &power_gate, &mut sched_state, cron_slot_ms + 5_000)
+            .await;
     assert_eq!(scheduled.len(), 1, "{scheduled:?}");
     assert_eq!(scheduled[0].status, "failed");
     assert_eq!(

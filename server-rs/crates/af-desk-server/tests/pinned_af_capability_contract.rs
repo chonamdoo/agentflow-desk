@@ -485,10 +485,10 @@ async fn desk_reconcile_limits_project_selectors_to_registered_repositories() {
     fs::write(&file, "notes").unwrap();
     let endpoint = "/api/af/reconcile";
     for body in [
-        json!({"argv":["--project",repo,"--all"]}),
-        json!({"argv":[format!("--project={}", subdir.display()),"--all"]}),
-        json!({"project":file,"argv":["--all"]}),
-        json!({"project":id,"argv":["--all"]}),
+        json!({"project":repo,"all":true}),
+        json!({"project":subdir,"all":true}),
+        json!({"project":file,"all":true}),
+        json!({"project":id,"all":true}),
     ] {
         let (status, response) = h.request(Method::POST, endpoint, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{response}");
@@ -514,7 +514,7 @@ async fn desk_reconcile_limits_project_selectors_to_registered_repositories() {
             .request(
                 Method::POST,
                 endpoint,
-                Some(json!({"argv":["--project",path,"--all"]})),
+                Some(json!({"project":path,"all":true})),
             )
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path:?}: {response}");
@@ -553,7 +553,7 @@ async fn desk_reconcile_matches_aliases_once_and_rejects_duplicate_registered_ro
             .unwrap()
             .is_complete()
     );
-    let request = json!({"project":repo,"argv":["--all"]});
+    let request = json!({"project":repo,"all":true});
     let (status, response) = h
         .request(Method::POST, "/api/af/reconcile", Some(request.clone()))
         .await;
