@@ -1177,16 +1177,6 @@ async fn handle_automations(
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
-                    if let Some(req_pid) = project_filter.as_deref()
-                        && scope.is_restricted()
-                        && !scope.allows(Some(req_pid), &aliases)
-                    {
-                        return Ok(if want_list_envelope {
-                            json!({ "automations": [], "errors": [] })
-                        } else {
-                            json!([])
-                        });
-                    }
                     let project_filter = storage_filter(&aliases, project_filter);
                     let mut list = db.list_automations()?;
                     if scope.is_restricted() {

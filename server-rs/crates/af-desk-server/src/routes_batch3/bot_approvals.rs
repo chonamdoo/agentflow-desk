@@ -84,14 +84,8 @@ async fn handle_bot_scoped_list(bot_id: String, ctx: &Batch3Context<'_>) -> Resp
     let q = parse_query_map(ctx.raw_query);
     let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
     let bid = bot_id.clone();
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
-        db.list_bot_approval_cards(
-            Some(&bid),
-            status_filter.as_deref(),
-            false,
-            scope.allowed_in(db)?.as_deref(),
-        )
+        db.list_bot_approval_cards(Some(&bid), status_filter.as_deref(), false, None)
     })
     .await;
     match res {
