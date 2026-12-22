@@ -1309,6 +1309,7 @@ pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str)
 }
 
 const DRAFT_A2UI_SCOPE: &str = "__draft__";
+const FOLLOWUP_CHIP_UNITS: usize = 36;
 const MAX_THREAD_A2UI_SESSIONS: usize = 64;
 const MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS: usize = 64;
 const MAX_THREAD_SAVED_COMPOSER_ORIGINS: usize = 32;
@@ -4169,8 +4170,10 @@ impl ThreadPane {
             self.error_message = None;
             self.submit_content(prompt.to_string(), Vec::new(), cx);
         } else {
-            self.error_message =
-                Some("지금은 보낼 수 없습니다. 서버 연결을 확인한 뒤 다시 눌러 주세요.".into());
+            self.error_message = Some(
+                "지금은 보낼 수 없습니다. 서버 연결과 선택한 모델을 확인한 뒤 다시 눌러 주세요."
+                    .into(),
+            );
             cx.notify();
         }
     }
@@ -4192,12 +4195,10 @@ impl ThreadPane {
                 let prompt = item.prompt.clone();
                 crate::ui_components::render_pill_toggle_button(
                     SharedString::from(format!("thread-followup-{index}")),
-                    item.chip_label().to_string(),
+                    crate::banners::truncate_remote_width(item.chip_label(), FOLLOWUP_CHIP_UNITS),
                     false,
                     palette,
                 )
-                .max_w(px(dim::legacy::D256))
-                .truncate()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.use_followup(&prompt, window, cx);
                 }))

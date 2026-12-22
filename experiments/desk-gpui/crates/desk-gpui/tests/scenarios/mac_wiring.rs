@@ -628,7 +628,7 @@ async fn fresh_pm(
     server: &Server<'_>,
     project: &str,
 ) -> Result<(), String> {
-    let start = format!("POST /api/projects/{project}/pm/start-fresh");
+    let start = format!("POST /api/orchestration/projects/{project}/pm/start-fresh");
     let button = Target::Id("project-pm-start-fresh-btn");
     let submit = Target::Id("delete-confirm-submit");
     let pm = server.call(
@@ -967,6 +967,10 @@ async fn followups(
         .wait(cx, "follow-up chips", |cx| screen.shows(cx, chip))
         .await?;
     screen.capture(cx, "7-followups")?;
+    expect(
+        !screen.shows(cx, Target::Text(&long))? && screen.shows_part(cx, "…")?,
+        || "the long chip is not shortened".into(),
+    )?;
     let composer = |cx: &mut AsyncApp| {
         screen.app(cx, |app, cx| {
             app.thread_pane.read(cx).composer.text().to_owned()
@@ -1005,7 +1009,11 @@ async fn followups(
     screen.relay.set_cut(true);
     connected(cx, screen.win, false).await?;
     screen.click_at(cx, place)?;
-    screen.settle(cx).await?;
+    screen
+        .wait(cx, "offline reason", |cx| {
+            screen.shows_part(cx, "지금은 보낼 수 없습니다")
+        })
+        .await?;
     screen.relay.set_cut(false);
     connected(cx, screen.win, true).await?;
     screen.settle(cx).await?;
@@ -1054,6 +1062,11 @@ pub(super) async fn run(
         client: client(&base_url)?,
         root: root.clone(),
     };
+    server.call(
+        "PATCH",
+        "/api/settings",
+        Some(json!({ "models": { "custom": { "claude": [{ "id": MODEL }] } } })),
+    )?;
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join("docs")).map_err(text)?;
     std::fs::write(repo.join("docs/설계-메모.md"), "# 설계 메모\n\n첫 내용\n").map_err(text)?;

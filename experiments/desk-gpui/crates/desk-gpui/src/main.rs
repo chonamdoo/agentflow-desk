@@ -6285,6 +6285,7 @@ impl DeskApp {
             cx.notify();
             return;
         }
+        self.action_notice = None;
         self.pending_delete_confirm = Some(PendingDeleteConfirm::FreshPm {
             project_id: project_id.to_string(),
             session_id: session_id.to_string(),
