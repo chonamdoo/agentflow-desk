@@ -5,7 +5,7 @@ use crate::room_outbox::Action;
 use desk_protocol::{CreateBotRequest, CreateRoomRequest, SendRoomMessageRequest};
 use gpui::EntityInputHandler;
 
-const LIMIT: Duration = Duration::from_secs(10);
+pub(super) const LIMIT: Duration = Duration::from_secs(10);
 const NOTICE: &str = "bots-read-only-send-notice";
 const DRAFT: &str = "보내지 못한 초안";
 const OWNER_TEXT: &str = "소유자가 보낸 요청";
@@ -92,8 +92,8 @@ impl HostRewrite {
     }
 }
 
-struct Relay {
-    url: String,
+pub(super) struct Relay {
+    pub(super) url: String,
     address: String,
     wire: Arc<Mutex<Wire>>,
     accept: Option<std::thread::JoinHandle<()>>,
@@ -112,7 +112,7 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    fn start(target: &str) -> Result<Self, String> {
+    pub(super) fn start(target: &str) -> Result<Self, String> {
         let target = target
             .trim_start_matches("http://")
             .trim_end_matches('/')
@@ -198,7 +198,7 @@ impl Relay {
         });
     }
 
-    fn set_cut(&self, cut: bool) {
+    pub(super) fn set_cut(&self, cut: bool) {
         let mut wire = self.wire.lock().expect("wire");
         wire.cut = cut;
         if cut {
@@ -209,16 +209,19 @@ impl Relay {
     }
 
     fn posts(&self, path: &str) -> usize {
-        let needle = format!("POST {path}");
+        self.requests(&format!("POST {path}"))
+    }
+
+    pub(super) fn requests(&self, needle: &str) -> usize {
         let wire = self.wire.lock().expect("wire");
         wire.sent
             .iter()
-            .map(|bytes| String::from_utf8_lossy(bytes).matches(&needle).count())
+            .map(|bytes| String::from_utf8_lossy(bytes).matches(needle).count())
             .sum()
     }
 }
 
-fn connect(win: &LiveGpuiWindow, base_url: &str, token: &str) -> Result<(), String> {
+pub(super) fn connect(win: &LiveGpuiWindow, base_url: &str, token: &str) -> Result<(), String> {
     let config = DeskConfig::new(base_url, token).map_err(|e| e.to_string())?;
     win.backend
         .connect_client(DeskClient::new(config).map_err(|e| e.to_string())?);
@@ -236,7 +239,11 @@ fn connect(win: &LiveGpuiWindow, base_url: &str, token: &str) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
-async fn open(cx: &mut AsyncApp, win: &LiveGpuiWindow, target: BackendMsg) -> Result<(), String> {
+pub(super) async fn open(
+    cx: &mut AsyncApp,
+    win: &LiveGpuiWindow,
+    target: BackendMsg,
+) -> Result<(), String> {
     let (room, id) = match &target {
         BackendMsg::SelectRoom(id) => (true, id.clone()),
         BackendMsg::SelectBot(id) => (false, id.clone()),
@@ -288,7 +295,11 @@ async fn refreshed(cx: &mut AsyncApp, win: &LiveGpuiWindow) -> Result<(), String
     .await
 }
 
-async fn connected(cx: &mut AsyncApp, win: &LiveGpuiWindow, want: bool) -> Result<(), String> {
+pub(super) async fn connected(
+    cx: &mut AsyncApp,
+    win: &LiveGpuiWindow,
+    want: bool,
+) -> Result<(), String> {
     wait_for_condition(
         cx,
         Duration::from_secs(30),

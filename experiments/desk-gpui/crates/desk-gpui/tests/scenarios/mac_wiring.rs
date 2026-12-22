@@ -1,0 +1,1139 @@
+use super::read_only_send::{LIMIT, Relay, connect, connected, open};
+use super::*;
+use crate::backend::BackendMsg;
+use crate::bots_pane::{LateActions, LateBlock};
+use crate::mac_helper::{Cue, NotifyAccess, RecordedCues};
+use crate::settings_pane::SettingsTab;
+use crate::theme::ThemeMode;
+use desk_protocol::{
+    CreateBotRequest, StartSessionOutcome, StartSessionRequest, WhenBusy, state::DeskState,
+};
+use gpui::observe::ObservedNode;
+use gpui::{
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    ScrollDelta, ScrollWheelEvent,
+};
+
+const CHOICE: &str = "wiring-choice";
+const CHECKLIST: &str = "wiring-checklist";
+const LONG: &str =
+    "아주 긴 한국어 설명이 이어져도 화면 밖으로 나가지 않아야 하는 후속 제안 문장입니다";
+
+fn text(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+fn expect(ok: bool, what: impl FnOnce() -> String) -> Result<(), String> {
+    ok.then_some(()).ok_or_else(what)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Target<'a> {
+    Id(&'a str),
+    Text(&'a str),
+}
+
+struct Screen<'a> {
+    win: &'a LiveGpuiWindow,
+    relay: &'a Relay,
+}
+
+impl Screen<'_> {
+    fn nodes(&self, cx: &mut AsyncApp) -> Result<Vec<ObservedNode>, String> {
+        self.win
+            .handle
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.observe_begin();
+                window.draw(cx).clear();
+                window.observe_take()
+            })
+            .map_err(text)
+    }
+
+    fn is(node: &ObservedNode, target: Target<'_>) -> bool {
+        match target {
+            Target::Id(id) => node.id.as_deref() == Some(id),
+            Target::Text(label) => node.text.as_ref().is_some_and(|t| t.text == label),
+        }
+    }
+
+    fn find(nodes: &[ObservedNode], target: Target<'_>) -> Option<gpui::Point<gpui::Pixels>> {
+        nodes.iter().find_map(|node| {
+            let shown = node.bounds.intersect(&node.clip);
+            (Self::is(node, target) && shown.size.width > px(1.) && shown.size.height > px(1.))
+                .then(|| shown.center())
+        })
+    }
+
+    fn shows(&self, cx: &mut AsyncApp, target: Target<'_>) -> Result<bool, String> {
+        Ok(Self::find(&self.nodes(cx)?, target).is_some())
+    }
+
+    fn shows_part(&self, cx: &mut AsyncApp, part: &str) -> Result<bool, String> {
+        Ok(self.nodes(cx)?.iter().any(|node| {
+            node.text.as_ref().is_some_and(|t| t.text.contains(part))
+                && node.bounds.intersect(&node.clip).size.height > px(1.)
+        }))
+    }
+
+    async fn wait(
+        &self,
+        cx: &mut AsyncApp,
+        what: &str,
+        mut ready: impl FnMut(&mut AsyncApp) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let result = wait_for_condition(cx, LIMIT, what, |cx| {
+            self.win
+                .handle
+                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .map_err(text)?;
+            ready(cx)
+        })
+        .await;
+        if result.is_err() {
+            let seen: Vec<String> = self
+                .nodes(cx)?
+                .into_iter()
+                .filter_map(|node| node.id.or(node.text.map(|t| t.text.to_string())))
+                .collect();
+            return result.map_err(|e| format!("{e}; screen: {seen:?}"));
+        }
+        result
+    }
+
+    async fn place(
+        &self,
+        cx: &mut AsyncApp,
+        target: Target<'_>,
+    ) -> Result<gpui::Point<gpui::Pixels>, String> {
+        let mut at = None;
+        self.wait(cx, &format!("{target:?} on screen"), |cx| {
+            let nodes = self.nodes(cx)?;
+            at = Self::find(&nodes, target);
+            if at.is_none()
+                && let Some(node) = nodes.iter().find(|node| Self::is(node, target))
+            {
+                let below = node.bounds.center().y > node.clip.center().y;
+                self.scroll(cx, node.clip.center(), if below { -160. } else { 160. })?;
+            }
+            Ok(at.is_some())
+        })
+        .await?;
+        at.ok_or_else(|| format!("no place for {target:?}"))
+    }
+
+    async fn click(&self, cx: &mut AsyncApp, target: Target<'_>) -> Result<(), String> {
+        let at = self.place(cx, target).await?;
+        self.click_at(cx, at)
+    }
+
+    fn click_at(
+        &self,
+        cx: &mut AsyncApp,
+        position: gpui::Point<gpui::Pixels>,
+    ) -> Result<(), String> {
+        let modifiers = Modifiers::default();
+        self.win
+            .handle
+            .update(cx, |_, window, cx| {
+                for event in [
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers,
+                    }),
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers,
+                        click_count: 1,
+                    }),
+                ] {
+                    window.observe_dispatch_event(event, cx);
+                }
+            })
+            .map_err(text)
+    }
+
+    fn scroll(
+        &self,
+        cx: &mut AsyncApp,
+        position: gpui::Point<gpui::Pixels>,
+        by: f32,
+    ) -> Result<(), String> {
+        self.win
+            .handle
+            .update(cx, |_, window, cx| {
+                window.observe_dispatch_event(
+                    PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(by))),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .map_err(text)
+    }
+
+    fn press(&self, cx: &mut AsyncApp, keys: &str) -> Result<(), String> {
+        self.win
+            .handle
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.dispatch_keystroke(Keystroke::parse(keys).expect("keys"), cx);
+            })
+            .map_err(text)
+    }
+
+    async fn requested(
+        &self,
+        cx: &mut AsyncApp,
+        request: &str,
+        times: usize,
+    ) -> Result<(), String> {
+        self.wait(cx, &format!("{request} x{times}"), |_| {
+            Ok(self.relay.requests(request) >= times)
+        })
+        .await?;
+        self.settle(cx).await?;
+        let seen = self.relay.requests(request);
+        expect(seen == times, || {
+            format!("{request} was sent {seen} times, want {times}")
+        })
+    }
+
+    async fn settle(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        cx.background_executor()
+            .timer(Duration::from_millis(250))
+            .await;
+        self.nodes(cx).map(drop)
+    }
+
+    fn app<R>(
+        &self,
+        cx: &mut AsyncApp,
+        read: impl FnOnce(&DeskApp, &App) -> R,
+    ) -> Result<R, String> {
+        self.win.app.read_with(cx, read).map_err(text)
+    }
+
+    fn tell(&self, message: BackendMsg) -> Result<(), String> {
+        self.win.backend.ui_tx.try_send(message).map_err(text)
+    }
+
+    fn capture(&self, cx: &mut AsyncApp, name: &str) -> Result<(), String> {
+        let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR").map(PathBuf::from) else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(&folder).map_err(text)?;
+        let original = self.app(cx, |app, _| app.theme_mode)?;
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            self.win
+                .app
+                .update(cx, |app, cx| app.set_theme_mode(mode, cx))
+                .map_err(text)?;
+            self.nodes(cx)?;
+            let (w, h, mut bytes) = self
+                .win
+                .handle
+                .update(cx, |_, window, _| window.observe_render_image())
+                .map_err(text)?
+                .ok_or_else(|| format!("{name}: no image"))?;
+            for pixel in bytes.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            image::save_buffer(
+                folder.join(format!("{name}-{mode:?}.png")),
+                &bytes,
+                w,
+                h,
+                image::ColorType::Rgba8,
+            )
+            .map_err(text)?;
+        }
+        self.win
+            .app
+            .update(cx, |app, cx| app.set_theme_mode(original, cx))
+            .map_err(text)
+    }
+}
+
+struct Server<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    base_url: &'a str,
+    token: &'a str,
+    client: DeskClient,
+    root: PathBuf,
+}
+
+impl Server<'_> {
+    fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        let (status, raw) =
+            http_json_request(self.base_url, Some(self.token), method, path, body.as_ref())?;
+        expect((200..300).contains(&status), || {
+            format!("{method} {path}: {status} {raw}")
+        })?;
+        serde_json::from_str(&raw).map_err(text)
+    }
+
+    fn sql(&self, statement: &str) -> Result<String, String> {
+        let output = Command::new("sqlite3")
+            .args(["-cmd", ".timeout 5000"])
+            .arg(self.root.join("data/agentflow.db"))
+            .arg(statement)
+            .output()
+            .map_err(text)?;
+        expect(output.status.success(), || {
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        })?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn checked(&self, bot: &str) -> Result<bool, String> {
+        match self
+            .runtime
+            .block_on(self.client.get_bot_result_checklist(bot, CHECKLIST))
+        {
+            Ok(view) => Ok(view.items.iter().any(|i| i.item_id == "lint" && i.checked)),
+            Err(DeskError::HttpStatus { status: 404, .. }) => Ok(false),
+            Err(err) => Err(text(err)),
+        }
+    }
+
+    fn session_status(&self, id: &str) -> Result<SessionStatus, String> {
+        self.runtime
+            .block_on(self.client.get_session_snapshot(id, Some(1)))
+            .map(|snap| snap.session.status)
+            .map_err(text)
+    }
+}
+
+fn late_requests(screen: &Screen<'_>, late: &LateActions<'_>) -> [usize; 4] {
+    let LateActions {
+        bot,
+        choice,
+        checklist,
+        item,
+        project,
+        material,
+    } = late;
+    [
+        format!("POST /api/bots/{bot}/genui/{choice}/submit"),
+        format!("PATCH /api/bots/{bot}/result-checklists/{checklist}/items/{item}"),
+        format!("GET /api/projects/{project}/materials/{material}"),
+        format!("PATCH /api/bots/{bot} "),
+    ]
+    .map(|request| screen.relay.requests(&request))
+}
+
+async fn late_actions(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    late: &LateActions<'_>,
+    blocks: &[LateBlock],
+) -> Result<(), String> {
+    for blocked in blocks {
+        let before = late_requests(screen, late);
+        screen
+            .win
+            .app
+            .update(cx, |app, cx| {
+                app.bots_pane
+                    .update(cx, |pane, cx| pane.late_stored_actions(*blocked, late, cx))
+            })
+            .map_err(text)?;
+        screen.settle(cx).await?;
+        let after = late_requests(screen, late);
+        expect(before == after, || {
+            format!(
+                "{blocked:?} let a late action through: [choice, checklist, material, mode] {before:?} -> {after:?}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+async fn stored_choice(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    late: &LateActions<'_>,
+) -> Result<(), String> {
+    let bot = late.bot;
+    let submit = format!("POST /api/bots/{bot}/genui/{CHOICE}/submit");
+    screen
+        .wait(cx, "checklist loaded", |cx| {
+            screen.shows(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
+        })
+        .await?;
+    late_actions(
+        cx,
+        screen,
+        late,
+        &[
+            LateBlock::Offline,
+            LateBlock::HostHeld,
+            LateBlock::ReadOnly,
+            LateBlock::Estop,
+            LateBlock::Busy,
+            LateBlock::Paused,
+        ],
+    )
+    .await?;
+    screen.click(cx, Target::Text("안 B")).await?;
+    screen.capture(cx, "1-stored-choice")?;
+    screen.relay.set_cut(true);
+    connected(cx, screen.win, false).await?;
+    if screen.shows(cx, Target::Text("선택"))? {
+        screen.click(cx, Target::Text("선택")).await?;
+    }
+    screen.settle(cx).await?;
+    expect(screen.relay.requests(&submit) == 0, || {
+        "an offline choice was sent".to_owned()
+    })?;
+    screen.relay.set_cut(false);
+    connected(cx, screen.win, true).await?;
+    screen.click(cx, Target::Text("안 B")).await?;
+    screen.click(cx, Target::Text("선택")).await?;
+    screen.requested(cx, &submit, 1).await?;
+    let answered = Target::Text(crate::bots_pane::STORED_CHOICE_ANSWERED_NOTICE);
+    screen
+        .wait(cx, "answered card", |cx| screen.shows(cx, answered))
+        .await?;
+    screen.click(cx, Target::Text("안 A")).await?;
+    screen.click(cx, Target::Text("선택")).await?;
+    screen.requested(cx, &submit, 1).await?;
+    late_actions(cx, screen, late, &[LateBlock::Answered]).await?;
+    let stored = server.sql(&format!(
+        "SELECT count(*) FROM bot_approvals WHERE bot_id='{bot}'"
+    ))?;
+    expect(stored == "1", || {
+        format!("the choice stored {stored} approvals")
+    })
+}
+
+fn toggle_position(
+    probe: &crate::genui_view::GenUiLayoutProbe,
+) -> Option<gpui::Point<gpui::Pixels>> {
+    probe
+        .lock()
+        .expect("genui probe")
+        .get(&format!("genui-toggle:{CHECKLIST}:lint"))
+        .map(|bounds| bounds.center())
+}
+
+async fn result_checklist(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    probe: &crate::genui_view::GenUiLayoutProbe,
+    bot: &str,
+) -> Result<(), String> {
+    let save = format!("PATCH /api/bots/{bot}/result-checklists/{CHECKLIST}/items/lint");
+    screen
+        .wait(cx, "checklist loaded", |cx| {
+            screen.shows(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
+        })
+        .await?;
+    screen.relay.set_cut(true);
+    connected(cx, screen.win, false).await?;
+    screen
+        .wait(cx, "offline checklist notice", |cx| {
+            screen.shows(cx, Target::Text(crate::result_checklist::OFFLINE_NOTICE))
+        })
+        .await?;
+    screen.place(cx, Target::Text("린트 통과 확인")).await?;
+    screen.click_at(cx, toggle_position(probe).ok_or("no toggle")?)?;
+    screen.settle(cx).await?;
+    expect(!server.checked(bot)?, || {
+        "an offline toggle was stored".into()
+    })?;
+    screen.relay.set_cut(false);
+    connected(cx, screen.win, true).await?;
+    screen
+        .wait(cx, "checklist after reconnect", |cx| {
+            screen.shows(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
+        })
+        .await?;
+    let before = screen.relay.requests(&save);
+    expect(before == 0, || format!("{before} offline saves were sent"))?;
+    screen.place(cx, Target::Text("린트 통과 확인")).await?;
+    screen.click_at(cx, toggle_position(probe).ok_or("no toggle")?)?;
+    screen.requested(cx, &save, 1).await?;
+    expect(server.checked(bot)?, || "the toggle was not stored".into())?;
+    screen.capture(cx, "2-result-checklist")
+}
+
+async fn execution_mode(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    bot: &str,
+) -> Result<(), String> {
+    let stored = || {
+        server
+            .runtime
+            .block_on(server.client.list_bots())
+            .map_err(text)?
+            .into_iter()
+            .find(|b| b.bot_id == bot)
+            .map(|b| b.execution_mode.unwrap_or_default())
+            .ok_or_else(|| "bot is gone".to_owned())
+    };
+    let button = Target::Id("bots-execution-mode-rewrite_and_execute");
+    if !screen.shows(cx, Target::Id("bots-inspector-tab-1"))? {
+        screen
+            .click(cx, Target::Id("bots-inspector-toggle-btn"))
+            .await?;
+    }
+    screen.click(cx, Target::Id("bots-inspector-tab-1")).await?;
+    let place = screen.place(cx, button).await?;
+    screen.capture(cx, "5-execution-mode")?;
+    screen.relay.set_cut(true);
+    connected(cx, screen.win, false).await?;
+    screen.click_at(cx, place)?;
+    screen.settle(cx).await?;
+    screen.relay.set_cut(false);
+    connected(cx, screen.win, true).await?;
+    screen.settle(cx).await?;
+    expect(stored()? != "rewrite_and_execute", || {
+        "an offline click changed the execution mode".into()
+    })?;
+    screen.click(cx, button).await?;
+    let mut last = String::new();
+    screen
+        .wait(cx, "execution mode stored", |_| {
+            last = stored()?;
+            Ok(last == "rewrite_and_execute")
+        })
+        .await
+        .map_err(|e| format!("{e}: {last}"))?;
+    screen
+        .requested(cx, &format!("PATCH /api/bots/{bot} "), 1)
+        .await?;
+    screen
+        .wait(cx, "execution mode read back", |cx| {
+            screen.app(cx, |app, cx| {
+                app.bots_pane.read(cx).bots().iter().any(|b| {
+                    b.bot_id == bot && b.execution_mode.as_deref() == Some("rewrite_and_execute")
+                })
+            })
+        })
+        .await
+}
+
+async fn material(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    bot: &str,
+) -> Result<(), String> {
+    let send = format!("POST /api/bots/{bot}/messages");
+    let file = server.root.join("repo/docs/설계-메모.md");
+    screen.click(cx, Target::Id("bot-pages")).await?;
+    screen.click(cx, Target::Id("mat-attach-0")).await?;
+    screen
+        .wait(cx, "material banner", |cx| {
+            screen.shows(cx, Target::Id("bots-material-unlink"))
+        })
+        .await?;
+    screen.capture(cx, "3-material")?;
+    std::fs::write(&file, "# 바뀐 메모\n\n첨부한 뒤에 고친 내용\n").map_err(text)?;
+    let draft = screen.app(cx, |app, cx| {
+        app.bots_pane.read(cx).composer.text().to_owned()
+    })?;
+    expect(!draft.trim().is_empty(), || "no default prompt".into())?;
+    screen.press(cx, "enter")?;
+    screen.requested(cx, &send, 1).await?;
+    screen
+        .wait(cx, "changed material refused", |cx| {
+            Ok(screen.shows(cx, Target::Id("bots-material-refresh"))?
+                && screen.app(cx, |app, cx| {
+                    app.bots_pane.read(cx).composer.text() == draft
+                })?)
+        })
+        .await?;
+    let turns = || server.sql("SELECT count(*) FROM bot_chat_messages WHERE role='user'");
+    expect(turns()? == "0", || "the refused material was stored".into())?;
+    screen
+        .click(cx, Target::Id("bots-material-refresh"))
+        .await?;
+    screen.settle(cx).await?;
+    screen.press(cx, "enter")?;
+    screen.requested(cx, &send, 2).await?;
+    screen
+        .wait(cx, "material sent", |cx| {
+            Ok(!screen.shows(cx, Target::Id("bots-material-unlink"))?
+                && screen.app(cx, |app, cx| {
+                    app.bots_pane.read(cx).composer.text().is_empty()
+                })?)
+        })
+        .await?;
+    expect(turns()? == "1", || {
+        format!("{:?} user messages were stored", turns())
+    })
+}
+
+async fn fresh_pm(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    project: &str,
+) -> Result<(), String> {
+    let start = format!("POST /api/projects/{project}/pm/start-fresh");
+    let button = Target::Id("project-pm-start-fresh-btn");
+    let submit = Target::Id("delete-confirm-submit");
+    let pm = server.call(
+        "POST",
+        "/api/sessions",
+        Some(json!({
+            "projectId": project, "role": "pm", "provider": "claude",
+            "purpose": "wiring pm", "title": "배선 PM"
+        })),
+    )?;
+    let old = pm["sessionId"]
+        .as_str()
+        .or_else(|| pm["session"]["id"].as_str())
+        .ok_or("no pm session id")?
+        .to_owned();
+    screen
+        .wait(cx, "pm session listed", |cx| {
+            screen.app(cx, |app, _| app.sessions_meta.contains_key(&old))
+        })
+        .await?;
+    screen.tell(BackendMsg::SelectSession(old.clone()))?;
+    screen
+        .wait(cx, "pm header button", |cx| screen.shows(cx, button))
+        .await?;
+    server
+        .runtime
+        .block_on(
+            server
+                .client
+                .send_session_message(&old, "[c03-slow-891]", WhenBusy::Queue),
+        )
+        .map_err(text)?;
+    screen
+        .wait(cx, "pm is running", |cx| {
+            screen.app(cx, |app, _| {
+                app.sessions_meta
+                    .get(&old)
+                    .is_some_and(|meta| meta.status == "running")
+            })
+        })
+        .await?;
+    screen.click(cx, button).await?;
+    screen.settle(cx).await?;
+    expect(!screen.shows(cx, submit)?, || {
+        "a running PM offered a fresh start".into()
+    })?;
+    expect(
+        server.session_status(&old)? == SessionStatus::Running,
+        || "the running PM turn was stopped".into(),
+    )?;
+    server
+        .runtime
+        .block_on(server.client.interrupt_session(&old))
+        .map_err(text)?;
+    screen
+        .wait(cx, "pm is idle", |cx| {
+            screen.app(cx, |app, cx| {
+                app.pm_fresh_blocked_reason(&old, cx).is_none()
+            })
+        })
+        .await?;
+    screen.click(cx, button).await?;
+    screen
+        .wait(cx, "fresh pm confirm", |cx| screen.shows(cx, submit))
+        .await?;
+    screen.capture(cx, "4-fresh-pm")?;
+    expect(screen.relay.requests(&start) == 0, || {
+        "the PM restarted before the confirm".into()
+    })?;
+    screen.click(cx, submit).await?;
+    screen.requested(cx, &start, 1).await?;
+    screen
+        .wait(cx, "fresh pm opened", |cx| {
+            screen.app(cx, |app, _| {
+                app.active_session_id.as_deref().is_some_and(|id| id != old)
+            })
+        })
+        .await?;
+    let archived = server
+        .runtime
+        .block_on(server.client.get_session_snapshot(&old, Some(1)))
+        .map_err(text)?
+        .session
+        .archived_at;
+    expect(archived.is_some(), || "the old PM is not archived".into())
+}
+
+fn inbox_state(
+    server: &Server<'_>,
+    rows: &[(&str, &str, &str, Option<&str>)],
+) -> Result<BackendMsg, String> {
+    let snapshot = server
+        .runtime
+        .block_on(server.client.get_snapshot())
+        .map_err(text)?;
+    let inbox = rows
+        .iter()
+        .map(|(id, kind, title, session)| {
+            serde_json::from_value(json!({
+                "id": id, "kind": kind, "status": "open", "notify": "needs_you",
+                "title": title, "sessionId": session
+            }))
+            .map_err(text)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(BackendMsg::StateUpdated(Box::new(DeskState {
+        snapshot: Some(snapshot),
+        inbox,
+        connection: desk_protocol::state::ConnectionState::Open,
+        ..Default::default()
+    })))
+}
+
+async fn settings_tab(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    tab: SettingsTab,
+) -> Result<(), String> {
+    screen
+        .win
+        .app
+        .update(cx, |app, cx| app.navigate_to_settings(Some(tab), cx))
+        .map_err(text)?;
+    screen.settle(cx).await
+}
+
+async fn click_setting(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    id: &str,
+    stored: impl Fn(&desk_protocol::SettingsDocument) -> bool,
+) -> Result<(), String> {
+    screen.click(cx, Target::Id(id)).await?;
+    screen
+        .wait(cx, &format!("{id} stored"), |_| {
+            server
+                .runtime
+                .block_on(server.client.get_settings_document())
+                .map(|doc| stored(&doc))
+                .map_err(text)
+        })
+        .await
+}
+
+async fn notifications(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    cues: &RecordedCues,
+    session: &str,
+) -> Result<(), String> {
+    settings_tab(cx, screen, SettingsTab::Media).await?;
+    click_setting(cx, screen, server, "settings-notif-browser", |doc| {
+        doc.notifications.browser
+    })
+    .await?;
+    screen
+        .wait(cx, "refused notification access", |cx| {
+            screen.shows_part(cx, "macOS가 알림을 막고 있습니다")
+        })
+        .await?;
+    screen.capture(cx, "7-notifications")?;
+    expect(cues.take().contains(&Cue::AskedNotifyAccess), || {
+        "the system permission was not asked".into()
+    })?;
+
+    let session = Some(session);
+    screen.tell(inbox_state(server, &[])?)?;
+    screen.settle(cx).await?;
+    cues.take();
+    screen.tell(inbox_state(
+        server,
+        &[("ask-1", "approval", "배포를 승인해 주세요", session)],
+    )?)?;
+    screen
+        .wait(cx, "attention toast", |cx| {
+            screen.shows(cx, Target::Id("attention-open-attention:ask-1"))
+        })
+        .await?;
+    screen.capture(cx, "7-toast")?;
+    let heard = cues.take();
+    let count = |wanted: fn(&Cue) -> bool| heard.iter().filter(|cue| wanted(cue)).count();
+    expect(
+        count(|c| *c == Cue::Chime) == 1 && count(|c| matches!(c, Cue::Notify(_))) == 1,
+        || format!("one approval gave {heard:?}"),
+    )?;
+    screen
+        .click(cx, Target::Id("attention-open-attention:ask-1"))
+        .await?;
+    screen
+        .wait(cx, "toast opened the session", |cx| {
+            screen.app(cx, |app, _| app.active_session_id.as_deref() == session)
+        })
+        .await?;
+
+    settings_tab(cx, screen, SettingsTab::Media).await?;
+    click_setting(cx, screen, server, "settings-notif-toasts", |doc| {
+        !doc.notifications.toasts
+    })
+    .await?;
+    click_setting(cx, screen, server, "settings-notif-browser", |doc| {
+        !doc.notifications.browser
+    })
+    .await?;
+    click_setting(cx, screen, server, "settings-notif-sound", |doc| {
+        !doc.notifications.sound
+    })
+    .await?;
+    cx.background_executor()
+        .timer(Duration::from_millis(3_100))
+        .await;
+    cues.take();
+    screen.tell(inbox_state(
+        server,
+        &[("ask-2", "approval", "두 번째 승인", session)],
+    )?)?;
+    screen.settle(cx).await?;
+    let heard = cues.take();
+    expect(heard.is_empty(), || {
+        format!("switched-off alerts still gave {heard:?}")
+    })?;
+    expect(
+        !screen.shows(cx, Target::Id("attention-open-attention:ask-2"))?,
+        || "a switched-off toast was shown".into(),
+    )
+}
+
+async fn read_aloud(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    cues: &RecordedCues,
+    session: &str,
+) -> Result<(), String> {
+    let spoken = || {
+        let heard = cues.take();
+        heard
+            .into_iter()
+            .filter_map(|cue| match cue {
+                Cue::Speak(words) => Some(words),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let turn = async |cx: &mut AsyncApp, prompt: &str| {
+        let before = server.sql("SELECT count(*) FROM turns WHERE status='completed'")?;
+        server
+            .runtime
+            .block_on(
+                server
+                    .client
+                    .send_session_message(session, prompt, WhenBusy::Queue),
+            )
+            .map_err(text)?;
+        screen
+            .wait(cx, "turn finished", |cx| {
+                Ok(
+                    server.sql("SELECT count(*) FROM turns WHERE status='completed'")? != before
+                        && screen.app(cx, |app, _| {
+                            app.sessions_meta
+                                .get(session)
+                                .is_some_and(|meta| meta.status == "idle")
+                        })?,
+                )
+            })
+            .await?;
+        cx.background_executor()
+            .timer(Duration::from_millis(700))
+            .await;
+        Ok::<(), String>(())
+    };
+    turn(cx, "조용한 첫 질문").await?;
+    let quiet = spoken();
+    expect(quiet.is_empty(), || {
+        format!("read-aloud is off but said {quiet:?}")
+    })?;
+    settings_tab(cx, screen, SettingsTab::Media).await?;
+    click_setting(cx, screen, server, "settings-voice-ra-enabled", |doc| {
+        doc.voice.read_aloud.enabled
+    })
+    .await?;
+    screen.capture(cx, "7-voice")?;
+    turn(cx, "읽어 줄 질문").await?;
+    let words = spoken();
+    expect(
+        words.len() == 1 && words[0].ends_with("claude-ok-891") && words[0].contains(": "),
+        || format!("one finished turn said {words:?}"),
+    )?;
+    click_setting(cx, screen, server, "settings-voice-ra-enabled", |doc| {
+        !doc.voice.read_aloud.enabled
+    })
+    .await?;
+    screen
+        .wait(cx, "speech stopped", |_| {
+            Ok(cues.take().contains(&Cue::StopSpeaking))
+        })
+        .await
+}
+
+async fn followups(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    session: &str,
+) -> Result<(), String> {
+    let send = format!("POST /api/sessions/{session}/messages");
+    let (short, long) = ("시험을 더 써 줘", LONG.repeat(3));
+    let seed = |id: &str| {
+        let item = json!({
+            "id": id, "kind": "followups", "status": "completed", "source": "agent",
+            "suggestions": [{ "prompt": short, "label": "시험 추가" }, { "prompt": long }]
+        });
+        server.sql(&format!(
+            "INSERT INTO items (session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at) \
+             SELECT session_id,'{id}',thread_id,id,9999,'followups','completed','{item}',started_at,started_at \
+             FROM turns WHERE session_id='{session}' ORDER BY started_at DESC LIMIT 1"
+        ))
+    };
+    seed("follow-1")?;
+    screen.tell(BackendMsg::SelectSession(session.to_owned()))?;
+    let chip = Target::Id("thread-followup-0");
+    screen
+        .wait(cx, "follow-up chips", |cx| screen.shows(cx, chip))
+        .await?;
+    screen.capture(cx, "7-followups")?;
+    let composer = |cx: &mut AsyncApp| {
+        screen.app(cx, |app, cx| {
+            app.thread_pane.read(cx).composer.text().to_owned()
+        })
+    };
+    screen.click(cx, chip).await?;
+    screen.settle(cx).await?;
+    expect(composer(cx)? == short, || {
+        "the chip did not fill the composer".into()
+    })?;
+    expect(screen.relay.requests(&send) == 0, || {
+        "a fill-only chip sent a message".into()
+    })?;
+    screen
+        .win
+        .app
+        .update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, _| pane.composer.clear())
+        })
+        .map_err(text)?;
+
+    settings_tab(cx, screen, SettingsTab::General).await?;
+    expect(screen.shows(cx, Target::Text("웹 화면 언어"))?, || {
+        "the language row is not named after the web screen".into()
+    })?;
+    screen.capture(cx, "8-language")?;
+    click_setting(cx, screen, server, "settings-followups-send", |doc| {
+        doc.followups.send_on_click
+    })
+    .await?;
+    screen.tell(BackendMsg::SelectSession(session.to_owned()))?;
+    screen
+        .wait(cx, "follow-up chips again", |cx| screen.shows(cx, chip))
+        .await?;
+    let place = Screen::find(&screen.nodes(cx)?, chip).ok_or("no chip")?;
+    screen.relay.set_cut(true);
+    connected(cx, screen.win, false).await?;
+    screen.click_at(cx, place)?;
+    screen.settle(cx).await?;
+    screen.relay.set_cut(false);
+    connected(cx, screen.win, true).await?;
+    screen.settle(cx).await?;
+    let offline = screen.relay.requests(&send);
+    let stored = || {
+        server.sql(&format!(
+            "SELECT count(*) FROM items WHERE session_id='{session}' AND kind='user_message' AND data LIKE '%{short}%'"
+        ))
+    };
+    expect(stored()? == "0", || {
+        format!("an offline chip was delivered ({offline} requests)")
+    })?;
+    screen
+        .wait(cx, "chips after reconnect", |cx| screen.shows(cx, chip))
+        .await?;
+    screen.click(cx, chip).await?;
+    screen.requested(cx, &send, offline + 1).await?;
+    screen
+        .wait(cx, "follow-up stored", |_| Ok(stored()? == "1"))
+        .await
+}
+
+pub(super) async fn run(
+    cx: &mut AsyncApp,
+    server: Arc<Mutex<Option<IsolatedRealServer>>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+) -> Result<(), String> {
+    let (base_url, token, root) = {
+        let guard = server.lock().expect("server lock");
+        let srv = guard.as_ref().ok_or("missing server")?;
+        (
+            srv.base_url.clone(),
+            srv.token.clone(),
+            srv.root_path().to_path_buf(),
+        )
+    };
+    let client = |url: &str| {
+        DeskConfig::new(url, &token)
+            .and_then(DeskClient::new)
+            .map_err(text)
+    };
+    let server = Server {
+        runtime: &runtime,
+        base_url: &base_url,
+        token: &token,
+        client: client(&base_url)?,
+        root: root.clone(),
+    };
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("docs")).map_err(text)?;
+    std::fs::write(repo.join("docs/설계-메모.md"), "# 설계 메모\n\n첫 내용\n").map_err(text)?;
+    let project = server.call(
+        "POST",
+        "/api/projects",
+        Some(json!({ "name": "배선 확인", "path": repo.display().to_string() })),
+    )?["project"]["id"]
+        .as_str()
+        .ok_or("no project id")?
+        .to_owned();
+    let bot = runtime
+        .block_on(server.client.create_bot(&CreateBotRequest {
+            slug: "wiring-bot".to_owned(),
+            display_name: "배선 봇".to_owned(),
+            kind: "worker".to_owned(),
+            role: "engineer".to_owned(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_owned()),
+            ..Default::default()
+        }))
+        .map_err(text)?
+        .bot_id;
+    let genui = format!("/api/bots/{bot}/genui");
+    server.call(
+        "POST",
+        &genui,
+        Some(json!({
+            "blockId": CHECKLIST, "kind": "toggle_group", "title": "결과 확인",
+            "toggles": [
+                { "id": "lint", "label": "린트 통과 확인", "enabled": false },
+                { "id": "docs", "label": LONG, "enabled": false }
+            ]
+        })),
+    )?;
+    server.call(
+        "POST",
+        &genui,
+        Some(json!({
+            "blockId": CHOICE, "kind": "choice_list", "title": "배포 방법",
+            "content": { "options": [{ "id": "a", "title": "안 A" }, { "id": "b", "title": "안 B" }] }
+        })),
+    )?;
+
+    let relay = Relay::start(&base_url)?;
+    let first = client(&relay.url)?;
+    let home = root.join("gpui-client-home");
+    let win = cx
+        .update(|cx| LiveGpuiWindow::open(cx, &runtime, first, &home, 1440.0, 1000.0))
+        .map_err(text)??;
+    let cues = RecordedCues::new(NotifyAccess::Denied);
+    let probe = crate::genui_view::GenUiLayoutProbe::default();
+    win.app
+        .update(cx, |app, cx| {
+            app.cues = cues.clone();
+            app.bots_pane
+                .update(cx, |pane, _| pane.genui_layout_probe = Some(probe.clone()));
+        })
+        .map_err(text)?;
+    let screen = Screen {
+        win: &win,
+        relay: &relay,
+    };
+    connect(&win, &relay.url, &token)?;
+    connected(cx, &win, true).await?;
+    screen.tell(BackendMsg::SelectProject(project.clone()))?;
+    screen
+        .wait(cx, "project selected", |cx| {
+            screen.app(cx, |app, _| {
+                app.active_project_id.as_deref() == Some(project.as_str())
+            })
+        })
+        .await?;
+
+    open(cx, &win, BackendMsg::SelectBot(bot.clone())).await?;
+    let late = LateActions {
+        bot: &bot,
+        choice: CHOICE,
+        checklist: CHECKLIST,
+        item: "lint",
+        project: &project,
+        material: "late-material",
+    };
+    stored_choice(cx, &screen, &server, &late).await?;
+    println!("PASS stored choice");
+    result_checklist(cx, &screen, &server, &probe, &bot).await?;
+    println!("PASS result checklist");
+    execution_mode(cx, &screen, &server, &bot).await?;
+    println!("PASS execution mode");
+    material(cx, &screen, &server, &bot).await?;
+    println!("PASS project material");
+
+    screen
+        .click(cx, Target::Id("bots-open-mcp-marketplace"))
+        .await?;
+    screen
+        .wait(cx, "connections screen", |cx| {
+            screen.app(cx, |app, _| app.center_mode == CenterMode::Connections)
+        })
+        .await?;
+    println!("PASS connections");
+
+    fresh_pm(cx, &screen, &server, &project).await?;
+    println!("PASS fresh PM");
+
+    let outcome = runtime
+        .block_on(server.client.start_session(&StartSessionRequest {
+            project_id: Some(project.clone()),
+            provider: Some("claude".into()),
+            title: Some("읽어주기 확인".into()),
+            create_worktree: Some(false),
+            ..Default::default()
+        }))
+        .map_err(text)?;
+    let StartSessionOutcome::Started { session_id, .. } = outcome else {
+        return Err(format!("no session: {outcome:?}"));
+    };
+    screen
+        .wait(cx, "session listed", |cx| {
+            screen.app(cx, |app, _| app.sessions_meta.contains_key(&session_id))
+        })
+        .await?;
+    cues.take();
+    read_aloud(cx, &screen, &server, &cues, &session_id).await?;
+    println!("PASS read aloud");
+    notifications(cx, &screen, &server, &cues, &session_id).await?;
+    println!("PASS notifications");
+    followups(cx, &screen, &server, &session_id).await?;
+    println!("PASS follow-ups and web language");
+
+    win.shutdown(cx);
+    println!("GPUI_2561_MAC_WIRING_PASS");
+    Ok(())
+}

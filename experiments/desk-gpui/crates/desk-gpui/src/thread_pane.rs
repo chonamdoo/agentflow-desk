@@ -1921,6 +1921,9 @@ pub struct ThreadPane {
     pub composer: ComposerBuffer,
     dictation: Option<dictation::Session>,
     pub(crate) dictation_owner: Option<gpui::WeakEntity<crate::DeskApp>>,
+    pub(crate) dictation_language: Option<String>,
+    pub(crate) followups: Vec<desk_protocol::FollowupSuggestion>,
+    pub(crate) followups_settings: desk_protocol::FollowupsSettings,
     pub pending_attachments: Vec<ComposerAttachment>,
     pub loading: bool,
     pub error_message: Option<String>,
@@ -2122,6 +2125,9 @@ impl ThreadPane {
             composer: ComposerBuffer::new(),
             dictation: None,
             dictation_owner: None,
+            dictation_language: None,
+            followups: Vec::new(),
+            followups_settings: Default::default(),
             pending_attachments: Vec::new(),
             loading: false,
             error_message: None,
@@ -3182,6 +3188,7 @@ impl ThreadPane {
         self.outbox.sync_recall(None, false, false);
         self.send_ready = false;
         self.displayed_session_id = None;
+        self.followups.clear();
         self.items.clear();
         self.list_state.reset(0);
         self.reset_working_tracking();
@@ -4091,6 +4098,7 @@ impl ThreadPane {
         self.archive_project_id = None;
         self.session_archived = false;
         self.displayed_session_id = None;
+        self.followups.clear();
         self.items.clear();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
@@ -4148,6 +4156,53 @@ impl ThreadPane {
         if merged != self.composer.text() {
             self.write_composer_text(&merged, cx);
         }
+    }
+
+    fn use_followup(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_turn_active() {
+            return;
+        }
+        if !self.followups_settings.send_on_click {
+            self.merge_composer_prefill(prompt, cx);
+            self.focus_composer(window, cx);
+        } else if self.can_send() {
+            self.error_message = None;
+            self.submit_content(prompt.to_string(), Vec::new(), cx);
+        } else {
+            self.error_message =
+                Some("지금은 보낼 수 없습니다. 서버 연결을 확인한 뒤 다시 눌러 주세요.".into());
+            cx.notify();
+        }
+    }
+
+    fn render_followups(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.followups_settings.enabled
+            || self.followups.is_empty()
+            || !self.controls_ready()
+            || self.is_turn_active()
+        {
+            return None;
+        }
+        Some(crate::ui_components::render_wrap_chip_row().children(
+            self.followups.iter().enumerate().map(|(index, item)| {
+                let prompt = item.prompt.clone();
+                crate::ui_components::render_pill_toggle_button(
+                    SharedString::from(format!("thread-followup-{index}")),
+                    item.chip_label().to_string(),
+                    false,
+                    palette,
+                )
+                .max_w(px(dim::legacy::D256))
+                .truncate()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.use_followup(&prompt, window, cx);
+                }))
+            }),
+        ))
     }
 
     fn submit_a2ui_reply(&mut self, text: String, cx: &mut Context<Self>) {
@@ -4539,6 +4594,7 @@ impl ThreadPane {
             self.session_archived = false;
             self.archive_project_id = None;
             self.unread_message_id = None;
+            self.followups.clear();
             self.items.clear();
             self.item_thread_ids.clear();
             self.pending_approvals.clear();
@@ -8647,6 +8703,9 @@ impl Render for ThreadPane {
                 .pt(px(spacing::COMPOSER_TOP_GAP_PX))
                 .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
                 .bg(rgb(palette.bg))
+                .when_some(self.render_followups(palette, cx), |bar, chips| {
+                    bar.child(centered_reading_row(chips.pb(px(space::S2U))))
+                })
                 .child(centered_reading_row(
                     div()
                         .w_full()

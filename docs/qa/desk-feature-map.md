@@ -10,7 +10,7 @@
 2. `api:/api/health`와 `api:/api/host/status`가 정상 응답하고 `hostMode`가 `boot-hold`·`quarantine`·`adopting`이 아니어야 합니다.
 3. 상태를 바꾸는 검증은 GPUI의 격리 `--worktree` 또는 전용 임시 `--home`에서 수행합니다.
 4. 자동 검증에서 유료 LLM API를 호출하지 않으며, 모바일 기기는 명시적 `deviceId`(UDID·시리얼)로 지정합니다.
-5. GPUI 전역 단축키: `secondary-1`(홈), `secondary-2`(인박스), `secondary-4`(QA·작업), `secondary-5`(설정), `secondary-6`(봇), `secondary-k`(전역 검색).
+5. GPUI 전역 단축키(`secondary`는 Mac의 Cmd 키): `secondary-1`(작업 목록), `secondary-2`(대화), `secondary-3`(홈), `secondary-4`(변경 사항), `secondary-5`(인박스), `secondary-6`(봇), `secondary-k`(전역 검색), `secondary-,`(설정). 정본은 `experiments/desk-gpui/crates/desk-gpui/src/main.rs`의 `build_app_keybindings`이며 `shortcut_documents_match_the_key_bindings` 시험이 이 줄과 대조합니다.
 
 ---
 
@@ -107,6 +107,22 @@
 | Web (그룹 룸 생성) | `testid:open-create-room-btn`, `testid:room-create-name-input`, `testid:room-create-submit-btn`, `testid:room-create-cancel-btn` | `/bots`에서 활성 봇 2개 이상, E-Stop 해제 (`bots.tsx`) | `testid:open-create-room-btn` 클릭으로 새 그룹 시트를 연다(봇 2명 미만 또는 E-Stop 시 비활성). `testid:room-create-name-input`에 60자 이내 그룹 이름을 입력하고 멤버 2명 이상을 유지한 상태에서 `testid:room-create-submit-btn`을 누르면 `POST /api/bots/rooms`로 새 룸을 생성하고 즉시 선택한다. `testid:room-create-cancel-btn`을 누르면 오류를 비우고 시트를 닫으며 열기 버튼으로 포커스를 복원한다. |
 | Web (답장 대상 취소) | `testid:room-reply-cancel-btn` | 그룹 룸 컴포저에서 답장 대상 선택 시트 열림 (`bot-workspace.tsx`) | `testid:room-reply-cancel-btn` 클릭 시 선택한 답장 대상을 바꾸지 않고 시트를 닫으며 답장 대상 트리거로 포커스를 복원한다. |
 
+### 3.2 Mac 봇 화면의 저장된 카드·실행 모드·자료 첨부 (#2561)
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI (저장된 선택 카드) | `api:/api/bots/:botId/genui/:blockId/submit` | 봇 대화에 저장된 선택 카드, 소유자 권한, 전체 정지 해제 | 선택지를 누르고 카드의 `선택`을 누르면 요청이 한 번만 간다. 연결이 끊겼거나 읽기 전용이거나 봇이 멈춘 상태에서는 요청이 가지 않는다. |
+| GPUI (결과 체크리스트) | `gpui-id:bots-checklist-retry-{blockId}`, `api:/api/bots/:botId/result-checklists/:blockId` | 봇 대화에 저장된 체크리스트 카드, `bots.result_checklists` 지원 | 카드를 열면 저장된 체크 상태가 보인다. 항목을 누르면 서버에 저장되고 다시 열어도 유지된다. 저장이 거절되면 이전 상태로 돌아가고 이유가 보인다. 불러오기가 실패하면 다시 시도할 수 있다. |
+| GPUI (실행 모드) | `gpui-id:bots-inspector-toggle-btn`, `gpui-id:bots-execution-mode-single_pass`, `gpui-id:bots-execution-mode-rewrite_and_execute` | 기존 봇 선택, 봇 정보의 권한 탭 | 다른 모드를 누르면 저장 중 표시 뒤 새 값이 선택된다. 실패하면 이전 값이 남는다. |
+| GPUI (자료 첨부) | `gpui-id:bot-pages`, `gpui-id:bots-material-refresh`, `gpui-id:bots-material-unlink` | 프로젝트 선택, `projects.materials`와 `sessions.material_ref_guard` 지원 | 자료 화면에서 `대화에 첨부`를 누르면 입력창 위에 자료 이름이 보인다. 첨부한 뒤 파일이 바뀌면 전송이 거절되고 초안이 남는다. `gpui-id:bots-material-refresh`로 다시 확인한 뒤 보내면 한 번만 전송된다. |
+| GPUI (연결 관리) | `gpui-id:bots-open-mcp-marketplace` | 봇 정보 패널 | 누르면 연결 화면이 열린다. |
+
+### 3.3 Mac 프로젝트 PM 대화 새로 시작 (#2561)
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:project-pm-start-fresh-btn`, `gpui-id:delete-confirm-submit`, `gpui-id:delete-confirm-cancel` | 프로젝트 채팅 탭에서 PM 대화 선택 | 확인 창에서 `보관하고 새로 시작`을 누르면 이전 대화가 보관되고 새 PM 대화가 열린다. 실행 중이거나 답을 기다리는 질문·승인이 있으면 확인 창 대신 이유가 보이고 요청이 가지 않는다. |
+
 ---
 
 ## 4. 사람 승인·인박스·전체 정지 (Approvals + 전체 정지)
@@ -115,7 +131,7 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| GPUI | `gpui-id:header-confirm-bell-btn`, `gpui-id:settings-toggle-estop`, `gpui-id:header-global-stop-btn`, `gpui-id:bots-estop-btn`, `gpui-id:inbox-pane`, `gpui-id:inbox-detail-approve`, `gpui-id:inbox-detail-deny`, `gpui-id:inbox-detail-dismiss`, `gpui-id:inbox-detail-jump`, `gpui-id:host-mode-resume-btn` | `secondary-2` 또는 `gpui-id:header-confirm-bell-btn`으로 인박스 진입 | `gpui-id:inbox-pane`에서 항목 선택 후 `gpui-id:inbox-detail-approve` / `gpui-id:inbox-detail-deny` 실행 → 상단에는 전체 정지 버튼이 없는지 확인 → 설정 → 봇 관리에서 `gpui-id:settings-toggle-estop`(버튼 안 라벨의 기존 ID는 `gpui-id:header-global-stop-btn`)으로 전체 정지 후 신규 봇 실행 차단 확인 → 설정 또는 봇 화면의 `gpui-id:bots-estop-btn`으로 해제 후 기존 활성 봇은 활성으로 돌아오고 개별 일시정지 봇은 정지를 유지하며 끊긴 실행은 다시 시작하지 않는지 확인 |
+| GPUI | `gpui-id:header-confirm-bell-btn`, `gpui-id:settings-toggle-estop`, `gpui-id:header-global-stop-btn`, `gpui-id:bots-estop-btn`, `gpui-id:inbox-pane`, `gpui-id:inbox-detail-approve`, `gpui-id:inbox-detail-deny`, `gpui-id:inbox-detail-dismiss`, `gpui-id:inbox-detail-jump`, `gpui-id:host-mode-resume-btn` | `secondary-5` 또는 `gpui-id:header-confirm-bell-btn`으로 인박스 진입 | `gpui-id:inbox-pane`에서 항목 선택 후 `gpui-id:inbox-detail-approve` / `gpui-id:inbox-detail-deny` 실행 → 상단에는 전체 정지 버튼이 없는지 확인 → 설정 → 봇 관리에서 `gpui-id:settings-toggle-estop`(버튼 안 라벨의 기존 ID는 `gpui-id:header-global-stop-btn`)으로 전체 정지 후 신규 봇 실행 차단 확인 → 설정 또는 봇 화면의 `gpui-id:bots-estop-btn`으로 해제 후 기존 활성 봇은 활성으로 돌아오고 개별 일시정지 봇은 정지를 유지하며 끊긴 실행은 다시 시작하지 않는지 확인 |
 | Web | `testid:sidebar-inbox`, `testid:sidebar-inbox-total-badge`, `testid:inbox-filter-bar`, `testid:inbox-inspector`, `testid:af-inbox-approve`, `testid:af-inbox-abort`, `testid:af-inbox-publish`, `testid:af-inbox-reconcile`, `testid:estop-toggle-btn`, `testid:ambient-actions`, `testid:ambient-estop-btn`, `testid:ambient-estop-dialog`, `testid:ambient-estop-confirm`, `testid:ambient-estop-latched` | `/inbox` 또는 상단 바 노출 | `testid:inbox-filter-bar` 필터 전환 및 `testid:af-inbox-approve` / `testid:af-inbox-abort` 동작 → `testid:ambient-actions` 메뉴 열기 → `testid:ambient-estop-btn` → `testid:ambient-estop-dialog` → `testid:ambient-estop-confirm` 후 `testid:ambient-estop-latched` 표시 |
 | iOS | `ios-id:deny-open`, `ios-id:deny-reason-field`, `ios-id:deny-send`, `ios-id:outbound-send-preview-card`, `ios-id:outbound-send-gate-notice`, `ios-id:halt-recheck`, `ios-id:host-boot-hold-resume-button`, `ios-id:host-remote-alive-banner` | 페어링된 iOS 세션(`mobile:standard` 권한) | 승인 상세에서 외부 전송 미리보기(`ios-id:outbound-send-preview-card`) 확인, 거절 시 `ios-id:deny-open` → `ios-id:deny-reason-field` → `ios-id:deny-send` → 전체 정지 시 `ios-id:halt-recheck` 표시, `boot-hold` 시 `ios-id:host-boot-hold-resume-button` 표시 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 인박스 승인·거절·전체 정지 배너 상태를 Android UI 계층에서 확인(읽기 전용 권한에서는 승인 버튼 비활성/차단 확인) |
@@ -170,11 +186,20 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| GPUI | `gpui-id:settings-pane-root`, `gpui-id:settings-net-devices-revoke-all`, `gpui-id:mobile-pairing-modal`, `gpui-id:mobile-pairing-header`, `gpui-id:mobile-issue-qr`, `gpui-id:mobile-revoke-all-devices`, `gpui-id:mobile-pairing-close`, `gpui-id:pair-submit-btn` | `secondary-5`로 설정 진입 | `gpui-id:settings-pane-root`에서 모바일 기기 연결 모달(`gpui-id:mobile-pairing-modal`) 열기 → `gpui-id:mobile-issue-qr`로 일회용 QR 발급 → 기기 목록 확인 및 `gpui-id:mobile-revoke-all-devices` / `gpui-id:settings-net-devices-revoke-all`로 세션 회수 |
+| GPUI | `gpui-id:settings-pane-root`, `gpui-id:settings-net-devices-revoke-all`, `gpui-id:mobile-pairing-modal`, `gpui-id:mobile-pairing-header`, `gpui-id:mobile-issue-qr`, `gpui-id:mobile-revoke-all-devices`, `gpui-id:mobile-pairing-close`, `gpui-id:pair-submit-btn` | `secondary-,`로 설정 진입 | `gpui-id:settings-pane-root`에서 모바일 기기 연결 모달(`gpui-id:mobile-pairing-modal`) 열기 → `gpui-id:mobile-issue-qr`로 일회용 QR 발급 → 기기 목록 확인 및 `gpui-id:mobile-revoke-all-devices` / `gpui-id:settings-net-devices-revoke-all`로 세션 회수 |
 | Web | `testid:sidebar-settings-link`, `testid:settings-rail`, `testid:settings-nav-connections`, `testid:settings-nav-safety`, `testid:network-settings`, `testid:tailscale-mobile-section`, `testid:tailscale-state`, `testid:tailscale-toggle`, `testid:tailscale-vpn-probe`, `testid:tailscale-pair-scope`, `testid:tailscale-pair-button`, `testid:tailscale-pairing-card`, `testid:tailscale-devices`, `testid:tailscale-revoke-device` | `/settings` 로컬 소유자 세션 | `testid:tailscale-mobile-section`에서 상태(`testid:tailscale-state`)와 VPN 프로브(`testid:tailscale-vpn-probe`) 확인 → 권한 범위(`testid:tailscale-pair-scope`) 선택 후 `testid:tailscale-pair-button` 클릭 → `testid:tailscale-pairing-card` 표시, 연결 기기 목록(`testid:tailscale-devices`)에서 `testid:tailscale-revoke-device`로 해제 |
 | iOS | `ios-id:quiet-hours-row`, `ios-id:read-aloud-toggle`, `ios-id:settings-connectors-desktop-only-notice` | 페어링된 iOS 설정 화면 | 설정 화면에서 방해 금지(`ios-id:quiet-hours-row`), 음성 읽기(`ios-id:read-aloud-toggle`), 데스크톱 전용 안내(`ios-id:settings-connectors-desktop-only-notice`) 확인 및 인증된 `api:/api/snapshot` 조회 성공 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 설정 화면 | 호스트 연결 상태와 인증된 `api:/api/snapshot` 프로젝트 조회 일치 확인(재연결 필요 배너가 뜨면 실패) |
 | Server API | `api:/api/network/tailscale`, `api:/api/network/tailscale/enable`, `api:/api/network/tailscale/disable`, `api:/api/network/tailscale/pair`, `api:/api/network/tailscale/probe`, `api:/api/auth/pair/exchange` | 로컬 소유자 세션(발급), 일회용 코드(교환) | 페어링 발급·교환 후 새 세션 토큰으로 `api:/api/snapshot` 200 확인, 회수 후 `401` 확인 |
+
+### 6.0 Mac 알림·음성·후속 제안·웹 언어 (#2561)
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI (알림) | `gpui-id:settings-notif-toasts`, `gpui-id:settings-notif-browser`, `gpui-id:settings-notif-sound` | 설정의 미디어 탭 | 새 승인이나 질문이 오면 켠 알림만 한 번씩 나온다. 앱을 켤 때 이미 있던 항목은 알리지 않는다. 시스템 알림은 창이 비활성일 때만 나오고, 켤 때 macOS 권한을 묻는다. 권한이 없으면 이유가 보인다. |
+| GPUI (음성) | `gpui-id:settings-voice-lang-cycle`, `gpui-id:settings-voice-ra-enabled`, `gpui-id:settings-voice-ra-summary`, `gpui-id:settings-voice-ra-full`, `gpui-id:settings-voice-ra-unfocused` | 설정의 미디어 탭 | 받아쓰기는 고른 언어로 시작한다. 읽어주기를 켜면 끝난 대화의 마지막 답변을 한 번 읽는다. 끄면 읽던 음성이 바로 멈춘다. 받아쓰기 엔진과 로컬 모델에는 `웹 전용` 표시가 있다. |
+| GPUI (후속 제안) | `gpui-id:thread-followup-0`, `gpui-id:settings-followups-enabled`, `gpui-id:settings-followups-send` | 마지막 답변에 후속 제안이 저장된 대화 | 입력창 위의 제안을 누르면 초안 뒤에 채워진다. 즉시 전송을 켰으면 한 번 전송된다. 연결이 끊기면 보내지 않고 이유가 보인다. |
+| GPUI (웹 화면 언어) | `gpui-id:settings-lang-ko`, `gpui-id:settings-lang-en` | 설정의 일반 탭 | 설명이 웹 화면에만 적용된다고 알린다. 값을 바꿔도 Mac 앱은 한국어로 남는다. |
 
 ### 6.1 설정 단일 레일 탐색·전역 자동 압축·예약 일정 복구
 

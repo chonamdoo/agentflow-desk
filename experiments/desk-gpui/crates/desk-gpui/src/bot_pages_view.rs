@@ -729,9 +729,24 @@ impl BotsPane {
 
                 let mut mat_card =
                     crate::parity_panels::render_project_materials_panel(&self.materials_panel, p);
-                let can_send_mat = crate::parity_panels::ProjectMaterialsPanelState::can_send(
-                    self.parity_capabilities.as_ref(),
-                );
+                let link_bot = self.selected_bot_id().unwrap_or_default().to_string();
+                let can_link = self.can_link_material();
+                let checking_link = self.is_checking_material(&link_bot);
+                let link_notice = if checking_link {
+                    Some((crate::material_link::CHECKING_NOTICE.to_string(), p.fg3))
+                } else {
+                    self.material_link_error(&link_bot)
+                        .map(|text| (text.to_string(), p.tone_hex(StatusTone::Needs)))
+                };
+                if let Some((text, color)) = link_notice {
+                    mat_card = mat_card.child(
+                        div()
+                            .w_full()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(color))
+                            .child(text),
+                    );
+                }
                 mat_card = mat_card.child(
                     page_button("mat-refresh", "프로젝트 자료 새로고침", p).on_click(cx.listener(
                         |this, _, _, cx| {
@@ -760,22 +775,25 @@ impl BotsPane {
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(cb) = this.on_load_project_material_detail.as_ref()
                                     {
-                                        cb(pid.clone(), mid.clone(), false);
+                                        cb(pid.clone(), mid.clone());
                                     }
                                     cx.notify();
                                 }),
                             ),
                         );
-                        if can_send_mat {
+                        if can_link && !checking_link {
                             m_row = m_row.child(
-                                page_button(("mat-send-check", m_ix), "전송 재검증", p).on_click(
+                                page_button(("mat-attach", m_ix), "대화에 첨부", p).on_click(
                                     cx.listener(move |this, _, _, cx| {
-                                        if let Some(cb) =
-                                            this.on_load_project_material_detail.as_ref()
+                                        if let Some(bot) = this.selected_bot_id().map(str::to_owned)
                                         {
-                                            cb(pid_send.clone(), mid_send.clone(), true);
+                                            this.check_material_link(
+                                                &bot,
+                                                pid_send.clone(),
+                                                mid_send.clone(),
+                                                cx,
+                                            );
                                         }
-                                        cx.notify();
                                     }),
                                 ),
                             );

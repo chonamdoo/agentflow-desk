@@ -5,6 +5,7 @@ pub(crate) mod add_bot_modal;
 pub(crate) mod add_project_modal;
 pub(crate) mod agent_config_pane;
 pub mod app_updates;
+pub(crate) mod attention;
 pub(crate) mod automations_pane;
 mod backend;
 pub(crate) mod banners;
@@ -38,6 +39,8 @@ pub(crate) mod icons;
 pub(crate) mod ime;
 pub(crate) mod inbox_pane;
 pub(crate) mod limit_switch_modal;
+pub(crate) mod mac_helper;
+pub(crate) mod material_link;
 pub(crate) mod mcp_install_modal;
 pub(crate) mod mcp_marketplace_pane;
 pub(crate) mod media_preview;
@@ -58,10 +61,12 @@ pub(crate) mod project_home_starters;
 #[allow(dead_code)]
 pub(crate) mod provider_accounts_view;
 pub(crate) mod provider_cli_update_view;
+pub(crate) mod read_aloud;
 #[cfg(test)]
 mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
 pub(crate) mod reports_pane;
+pub(crate) mod result_checklist;
 mod review_outcomes;
 pub(crate) mod room_outbox;
 pub(crate) mod routine_modal;
@@ -1510,6 +1515,11 @@ pub(crate) enum PendingDeleteConfirm {
         session_id: String,
         task_title: String,
     },
+    FreshPm {
+        project_id: String,
+        session_id: String,
+        task_title: String,
+    },
     Bot {
         bot_id: String,
         bot_name: String,
@@ -1553,6 +1563,10 @@ enum DeleteConfirmBackendAction {
         project_id: String,
         session_id: String,
     },
+    StartFreshPm {
+        project_id: String,
+        session_id: String,
+    },
     DeleteBot {
         bot_id: String,
     },
@@ -1573,6 +1587,14 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
             session_id,
             ..
         } => DeleteConfirmBackendAction::ArchiveSession {
+            project_id,
+            session_id,
+        },
+        PendingDeleteConfirm::FreshPm {
+            project_id,
+            session_id,
+            ..
+        } => DeleteConfirmBackendAction::StartFreshPm {
             project_id,
             session_id,
         },
@@ -1640,6 +1662,26 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
                 confirm_label: "삭제",
             }
         }
+        PendingDeleteConfirm::FreshPm { task_title, .. } => {
+            let target = if task_title.trim().is_empty() {
+                "PM"
+            } else {
+                task_title.as_str()
+            };
+            let suffix =
+                " 대화를 보관하고 빈 PM 대화를 새로 엽니다. 보관한 대화는 읽을 수만 있습니다.";
+            let start = PREFIX.len();
+            let end = start + target.len();
+            DeleteConfirmDialogCopy {
+                title: "PM 대화를 새로 시작할까요?",
+                body: format!("{PREFIX}{target}{suffix}"),
+                secondary_body: Some(
+                    "프로젝트 메모, 예약, 인박스 항목은 그대로 이어집니다.".to_string(),
+                ),
+                highlight_range: start..end,
+                confirm_label: "보관하고 새로 시작",
+            }
+        }
         PendingDeleteConfirm::Bot { bot_name, .. } => {
             let target = if bot_name.trim().is_empty() {
                 "봇"
@@ -1667,9 +1709,10 @@ fn prune_pending_delete_confirm(
 ) -> bool {
     let keep = match pending.as_ref() {
         None => return false,
-        Some(PendingDeleteConfirm::Project { project_id, .. }) => {
-            projects.iter().any(|p| p.id == *project_id)
-        }
+        Some(
+            PendingDeleteConfirm::Project { project_id, .. }
+            | PendingDeleteConfirm::FreshPm { project_id, .. },
+        ) => projects.iter().any(|p| p.id == *project_id),
         Some(PendingDeleteConfirm::Task {
             project_id,
             session_id,
@@ -2556,12 +2599,16 @@ pub struct DeskApp {
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
+    attention: attention::Attention,
+    read_aloud: read_aloud::ReadAloud,
+    pub(crate) cues: Arc<dyn mac_helper::Cues>,
     resumable_sessions: Vec<ResumableSessionEntry>,
     project_delete_blocker: Option<ProjectDeleteBlockerBannerState>,
     pending_bot_focus: bool,
     pending_thread_focus: bool,
     new_task_draft_mode: bool,
     starting_fresh_home: bool,
+    starting_fresh_pm: Option<String>,
     session_slot: Arc<Mutex<Option<String>>>,
     draft_project_slot: Arc<Mutex<Option<String>>>,
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
@@ -4259,7 +4306,7 @@ impl DeskApp {
                             .resolve_bot_browser_wall(bot_id, action, run_id);
                     }),
                     on_open_mcp_settings: Arc::new(move || {
-                        let _ = backend_for_bot_mcp.try_send(BackendMsg::NavigateSettings);
+                        let _ = backend_for_bot_mcp.try_send(BackendMsg::NavigateConnections);
                     }),
                     on_open_routine_modal: Arc::new(move |bot_id, routine| {
                         let _ = bot_routine_modal_tx
@@ -4560,14 +4607,22 @@ impl DeskApp {
                 mat_backend.load_project_materials(project_id, None, None, serial);
             }));
             let mat_detail_backend = backend.clone();
+            let backend_for_checklist_load = backend.clone();
+            pane.on_load_result_checklist = Some(Arc::new(move |bot_id, block_id, serial| {
+                backend_for_checklist_load.load_bot_result_checklist(bot_id, block_id, serial);
+            }));
+            let backend_for_checklist_save = backend.clone();
+            pane.on_save_result_checklist = Some(Arc::new(move |save| {
+                backend_for_checklist_save.save_bot_result_checklist(save);
+            }));
             pane.on_load_project_material_detail =
-                Some(Arc::new(move |project_id, material_id, for_send| {
-                    mat_detail_backend.load_project_material_detail(
-                        project_id,
-                        material_id,
-                        for_send,
-                    );
+                Some(Arc::new(move |project_id, material_id| {
+                    mat_detail_backend.load_project_material_detail(project_id, material_id);
                 }));
+            let mat_check_backend = backend.clone();
+            pane.on_check_material_for_send = Some(Arc::new(move |check| {
+                mat_check_backend.check_material_for_send(check);
+            }));
             let harness_backend = backend.clone();
             pane.on_load_harness_progress = Some(Arc::new(move |project_id, serial| {
                 harness_backend.load_harness_progress(project_id, None, serial);
@@ -5572,12 +5627,16 @@ impl DeskApp {
             status_bar_last_today_usage_fetch: None,
             hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
+            attention: Default::default(),
+            read_aloud: Default::default(),
+            cues: Arc::new(mac_helper::MacCues::default()),
             resumable_sessions: Vec::new(),
             project_delete_blocker: None,
             pending_bot_focus: false,
             pending_thread_focus: false,
             new_task_draft_mode: false,
             starting_fresh_home: false,
+            starting_fresh_pm: None,
             session_slot: session_slot.clone(),
             draft_project_slot,
             draft_model_slot,
@@ -5856,6 +5915,8 @@ impl DeskApp {
                             changed = true;
                         }
                     }
+                    changed |= app.attention.tick(now_ms);
+                    app.play_next_reading(cx);
                     if let Some(blocker) = app.project_delete_blocker.as_mut() {
                         blocker.timer.advance(now_ms);
                         if blocker.timer.is_expired(now_ms) {
@@ -6154,12 +6215,139 @@ impl DeskApp {
         else {
             return;
         };
+        let task_title = first_task.title.clone();
+        if self.is_pm_session(session_id) {
+            self.open_pm_fresh_confirm(project_id, session_id, task_title, cx);
+            return;
+        }
         self.pending_delete_confirm = Some(PendingDeleteConfirm::Task {
             project_id: project_id.to_string(),
             session_id: session_id.to_string(),
-            task_title: first_task.title.clone(),
+            task_title,
         });
         self.pending_delete_confirm_focus = true;
+        cx.notify();
+    }
+
+    fn is_pm_session(&self, session_id: &str) -> bool {
+        self.sessions_meta
+            .get(session_id)
+            .is_some_and(|meta| meta.role == "pm")
+    }
+
+    fn active_pm_session(&self) -> Option<(String, String)> {
+        if self.center_mode != CenterMode::Project || self.project_tab != ProjectTab::Chat {
+            return None;
+        }
+        let session_id = self.active_session_id.as_deref()?;
+        let meta = self.sessions_meta.get(session_id)?;
+        let project_id = meta.project_id.clone().filter(|_| meta.role == "pm")?;
+        Some((project_id, session_id.to_string()))
+    }
+
+    fn pm_fresh_blocked_reason(&self, session_id: &str, cx: &App) -> Option<&'static str> {
+        if self.starting_fresh_pm.is_some() {
+            return Some("이미 PM 대화를 새로 시작하는 중입니다.");
+        }
+        if !self.surface_state.connection.connected {
+            return Some("연결이 끊겨 PM 대화를 새로 시작할 수 없습니다.");
+        }
+        if !self.surface_state.can_start_work() {
+            return Some(
+                "재개 대기 또는 격리 모드에서는 PM 대화를 새로 시작할 수 없습니다. 먼저 재개해 주세요.",
+            );
+        }
+        let status = self
+            .sessions_meta
+            .get(session_id)
+            .map(|meta| meta.status.as_str())
+            .unwrap_or_default();
+        let has_open_request = self.inbox_pane.read(cx).open_items.iter().any(|item| {
+            item.session_id.as_deref() == Some(session_id)
+                && matches!(item.kind.as_str(), "question" | "approval")
+        });
+        if status == "waiting" || has_open_request {
+            return Some("대기 중인 질문이나 승인 요청에 먼저 응답하세요.");
+        }
+        matches!(status, "running" | "created" | "queued" | "starting")
+            .then_some("현재 대화가 진행 중입니다. 완료되거나 중지된 후 다시 시도하세요.")
+    }
+
+    fn open_pm_fresh_confirm(
+        &mut self,
+        project_id: &str,
+        session_id: &str,
+        task_title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.pm_fresh_blocked_reason(session_id, cx) {
+            self.action_notice = Some((reason.to_string(), true));
+            cx.notify();
+            return;
+        }
+        self.pending_delete_confirm = Some(PendingDeleteConfirm::FreshPm {
+            project_id: project_id.to_string(),
+            session_id: session_id.to_string(),
+            task_title,
+        });
+        self.pending_delete_confirm_focus = true;
+        cx.notify();
+    }
+
+    fn start_fresh_project_pm(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.pm_fresh_blocked_reason(&session_id, cx) {
+            self.action_notice = Some((reason.to_string(), true));
+            return;
+        }
+        self.starting_fresh_pm = Some(session_id.clone());
+        self.backend.start_fresh_project_pm(project_id, session_id);
+    }
+
+    fn finish_fresh_project_pm(
+        &mut self,
+        project_id: &str,
+        session_id: &str,
+        result: Result<Option<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.starting_fresh_pm.as_deref() != Some(session_id) {
+            return;
+        }
+        self.starting_fresh_pm = None;
+        match result {
+            Ok(fresh_id) => {
+                for project in self.projects.iter_mut().filter(|p| p.id == project_id) {
+                    project
+                        .tasks
+                        .retain(|task| task.session_id.as_deref() != Some(session_id));
+                    if project.primary_session_id.as_deref() == Some(session_id) {
+                        project.primary_session_id = fresh_id.clone();
+                    }
+                }
+                self.action_notice = Some((
+                    "PM 대화를 새로 시작했습니다. 이전 대화는 보관되어 읽을 수만 있습니다."
+                        .to_string(),
+                    false,
+                ));
+                if self.active_session_id.as_deref() == Some(session_id) {
+                    match fresh_id {
+                        Some(fresh_id) => self.select_session(fresh_id, cx),
+                        None => {
+                            let session_slot = self.session_slot.clone();
+                            self.clear_active_session_surfaces(&session_slot, cx);
+                        }
+                    }
+                }
+                self.sync_sidebar_projects(cx);
+                self.sync_sidebar_selection(cx);
+            }
+            Err(message) => self.action_notice = Some((message, true)),
+        }
         cx.notify();
     }
 
@@ -6275,6 +6463,10 @@ impl DeskApp {
                 );
                 self.backend.archive_session(project_id, session_id);
             }
+            DeleteConfirmBackendAction::StartFreshPm {
+                project_id,
+                session_id,
+            } => self.start_fresh_project_pm(project_id, session_id, cx),
             DeleteConfirmBackendAction::DeleteBot { bot_id } => {
                 self.backend.delete_bot(bot_id);
             }
@@ -8678,6 +8870,12 @@ impl DeskApp {
                             Some(seq),
                         );
                     }),
+                    on_request_notify_access: Arc::new({
+                        let tx = b_cr_accounts.clone();
+                        move || {
+                            let _ = tx.try_send(BackendMsg::RequestNotifyAccess);
+                        }
+                    }),
                     on_open_provider_accounts: Arc::new({
                         let tx = b_cr_accounts.clone();
                         move || {
@@ -8703,6 +8901,7 @@ impl DeskApp {
             pane
         });
         cx.observe(&pane, |this, _, cx| {
+            this.sync_local_preferences(cx);
             if this.center_mode == CenterMode::Settings
                 && this.settings_page == SettingsPage::Native(SettingsTab::Models)
             {
@@ -8879,6 +9078,11 @@ impl DeskApp {
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
             self.capabilities = None;
+            self.starting_fresh_pm = None;
+            self.attention.reset();
+            if self.read_aloud.reset() {
+                self.cues.stop_speaking();
+            }
             *self.pack_caps_slot.lock().expect("pack caps") = None;
             self.automations_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
@@ -9922,6 +10126,11 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::ProjectPmStartedFresh {
+                project_id,
+                session_id,
+                result,
+            } => self.finish_fresh_project_pm(&project_id, &session_id, result, cx),
             BackendMsg::SlashCommandsLoaded {
                 scope_key,
                 commands,
@@ -11062,6 +11271,7 @@ impl DeskApp {
                                 pane.set_item_thread_ids(payload.item_thread_ids);
                                 pane.set_items(session_id.clone(), payload.items);
                                 pane.sync_last_user_prompt(payload.last_user_prompt);
+                                pane.followups = payload.followups;
                                 pane.apply_ordered_work_items(
                                     session_id.clone(),
                                     Some(payload.seq),
@@ -12998,6 +13208,22 @@ impl DeskApp {
                         result.map_err(desk_protocol::DeskError::Protocol),
                     );
                     cx.notify();
+                });
+            }
+            BackendMsg::MaterialLinkChecked { serial, result } => {
+                self.pending_bot_focus |= result.is_ok() && self.center_mode == CenterMode::Bots;
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.settle_material_check(serial, result, cx);
+                });
+            }
+            BackendMsg::BotResultChecklistSettled {
+                bot_id,
+                block_id,
+                serial,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.settle_result_checklist(&bot_id, &block_id, serial, result, cx);
                 });
             }
             BackendMsg::HarnessProgressLoaded { serial, result } => {
@@ -15318,6 +15544,22 @@ impl DeskApp {
                 self.failover_toast = None;
                 self.navigate_to_settings(Some(SettingsTab::Models), cx);
             }
+            BackendMsg::RequestNotifyAccess => {
+                let answer = self.cues.request_notify_access();
+                let pane = self.settings_pane.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let access = answer
+                        .recv()
+                        .await
+                        .unwrap_or(mac_helper::NotifyAccess::Unavailable);
+                    let _ = pane.update(cx, |pane, cx| {
+                        pane.notify_access = Some(access);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            BackendMsg::FinishedTurnLoaded(turn) => self.read_finished_turn(turn, cx),
             BackendMsg::DismissFailoverToast => {
                 self.failover_toast = None;
                 cx.notify();
@@ -16212,6 +16454,9 @@ impl DeskApp {
             self.sync_pre_send_readiness_slot(cx);
         }
 
+        if let Some(snap) = &state.snapshot {
+            self.sync_local_cues(snap, &state.inbox, cx);
+        }
         self.swarm_inbox_snapshot = state.inbox.clone();
         self.prune_swarm_question_drafts();
         let inbox_views: Vec<InboxItemView> = state
@@ -17431,6 +17676,139 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn sync_local_cues(
+        &mut self,
+        snap: &desk_protocol::Snapshot,
+        inbox: &[desk_protocol::InboxItem],
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_local_preferences(cx);
+        let settings = &self.settings_pane.read(cx).settings;
+        let cues = self.attention.sync(
+            inbox,
+            &settings.notifications,
+            self.usage_window_active,
+            now_epoch_ms(),
+        );
+        if cues.chime {
+            self.cues.chime();
+        }
+        for notice in cues.notices {
+            self.cues.notify(notice);
+        }
+        let statuses: Vec<(&str, String)> = snap
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), format!("{:?}", s.status).to_lowercase()))
+            .collect();
+        let finished = self
+            .read_aloud
+            .finished_sessions(statuses.iter().map(|(id, status)| (*id, status.as_str())));
+        if self.may_read_aloud(cx) {
+            for session_id in finished {
+                self.backend.load_finished_turn(session_id);
+            }
+        }
+    }
+
+    fn sync_local_preferences(&mut self, cx: &mut Context<Self>) {
+        let settings = &self.settings_pane.read(cx).settings;
+        let language = settings.voice.dictation.language.clone();
+        let followups = settings.followups.clone();
+        if !settings.notifications.toasts {
+            self.attention.hide_toasts();
+        }
+        if !settings.voice.read_aloud.enabled && self.read_aloud.stop() {
+            self.cues.stop_speaking();
+        }
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.dictation_language = language;
+            if pane.followups_settings != followups {
+                pane.followups_settings = followups;
+                cx.notify();
+            }
+        });
+    }
+
+    fn may_read_aloud(&self, cx: &App) -> bool {
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        read_aloud::may_speak(
+            &self.settings_pane.read(cx).settings.voice.read_aloud,
+            self.usage_window_active,
+            now.hour() * 60 + now.minute(),
+        )
+    }
+
+    fn read_finished_turn(&mut self, turn: read_aloud::SpokenTurn, cx: &mut Context<Self>) {
+        let settings = &self.settings_pane.read(cx).settings.voice.read_aloud;
+        let mut words = read_aloud::spoken_text(settings, &turn.text);
+        if settings.announce_speaker && !words.is_empty() {
+            let project = turn
+                .project_id
+                .as_deref()
+                .and_then(|id| self.projects.iter().find(|p| p.id == id))
+                .map(|p| p.name.as_str());
+            let speaker = read_aloud::speaker_name(&turn.role, turn.title.as_deref(), project);
+            words = format!("{speaker}: {words}");
+        }
+        self.read_aloud.enqueue(&turn.turn_id, words);
+        self.play_next_reading(cx);
+    }
+
+    fn play_next_reading(&mut self, cx: &mut Context<Self>) {
+        let allowed = self.may_read_aloud(cx);
+        let Some((serial, words)) = self.read_aloud.next(allowed) else {
+            return;
+        };
+        let voice = self
+            .settings_pane
+            .read(cx)
+            .settings
+            .voice
+            .read_aloud
+            .voice
+            .clone();
+        let done = self.cues.speak(&words, voice.as_deref());
+        cx.spawn(async move |this, cx| {
+            let _ = done.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                if this.read_aloud.finish(serial) {
+                    this.play_next_reading(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_attention(
+        &mut self,
+        id: &str,
+        action: attention::AttentionAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            attention::AttentionAction::Hover(hovered) => {
+                self.attention.set_hovered(id, hovered, now_epoch_ms());
+            }
+            attention::AttentionAction::Dismiss => {
+                self.attention.dismiss(id);
+            }
+            attention::AttentionAction::Open => {
+                let target = self.attention.dismiss(id).map(|toast| toast.target);
+                let message = match target {
+                    Some(attention::AttentionTarget::Session(sid)) => {
+                        BackendMsg::SelectSession(sid)
+                    }
+                    Some(attention::AttentionTarget::Inbox) => BackendMsg::NavigateConfirm,
+                    None => return,
+                };
+                let _ = self.backend.ui_tx.try_send(message);
+            }
+        }
+        cx.notify();
+    }
+
     fn active_project(&self) -> Option<&ProjectOverview> {
         self.active_project_id
             .as_deref()
@@ -18165,6 +18543,46 @@ impl DeskApp {
                         )
                     });
                 right = right.child(diff_toggle);
+            }
+
+            if let Some((project_id, session_id)) = self.active_pm_session() {
+                let label = home_start_fresh_button_label(self.starting_fresh_pm.is_some());
+                right = right.child(
+                    div()
+                        .id("project-pm-start-fresh-btn")
+                        .flex()
+                        .items_center()
+                        .gap(px(space::legacy::PX5))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s1))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_1())
+                        .text_color(rgb(palette.fg))
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_pm_fresh_confirm(
+                                &project_id,
+                                &session_id,
+                                "현재 PM".to_string(),
+                                cx,
+                            );
+                        }))
+                        .child(icon_svg(
+                            IconName::Refresh,
+                            11.5,
+                            Hsla::from(rgb(palette.fg2)),
+                        ))
+                        .when(compact, |button| header_icon_button(button, label, palette))
+                        .when(!compact, |button| button.child(label)),
+                );
             }
 
             if in_home {
@@ -24407,35 +24825,47 @@ impl Render for DeskApp {
                 },
             ));
         }
-        if let Some(toast) = &self.failover_toast
-            && !toast.is_expired(now_epoch_ms())
-        {
-            let open_tx = self.backend.ui_tx.clone();
-            let dismiss_tx = self.backend.ui_tx.clone();
-            let app_hover = cx.entity().clone();
+        let failover = self
+            .failover_toast
+            .as_ref()
+            .filter(|toast| !toast.is_expired(now_epoch_ms()));
+        if failover.is_some() || !self.attention.toasts.is_empty() {
+            let app_attention = cx.entity().clone();
+            let mut stack = attention::render_attention_toasts(
+                &self.attention.toasts,
+                palette,
+                move |id, action, cx| {
+                    app_attention.update(cx, |this, cx| this.handle_attention(id, action, cx));
+                },
+            );
+            if let Some(toast) = failover {
+                let open_tx = self.backend.ui_tx.clone();
+                let dismiss_tx = self.backend.ui_tx.clone();
+                let app_hover = cx.entity().clone();
+                stack = stack.child(render_failover_toast(
+                    toast,
+                    palette,
+                    move || {
+                        let _ = open_tx.try_send(BackendMsg::OpenSettingsFromToast);
+                    },
+                    move || {
+                        let _ = dismiss_tx.try_send(BackendMsg::DismissFailoverToast);
+                    },
+                    move |hovered, cx| {
+                        app_hover.update(cx, |this, cx| {
+                            if let Some(toast) = this.failover_toast.as_mut() {
+                                toast.set_hovered(hovered, now_epoch_ms());
+                                cx.notify();
+                            }
+                        });
+                    },
+                ));
+            }
             root = root.child(
-                div()
+                stack
                     .absolute()
                     .bottom(px(footer_height + space::S3U))
-                    .right(px(space::S4U))
-                    .child(render_failover_toast(
-                        toast,
-                        palette,
-                        move || {
-                            let _ = open_tx.try_send(BackendMsg::OpenSettingsFromToast);
-                        },
-                        move || {
-                            let _ = dismiss_tx.try_send(BackendMsg::DismissFailoverToast);
-                        },
-                        move |hovered, cx| {
-                            app_hover.update(cx, |this, cx| {
-                                if let Some(toast) = this.failover_toast.as_mut() {
-                                    toast.set_hovered(hovered, now_epoch_ms());
-                                    cx.notify();
-                                }
-                            });
-                        },
-                    )),
+                    .right(px(space::S4U)),
             );
         }
 
@@ -26635,6 +27065,71 @@ mod tests {
             None
         );
         assert_eq!(next_session_for_project(&projects, "p-missing", None), None);
+    }
+
+    #[test]
+    fn shortcut_documents_match_the_key_bindings() {
+        let map = include_str!("../../../../../docs/qa/desk-feature-map.md");
+        let readme = include_str!("../../../README.md");
+        let global = map
+            .lines()
+            .find(|line| line.contains("GPUI 전역 단축키"))
+            .expect("global shortcut line");
+        let bindings = build_app_keybindings();
+        for (keys, action, korean, english) in [
+            (
+                "secondary-1",
+                "FocusTasks",
+                "작업 목록",
+                "`Cmd+1`: Focus **Tasks**",
+            ),
+            (
+                "secondary-2",
+                "FocusThread",
+                "대화",
+                "`Cmd+2`: Focus **Thread**",
+            ),
+            ("secondary-3", "FocusHome", "홈", "`Cmd+3`: Open **Home**"),
+            (
+                "secondary-4",
+                "FocusDiff",
+                "변경 사항",
+                "`Cmd+4`: Focus **Diff**",
+            ),
+            (
+                "secondary-5",
+                "FocusInbox",
+                "인박스",
+                "`Cmd+5`: Open **Inbox**",
+            ),
+            ("secondary-6", "FocusBots", "봇", "`Cmd+6`: Open **Bots**"),
+            (
+                "secondary-k",
+                "FocusSearch",
+                "전역 검색",
+                "`Cmd+K`: Open **global search**",
+            ),
+            (
+                "secondary-,",
+                "OpenSettings",
+                "설정",
+                "`Cmd+,`: Open **Settings**",
+            ),
+        ] {
+            let stroke = gpui::Keystroke::parse(keys).expect("keystroke").unparse();
+            assert!(
+                bindings.iter().any(|binding| {
+                    binding.keystrokes().len() == 1
+                        && binding.keystrokes()[0].unparse() == stroke
+                        && binding.action().name().ends_with(&format!("::{action}"))
+                }),
+                "{keys} does not run {action}"
+            );
+            assert!(global.contains(&format!("`{keys}`({korean})")), "{keys}");
+            assert!(readme.contains(english), "{english}");
+        }
+        assert!(map.contains("| `secondary-5` 또는 `gpui-id:header-confirm-bell-btn`"));
+        assert!(map.contains("| `secondary-,`로 설정 진입"));
     }
 
     #[test]

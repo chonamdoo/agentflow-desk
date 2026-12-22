@@ -911,6 +911,22 @@ pub enum BotExecutionMode {
 }
 
 impl BotExecutionMode {
+    pub const ALL: [Self; 2] = [Self::SinglePass, Self::RewriteAndExecute];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SinglePass => "일반 실행",
+            Self::RewriteAndExecute => "2단계 심화 자동 실행",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::SinglePass => "보낸 요청을 그대로 한 번 실행합니다.",
+            Self::RewriteAndExecute => "요청을 먼저 깊게 분석해 다시 쓴 뒤 자동으로 실행합니다.",
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SinglePass => "single_pass",

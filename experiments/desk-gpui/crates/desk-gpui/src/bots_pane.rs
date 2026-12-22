@@ -1440,13 +1440,37 @@ struct SubmittedDraft {
     bot: crate::project_home_starters::ScopedDraftOwnerKey,
     text: String,
     attachments: Vec<ComposerAttachment>,
+    material: Option<desk_protocol::parity::ProjectMaterialItemView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BotPromptTicket {
+    pub material_ref: Option<desk_protocol::parity::MaterialRef>,
     pub request: u64,
     pub generation: u64,
     pub scope: Arc<str>,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LateBlock {
+    Answered,
+    Offline,
+    HostHeld,
+    ReadOnly,
+    Estop,
+    Busy,
+    Paused,
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) struct LateActions<'a> {
+    pub(crate) bot: &'a str,
+    pub(crate) choice: &'a str,
+    pub(crate) checklist: &'a str,
+    pub(crate) item: &'a str,
+    pub(crate) project: &'a str,
+    pub(crate) material: &'a str,
 }
 
 #[derive(Clone)]
@@ -1480,7 +1504,6 @@ pub struct BotsPaneCallbacks {
     pub on_approve_send_preview: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
     pub on_decide_bot_approval: Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>,
     pub on_deny_bot_approval: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
-    #[allow(dead_code)]
     pub on_update_execution_mode: Arc<dyn Fn(String, BotExecutionMode) + Send + Sync>,
     pub on_edit_bot_instructions: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -2605,6 +2628,17 @@ enum BotInlineA2UiAction {
         toggle_id: String,
         enabled: bool,
     },
+    SelectStoredChoice {
+        bot_id: String,
+        block_id: String,
+        choice_id: String,
+    },
+    ToggleStored {
+        bot_id: String,
+        block_id: String,
+        item_id: String,
+        checked: bool,
+    },
     CommitRoomActionCard(RoomActionProposalClick),
     TriangulateBotGenUi {
         bot_id: String,
@@ -2890,6 +2924,10 @@ pub struct BotsPane {
     room_deliveries: HashMap<String, RoomDelivery>,
     pub on_halt_room_bot: Option<RoomHaltBotHandler>,
     pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
+    pub(crate) on_load_result_checklist: Option<Arc<dyn Fn(String, String, u64) + Send + Sync>>,
+    pub(crate) on_save_result_checklist:
+        Option<Arc<dyn Fn(crate::result_checklist::ChecklistSave) + Send + Sync>>,
+    result_checklists: crate::result_checklist::ResultChecklists,
     pub on_triangulate_genui: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_triangulate_room_card: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
@@ -2910,8 +2948,10 @@ pub struct BotsPane {
     pub(crate) on_memory_action:
         Option<Arc<dyn Fn(String, String, Option<String>, i64, Option<String>, u64) + Send + Sync>>,
     pub(crate) on_load_project_materials: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
-    pub(crate) on_load_project_material_detail:
-        Option<Arc<dyn Fn(String, String, bool) + Send + Sync>>,
+    pub(crate) on_load_project_material_detail: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    pub(crate) on_check_material_for_send:
+        Option<Arc<dyn Fn(crate::material_link::MaterialCheck) + Send + Sync>>,
+    pub(crate) material_links: crate::material_link::MaterialLinks,
     pub(crate) on_load_harness_progress: Option<Arc<dyn Fn(Option<String>, u64) + Send + Sync>>,
     pub(crate) on_load_harness_progress_detail: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
     pub(crate) parity_capabilities: Option<desk_protocol::Capabilities>,
@@ -3120,6 +3160,9 @@ impl BotsPane {
             room_deliveries: HashMap::new(),
             on_halt_room_bot: None,
             on_commit_room_card: None,
+            on_load_result_checklist: None,
+            on_save_result_checklist: None,
+            result_checklists: Default::default(),
             on_triangulate_genui: None,
             on_triangulate_room_card: None,
             on_load_bot_messages_page: None,
@@ -3138,6 +3181,8 @@ impl BotsPane {
             on_memory_action: None,
             on_load_project_materials: None,
             on_load_project_material_detail: None,
+            on_check_material_for_send: None,
+            material_links: Default::default(),
             on_load_harness_progress: None,
             on_load_harness_progress_detail: None,
             parity_capabilities: None,
@@ -3462,6 +3507,7 @@ impl BotsPane {
         self.updating_execution_modes.remove(bot_id);
         self.upgrading_template_bot_ids.remove(bot_id);
         self.genui_blocks_by_bot.remove(bot_id);
+        self.result_checklists.remove_bot(bot_id);
         self.browser_state_by_bot.remove(bot_id);
         self.routines_by_bot.remove(bot_id);
         self.workflows_by_bot.remove(bot_id);
@@ -3492,6 +3538,7 @@ impl BotsPane {
 
     fn drop_removed_bot_prompts(&mut self, bot_id: &str) {
         let removed = self.bot_retry_key(bot_id);
+        self.material_links.remove(&removed);
         forget_bot_failure_tickets(
             &mut self.bot_failure_tickets,
             self.composer_drafts.current_scope(),
@@ -4220,6 +4267,9 @@ impl BotsPane {
                     .or_insert_with(|| (Instant::now(), BotChatSettings::default()));
                 *timestamp = Instant::now();
                 settings.execution_mode = update.execution_mode.or(settings.execution_mode.take());
+                if let Some(bot) = self.bots.iter_mut().find(|b| b.bot_id == bot_id) {
+                    bot.execution_mode.clone_from(&settings.execution_mode);
+                }
                 if let Some(instructions) = update.instructions_md {
                     let normalized = (!instructions.trim().is_empty()).then_some(instructions);
                     settings.instructions_md = normalized.clone();
@@ -5594,6 +5644,10 @@ impl BotsPane {
             self.materials_panel.clear();
             self.harness_panel.clear();
         }
+        let checklist_bots: Vec<String> = self.genui_blocks_by_bot.keys().cloned().collect();
+        for bot_id in checklist_bots {
+            self.load_result_checklists(&bot_id, true);
+        }
         cx.notify();
     }
 
@@ -6054,6 +6108,7 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         self.genui_blocks_by_bot.insert(bot_id.to_string(), blocks);
+        self.load_result_checklists(bot_id, false);
         cx.notify();
     }
 
@@ -6604,6 +6659,47 @@ impl BotsPane {
                     .insert(toggle_id, enabled);
                 cx.notify();
             }
+            BotInlineA2UiAction::SelectStoredChoice {
+                bot_id,
+                block_id,
+                choice_id,
+            } => {
+                if !self.can_answer_stored_card(&bot_id) || !self.is_open_card(&bot_id, &block_id) {
+                    return;
+                }
+                self.busy = true;
+                self.error_message = None;
+                (self.callbacks.on_submit_genui)(
+                    bot_id,
+                    block_id,
+                    serde_json::json!({ "choice": choice_id }),
+                );
+                cx.notify();
+            }
+            BotInlineA2UiAction::ToggleStored {
+                bot_id,
+                block_id,
+                item_id,
+                checked,
+            } => {
+                if !self.can_change_checklist() {
+                    return;
+                }
+                let Some(handler) = self.on_save_result_checklist.clone() else {
+                    return;
+                };
+                let conversation = self.active_conversation_id(&bot_id).map(str::to_string);
+                if let Some(save) = self.result_checklists.begin_save(
+                    &bot_id,
+                    &block_id,
+                    &item_id,
+                    checked,
+                    conversation.as_deref(),
+                ) {
+                    handler(save);
+                    cx.notify();
+                }
+            }
             BotInlineA2UiAction::CommitRoomActionCard(click) => {
                 if !self.connected
                     || self.host_mode != HostMode::Normal
@@ -6653,6 +6749,80 @@ impl BotsPane {
                 }
                 cx.notify();
             }
+        }
+    }
+
+    fn stored_card_scope_ready(&self) -> bool {
+        self.connected
+            && self.host_mode == HostMode::Normal
+            && !self.read_only_send
+            && !self.scope_is_unverified()
+    }
+
+    fn can_answer_stored_card(&self, bot_id: &str) -> bool {
+        self.stored_card_scope_ready()
+            && !self.estop_active
+            && !self.busy
+            && self
+                .bots
+                .iter()
+                .any(|bot| bot.bot_id == bot_id && !is_bot_paused(bot))
+    }
+
+    fn is_open_card(&self, bot_id: &str, block_id: &str) -> bool {
+        self.genui_blocks_by_bot
+            .get(bot_id)
+            .into_iter()
+            .flatten()
+            .any(|block| block.block_id == block_id && is_open_genui_block(block))
+    }
+
+    fn can_change_checklist(&self) -> bool {
+        self.stored_card_scope_ready()
+            && desk_protocol::parity::is_result_checklists_available(
+                self.parity_capabilities.as_ref(),
+            )
+    }
+
+    fn load_result_checklists(&mut self, bot_id: &str, only_missing: bool) {
+        if !self.can_change_checklist() {
+            return;
+        }
+        let Some(handler) = self.on_load_result_checklist.clone() else {
+            return;
+        };
+        let block_ids: Vec<String> = self
+            .genui_blocks_by_bot
+            .get(bot_id)
+            .map(|blocks| visible_genui_blocks(blocks))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|block| is_checklist_block(block))
+            .map(|block| block.block_id.clone())
+            .collect();
+        for block_id in block_ids {
+            if only_missing && !self.result_checklists.needs_load(bot_id, &block_id) {
+                continue;
+            }
+            if let Some(serial) = self.result_checklists.begin_load(bot_id, &block_id) {
+                handler(bot_id.to_string(), block_id, serial);
+            }
+        }
+    }
+
+    pub(crate) fn settle_result_checklist(
+        &mut self,
+        bot_id: &str,
+        block_id: &str,
+        serial: u64,
+        result: crate::result_checklist::ChecklistResult,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .result_checklists
+            .settle(bot_id, block_id, serial, result)
+        {
+            cx.notify();
         }
     }
 
@@ -6734,6 +6904,9 @@ impl BotsPane {
         self.page_viewer = None;
         self.read_only_send = false;
         self.inline_a2ui_submissions.release();
+        self.result_checklists.release();
+        self.material_links.release();
+        self.updating_execution_modes.clear();
         self.busy = false;
         self.committing_room_card_ids.clear();
         self.triangulating_genui_block_ids.clear();
@@ -6842,6 +7015,10 @@ impl BotsPane {
                 self.refuse_unverified_bot_prompt(bot_id, submission, cx);
                 return;
             };
+            let material_ref = submission
+                .material
+                .as_ref()
+                .map(crate::material_link::wire_ref);
             self.pending_bot_prompts.insert(request, submission);
             handler(
                 bot_id,
@@ -6849,6 +7026,7 @@ impl BotsPane {
                 deep_drill,
                 attachments,
                 BotPromptTicket {
+                    material_ref,
                     request,
                     scope,
                     generation: self.bot_prompt_generation,
@@ -7459,6 +7637,77 @@ impl BotsPane {
     }
 
     #[cfg(feature = "test-support")]
+    pub(crate) fn late_stored_actions(
+        &mut self,
+        blocked: LateBlock,
+        late: &LateActions<'_>,
+        cx: &mut Context<Self>,
+    ) {
+        let before = (
+            self.connected,
+            self.host_mode,
+            self.read_only_send,
+            self.estop_active,
+            self.busy,
+            self.bots.clone(),
+        );
+        match blocked {
+            LateBlock::Answered => {}
+            LateBlock::Offline => self.connected = false,
+            LateBlock::HostHeld => self.host_mode = HostMode::BootHold,
+            LateBlock::ReadOnly => self.read_only_send = true,
+            LateBlock::Estop => self.estop_active = true,
+            LateBlock::Busy => self.busy = true,
+            LateBlock::Paused => {
+                for bot in self.bots.iter_mut().filter(|b| b.bot_id == late.bot) {
+                    bot.state = "paused".to_owned();
+                }
+            }
+        }
+        self.handle_inline_a2ui_action(
+            BotInlineA2UiAction::SelectStoredChoice {
+                bot_id: late.bot.to_owned(),
+                block_id: late.choice.to_owned(),
+                choice_id: "a".to_owned(),
+            },
+            cx,
+        );
+        let scope_blocked = matches!(
+            blocked,
+            LateBlock::Offline | LateBlock::HostHeld | LateBlock::ReadOnly
+        );
+        if scope_blocked {
+            self.handle_inline_a2ui_action(
+                BotInlineA2UiAction::ToggleStored {
+                    bot_id: late.bot.to_owned(),
+                    block_id: late.checklist.to_owned(),
+                    item_id: late.item.to_owned(),
+                    checked: true,
+                },
+                cx,
+            );
+            self.check_material_link(
+                late.bot,
+                late.project.to_owned(),
+                late.material.to_owned(),
+                cx,
+            );
+        }
+        if scope_blocked || blocked == LateBlock::Busy {
+            self.set_execution_mode(late.bot, BotExecutionMode::RewriteAndExecute, cx);
+        }
+        (
+            self.connected,
+            self.host_mode,
+            self.read_only_send,
+            self.estop_active,
+            self.busy,
+            self.bots,
+        ) = before;
+        cx.notify();
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn sends_started(&self) -> (u64, bool) {
         let sending = !self.pending_bot_prompts.is_empty()
             || self.room_deliveries.values().any(|room| room.sending);
@@ -7593,6 +7842,9 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         let owns_composer = self.composer_drafts.active_owner() == Some(&submitted.bot);
+        if let Some(material) = submitted.material.clone() {
+            self.material_links.restore(&submitted.bot, material);
+        }
         let now = self.now_ms();
         if let Some(bot_id) = &latest
             && let Some(turn) = self.working_turns_by_bot.get_mut(bot_id)
@@ -8384,6 +8636,14 @@ impl BotsPane {
         let Some(bot_id) = self.selection.selected_bot_id_owned() else {
             return;
         };
+        if self
+            .material_links
+            .is_checking(&self.bot_retry_key(&bot_id))
+        {
+            self.error_message = Some(crate::material_link::CHECK_PENDING_SEND_NOTICE.to_string());
+            cx.notify();
+            return;
+        }
         let raw = self.composer.take_for_send().unwrap_or_default();
         let attachments = std::mem::take(&mut self.pending_attachments);
         if raw.trim().is_empty() && attachments.is_empty() {
@@ -8404,11 +8664,13 @@ impl BotsPane {
                 &self.last_working_attachments_by_bot,
             );
         }
+        let material = self.material_links.take_for_send(&retry_key);
         let submission = SubmittedDraft {
             owner: self.composer_drafts.active_owner().cloned(),
             bot: retry_key,
             text: raw,
             attachments,
+            material,
         };
         self.composer_scroll_y = px(0.0);
         self.auto_fill.mark_manual_edit(Some(&bot_id));
@@ -8484,6 +8746,164 @@ impl BotsPane {
             (self.callbacks.on_toggle_state)(bot_id.to_string(), "paused".to_string());
         }
         cx.notify();
+    }
+
+    pub(crate) fn can_link_material(&self) -> bool {
+        self.stored_card_scope_ready()
+            && crate::parity_panels::ProjectMaterialsPanelState::can_send(
+                self.parity_capabilities.as_ref(),
+            )
+    }
+
+    pub(crate) fn is_checking_material(&self, bot_id: &str) -> bool {
+        self.material_links.is_checking(&self.bot_retry_key(bot_id))
+    }
+
+    pub(crate) fn material_link_error(&self, bot_id: &str) -> Option<&str> {
+        self.material_links.error(&self.bot_retry_key(bot_id))
+    }
+
+    pub(crate) fn check_material_link(
+        &mut self,
+        bot_id: &str,
+        project_id: String,
+        material_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_link_material() {
+            return;
+        }
+        let Some(handler) = self.on_check_material_for_send.clone() else {
+            return;
+        };
+        let owner = self.bot_retry_key(bot_id);
+        if let Some(check) = self
+            .material_links
+            .begin_check(owner, project_id, material_id)
+        {
+            handler(check);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn settle_material_check(
+        &mut self,
+        serial: u64,
+        result: Result<desk_protocol::parity::ProjectMaterialItemView, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(owner) = self.material_links.settle_check(serial, result)
+            && self.composer_drafts.active_owner() == Some(&owner)
+            && let DraftTargetKey::Bot(bot_id) = &owner.target
+        {
+            self.page_viewer = None;
+            self.error_message = None;
+            if self.composer.text().trim().is_empty()
+                && !self.composer.is_composing()
+                && let Some(item) = self.material_links.linked(&owner)
+            {
+                let prompt = crate::material_link::draft_prompt(item);
+                set_composer_text(&mut self.composer, &prompt);
+                self.auto_fill.mark_manual_edit(Some(bot_id));
+            }
+        }
+        cx.notify();
+    }
+
+    fn unlink_material(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let owner = self.bot_retry_key(bot_id);
+        self.material_links.remove(&owner);
+        cx.notify();
+    }
+
+    fn render_material_link_banner(
+        &self,
+        bot_id: &str,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let owner = self.bot_retry_key(bot_id);
+        let item = self.material_links.linked(&owner)?;
+        let checking = self.material_links.is_checking(&owner);
+        let can_refresh = !checking && self.can_link_material();
+        let project_id = item.project_id.clone();
+        let material_id = item.material_id.clone();
+        let refresh_bot = bot_id.to_string();
+        let unlink_bot = bot_id.to_string();
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .hover(|style| style.bg(rgb(palette.s3)))
+                .text_color(rgb(palette.fg2))
+                .cursor_pointer()
+        };
+        let notice = if checking {
+            Some((
+                crate::material_link::CHECKING_NOTICE.to_string(),
+                palette.fg3,
+            ))
+        } else {
+            self.material_links
+                .error(&owner)
+                .map(|text| (text.to_string(), palette.tone_hex(StatusTone::Needs)))
+        };
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .px(px(space::S3U))
+                .pt(px(space::S2U))
+                .text_size(px(type_scale::XS2))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(dim::legacy::D180))
+                                .text_color(rgb(palette.fg2))
+                                .child(format!(
+                                    "연결된 자료: {}",
+                                    crate::material_link::label(item)
+                                )),
+                        )
+                        .when(can_refresh, |row| {
+                            row.child(
+                                button("bots-material-refresh")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.check_material_link(
+                                            &refresh_bot,
+                                            project_id.clone(),
+                                            material_id.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("자료 다시 불러오기"),
+                            )
+                        })
+                        .child(
+                            button("bots-material-unlink")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.unlink_material(&unlink_bot, cx);
+                                }))
+                                .child("자료 연결 해제"),
+                        ),
+                )
+                .when_some(notice, |col, (text, color)| {
+                    col.child(div().w_full().text_color(rgb(color)).child(text))
+                }),
+        )
     }
 
     fn bot_retry_key(&self, bot_id: &str) -> ScopedDraftOwnerKey {
@@ -8584,6 +9004,7 @@ impl BotsPane {
             .iter()
             .find(|b| b.bot_id == bot_id)
             .map(|b| self.bot_deep_drill_enabled(b));
+        let material = self.material_links.take_for_retry(&retry_key);
         self.dispatch_bot_prompt_with_attachments(
             bot_id.to_string(),
             send_text,
@@ -8594,6 +9015,7 @@ impl BotsPane {
                 bot: retry_key,
                 text: String::new(),
                 attachments: Vec::new(),
+                material,
             },
             cx,
         );
@@ -11934,6 +12356,88 @@ impl BotsPane {
         })
     }
 
+    fn render_checklist_status(
+        &self,
+        bot_id: &str,
+        block_id: &str,
+        palette: &'static ThemePalette,
+        pane_entity: Entity<Self>,
+    ) -> gpui::Div {
+        use crate::result_checklist as checklist;
+
+        let supported = desk_protocol::parity::is_result_checklists_available(
+            self.parity_capabilities.as_ref(),
+        );
+        let failure = self.result_checklists.failure(bot_id, block_id);
+        let (text, is_error) = if !self.connected {
+            (checklist::OFFLINE_NOTICE.to_string(), true)
+        } else if self.read_only_send {
+            (checklist::READ_ONLY_NOTICE.to_string(), true)
+        } else if !supported {
+            (checklist::UNSUPPORTED_NOTICE.to_string(), false)
+        } else if let Some(failure) = failure {
+            (failure.message.clone(), true)
+        } else if self.result_checklists.is_loading_first(bot_id, block_id) {
+            (checklist::LOADING_NOTICE.to_string(), false)
+        } else if self.result_checklists.is_saving(bot_id, block_id) {
+            (checklist::SAVING_NOTICE.to_string(), false)
+        } else {
+            (checklist::NON_TRUTH_NOTE.to_string(), false)
+        };
+        let can_retry =
+            self.can_change_checklist() && self.result_checklists.can_retry_load(bot_id, block_id);
+        let retry_bot = bot_id.to_string();
+        let retry_block = block_id.to_string();
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S2U))
+            .text_size(px(type_scale::XS2))
+            .text_color(rgb(if is_error {
+                palette.tone_hex(StatusTone::Needs)
+            } else {
+                palette.fg3
+            }))
+            .child(div().flex_1().min_w(px(dim::legacy::D180)).child(text))
+            .when(can_retry, |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "bots-checklist-retry-{block_id}"
+                        )))
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .hover(|style| style.bg(rgb(palette.s3)))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            pane_entity.update(cx, |pane, cx| {
+                                pane.retry_result_checklist(&retry_bot, &retry_block, cx);
+                            });
+                        })
+                        .child("다시 시도"),
+                )
+            })
+    }
+
+    fn retry_result_checklist(&mut self, bot_id: &str, block_id: &str, cx: &mut Context<Self>) {
+        if !self.can_change_checklist() || !self.result_checklists.can_retry_load(bot_id, block_id)
+        {
+            return;
+        }
+        if let Some(handler) = self.on_load_result_checklist.clone()
+            && let Some(serial) = self.result_checklists.begin_load(bot_id, block_id)
+        {
+            handler(bot_id.to_string(), block_id.to_string(), serial);
+            cx.notify();
+        }
+    }
+
     fn render_bot_preamble_section(
         &self,
         bot: &BotListItemView,
@@ -11976,10 +12480,41 @@ impl BotsPane {
             } else {
                 None
             };
+            let on_select_choice = self.can_answer_stored_card(&bot.bot_id).then(|| {
+                let tx = self.inline_a2ui_tx.clone();
+                let bot_id = bot.bot_id.clone();
+                Arc::new(move |block_id: String, choice_id: String| {
+                    let _ = tx.try_send(BotInlineA2UiAction::SelectStoredChoice {
+                        bot_id: bot_id.clone(),
+                        block_id,
+                        choice_id,
+                    });
+                }) as crate::genui_view::GenUiChoiceHandler
+            });
+            let answered_callbacks = GenUiCallbacks {
+                on_submit_form: on_submit_form.clone(),
+                ..GenUiCallbacks::default()
+            };
             let genui_callbacks = GenUiCallbacks {
                 on_submit_form,
-                on_select_choice: None,
+                on_select_choice,
                 on_toggle: None,
+            };
+            let on_toggle = {
+                let tx = self.inline_a2ui_tx.clone();
+                let bot_id = bot.bot_id.clone();
+                Arc::new(move |block_id: String, item_id: String, checked: bool| {
+                    let _ = tx.try_send(BotInlineA2UiAction::ToggleStored {
+                        bot_id: bot_id.clone(),
+                        block_id,
+                        item_id,
+                        checked,
+                    });
+                }) as crate::genui_view::GenUiToggleHandler
+            };
+            let checklist_callbacks = GenUiCallbacks {
+                on_toggle: Some(on_toggle),
+                ..GenUiCallbacks::default()
             };
             let mut genui_ctx = GenUiRenderContext::new(bot_title, palette, &genui_callbacks);
             genui_ctx.scope_key = Some(&bot.bot_id);
@@ -11987,8 +12522,26 @@ impl BotsPane {
             genui_ctx.accent_hex = accent_hex;
             genui_ctx.provenance = BlockProvenance::HostStored;
             genui_ctx.layout_probe = self.genui_layout_probe.clone();
+            genui_ctx.confirm_choice = true;
 
             for block in &visible_genui {
+                let is_checklist = is_checklist_block(block);
+                genui_ctx.toggle_overrides = self
+                    .result_checklists
+                    .shown(&bot.bot_id, &block.block_id)
+                    .filter(|_| is_checklist);
+                genui_ctx.callbacks = if is_checklist
+                    && self.can_change_checklist()
+                    && self
+                        .result_checklists
+                        .can_toggle(&bot.bot_id, &block.block_id)
+                {
+                    &checklist_callbacks
+                } else if !is_open_genui_block(block) {
+                    &answered_callbacks
+                } else {
+                    &genui_callbacks
+                };
                 let is_tri = self.triangulating_genui_block_ids.contains(&block.block_id);
                 genui_ctx.triangulating = is_tri;
                 genui_ctx.on_triangulate =
@@ -12006,7 +12559,32 @@ impl BotsPane {
                         None
                     };
                 let block_el = render_genui_block(block, &genui_ctx);
-                col = col.child(div().w_full().flex_shrink_0().child(block_el));
+                col = col.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1_5U))
+                        .child(block_el)
+                        .when(is_answered_choice(block), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(STORED_CHOICE_ANSWERED_NOTICE),
+                            )
+                        })
+                        .when(is_checklist, |el| {
+                            el.child(self.render_checklist_status(
+                                &bot.bot_id,
+                                &block.block_id,
+                                palette,
+                                pane_entity.clone(),
+                            ))
+                        }),
+                );
             }
         }
         if let Some(browser_state) = self.browser_state_by_bot.get(&bot.bot_id) {
@@ -15287,6 +15865,7 @@ impl BotsPane {
         ) {
             card = card.child(chips);
         }
+        card = card.children(self.render_material_link_banner(&bot.bot_id, palette, cx));
 
         let card = card
             .children(self.read_only_send_notice(palette))
@@ -16577,6 +17156,7 @@ impl BotsPane {
             BotsInspectorTab::Permissions => body_col
                 .child(self.render_approval_mode_card(bot, palette))
                 .child(self.render_write_mode_card(bot, palette))
+                .child(self.render_execution_mode_card(bot, palette, cx))
                 .child(self.render_browser_capability_card(bot, palette, cx))
                 .child(render_inspector_permissions_summary_card(bot, palette)),
             BotsInspectorTab::History => {
@@ -16796,6 +17376,135 @@ impl BotsPane {
                 palette,
                 self.layout_probe.clone(),
             ))
+    }
+
+    fn bot_execution_mode(&self, bot: &BotListItemView) -> Option<BotExecutionMode> {
+        let (_, settings) = self.settings_by_bot.get(&bot.bot_id)?;
+        Some(BotExecutionMode::from_wire(
+            settings
+                .execution_mode
+                .as_deref()
+                .or(bot.execution_mode.as_deref()),
+        ))
+    }
+
+    fn can_change_execution_mode(&self, bot_id: &str) -> bool {
+        self.stored_card_scope_ready()
+            && !self.busy
+            && self.settings_by_bot.contains_key(bot_id)
+            && !self.updating_execution_modes.contains(bot_id)
+    }
+
+    fn set_execution_mode(&mut self, bot_id: &str, mode: BotExecutionMode, cx: &mut Context<Self>) {
+        if !self.can_change_execution_mode(bot_id)
+            || self
+                .bots
+                .iter()
+                .find(|bot| bot.bot_id == bot_id)
+                .and_then(|bot| self.bot_execution_mode(bot))
+                == Some(mode)
+        {
+            return;
+        }
+        self.updating_execution_modes.insert(bot_id.to_string());
+        self.error_message = None;
+        (self.callbacks.on_update_execution_mode)(bot_id.to_string(), mode);
+        cx.notify();
+    }
+
+    fn render_execution_mode_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let current = self.bot_execution_mode(bot);
+        let enabled = self.can_change_execution_mode(&bot.bot_id);
+        let status = if !self.connected {
+            Some("서버에 연결되지 않아 실행 모드를 바꿀 수 없습니다.")
+        } else if self.read_only_send {
+            Some("보기만 권한에서는 실행 모드를 바꿀 수 없습니다.")
+        } else if current.is_none() {
+            Some("실행 모드를 불러오는 중입니다…")
+        } else if self.updating_execution_modes.contains(&bot.bot_id) {
+            Some("실행 모드를 저장하는 중입니다…")
+        } else {
+            None
+        };
+        let mut seg = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .p(px(space::S1U))
+            .rounded(px(radius::legacy::R8))
+            .bg(rgb(palette.bg))
+            .border_1()
+            .border_color(rgba(palette.line));
+        for mode in BotExecutionMode::ALL {
+            let active = current == Some(mode);
+            let bot_id = bot.bot_id.clone();
+            seg = seg.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "bots-execution-mode-{}",
+                        mode.as_str()
+                    )))
+                    .w_full()
+                    .py(px(space::S1_5U))
+                    .px(px(space::S2U))
+                    .rounded(px(radius::legacy::R6))
+                    .border_1()
+                    .when(active, |el| {
+                        el.bg(rgb(palette.s2)).border_color(rgba(palette.line2))
+                    })
+                    .when(!active, |el| el.border_color(crate::theme::transparent()))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .when(!enabled, |el| el.opacity(opacity::MUTED))
+                    .when(enabled && !active, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(rgb(palette.s2)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_execution_mode(&bot_id, mode, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if active { palette.fg } else { palette.fg2 }))
+                            .child(mode.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T10_5))
+                            .text_color(rgb(palette.fg3))
+                            .child(mode.description()),
+                    ),
+            );
+        }
+        render_sunk_section_card(palette)
+            .child(
+                div()
+                    .text_size(px(type_scale::legacy::T11_5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("실행 모드"),
+            )
+            .child(seg)
+            .when_some(status, |card, text| {
+                card.child(
+                    div()
+                        .text_size(px(type_scale::legacy::T10_5))
+                        .text_color(rgb(palette.fg3))
+                        .child(text),
+                )
+            })
     }
 
     fn render_approval_mode_card(
@@ -18518,6 +19227,21 @@ fn visible_genui_blocks(blocks: &[GenUiBlock]) -> Vec<&GenUiBlock> {
             )
         })
         .collect()
+}
+
+pub(crate) const STORED_CHOICE_ANSWERED_NOTICE: &str =
+    "선택을 보냈습니다. 이어지는 승인은 확인 화면에서 처리하세요.";
+
+fn is_open_genui_block(block: &GenUiBlock) -> bool {
+    matches!(block.status.trim(), "" | "open")
+}
+
+fn is_answered_choice(block: &GenUiBlock) -> bool {
+    block.kind == desk_protocol::GenUiKind::ChoiceList && block.status.trim() == "submitted"
+}
+
+fn is_checklist_block(block: &GenUiBlock) -> bool {
+    block.kind == desk_protocol::GenUiKind::ToggleGroup
 }
 
 fn genui_form_values_to_json(values: HashMap<String, String>) -> serde_json::Value {
@@ -26857,6 +27581,7 @@ mod tests {
                 bot: bot.clone(),
                 text: "  이전 글".into(),
                 attachments: vec![file("old")],
+                material: None,
             };
             restore_failed_bot_draft(original, &mut composer, &mut pending, &mut retries);
             if text.is_empty() && files.is_empty() {
@@ -26890,6 +27615,7 @@ mod tests {
             bot: bot.clone(),
             text: "보낸 글".into(),
             attachments: vec![file("sent")],
+            material: None,
         };
 
         let mut tickets = BotFailureTickets::new();
@@ -27059,6 +27785,7 @@ mod tests {
             bot: bot.clone(),
             text: text.into(),
             attachments: vec![file(text)],
+            material: None,
         };
 
         for latest_first in [true, false] {
