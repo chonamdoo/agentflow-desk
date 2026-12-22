@@ -103,7 +103,7 @@
 
 ### 2.5 (d) 보류 및 주기적 Unship 검토 대상 (3~6개월 주기 또는 메이저 모델·CLI 출시 시 재평가)
 
-아래 5개 항목은 현재 보류하거나 정량 트리거 도달 시 단일 diff로 삭제(Unship)한다.
+아래 7개 항목은 현재 보류하거나 정량 트리거 도달 시 단일 diff로 삭제(Unship)한다.
 
 | 대상 | 분류 및 현황 | 보류 근거 또는 Unship 트리거 |
 |---|---|---|
@@ -112,8 +112,24 @@
 | **3. 24 KiB 선제 스킬 덤프·75개 정적 `AFFINITIES` 축소/Unship** | **Class B 재평가 대상** (`af-skill-bundle/src/auto_resolve.rs:247-1148`, `agent_instructions.rs:47, 104-354`, 고유 78개 스킬/79개 릴리스) | **Unship 트리거**: ① 3프로바이더(`claude -p` 포함)가 Class A 세션 격리 경계 안에서 읽기 전용 온디맨드 스킬 로드를 네이티브 지원하거나, ② 메이저 모델 출시 후 오프라인 회귀 평가에서 선제 스킬 덤프 유무 간 품질 차이가 사라질 때 일반 대화형 세션 기본값을 `off` 또는 필수 1종·명시 핀 전용으로 축소한다. 이때 `ADR-0010` 무인 `af` run 고정 주입과 `providers/mod.rs:931-955` Class A 격리 인자는 유지한다. |
 | **4. `/sync-cli` 쓰기 경로·`turn_context_dedup`·`auto_mode_fallback`·`com.agentflow.desk/budget` `_meta`·대용량 창 압축 스케일링** | **Class B 재평가 대상** (`agent_instructions.rs:980-1204`, `session_runner.rs:2758-3000`, `providers/claude.rs:61-744`, `readonly_brief_mcp.rs`, `orchestration/pm_mcp.rs`, `bot_chat_runner.rs:1591-1629`) | • **`/sync-cli` 쓰기 경로**: 외부 터미널 동기화 수요 대비 기본 프로필 중복 혼동이 크면 `ADR-0012 §1 결정 3항`을 개정해 쓰기 경로를 폐기한다.<br>• **`turn_context_dedup`**: PM 턴당 실측 절감은 `20 B`에 불과하므로, 다수 프로젝트 등록 Orchestrator 실측 후 절감 실익이 무시 가능하거나 CLI 턴 메타데이터 델타 API가 제공되면 단일 diff로 삭제한다.<br>• **`auto_mode_fallback`**: 업스트림 Claude CLI가 대상 플랜 전반에서 `--permission-mode auto`를 정식 지원하거나 사전 capability 판별을 제공하고 연속 관찰 기간 발동 `0건`이면 삭제한다(`ADR-0022 §1.5`).<br>• **`com.agentflow.desk/budget` `_meta`**: 프로바이더 CLI/런타임이 네이티브 턴 예산·경과 시간 텔레메트리를 모델에 직접 노출하면 `readonly_brief_mcp.rs`·`pm_mcp.rs` `_meta` 주입을 단일 diff로 제거한다.<br>• **`> 200K` 창 비례 압축 스케일링 (`gemini`, `[1m]`, `-1m`)**: 프로바이더 네이티브 컴팩션·컨텍스트 손실 실측 데이터나 런타임 창 크기 조회가 확보되면 `compaction_token_threshold_for_window`를 재조정하거나 제거한다. |
 | **5. 외부 LSP 수퍼바이저 및 읽기 전용 브리지 (`afdesk_lsp`, `#1015` LS0)** | **Class B 승인 예외 (`CONTRACTS.md §36`)** (`AFDESK_B_OFF=1` · `AFDESK_LSP_OFF=1` 격리, `lsp.manager` · `lsp.bridge` 기능 표지) | **Unship 트리거**: ① 3프로바이더(`claude`·`codex`·`agy`)가 모두 Class A 세션 격리 안에서 호스트 제어 가능한 네이티브 LSP를 제공하거나, ② 3~6개월 또는 200턴 이상 실측 평가에서 품질·지연·토큰 효용이 미미할 때 외부 LSP 수퍼바이저와 `afdesk_lsp` 브리지를 단일 diff로 삭제한다. 언어별 파서·바이너리 내장 금지(`ADR-0014 §1.2`)와 `af` 원장·`run.done` 불간섭(`CONTRACTS.md §7.5`)은 영구 유지한다. |
+| **6. `qa` 스킬 본문과 참조 파일** | **Class B 재평가 대상** (`skills/desk/qa/1.1.0/SKILL.md`, `skills/desk/qa/1.1.0/references/`, `server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1154-1165`; 기존 시험 `three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak`(`server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3129`), `tools/skill-eval-loop/qa-behavior.test.mjs`; 담당 `#2527`·`#2528`·`#2529`) | **Unship 트리거**: 지원하는 프로바이더 모두에서 `qa` 스킬 본문과 참조 파일이 없을 때도 결함을 같은 수로 찾을 때 축소 또는 제거를 검토한다.<br>**끄는 방법**: `AFDESK_B_OFF=1`로 자동 스킬 전달 전체를 끄거나(`server-rs/crates/af-desk-server/src/agent_instructions.rs:930-940`), 설정 `skills.autoLoad = false` 또는 세션 `start_meta`의 `autoSkills: false`·`autoSkillsMode: "off"`로 자동 주입을 끈다(`server-rs/crates/af-desk-server/src/session_runner.rs:4161-4204`). 스킬 자체를 뺄 때는 `skills/desk/qa/`와 `skills/skills.lock.json`에서 축소·제거한다(`#2529`). |
+| **7. 종료 훅과 서버 쪽 완료 검사 재시도** | **Class B 재평가 대상** (개발 종료 훅 `tools/claude-dev-hook.sh:9-19`, 기존 스모크 시험 `tools/test-claude-dev-hook-smoke.sh`, 3프로바이더 공통화 `#2523`; 고객 프로젝트 서버 쪽 완료 검사 재시도 `#2525`·`#2526`) | **Unship 트리거**: 재시도로 고쳐진 비율이 미미하거나, 지원하는 프로바이더 CLI가 모두 같은 상한(최대 3번)과 미검증 종료 판정을 자체 제공할 때 단일 diff로 제거를 검토한다.<br>**끄는 방법**: 개발 종료 훅은 `AF_DESK_DEV_HOOKS=1`과 `AF_VERIFY_*` 환경 변수를 설정하지 않으면 기본 꺼짐으로 바로 종료한다(`tools/claude-dev-hook.sh:9-19`, `#2523`). 서버 쪽 완료 검사 재시도는 기본 꺼짐(기능 표지 `disabled`)이며 Class B 경계에서 `AFDESK_B_OFF=1`로 끈다(`#2525`·`#2526`). |
+
+- **공통 유지 기준**: 한 프로바이더라도 품질이 나빠지면 보완을 유지한다. 새 모델 하나의 결과만으로 모든 프로바이더에서 지우지 않는다.
+- **제외 대상 (Class A 영구 불변식)**: 권한, 정지(비상 정지·일시 정지), 호출 상한, 원장(`af`), 완료 증거(`run.done`·`evidence_ref`)는 재검토·제거 대상에서 제외한다.
+
+#### 모델이 새로 나왔을 때의 재평가 절차
+
+비교 방법은 이미 [`tools/skill-eval-loop/ABLATION.md`](../../tools/skill-eval-loop/ABLATION.md)에 있다. 새 문서를 만들지 않고 아래 순서로 연결한다(`#2524`).
+
+1. 모델 호출 없는 회귀 시험을 먼저 돌린다(`tools/skill-eval-loop/ABLATION.md`의 `skill_ablation`·`tools/skill-eval-loop/cases/check.mjs`·`tools/skill-eval-loop/qa-behavior.mjs` 등).
+2. 뺄 후보를 한 번에 하나만 고른다. `/doctor prompt-audit`은 후보를 찾는 데 쓸 수 있지만 모델을 호출하며, 제안을 자동으로 적용하지 않는다.
+3. 예상 모델 호출 수를 이슈에 적고 소유자 승인을 받는다(`design/SPEC/IMPLEMENTER-GUIDE.md` §3).
+4. `tools/skill-eval-loop/ABLATION.md` 절차대로 같은 과제로 비교하고, 빼거나 유지한 이유와 근거를 `§2.6`에 남긴다.
 
 ### 2.6 주기적 Unship 실행 이력 (Unship Log)
+
+메이저 모델·CLI 출시나 3~6개월 정기 재평가(`§2.5`)를 마치면 제거(Unship)한 항목뿐 아니라 **유지하기로 결정한 항목**도 비교 근거(`tools/skill-eval-loop/ABLATION.md`), 대상 프로바이더, 이유와 함께 이 표에 남긴다(`#2524`).
 
 | 단계 · 날짜 | 대상 | 조치 내용 | 후속 조건 |
 |---|---|---|---|
@@ -169,3 +185,6 @@
 - **2026-12-13 ([#1015](https://github.com/chonamdoo/agentflow-desk/issues/1015) LS0, 소유자 승인 [#797#issuecomment-7665281267](https://github.com/chonamdoo/agentflow-desk/issues/797#issuecomment-7665281267))**: §2.1 표(6번 축), §2.3 4항, §2.5 Unship 표(5번 행), §3 2항을 부분 개정했다.
   - `ADR-0014 §1.2`(언어별 파서·바이너리 내장 금지)와 `CONTRACTS.md §7.5`(`af` 원장·`run.done` 불간섭)를 유지하되, Class A 세션 격리(`--strict-mcp-config`, `--disable plugins`, `plugins={}`, `mcp_servers={}`) 하에서 3프로바이더 균일 LSP 위임이 성립하지 않는 문제를 풀기 위해 **언어 중립 외부 LSP 수퍼바이저 + 삭제 가능 Class B 읽기 전용 브리지(`afdesk_lsp`)**를 승인 예외로 편입했다.
   - 기설치 외부 LSP 우선, 무인 자동 설치 금지, 사용자 명시 승인 + SHA-256 검증 설치, 유휴·RSS·동시 상한 실측, `AfWorker` 연결의 선행 모델 검토(`swarm_board_model`), `AFDESK_B_OFF=1`/`AFDESK_LSP_OFF=1` 격리와 Unship 조건을 고정했다(세부 계약: `CONTRACTS.md §7.6·§28·§36`).
+- **2026-12-22 ([#2524](https://github.com/chonamdoo/agentflow-desk/issues/2524))**: §2.5와 §2.6을 보완했다.
+  - §2.5 Unship 재검토 표에 `qa` 스킬 본문과 참조 파일(6번 행), 종료 훅과 서버 쪽 완료 검사 재시도(7번 행)를 추가하고, 각 행에 제거 조건과 끄는 방법을 적었다.
+  - 한 프로바이더라도 나빠지면 유지한다는 기준과 Class A 제외 대상(권한·정지·호출 상한·원장·완료 증거)을 명시하고, 새 모델 출시 시 재평가 절차를 `tools/skill-eval-loop/ABLATION.md`와 §2.6 기록 규칙으로 연결했다.
