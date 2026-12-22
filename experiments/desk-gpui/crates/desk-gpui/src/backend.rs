@@ -76,6 +76,7 @@ use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
+use crate::todo_list::TodoList;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -13721,13 +13722,13 @@ fn format_other_item(
 
     let lower_kind = kind.trim().to_ascii_lowercase();
     if lower_kind == "todo_list"
-        && let Some(todo_summary) = format_codex_todo_list_summary(v)
+        && let Some(list) = TodoList::from_item(v, turn_ended)
     {
         return Some(ThreadItemView {
             id,
-            badge: "할 일".to_string(),
-            role_kind: ThreadRoleKind::Other,
-            body: truncate_inline(&todo_summary, MAX_INLINE_SUMMARY_CHARS),
+            badge: list.title(),
+            body: list.plain_text(),
+            role_kind: ThreadRoleKind::TodoList(Arc::new(list)),
             meta: None,
             error_summary: None,
             file_evidence: None,
@@ -13879,41 +13880,6 @@ fn summarize_output_text(raw: &str) -> Option<String> {
     first_meaningful_line(trimmed)
 }
 
-fn format_codex_todo_list_summary(v: &serde_json::Value) -> Option<String> {
-    let items = v.get("items").and_then(serde_json::Value::as_array)?;
-    let formatted: Vec<String> = items
-        .iter()
-        .filter_map(|entry| {
-            let text = entry
-                .get("text")
-                .or_else(|| entry.get("title"))
-                .or_else(|| entry.get("summary"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(clean_non_json_inline)?;
-            let done = entry
-                .get("completed")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let marker = if done { "[✓]" } else { "[ ]" };
-            Some(format!("{marker} {text}"))
-        })
-        .collect();
-    if formatted.is_empty() {
-        return None;
-    }
-    let total = formatted.len();
-    let preview = formatted
-        .into_iter()
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if total > 3 {
-        Some(format!("{preview} 외 {}건", total - 3))
-    } else {
-        Some(preview)
-    }
-}
-
 fn format_codex_plan_summary(v: &serde_json::Value) -> Option<String> {
     if let Some(text) = v
         .get("text")
@@ -14014,9 +13980,6 @@ fn summarize_json_value(val: &serde_json::Value) -> Option<String> {
                 map.get("tool").and_then(serde_json::Value::as_str),
             ) {
                 return Some(target);
-            }
-            if let Some(todo) = format_codex_todo_list_summary(val) {
-                return Some(todo);
             }
             None
         }
@@ -15763,7 +15726,10 @@ Idle: 2
         }
 
         assert_eq!(
-            items.iter().map(|item| item.role_kind).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|item| item.role_kind.clone())
+                .collect::<Vec<_>>(),
             [
                 ThreadRoleKind::HookSummary,
                 ThreadRoleKind::User,
@@ -18688,17 +18654,25 @@ Idle: 2
             &mk_record(Item::Other(serde_json::json!({
                 "id": "todo-1",
                 "kind": "todo_list",
-                "items": [
-                    { "text": "Inspect providers", "completed": true },
-                    { "text": "Wire WorkingCard", "completed": false }
+                "status": "in_progress",
+                "todos": [
+                    { "text": "Inspect providers", "status": "completed" },
+                    { "text": "Wire WorkingCard", "status": "in_progress" }
                 ]
             }))),
             None,
             &mut days,
         )
         .expect("todo_list view");
-        assert_eq!(todo.badge, "할 일");
-        assert_eq!(todo.body, "[✓] Inspect providers · [ ] Wire WorkingCard");
+        assert_eq!(todo.badge, "할 일 1/2");
+        assert_eq!(
+            todo.body,
+            "- Inspect providers (완료)\n- Wire WorkingCard (진행 중)"
+        );
+        let ThreadRoleKind::TodoList(list) = &todo.role_kind else {
+            panic!("todo_list must render as a list, got {:?}", todo.role_kind);
+        };
+        assert_eq!(list.entries.len(), 2);
 
         let plan = item_to_view(
             &mk_record(Item::Other(serde_json::json!({
