@@ -1114,8 +1114,13 @@ pub(super) async fn run(
     let relay = Relay::start(&base_url)?;
     let first = client(&relay.url)?;
     let home = root.join("gpui-client-home");
+    let (width, height) = if std::env::var_os("AF_GPUI_NARROW").is_some() {
+        (900.0, 640.0)
+    } else {
+        (1440.0, 1000.0)
+    };
     let win = cx
-        .update(|cx| LiveGpuiWindow::open(cx, &runtime, first, &home, 1440.0, 1000.0))
+        .update(|cx| LiveGpuiWindow::open(cx, &runtime, first, &home, width, height))
         .map_err(text)??;
     let cues = RecordedCues::new(NotifyAccess::Denied);
     let probe = crate::genui_view::GenUiLayoutProbe::default();
