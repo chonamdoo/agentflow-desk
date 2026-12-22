@@ -1,20 +1,9 @@
-import { serverOrigin } from "@/lib/api";
 import { sameDraftScope, useComposerDraftAuthEpoch } from "./composer-draft-storage";
 import { type DraftScope, useConnectionStore } from "./connection";
 
-export function resolveBotConversationHost(
-  hostInstanceId?: string | null,
-  origin = serverOrigin,
-): string {
-  return `${origin}|${hostInstanceId ?? "local"}`;
-}
-
 export function subscribeBotConversationAuthAndScope(handlers: {
   readonly purgeAll: () => void;
-  readonly rekeyHostSegment?: (fromHost: string, toHost: string) => void;
-  readonly purgeOnNullDraftScope?: boolean;
 }): () => void {
-  const purgeOnNullDraftScope = handlers.purgeOnNullDraftScope ?? false;
   let lastVerifiedDraftScope: DraftScope | null = useConnectionStore.getState().draftScope;
   const unsubscribeEpoch = useComposerDraftAuthEpoch.subscribe(() => {
     lastVerifiedDraftScope = useConnectionStore.getState().draftScope;
@@ -34,11 +23,7 @@ export function subscribeBotConversationAuthAndScope(handlers: {
     const hostChanged = prev.hostInstanceId !== next.hostInstanceId;
     const accountChanged = prev.accountScope !== next.accountScope;
     let draftScopeChanged = false;
-    if (purgeOnNullDraftScope) {
-      draftScopeChanged =
-        prev.draftScope !== null &&
-        (next.draftScope === null || !sameDraftScope(prev.draftScope, next.draftScope));
-    } else if (next.draftScope !== null) {
+    if (next.draftScope !== null) {
       if (
         lastVerifiedDraftScope !== null &&
         !sameDraftScope(lastVerifiedDraftScope, next.draftScope)
@@ -56,13 +41,6 @@ export function subscribeBotConversationAuthAndScope(handlers: {
     ) {
       lastVerifiedDraftScope = next.draftScope;
       handlers.purgeAll();
-      return;
-    }
-    if (hostChanged && prev.hostInstanceId === null && next.hostInstanceId !== null) {
-      handlers.rekeyHostSegment?.(
-        resolveBotConversationHost(null),
-        resolveBotConversationHost(next.hostInstanceId),
-      );
     }
   });
   return () => {

@@ -14,6 +14,8 @@ const PHASE_ACTIVE: i32 = 1;
 const PHASE_TERM_EVENT_LOST: i32 = 2;
 const PHASE_TERM_SEEN: i32 = 3;
 const PHASE_SEND_FAILED: i32 = 4;
+const PHASE_DUPLICATE_DONE_200: i32 = 5;
+const PHASE_BOUND_BEFORE_201: i32 = 6;
 
 const LOCK_NONE: i32 = 0;
 const LOCK_INTENT: i32 = 1;
@@ -76,7 +78,7 @@ struct CfgW {
     shared_store: bool,
     defer_before_id: bool,
     dispatch_on_bind: bool,
-    clear_intent_on_send_fail: bool,
+    clear_intent_at_send_end: bool,
     keep_on_200: bool,
     keep_on_nav: bool,
     keep_on_empty: bool,
@@ -91,7 +93,7 @@ struct CfgW {
     release_on_failure: bool,
     scope_by_bot_conv: bool,
     no_escalate_global: bool,
-    token_check_on_ack: bool,
+    token_check_on_fail: bool,
 }
 
 impl Default for CfgW {
@@ -100,7 +102,7 @@ impl Default for CfgW {
             shared_store: true,
             defer_before_id: true,
             dispatch_on_bind: true,
-            clear_intent_on_send_fail: true,
+            clear_intent_at_send_end: true,
             keep_on_200: true,
             keep_on_nav: true,
             keep_on_empty: true,
@@ -115,7 +117,7 @@ impl Default for CfgW {
             release_on_failure: true,
             scope_by_bot_conv: true,
             no_escalate_global: true,
-            token_check_on_ack: true,
+            token_check_on_fail: true,
         }
     }
 }
@@ -130,7 +132,10 @@ fn clear_lock(t: &mut StateW) {
 fn current_bound(turn: i32, phase: i32) -> i32 {
     if turn == TURN_R2 {
         BOUND_R2
-    } else if phase == PHASE_SENDING_NO_TURN || phase == PHASE_SEND_FAILED {
+    } else if matches!(
+        phase,
+        PHASE_SENDING_NO_TURN | PHASE_SEND_FAILED | PHASE_DUPLICATE_DONE_200
+    ) {
         BOUND_UNBOUND
     } else {
         BOUND_R1
@@ -292,26 +297,69 @@ fn trans_w(s: &StateW, c: &CfgW) -> Vec<Step<StateW>> {
         }
         push_state(&mut o, "send:201_turn_registered_id_bound", StepKind::Env, t_ok);
 
+        let mut t_early = *s;
+        t_early[3] = PHASE_BOUND_BEFORE_201;
+        if c.bind_late_id
+            && t_early[5] != LOCK_NONE
+            && t_early[6] == SCOPE_A
+            && t_early[7] == BOUND_UNBOUND
+        {
+            t_early[7] = BOUND_R1;
+        }
+        push_state(
+            &mut o,
+            "send:early_bound_before_201",
+            StepKind::Env,
+            t_early,
+        );
+
+        let mut t_dup = *s;
+        t_dup[3] = PHASE_DUPLICATE_DONE_200;
+        if c.clear_intent_at_send_end {
+            if t_dup[5] == LOCK_INTENT && t_dup[6] == SCOPE_A {
+                clear_lock(&mut t_dup);
+            }
+        } else if t_dup[5] == LOCK_INTENT && t_dup[6] == SCOPE_A {
+            push_viol(
+                &mut o,
+                "send:duplicate_200_keeps_intent",
+                "W8 stop intent outlived duplicate 200 for finished answer",
+            );
+            return o;
+        }
+        push_state(
+            &mut o,
+            "send:duplicate_200_baseline_done",
+            StepKind::Env,
+            t_dup,
+        );
+
         let mut t_fail = *s;
         t_fail[3] = PHASE_SEND_FAILED;
-        if c.clear_intent_on_send_fail {
+        if c.clear_intent_at_send_end {
             if t_fail[5] == LOCK_INTENT && t_fail[6] == SCOPE_A {
                 clear_lock(&mut t_fail);
             }
-        } else if t_fail[5] != LOCK_NONE && t_fail[6] == SCOPE_A {
+        } else if t_fail[5] == LOCK_INTENT && t_fail[6] == SCOPE_A {
             push_viol(
                 &mut o,
                 "send:failed_keeps_intent",
-                "W3 intent survived failed send with no answer",
+                "W8 stop intent outlived failed send with no answer",
             );
             return o;
         }
         push_state(&mut o, "send:failed_no_answer", StepKind::Env, t_fail);
     }
 
+    if phase == PHASE_BOUND_BEFORE_201 && turn == TURN_R1 {
+        let mut t = *s;
+        t[3] = PHASE_ACTIVE;
+        push_state(&mut o, "send:201_after_early_bind", StepKind::Prog, t);
+    }
+
     if lock == LOCK_INTENT
         && lock_scope == SCOPE_A
-        && phase == PHASE_ACTIVE
+        && (phase == PHASE_ACTIVE || phase == PHASE_BOUND_BEFORE_201)
         && http == HTTP_NONE
     {
         if !c.bind_late_id && lock_bound == BOUND_UNBOUND {
@@ -385,7 +433,10 @@ fn trans_w(s: &StateW, c: &CfgW) -> Vec<Step<StateW>> {
     }
 
     if turn == TURN_R1
-        && (phase == PHASE_TERM_SEEN || phase == PHASE_SEND_FAILED || phase == PHASE_ACTIVE)
+        && matches!(
+            phase,
+            PHASE_TERM_SEEN | PHASE_SEND_FAILED | PHASE_DUPLICATE_DONE_200 | PHASE_ACTIVE
+        )
     {
         let mut t = *s;
         t[2] = TURN_R2;
@@ -445,18 +496,20 @@ fn trans_w(s: &StateW, c: &CfgW) -> Vec<Step<StateW>> {
                     "user:second_stop_sent_for_same_response",
                     "W1 more than one stop request accepted for the same response",
                 );
-            } else if http == HTTP_NONE {
+            } else if http == HTTP_NONE || (http_turn == TURN_R1 && turn == TURN_R2) {
                 let mut t = *s;
                 let tok = if turn == TURN_R1 { 1 } else { 2 };
                 t[5] = LOCK_LOCKED;
                 t[6] = SCOPE_A;
                 t[7] = current_bound(turn, phase);
                 t[8] = tok;
-                t[9] = HTTP_INFLIGHT;
-                t[10] = auth_ep;
-                t[11] = turn;
-                t[12] = tok;
-                t[13] = 1;
+                if http == HTTP_NONE {
+                    t[9] = HTTP_INFLIGHT;
+                    t[10] = auth_ep;
+                    t[11] = turn;
+                    t[12] = tok;
+                    t[13] = 1;
+                }
                 push_state(&mut o, "user:click_stop_A", StepKind::Env, t);
             }
         }
@@ -486,15 +539,6 @@ fn trans_w(s: &StateW, c: &CfgW) -> Vec<Step<StateW>> {
         if http_ep == auth_ep && http_turn == TURN_R1 && auth_ep == 0 && http_cancelled == 1 {
             t_ok[14] = 1;
         }
-        if !c.token_check_on_ack {
-            if phase != PHASE_ACTIVE || http_ep != auth_ep || http_turn != turn {
-                push_viol(
-                    &mut o,
-                    "http:late_200_resurrects_lock",
-                    "W2 late 200 resurrected a released or superseded lock",
-                );
-            }
-        }
         if c.shared_store
             && !c.keep_on_200
             && t_ok[5] == LOCK_LOCKED
@@ -515,8 +559,17 @@ fn trans_w(s: &StateW, c: &CfgW) -> Vec<Step<StateW>> {
                 "W6 stop failure escalated to bot-wide stop",
             );
         } else if c.release_on_failure {
-            if t_fail[5] == LOCK_LOCKED && t_fail[6] == SCOPE_A && t_fail[8] == http_tok {
-                clear_lock(&mut t_fail);
+            if t_fail[5] == LOCK_LOCKED && t_fail[6] == SCOPE_A {
+                if t_fail[8] == http_tok {
+                    clear_lock(&mut t_fail);
+                } else if !c.token_check_on_fail {
+                    push_viol(
+                        &mut o,
+                        "http:stale_failure_clears_new_lock",
+                        "W1 stale failure cleared a newer turn lock",
+                    );
+                    return o;
+                }
             }
             push_state(&mut o, "http:stop_failed_or_refused", StepKind::Prog, t_fail);
         } else {
@@ -555,10 +608,16 @@ fn sinks_w(s: &StateW) -> Vec<&'static str> {
     if phase == PHASE_TERM_EVENT_LOST && lock != LOCK_NONE {
         bad.push("W5");
     }
-    if phase == PHASE_SEND_FAILED && lock != LOCK_NONE && lock_scope == SCOPE_A {
-        bad.push("W3");
+    if (phase == PHASE_SEND_FAILED || phase == PHASE_DUPLICATE_DONE_200)
+        && lock == LOCK_INTENT
+        && lock_scope == SCOPE_A
+    {
+        bad.push("W8");
     }
-    if lock == LOCK_INTENT && http == HTTP_NONE && phase == PHASE_ACTIVE {
+    if lock == LOCK_INTENT
+        && http == HTTP_NONE
+        && (phase == PHASE_ACTIVE || phase == PHASE_BOUND_BEFORE_201)
+    {
         bad.push("W7");
     }
     if turn == TURN_R2 && lock != LOCK_NONE && lock_scope == SCOPE_A && lock_bound != BOUND_R2 {
@@ -581,7 +640,7 @@ fn check_w(name: &str, cfg: &CfgW, must: &[&str], show: bool) -> bool {
         Some(cycle_class_w),
         None::<fn(&StateW) -> bool>,
     );
-    let props = ["W1", "W2", "W3", "W4", "W5", "W6", "W7"];
+    let props = ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8"];
     let ok = report(
         name,
         &res,
@@ -641,11 +700,11 @@ pub(super) fn check(show: bool) -> bool {
         ),
         (
             CfgW {
-                clear_intent_on_send_fail: false,
+                clear_intent_at_send_end: false,
                 ..CfgW::default()
             },
-            "전송 실패 시 중단 의사 미해제",
-            &["W3"],
+            "전송 종료 시 중단 의사 일괄 해제 끔(실패·중복 200)",
+            &["W8"],
         ),
         (
             CfgW {
@@ -769,12 +828,12 @@ pub(super) fn check(show: bool) -> bool {
         ok &= good;
     }
     let tok_good = check_w(
-        "지연 200 응답의 요청 토큰 검사 끔",
+        "지연 실패 응답의 요청 토큰 검사 끔",
         &CfgW {
-            token_check_on_ack: false,
+            token_check_on_fail: false,
             ..CfgW::default()
         },
-        &["W2"],
+        &["W1"],
         show,
     );
     if tok_good {

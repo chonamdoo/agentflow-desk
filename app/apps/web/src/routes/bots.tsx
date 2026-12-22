@@ -1556,9 +1556,6 @@ function ScopedBotsPage({
           }
           return true;
         }
-        if (authEpoch === getComposerDraftAuthEpoch()) {
-          useBotConversationStopStore.getState().dropIntent(botId, currentConversationId);
-        }
         if (outcome.kind === "error" && outcome.statusCode === 401) {
           if (authEpoch === getComposerDraftAuthEpoch()) {
             useConnectionStore.getState().setAuth("unauthorized");
@@ -1587,6 +1584,9 @@ function ScopedBotsPage({
         }
         return true;
       } finally {
+        if (authEpoch === getComposerDraftAuthEpoch()) {
+          useBotConversationStopStore.getState().dropIntent(botId);
+        }
         if (mountedRef.current) {
           setBotRunBusy(botId, false);
         } else {

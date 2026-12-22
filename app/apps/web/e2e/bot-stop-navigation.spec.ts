@@ -578,3 +578,205 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
     await server.stop();
   }
 });
+
+test("stop intent during duplicate retry 200 is cleared so next message stays stoppable with 0 premature stop POSTs", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({
+    env: (base, env) => {
+      const script = join(base, "answer.mjs");
+      writeFileSync(
+        script,
+        `import { readFileSync } from "node:fs";
+const input = process.argv.slice(2).join(" ") + readFileSync(0, "utf8");
+const ask = [...input.matchAll(/ASK-(FIRST|STOP)/g)].at(-1)?.[1];
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+if (ask === "STOP") await new Promise((resolve) => setTimeout(resolve, 60000));
+send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + ask, usage: { input_tokens: 120, output_tokens: 24 } });
+`,
+      );
+      const bin = join(base, "af-bin", "stop-dup-provider");
+      writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, {
+        mode: 0o755,
+      });
+      return { ...withClaudeDiscovery(base, env), AFDESK_TEST_PROVIDER_BIN: bin };
+    },
+  });
+  try {
+    const call = async (method: string, path: string, data?: object) => {
+      const response = await page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${server.token}` },
+        data,
+      });
+      expect(response.ok(), `${method} ${path} ${response.status()}`).toBe(true);
+      return response.json();
+    };
+    const lastRow = async () => (await call("GET", "/bots/bot-a/messages")).messages.at(-1);
+
+    await page.goto(server.launchUrl);
+    await call("POST", "/setup/complete", {});
+    await call("PATCH", "/settings", {
+      providers: {
+        allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
+      },
+    });
+    await call("POST", "/bots", {
+      botId: "bot-a",
+      slug: "bot-a",
+      displayName: "bot-a",
+      role: "assistant",
+      agentHarness: "claude",
+      model: discoveredModel,
+    });
+
+    await page.goto(`${server.url}/bots/bot-a`);
+    const promptInput = page.getByTestId("bot-run-prompt-input");
+    const submitBtn = page.getByTestId("bot-run-submit-btn");
+    const stopBtn = page.getByTestId("bot-run-stop-btn");
+    const progressCard = page.getByTestId("bot-chat-progress");
+
+    await promptInput.fill("ASK-FIRST seed");
+    await submitBtn.click();
+    await expect
+      .poll(() => lastRow().then((row) => (row?.role === "assistant" ? row.phase : null)), {
+        timeout: 20_000,
+      })
+      .toBe("done");
+
+    let msgPostCount = 0;
+    const stopPosts: string[] = [];
+    const seenClientIds: string[] = [];
+    const holdRetry = Promise.withResolvers<void>();
+    const retrySeen = Promise.withResolvers<void>();
+    let retryStatus = 0;
+
+    const onRequest = (req: { method(): string; url(): string }) => {
+      const path = new URL(req.url()).pathname;
+      if (
+        /^\/api\/bots\/bot-a\/conversations\/[^/]+\/stop$/.test(path) &&
+        req.method() === "POST"
+      ) {
+        stopPosts.push(path);
+      }
+    };
+    page.on("request", onRequest);
+
+    let routeClosed = false;
+    await page.route("**/api/bots/bot-a/messages", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      msgPostCount += 1;
+      const body = JSON.parse(route.request().postData() ?? "{}");
+      seenClientIds.push(String(body.clientMessageId ?? ""));
+      if (msgPostCount === 1) {
+        const forwarded = await route.fetch();
+        expect(forwarded.status()).toBe(201);
+        await route.abort("failed");
+        return;
+      }
+      if (msgPostCount === 2) {
+        retrySeen.resolve();
+        await holdRetry.promise;
+        if (routeClosed) return;
+        const forwarded = await route.fetch();
+        retryStatus = forwarded.status();
+        if (!routeClosed) {
+          await route.fulfill({ response: forwarded });
+        }
+        return;
+      }
+      await route.continue();
+    });
+
+    try {
+      const attachInput = page.getByTestId("bot-attach-input");
+      await attachInput.setInputFiles({
+        name: "retry.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("hello retry"),
+      });
+      await promptInput.fill("ASK-FIRST attached");
+      await expect(submitBtn).toBeEnabled();
+      await submitBtn.click();
+      await expect.poll(() => msgPostCount, { timeout: 10_000 }).toBe(1);
+      await expect(promptInput).toHaveValue("ASK-FIRST attached");
+
+      await expect
+        .poll(
+          () =>
+            lastRow().then(
+              (row) => (row?.content ?? "").includes("ANSWER-FIRST") && row?.phase === "done",
+            ),
+          {
+            timeout: 20_000,
+          },
+        )
+        .toBe(true);
+      const finishedM1Id = (await lastRow()).messageId;
+
+      await expect
+        .poll(
+          async () =>
+            (await page.locator(`[data-testid="bot-chat-msg-${finishedM1Id}"]`).count()) > 0,
+          { timeout: 15_000 },
+        )
+        .toBe(true);
+
+      await submitBtn.click();
+      await retrySeen.promise;
+      expect(seenClientIds[1]).toBe(seenClientIds[0]);
+
+      await expect(stopBtn).toBeVisible({ timeout: 5_000 });
+      await expect(stopBtn).toBeEnabled();
+      await stopBtn.click();
+      await expect(stopBtn).toBeDisabled();
+      expect(stopPosts).toHaveLength(0);
+
+      holdRetry.resolve();
+      await expect.poll(() => retryStatus, { timeout: 15_000 }).toBe(200);
+      await expect(progressCard).toHaveCount(0, { timeout: 10_000 });
+      expect(stopPosts).toHaveLength(0);
+
+      await promptInput.fill("ASK-STOP after-dup");
+      await submitBtn.click();
+      await expect
+        .poll(
+          () =>
+            lastRow().then((row) =>
+              row?.messageId !== finishedM1Id && row?.role === "assistant" ? row.phase : null,
+            ),
+          { timeout: 15_000 },
+        )
+        .toBe("pending");
+      await expect(progressCard).toBeVisible({ timeout: 10_000 });
+      await expect(stopBtn).toBeVisible();
+      await expect(stopBtn).toBeEnabled();
+      expect(stopPosts).toHaveLength(0);
+
+      await stopBtn.click();
+      await expect.poll(() => stopPosts.length, { timeout: 10_000 }).toBe(1);
+      await expect
+        .poll(
+          () =>
+            lastRow().then((row) =>
+              row?.messageId !== finishedM1Id && row?.role === "assistant" ? row.phase : null,
+            ),
+          { timeout: 15_000 },
+        )
+        .toBe("failed");
+      await expect(progressCard).toHaveCount(0, { timeout: 10_000 });
+      expect((await call("GET", "/bots/bot-a")).bot?.state).toBe("active");
+    } finally {
+      routeClosed = true;
+      holdRetry.resolve();
+      page.off("request", onRequest);
+      await page.unroute("**/api/bots/bot-a/messages");
+    }
+  } finally {
+    await server.stop();
+  }
+});

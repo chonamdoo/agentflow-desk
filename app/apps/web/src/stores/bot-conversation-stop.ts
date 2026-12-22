@@ -215,10 +215,6 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
         lastMatchedIndex = i;
       }
       if (lastMatchedIndex >= 0) {
-        const hasNewerTurn = assistantRows
-          .slice(lastMatchedIndex + 1)
-          .some((row) => !isSameBotTurnMessageId(targetId, row.messageId));
-        if (hasNewerTurn) removeEntry(key, entry.token);
         return;
       }
       const hasOtherActiveTurn = assistantRows.some(

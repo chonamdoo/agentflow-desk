@@ -214,6 +214,18 @@ describe("bot-conversation-stop shared store", () => {
       makeRow({ messageId: "m3", phase: "pending", isFinal: false, seq: 4, createdAt: 1000 }),
       makeRow({ messageId: "m4", phase: "pending", isFinal: false, seq: 5, createdAt: 2000 }),
     ]);
+    expect(entryAt("bot-A", "conv-A")?.messageId).toBe("m3");
+
+    store.reconcileTranscript("bot-A", "conv-A", [
+      makeRow({ messageId: "m3", phase: "done", isFinal: true, seq: 4, createdAt: 1000 }),
+      makeRow({ messageId: "m4", phase: "pending", isFinal: false, seq: 5, createdAt: 2000 }),
+    ]);
+    expect(entryAt("bot-A", "conv-A")).toBeUndefined();
+
+    expect(store.requestStop("bot-A", "conv-A", "m4", null, send)).toBe(true);
+    store.reconcileTranscript("bot-A", "conv-A", [
+      makeRow({ messageId: "m5", phase: "pending", isFinal: false, seq: 6, createdAt: 3000 }),
+    ]);
     expect(entryAt("bot-A", "conv-A")).toBeUndefined();
   });
 

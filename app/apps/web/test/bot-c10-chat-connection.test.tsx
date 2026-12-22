@@ -20,7 +20,9 @@ import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspac
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
+import { BotsPage } from "@/routes/bots";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
+import { useBotDraftStore } from "@/stores/bot-drafts";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -1179,5 +1181,222 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     } finally {
       win.SpeechRecognition = prevRecognition;
     }
+  });
+
+  it("drops stop intent on duplicate 200 for a finished retry so the next message stays stoppable with 0 premature stop POSTs", async () => {
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-1", accountScope: "user-1" });
+    useBotDraftStore.getState().purgeAll();
+    const u0 = makeMessage({
+      messageId: "u-0",
+      botId: "bot-dup",
+      conversationId: "conv-dup",
+      role: "user",
+      seq: 1,
+      pageSeq: "1",
+      content: "첫 질문",
+      phase: "done",
+      isFinal: true,
+    });
+    const m0 = makeMessage({
+      messageId: "m-0",
+      botId: "bot-dup",
+      conversationId: "conv-dup",
+      role: "assistant",
+      seq: 2,
+      pageSeq: "2",
+      content: "첫 답변",
+      phase: "done",
+      isFinal: true,
+    });
+    const u1 = makeMessage({
+      messageId: "u-1",
+      botId: "bot-dup",
+      conversationId: "conv-dup",
+      role: "user",
+      seq: 3,
+      pageSeq: "3",
+      content: "첨부 질문",
+      phase: "done",
+      isFinal: true,
+    });
+    const m1 = makeMessage({
+      messageId: "m-1",
+      botId: "bot-dup",
+      conversationId: "conv-dup",
+      role: "assistant",
+      seq: 4,
+      pageSeq: "4",
+      content: "완료된 답변",
+      phase: "done",
+      isFinal: true,
+    });
+    const u2 = makeMessage({
+      messageId: "u-2",
+      botId: "bot-dup",
+      conversationId: "conv-dup",
+      role: "user",
+      seq: 5,
+      pageSeq: "5",
+      content: "다음 질문",
+      phase: "done",
+      isFinal: true,
+    });
+    const m2 = makeMessage({
+      messageId: "m-2",
+      botId: "bot-dup",
+      conversationId: "conv-dup",
+      role: "assistant",
+      seq: 6,
+      pageSeq: "6",
+      content: "",
+      phase: "pending",
+      isFinal: false,
+    });
+
+    let serverRows: BotChatMessageRow[] = [u0, m0];
+    let msgPostCount = 0;
+    const seenClientIds: string[] = [];
+    const stopPostPaths: string[] = [];
+    const retryGate = Promise.withResolvers<Response>();
+    const retrySeen = Promise.withResolvers<void>();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://127.0.0.1");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/bots" && method === "GET") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-dup",
+              slug: "bot-dup",
+              displayName: "Dup Bot",
+              kind: "specialist",
+              role: "테스트",
+              soulSha256: "a".repeat(64),
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (url.pathname === "/api/bots/bot-dup/messages" && method === "GET") {
+        return jsonResponse({
+          ok: true,
+          botId: "bot-dup",
+          conversationId: "conv-dup",
+          hasMore: false,
+          nextBeforeSeq: null,
+          messages: serverRows,
+        });
+      }
+      if (url.pathname === "/api/bots/bot-dup/messages" && method === "POST") {
+        msgPostCount += 1;
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+        seenClientIds.push(String(body.clientMessageId ?? ""));
+        if (msgPostCount === 1) {
+          serverRows = [u0, m0, u1, m1];
+          throw new TypeError("network lost after server commit");
+        }
+        if (msgPostCount === 2) {
+          retrySeen.resolve();
+          return retryGate.promise;
+        }
+        serverRows = [u0, m0, u1, m1, u2, m2];
+        return jsonResponse(
+          {
+            ok: true,
+            conversationId: "conv-dup",
+            userMessage: u2,
+            assistantMessage: m2,
+          },
+          201,
+        );
+      }
+      if (url.pathname === "/api/bots/bot-dup/conversations/conv-dup/stop" && method === "POST") {
+        stopPostPaths.push(url.pathname);
+        return jsonResponse({ ok: true, botId: "bot-dup", conversationId: "conv-dup" });
+      }
+      return jsonResponse({ runs: [], blocks: [], rooms: [], packs: [], cards: [], library: [] });
+    });
+
+    const view = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-chat-msg-m-0")).toBeTruthy();
+    });
+
+    const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const fileInput = screen.getByTestId("bot-attach-input") as HTMLInputElement;
+    const file = new File(["hello"], "note.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    fireEvent.change(input, { target: { value: "첨부 질문" } });
+    await waitFor(() => {
+      expect((screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+    await waitFor(() => {
+      expect(msgPostCount).toBe(1);
+    });
+
+    await waitFor(() => {
+      expect(input.value).toBe("첨부 질문");
+    });
+
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-chat-msg-m-1")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+    await retrySeen.promise;
+    expect(msgPostCount).toBe(2);
+    expect(seenClientIds[1]).toBe(seenClientIds[0]);
+
+    fireEvent.change(input, { target: { value: "" } });
+    const stopDuringRetry = screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
+    expect(stopDuringRetry.disabled).toBe(false);
+    fireEvent.click(stopDuringRetry);
+    expect(stopDuringRetry.disabled).toBe(true);
+    expect(stopPostPaths).toHaveLength(0);
+
+    await act(async () => {
+      retryGate.resolve(
+        jsonResponse(
+          {
+            ok: true,
+            duplicate: true,
+            conversationId: "conv-dup",
+            userMessage: u1,
+            assistantMessage: m1,
+          },
+          200,
+        ),
+      );
+      await retryGate.promise;
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(useBotConversationStopStore.getState().entries["bot-dup\0conv-dup"]).toBeUndefined();
+    });
+    expect(stopPostPaths).toHaveLength(0);
+
+    fireEvent.change(input, { target: { value: "다음 질문" } });
+    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+    await waitFor(() => {
+      expect(msgPostCount).toBe(3);
+      expect(screen.getByTestId("bot-chat-progress")).toBeTruthy();
+    });
+
+    const m2StopBtn = screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
+    expect(m2StopBtn.disabled).toBe(false);
+    expect(stopPostPaths).toHaveLength(0);
+    view.unmount();
   });
 });
