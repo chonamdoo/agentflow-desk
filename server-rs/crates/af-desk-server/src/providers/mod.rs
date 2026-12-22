@@ -1299,12 +1299,19 @@ pub struct ProviderCapabilitiesDto {
 
 const fn is_guardable_settings_dir(dir: &str) -> bool {
     let bytes = dir.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'.' {
+    if bytes.len() < 2 || bytes[0] != b'.' || (bytes.len() == 2 && bytes[1] == b'.') {
         return false;
     }
     let mut index = 1;
     while index < bytes.len() {
-        if matches!(bytes[index], b'/' | b'\\' | b'A'..=b'Z') {
+        let byte = bytes[index];
+        if byte < 0x20
+            || byte == 0x7f
+            || matches!(
+                byte,
+                b'/' | b'\\' | b'A'..=b'Z' | b'*' | b'?' | b' ' | b'\t' | b'\n' | b'\r'
+            )
+        {
             return false;
         }
         index += 1;
@@ -2631,10 +2638,15 @@ pub(crate) mod tests {
         for rejected in [
             "",
             ".",
+            "..",
             "plain",
             ".config/nested",
             ".config\\nested",
             ".Mixed",
+            ".glob*",
+            ".wild?",
+            ".with space",
+            ".tab\tname",
         ] {
             assert!(!is_guardable_settings_dir(rejected), "{rejected}");
         }

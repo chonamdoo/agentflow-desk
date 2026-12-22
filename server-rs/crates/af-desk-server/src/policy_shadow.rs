@@ -13,7 +13,7 @@ use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ConfigWritePolicyInput, ConfigWriteRoot, ElevationGrant, ModelResolutionInput, PolicyDecision,
     PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ProviderContractInput,
-    ResolvedModel, StopInput, collect_protected_login_dirs_from_env, effective_autonomy,
+    ResolvedModel, StopInput, collect_protected_login_dirs_with_env, effective_autonomy,
     effective_policy, has_protected_write_target, is_protected_config_write_target,
     normalize_provider_key, normalize_slash_path, resolve_path_for_policy,
     resolve_path_for_policy_strict,
@@ -1311,9 +1311,14 @@ fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
     env_vars
 }
 
-pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str>) -> Vec<String> {
-    let env_vars = registered_provider_home_env_vars();
-    let mut dirs = collect_protected_login_dirs_from_env(Some(data_dir), home, &env_vars);
+fn collect_protected_login_dirs_with_home_and_env(
+    data_dir: &Path,
+    home: Option<&str>,
+    provider_home_env_values: &[(&str, bool)],
+) -> Vec<String> {
+    let base_home_dirs = collect_protected_login_dirs_with_env(None, home, &[]);
+    let mut dirs =
+        collect_protected_login_dirs_with_env(Some(data_dir), home, provider_home_env_values);
     if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
         let home_path = PathBuf::from(home_raw);
         for descriptor in crate::providers::registered_descriptors() {
@@ -1324,16 +1329,35 @@ pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str
                     continue;
                 }
                 let prefix = format!("{candidate}/");
-                let covered = dirs
+                let covered_by_base_home = base_home_dirs
                     .iter()
                     .any(|existing| existing == &candidate || existing.starts_with(&prefix));
-                if !covered {
+                if !covered_by_base_home && !dirs.contains(&candidate) {
                     dirs.push(candidate);
                 }
             }
         }
     }
     dirs
+}
+
+pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str>) -> Vec<String> {
+    let env_vars = registered_provider_home_env_vars();
+    let owned: Vec<(String, bool)> = env_vars
+        .iter()
+        .filter_map(|(key, probe_fs)| {
+            std::env::var(key)
+                .ok()
+                .map(|val| val.trim().to_string())
+                .filter(|val| !val.is_empty())
+                .map(|val| (val, *probe_fs))
+        })
+        .collect();
+    let refs: Vec<(&str, bool)> = owned
+        .iter()
+        .map(|(val, probe_fs)| (val.as_str(), *probe_fs))
+        .collect();
+    collect_protected_login_dirs_with_home_and_env(data_dir, home, &refs)
 }
 
 pub fn collect_protected_login_dirs(data_dir: &Path) -> Vec<String> {
@@ -3349,6 +3373,43 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn env_var_under_provider_settings_dir_does_not_suppress_provider_root_protection() {
+        let home = "/af-login-dirs-env-home";
+        let nested_profile = format!("{home}/.synthetic/profile-a");
+        let nested_data = format!("{home}/.synthetic/nested-data");
+        let login_dirs = collect_protected_login_dirs_with_home_and_env(
+            Path::new(&nested_data),
+            Some(home),
+            &[(&nested_profile, true)],
+        );
+        let synthetic_root = format!("{home}/.synthetic");
+        assert!(
+            login_dirs.contains(&synthetic_root),
+            "env var under settings dir must not suppress root: {login_dirs:?}"
+        );
+        assert!(af_protocol::policy::is_protected_write_target(
+            &format!("{synthetic_root}/synthetic-login.json"),
+            &login_dirs
+        ));
+        assert!(af_protocol::policy::is_protected_write_target(
+            &format!("{synthetic_root}/profile-b/token"),
+            &login_dirs
+        ));
+        assert!(!af_protocol::policy::is_protected_write_target(
+            &format!("{synthetic_root}-notes/readme.md"),
+            &login_dirs
+        ));
+        assert!(
+            !login_dirs.contains(&format!("{home}/.gemini")),
+            "base sub-granularity for .gemini/antigravity-cli must be preserved: {login_dirs:?}"
+        );
+        assert!(
+            login_dirs.contains(&format!("{home}/.gemini/antigravity-cli")),
+            "{login_dirs:?}"
+        );
     }
 
     #[test]
