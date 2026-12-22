@@ -1,6 +1,6 @@
-import type { BringItOverSource } from "@codeden/contracts";
+import { BotCreateOptionsSchema, type BringItOverSource } from "@codeden/contracts";
 import type { InstallIntentPreview } from "@codeden/contracts/bots";
-import { type ChangeEvent, type FormEvent, useState } from "react";
+import { type ChangeEvent, type FormEvent, useRef, useState } from "react";
 import {
   AF_BTN_ACTION,
   AF_BTN_SECONDARY,
@@ -28,6 +28,12 @@ export interface BotImportPanelProps {
 
 type ImportSourceTab = "link" | "bundle" | "local";
 
+type LocalCandidatesState =
+  | { readonly status: "idle" | "loading" | "error" }
+  | { readonly status: "ready"; readonly candidates: readonly BringItOverSource[] };
+
+const LocalImportOptionsSchema = BotCreateOptionsSchema.pick({ importCandidates: true }).strip();
+
 function bufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let binary = "";
@@ -51,10 +57,13 @@ export function BotImportPanel({
   const [rawText, setRawText] = useState("");
   const [zipBase64, setZipBase64] = useState<string | null>(null);
   const [selectedAgentSlug, setSelectedAgentSlug] = useState<string | undefined>(undefined);
-  const [candidates, setCandidates] = useState<readonly BringItOverSource[]>(
-    initialCandidates ?? [],
+  const [localCandidates, setLocalCandidates] = useState<LocalCandidatesState>(() =>
+    initialCandidates
+      ? { status: "ready", candidates: initialCandidates.filter((c) => c.detected) }
+      : { status: "idle" },
   );
-  const [candidatesLoaded, setCandidatesLoaded] = useState(Boolean(initialCandidates));
+  const localRequestInFlight = useRef(false);
+  const latestPreviewRequest = useRef(0);
   const [busy, setBusy] = useState(false);
   const [committing, setCommitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -84,16 +93,39 @@ export function BotImportPanel({
     activeInstallPreview?.pack?.summary?.trim() ||
     "";
 
+  const detectedCandidates = localCandidates.status === "ready" ? localCandidates.candidates : [];
+
   const ensureLocalCandidates = async () => {
-    if (candidatesLoaded) return;
+    if (localRequestInFlight.current || localCandidates.status === "ready") return;
+    localRequestInFlight.current = true;
+    setLocalCandidates({ status: "loading" });
     try {
-      const opts = await fetchBotCreateOptions();
-      setCandidates(opts.importCandidates);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "로컬 봇 후보를 확인하지 못했습니다.");
+      const parsed = LocalImportOptionsSchema.safeParse(await fetchBotCreateOptions());
+      setLocalCandidates(
+        parsed.success
+          ? { status: "ready", candidates: parsed.data.importCandidates.filter((c) => c.detected) }
+          : { status: "error" },
+      );
+    } catch {
+      setLocalCandidates({ status: "error" });
     } finally {
-      setCandidatesLoaded(true);
+      localRequestInFlight.current = false;
     }
+  };
+
+  const selectSourceTab = (nextTab: ImportSourceTab) => {
+    if (committing) return;
+    if (nextTab !== sourceTab) {
+      latestPreviewRequest.current += 1;
+      setSourceTab(nextTab);
+      setBusy(false);
+      setErrorMsg(null);
+      setSelection(null);
+      setBlockedPreview(null);
+      setBlockers([]);
+      setSelectedAgentSlug(undefined);
+    }
+    if (nextTab === "local") void ensureLocalCandidates();
   };
 
   const applyOutcome = (outcome: Awaited<ReturnType<typeof fetchLinkTemplatePreview>>) => {
@@ -111,6 +143,8 @@ export function BotImportPanel({
   };
 
   const runPreview = async (agentOverride?: string) => {
+    latestPreviewRequest.current += 1;
+    const requestId = latestPreviewRequest.current;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -121,6 +155,7 @@ export function BotImportPanel({
           ...(expectedSha256.trim() ? { expectedSha256: expectedSha256.trim().toLowerCase() } : {}),
           ...(agentOverride ? { selectedAgentSlug: agentOverride } : {}),
         });
+        if (requestId !== latestPreviewRequest.current) return;
         applyOutcome(outcome);
       } else if (sourceTab === "bundle") {
         const outcome = await previewBundleImport({
@@ -128,13 +163,15 @@ export function BotImportPanel({
           ...(zipBase64 ? { zipBase64 } : { rawText }),
           ...(agentOverride ? { selectedAgentSlug: agentOverride } : {}),
         });
+        if (requestId !== latestPreviewRequest.current) return;
         applyOutcome(outcome);
       }
     } catch (err) {
+      if (requestId !== latestPreviewRequest.current) return;
       setSelection(null);
       setErrorMsg(err instanceof Error ? err.message : "가져오기 미리보기에 실패했습니다.");
     } finally {
-      setBusy(false);
+      if (requestId === latestPreviewRequest.current) setBusy(false);
     }
   };
 
@@ -163,10 +200,13 @@ export function BotImportPanel({
   };
 
   const handleLocalPreview = async (sourceId: BringItOverSource["sourceId"]) => {
+    latestPreviewRequest.current += 1;
+    const requestId = latestPreviewRequest.current;
     setBusy(true);
     setErrorMsg(null);
     try {
       const res = await previewLocalImport(sourceId);
+      if (requestId !== latestPreviewRequest.current) return;
       if (!res.ok) {
         setErrorMsg(res.messageKo ?? "로컬 환경 가져오기에 실패했습니다.");
         return;
@@ -197,11 +237,14 @@ export function BotImportPanel({
             },
           },
         });
+      } else {
+        setErrorMsg("로컬 가져오기에 실패했습니다.");
       }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "로컬 가져오기에 실패했습니다.");
+    } catch {
+      if (requestId !== latestPreviewRequest.current) return;
+      setErrorMsg("로컬 가져오기에 실패했습니다.");
     } finally {
-      setBusy(false);
+      if (requestId === latestPreviewRequest.current) setBusy(false);
     }
   };
 
@@ -250,7 +293,7 @@ export function BotImportPanel({
           <BotFilterButton
             active={sourceTab === "link"}
             data-testid="import-source-link-tab"
-            onClick={() => setSourceTab("link")}
+            onClick={() => selectSourceTab("link")}
             className="text-[length:var(--t-2xs)]"
           >
             링크·GitHub
@@ -258,7 +301,7 @@ export function BotImportPanel({
           <BotFilterButton
             active={sourceTab === "bundle"}
             data-testid="import-source-bundle-tab"
-            onClick={() => setSourceTab("bundle")}
+            onClick={() => selectSourceTab("bundle")}
             className="text-[length:var(--t-2xs)]"
           >
             파일·붙여넣기
@@ -266,10 +309,7 @@ export function BotImportPanel({
           <BotFilterButton
             active={sourceTab === "local"}
             data-testid="import-source-local-tab"
-            onClick={() => {
-              setSourceTab("local");
-              void ensureLocalCandidates();
-            }}
+            onClick={() => selectSourceTab("local")}
             className="text-[length:var(--t-2xs)]"
           >
             로컬 환경
@@ -369,25 +409,36 @@ export function BotImportPanel({
 
       {sourceTab === "local" ? (
         <div data-testid="local-import-sources" className="flex flex-wrap gap-2">
-          {candidates.filter((c) => c.detected).length === 0 ? (
+          {localCandidates.status === "loading" ? (
+            <p className="text-[length:var(--t-2xs)] text-muted-foreground">
+              로컬 봇을 확인하는 중입니다...
+            </p>
+          ) : null}
+          {localCandidates.status === "error" ? (
+            <div
+              role="alert"
+              style={toneSurfaceStyle("failed")}
+              className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
+            >
+              로컬 봇 후보를 확인하지 못했습니다. 로컬 환경 탭을 다시 눌러 주세요.
+            </div>
+          ) : null}
+          {localCandidates.status === "ready" && detectedCandidates.length === 0 ? (
             <p className="text-[11px] text-muted-foreground">감지된 로컬 봇 디렉터리가 없습니다.</p>
-          ) : (
-            candidates
-              .filter((c) => c.detected)
-              .map((candidate) => (
-                <button
-                  key={candidate.sourceId}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    void handleLocalPreview(candidate.sourceId);
-                  }}
-                  className={AF_BTN_SECONDARY}
-                >
-                  {candidate.label} 안전 미리보기
-                </button>
-              ))
-          )}
+          ) : null}
+          {detectedCandidates.map((candidate) => (
+            <button
+              key={candidate.sourceId}
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                void handleLocalPreview(candidate.sourceId);
+              }}
+              className={AF_BTN_SECONDARY}
+            >
+              {candidate.label} 안전 미리보기
+            </button>
+          ))}
         </div>
       ) : null}
 
