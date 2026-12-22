@@ -4,6 +4,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from contextlib import ExitStack
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +52,8 @@ TOOLCHAINS = {
     "server": [["rustc", "-vV"], ["cargo", "-V"]],
 }
 
-VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE"}
+VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
+                "CARGO_INCREMENTAL"}
 VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
 
 STATE_TASKS = ("server", "gpui")
@@ -299,15 +302,25 @@ def surroundings(task):
     return [variables, binaries, env_files, extra, state]
 
 
-def gpui_observe_required(task, args):
-    if task != "gpui" or sys.platform != "darwin":
-        return False
+def package_name(spec):
+    if "://" not in spec:
+        return spec.split("@", 1)[0].split(":", 1)[0]
+    url, _, fragment = spec.partition("#")
+    return re.split("[@:]", fragment)[0] if fragment[:1].isalpha() else url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+
+
+def manifest_package(path):
+    try:
+        return tomllib.loads(path.read_text()).get("package", {}).get("name")
+    except (OSError, ValueError):
+        return None
+
+
+def selects_package(name, args, folder):
     flags = iter(args[:args.index("--")] if "--" in args else args)
-    packages, excluded, named_tests = [], [], []
-    workspace = all_tests = other_targets = False
+    packages, excluded = [], []
+    workspace, manifest = False, None
     for flag in flags:
-        if flag in ("-h", "--help", "-V", "--version"):
-            return False
         if flag in ("--workspace", "--all"):
             workspace = True
         elif flag in ("-p", "--package"):
@@ -318,6 +331,36 @@ def gpui_observe_required(task, args):
             excluded.append(next(flags, ""))
         elif flag.startswith("--exclude="):
             excluded.append(flag.split("=", 1)[1])
+        elif flag == "--manifest-path":
+            manifest = next(flags, "")
+        elif flag.startswith("--manifest-path="):
+            manifest = flag.split("=", 1)[1]
+    if manifest and not packages and not workspace:
+        packages = [found for found in [manifest_package(ROOT / folder / manifest)] if found]
+
+    def matches(spec):
+        return fnmatch.fnmatchcase(name, package_name(spec))
+
+    return not any(map(matches, excluded)) and (workspace or not packages or any(map(matches, packages)))
+
+
+def server_test_features(task, args):
+    if task != "server" or not selects_package("af-desk-server", args, TASKS[task][1]):
+        return []
+    return ["--features", "af-desk-server/test-support"]
+
+
+def gpui_observe_required(task, args):
+    if task != "gpui" or sys.platform != "darwin" or not selects_package("desk-gpui", args, TASKS[task][1]):
+        return False
+    flags = iter(args[:args.index("--")] if "--" in args else args)
+    named_tests = []
+    all_tests = other_targets = False
+    for flag in flags:
+        if flag in ("-h", "--help", "-V", "--version"):
+            return False
+        if flag in ("-p", "--package", "--exclude", "--manifest-path"):
+            next(flags, None)
         elif flag in ("--all-targets", "--tests"):
             all_tests = True
         elif flag == "--test":
@@ -332,13 +375,6 @@ def gpui_observe_required(task, args):
         ):
             other_targets = True
 
-    def match_pkg(spec):
-        return fnmatch.fnmatchcase("desk-gpui", spec.split("@", 1)[0].split(":", 1)[0])
-
-    if any(match_pkg(spec) for spec in excluded) or (
-        packages and not workspace and not any(match_pkg(spec) for spec in packages)
-    ):
-        return False
     if all_tests or not (named_tests or other_targets):
         return True
     return any(fnmatch.fnmatchcase("settings_pane_layout", name) for name in named_tests)
@@ -546,6 +582,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
     if lane == "rust":
         env.setdefault("CARGO_BUILD_JOBS", "6")
+        env.pop("CARGO_INCREMENTAL", None)
     start = time.monotonic()
     tools = toolchain(task) if cacheable(task, args) else None
     with ExitStack() as stack:
@@ -568,7 +605,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             spent.append(admitted - start)
         if record and fingerprint(task, args, tools) != key:
             record = None
-        extra = gpui_observe_args(stack, env) if gpui_observe_required(task, args) else []
+        extra = gpui_observe_args(stack, env) if gpui_observe_required(task, args) else server_test_features(task, args)
         code, rss, cpu = execute(command + extra + args, ROOT / directory if directory else None, env)
         if record and code == 0 and fingerprint(task, args, tools) == key:
             mark(record)
