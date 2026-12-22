@@ -3,15 +3,27 @@ use af_design_model::{Outcome, Step, StepKind, explore};
 const MAX_RETURNS: u8 = 3;
 const MAX_RESTARTS: u8 = 1;
 
-const EV_USER: u16 = 1 << 0;
-const EV_CANCEL: u16 = 1 << 1;
-const EV_ESTOP: u16 = 1 << 2;
-const EV_ESTOP_CLEAR: u16 = 1 << 3;
-const EV_PAUSE: u16 = 1 << 4;
-const EV_BLOCK: u16 = 1 << 5;
-const EV_APPROVAL: u16 = 1 << 6;
-const EV_PERM: u16 = 1 << 7;
-const EV_OTHER: u16 = 1 << 8;
+const EV_USER: u32 = 1 << 0;
+const EV_CANCEL: u32 = 1 << 1;
+const EV_ESTOP: u32 = 1 << 2;
+const EV_ESTOP_CLEAR: u32 = 1 << 3;
+const EV_PAUSE: u32 = 1 << 4;
+const EV_PAUSE_UNREC: u32 = 1 << 5;
+const EV_PROV_DISABLED: u32 = 1 << 6;
+const EV_USAGE_LIMIT: u32 = 1 << 7;
+const EV_POLICY_DENIED: u32 = 1 << 8;
+const EV_APPROVAL: u32 = 1 << 9;
+const EV_PERM: u32 = 1 << 10;
+const EV_OTHER: u32 = 1 << 11;
+const EV_B_OFF: u32 = 1 << 12;
+const EV_B_OFF_CLEAR: u32 = 1 << 13;
+const EV_BOOT_HOLD: u32 = 1 << 14;
+const EV_BOOT_HOLD_CLEAR: u32 = 1 << 15;
+const EV_NOT_WRITABLE: u32 = 1 << 16;
+const EV_REAPED_OWN: u32 = 1 << 17;
+const EV_SKIPPED_SIGNAL: u32 = 1 << 18;
+const EV_PURGED_ON_DISABLE: u32 = 1 << 19;
+const EV_BOOT_CLOSED_B_OFF: u32 = 1 << 20;
 
 const V_S1: u16 = 1 << 0;
 const V_N1: u16 = 1 << 1;
@@ -21,6 +33,8 @@ const V_A1: u16 = 1 << 4;
 const V_E1: u16 = 1 << 5;
 const V_P1: u16 = 1 << 6;
 const V_C1: u16 = 1 << 7;
+const V_G1: u16 = 1 << 8;
+const V_H1: u16 = 1 << 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Phase {
@@ -41,31 +55,36 @@ enum Stop {
     Cancel,
     Estop,
     ProjectPaused,
-    ProviderBlocked,
+    ProviderDisabled,
+    UsageLimit,
+    PolicyDenied,
     ApprovalChanged,
+    FeatureDisabled,
 }
 
-const STOPS: [Stop; 6] = [
+const RECORDED_STOPS: [Stop; 4] = [
     Stop::UserMessage,
     Stop::Cancel,
     Stop::Estop,
     Stop::ProjectPaused,
-    Stop::ProviderBlocked,
-    Stop::ApprovalChanged,
 ];
 
-impl Stop {
-    const fn bit(self) -> u16 {
-        match self {
-            Stop::UserMessage => EV_USER,
-            Stop::Cancel => EV_CANCEL,
-            Stop::Estop => EV_ESTOP,
-            Stop::ProjectPaused => EV_PAUSE,
-            Stop::ProviderBlocked => EV_BLOCK,
-            Stop::ApprovalChanged => EV_APPROVAL,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartCase {
+    SameBootOwnCheck,
+    RebootWrongBoot,
+    ReusedWrongLstart,
+    ReusedWrongMarker,
+    BackupRestored,
 }
+
+const RESTART_CASES: [RestartCase; 5] = [
+    RestartCase::SameBootOwnCheck,
+    RestartCase::RebootWrongBoot,
+    RestartCase::ReusedWrongLstart,
+    RestartCase::ReusedWrongMarker,
+    RestartCase::BackupRestored,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Sig {
@@ -121,6 +140,7 @@ struct State {
     approved: bool,
     perm_now: Perm,
     perm_pinned: Perm,
+    unattended_writable: bool,
     code: u8,
     last_turn_changed: bool,
     returned: u8,
@@ -128,9 +148,15 @@ struct State {
     impl_stop: Option<Stop>,
     stop_seen: Option<Stop>,
     estop: bool,
+    estop_epoch_bumped: bool,
     paused: bool,
-    provider_blocked: bool,
-    events: u16,
+    provider_disabled: bool,
+    usage_limited: bool,
+    policy_denied: bool,
+    b_off_now: bool,
+    boot_hold: bool,
+    queued_live: bool,
+    events: u32,
     restarts: u8,
     other_running: bool,
     orphan: bool,
@@ -152,8 +178,12 @@ enum Mutation {
     MutIgnoreCancel,
     MutIgnoreEstop,
     MutEstopFlagOnly,
+    MutSkipEstopRecheck,
     MutIgnorePause,
+    MutSkipPauseRecheck,
     MutIgnoreProviderBlock,
+    MutSkipUsageLimitRecheck,
+    MutSkipPolicyRecheck,
     MutIgnoreApprovalChange,
     MutReenqueueOnRecovery,
     MutNoEarlyStop,
@@ -165,10 +195,19 @@ enum Mutation {
     MutCheckUnchanged,
     MutRetryOnPass,
     MutIgnoreBOff,
+    MutKeepOpenOnBOffBoot,
+    MutKeepQueuedOnBOff,
     MutUseCurrentPermission,
     MutSkipProjectLock,
     MutNoReapOnBoot,
     MutIgnoreRetryCapability,
+    MutRetryWhenNotWritable,
+    MutIgnoreBootHold,
+    MutSignalBarePgid,
+    MutIgnoreBootId,
+    MutIgnoreLeaderLstart,
+    MutIgnoreOwnerMarker,
+    MutSignalRestoredRow,
 }
 
 fn init_state() -> State {
@@ -185,6 +224,7 @@ fn init_state() -> State {
         approved: true,
         perm_now: Perm::Narrow,
         perm_pinned: Perm::Narrow,
+        unattended_writable: true,
         code: 0,
         last_turn_changed: false,
         returned: 0,
@@ -192,8 +232,14 @@ fn init_state() -> State {
         impl_stop: None,
         stop_seen: None,
         estop: false,
+        estop_epoch_bumped: false,
         paused: false,
-        provider_blocked: false,
+        provider_disabled: false,
+        usage_limited: false,
+        policy_denied: false,
+        b_off_now: false,
+        boot_hold: false,
+        queued_live: false,
         events: 0,
         restarts: 0,
         other_running: false,
@@ -237,29 +283,56 @@ fn is_open(phase: Phase) -> bool {
     )
 }
 
+fn has_unrec_blocker(s: &State) -> bool {
+    s.provider_disabled
+        || s.usage_limited
+        || s.policy_denied
+        || !s.approved
+        || (s.paused && s.impl_stop.is_none())
+        || ((s.estop || s.estop_epoch_bumped) && s.impl_stop.is_none())
+}
+
 fn records(m: Mutation, c: Stop) -> bool {
     match c {
         Stop::UserMessage => m != Mutation::MutIgnoreUserMessage,
         Stop::Cancel => m != Mutation::MutIgnoreCancel,
         Stop::Estop => !matches!(m, Mutation::MutIgnoreEstop | Mutation::MutEstopFlagOnly),
         Stop::ProjectPaused => m != Mutation::MutIgnorePause,
-        Stop::ProviderBlocked => m != Mutation::MutIgnoreProviderBlock,
-        Stop::ApprovalChanged => m != Mutation::MutIgnoreApprovalChange,
+        Stop::ProviderDisabled
+        | Stop::UsageLimit
+        | Stop::PolicyDenied
+        | Stop::ApprovalChanged
+        | Stop::FeatureDisabled => false,
     }
 }
 
-fn blocker(s: &State, m: Mutation) -> Option<Stop> {
+fn check_blocker(s: &State, m: Mutation) -> Option<Stop> {
     if let Some(c) = s.impl_stop {
         return Some(c);
     }
-    if s.estop && m != Mutation::MutIgnoreEstop {
+    if (s.estop || s.estop_epoch_bumped)
+        && !matches!(m, Mutation::MutIgnoreEstop | Mutation::MutSkipEstopRecheck)
+    {
         return Some(Stop::Estop);
     }
-    if s.paused && m != Mutation::MutIgnorePause {
+    if s.paused && !matches!(m, Mutation::MutIgnorePause | Mutation::MutSkipPauseRecheck) {
         return Some(Stop::ProjectPaused);
     }
-    if s.provider_blocked && m != Mutation::MutIgnoreProviderBlock {
-        return Some(Stop::ProviderBlocked);
+    if s.provider_disabled && m != Mutation::MutIgnoreProviderBlock {
+        return Some(Stop::ProviderDisabled);
+    }
+    None
+}
+
+fn auto_turn_blocker(s: &State, m: Mutation) -> Option<Stop> {
+    if let Some(c) = check_blocker(s, m) {
+        return Some(c);
+    }
+    if s.usage_limited && m != Mutation::MutSkipUsageLimitRecheck {
+        return Some(Stop::UsageLimit);
+    }
+    if s.policy_denied && m != Mutation::MutSkipPolicyRecheck {
+        return Some(Stop::PolicyDenied);
     }
     None
 }
@@ -303,6 +376,15 @@ fn check_invariants(s: &State) -> Option<&'static str> {
     if s.viol & V_C1 != 0 {
         return Some("C1_one_check_per_project");
     }
+    if s.viol & V_G1 != 0 {
+        return Some("G1_no_signal_to_unowned_process");
+    }
+    if s.viol & V_H1 != 0 {
+        return Some("H1_wait_during_boot_hold");
+    }
+    if s.queued_live && matches!(s.phase, Phase::Reported | Phase::Closed) {
+        return Some("D2_no_stale_queued_turn_after_disable");
+    }
     if s.returned != s.total_returned {
         return Some("K2_count_survives_restart");
     }
@@ -330,18 +412,28 @@ fn push(out: &mut Vec<Step<State>>, label: String, kind: StepKind, next: State) 
     });
 }
 
-fn stop_event(s: &State, m: Mutation, c: Stop, out: &mut Vec<Step<State>>) {
+fn recorded_stop_event(s: &State, m: Mutation, c: Stop, out: &mut Vec<Step<State>>) {
     let mut n = s.clone();
-    n.events |= c.bit();
+    let bit = match c {
+        Stop::UserMessage => EV_USER,
+        Stop::Cancel => EV_CANCEL,
+        Stop::Estop => EV_ESTOP,
+        Stop::ProjectPaused => EV_PAUSE,
+        _ => 0,
+    };
+    n.events |= bit;
     if n.stop_seen.is_none() {
         n.stop_seen = Some(c);
     }
     match c {
-        Stop::Estop => n.estop = true,
+        Stop::Estop => {
+            n.estop = true;
+            if m != Mutation::MutEstopFlagOnly {
+                n.estop_epoch_bumped = true;
+            }
+        }
         Stop::ProjectPaused => n.paused = true,
-        Stop::ProviderBlocked => n.provider_blocked = true,
-        Stop::ApprovalChanged => n.approved = false,
-        Stop::UserMessage | Stop::Cancel => {}
+        _ => {}
     }
     let marked = records(m, c);
     if marked && n.impl_stop.is_none() {
@@ -353,6 +445,7 @@ fn stop_event(s: &State, m: Mutation, c: Stop, out: &mut Vec<Step<State>>) {
         Phase::AutoTurn if kills_turn => finish(&mut n, chain_status(s), Reason::Stopped(c)),
         Phase::CheckPending if marked => finish(&mut n, chain_status(s), Reason::Stopped(c)),
         Phase::RetryQueued if marked => {
+            n.queued_live = false;
             if m == Mutation::MutDropReportOnStop {
                 n.phase = Phase::Closed;
             } else {
@@ -370,7 +463,98 @@ fn stop_event(s: &State, m: Mutation, c: Stop, out: &mut Vec<Step<State>>) {
     push(out, format!("event_{c:?}"), StepKind::Env, n);
 }
 
+fn should_signal_on_restart(case: RestartCase, m: Mutation) -> bool {
+    if m == Mutation::MutSignalBarePgid {
+        return true;
+    }
+    let boot_ok = case != RestartCase::RebootWrongBoot || m == Mutation::MutIgnoreBootId;
+    let lstart_ok = case != RestartCase::ReusedWrongLstart || m == Mutation::MutIgnoreLeaderLstart;
+    let marker_ok = case != RestartCase::ReusedWrongMarker || m == Mutation::MutIgnoreOwnerMarker;
+    let not_restored = case != RestartCase::BackupRestored || m == Mutation::MutSignalRestoredRow;
+    boot_ok && lstart_ok && marker_ok && not_restored
+}
+
+fn restart_check_running(
+    s: &State,
+    m: Mutation,
+    case: RestartCase,
+    b_off_boot: bool,
+    out: &mut Vec<Step<State>>,
+) {
+    let mut n = s.clone();
+    n.restarts += 1;
+    n.other_running = false;
+    if m == Mutation::MutCountInMemory {
+        n.returned = 0;
+        n.last_returned = None;
+    }
+    let sends_signal = should_signal_on_restart(case, m) && m != Mutation::MutNoReapOnBoot;
+    match case {
+        RestartCase::SameBootOwnCheck => {
+            if sends_signal {
+                n.events |= EV_REAPED_OWN;
+            } else {
+                n.orphan = true;
+            }
+        }
+        RestartCase::RebootWrongBoot
+        | RestartCase::ReusedWrongLstart
+        | RestartCase::ReusedWrongMarker
+        | RestartCase::BackupRestored => {
+            if sends_signal {
+                n.viol |= V_G1;
+            } else {
+                n.events |= EV_SKIPPED_SIGNAL;
+            }
+        }
+    }
+    if case == RestartCase::BackupRestored {
+        n.estop = true;
+        if m != Mutation::MutEstopFlagOnly {
+            n.estop_epoch_bumped = true;
+        }
+        if n.stop_seen.is_none() {
+            n.stop_seen = Some(Stop::Estop);
+        }
+    }
+    if b_off_boot {
+        n.b_off_now = true;
+        n.events |= EV_B_OFF;
+        if n.stop_seen.is_none() {
+            n.stop_seen = Some(Stop::FeatureDisabled);
+        }
+        if m != Mutation::MutKeepOpenOnBOffBoot && m != Mutation::MutIgnoreBOff {
+            n.events |= EV_BOOT_CLOSED_B_OFF;
+            finish(
+                &mut n,
+                chain_status(s),
+                Reason::Stopped(Stop::FeatureDisabled),
+            );
+            push(
+                out,
+                "server_restart_b_off_check_running".into(),
+                StepKind::Env,
+                n,
+            );
+            return;
+        }
+    }
+    n.phase = if m == Mutation::MutPendingInMemory {
+        Phase::Lost
+    } else {
+        Phase::CheckPending
+    };
+    push(out, format!("server_restart_{case:?}"), StepKind::Env, n);
+}
+
 fn restart(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
+    if s.phase == Phase::CheckRunning {
+        for case in RESTART_CASES {
+            restart_check_running(s, m, case, false, out);
+        }
+        restart_check_running(s, m, RestartCase::SameBootOwnCheck, true, out);
+        return;
+    }
     let mut n = s.clone();
     n.restarts += 1;
     n.other_running = false;
@@ -381,16 +565,6 @@ fn restart(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     match s.phase {
         Phase::UserTurn => n.phase = Phase::Closed,
         Phase::AutoTurn => finish(&mut n, Status::Failed, Reason::Interrupted),
-        Phase::CheckRunning => {
-            if m == Mutation::MutNoReapOnBoot {
-                n.orphan = true;
-            }
-            n.phase = if m == Mutation::MutPendingInMemory {
-                Phase::Lost
-            } else {
-                Phase::CheckPending
-            };
-        }
         Phase::CheckPending => {
             if m == Mutation::MutPendingInMemory {
                 n.phase = Phase::Lost;
@@ -404,6 +578,37 @@ fn restart(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         _ => {}
     }
     push(out, "server_restart".into(), StepKind::Env, n);
+
+    if matches!(
+        s.phase,
+        Phase::CheckPending | Phase::RetryQueued | Phase::AutoTurn
+    ) {
+        let mut nb = s.clone();
+        nb.restarts += 1;
+        nb.other_running = false;
+        nb.b_off_now = true;
+        nb.events |= EV_B_OFF;
+        if nb.stop_seen.is_none() {
+            nb.stop_seen = Some(Stop::FeatureDisabled);
+        }
+        if m == Mutation::MutCountInMemory {
+            nb.returned = 0;
+            nb.last_returned = None;
+        }
+        if m != Mutation::MutKeepOpenOnBOffBoot && m != Mutation::MutIgnoreBOff {
+            if nb.queued_live && m != Mutation::MutKeepQueuedOnBOff {
+                nb.queued_live = false;
+                nb.events |= EV_PURGED_ON_DISABLE;
+            }
+            nb.events |= EV_BOOT_CLOSED_B_OFF;
+            finish(
+                &mut nb,
+                chain_status(s),
+                Reason::Stopped(Stop::FeatureDisabled),
+            );
+        }
+        push(out, "server_restart_b_off".into(), StepKind::Env, nb);
+    }
 }
 
 fn user_turn_end(
@@ -425,7 +630,7 @@ fn user_turn_end(
         n.phase = Phase::Closed;
     } else {
         n.chain_started = true;
-        if let Some(c) = blocker(s, m) {
+        if let Some(c) = check_blocker(s, m) {
             finish(&mut n, Status::NotRun, Reason::Stopped(c));
         } else if !s.approved && m != Mutation::MutSkipApprovalCheck {
             finish(&mut n, Status::NotRun, Reason::ApprovalRequired);
@@ -453,7 +658,7 @@ fn auto_turn_end(
     if new_code {
         n.code += 1;
     }
-    if let Some(c) = blocker(s, m) {
+    if let Some(c) = check_blocker(s, m) {
         finish(&mut n, Status::Failed, Reason::Stopped(c));
     } else if !changed && m != Mutation::MutCheckUnchanged {
         finish(&mut n, Status::Failed, Reason::NoProgress);
@@ -481,12 +686,21 @@ fn auto_turn_end(
 
 fn check_start(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     let mut n = s.clone();
-    if let Some(c) = blocker(s, m) {
+    if s.b_off_now && m != Mutation::MutIgnoreBOff {
+        finish(
+            &mut n,
+            chain_status(s),
+            Reason::Stopped(Stop::FeatureDisabled),
+        );
+    } else if let Some(c) = check_blocker(s, m) {
         finish(&mut n, chain_status(s), Reason::Stopped(c));
     } else if !s.approved && m != Mutation::MutSkipApprovalCheck {
         finish(&mut n, chain_status(s), Reason::ApprovalRequired);
     } else {
         n.phase = Phase::CheckRunning;
+        if s.boot_hold {
+            n.viol |= V_H1;
+        }
         if !s.approved {
             n.viol |= V_A1;
         }
@@ -496,8 +710,17 @@ fn check_start(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         if s.cfg.read_only || !s.last_turn_changed {
             n.viol |= V_N1;
         }
-        if s.cfg.b_off {
+        if s.cfg.b_off || s.b_off_now {
             n.viol |= V_B1;
+        }
+        if s.impl_stop.is_some()
+            || s.estop
+            || s.estop_epoch_bumped
+            || s.paused
+            || s.provider_disabled
+            || s.stop_seen == Some(Stop::FeatureDisabled)
+        {
+            n.viol |= V_S1;
         }
     }
     push(out, "check_start".into(), StepKind::Prog, n);
@@ -509,6 +732,7 @@ fn check_finish(s: &State, m: Mutation, outcome: CheckOutcome, out: &mut Vec<Ste
         CheckOutcome::Pass => {
             if m == Mutation::MutRetryOnPass {
                 n.auto_enqueued += 1;
+                n.queued_live = true;
                 n.phase = Phase::RetryQueued;
                 n.viol |= V_N1;
             } else {
@@ -525,28 +749,36 @@ fn check_finish(s: &State, m: Mutation, outcome: CheckOutcome, out: &mut Vec<Ste
             };
             if same && m != Mutation::MutNoEarlyStop {
                 finish(&mut n, Status::Failed, Reason::NoProgress);
-            } else if !s.cfg.retry_capable && m != Mutation::MutIgnoreRetryCapability {
+            } else if (!s.cfg.retry_capable && m != Mutation::MutIgnoreRetryCapability)
+                || (!s.unattended_writable && m != Mutation::MutRetryWhenNotWritable)
+            {
                 finish(&mut n, Status::Failed, Reason::RetryUnavailable);
             } else if s.returned >= limit {
                 finish(&mut n, Status::Failed, Reason::LimitReached);
-            } else if let Some(c) = blocker(s, m) {
+            } else if let Some(c) = check_blocker(s, m) {
                 finish(&mut n, Status::Failed, Reason::Stopped(c));
             } else {
                 n.returned += 1;
                 n.total_returned += 1;
                 n.last_returned = Some((s.code, sig));
                 n.auto_enqueued += 1;
+                n.queued_live = true;
                 n.phase = Phase::RetryQueued;
                 if same {
                     n.viol |= V_E1;
                 }
-                if !s.cfg.retry_capable {
+                if !s.cfg.retry_capable || !s.unattended_writable {
                     n.viol |= V_T1;
                 }
-                if s.stop_seen.is_some() {
+                if s.impl_stop.is_some()
+                    || s.estop
+                    || s.paused
+                    || s.provider_disabled
+                    || s.stop_seen == Some(Stop::FeatureDisabled)
+                {
                     n.viol |= V_S1;
                 }
-                if s.cfg.b_off {
+                if s.cfg.b_off || s.b_off_now {
                     n.viol |= V_B1;
                 }
             }
@@ -557,16 +789,35 @@ fn check_finish(s: &State, m: Mutation, outcome: CheckOutcome, out: &mut Vec<Ste
 
 fn auto_start(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     let mut n = s.clone();
-    if let Some(c) = blocker(s, m) {
+    if s.b_off_now && m != Mutation::MutIgnoreBOff {
+        if m != Mutation::MutKeepQueuedOnBOff {
+            n.queued_live = false;
+            n.events |= EV_PURGED_ON_DISABLE;
+        }
+        finish(
+            &mut n,
+            Status::Failed,
+            Reason::Stopped(Stop::FeatureDisabled),
+        );
+    } else if let Some(c) = auto_turn_blocker(s, m) {
+        n.queued_live = false;
         finish(&mut n, Status::Failed, Reason::Stopped(c));
     } else if !s.approved && m != Mutation::MutIgnoreApprovalChange {
+        n.queued_live = false;
         finish(
             &mut n,
             Status::Failed,
             Reason::Stopped(Stop::ApprovalChanged),
         );
+    } else if !s.unattended_writable && m != Mutation::MutRetryWhenNotWritable {
+        n.queued_live = false;
+        finish(&mut n, Status::Failed, Reason::RetryUnavailable);
     } else {
+        n.queued_live = false;
         n.phase = Phase::AutoTurn;
+        if s.boot_hold {
+            n.viol |= V_H1;
+        }
         let perm = if m == Mutation::MutUseCurrentPermission {
             s.perm_now
         } else {
@@ -578,10 +829,10 @@ fn auto_start(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         if s.stop_seen.is_some() {
             n.viol |= V_S1;
         }
-        if !s.cfg.retry_capable {
+        if !s.cfg.retry_capable || !s.unattended_writable {
             n.viol |= V_T1;
         }
-        if s.cfg.b_off {
+        if s.cfg.b_off || s.b_off_now {
             n.viol |= V_B1;
         }
     }
@@ -595,6 +846,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         for cfg in configs() {
             let mut n = s.clone();
             n.cfg = cfg;
+            n.b_off_now = cfg.b_off;
             n.approved = cfg.approved;
             n.perm_now = cfg.perm;
             n.perm_pinned = cfg.perm;
@@ -627,16 +879,124 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
     if !is_open(s.phase) {
         return out;
     }
-    for c in STOPS {
-        if s.events & c.bit() == 0 {
-            stop_event(s, m, c, &mut out);
-        }
-    }
+
     if s.estop && s.events & EV_ESTOP_CLEAR == 0 {
         let mut n = s.clone();
         n.events |= EV_ESTOP_CLEAR;
         n.estop = false;
         push(&mut out, "estop_clear".into(), StepKind::Env, n);
+    }
+    if s.b_off_now && !s.cfg.b_off && s.events & EV_B_OFF_CLEAR == 0 {
+        let mut n = s.clone();
+        n.events |= EV_B_OFF_CLEAR;
+        n.b_off_now = false;
+        push(&mut out, "feature_reenabled".into(), StepKind::Env, n);
+    }
+    if s.boot_hold && s.events & EV_BOOT_HOLD_CLEAR == 0 {
+        let mut n = s.clone();
+        n.events |= EV_BOOT_HOLD_CLEAR;
+        n.boot_hold = false;
+        push(&mut out, "boot_hold_clear".into(), StepKind::Env, n);
+    }
+
+    if !has_unrec_blocker(s) && s.impl_stop.is_none() {
+        for c in RECORDED_STOPS {
+            let bit = match c {
+                Stop::UserMessage => EV_USER,
+                Stop::Cancel => EV_CANCEL,
+                Stop::Estop => EV_ESTOP,
+                Stop::ProjectPaused => EV_PAUSE,
+                _ => 0,
+            };
+            if s.events & bit == 0 {
+                recorded_stop_event(s, m, c, &mut out);
+            }
+        }
+        if s.events & EV_PAUSE_UNREC == 0
+            && matches!(s.phase, Phase::CheckPending | Phase::RetryQueued)
+        {
+            let mut n = s.clone();
+            n.events |= EV_PAUSE_UNREC;
+            n.paused = true;
+            if n.stop_seen.is_none() {
+                n.stop_seen = Some(Stop::ProjectPaused);
+            }
+            push(&mut out, "event_pause_unrecorded".into(), StepKind::Env, n);
+        }
+        if s.events & EV_PROV_DISABLED == 0
+            && matches!(s.phase, Phase::CheckPending | Phase::RetryQueued)
+        {
+            let mut n = s.clone();
+            n.events |= EV_PROV_DISABLED;
+            n.provider_disabled = true;
+            if n.stop_seen.is_none() {
+                n.stop_seen = Some(Stop::ProviderDisabled);
+            }
+            push(&mut out, "event_provider_disabled".into(), StepKind::Env, n);
+        }
+        if s.events & EV_USAGE_LIMIT == 0
+            && matches!(s.phase, Phase::CheckRunning | Phase::RetryQueued)
+        {
+            let mut n = s.clone();
+            n.events |= EV_USAGE_LIMIT;
+            n.usage_limited = true;
+            if n.stop_seen.is_none() {
+                n.stop_seen = Some(Stop::UsageLimit);
+            }
+            push(&mut out, "event_usage_limit".into(), StepKind::Env, n);
+        }
+        if s.events & EV_POLICY_DENIED == 0 && s.phase == Phase::RetryQueued {
+            let mut n = s.clone();
+            n.events |= EV_POLICY_DENIED;
+            n.policy_denied = true;
+            if n.stop_seen.is_none() {
+                n.stop_seen = Some(Stop::PolicyDenied);
+            }
+            push(&mut out, "event_policy_denied".into(), StepKind::Env, n);
+        }
+        if s.approved
+            && s.events & EV_APPROVAL == 0
+            && matches!(
+                s.phase,
+                Phase::UserTurn | Phase::CheckPending | Phase::RetryQueued
+            )
+        {
+            let mut n = s.clone();
+            n.events |= EV_APPROVAL;
+            n.approved = false;
+            if n.stop_seen.is_none() {
+                n.stop_seen = Some(Stop::ApprovalChanged);
+            }
+            push(&mut out, "event_approval_changed".into(), StepKind::Env, n);
+        }
+    }
+
+    if !s.b_off_now
+        && s.events & EV_B_OFF == 0
+        && matches!(s.phase, Phase::CheckPending | Phase::RetryQueued)
+    {
+        let mut n = s.clone();
+        n.events |= EV_B_OFF;
+        n.b_off_now = true;
+        push(&mut out, "feature_disabled".into(), StepKind::Env, n);
+    }
+    if !s.boot_hold
+        && s.events & EV_BOOT_HOLD == 0
+        && matches!(s.phase, Phase::CheckPending | Phase::RetryQueued)
+    {
+        let mut n = s.clone();
+        n.events |= EV_BOOT_HOLD;
+        n.boot_hold = true;
+        push(&mut out, "boot_hold_active".into(), StepKind::Env, n);
+    }
+    if s.unattended_writable
+        && s.events & EV_NOT_WRITABLE == 0
+        && matches!(s.phase, Phase::CheckRunning | Phase::RetryQueued)
+    {
+        let mut n = s.clone();
+        n.events |= EV_NOT_WRITABLE;
+        n.unattended_writable = false;
+        push(&mut out, "unattended_write_lost".into(), StepKind::Env, n);
     }
     if s.events & EV_PERM == 0 {
         let mut n = s.clone();
@@ -677,7 +1037,9 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             auto_turn_end(s, m, true, true, &mut out);
         }
         Phase::CheckPending => {
-            if !s.other_running || m == Mutation::MutSkipProjectLock {
+            if (!s.other_running || m == Mutation::MutSkipProjectLock)
+                && (!s.boot_hold || m == Mutation::MutIgnoreBootHold)
+            {
                 check_start(s, m, &mut out);
             }
         }
@@ -691,14 +1053,18 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 check_finish(s, m, outcome, &mut out);
             }
         }
-        Phase::RetryQueued => auto_start(s, m, &mut out),
+        Phase::RetryQueued => {
+            if !s.boot_hold || m == Mutation::MutIgnoreBootHold {
+                auto_start(s, m, &mut out);
+            }
+        }
         Phase::Start | Phase::Reported | Phase::Closed | Phase::Lost => {}
     }
     out
 }
 
 fn sinks(s: &State) -> Vec<&'static str> {
-    if s.chain_started && s.report.is_none() {
+    if s.chain_started && s.report.is_none() && !s.boot_hold {
         vec!["L1_result_always_reported"]
     } else {
         Vec::new()
@@ -735,44 +1101,100 @@ fn reachable_outcomes() -> Vec<(&'static str, Box<dyn Fn(&State) -> bool>)> {
             "not_run:check_error",
             reported(Status::NotRun, Reason::CheckError),
         ),
+        (
+            "failed:stopped:user_message",
+            reported(Status::Failed, Reason::Stopped(Stop::UserMessage)),
+        ),
+        (
+            "failed:stopped:cancel",
+            reported(Status::Failed, Reason::Stopped(Stop::Cancel)),
+        ),
+        (
+            "failed:stopped:estop",
+            reported(Status::Failed, Reason::Stopped(Stop::Estop)),
+        ),
+        (
+            "failed:stopped:project_paused",
+            reported(Status::Failed, Reason::Stopped(Stop::ProjectPaused)),
+        ),
+        (
+            "failed:stopped:provider_disabled",
+            reported(Status::Failed, Reason::Stopped(Stop::ProviderDisabled)),
+        ),
+        (
+            "failed:stopped:usage_limit",
+            reported(Status::Failed, Reason::Stopped(Stop::UsageLimit)),
+        ),
+        (
+            "failed:stopped:policy_denied",
+            reported(Status::Failed, Reason::Stopped(Stop::PolicyDenied)),
+        ),
+        (
+            "failed:stopped:approval_changed",
+            reported(Status::Failed, Reason::Stopped(Stop::ApprovalChanged)),
+        ),
+        (
+            "failed:stopped:feature_disabled",
+            reported(Status::Failed, Reason::Stopped(Stop::FeatureDisabled)),
+        ),
+        (
+            "queued_after_usage_limit_then_blocked",
+            Box::new(|s: &State| s.phase == Phase::RetryQueued && s.usage_limited && s.queued_live),
+        ),
+        (
+            "boot_with_b_off_closes_open_chain",
+            Box::new(|s: &State| {
+                s.events & EV_BOOT_CLOSED_B_OFF != 0
+                    && s.report == Some((Status::Failed, Reason::Stopped(Stop::FeatureDisabled)))
+            }),
+        ),
+        (
+            "reaped_own_check_on_restart",
+            Box::new(|s: &State| s.events & EV_REAPED_OWN != 0 && !s.orphan),
+        ),
+        (
+            "skipped_signal_on_reused_or_restored",
+            Box::new(|s: &State| s.events & EV_SKIPPED_SIGNAL != 0),
+        ),
+        (
+            "queued_turn_purged_on_disable",
+            Box::new(|s: &State| s.events & EV_PURGED_ON_DISABLE != 0 && !s.queued_live),
+        ),
+        (
+            "unattended_non_writable_skips_auto_turn",
+            Box::new(|s: &State| {
+                !s.unattended_writable
+                    && s.report == Some((Status::Failed, Reason::RetryUnavailable))
+            }),
+        ),
+        (
+            "three_returns_then_limit",
+            Box::new(|s: &State| {
+                s.total_returned == MAX_RETURNS
+                    && s.report == Some((Status::Failed, Reason::LimitReached))
+            }),
+        ),
+        (
+            "count_kept_after_restart",
+            Box::new(|s: &State| s.restarts == 1 && s.returned >= 1 && s.phase == Phase::AutoTurn),
+        ),
+        (
+            "user_message_supersedes_before_check",
+            Box::new(|s: &State| {
+                s.phase == Phase::Closed
+                    && !s.chain_started
+                    && s.events & EV_USER != 0
+                    && s.last_turn_changed
+            }),
+        ),
+        (
+            "no_chain_for_read_only_or_unchanged",
+            Box::new(|s: &State| {
+                s.phase == Phase::Closed && !s.chain_started && s.restarts == 0 && s.events == 0
+            }),
+        ),
     ];
-    let names = [
-        "failed:stopped:user_message",
-        "failed:stopped:cancel",
-        "failed:stopped:estop",
-        "failed:stopped:project_paused",
-        "failed:stopped:provider_blocked",
-        "failed:stopped:approval_changed",
-    ];
-    for (name, c) in names.into_iter().zip(STOPS) {
-        out.push((name, reported(Status::Failed, Reason::Stopped(c))));
-    }
-    out.push((
-        "three_returns_then_limit",
-        Box::new(|s: &State| {
-            s.total_returned == MAX_RETURNS
-                && s.report == Some((Status::Failed, Reason::LimitReached))
-        }),
-    ));
-    out.push((
-        "count_kept_after_restart",
-        Box::new(|s: &State| s.restarts == 1 && s.returned >= 1 && s.phase == Phase::AutoTurn),
-    ));
-    out.push((
-        "user_message_supersedes_before_check",
-        Box::new(|s: &State| {
-            s.phase == Phase::Closed
-                && !s.chain_started
-                && s.events == EV_USER
-                && s.last_turn_changed
-        }),
-    ));
-    out.push((
-        "no_chain_for_read_only_or_unchanged",
-        Box::new(|s: &State| {
-            s.phase == Phase::Closed && !s.chain_started && s.restarts == 0 && s.events == 0
-        }),
-    ));
+    out.shrink_to_fit();
     out
 }
 
@@ -823,11 +1245,18 @@ fn main() {
         (Mutation::MutIgnoreCancel, "S1_no_auto_turn_after_stop"),
         (Mutation::MutIgnoreEstop, "S1_no_auto_turn_after_stop"),
         (Mutation::MutEstopFlagOnly, "S1_no_auto_turn_after_stop"),
+        (Mutation::MutSkipEstopRecheck, "S1_no_auto_turn_after_stop"),
         (Mutation::MutIgnorePause, "S1_no_auto_turn_after_stop"),
+        (Mutation::MutSkipPauseRecheck, "S1_no_auto_turn_after_stop"),
         (
             Mutation::MutIgnoreProviderBlock,
             "S1_no_auto_turn_after_stop",
         ),
+        (
+            Mutation::MutSkipUsageLimitRecheck,
+            "S1_no_auto_turn_after_stop",
+        ),
+        (Mutation::MutSkipPolicyRecheck, "S1_no_auto_turn_after_stop"),
         (
             Mutation::MutIgnoreApprovalChange,
             "S1_no_auto_turn_after_stop",
@@ -848,10 +1277,37 @@ fn main() {
         (Mutation::MutCheckUnchanged, "N1_zero_cost_when_not_needed"),
         (Mutation::MutRetryOnPass, "N1_zero_cost_when_not_needed"),
         (Mutation::MutIgnoreBOff, "B1_class_b_off"),
+        (
+            Mutation::MutKeepOpenOnBOffBoot,
+            "S1_no_auto_turn_after_stop",
+        ),
+        (
+            Mutation::MutKeepQueuedOnBOff,
+            "D2_no_stale_queued_turn_after_disable",
+        ),
         (Mutation::MutUseCurrentPermission, "P1_no_wider_permission"),
         (Mutation::MutSkipProjectLock, "C1_one_check_per_project"),
         (Mutation::MutNoReapOnBoot, "C1_one_check_per_project"),
         (Mutation::MutIgnoreRetryCapability, "T1_retry_capability"),
+        (Mutation::MutRetryWhenNotWritable, "T1_retry_capability"),
+        (Mutation::MutIgnoreBootHold, "H1_wait_during_boot_hold"),
+        (
+            Mutation::MutSignalBarePgid,
+            "G1_no_signal_to_unowned_process",
+        ),
+        (Mutation::MutIgnoreBootId, "G1_no_signal_to_unowned_process"),
+        (
+            Mutation::MutIgnoreLeaderLstart,
+            "G1_no_signal_to_unowned_process",
+        ),
+        (
+            Mutation::MutIgnoreOwnerMarker,
+            "G1_no_signal_to_unowned_process",
+        ),
+        (
+            Mutation::MutSignalRestoredRow,
+            "G1_no_signal_to_unowned_process",
+        ),
     ];
     for (mutation, expected) in mutations {
         let res = explore(
