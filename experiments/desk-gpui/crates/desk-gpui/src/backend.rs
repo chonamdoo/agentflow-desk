@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
-use desk_protocol::work_tasks::{UnfinishedWork, WorkTaskControl};
+use desk_protocol::work_tasks::{UnfinishedWork, WorkTaskControl, unfinished_work_titles};
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
     AfAbortOutcome, AfAttachRetryRequest, AfCheckCompositionResponse, AfCompositionListResponse,
@@ -434,7 +434,7 @@ pub enum BackendMsg {
     },
     WorkTaskControlled {
         task_id: String,
-        result: Result<(), String>,
+        result: Result<(), ResumeFailure>,
     },
     WorkTasksUpdated(desk_protocol::work_tasks::WorkTasksUpdated),
     WorkRequestLoaded {
@@ -578,7 +578,7 @@ pub enum BackendMsg {
     SessionArchived {
         project_id: String,
         session_id: String,
-        result: Result<(), String>,
+        result: Result<(), ArchiveFailure>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -4040,8 +4040,10 @@ impl BackendController {
                 Some(client) => client
                     .control_work_task(&session_id, &task_id, WorkTaskControl::Resume)
                     .await
-                    .map_err(|err| work_tasks_error_ko(&err).to_string()),
-                None => Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+                    .map_err(|err| resume_failure(&err)),
+                None => Err(ResumeFailure::Refused(
+                    "서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.",
+                )),
             };
             let _ = backend
                 .ui_tx
@@ -4430,7 +4432,9 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
                 session_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err(ArchiveFailure::Refused(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )),
             });
             return;
         };
@@ -4446,7 +4450,7 @@ impl BackendController {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok(())
                 }
-                Err(err) => Err(format_archive_session_error(&err)),
+                Err(err) => Err(archive_failure(&err, unfinished)),
             };
             let _ = tx
                 .send(BackendMsg::SessionArchived {
@@ -12022,7 +12026,43 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     Duration::from_millis(jittered.min(max_ms))
 }
 
-pub const WORK_TASKS_ACTIVE_MESSAGE: &str = "아직 끝나지 않은 작업이 있어요.";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveFailure {
+    WorkUnfinished,
+    WorkNotStopped(Vec<String>),
+    Refused(String),
+}
+
+fn archive_failure(err: &DeskError, asked: Option<UnfinishedWork>) -> ArchiveFailure {
+    match (unfinished_work_titles(err), asked) {
+        (Some(titles), Some(_)) => ArchiveFailure::WorkNotStopped(titles),
+        (Some(_), None) => ArchiveFailure::WorkUnfinished,
+        (None, _) => ArchiveFailure::Refused(format_archive_session_error(err)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeFailure {
+    NothingToResume(&'static str),
+    Refused(&'static str),
+}
+
+fn resume_failure(err: &DeskError) -> ResumeFailure {
+    let code = match err {
+        DeskError::HttpStatus {
+            status: 409,
+            message,
+        } => message.as_str(),
+        _ => "",
+    };
+    if code.contains("task_already_done") {
+        return ResumeFailure::NothingToResume("이미 끝난 작업이에요.");
+    }
+    if code.contains("work_task_not_running") {
+        return ResumeFailure::NothingToResume("지금은 이어서 할 수 없는 작업이에요.");
+    }
+    ResumeFailure::Refused(work_tasks_error_ko(err))
+}
 
 fn work_tasks_error_ko(err: &DeskError) -> &'static str {
     let code = match err {
@@ -12052,9 +12092,6 @@ fn format_archive_session_error(err: &DeskError) -> String {
         }
         DeskError::HttpStatus { status, message } => {
             let lower = message.to_ascii_lowercase();
-            if lower.contains("work_tasks_active") {
-                return WORK_TASKS_ACTIVE_MESSAGE.to_string();
-            }
             if lower.contains("af_run_not_ended") {
                 return "진행 중인 작업은 삭제할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
                     .to_string();
@@ -16193,6 +16230,57 @@ Idle: 2
             classify_approval_request_badge(&cancelled_val, true),
             "취소됨"
         );
+    }
+
+    fn conflict(body: serde_json::Value) -> DeskError {
+        DeskError::HttpStatus {
+            status: 409,
+            message: body.to_string(),
+        }
+    }
+
+    #[test]
+    fn unfinished_work_is_asked_once_and_then_only_what_could_not_stop_is_named() {
+        let shared: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../design/fixtures/pm-work-tasks/responses.json"
+        ))
+        .expect("shared responses");
+        let row = shared["list"]["tasks"][0].clone();
+        let title = row["title"].as_str().expect("title").to_string();
+        let left = conflict(serde_json::json!({
+            "error": {"code": "work_tasks_active", "message": "Some work tasks are not finished"},
+            "tasks": [row],
+        }));
+        assert_eq!(archive_failure(&left, None), ArchiveFailure::WorkUnfinished);
+        assert_eq!(
+            archive_failure(&left, Some(UnfinishedWork::Stop)),
+            ArchiveFailure::WorkNotStopped(vec![title])
+        );
+        let other = conflict(serde_json::json!({"error": {"code": "af_run_not_ended"}}));
+        assert!(matches!(
+            archive_failure(&other, Some(UnfinishedWork::Stop)),
+            ArchiveFailure::Refused(reason) if reason.contains("진행 중인 작업")
+        ));
+    }
+
+    #[test]
+    fn resuming_finished_work_is_told_and_not_shown_as_an_error() {
+        for (code, notice) in [
+            ("task_already_done", "이미 끝난 작업이에요."),
+            (
+                "work_task_not_running",
+                "지금은 이어서 할 수 없는 작업이에요.",
+            ),
+        ] {
+            assert_eq!(
+                resume_failure(&conflict(serde_json::json!({"error": {"code": code}}))),
+                ResumeFailure::NothingToResume(notice)
+            );
+        }
+        assert!(matches!(
+            resume_failure(&conflict(serde_json::json!({"error": {"code": "estop_active"}}))),
+            ResumeFailure::Refused(reason) if reason.contains("전체 정지")
+        ));
     }
 
     #[test]

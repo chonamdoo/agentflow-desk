@@ -423,8 +423,8 @@ fn approval_body(content: &str) -> Value {
 
 fn send_content() -> Value {
     json!({
-        "connectorId": "team", "kind": "slack", "accountLabel": "홍보 채널", "botId": "publisher",
-        "recipients": ["#launch", "#general"], "subject": "신청 안내",
+        "connectorId": "team-mail", "kind": "gmail", "accountLabel": "홍보 메일", "botId": "publisher",
+        "recipients": ["press@example.com", "partner@example.com"], "subject": "신청 안내",
         "body": "내일 10시에 신청을 엽니다.\n자리는 스무 개예요.", "threadId": null
     })
 }
@@ -432,7 +432,7 @@ fn send_content() -> Value {
 fn send_body() -> Value {
     request_body(
         "send",
-        "홍보 채널(으)로 보낼까요?",
+        "홍보 메일(으)로 보낼까요?",
         send_content(),
         json!([]),
     )

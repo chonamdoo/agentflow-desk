@@ -560,7 +560,8 @@ mod tests {
         let send = detail("sendOpen");
         assert!(
             matches!(&send.content, WorkRequestContent::Send(send)
-                if send.recipients == ["#launch"] && send.subject.as_deref() == Some("신청 안내")),
+                if send.recipients == ["press@example.com", "partner@example.com"]
+                    && send.subject.as_deref() == Some("신청 안내")),
             "{send:?}"
         );
         assert!(

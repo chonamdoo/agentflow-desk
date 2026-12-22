@@ -8,6 +8,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 
+use crate::backend::ResumeFailure;
 use crate::diff_pane::InspectorTab;
 use crate::selectable_text::SharedChatTextSelection;
 use crate::swarm_batches::SwarmBatchPresentation;
@@ -321,13 +322,22 @@ impl DeskApp {
     pub(crate) fn finish_work_resume(
         &mut self,
         task_id: String,
-        result: Result<(), String>,
+        result: Result<(), ResumeFailure>,
         cx: &mut Context<Self>,
     ) {
         if self.work.resuming.as_deref() == Some(task_id.as_str()) {
             self.work.resuming = None;
         }
-        self.work.resume_error = result.err().map(|message| (task_id, message));
+        self.work.resume_error = None;
+        match result {
+            Ok(()) => {}
+            Err(ResumeFailure::NothingToResume(notice)) => {
+                self.action_notice = Some((notice.to_string(), false));
+            }
+            Err(ResumeFailure::Refused(reason)) => {
+                self.work.resume_error = Some((task_id, reason.to_string()));
+            }
+        }
         self.refresh_work_board();
         cx.notify();
     }

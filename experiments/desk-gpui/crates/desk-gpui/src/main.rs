@@ -1521,6 +1521,11 @@ pub(crate) enum PendingDeleteConfirm {
         project_id: String,
         session_id: String,
     },
+    WorkNotStopped {
+        project_id: String,
+        session_id: String,
+        titles: Vec<String>,
+    },
     Bot {
         bot_id: String,
         bot_name: String,
@@ -1596,6 +1601,15 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
             project_id,
             session_id,
             unfinished: Some(UnfinishedWork::Stop),
+        },
+        PendingDeleteConfirm::WorkNotStopped {
+            project_id,
+            session_id,
+            ..
+        } => DeleteConfirmBackendAction::ArchiveSession {
+            project_id,
+            session_id,
+            unfinished: Some(UnfinishedWork::Keep),
         },
         PendingDeleteConfirm::Bot { bot_id, .. } => {
             DeleteConfirmBackendAction::DeleteBot { bot_id }
@@ -1674,6 +1688,20 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
                 confirm_label: "모두 멈추기",
             }
         }
+        PendingDeleteConfirm::WorkNotStopped { titles, .. } => {
+            let target = titles.join(", ");
+            let prefix = "멈추지 못한 작업: ";
+            DeleteConfirmDialogCopy {
+                title: "멈추지 못한 작업이 있어요",
+                body: format!("{prefix}{target}"),
+                secondary_body: Some(
+                    "나머지는 멈췄고 대화는 아직 삭제하지 않았어요. 삭제하면 이 작업은 계속돼요."
+                        .to_string(),
+                ),
+                highlight_range: prefix.len()..prefix.len() + target.len(),
+                confirm_label: "작업은 두고 삭제",
+            }
+        }
         PendingDeleteConfirm::Bot { bot_name, .. } => {
             let target = if bot_name.trim().is_empty() {
                 "봇"
@@ -1714,9 +1742,10 @@ fn prune_pending_delete_confirm(
                     .iter()
                     .any(|t| t.session_id.as_deref() == Some(session_id.as_str()))
         }),
-        Some(PendingDeleteConfirm::UnfinishedWork { project_id, .. }) => {
-            projects.iter().any(|p| p.id == *project_id)
-        }
+        Some(
+            PendingDeleteConfirm::UnfinishedWork { project_id, .. }
+            | PendingDeleteConfirm::WorkNotStopped { project_id, .. },
+        ) => projects.iter().any(|p| p.id == *project_id),
         Some(PendingDeleteConfirm::Bot { .. }) => true,
     };
     if keep {
@@ -15282,15 +15311,28 @@ impl DeskApp {
                         cx.notify();
                     }
                     Err(err) => {
-                        if err == backend::WORK_TASKS_ACTIVE_MESSAGE {
-                            self.pending_delete_confirm =
+                        let ask = match err {
+                            backend::ArchiveFailure::WorkUnfinished => {
                                 Some(PendingDeleteConfirm::UnfinishedWork {
                                     project_id,
                                     session_id: session_id.clone(),
-                                });
+                                })
+                            }
+                            backend::ArchiveFailure::WorkNotStopped(titles) => {
+                                Some(PendingDeleteConfirm::WorkNotStopped {
+                                    project_id,
+                                    session_id: session_id.clone(),
+                                    titles,
+                                })
+                            }
+                            backend::ArchiveFailure::Refused(reason) => {
+                                self.action_notice = Some((reason, true));
+                                None
+                            }
+                        };
+                        if ask.is_some() {
+                            self.pending_delete_confirm = ask;
                             self.pending_delete_confirm_focus = true;
-                        } else {
-                            self.action_notice = Some((err, true));
                         }
                         if needs_rollback {
                             if let Some(prev) = rollback

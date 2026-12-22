@@ -34,6 +34,28 @@ impl UnfinishedWork {
     }
 }
 
+pub fn unfinished_work_titles(err: &DeskError) -> Option<Vec<String>> {
+    let DeskError::HttpStatus {
+        status: 409,
+        message,
+    } = err
+    else {
+        return None;
+    };
+    let body: Value = serde_json::from_str(message).ok()?;
+    if body["error"]["code"] != "work_tasks_active" {
+        return None;
+    }
+    let titles = body["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|task| task["title"].as_str())
+        .map(str::to_string)
+        .collect();
+    Some(titles)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkTasksUpdated {
     pub session_id: String,

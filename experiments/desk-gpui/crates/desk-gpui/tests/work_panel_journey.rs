@@ -29,7 +29,9 @@ use crate::thread_pane::slash_commands::{
 use crate::work_panel::WorkPanelEvent;
 use crate::work_request::{WorkAnswer, WorkRequestBody};
 use crate::work_request_card::WorkRequestAction;
-use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
+use crate::{
+    CenterMode, DeskApp, PendingDeleteConfirm, build_app_keybindings, platform_titlebar_options,
+};
 
 const WAIT: Duration = Duration::from_secs(20);
 const WINDOW_HEIGHT: f32 = 900.0;
@@ -344,6 +346,10 @@ impl Server<'_> {
             .ok_or_else(|| format!("no {name} in the list: {status} {board}"))
     }
 
+    fn session(&self, id: &str) -> Value {
+        self.ok("GET", &format!("/api/sessions/{id}"), None)["session"].clone()
+    }
+
     fn finished(&self, pm: &str, name: &str) -> bool {
         self.task(pm, name)
             .is_ok_and(|task| task["status"] == "done")
@@ -545,7 +551,7 @@ impl Stage<'_> {
         self.window
             .update(self.cx, |_, window, cx| {
                 for event in events {
-                    window.dispatch_event(event, cx);
+                    window.observe_dispatch_event(event, cx);
                 }
             })
             .map_err(|err| err.to_string())
@@ -1059,6 +1065,85 @@ async fn paused_work_resumes_once(stage: &mut Stage<'_>, world: &World<'_>) -> R
     Ok(())
 }
 
+async fn finished_work_is_told_and_not_resumed(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+    backend: &Arc<BackendController>,
+) -> Result<(), String> {
+    let copy = world.server.task(&world.pm, "copy")?;
+    let before = world.provider.turns().len();
+    backend.resume_work_task(
+        world.pm.clone(),
+        copy["id"].as_str().unwrap_or_default().to_string(),
+    );
+    stage
+        .until("a plain notice about finished work", |app, _| {
+            app.action_notice == Some(("이미 끝난 작업이에요.".to_string(), false))
+        })
+        .await?;
+    check(
+        world.provider.turns().len() == before && world.server.finished(&world.pm, "copy"),
+        "finished work must stay finished",
+    )
+}
+
+async fn deleting_the_conversation_asks_about_unfinished_work(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let post = world.server.task(&world.pm, "post")?;
+    let pm = world.pm.clone();
+    stage.update(|app, cx| {
+        let project = app.active_project_id.clone().unwrap_or_default();
+        app.open_task_delete_confirm(&project, &pm, cx);
+    })?;
+    stage.press("delete-confirm-submit", |app, cx| {
+        app.confirm_pending_delete(cx);
+    })?;
+    stage
+        .until("the question about unfinished work", |app, _| {
+            matches!(
+                app.pending_delete_confirm,
+                Some(PendingDeleteConfirm::UnfinishedWork { .. })
+            )
+        })
+        .await?;
+    check(
+        world.server.session(&world.pm)["archivedAt"].is_null(),
+        "asking must not archive the conversation",
+    )?;
+    stage.shows(
+        &["작업을 어떻게 할까요?", "작업은 계속", "모두 멈추기"],
+        &[],
+    )?;
+    stage.capture("8-unfinished-work")?;
+    stage.press("delete-confirm-submit", |app, cx| {
+        app.confirm_pending_delete(cx);
+    })?;
+    let server = &world.server;
+    stage
+        .until_real("the archived conversation", || {
+            !server.session(&world.pm)["archivedAt"].is_null()
+        })
+        .await?;
+    stage
+        .until("the closed question", |app, _| {
+            app.pending_delete_confirm.is_none()
+                && app.active_session_id.as_deref() != Some(world.pm.as_str())
+        })
+        .await?;
+    let path = format!(
+        "/api/sessions/{}/work-tasks/{}",
+        world.pm,
+        post["id"].as_str().unwrap_or_default()
+    );
+    let stopped = server.ok("GET", &path, None);
+    check(
+        stopped["task"]["status"] == "paused" && stopped["task"]["reason"] == "user",
+        &format!("the unfinished task must be stopped by the person: {stopped}"),
+    )
+}
+
 async fn narrow_window_folds_the_panel(stage: &mut Stage<'_>) -> Result<(), String> {
     stage.resize(SIDE_PANEL_MIN_WINDOW - 1.0).await?;
     check(
@@ -1118,12 +1203,18 @@ async fn run_journey(
     println!("work_panel_journey: send back and approve PASSED");
     paused_work_resumes_once(stage, world).await?;
     println!("work_panel_journey: resume once PASSED");
-    narrow_window_folds_the_panel(stage).await
+    finished_work_is_told_and_not_resumed(stage, world, backend).await?;
+    println!("work_panel_journey: finished work PASSED");
+    narrow_window_folds_the_panel(stage).await?;
+    println!("work_panel_journey: narrow window PASSED");
+    deleting_the_conversation_asks_about_unfinished_work(stage, world).await?;
+    println!("work_panel_journey: delete with unfinished work PASSED");
+    Ok(())
 }
 
 pub fn run() {
     let journey = Arc::new(Journey {
-        root: make_temp_dir("af-work-panel-journey"),
+        root: make_temp_dir("af-pm-split-journey"),
         server: Mutex::new(None),
     });
     let panic_journey = Arc::clone(&journey);
