@@ -101,23 +101,24 @@ test("a phone limited to one project reads only that project's QA evidence", asy
       data: { scope, code: (await issued.json()).code, deviceName: "Phone A" },
     });
     expect(paired.status()).toBe(200);
-    const { sessionToken } = await paired.json();
+    const { sessionToken, boundHost } = await paired.json();
 
     const phone = { authorization: `Bearer ${sessionToken}` };
-    const listed = async (headers: Record<string, string>, query = "") => {
-      const response = await request.get(`${url}${query}`, { headers });
+    const phoneUrl = `http://${boundHost}/api/qa-evidence`;
+    const listed = async (base: string, headers: Record<string, string>, query = "") => {
+      const response = await request.get(`${base}${query}`, { headers });
       expect(response.status(), query).toBe(200);
       const { records } = QaEvidenceListResponse.parse(await response.json());
       return records.map((record) => record.evidenceId).sort();
     };
-    expect(await listed(owner)).toEqual(Object.values(ids).sort());
-    expect(await listed(phone)).toEqual([ids["proj-a"]]);
-    expect(await listed(phone, "?projectId=proj-b")).toEqual([]);
+    expect(await listed(url, owner)).toEqual(Object.values(ids).sort());
+    expect(await listed(phoneUrl, phone)).toEqual([ids["proj-a"]]);
+    expect(await listed(phoneUrl, phone, "?projectId=proj-b")).toEqual([]);
 
-    const allowed = await request.get(`${url}/${ids["proj-a"]}`, { headers: phone });
+    const allowed = await request.get(`${phoneUrl}/${ids["proj-a"]}`, { headers: phone });
     expect(QaEvidenceRecord.parse(await allowed.json()).projectId).toBe("proj-a");
-    const hidden = await request.get(`${url}/${ids["proj-b"]}`, { headers: phone });
-    const missing = await request.get(`${url}/qa-missing`, { headers: phone });
+    const hidden = await request.get(`${phoneUrl}/${ids["proj-b"]}`, { headers: phone });
+    const missing = await request.get(`${phoneUrl}/qa-missing`, { headers: phone });
     expect([hidden.status(), missing.status()]).toEqual([404, 404]);
     expect((await hidden.text()).replace(ids["proj-b"] ?? "", "qa-missing")).toBe(
       await missing.text(),
