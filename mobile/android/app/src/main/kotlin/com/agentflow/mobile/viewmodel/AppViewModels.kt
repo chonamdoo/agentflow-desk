@@ -3382,6 +3382,9 @@ class SettingsViewModel @Inject constructor(
     private val mutableLimitNotice = MutableStateFlow<DeskRealtimeEvent.ProviderLimitReached?>(null)
     val activeLimitNotice: StateFlow<DeskRealtimeEvent.ProviderLimitReached?> = mutableLimitNotice.asStateFlow()
 
+    private val mutableLimitResets = MutableStateFlow<Map<String, Long?>>(emptyMap())
+    val limitResets: StateFlow<Map<String, Long?>> = mutableLimitResets.asStateFlow()
+
     private val estopChannel = Channel<Boolean>(Channel.BUFFERED)
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
 
@@ -3415,7 +3418,10 @@ class SettingsViewModel @Inject constructor(
             deskRealtime.observeEvents().collect { event ->
                 when (event) {
                     is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
-                    is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
+                    is DeskRealtimeEvent.ProviderLimitReached -> {
+                        mutableLimitResets.update { it + (event.sessionId to event.resetsAtEpochMs) }
+                        mutableLimitNotice.value = event
+                    }
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
                     else -> Unit
                 }
@@ -3426,7 +3432,8 @@ class SettingsViewModel @Inject constructor(
     fun resetAccountFailoverForConnectionChange() {
         loadJob?.cancel(); loadGeneration += 1; connectionEpoch += 1
         failoverSnapshot = AccountFailoverSnapshot(); providerErrors = emptyMap()
-        mutableFailoverToast.value = null; mutableLimitNotice.value = null; mutableAccountFailover.value = AccountFailoverUiState()
+        mutableFailoverToast.value = null; mutableLimitNotice.value = null; mutableLimitResets.value = emptyMap()
+        mutableAccountFailover.value = AccountFailoverUiState()
     }
 
     fun dismissFailoverToast() { mutableFailoverToast.value = null }

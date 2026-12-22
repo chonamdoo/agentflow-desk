@@ -5,7 +5,6 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.*
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
-import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import org.junit.Assert.*
@@ -103,40 +102,6 @@ class AccountFailoverSettingsTest {
         composeRule.onNodeWithText("한도 도달 (0%)").assertIsDisplayed()
         composeRule.onAllNodesWithText("자동 전환", substring = true).assertCountEquals(0)
         composeRule.onAllNodesWithText("다음에 묻지 않기", substring = true).assertCountEquals(0)
-    }
-
-    @Test
-    fun limitNoticeDialogOmitsDoNotAskAgainAndAutoSwitchControls() {
-        val notice = DeskRealtimeEvent.ProviderLimitReached(
-            sessionId = "s1",
-            projectId = "p1",
-            provider = "codex",
-            model = "gpt-5",
-            accountId = "cx1",
-            accountLabel = "계정 1",
-            resetsAt = "16:20",
-            allBackupsLimited = false,
-            recommendedBackupAccountId = "cx2",
-            recommendedBackupAccountLabel = "계정 2",
-            message = "한도 도달",
-            lastPrompt = null,
-            timestampEpochMs = 1234L,
-        )
-
-        composeRule.setContent {
-            AgentFlowTheme {
-                LimitNoticeDialog(
-                    notice = notice,
-                    onOpenSettings = {},
-                    onDismiss = {},
-                )
-            }
-        }
-
-        composeRule.onNodeWithText("Codex 구독 한도에 도달했습니다").assertIsDisplayed()
-        composeRule.onNodeWithText("16:20", substring = true).assertIsDisplayed()
-        composeRule.onAllNodesWithTag("limit-modal-do-not-ask").assertCountEquals(0)
-        composeRule.onAllNodesWithText("자동 전환 켜기").assertCountEquals(0)
     }
 
     @Test

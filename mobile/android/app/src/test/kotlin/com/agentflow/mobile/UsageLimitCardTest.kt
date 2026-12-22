@@ -1,0 +1,164 @@
+package com.agentflow.mobile
+
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.ui.screens.LimitNoticeDialog
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.UsageLimitUi
+import com.agentflow.mobile.ui.screens.usageLimitBody
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import java.time.Instant
+import java.time.ZoneId
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w320dp-h1200dp-xhdpi")
+class UsageLimitCardTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val seoul = ZoneId.of("Asia/Seoul")
+    private val now = Instant.parse("2026-12-23T03:00:00Z").toEpochMilli()
+    private var opened = 0
+
+    private fun at(iso: String) = Instant.parse(iso).toEpochMilli()
+
+    private fun limit(resetsAt: Long? = null, resumes: Boolean? = null, canPick: Boolean = false) =
+        UsageLimitUi(now, resetsAt, resumes, canPick) { opened += 1 }
+
+    private fun failure(id: String, position: Int, code: String) = SessionItemDto(
+        sessionId = "s-1",
+        turnId = "t",
+        position = position,
+        item = Json.parseToJsonElement("""{"id":"$id","kind":"error","status":"failed","error":{"code":"$code","message":"Claude 사용 한도에 도달했습니다"}}"""),
+    )
+
+    private fun messages(vararg items: SessionItemDto): List<ProjectSessionMessage> =
+        DeskMappers.mapSessionDetail(SessionDetailResponseDto(items = items.toList()), "s-1").messages
+
+    private fun show(messages: List<ProjectSessionMessage>, status: String = "idle") = compose.setContent {
+        AgentFlowTheme {
+            ProjectSessionScreen(
+                state = ProjectSessionUiState(
+                    sessionId = "s-1",
+                    session = ProjectSessionSummary(sessionId = "s-1", projectId = "p", title = "대화", status = status, provider = "claude"),
+                    messages = messages.toImmutableList(),
+                ),
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                estopActive = false,
+                hostMode = HostMode.NORMAL,
+                usageLimit = limit(),
+                onEditInput = {},
+                onSendMessage = {},
+                onLoadModels = { Result.success(emptyList()) },
+                onSelectModel = {},
+                onInterrupt = {},
+                onRetry = {},
+                onBack = {},
+            )
+        }
+    }
+
+    @Test
+    fun theTextFollowsWhatTheServerWillDo() {
+        val today = at("2026-12-23T05:30:00Z")
+        val mac = "다른 계정으로 새 대화를 시작하려면 Mac에서 하세요."
+        assertEquals(
+            "오늘 14:30에 다시 쓸 수 있어요. 한도가 풀리면 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요. $mac",
+            usageLimitBody(limit(today, resumes = true), seoul),
+        )
+        assertEquals("오늘 14:30에 다시 쓸 수 있어요. 한도가 풀리면 직접 다시 보내 주세요. $mac", usageLimitBody(limit(today, resumes = false), seoul))
+        assertEquals(
+            "내일 00:10에 다시 쓸 수 있어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요. $mac",
+            usageLimitBody(limit(at("2026-12-23T15:10:00Z")), seoul),
+        )
+        assertEquals(
+            "1월 2일 12:00에 다시 쓸 수 있어요. 한도가 풀리면 직접 다시 보내 주세요. $mac",
+            usageLimitBody(limit(at("2027-01-02T03:00:00Z"), resumes = true), seoul),
+        )
+        assertEquals(
+            "다시 쓸 수 있는 시각을 확인하지 못했어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요. $mac",
+            usageLimitBody(limit(resumes = true), seoul),
+        )
+        assertEquals(
+            "다시 쓸 수 있는 시각이 지났어요. 한도가 풀리면 직접 다시 보내 주세요. 다른 계정으로 새 대화를 시작하려면 한도 설정의 연결 계정에서 먼저 고르세요.",
+            usageLimitBody(limit(now, resumes = false, canPick = true), seoul),
+        )
+    }
+
+    @Test
+    fun aConversationStoppedByTheLimitOffersOnlyTheSettings() {
+        show(messages(failure("e-1", 1, "usage_limit_reached")))
+        compose.onNodeWithText("Claude 사용 한도가 찼어요").assertIsDisplayed()
+        compose.onNodeWithTag("usage-limit-settings").assertIsDisplayed().performClick()
+        assertEquals(1, opened)
+        compose.onAllNodes(hasText("기다리기", substring = true) and hasClickAction()).assertCountEquals(0)
+    }
+
+    @Test
+    fun onlyTheLatestLimitStopGetsTheCard() {
+        show(messages(failure("e-1", 1, "usage_limit_reached"), failure("e-2", 2, "usage_limit_reached")))
+        compose.onAllNodesWithTag("usage-limit-card").assertCountEquals(1)
+    }
+
+    @Test
+    fun anotherFailureShowsNoCard() {
+        show(messages(failure("e-1", 1, "auth_required")))
+        compose.onAllNodesWithTag("usage-limit-card").assertCountEquals(0)
+    }
+
+    @Test
+    fun aTurnThatIsRunningAgainShowsNoCard() {
+        show(messages(failure("e-1", 1, "usage_limit_reached")), status = "running")
+        compose.onAllNodesWithTag("usage-limit-card").assertCountEquals(0)
+    }
+
+    @Test
+    fun theNoticeForAnotherConversationNamesTheTimeAndOpensTheSettings() {
+        val notice = DeskRealtimeEvent.ProviderLimitReached(
+            sessionId = "s-2",
+            projectId = "p",
+            provider = "codex",
+            model = null,
+            accountId = null,
+            accountLabel = null,
+            resetsAt = "2027-01-02T12:00:00+09:00",
+            allBackupsLimited = false,
+            recommendedBackupAccountId = null,
+            recommendedBackupAccountLabel = null,
+            message = "",
+            lastPrompt = null,
+            timestampEpochMs = now,
+        )
+        assertEquals(at("2027-01-02T03:00:00Z"), notice.resetsAtEpochMs)
+        assertEquals(null, notice.copy(resetsAt = "16:20").resetsAtEpochMs)
+        compose.setContent { AgentFlowTheme { LimitNoticeDialog(notice, now, { opened += 1 }, {}) } }
+        compose.onNodeWithText("Codex 사용 한도가 찼어요").assertIsDisplayed()
+        compose.onNodeWithText("에 다시 쓸 수 있어요.", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("한도 설정").performClick()
+        assertEquals(1, opened)
+    }
+}

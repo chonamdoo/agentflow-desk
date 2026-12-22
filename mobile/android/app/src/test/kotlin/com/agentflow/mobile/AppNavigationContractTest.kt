@@ -67,6 +67,7 @@ class AppNavigationContractTest {
             AppDestination.Projects(ProjectStart.NEW_CHAT),
             AppDestination.Settings(SettingsStart.FLOW),
             AppDestination.Settings(SettingsStart.CHANNELS),
+            AppDestination.Settings(SettingsStart.LIMIT),
             AppDestination.Bots,
             AppDestination.BotThread(botId = "bot-research"),
             AppDestination.EvidenceDetail(runId = "run_40a1"),

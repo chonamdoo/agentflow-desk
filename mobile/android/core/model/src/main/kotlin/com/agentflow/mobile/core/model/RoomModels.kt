@@ -564,7 +564,10 @@ sealed interface DeskRealtimeEvent {
         val message: String,
         val lastPrompt: String?,
         override val timestampEpochMs: Long,
-    ) : DeskRealtimeEvent
+    ) : DeskRealtimeEvent {
+        val resetsAtEpochMs: Long?
+            get() = resetsAt?.trim()?.let { raw -> runCatching { java.time.OffsetDateTime.parse(raw).toInstant().toEpochMilli() }.getOrNull() }
+    }
 }
 
 fun formatProviderModelBadge(provider: String?, model: String?): String? {

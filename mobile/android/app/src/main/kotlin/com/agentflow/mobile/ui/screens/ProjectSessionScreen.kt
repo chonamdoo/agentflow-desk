@@ -151,6 +151,7 @@ internal fun ProjectSessionScreen(
     headerStatus: (@Composable () -> Unit)? = null,
     sideChat: SideChatUi? = null,
     onQuoteAnswer: ((messageId: String) -> Unit)? = null,
+    usageLimit: UsageLimitUi? = null,
     modifier: Modifier = Modifier,
 ) {
     val askAside = sideChat?.takeIf {
@@ -383,6 +384,8 @@ internal fun ProjectSessionScreen(
                         canSendRole && session?.isArchived != true && !state.isSending && state.messages[index].canBeQuoted
                     },
                     askAside = askAside,
+                    provider = session?.provider,
+                    usageLimit = usageLimit.takeIf { index == state.messages.lastIndex && !isTurnActive && !state.isSending },
                 )
             }
             if (state.isSending) {
@@ -621,6 +624,8 @@ internal fun SessionMessageRow(
     onChoiceSubmit: ((String) -> Unit)?,
     onQuote: ((messageId: String) -> Unit)? = null,
     askAside: AskAside? = null,
+    provider: String? = null,
+    usageLimit: UsageLimitUi? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     when {
@@ -652,6 +657,7 @@ internal fun SessionMessageRow(
                 }
             }
         }
+        message.isUsageLimit && usageLimit != null -> UsageLimitCard(provider, usageLimit)
         message.isError -> {
             NoticeBox(
                 title = "실행 오류",

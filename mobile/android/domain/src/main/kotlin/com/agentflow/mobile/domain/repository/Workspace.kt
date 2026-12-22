@@ -116,6 +116,8 @@ interface Workspace {
     suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>>
     suspend fun answerTone(host: HostProfile): Result<AnswerTone?>
     suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone): Result<AnswerTone>
+    suspend fun limitRetry(host: HostProfile): Result<Boolean?>
+    suspend fun changeLimitRetry(host: HostProfile, enabled: Boolean): Result<Boolean>
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>>
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>
     suspend fun vision(host: HostProfile, project: String): Result<String>

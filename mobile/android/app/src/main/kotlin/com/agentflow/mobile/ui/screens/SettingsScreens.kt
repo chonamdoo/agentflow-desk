@@ -167,6 +167,7 @@ fun SettingsScreen(
                 SettingsStart.INDEX -> null
                 SettingsStart.FLOW -> SettingsPage.FLOW
                 SettingsStart.CHANNELS -> SettingsPage.CHANNELS
+                SettingsStart.LIMIT -> SettingsPage.MODELS
             },
         )
     }
@@ -428,6 +429,16 @@ fun SettingsScreen(
                     )
                 }
             } else {
+                if (reachable) {
+                    item(key = "usage-limit-settings") {
+                        UsageLimitSettings(
+                            host = host,
+                            workspace = workspace,
+                            writable = writable,
+                            canPickAccount = writable && accountFailoverState().allowConversationAccountSwitch,
+                        )
+                    }
+                }
                 item {
                     SectionLabel("역할별 기본 모델")
                     SettingsRow("총괄", subtitle = "여러 프로젝트의 요청을 조율합니다.", locked = true)

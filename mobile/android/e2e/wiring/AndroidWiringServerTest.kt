@@ -80,6 +80,7 @@ import com.agentflow.mobile.ui.screens.AnswerToneSettings
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.UsageLimitSettings
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
@@ -384,6 +385,35 @@ class AndroidWiringServerTest {
         await { shown("내가 적은 말투로 답해요.") && !shown("원하는 말투") }
         assertEquals("custom", saved()!!.text("preset"))
         assertEquals("핵심부터 짧게", saved()!!.text("customText"))
+    }
+
+    @Test
+    fun theRealServerSavesThePhonesLimitSettingAndRefusesAReadonlyPhone() {
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val refused = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        var device by mutableStateOf(refused)
+        compose.setContent {
+            AgentFlowTheme {
+                key(device) {
+                    UsageLimitSettings(device.host, device.workspace, writable = true, canPickAccount = false)
+                }
+            }
+        }
+        fun saved() = call("GET", "/api/settings")["sessions"]!!.jsonObject.text("autoRetry")
+        fun flip() {
+            await { compose.onAllNodesWithTag("usage-limit-resume-switch").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("usage-limit-resume-switch").performClick()
+        }
+        assertEquals("true", saved())
+        flip()
+        await { compose.onAllNodesWithText("Mac에서 바꿔 주세요.", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("true", saved())
+
+        compose.runOnIdle { device = owner }
+        compose.waitForIdle()
+        flip()
+        await { compose.onAllNodesWithText("이미 멈춘 대화는 이어지지 않아요.", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("false", saved())
     }
 
     @Test

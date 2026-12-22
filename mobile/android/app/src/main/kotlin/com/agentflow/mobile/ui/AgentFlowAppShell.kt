@@ -96,6 +96,7 @@ import com.agentflow.mobile.ui.screens.SideChatUi
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
+import com.agentflow.mobile.ui.screens.UsageLimitUi
 import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.ui.screens.MobileQuickMenuSheet
 import com.agentflow.mobile.ui.screens.ProjectDrawer
@@ -205,6 +206,7 @@ fun AgentFlowAppShell(
     val accountFailoverState by settingsViewModel.accountFailover.collectAsStateWithLifecycle()
     val activeFailoverToast by settingsViewModel.activeFailoverToast.collectAsStateWithLifecycle()
     val activeLimitNotice by settingsViewModel.activeLimitNotice.collectAsStateWithLifecycle()
+    val limitResets by settingsViewModel.limitResets.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
@@ -944,6 +946,16 @@ fun AgentFlowAppShell(
                     val pastSideChats = remember(snapshot?.projects, key.sessionId) {
                         snapshot?.projects.orEmpty().flatMap { it.sideChats }.filter { it.sideChatOf == key.sessionId }.toImmutableList()
                     }
+                    val stoppedByLimit = projectSessionState.sessionId == key.sessionId &&
+                        projectSessionState.messages.lastOrNull()?.isUsageLimit == true
+                    var resumesAfterLimit by remember(homeState.activeHost, key.sessionId) { mutableStateOf<Boolean?>(null) }
+                    LaunchedEffect(homeState.activeHost, key.sessionId, stoppedByLimit) {
+                        val host = homeState.activeHost
+                        if (stoppedByLimit && host != null) {
+                            settingsViewModel.loadAccountFailover()
+                            resumesAfterLimit = workspace.limitRetry(host).getOrNull()
+                        }
+                    }
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -985,6 +997,13 @@ fun AgentFlowAppShell(
                         onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                         headerStatus = chatStatus,
                         onQuoteAnswer = projectSessionViewModel::quoteAnswer,
+                        usageLimit = UsageLimitUi(
+                            nowMs = nowMs,
+                            resetsAtEpochMs = limitResets[key.sessionId],
+                            resumesItself = resumesAfterLimit,
+                            canPickAccount = allowEdit && accountFailoverState.allowConversationAccountSwitch,
+                            onOpenSettings = { push(AppDestination.Settings(SettingsStart.LIMIT)) },
+                        ),
                         sideChat = if (sideChatParent != null && sideChatState.parentSessionId == sideChatParent) {
                             SideChatUi(
                                 state = sideChatState,
@@ -1789,12 +1808,16 @@ fun AgentFlowAppShell(
         }
     }
 
-    activeLimitNotice?.let { limitNotice ->
+    val limitedHere = activeLimitNotice != null &&
+        activeLimitNotice?.sessionId == (currentKey as? AppDestination.ProjectSession)?.sessionId
+    LaunchedEffect(limitedHere) { if (limitedHere) settingsViewModel.dismissLimitNotice() }
+    activeLimitNotice?.takeIf { !limitedHere }?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
+            nowMs = nowMs,
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
-                push(AppDestination.Settings())
+                push(AppDestination.Settings(SettingsStart.LIMIT))
             },
             onDismiss = settingsViewModel::dismissLimitNotice,
         )

@@ -278,28 +278,3 @@ fun FailoverToastBanner(
         }
     }
 }
-
-@Composable
-fun LimitNoticeDialog(
-    notice: DeskRealtimeEvent.ProviderLimitReached,
-    onOpenSettings: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val tokens = AgentFlowTokens.colors
-    val providerDisplay = AccountFailoverProvider.fromWire(notice.provider)?.displayName ?: notice.provider
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("$providerDisplay 구독 한도에 도달했습니다") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
-                Text(
-                    FailoverNoticeCopy.limitReachedBody(providerDisplay, notice.resetsAt),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg2,
-                )
-            }
-        },
-        confirmButton = { TextButton(onClick = onOpenSettings) { Text(FailoverNoticeCopy.OPEN_SETTINGS_LABEL) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(FailoverNoticeCopy.DISMISS_LABEL) } },
-    )
-}

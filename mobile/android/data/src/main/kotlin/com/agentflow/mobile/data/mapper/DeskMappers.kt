@@ -1226,6 +1226,7 @@ object DeskMappers {
                     content = text,
                     createdAtEpochMs = createdAtEpochMs,
                     isError = true,
+                    isUsageLimit = errObj?.get("code").primitiveContentOrNull() == "usage_limit_reached",
                 )
             }
             "user_question" -> mapUserQuestion(obj)?.let { userQuestion ->
