@@ -334,14 +334,8 @@ impl WorkSupervisor {
             return;
         }
         published.insert(snapshot.session_id.clone(), revision.to_string());
-        self.realtime.publish_frame(json!({
-            "type": "work_tasks",
-            "action": "updated",
-            "projectId": snapshot.project_id,
-            "sessionId": snapshot.session_id,
-            "revision": revision,
-            "at": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        }));
+        self.realtime
+            .publish_frame(updated_frame(snapshot, revision, now));
     }
 
     async fn advance_task(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
@@ -487,6 +481,21 @@ impl WorkSupervisor {
         });
         true
     }
+}
+
+pub(crate) fn updated_frame(
+    snapshot: &WorkSnapshot,
+    revision: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Value {
+    json!({
+        "type": "work_tasks",
+        "action": "updated",
+        "projectId": snapshot.project_id,
+        "sessionId": snapshot.session_id,
+        "revision": revision,
+        "at": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
 }
 
 fn is_deferred(error: Option<&PmToolError>) -> bool {

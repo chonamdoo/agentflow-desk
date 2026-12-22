@@ -324,11 +324,14 @@ pub(crate) async fn settle_before_archive(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
     use std::sync::Arc;
 
+    use af_desk_db::write_sessions::TurnOrigin;
     use af_desk_db::{
         DeskDb, NewPmSwarmSlice, NewPmWorkTask, NewWorkRequest, PmWorkPlanInput, SliceMode,
-        SliceProvenance, WorkCompletion, WorkRequestType,
+        SliceProvenance, WorkCompletion, WorkRequestType, WorkSendOutcome,
     };
     use http_body_util::BodyExt;
 
@@ -336,9 +339,15 @@ mod tests {
     use crate::auth::IngressMode;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
+    use crate::orchestration::pm_work::updated_frame;
+    use crate::orchestration::pm_work_tools::{
+        ASK_OWNER, REQUEST_SEND, SUBMIT_RESULT, execute_work_task_tool,
+    };
     use crate::routes_batch2::Batch2State;
     use crate::routes_batch3::Batch3State;
     use crate::routes_wave0::HostRuntimeState;
+
+    const OWNER: &str = "desktop_owner:local-human";
 
     fn planned(name: &str) -> NewPmWorkTask {
         NewPmWorkTask {
@@ -363,44 +372,174 @@ mod tests {
         }
     }
 
+    struct Bench {
+        dir: PathBuf,
+        db: Arc<DeskDb>,
+        project_id: String,
+        pm: String,
+        b2: Arc<Batch2State>,
+        b3: Arc<Batch3State>,
+        b4: Arc<Batch4State>,
+        model_discovery: ModelDiscoveryCache,
+        host_state: HostRuntimeState,
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Bench {
+        fn new(tasks: Vec<NewPmWorkTask>) -> Self {
+            let dir = std::env::temp_dir().join(format!("af-work-tasks-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("dir");
+            std::fs::write(
+                dir.join("settings.json"),
+                json!({ "sessions": { "pmWorkTasks": true } }).to_string(),
+            )
+            .expect("settings");
+            let db = Arc::new(
+                DeskDb::open(
+                    &dir.join("desk.db"),
+                    Some(&af_desk_db::test_support::migrations_dir()),
+                )
+                .expect("db"),
+            );
+            let project = db
+                .create_project(&json!({ "name": "Alpha", "path": dir.display().to_string() }))
+                .expect("project")
+                .0;
+            let (pm, _) = db
+                .create_session(
+                    &json!({ "projectId": project.id, "role": "pm", "provider": "claude" }),
+                    af_desk_db::UsageInitiatorKind::Owner,
+                )
+                .expect("pm");
+            let tasks: Vec<_> = tasks
+                .into_iter()
+                .map(|mut task| {
+                    task.slice.project_id = project.id.clone();
+                    task
+                })
+                .collect();
+            db.create_pm_work_plan(&PmWorkPlanInput {
+                parent_session_id: &pm.id,
+                project_id: &project.id,
+                plan_id: "plan",
+                plan_sha: "sha",
+                body_json: "{}",
+                tasks: &tasks,
+            })
+            .expect("plan");
+            db.decide_pm_batch(&project.id, "plan", "sha", true, |_, _| Ok(()))
+                .expect("approve");
+            Self {
+                dir,
+                db,
+                project_id: project.id,
+                pm: pm.id,
+                b2: Arc::new(Batch2State::default()),
+                b3: Arc::new(Batch3State::default()),
+                b4: Arc::new(Batch4State::default()),
+                model_discovery: ModelDiscoveryCache::new(None),
+                host_state: HostRuntimeState::new(HostMode::Normal),
+            }
+        }
+
+        fn start(&self, name: &str) -> String {
+            self.db
+                .start_pm_work_session(&format!("slice-{name}"), &[], "시작")
+                .expect("start")
+                .session_id
+                .expect("session")
+        }
+
+        async fn call(
+            &self,
+            actor: &str,
+            method: Method,
+            path: &str,
+            body: Option<&Value>,
+        ) -> (StatusCode, Value) {
+            let body = body.map(Value::to_string).unwrap_or_default();
+            let ingress = IngressMode::Local;
+            let ctx = Batch3Context {
+                model_discovery: &self.model_discovery,
+                db: &self.db,
+                b2: &self.b2,
+                state: &self.b3,
+                realtime: &self.b4,
+                data_dir: &self.dir,
+                host_state: &self.host_state,
+                ingress_mode: &ingress,
+                actor,
+                install_token: "install",
+                version: "0.0.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: None,
+                raw_query: None,
+                body: body.as_bytes(),
+            };
+            let reply = crate::routes_batch3::try_handle_batch3(&method, path, &ctx)
+                .await
+                .expect("handled");
+            let status = reply.status();
+            let raw = reply.into_body().collect().await.expect("body").to_bytes();
+            (status, serde_json::from_slice(&raw).expect("json body"))
+        }
+
+        async fn read(&self, path: &str) -> Value {
+            let (status, body) = self.call(OWNER, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            body
+        }
+
+        async fn detail(&self, name: &str) -> Value {
+            self.read(&format!(
+                "/api/sessions/{}/work-tasks/slice-{name}",
+                self.pm
+            ))
+            .await
+        }
+
+        async fn use_tool(&self, session_id: &str, tool: &str, args: Value) {
+            execute_work_task_tool(tool, &args, session_id, &self.db)
+                .await
+                .expect(tool);
+        }
+
+        async fn answer(&self, name: &str, response: Value) {
+            let request = self.detail(name).await["request"].clone();
+            let path = format!(
+                "/api/sessions/{}/respond",
+                request["sessionId"].as_str().expect("session")
+            );
+            let body = json!({ "requestId": request["id"], "response": response });
+            let (status, reply) = self.call(OWNER, Method::POST, &path, Some(&body)).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        }
+
+        fn finish_send(&self, name: &str, outcome: &WorkSendOutcome) {
+            let task_id = format!("slice-{name}");
+            self.db
+                .begin_pm_work_send(&task_id)
+                .expect("begin send")
+                .expect("approved send");
+            self.db
+                .finish_pm_work_send(&task_id, outcome)
+                .expect("finish send");
+        }
+    }
+
     #[tokio::test]
     async fn only_people_answer_pause_and_resume_work_tasks() {
-        let dir = std::env::temp_dir().join(format!("af-work-actors-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let db = Arc::new(
-            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
-        );
-        let project = db
-            .create_project(&json!({ "name": "Alpha", "path": dir.display().to_string() }))
-            .expect("project")
-            .0;
-        let (pm, _) = db
-            .create_session(
-                &json!({ "projectId": project.id, "role": "pm", "provider": "claude" }),
-                af_desk_db::UsageInitiatorKind::Owner,
-            )
-            .expect("pm");
-        let tasks = ["one", "two"].map(|name| {
-            let mut task = planned(name);
-            task.slice.project_id = project.id.clone();
-            task
-        });
-        db.create_pm_work_plan(&PmWorkPlanInput {
-            parent_session_id: &pm.id,
-            project_id: &project.id,
-            plan_id: "plan",
-            plan_sha: "sha",
-            body_json: "{}",
-            tasks: &tasks,
-        })
-        .expect("plan");
-        db.decide_pm_batch(&project.id, "plan", "sha", true, |_, _| Ok(()))
-            .expect("approve");
-        let started = db
-            .start_pm_work_session("slice-one", &[], "시작")
-            .expect("start");
-        let session_id = started.session_id.expect("session");
-        let request = db
+        let bench = Bench::new(vec![planned("one"), planned("two")]);
+        let session_id = bench.start("one");
+        let request = bench
+            .db
             .open_pm_work_request(
                 &session_id,
                 &NewWorkRequest {
@@ -412,64 +551,26 @@ mod tests {
                 },
             )
             .expect("request");
-
-        let model_discovery = ModelDiscoveryCache::new(None);
-        let (b2, b3) = (
-            Arc::new(Batch2State::default()),
-            Arc::new(Batch3State::default()),
-        );
-        let b4 = Arc::new(Batch4State::default());
-        let host_state = HostRuntimeState::new(HostMode::Normal);
-        let ingress = IngressMode::Local;
-        let answer = serde_json::to_vec(&json!({
+        let answer = json!({
             "requestId": request.id,
             "response": { "kind": "answer", "answers": { "answer": ["네"] } },
-        }))
-        .expect("body");
-        let respond = format!("/sessions/{session_id}/respond");
-        let pause = format!("/sessions/{}/work-tasks/slice-two/pause", pm.id);
+        });
+        let respond = format!("/api/sessions/{session_id}/respond");
+        let pause = format!("/api/sessions/{}/work-tasks/slice-two/pause", bench.pm);
         for (actor, allowed) in [
             ("bot:publisher", false),
             ("proxy", false),
             ("anonymous", false),
             ("qa:node", false),
             ("mobile:readonly", false),
-            ("desktop_owner:local-human", true),
+            (OWNER, true),
         ] {
-            for (path, body) in [(&respond, answer.as_slice()), (&pause, &[])] {
-                let ctx = Batch3Context {
-                    model_discovery: &model_discovery,
-                    db: &db,
-                    b2: &b2,
-                    state: &b3,
-                    realtime: &b4,
-                    data_dir: &dir,
-                    host_state: &host_state,
-                    ingress_mode: &ingress,
-                    actor,
-                    install_token: "install",
-                    version: "0.0.0",
-                    port: 0,
-                    csp_host: None,
-                    skip_csp: true,
-                    bearer_token: None,
-                    raw_query: None,
-                    body,
-                };
-                let reply = crate::routes_batch3::try_handle_batch3(
-                    &Method::POST,
-                    &format!("/api{path}"),
-                    &ctx,
-                )
-                .await
-                .expect("handled");
-                let status = reply.status();
-                let raw = reply.into_body().collect().await.expect("body").to_bytes();
+            for (path, body) in [(&respond, Some(&answer)), (&pause, None)] {
+                let (status, reply) = bench.call(actor, Method::POST, path, body).await;
                 assert_eq!(
                     status == StatusCode::OK,
                     allowed,
-                    "{actor} {path}: {status} {}",
-                    String::from_utf8_lossy(&raw)
+                    "{actor} {path}: {status} {reply}"
                 );
                 if !allowed {
                     assert!(
@@ -479,7 +580,232 @@ mod tests {
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const FIXED_TIME: &str = "2026-12-23T05:00:00.000000+00:00";
+    const FIXED_REVISION: &str = "0123456789abcdef";
+
+    fn settle(value: &mut Value, ids: &BTreeMap<String, String>) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(|item| settle(item, ids)),
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    match (key.as_str(), &*field) {
+                        (
+                            "createdAt" | "startedAt" | "endedAt" | "latestAnswerAt" | "at",
+                            Value::String(time),
+                        ) => {
+                            chrono::DateTime::parse_from_rfc3339(time).expect(key);
+                            *field = json!(FIXED_TIME);
+                        }
+                        ("elapsedMs", Value::Number(elapsed)) => {
+                            assert!(elapsed.is_u64(), "{elapsed}");
+                            *field = json!(60_000);
+                        }
+                        ("revision", Value::String(revision)) => {
+                            assert_eq!(revision.len(), FIXED_REVISION.len());
+                            assert!(revision.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                            *field = json!(FIXED_REVISION);
+                        }
+                        _ => settle(field, ids),
+                    }
+                }
+            }
+            Value::String(text) => {
+                if let Some(name) = ids.get(text.as_str()) {
+                    text.clone_from(name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_match_the_fixture_every_client_reads() {
+        let with =
+            |name: &str, kind: &str, title: &str, completion, depends_on: &[&str]| NewPmWorkTask {
+                completion,
+                kind: Some(kind.to_string()),
+                title: Some(title.to_string()),
+                depends_on: depends_on.iter().map(ToString::to_string).collect(),
+                ..planned(name)
+            };
+        let (choice, approval) = (WorkCompletion::HumanChoice, WorkCompletion::HumanApproval);
+        let bench = Bench::new(vec![
+            with("poster", "design", "포스터 시안", choice, &[]),
+            with("copy", "ad", "광고 문구", approval, &[]),
+            with("survey", "research", "경쟁 상품 조사", approval, &[]),
+            with("mail", "ad", "안내 메일", approval, &[]),
+            with("notice", "ad", "채널 공지", approval, &[]),
+            with(
+                "page",
+                "dev",
+                "신청 화면",
+                WorkCompletion::Checks,
+                &["poster", "copy"],
+            ),
+        ]);
+        bench
+            .db
+            .upsert_connector(&json!({
+                "id": "team-channel",
+                "kind": "slack",
+                "label": "홍보 채널",
+                "accountLabel": "홍보 채널",
+            }))
+            .expect("connector");
+        bench
+            .db
+            .create_bot(&json!({
+                "botId": "publisher",
+                "slug": "publisher",
+                "displayName": "publisher",
+                "agentHarness": "codex",
+                "subagentConfig": { "mode": "off" },
+            }))
+            .expect("bot");
+        bench
+            .db
+            .upsert_bot_channel_binding(
+                "publisher",
+                "team-channel",
+                "send_with_approval",
+                true,
+                &json!({}),
+            )
+            .expect("binding");
+
+        let mut ids = BTreeMap::from([
+            (bench.pm.clone(), "session-pm".to_string()),
+            (bench.project_id.clone(), "project-1".to_string()),
+        ]);
+        let mut sessions = BTreeMap::new();
+        for name in ["poster", "copy", "survey", "mail", "notice"] {
+            let session_id = bench.start(name);
+            bench
+                .db
+                .append_session_turn_message(
+                    &session_id,
+                    "messages",
+                    &json!({ "input": { "text": "시작" }, "clientMessageId": format!("start-{name}") }),
+                    TurnOrigin::Host,
+                )
+                .expect("turn");
+            ids.insert(session_id.clone(), format!("session-{name}"));
+            sessions.insert(name, session_id);
+        }
+        let send = |subject: Value, thread: Value| {
+            let mut args = json!({
+                "connectorId": "team-channel",
+                "recipients": ["#launch"],
+                "body": "내일 10시에 신청을 엽니다.",
+            });
+            for (key, value) in [("subject", subject), ("threadId", thread)] {
+                if !value.is_null() {
+                    args[key] = value;
+                }
+            }
+            args
+        };
+        for (name, tool, args) in [
+            (
+                "poster",
+                SUBMIT_RESULT,
+                json!({ "title": "시안을 골라 주세요", "summary": "두 가지 색으로 그렸어요", "options": [
+                    { "title": "따뜻한 색", "format": "svg", "content": "<svg xmlns='http://www.w3.org/2000/svg'/>" },
+                    { "title": "차가운 색", "format": "html", "content": "<p>차가운 색</p>" },
+                ] }),
+            ),
+            (
+                "copy",
+                SUBMIT_RESULT,
+                json!({ "title": "문구를 확인해 주세요", "content": "**내일** 신청하세요" }),
+            ),
+            (
+                "survey",
+                ASK_OWNER,
+                json!({ "question": "어느 지역을 볼까요?", "context": "두 곳의 자료가 있어요", "options": ["서울", "부산"] }),
+            ),
+            (
+                "mail",
+                REQUEST_SEND,
+                send(json!("신청 안내"), json!("thread-1")),
+            ),
+            ("notice", REQUEST_SEND, send(Value::Null, Value::Null)),
+        ] {
+            bench.use_tool(&sessions[name], tool, args).await;
+        }
+
+        let list_path = format!("/api/sessions/{}/work-tasks", bench.pm);
+        let list = bench.read(&list_path).await;
+        let snapshot = bench
+            .b3
+            .work_tasks()
+            .load(&bench.db, &bench.dir, &bench.pm, false, READ_BOARD_MAX_AGE)
+            .await
+            .expect("load")
+            .expect("snapshot");
+        let event = updated_frame(
+            &snapshot,
+            list["revision"].as_str().expect("revision"),
+            chrono::Utc::now(),
+        );
+
+        let mut details = serde_json::Map::new();
+        for (key, name) in [
+            ("choiceOpen", "poster"),
+            ("approvalOpen", "copy"),
+            ("questionOpen", "survey"),
+            ("sendOpen", "mail"),
+        ] {
+            details.insert(key.to_string(), bench.detail(name).await);
+        }
+        let allow = json!({ "kind": "approval", "decision": "allow_once" });
+        let pick = |id: &str| json!({ "kind": "answer", "answers": { "choice": [id] } });
+        bench.answer("poster", pick("option-2")).await;
+        bench.answer("copy", allow.clone()).await;
+        bench.answer("mail", allow.clone()).await;
+        bench.finish_send("mail", &WorkSendOutcome::Sent);
+        bench.answer("notice", allow).await;
+        bench.finish_send("notice", &WorkSendOutcome::Unknown);
+        details.insert("sendCheckOpen".to_string(), bench.detail("notice").await);
+        bench.answer("notice", pick("sent")).await;
+        for (key, name) in [
+            ("choiceDone", "poster"),
+            ("approvalDone", "copy"),
+            ("sendDone", "mail"),
+            ("sendCheckDone", "notice"),
+        ] {
+            details.insert(key.to_string(), bench.detail(name).await);
+        }
+
+        let mut served = json!({ "list": list, "event": event, "details": details });
+        for task in served["list"]["tasks"].as_array().expect("tasks") {
+            if let Some(id) = task["request"]["id"].as_str() {
+                assert!(id.starts_with("wreq-"), "{id}");
+                ids.insert(
+                    id.to_string(),
+                    format!("wreq-{}", task["ref"].as_str().expect("ref")),
+                );
+            }
+        }
+        let check = served["details"]["sendCheckOpen"]["request"]["id"]
+            .as_str()
+            .expect("send check id");
+        assert!(!ids.contains_key(check), "{check}");
+        ids.insert(check.to_string(), "wreq-notice-check".to_string());
+        settle(&mut served, &ids);
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../design/fixtures/pm-work-tasks/responses.json");
+        let fixture: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("fixture")).expect("fixture json");
+        assert_eq!(
+            served,
+            fixture,
+            "served:\n{}",
+            serde_json::to_string_pretty(&served).expect("pretty")
+        );
     }
 
     #[test]

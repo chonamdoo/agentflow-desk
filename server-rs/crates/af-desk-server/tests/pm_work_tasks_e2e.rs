@@ -1516,7 +1516,7 @@ impl Fx {
                 Some(json!({
                     "code": pair["code"],
                     "env": pair["environmentId"],
-                    "deviceId": format!("phone-{scope}"),
+                    "deviceId": format!("phone-{scope}-{project_id}"),
                     "deviceName": "Phone",
                     "platform": "ios",
                 })),
@@ -1524,6 +1524,71 @@ impl Fx {
             .await;
         device["sessionToken"].as_str().expect("token").to_string()
     }
+}
+
+#[tokio::test]
+async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
+    let fx = Fx::start("phone").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let plan = fx.plan(&desk, four_slices()).await;
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan id");
+    let batches = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    let phone = fx.phone("mobile:standard", &desk.project_id).await;
+
+    for query in ["", "?state=proposed"] {
+        let (status, listed) = fx
+            .call_as(&phone, Method::GET, &format!("{batches}{query}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {listed}");
+        let batch = &listed["batches"][0];
+        assert_eq!(batch["batchId"], plan_id, "{query}: {listed}");
+        assert_eq!(
+            batch["planSha"], plan["data"]["plan_sha"],
+            "{query}: {listed}"
+        );
+        assert_eq!(
+            batch["slices"].as_array().map(Vec::len),
+            Some(4),
+            "{query}: {listed}"
+        );
+    }
+    let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    for (token, decision) in [
+        (&phone, "approve"),
+        (&phone, "reject"),
+        (&stranger, "approve"),
+        (&stranger, "reject"),
+    ] {
+        let (status, denied) = fx
+            .call_as(
+                token,
+                Method::POST,
+                &format!("{batches}/{plan_id}/{decision}"),
+                Some(json!({ "planSha": plan["data"]["plan_sha"] })),
+            )
+            .await;
+        assert_eq!(
+            (status, denied["error"]["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("owner_required")),
+            "{decision}: {denied}"
+        );
+    }
+    let kept = fx.ok(Method::GET, &batches, None).await;
+    assert_eq!(kept["batches"][0]["batchId"], plan_id, "{kept}");
+    let conversation = format!("/api/sessions/{}", desk.pm);
+    let (status, own) = fx.call_as(&phone, Method::GET, &conversation, None).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(own["workTasks"]["sessionId"], desk.pm, "{own}");
+    let (_, hidden) = fx
+        .call_as(&stranger, Method::GET, &conversation, None)
+        .await;
+    assert!(hidden.get("workTasks").is_none(), "{hidden}");
+    let (status, denied) = fx
+        .call_as(&stranger, Method::GET, &desk.tasks_path(), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
 }
 
 #[tokio::test]
