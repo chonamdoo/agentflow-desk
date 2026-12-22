@@ -734,6 +734,7 @@ pub struct ProviderDescriptor {
     pub quota_refresh: QuotaRefreshPolicy,
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
+    pub login_store: Option<LoginStoreSpec>,
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
@@ -761,13 +762,38 @@ impl ProviderDescriptor {
         config_dir.into_iter().chain(sync_dir)
     }
 
-    /// Returns credential files as `<settings dir>/<file>` paths.
+    /// Returns home-relative directories that hold this provider's settings or login.
+    pub fn private_home_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let settings_dirs: Vec<&str> = self.settings_dirs().collect();
+        let login_dirs = self.login_store.map_or(&[][..], |spec| spec.home_dirs);
+        self.settings_dirs()
+            .chain(login_dirs.iter().copied().filter(move |dir| {
+                !settings_dirs
+                    .iter()
+                    .any(|root| Path::new(dir).starts_with(root))
+            }))
+    }
+
+    /// Returns credential files as home-relative `<dir>/<file>` paths.
     pub fn credential_files(&self) -> impl Iterator<Item = String> + use<> {
-        self.config_root.into_iter().flat_map(|spec| {
+        let in_config_root = self.config_root.into_iter().flat_map(|spec| {
             spec.blocked_files
                 .iter()
                 .map(move |file| format!("{}/{file}", spec.dir))
-        })
+        });
+        let in_login_store = self.login_store.into_iter().flat_map(|spec| {
+            spec.home_dirs
+                .iter()
+                .flat_map(move |dir| spec.files.iter().map(move |file| format!("{dir}/{file}")))
+        });
+        in_config_root.chain(in_login_store)
+    }
+
+    /// Returns the bare names of this provider's credential files.
+    pub fn credential_file_names(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let blocked_files = self.config_root.map_or(&[][..], |spec| spec.blocked_files);
+        let login_files = self.login_store.map_or(&[][..], |spec| spec.files);
+        blocked_files.iter().chain(login_files).copied()
     }
 
     /// Returns environment variables that can carry this provider's credentials or billing route.
@@ -1080,6 +1106,13 @@ pub struct ConfigRootSpec {
     pub blocked_files: &'static [&'static str],
 }
 
+/// Login locations of a CLI whose credentials are not covered by `config_root`.
+#[derive(Debug, Clone, Copy)]
+pub struct LoginStoreSpec {
+    pub home_dirs: &'static [&'static str],
+    pub files: &'static [&'static str],
+}
+
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
 #[derive(Debug, Clone, Copy)]
 pub struct AccountEnvSpec {
@@ -1351,12 +1384,12 @@ pub(crate) fn registered_descriptors() -> impl Iterator<Item = &'static Provider
     registered
 }
 
-pub(crate) fn settings_dirs_of_other_providers(
+pub(crate) fn private_home_dirs_of_other_providers(
     owner: SupportedProvider,
 ) -> impl Iterator<Item = &'static str> {
     registered_descriptors()
         .filter(move |descriptor| descriptor.id != owner.descriptor().id)
-        .flat_map(ProviderDescriptor::settings_dirs)
+        .flat_map(ProviderDescriptor::private_home_dirs)
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -2602,6 +2635,12 @@ pub(crate) mod tests {
         for descriptor in registered_descriptors() {
             assert!(has_guardable_settings_dirs(descriptor), "{}", descriptor.id);
             assert_ne!(descriptor.settings_dirs().count(), 0, "{}", descriptor.id);
+            assert_ne!(
+                descriptor.credential_files().count(),
+                0,
+                "{}",
+                descriptor.id
+            );
             let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
             assert!(
                 env_vars.contains(&descriptor.account_env.api_key.api_key_var),

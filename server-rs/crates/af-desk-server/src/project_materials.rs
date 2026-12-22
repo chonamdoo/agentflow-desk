@@ -7,8 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::policy::{
-    fold_path_case, is_forbidden_config_filename, is_protected_write_target, normalize_slash_path,
-    path_equals_or_under_folded,
+    fold_path_case, is_protected_write_target, normalize_slash_path, path_equals_or_under_folded,
 };
 use af_skill_bundle::SkillBundleError;
 use af_skill_bundle::fs_no_follow::{
@@ -24,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::policy_shadow::is_forbidden_config_filename;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::{Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -2291,6 +2291,14 @@ mod tests {
 
     #[test]
     fn protected_scope_blocks_every_registered_provider_settings_dir_under_home() {
+        for name in crate::providers::registered_descriptors()
+            .flat_map(crate::providers::ProviderDescriptor::credential_file_names)
+        {
+            assert!(super::is_forbidden_material_rel_path(name), "{name}");
+            assert!(!super::is_forbidden_material_rel_path(&format!(
+                "docs/{name}.md"
+            )));
+        }
         let root = std::env::temp_dir().join(format!(
             "af-material-provider-scope-{}",
             uuid::Uuid::new_v4()
@@ -2301,7 +2309,7 @@ mod tests {
         let home = std::env::var("HOME").expect("HOME must be set");
         let home_path = std::path::PathBuf::from(&home);
         for descriptor in crate::providers::registered_descriptors() {
-            for dir in descriptor.settings_dirs() {
+            for dir in descriptor.private_home_dirs() {
                 let root_path = home_path.join(dir);
                 let resolved_root = super::normalize_slash_path(
                     &af_protocol::policy::resolve_path_for_policy(&root_path),

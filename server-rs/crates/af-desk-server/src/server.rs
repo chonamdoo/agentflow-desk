@@ -489,6 +489,9 @@ impl ServerState {
                 }
                 let migrations_dir = config.migrations_dir.clone();
                 let mut opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
+                opened.set_protected_login_dirs(
+                    crate::policy_shadow::collect_protected_login_dirs_with_home,
+                );
                 if config.legacy_upstream.is_none() {
                     opened.start_personal_drafts();
                     opened.recover_pm_swarm_slices_on_restart()?;

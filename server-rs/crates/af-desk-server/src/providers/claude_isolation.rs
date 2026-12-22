@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::providers::drivers::isolated_bin_dir_from_env;
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ProviderDescriptor, ProviderError, SupportedProvider,
-    TurnRequest, registered_descriptors, settings_dirs_of_other_providers,
+    TurnRequest, private_home_dirs_of_other_providers, registered_descriptors,
 };
 
 pub const CLAUDE_ISOLATION_REJECTED_CODE: &str = "claude_isolation_path_rejected";
@@ -182,8 +182,9 @@ fn is_blocked_sensitive_path(path: &Path, synthetic_home: Option<&Path>) -> bool
     if BLOCKED_SENSITIVE_SEGMENTS
         .iter()
         .copied()
-        .chain(registered_descriptors().flat_map(ProviderDescriptor::settings_dirs))
-        .any(|blocked| normals.iter().any(|seg| seg == blocked))
+        .chain(registered_descriptors().flat_map(ProviderDescriptor::private_home_dirs))
+        .map(|blocked| blocked.split('/').collect::<Vec<_>>())
+        .any(|blocked| normals.windows(blocked.len()).any(|segs| segs == blocked))
     {
         return true;
     }
@@ -517,10 +518,9 @@ pub fn build_claude_session_isolation_settings_json_for_env(
 }
 
 fn denied_home_subpaths() -> impl Iterator<Item = (&'static str, bool)> {
-    CLAUDE_DENY_SENSITIVE_SUBPATHS
-        .iter()
-        .copied()
-        .chain(settings_dirs_of_other_providers(SupportedProvider::Claude).map(|dir| (dir, true)))
+    CLAUDE_DENY_SENSITIVE_SUBPATHS.iter().copied().chain(
+        private_home_dirs_of_other_providers(SupportedProvider::Claude).map(|dir| (dir, true)),
+    )
 }
 
 fn canonicalize_dir_or_clone(path: &Path) -> PathBuf {
@@ -536,7 +536,7 @@ pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
         .iter()
         .map(|pat| (*pat).to_string())
         .chain(
-            settings_dirs_of_other_providers(SupportedProvider::Claude)
+            private_home_dirs_of_other_providers(SupportedProvider::Claude)
                 .map(|dir| format!("~/{dir}")),
         )
         .collect();
@@ -702,7 +702,7 @@ mod tests {
         };
         for descriptor in registered_descriptors() {
             let is_other = descriptor.id != SupportedProvider::Claude.descriptor().id;
-            for dir in descriptor.settings_dirs() {
+            for dir in descriptor.private_home_dirs() {
                 assert_eq!(
                     listed("/sandbox/filesystem/denyRead", &format!("~/{dir}")),
                     is_other,

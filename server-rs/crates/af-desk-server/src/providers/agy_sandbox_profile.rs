@@ -1829,10 +1829,10 @@ pub fn wrap_tokio_command_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{SupportedProvider, settings_dirs_of_other_providers};
+    use crate::providers::{SupportedProvider, private_home_dirs_of_other_providers};
 
     fn other_provider_dirs() -> Vec<&'static str> {
-        settings_dirs_of_other_providers(SupportedProvider::Agy).collect()
+        private_home_dirs_of_other_providers(SupportedProvider::Agy).collect()
     }
 
     fn make_temp_dir(label: &str) -> PathBuf {
@@ -2236,7 +2236,7 @@ mod tests {
         );
         for descriptor in crate::providers::registered_descriptors() {
             let is_other = descriptor.id != SupportedProvider::Agy.descriptor().id;
-            for dir in descriptor.settings_dirs() {
+            for dir in descriptor.private_home_dirs() {
                 assert_eq!(
                     policy
                         .denied_read_paths

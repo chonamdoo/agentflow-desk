@@ -14,7 +14,7 @@ use af_protocol::policy::{
     ConfigWritePolicyInput, ConfigWriteRoot, ElevationGrant, ModelResolutionInput, PolicyDecision,
     PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ProviderContractInput,
     ResolvedModel, StopInput, collect_protected_login_dirs_with_env, effective_autonomy,
-    effective_policy, has_protected_write_target, is_protected_config_write_target,
+    effective_policy, fold_path_case, has_protected_write_target, is_protected_config_write_target,
     normalize_provider_key, normalize_slash_path, resolve_path_for_policy,
     resolve_path_for_policy_strict,
 };
@@ -1322,9 +1322,13 @@ fn collect_protected_login_dirs_with_home_and_env(
     if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
         let home_path = PathBuf::from(home_raw);
         for descriptor in crate::providers::registered_descriptors() {
-            for dir in descriptor.settings_dirs() {
+            let private_paths = descriptor
+                .private_home_dirs()
+                .map(str::to_string)
+                .chain(descriptor.credential_files());
+            for rel in private_paths {
                 let candidate =
-                    normalize_slash_path(&resolve_path_for_policy(&home_path.join(dir)));
+                    normalize_slash_path(&resolve_path_for_policy(&home_path.join(rel)));
                 if candidate.is_empty() || candidate == "/" {
                     continue;
                 }
@@ -1332,7 +1336,10 @@ fn collect_protected_login_dirs_with_home_and_env(
                 let covered_by_base_home = base_home_dirs
                     .iter()
                     .any(|existing| existing == &candidate || existing.starts_with(&prefix));
-                if !covered_by_base_home && !dirs.contains(&candidate) {
+                let already_protected = dirs
+                    .iter()
+                    .any(|dir| candidate == *dir || candidate.starts_with(&format!("{dir}/")));
+                if !covered_by_base_home && !already_protected {
                     dirs.push(candidate);
                 }
             }
@@ -1408,6 +1415,15 @@ pub fn is_protected_path_for_policy(target: &Path, data_dir: &Path, home: Option
     af_protocol::policy::is_protected_write_target(&resolved.to_string_lossy(), &login_dirs)
 }
 
+pub(crate) fn is_forbidden_config_filename(path: &str) -> bool {
+    let norm = normalize_slash_path(path);
+    let name = fold_path_case(norm.rsplit('/').next().unwrap_or_default());
+    af_protocol::policy::is_forbidden_config_filename(&norm)
+        || crate::providers::registered_descriptors()
+            .flat_map(crate::providers::ProviderDescriptor::credential_file_names)
+            .any(|file| name == fold_path_case(file))
+}
+
 pub fn is_protected_config_write_target_for_policy(
     root: ConfigWriteRoot,
     base_dir: &Path,
@@ -1433,6 +1449,9 @@ pub fn is_protected_config_write_target_for_policy(
     let login_dirs = collect_protected_login_dirs_with_home(data_dir, home);
     let base_str = resolved_base.to_string_lossy();
     let target_str = resolved_target.to_string_lossy();
+    if is_forbidden_config_filename(normalized_rel) || is_forbidden_config_filename(&target_str) {
+        return true;
+    }
     let data_str = resolved_data.to_string_lossy();
     is_protected_config_write_target(&ConfigWritePolicyInput {
         root,
@@ -2779,6 +2798,9 @@ pub async fn activate_estop_and_sweep(
 }
 
 #[cfg(test)]
+mod login_guard_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3357,7 +3379,17 @@ mod tests {
                 "{} {env_key}: {env_vars:?}",
                 descriptor.id
             );
-            for dir in descriptor.settings_dirs() {
+            for file in descriptor.credential_files() {
+                assert!(
+                    af_protocol::policy::is_protected_write_target(
+                        &format!("{home}/{file}"),
+                        &login_dirs
+                    ),
+                    "{} {file}: {login_dirs:?}",
+                    descriptor.id
+                );
+            }
+            for dir in descriptor.private_home_dirs() {
                 let root = format!("{home}/{dir}");
                 let login = login_dirs
                     .iter()
@@ -3414,17 +3446,15 @@ mod tests {
 
     #[test]
     fn provider_home_env_vars_match_provider_descriptors() {
-        use crate::providers::{ProfileDirEnv, SupportedProvider};
-        use af_protocol::policy::STANDARD_PROVIDER_HOME_ENV_VARS;
-
-        let expected: Vec<(&'static str, bool)> = SupportedProvider::ALL
-            .iter()
-            .map(|provider| {
-                let env = provider.descriptor().account_env.profile_dir;
-                (env.env_var_name(), env != ProfileDirEnv::AgyHome)
-            })
-            .collect();
-        assert_eq!(STANDARD_PROVIDER_HOME_ENV_VARS, expected.as_slice());
+        assert_eq!(
+            registered_provider_home_env_vars(),
+            [
+                ("CLAUDE_CONFIG_DIR", true),
+                ("CODEX_HOME", true),
+                ("AGY_HOME", false),
+                ("SYNTHETIC_HOME", true),
+            ]
+        );
     }
 
     #[test]

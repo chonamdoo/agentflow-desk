@@ -1,0 +1,313 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+use super::{
+    is_forbidden_config_filename, is_protected_config_write_target_for_policy,
+    registered_provider_home_env_vars,
+};
+use crate::config::{Config, HostMode};
+use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
+use crate::providers::{ProviderDescriptor, registered_descriptors};
+use crate::server::spawn_server;
+
+const CHILD_ROOT_ENV: &str = "AF_LOGIN_GUARD_CHILD_ROOT";
+const TOKEN: &str = "login-guard-token-0123456789abcdef";
+const BOT_ID: &str = "login-guard";
+const CANARY: &str = "login-canary";
+
+const DENIED_LOGIN_PATHS: &[&str] = &[
+    ".claude/settings.json",
+    ".claude/.credentials.json",
+    ".codex/config.toml",
+    ".codex/auth.json",
+    ".gemini/oauth_creds.json",
+    ".gemini/antigravity-cli/settings.json",
+    ".gemini/antigravity-cli/oauth_creds.json",
+    ".config/agy/token",
+    ".agy/token",
+    ".synthetic/profile/token",
+    ".synthetic/synthetic-login.json",
+];
+
+const ALLOWED_PATHS: &[&str] = &[
+    ".claude-notes/a.md",
+    ".codex-notes/a.md",
+    ".gemini/GEMINI.md",
+    ".gemini/config/skills/a/SKILL.md",
+    ".gemini-notes/a.md",
+    ".config/agy-notes/a.md",
+    ".config/other/a.md",
+    ".agy-notes/a.md",
+    ".synthetic-notes/a.md",
+];
+
+async fn call(port: u16, method: Method, path: &str, body: Option<Value>) -> (StatusCode, String) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body.map(|v| v.to_string()).unwrap_or_default();
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .expect("build request");
+    let response = sender.send_request(request).await.expect("send request");
+    let status = response.status();
+    let raw = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    (status, String::from_utf8_lossy(&raw).into_owned())
+}
+
+async fn run_file_step(port: u16, index: usize, rel: &str) -> String {
+    let workflow_id = format!("login-guard-{index}");
+    let (status, created) = call(
+        port,
+        Method::POST,
+        &format!("/api/bots/{BOT_ID}/workflows"),
+        Some(json!({
+            "workflowId": workflow_id,
+            "name": workflow_id,
+            "enabled": true,
+            "steps": [{
+                "stepName": "write",
+                "kind": "file",
+                "mode": "write",
+                "relPath": format!("home/{rel}"),
+                "contentFromStateKey": "body",
+                "outputKey": "out"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rel}: {created}");
+    let (_, run) = call(
+        port,
+        Method::POST,
+        &format!("/api/bots/{BOT_ID}/workflows/{workflow_id}/run"),
+        Some(json!({ "initialState": { "body": CANARY } })),
+    )
+    .await;
+    run
+}
+
+async fn probe_running_server(root: &Path) {
+    let home = Path::new(&std::env::var("HOME").expect("HOME")).to_path_buf();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir repo");
+    let server = spawn_server(
+        Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: TOKEN.to_string(),
+            version: "0.0.0-login-guard".to_string(),
+            host_mode: HostMode::Normal,
+            headless_host: true,
+            instance_id: "login-guard".to_string(),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: root.join("lock"),
+            data_dir: Some(root.join("data")),
+            web_dir: None,
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        },
+        None,
+    )
+    .await
+    .expect("spawn server");
+    let port = server.port();
+
+    let (status, bot) = call(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": BOT_ID,
+            "slug": BOT_ID,
+            "displayName": "Login Guard",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+
+    for (index, rel) in DENIED_LOGIN_PATHS.iter().enumerate() {
+        let run = run_file_step(port, index, rel).await;
+        assert!(run.contains("E_WF_UNSAFE_PATH"), "{rel}: {run}");
+        assert!(!home.join(rel).exists(), "{rel}");
+    }
+    for (index, rel) in ALLOWED_PATHS.iter().enumerate() {
+        let run = run_file_step(port, DENIED_LOGIN_PATHS.len() + index, rel).await;
+        assert_eq!(
+            fs::read_to_string(home.join(rel)).ok().as_deref(),
+            Some(CANARY),
+            "{rel}: {run}"
+        );
+    }
+
+    let (status, project) = call(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "id": "login-guard", "name": "Login Guard", "path": repo })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    for name in [
+        ".credentials.json",
+        "auth.json",
+        "oauth_creds.json",
+        "synthetic-login.json",
+        "notes.md",
+    ] {
+        let expected = if name == "notes.md" {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        fs::write(repo.join(name), CANARY).expect("seed file");
+        let (status, read) = call(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=project&projectId=login-guard&path={name}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, expected, "{name}: {read}");
+        assert_eq!(read.contains(CANARY), expected == StatusCode::OK, "{name}");
+        for endpoint in ["/api/agent-config/file", "/api/files"] {
+            fs::write(repo.join(name), CANARY).expect("seed file");
+            let (status, written) = call(
+                port,
+                Method::PUT,
+                endpoint,
+                Some(json!({
+                    "root": "project",
+                    "projectId": "login-guard",
+                    "path": name,
+                    "content": "overwritten"
+                })),
+            )
+            .await;
+            assert_eq!(status, expected, "{endpoint} {name}: {written}");
+            assert_eq!(
+                fs::read_to_string(repo.join(name)).expect("read file") == CANARY,
+                expected == StatusCode::FORBIDDEN,
+                "{endpoint} {name}"
+            );
+        }
+    }
+    server.shutdown().await;
+}
+
+#[test]
+fn running_server_guards_every_provider_login_path() {
+    if let Some(root) = std::env::var_os(CHILD_ROOT_ENV) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(probe_running_server(Path::new(&root)));
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("af-login-guard-{}", uuid::Uuid::new_v4()));
+    let home = root.join("data/bots").join(BOT_ID).join("workspace/home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(root.join("lock")).expect("mkdir lock");
+    let mut child = Command::new(std::env::current_exe().expect("test binary"));
+    child
+        .args([
+            "--exact",
+            "policy_shadow::login_guard_tests::running_server_guards_every_provider_login_path",
+            "--nocapture",
+        ])
+        .env(CHILD_ROOT_ENV, &root)
+        .env("HOME", &home);
+    for (key, _) in registered_provider_home_env_vars() {
+        child.env_remove(key);
+    }
+    let output = child.output().expect("run child");
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn config_api_filename_guard_covers_every_provider_credential_file() {
+    for descriptor in registered_descriptors() {
+        assert_ne!(
+            descriptor.credential_file_names().count(),
+            0,
+            "{}",
+            descriptor.id
+        );
+        for name in descriptor.credential_file_names() {
+            assert!(is_forbidden_config_filename(name), "{name}");
+            assert!(is_forbidden_config_filename(&format!(
+                "nested/{}",
+                name.to_ascii_uppercase()
+            )));
+            assert!(!is_forbidden_config_filename(&format!("{name}.md")));
+            assert!(!is_forbidden_config_filename(&format!("{name}/notes.md")));
+        }
+    }
+}
+
+#[test]
+fn config_read_guard_blocks_every_provider_credential_file() {
+    for name in registered_descriptors().flat_map(ProviderDescriptor::credential_file_names) {
+        for blocked in [name.to_string(), format!("nested/{name}")] {
+            assert!(
+                is_forbidden_config_relative_path(Path::new(&blocked)),
+                "{blocked}"
+            );
+        }
+        assert!(!is_forbidden_config_relative_path(Path::new(&format!(
+            "nested/{name}.md"
+        ))));
+    }
+}
+
+#[test]
+fn config_write_guard_blocks_every_provider_credential_file() {
+    let base = Path::new("/af-login-guard-project");
+    let guarded = |rel: &str| {
+        is_protected_config_write_target_for_policy(
+            af_protocol::policy::ConfigWriteRoot::Project,
+            base,
+            rel,
+            &base.join(rel),
+            Path::new("/af-login-guard-data"),
+            None,
+        )
+    };
+    for name in registered_descriptors().flat_map(ProviderDescriptor::credential_file_names) {
+        assert!(guarded(name), "{name}");
+        assert!(guarded(&format!("nested/{name}")), "{name}");
+        assert!(!guarded(&format!("nested/{name}.md")), "{name}");
+    }
+}

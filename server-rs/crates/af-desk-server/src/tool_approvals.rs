@@ -912,9 +912,13 @@ fn contains_sensitive_pattern(raw: &str) -> bool {
     HARD_DENY_SENSITIVE_PATTERNS
         .iter()
         .any(|pat| lower.contains(pat))
-        || crate::providers::registered_descriptors()
-            .flat_map(crate::providers::ProviderDescriptor::credential_files)
-            .any(|file| lower.contains(&file.to_ascii_lowercase()))
+        || crate::providers::registered_descriptors().any(|descriptor| {
+            let login_files = descriptor.login_store.map_or(&[][..], |spec| spec.files);
+            descriptor
+                .credential_files()
+                .chain(login_files.iter().map(|file| (*file).to_string()))
+                .any(|file| lower.contains(&file.to_ascii_lowercase()))
+        })
 }
 
 fn path_has_parent_traversal(raw: &str) -> bool {
@@ -1888,6 +1892,8 @@ mod tests {
             }
         }
         assert_ne!(denied, 0);
+        let isolated = json!({"command": "cat /data/agy-gated/account-1/review/oauth_creds.json"});
+        assert!(check_tool_hard_deny("Bash", &isolated, None).is_some());
     }
 
     #[test]

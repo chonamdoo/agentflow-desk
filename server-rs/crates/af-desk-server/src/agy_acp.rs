@@ -4612,7 +4612,7 @@ where
                 crate::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME.to_string(),
             ),
             allowed_loopback_ports,
-            denied_home_dirs: crate::providers::settings_dirs_of_other_providers(
+            denied_home_dirs: crate::providers::private_home_dirs_of_other_providers(
                 SupportedProvider::Agy,
             )
             .collect(),
