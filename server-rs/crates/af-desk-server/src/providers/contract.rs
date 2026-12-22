@@ -119,6 +119,7 @@ pub enum ContractFeature {
     LiveSubagentStream,
     IsolatedBotResume,
     SkillDelivery,
+    TextOnlyOneShot,
 }
 
 impl ContractFeature {
@@ -133,30 +134,33 @@ impl ContractFeature {
             Self::LiveSubagentStream => "live_subagent_stream",
             Self::IsolatedBotResume => "isolated_bot_resume",
             Self::SkillDelivery => "skill_delivery",
+            Self::TextOnlyOneShot => "text_only_one_shot",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProviderContractRejection {
-    UnknownProvider {
-        provider: String,
-    },
-    ProviderDisabled {
-        provider: String,
-    },
+    #[error("Unknown provider '{provider}'.")]
+    UnknownProvider { provider: String },
+    #[error("Provider '{provider}' is disabled.")]
+    ProviderDisabled { provider: String },
+    #[error("Provider '{provider}' lacks the required capability '{feature}'.")]
     UnsupportedFeature {
         provider: String,
         feature: &'static str,
     },
+    #[error("Provider '{provider}' was refused: {reason}.")]
     PermissionEscalation {
         provider: String,
         reason: &'static str,
     },
+    #[error("Provider '{provider}' was refused: {reason}.")]
     CredentialForwardingForbidden {
         provider: String,
         reason: &'static str,
     },
+    #[error("Provider '{provider}' was refused: {reason}.")]
     CompletionSpoofingForbidden {
         provider: String,
         reason: &'static str,
@@ -634,6 +638,8 @@ pub fn evaluate_provider_contract_action(
         ContractFeature::SkillDelivery => {
             spec.supports_chat_turns && spec.skill_delivery.host_body_and_event_verified
         }
+        ContractFeature::TextOnlyOneShot => SupportedProvider::from_id(spec.id)
+            .is_ok_and(|official| official.descriptor().capabilities.text_only_one_shot),
     };
 
     if !supported {

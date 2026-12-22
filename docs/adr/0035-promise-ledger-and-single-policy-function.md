@@ -198,8 +198,8 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | 리뷰 패널 | `features/af_cli/review.rs:25-26`이 `afdesk/6`·`afdesk/8`을 요구, 실제 `af`는 §6.3 참조 | 숨김 — 코어가 능력을 줄 때까지 |
 | 노력 수준 `max` | 코어 `crates/af-cli/src/start.rs:2191`이 거부 | 숨김 (선택지) |
 | `agy` 비용을 다른 프로바이더 단가로 계산 | `af-desk-db/src/read.rs:4041-4060` | 연결 — 단가를 모르면 빈 값으로 표시 |
-| `prFeedback` 설정 | `af-desk-db/src/settings.rs:679-705`, 소비자 0건 | 숨김 — 설정 화면에 있으면 가린다. 키와 저장 값은 둔다 |
-| 보조 모델 설정(`utilityModel`) | 서버·DB 참조 0건 | 숨김 |
+| `prFeedback` 설정 | `af-desk-db/src/settings.rs:679-705`, `af-desk-server/src/session_pr_feedback.rs` 연결 | 연결 (#2363) — `sessions.pr_feedback` 활성화, 직접 시작한 세션 PR의 체크 실패·신뢰된 수정 요청·충돌을 확인 항목과 `session.pr_feedback` 이벤트로 전달 |
+| 보조 모델 설정(`utilityModel`) | `af-desk-server/src/utility_model.rs` 연결 | 연결 (#2363) — `settings.utility_model` 활성화, `text_only_one_shot` 능력 검증 후 비동기 보조 작업(제목·후속 제안·알림 요약·인수인계 요약)에 사용 |
 | 외부 MCP가 자동·전체 권한에서 승인 없이 붙음 | `providers/mod.rs:1194-1206`, `providers/claude.rs:1270-1278` | 연결 (P6) |
 | 설정 파일 쓰기 API의 `.git` | X05 | 연결 (P8) |
 | Mac 앱 설정 화면의 로그인 터미널이 원격 여부를 확인하지 않음 | `desk-gpui/src/main.rs:10313-10325`, 계정 화면은 `:17482-17491`에서 확인 | 연결 — 계정 화면의 판정을 같이 쓴다 |
