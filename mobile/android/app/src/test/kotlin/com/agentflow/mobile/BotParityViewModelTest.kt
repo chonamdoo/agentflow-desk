@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardConfirmed
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardEvidence
 import com.agentflow.mobile.core.model.BotDashboardFreshness
 import com.agentflow.mobile.core.model.BotDashboardLayout
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
@@ -344,5 +345,120 @@ class BotParityViewModelTest {
         assertEquals(2, ids.size)
         assertNotNull(ids[0])
         assertEquals(ids[0], ids[1])
+    }
+
+    private fun decision(id: String, status: String = "open", links: List<BotDashboardEvidence> = emptyList()) =
+        BotDashboardDecisionItem(id, "title-$id", "reason-$id", status, links, 1L)
+
+    private class DecisionRepo(var stored: List<BotDashboardDecisionItem>) : FakeBotParityRepo() {
+        var loadFailure: Throwable? = null
+        var writeFailure: Throwable? = null
+        val writes = mutableListOf<List<BotDashboardDecisionDraft>>()
+
+        override suspend fun loadDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> {
+            loadFailure?.let { return Result.failure(it) }
+            return super.loadDashboard(host, botId).map {
+                (it as BotDashboardSnapshot.Active).copy(decisionItems = stored)
+            }
+        }
+
+        override suspend fun updateDecisions(
+            host: HostProfile,
+            botId: String,
+            items: List<BotDashboardDecisionDraft>,
+        ): Result<List<BotDashboardDecisionItem>> {
+            writes += items
+            writeFailure?.let { return Result.failure(it) }
+            stored = items.map {
+                BotDashboardDecisionItem(requireNotNull(it.itemId), it.title, it.reason, it.status, it.evidenceLinks, 2L)
+            }
+            return Result.success(stored)
+        }
+    }
+
+    private fun shownDecisions(vm: BotParityViewModel) =
+        (vm.state.value.dashboard as BotDashboardSnapshot.Active).decisionItems
+
+    @Test
+    fun confirmingADecisionKeepsItemsAddedAfterTheScreenOpened() = runTest {
+        val link = BotDashboardEvidence("bot_message", "m1", "message", true)
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.stored = listOf(decision("a", links = listOf(link)), decision("b"), decision("c", "dismissed"))
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        val sent = repo.writes.single()
+        assertEquals(listOf("a" to "resolved", "b" to "open", "c" to "dismissed"), sent.map { it.itemId to it.status })
+        assertEquals(listOf(link), sent.first().evidenceLinks)
+        assertEquals("reason-b", sent[1].reason)
+        assertEquals(listOf("resolved", "open", "dismissed"), shownDecisions(vm).map { it.status })
+        assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun aDecisionRemovedMeanwhileIsNotCreatedAgain() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.stored = listOf(decision("b"))
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertTrue(repo.writes.isEmpty())
+        assertEquals(listOf("b"), shownDecisions(vm).map { it.itemId })
+        assertEquals("그 사이 없어진 항목이에요. 목록을 새로 불러왔어요.", vm.state.value.dashboardError)
+    }
+
+    @Test
+    fun nothingIsWrittenWhenTheLatestListCannotBeRead() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.loadFailure = IllegalArgumentException("offline")
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertTrue(repo.writes.isEmpty())
+        assertEquals("offline", vm.state.value.dashboardError)
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun aRejectedConfirmationKeepsTheItemOpen() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        repo.writeFailure = ParityFailureException("owner_confirmation_required", "owner only", httpStatus = 403)
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertEquals(1, repo.writes.size)
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertEquals("owner only", vm.state.value.dashboardError)
+        assertFalse(vm.state.value.dashboardRevoked)
+    }
+
+    @Test
+    fun readOnlyConnectionDoesNotConfirm() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA.copy(scope = MobileScope.MOBILE_READONLY.wire), "b1")
+        advanceUntilIdle()
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertTrue(repo.writes.isEmpty())
     }
 }
