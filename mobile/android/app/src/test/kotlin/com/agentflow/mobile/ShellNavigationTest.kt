@@ -34,15 +34,18 @@ import androidx.compose.ui.test.pressKey
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.rememberNavBackStack
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
+import com.agentflow.mobile.navigation.followActiveHost
 import com.agentflow.mobile.navigation.shellShortcut
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.settingsCloseFor
@@ -319,5 +322,30 @@ class ShellNavigationTest {
             stack.dispatchShell(ShellAction.Back)
         }
         target.assertIsDisplayed().assertIsSelected()
+    }
+
+    @Test
+    fun changingTheComputerDropsEveryScreenThatBelongedToTheOldOne() {
+        val first = HostProfile("a", "첫째", "https://a.example", transportKind = TailscaleTransportKind.LAN_FALLBACK, pairedAtEpochMs = 1)
+        val second = first.copy(id = "b", displayName = "둘째", baseUrl = "https://b.example", pairedAtEpochMs = 2)
+        val bound = listOf(
+            AppDestination.Approval("a"),
+            AppDestination.EvidenceDetail("a"),
+            AppDestination.ProjectSession("a"),
+            AppDestination.BotThread("a"),
+            AppDestination.RoomThread("a"),
+            AppDestination.QaDetail("a", "b"),
+            AppDestination.StopHandoff("a"),
+        )
+        fun stack() = mutableListOf<NavKey>(AppDestination.Projects(), *bound.toTypedArray(), AppDestination.Settings())
+        for (next in listOf(second, null, first.copy(pairedAtEpochMs = 3))) {
+            val switched = stack().apply { followActiveHost(first, next) }
+            assertEquals(listOf(AppDestination.Projects(), AppDestination.Settings()), switched)
+        }
+        for (unchanged in listOf(null to first, first to first, first to first.copy(displayName = "새 이름"))) {
+            assertEquals(stack(), stack().apply { followActiveHost(unchanged.first, unchanged.second) })
+        }
+        val onlyBound = mutableListOf<NavKey>(AppDestination.RoomThread("a")).apply { followActiveHost(first, second) }
+        assertEquals(listOf<NavKey>(AppDestination.Home), onlyBound)
     }
 }

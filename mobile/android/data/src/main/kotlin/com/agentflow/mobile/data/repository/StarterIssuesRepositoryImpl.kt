@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.model.StarterIssueRevalidationResult
 import com.agentflow.mobile.core.model.StarterIssueRevalidationStatus
 import com.agentflow.mobile.core.model.StarterIssuesListResult
 import com.agentflow.mobile.core.model.StarterIssuesStatus
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.starter.StarterIssueItemDto
@@ -522,7 +523,7 @@ class StarterIssuesRepositoryImpl @Inject constructor(
             val root = errorJson.parseToJsonElement(raw).jsonObject
             val errObj = (root["error"] as? JsonObject) ?: root
             val code = errObj["code"]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
-            val msg = errObj["message"]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
+            val msg = serverErrorMessageKo(code, errObj["message"]?.jsonPrimitive?.content)
             code to msg
         }.getOrDefault(null to null)
     }
