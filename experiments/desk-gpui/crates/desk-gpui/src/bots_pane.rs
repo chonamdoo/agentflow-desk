@@ -18570,19 +18570,21 @@ struct RoomAssistantMarkdownParams<'a> {
     genui_probe: Option<GenUiLayoutProbe>,
 }
 
-struct SelectableMarkdownParams<'a> {
-    card_ix: usize,
-    section: u8,
-    content: &'a str,
-    palette: &'static ThemePalette,
-    base_color: gpui::Rgba,
-    code_bg: gpui::Rgba,
-    selection: SharedChatTextSelection,
-    focus_handle: FocusHandle,
-    on_click_link: Option<SelectableLinkClickHandler>,
+pub(crate) struct SelectableMarkdownParams<'a> {
+    pub(crate) card_ix: usize,
+    pub(crate) section: u8,
+    pub(crate) content: &'a str,
+    pub(crate) palette: &'static ThemePalette,
+    pub(crate) base_color: gpui::Rgba,
+    pub(crate) code_bg: gpui::Rgba,
+    pub(crate) selection: SharedChatTextSelection,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) on_click_link: Option<SelectableLinkClickHandler>,
 }
 
-fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> gpui::Div {
+pub(crate) fn render_selectable_markdown_blocks(
+    params: &SelectableMarkdownParams<'_>,
+) -> gpui::Div {
     let blocks = parse_message_blocks(params.content);
     let palette = params.palette;
     let mut container = div()

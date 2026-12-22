@@ -16,6 +16,13 @@ pub const SIDE_CHAT_NEEDS_REPLY_REASON_KO: &str = "첫 응답 이후에 사용�
 pub const SIDE_CHAT_NESTED_REASON_KO: &str = "사이드 채팅 안에서는 사용할 수 없습니다.";
 pub const SIDE_CHAT_ATTACHMENTS_RETRY_KO: &str = "사이드 채팅은 생성됐지만 첨부 메시지 전송에 실패했습니다. 초안과 첨부를 유지한 채 다시 시도해 주세요.";
 pub const COMPACT_RUNNING_REASON_KO: &str = "진행 중인 응답이 끝난 뒤 사용할 수 있습니다.";
+pub const SPLIT_COMMAND: &str = "swarm";
+pub const SPLIT_NEEDS_TASK_KO: &str =
+    "나눠서 할 일을 뒤에 적어 주세요. 예: /swarm 모집 페이지와 포스터 만들기";
+pub const SPLIT_NOT_SUPPORTED_KO: &str =
+    "이 서버에서는 일을 나눠서 할 수 없어요. 서버를 업데이트해 주세요.";
+pub const SPLIT_TURNED_OFF_KO: &str = "일 나누기가 서버 설정에서 꺼져 있어요.";
+pub const SPLIT_PM_ONLY_KO: &str = "PM 대화에서 쓸 수 있어요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideChatVerb {
@@ -71,6 +78,20 @@ pub fn parse_side_chat_draft(text: &str) -> Option<ParsedSideChatDraft> {
     };
     let question = rest[token_end..].trim().to_string();
     Some(ParsedSideChatDraft { command, question })
+}
+
+pub fn parse_split_draft(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('/')?;
+    let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    rest[..token_end]
+        .eq_ignore_ascii_case(SPLIT_COMMAND)
+        .then(|| rest[token_end..].trim())
+}
+
+pub fn split_request(task: &str) -> String {
+    format!(
+        "이 일을 동시에 할 수 있는 작업으로 나눠서 계획을 내 주세요. 아직 시작하지 말고, 제가 계획을 보고 승인하면 시작해 주세요.\n\n{task}"
+    )
 }
 
 /// Returns `true` when the prompt begins with `/compact`.
@@ -162,6 +183,7 @@ pub fn build_slash_suggestions(
     side_chat_disabled_reason: Option<&str>,
     compact_disabled_reason: Option<&str>,
     include_compact: bool,
+    split_disabled_reason: Option<&str>,
 ) -> Vec<SlashSuggestion> {
     let mut host_entries: Vec<SlashSuggestion> = vec![
         to_suggestion(
@@ -185,8 +207,21 @@ pub fn build_slash_suggestions(
             },
             side_chat_disabled_reason.map(ToString::to_string),
         ),
+        to_suggestion(
+            SlashCommand {
+                name: SPLIT_COMMAND.to_string(),
+                description: "PM에게 일을 나눈 계획을 부탁해요. 승인하면 시작해요".to_string(),
+                kind: SlashCommandKind::Command,
+                provider: None,
+                argument_hint: Some("<할 일>".to_string()),
+            },
+            split_disabled_reason.map(ToString::to_string),
+        ),
     ];
-    let mut reserved: HashSet<String> = ["btw", "side"].into_iter().map(str::to_string).collect();
+    let mut reserved: HashSet<String> = ["btw", "side", SPLIT_COMMAND]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     if include_compact {
         host_entries.push(to_suggestion(
             SlashCommand {
@@ -484,6 +519,33 @@ mod tests {
     }
 
     #[test]
+    fn split_command_takes_the_whole_task_and_hides_a_provider_command_of_the_same_name() {
+        assert_eq!(
+            parse_split_draft("/swarm  모집 페이지 만들기\n포스터도"),
+            Some("모집 페이지 만들기\n포스터도")
+        );
+        assert_eq!(parse_split_draft("/SWARM"), Some(""));
+        assert_eq!(parse_split_draft("/swarming 일"), None);
+        assert_eq!(parse_split_draft("일 /swarm"), None);
+        let request = split_request("모집 페이지 만들기");
+        assert!(!request.starts_with('/'));
+        assert!(request.ends_with("모집 페이지 만들기"));
+        assert!(request.contains("아직 시작하지 말고"));
+
+        let provider_own = SlashCommand {
+            name: "swarm".to_string(),
+            description: "provider".to_string(),
+            kind: SlashCommandKind::Command,
+            provider: Some("someone-new".to_string()),
+            argument_hint: None,
+        };
+        let found = build_slash_suggestions(&[provider_own], "swa", None, None, true, None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].argument_hint.as_deref(), Some("<할 일>"));
+        assert_eq!(found[0].disabled_reason, None);
+    }
+
+    #[test]
     fn builds_and_ranks_commands_before_skills_with_skill_prefix_matching() {
         let server = vec![
             SlashCommand {
@@ -515,6 +577,7 @@ mod tests {
             Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
             true,
+            Some(SPLIT_TURNED_OFF_KO),
         );
         let labels: Vec<&str> = all.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(
@@ -522,6 +585,7 @@ mod tests {
             vec![
                 "/btw",
                 "/side",
+                "/swarm",
                 "/compact",
                 "/frontend:fix-issue",
                 "/skill:react-best-practices"
@@ -531,9 +595,10 @@ mod tests {
             all[0].disabled_reason.as_deref(),
             Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO)
         );
-        assert_eq!(all[2].disabled_reason, None);
+        assert_eq!(all[2].disabled_reason.as_deref(), Some(SPLIT_TURNED_OFF_KO));
+        assert_eq!(all[3].disabled_reason, None);
 
-        let skill_only = build_slash_suggestions(&server, "skill:react", None, None, true);
+        let skill_only = build_slash_suggestions(&server, "skill:react", None, None, true, None);
         assert_eq!(skill_only.len(), 1);
         assert_eq!(skill_only[0].insert, "/skill:react-best-practices");
 

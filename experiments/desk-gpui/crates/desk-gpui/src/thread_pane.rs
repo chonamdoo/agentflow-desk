@@ -97,9 +97,9 @@ use crate::working_card::{
 };
 use slash_commands::{
     COMPACT_RUNNING_REASON_KO, SIDE_CHAT_NEEDS_REPLY_REASON_KO, SIDE_CHAT_NESTED_REASON_KO,
-    SideChatVerb, SlashSuggestion, apply_slash_command, build_slash_suggestions,
-    extract_slash_command_query, is_compact_draft, parse_side_chat_draft,
-    render_slash_command_popup,
+    SPLIT_NEEDS_TASK_KO, SideChatVerb, SlashSuggestion, apply_slash_command,
+    build_slash_suggestions, extract_slash_command_query, is_compact_draft, parse_side_chat_draft,
+    parse_split_draft, render_slash_command_popup, split_request,
 };
 
 pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
@@ -2044,6 +2044,8 @@ pub struct ThreadPane {
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
     suppress_empty_placeholder: bool,
+    in_work_session: bool,
+    split_disabled_reason: Option<&'static str>,
     pub(crate) send_held_by_modal: bool,
 }
 
@@ -2245,7 +2247,27 @@ impl ThreadPane {
             layout_probe: None,
             work_items_layout_probe: None,
             suppress_empty_placeholder: false,
+            in_work_session: false,
+            split_disabled_reason: Some(slash_commands::SPLIT_NOT_SUPPORTED_KO),
             send_held_by_modal: false,
+        }
+    }
+
+    pub fn set_split_disabled_reason(
+        &mut self,
+        reason: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.split_disabled_reason != reason {
+            self.split_disabled_reason = reason;
+            cx.notify();
+        }
+    }
+
+    pub fn set_in_work_session(&mut self, in_work_session: bool, cx: &mut Context<Self>) {
+        if self.in_work_session != in_work_session {
+            self.in_work_session = in_work_session;
+            cx.notify();
         }
     }
 
@@ -3601,6 +3623,7 @@ impl ThreadPane {
             self.side_chat_disabled_reason(),
             compact_disabled,
             self.session_id.is_some(),
+            self.split_disabled_reason,
         );
         let active_ix = if items.is_empty() {
             0
@@ -5302,6 +5325,20 @@ impl ThreadPane {
         }
         if can_interrupt_session(&self.session_status) || !self.can_send() {
             return;
+        }
+        if let Some(task) = parse_split_draft(self.composer.text()) {
+            let request = split_request(task);
+            let blocked = self
+                .split_disabled_reason
+                .or_else(|| task.is_empty().then_some(SPLIT_NEEDS_TASK_KO));
+            if let Some(reason) = blocked {
+                self.error_message = Some(reason.to_string());
+                cx.notify();
+                return;
+            }
+            self.composer.clear();
+            self.composer.replace_text_in_range(None, &request);
+            self.reset_slash_nav();
         }
         let draft_text = self.composer.text().to_string();
         let model_selection = (!self.new_task_draft)
@@ -8213,7 +8250,7 @@ impl Render for ThreadPane {
                                 "PM에게 새 작업을 지시하세요…".into()
                             }
                         } else {
-                            "메시지 또는 작업을 입력하세요…".into()
+                            idle_composer_placeholder(self.in_work_session).into()
                         },
                         selected: self.composer.selected_range(),
                         cursor_utf8: self.composer.cursor_utf8(),
@@ -9952,6 +9989,14 @@ pub(crate) fn thread_mention_name(candidate: &BotMentionCandidate, home: bool) -
 fn is_composer_turn_stoppable(controls_ready: bool, session_status: &str, sending: bool) -> bool {
     controls_ready
         && (can_interrupt_session(session_status) || (sending && can_stop_session(session_status)))
+}
+
+fn idle_composer_placeholder(in_work_session: bool) -> &'static str {
+    if in_work_session {
+        "이 작업에 할 말을 입력하세요…"
+    } else {
+        "메시지 또는 작업을 입력하세요…"
+    }
 }
 
 fn should_render_thread_composer_stop(
@@ -14477,6 +14522,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
             false,
+            None,
         );
         assert!(
             home_items
@@ -14508,6 +14554,7 @@ mod tests {
             None,
             Some(slash_commands::COMPACT_RUNNING_REASON_KO),
             true,
+            None,
         );
         assert!(
             running_session_items
@@ -14530,6 +14577,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO),
             None,
             true,
+            None,
         );
         assert_eq!(
             nested_items

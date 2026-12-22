@@ -94,6 +94,11 @@ pub(crate) mod theme;
 pub(crate) mod thread_pane;
 pub(crate) mod todo_list;
 mod ui_components;
+pub(crate) mod work_board;
+mod work_host;
+pub(crate) mod work_panel;
+pub(crate) mod work_request;
+pub(crate) mod work_request_card;
 pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
 
@@ -103,6 +108,7 @@ use crate::ui_components::{
     render_fill_column_dense, render_fill_column_sm, render_fill_row, render_fill_row_clip,
     render_settings_summary_card,
 };
+use desk_protocol::work_tasks::UnfinishedWork;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1511,6 +1517,15 @@ pub(crate) enum PendingDeleteConfirm {
         session_id: String,
         task_title: String,
     },
+    UnfinishedWork {
+        project_id: String,
+        session_id: String,
+    },
+    WorkNotStopped {
+        project_id: String,
+        session_id: String,
+        titles: Vec<String>,
+    },
     Bot {
         bot_id: String,
         bot_name: String,
@@ -1553,6 +1568,7 @@ enum DeleteConfirmBackendAction {
     ArchiveSession {
         project_id: String,
         session_id: String,
+        unfinished: Option<UnfinishedWork>,
     },
     DeleteBot {
         bot_id: String,
@@ -1576,6 +1592,24 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
         } => DeleteConfirmBackendAction::ArchiveSession {
             project_id,
             session_id,
+            unfinished: None,
+        },
+        PendingDeleteConfirm::UnfinishedWork {
+            project_id,
+            session_id,
+        } => DeleteConfirmBackendAction::ArchiveSession {
+            project_id,
+            session_id,
+            unfinished: Some(UnfinishedWork::Stop),
+        },
+        PendingDeleteConfirm::WorkNotStopped {
+            project_id,
+            session_id,
+            ..
+        } => DeleteConfirmBackendAction::ArchiveSession {
+            project_id,
+            session_id,
+            unfinished: Some(UnfinishedWork::Keep),
         },
         PendingDeleteConfirm::Bot { bot_id, .. } => {
             DeleteConfirmBackendAction::DeleteBot { bot_id }
@@ -1641,6 +1675,33 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
                 confirm_label: "삭제",
             }
         }
+        PendingDeleteConfirm::UnfinishedWork { .. } => {
+            let target = "끝나지 않은 작업";
+            let prefix = "이 대화에서 나눈 일 가운데 ";
+            DeleteConfirmDialogCopy {
+                title: "작업을 어떻게 할까요?",
+                body: format!(
+                    "{prefix}{target}이 있어요. 대화를 삭제하면 이 작업을 어떻게 할지 골라 주세요."
+                ),
+                secondary_body: None,
+                highlight_range: prefix.len()..prefix.len() + target.len(),
+                confirm_label: "모두 멈추기",
+            }
+        }
+        PendingDeleteConfirm::WorkNotStopped { titles, .. } => {
+            let target = titles.join(", ");
+            let prefix = "멈추지 못한 작업: ";
+            DeleteConfirmDialogCopy {
+                title: "멈추지 못한 작업이 있어요",
+                body: format!("{prefix}{target}"),
+                secondary_body: Some(
+                    "나머지는 멈췄고 대화는 아직 삭제하지 않았어요. 삭제하면 이 작업은 계속돼요."
+                        .to_string(),
+                ),
+                highlight_range: prefix.len()..prefix.len() + target.len(),
+                confirm_label: "작업은 두고 삭제",
+            }
+        }
         PendingDeleteConfirm::Bot { bot_name, .. } => {
             let target = if bot_name.trim().is_empty() {
                 "봇"
@@ -1681,6 +1742,10 @@ fn prune_pending_delete_confirm(
                     .iter()
                     .any(|t| t.session_id.as_deref() == Some(session_id.as_str()))
         }),
+        Some(
+            PendingDeleteConfirm::UnfinishedWork { project_id, .. }
+            | PendingDeleteConfirm::WorkNotStopped { project_id, .. },
+        ) => projects.iter().any(|p| p.id == *project_id),
         Some(PendingDeleteConfirm::Bot { .. }) => true,
     };
     if keep {
@@ -2640,6 +2705,7 @@ pub struct DeskApp {
         Arc<Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>>,
     home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
     swarm_batches_state: swarm_batches::SwarmBatchesState,
+    work: work_host::WorkHost,
     swarm_inbox_snapshot: Vec<desk_protocol::InboxItem>,
     swarm_question_drafts: crate::session_question_card::SessionQuestionDraftStore,
     swarm_decision_in_flight: Arc<Mutex<HashSet<(String, String)>>>,
@@ -5659,6 +5725,7 @@ impl DeskApp {
             home_project_request_state:
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
             swarm_batches_state: swarm_batches::SwarmBatchesState::default(),
+            work: Default::default(),
             swarm_inbox_snapshot: Vec::new(),
             swarm_question_drafts:
                 crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
@@ -5762,6 +5829,11 @@ impl DeskApp {
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
+        let work_panel = app.diff_pane.read(cx).work_panel.clone();
+        cx.subscribe(&work_panel, |this, _, event, cx| {
+            this.on_work_panel_event(event, cx);
+        })
+        .detach();
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
             this.sync_bot_usage(cx);
@@ -5891,6 +5963,7 @@ impl DeskApp {
                         }
                         app.sync_status_bar_usage(false);
                     }
+                    app.push_work_view(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -6012,6 +6085,7 @@ impl DeskApp {
             pane.clear_session();
             cx.notify();
         });
+        self.sync_work_board(cx);
         self.pending_thread_focus = true;
 
         self.task_pane.update(cx, |pane, cx| {
@@ -6226,11 +6300,14 @@ impl DeskApp {
     }
 
     fn confirm_pending_delete(&mut self, cx: &mut Context<Self>) {
-        let Some(confirm) = self.pending_delete_confirm.take() else {
-            return;
-        };
+        if let Some(confirm) = self.pending_delete_confirm.take() {
+            self.run_delete_action(resolve_delete_confirm_action(confirm), cx);
+        }
+    }
+
+    fn run_delete_action(&mut self, action: DeleteConfirmBackendAction, cx: &mut Context<Self>) {
         self.action_notice = None;
-        match resolve_delete_confirm_action(confirm) {
+        match action {
             DeleteConfirmBackendAction::RemoveProject {
                 project_id,
                 is_af_managed,
@@ -6241,6 +6318,7 @@ impl DeskApp {
             DeleteConfirmBackendAction::ArchiveSession {
                 project_id,
                 session_id,
+                unfinished,
             } => {
                 let prev_center_mode = self.center_mode;
                 let prev_last_workspace_mode = self.last_workspace_mode;
@@ -6274,7 +6352,8 @@ impl DeskApp {
                         post_active_session_id: self.active_session_id.clone(),
                     },
                 );
-                self.backend.archive_session(project_id, session_id);
+                self.backend
+                    .archive_session(project_id, session_id, unfinished);
             }
             DeleteConfirmBackendAction::DeleteBot { bot_id } => {
                 self.backend.delete_bot(bot_id);
@@ -6452,6 +6531,7 @@ impl DeskApp {
                                 }))
                                 .child("취소"),
                         )
+                        .children(self.render_keep_work_button(confirm, palette, cx))
                         .child(
                             div()
                                 .id("delete-confirm-submit")
@@ -6481,6 +6561,40 @@ impl DeskApp {
                 cx.stop_propagation();
                 cx.notify();
             }),
+        )
+    }
+
+    fn render_keep_work_button(
+        &self,
+        confirm: &PendingDeleteConfirm,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let PendingDeleteConfirm::UnfinishedWork {
+            project_id,
+            session_id,
+        } = confirm
+        else {
+            return None;
+        };
+        let (project_id, session_id) = (project_id.clone(), session_id.clone());
+        Some(
+            ui_components::render_secondary_button(
+                "delete-confirm-keep-work",
+                "작업은 계속",
+                palette,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.pending_delete_confirm = None;
+                this.run_delete_action(
+                    DeleteConfirmBackendAction::ArchiveSession {
+                        project_id: project_id.clone(),
+                        session_id: session_id.clone(),
+                        unfinished: Some(UnfinishedWork::Keep),
+                    },
+                    cx,
+                );
+            })),
         )
     }
 
@@ -6986,14 +7100,16 @@ impl DeskApp {
     fn sync_thread_pending_approvals(&mut self, cx: &mut Context<Self>) {
         let (matching, matching_questions) = {
             let inbox = self.inbox_pane.read(cx);
-            let approvals = filter_session_pending_approvals(
+            let mut approvals = filter_session_pending_approvals(
                 &inbox.open_items,
                 self.active_session_id.as_deref(),
             );
-            let questions = filter_session_pending_questions(
+            let mut questions = filter_session_pending_questions(
                 &inbox.question_metas,
                 self.active_session_id.as_deref(),
             );
+            approvals.retain(|item| !self.work_card_answers(&item.id));
+            questions.retain(|meta| !self.work_card_answers(&meta.inbox_id));
             (approvals, questions)
         };
         self.thread_pane.update(cx, |pane, cx| {
@@ -7038,6 +7154,7 @@ impl DeskApp {
             pane.clear_session();
             cx.notify();
         });
+        self.sync_work_board(cx);
         self.sync_thread_model_picker(cx);
     }
 
@@ -8064,13 +8181,16 @@ impl DeskApp {
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.diff_file_count = 0;
-        self.diff_manual_override = None;
+        let same_work_board = self.stays_on_work_board(sid);
+        if !same_work_board {
+            self.diff_manual_override = None;
+        }
         self.last_active_session_was_running = self
             .sessions_meta
             .get(sid)
             .is_some_and(|m| is_active_turn_status(&m.status));
         self.active_session_usage_sync.clear();
-        if !self.bench_enabled {
+        if !self.bench_enabled && !same_work_board {
             self.right_panel.set_diff_open(false);
         }
         let (repo_label, branch, worktree_path) = self.resolve_workspace_context_for_session(sid);
@@ -8117,6 +8237,7 @@ impl DeskApp {
         self.sync_status_bar_usage(true);
         self.sync_thread_side_chat_context(cx);
         self.refresh_thread_slash_commands(cx);
+        self.sync_work_board(cx);
     }
 
     fn sync_thread_side_chat_context(&self, cx: &mut Context<Self>) {
@@ -9170,6 +9291,7 @@ impl DeskApp {
                         .seed_open_question_keys(&self.swarm_inbox_snapshot);
                     self.backend.load_swarm_batches(pid, project_gen, epoch);
                 }
+                self.refresh_work_board();
                 self.sync_swarm_submit_guard();
                 cx.notify();
             }
@@ -9305,6 +9427,7 @@ impl DeskApp {
                                     .seed_open_question_keys(&self.swarm_inbox_snapshot);
                                 self.backend.load_swarm_batches(pid, project_gen, epoch);
                             }
+                            self.refresh_work_board();
                             if let Some(active_sid) = self.active_session_id.clone() {
                                 let pane_active = {
                                     let pane = self.thread_pane.read(cx);
@@ -9718,6 +9841,7 @@ impl DeskApp {
                         .seed_open_question_keys(&self.swarm_inbox_snapshot);
                     self.backend.load_swarm_batches(pid, project_gen, epoch);
                 }
+                self.refresh_work_board();
                 self.sync_swarm_submit_guard();
                 self.sync_status_bar_usage(false);
             }
@@ -10177,6 +10301,19 @@ impl DeskApp {
                     self.sync_swarm_submit_guard();
                     cx.notify();
                 }
+            }
+            BackendMsg::WorkTasksLoaded { request, result } => {
+                self.apply_work_board(&request, result, cx);
+            }
+            BackendMsg::WorkTaskControlled { task_id, result } => {
+                self.finish_work_resume(task_id, result, cx);
+            }
+            BackendMsg::WorkTasksUpdated(event) => self.on_work_tasks_updated(&event),
+            BackendMsg::WorkRequestLoaded { load, result } => {
+                self.finish_work_request_load(&load, result, cx);
+            }
+            BackendMsg::WorkRequestAnswered { request_id, result } => {
+                self.finish_work_answer(&request_id, result, cx);
             }
             BackendMsg::SwarmBatchDetailLoaded {
                 project_id,
@@ -11092,6 +11229,7 @@ impl DeskApp {
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
                         }
+                        self.push_work_view(cx);
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
                             generation,
@@ -11853,7 +11991,7 @@ impl DeskApp {
                         self.right_panel.set_diff_open(should_show_diff_after_load(
                             self.bench_enabled,
                             self.diff_manual_override,
-                            changed_count,
+                            self.auto_open_weight(changed_count),
                         ));
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
@@ -11933,7 +12071,7 @@ impl DeskApp {
                 self.right_panel.set_diff_open(should_show_diff_after_load(
                     self.bench_enabled,
                     self.diff_manual_override,
-                    changed_count,
+                    self.auto_open_weight(changed_count),
                 ));
                 cx.notify();
             }
@@ -15173,7 +15311,29 @@ impl DeskApp {
                         cx.notify();
                     }
                     Err(err) => {
-                        self.action_notice = Some((err, true));
+                        let ask = match err {
+                            backend::ArchiveFailure::WorkUnfinished => {
+                                Some(PendingDeleteConfirm::UnfinishedWork {
+                                    project_id,
+                                    session_id: session_id.clone(),
+                                })
+                            }
+                            backend::ArchiveFailure::WorkNotStopped(titles) => {
+                                Some(PendingDeleteConfirm::WorkNotStopped {
+                                    project_id,
+                                    session_id: session_id.clone(),
+                                    titles,
+                                })
+                            }
+                            backend::ArchiveFailure::Refused(reason) => {
+                                self.action_notice = Some((reason, true));
+                                None
+                            }
+                        };
+                        if ask.is_some() {
+                            self.pending_delete_confirm = ask;
+                            self.pending_delete_confirm_focus = true;
+                        }
                         if needs_rollback {
                             if let Some(prev) = rollback
                                 && prev.should_restore_workspace(
@@ -15902,6 +16062,7 @@ impl DeskApp {
                     });
                 }
             }
+            self.index_work_sessions(snap);
             for s in &snap.sessions {
                 if s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) == Some("side_chat") {
                     side_chat_sessions.insert(s.id.clone());
@@ -16123,6 +16284,7 @@ impl DeskApp {
                     .iter()
                     .filter(|s| {
                         s.project_id.as_deref() == Some(p.id.as_str())
+                            && !work_board::is_work_task_session(s)
                             && !is_session_hidden_from_workspace(
                                 s.archived_at.as_deref(),
                                 &s.id,
@@ -16571,6 +16733,7 @@ impl DeskApp {
         ) {
             self.backend.load_swarm_batches(pid, project_gen, epoch);
         }
+        self.sync_work_board(cx);
         self.sync_swarm_submit_guard();
         self.sync_provider_accounts_project_context();
         if self.center_mode == CenterMode::Automations {
@@ -17384,6 +17547,9 @@ impl DeskApp {
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.toggle_folded_work_list(cx) {
+            return;
+        }
         let next = self.right_panel.toggle_diff_pane();
         self.diff_manual_override = Some(next);
         if next {
@@ -18096,9 +18262,12 @@ impl DeskApp {
 
         if in_workspace || self.center_mode == CenterMode::WorkspaceEmpty {
             if show_diff_btn {
-                let diff_open =
-                    self.right_panel.diff_open && self.right_panel.image_preview.is_none();
-                let diff_count = self.diff_file_count;
+                let diff_open = self.right_panel_visible(cx);
+                let (diff_label, diff_count) = if self.work_tasks_enabled() {
+                    ("작업 패널", self.needs_review_count())
+                } else {
+                    ("Diff · PR", self.diff_file_count)
+                };
                 let diff_fg = if diff_open {
                     rgb(palette.text_primary)
                 } else {
@@ -18141,16 +18310,16 @@ impl DeskApp {
                     .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
                     .when(compact, |button| {
                         let label = if diff_count == 0 {
-                            "Diff · PR".to_owned()
+                            diff_label.to_owned()
                         } else {
-                            format!("Diff · PR · {diff_count}")
+                            format!("{diff_label} · {diff_count}")
                         };
                         header_icon_button(button, label, palette)
                     })
                     .when(compact && diff_count > 0, |button| {
                         button.child(header_notification_dot("header-diff-dot", palette.running))
                     })
-                    .when(!compact, |button| button.child("Diff · PR"))
+                    .when(!compact, |button| button.child(diff_label))
                     .when(!compact && diff_count > 0, |d| {
                         d.child(
                             div()
@@ -19361,7 +19530,7 @@ impl DeskApp {
             .clone();
         let home_summary = self.current_home_target_summary(cx);
         let home_readiness = self.current_thread_pre_send_readiness(cx);
-        let evidence_open = self.right_panel.diff_open && self.right_panel.image_preview.is_none();
+        let evidence_open = self.right_panel_visible(cx);
         let can_change = self.can_change_home_target(cx);
         let app_change_home = cx.entity();
         let app_clear_home = cx.entity();
@@ -20141,8 +20310,7 @@ impl DeskApp {
                         self.bots_estop,
                         &project_summary,
                     );
-                    let evidence_open =
-                        self.right_panel.diff_open && self.right_panel.image_preview.is_none();
+                    let evidence_open = self.right_panel_visible(cx);
                     let app_switch_proj = cx.entity();
                     let app_panel_proj = cx.entity();
                     let target_bar = project_home_confirm::render_pre_send_target_bar(
@@ -20233,9 +20401,10 @@ impl DeskApp {
                         let swarm_guard = self.swarm_action_guard();
                         let swarm_can_mutate =
                             self.swarm_batches_state.can_mutate(swarm_guard).is_ok();
-                        let swarm_presentations = self
+                        let mut swarm_presentations = self
                             .swarm_batches_state
                             .present_visible_batches(&self.swarm_inbox_snapshot, swarm_guard);
+                        self.retain_plan_cards(&mut swarm_presentations);
                         let rendered_batch_id = self
                             .swarm_batches_state
                             .selected_batch_id()
@@ -20382,6 +20551,7 @@ impl DeskApp {
                         }
                     }
                 }
+                chat_col = chat_col.children(self.render_work_cards(palette, cx));
                 if show_project_starters {
                     chat_col.child(
                         div()
@@ -22476,10 +22646,12 @@ impl DeskApp {
         let active_right_panel = self
             .right_panel
             .resolve_active_panel(is_chat_workspace, is_bots_view);
-        let show_diff_drawer = active_right_panel == ActiveRightPanel::DiffOrBrowser;
+        let show_diff_drawer = active_right_panel == ActiveRightPanel::DiffOrBrowser
+            && !(is_chat_workspace && self.work_panel_folded(cx));
+        let inspector_visible = show_diff_drawer || self.folded_work_list_visible(cx);
 
         self.diff_pane.update(cx, |pane, cx| {
-            pane.set_inspector_context(show_diff_drawer, self.active_project_id.as_deref(), cx);
+            pane.set_inspector_context(inspector_visible, self.active_project_id.as_deref(), cx);
         });
 
         use workflow_progress::WorkflowDrawer;
@@ -23829,6 +24001,7 @@ impl Render for DeskApp {
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();
         let viewport_height: f32 = window.viewport_size().height.into();
+        self.set_work_window(viewport_width, viewport_height, cx);
         self.settings_single_column =
             viewport_width <= dim::legacy::D720 || viewport_height <= dim::legacy::D540;
 
@@ -24198,6 +24371,7 @@ impl Render for DeskApp {
                     this.center_mode = this.last_workspace_mode;
                 }
                 this.right_panel.close_image_preview();
+                this.unfold_to_changes(cx);
                 this.right_panel.set_diff_open(true);
                 this.diff_manual_override = Some(true);
                 this.hydrate_diff_if_needed(cx);
@@ -25023,10 +25197,7 @@ impl SwarmActiveQuestionSubmitGuard {
             );
         }
         if !self.in_project_chat {
-            return Err(
-                "현재 화면이 변경되어 묶음 작업 질문 응답을 보낼 수 없습니다. 확인함에서 처리해 주세요."
-                    .to_string(),
-            );
+            return Err("화면이 바뀌어서 답을 보내지 못했어요. 확인에서 답해 주세요.".to_string());
         }
         if !self.can_mutate {
             return Err(
@@ -25042,7 +25213,7 @@ impl SwarmActiveQuestionSubmitGuard {
             );
         }
         if self.selected_batch_id.as_deref() != Some(check.expected_batch_id) {
-            return Err("선택된 묶음 작업이 변경되어 오래된 질문 응답을 중단했습니다.".to_string());
+            return Err("다른 계획으로 바뀌어서 답을 보내지 않았어요.".to_string());
         }
         if !self.active_targets.contains(&(
             check.inbox_id.to_string(),
@@ -25168,10 +25339,7 @@ impl SwarmDecisionDispatchState {
             );
         }
         if !self.in_project_chat {
-            return Err(
-                "현재 화면이 변경되어 묶음 작업 질문 응답을 보낼 수 없습니다. 확인함에서 처리해 주세요."
-                    .to_string(),
-            );
+            return Err("화면이 바뀌어서 답을 보내지 못했어요. 확인에서 답해 주세요.".to_string());
         }
         if !self.can_mutate {
             return Err(
@@ -25187,13 +25355,10 @@ impl SwarmDecisionDispatchState {
             );
         }
         if self.selected_batch_id.as_deref() != Some(check.expected_batch_id) {
-            return Err("선택된 묶음 작업이 변경되어 오래된 질문 응답을 중단했습니다.".to_string());
+            return Err("다른 계획으로 바뀌어서 답을 보내지 않았어요.".to_string());
         }
         if !check.inbox_id.starts_with("af:") {
-            return Err(
-                "묶음 작업 질문이 아닌 항목은 이 경로로 응답할 수 없습니다. 확인함에서 처리해 주세요."
-                    .to_string(),
-            );
+            return Err("여기에서 답할 수 없는 질문이에요. 확인에서 답해 주세요.".to_string());
         }
         let desk_protocol::RuntimeResponse::Answer { answers } = response else {
             return Err("작업 질문은 선택지 또는 허용된 직접 답변만 보낼 수 있어요.".to_string());
@@ -26944,6 +27109,7 @@ mod tests {
             DeleteConfirmBackendAction::ArchiveSession {
                 project_id: "proj-1".into(),
                 session_id: "sess-pm".into(),
+                unfinished: None,
             }
         );
 

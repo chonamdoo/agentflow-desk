@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
+use desk_protocol::work_tasks::{UnfinishedWork, WorkTaskControl, unfinished_work_titles};
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
     AfAbortOutcome, AfAttachRetryRequest, AfCheckCompositionResponse, AfCompositionListResponse,
@@ -427,6 +428,23 @@ pub enum BackendMsg {
         result: Result<(), SwarmDecisionAnswerError>,
     },
     SwarmBatchRealtime(desk_protocol::SwarmBatchRealtimeEvent),
+    WorkTasksLoaded {
+        request: crate::work_board::WorkBoardRequest,
+        result: Result<serde_json::Value, String>,
+    },
+    WorkTaskControlled {
+        task_id: String,
+        result: Result<(), ResumeFailure>,
+    },
+    WorkTasksUpdated(desk_protocol::work_tasks::WorkTasksUpdated),
+    WorkRequestLoaded {
+        load: crate::work_request::WorkRequestLoad,
+        result: Result<serde_json::Value, String>,
+    },
+    WorkRequestAnswered {
+        request_id: String,
+        result: Result<(), String>,
+    },
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -560,7 +578,7 @@ pub enum BackendMsg {
     SessionArchived {
         project_id: String,
         session_id: String,
-        result: Result<(), String>,
+        result: Result<(), ArchiveFailure>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -3998,6 +4016,95 @@ impl BackendController {
         });
     }
 
+    pub fn load_work_tasks(self: &Arc<Self>, request: crate::work_board::WorkBoardRequest) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let result = match backend.live_client() {
+                Some(client) => client
+                    .session_work_tasks(&request.session_id)
+                    .await
+                    .map_err(|err| work_tasks_error_ko(&err).to_string()),
+                None => Err("서버와 연결이 끊겼어요. 다시 연결되면 새로 읽을게요.".to_string()),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::WorkTasksLoaded { request, result })
+                .await;
+        });
+    }
+
+    pub fn resume_work_task(self: &Arc<Self>, session_id: String, task_id: String) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let result = match backend.live_client() {
+                Some(client) => client
+                    .control_work_task(&session_id, &task_id, WorkTaskControl::Resume)
+                    .await
+                    .map_err(|err| resume_failure(&err)),
+                None => Err(ResumeFailure::Refused(
+                    "서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.",
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::WorkTaskControlled { task_id, result })
+                .await;
+        });
+    }
+
+    pub fn load_work_request(self: &Arc<Self>, load: crate::work_request::WorkRequestLoad) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let result = match backend.live_client() {
+                Some(client) => client
+                    .session_work_task(&load.owner, &load.task_id)
+                    .await
+                    .map_err(|err| work_tasks_error_ko(&err).to_string()),
+                None => Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::WorkRequestLoaded { load, result })
+                .await;
+        });
+    }
+
+    pub fn answer_work_request(
+        self: &Arc<Self>,
+        session_id: String,
+        request_id: String,
+        response: RuntimeResponse,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let result = match backend.live_client() {
+                Some(client) => {
+                    let answered = client
+                        .respond_session_request(&session_id, &request_id, response)
+                        .await
+                        .map_err(|err| work_tasks_error_ko(&err).to_string());
+                    refresh_snapshot_and_emit(&client, &backend.realtime_slot, &backend.ui_tx)
+                        .await;
+                    answered
+                }
+                None => Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::WorkRequestAnswered { request_id, result })
+                .await;
+        });
+    }
+
+    fn live_client(&self) -> Option<DeskClient> {
+        self.client_slot
+            .lock()
+            .expect("client")
+            .as_ref()
+            .filter(|client| !client.gate().is_revoked())
+            .cloned()
+    }
+
     pub fn inspect_swarm_batch(
         self: &Arc<Self>,
         project_id: String,
@@ -4315,24 +4422,35 @@ impl BackendController {
         });
     }
 
-    pub fn archive_session(&self, project_id: String, session_id: String) {
+    pub fn archive_session(
+        &self,
+        project_id: String,
+        session_id: String,
+        unfinished: Option<UnfinishedWork>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
                 session_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err(ArchiveFailure::Refused(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )),
             });
             return;
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let result = match client.archive_session(&session_id, false).await {
-                Ok(_) => {
+            let archived = match unfinished {
+                Some(choice) => client.archive_session_with_work(&session_id, choice).await,
+                None => client.archive_session(&session_id, false).await.map(|_| ()),
+            };
+            let result = match archived {
+                Ok(()) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok(())
                 }
-                Err(err) => Err(format_archive_session_error(&err)),
+                Err(err) => Err(archive_failure(&err, unfinished)),
             };
             let _ = tx
                 .send(BackendMsg::SessionArchived {
@@ -11908,6 +12026,64 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     Duration::from_millis(jittered.min(max_ms))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveFailure {
+    WorkUnfinished,
+    WorkNotStopped(Vec<String>),
+    Refused(String),
+}
+
+fn archive_failure(err: &DeskError, asked: Option<UnfinishedWork>) -> ArchiveFailure {
+    match (unfinished_work_titles(err), asked) {
+        (Some(titles), Some(_)) => ArchiveFailure::WorkNotStopped(titles),
+        (Some(_), None) => ArchiveFailure::WorkUnfinished,
+        (None, _) => ArchiveFailure::Refused(format_archive_session_error(err)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeFailure {
+    NothingToResume(&'static str),
+    Refused(&'static str),
+}
+
+fn resume_failure(err: &DeskError) -> ResumeFailure {
+    let code = match err {
+        DeskError::HttpStatus {
+            status: 409,
+            message,
+        } => message.as_str(),
+        _ => "",
+    };
+    if code.contains("task_already_done") {
+        return ResumeFailure::NothingToResume("이미 끝난 작업이에요.");
+    }
+    if code.contains("work_task_not_running") {
+        return ResumeFailure::NothingToResume("지금은 이어서 할 수 없는 작업이에요.");
+    }
+    ResumeFailure::Refused(work_tasks_error_ko(err))
+}
+
+fn work_tasks_error_ko(err: &DeskError) -> &'static str {
+    let code = match err {
+        DeskError::HttpStatus { message, .. } => message.to_ascii_lowercase(),
+        DeskError::Transport(_) => {
+            return "서버와 통신하지 못했어요. 연결을 확인해 주세요.";
+        }
+        _ => String::new(),
+    };
+    if code.contains("estop_active") {
+        return "전체 정지 중이에요. 전체 정지를 푼 뒤 눌러 주세요.";
+    }
+    if err.is_request_already_settled() || err.is_request_not_found() {
+        return "이미 끝난 요청이에요. 목록을 새로 읽었어요.";
+    }
+    if err.is_forbidden() || err.is_read_only_device() || code.contains("owner_required") {
+        return "이 연결로는 답할 수 없어요. 소유자 기기에서 답해 주세요.";
+    }
+    "서버가 요청을 처리하지 못했어요. 잠시 뒤 다시 해 주세요."
+}
+
 fn format_archive_session_error(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -12527,6 +12703,7 @@ pub fn map_realtime_notice_to_backend_msg(
             device_id,
         }),
         RealtimeNotice::SwarmBatchUpdated(ev) => Some(BackendMsg::SwarmBatchRealtime(ev)),
+        RealtimeNotice::WorkTasksUpdated(ev) => Some(BackendMsg::WorkTasksUpdated(ev)),
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }
@@ -16053,6 +16230,57 @@ Idle: 2
             classify_approval_request_badge(&cancelled_val, true),
             "취소됨"
         );
+    }
+
+    fn conflict(body: serde_json::Value) -> DeskError {
+        DeskError::HttpStatus {
+            status: 409,
+            message: body.to_string(),
+        }
+    }
+
+    #[test]
+    fn unfinished_work_is_asked_once_and_then_only_what_could_not_stop_is_named() {
+        let shared: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../design/fixtures/pm-work-tasks/responses.json"
+        ))
+        .expect("shared responses");
+        let row = shared["list"]["tasks"][0].clone();
+        let title = row["title"].as_str().expect("title").to_string();
+        let left = conflict(serde_json::json!({
+            "error": {"code": "work_tasks_active", "message": "Some work tasks are not finished"},
+            "tasks": [row],
+        }));
+        assert_eq!(archive_failure(&left, None), ArchiveFailure::WorkUnfinished);
+        assert_eq!(
+            archive_failure(&left, Some(UnfinishedWork::Stop)),
+            ArchiveFailure::WorkNotStopped(vec![title])
+        );
+        let other = conflict(serde_json::json!({"error": {"code": "af_run_not_ended"}}));
+        assert!(matches!(
+            archive_failure(&other, Some(UnfinishedWork::Stop)),
+            ArchiveFailure::Refused(reason) if reason.contains("진행 중인 작업")
+        ));
+    }
+
+    #[test]
+    fn resuming_finished_work_is_told_and_not_shown_as_an_error() {
+        for (code, notice) in [
+            ("task_already_done", "이미 끝난 작업이에요."),
+            (
+                "work_task_not_running",
+                "지금은 이어서 할 수 없는 작업이에요.",
+            ),
+        ] {
+            assert_eq!(
+                resume_failure(&conflict(serde_json::json!({"error": {"code": code}}))),
+                ResumeFailure::NothingToResume(notice)
+            );
+        }
+        assert!(matches!(
+            resume_failure(&conflict(serde_json::json!({"error": {"code": "estop_active"}}))),
+            ResumeFailure::Refused(reason) if reason.contains("전체 정지")
+        ));
     }
 
     #[test]

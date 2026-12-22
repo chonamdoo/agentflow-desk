@@ -30,6 +30,7 @@ use crate::ui_components::{
     explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
     render_approval_reason_callout,
 };
+use crate::work_request::is_work_request_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InboxFilter {
@@ -110,12 +111,16 @@ impl InboxItemView {
         )
     }
 
+    pub fn is_work_request(&self) -> bool {
+        is_work_request_id(&self.id)
+    }
+
     pub fn can_approve_deny(&self) -> bool {
-        !self.is_af_managed() && self.is_approval()
+        !self.is_af_managed() && !self.is_work_request() && self.is_approval()
     }
 
     pub fn can_dismiss(&self) -> bool {
-        !self.is_af_managed()
+        !self.is_af_managed() && !self.is_work_request()
     }
 
     pub fn is_attach_retryable_af(&self) -> bool {
@@ -998,11 +1003,15 @@ fn render_inbox_detail(
     let question_meta = pane.question_meta_for(&item).cloned();
     let is_malformed_question = pane.is_malformed_question(&item) && question_meta.is_none();
     let is_session_question = question_meta.is_some() || is_malformed_question;
+    let work_request = item.is_work_request();
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_decide = is_open
+        && item.can_approve_deny()
+        && !is_session_question
+        && !is_busy
+        && !pane.gate_blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
     let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
@@ -1373,6 +1382,10 @@ fn render_inbox_detail(
                         "자동 검증으로 기록된 항목입니다. 다시 붙이기로 워커 연결 제한을 해제할 수 있습니다."
                     } else if af_managed {
                         "자동 검증으로 기록된 항목입니다. 작업 화면에서 상태를 확인할 수 있습니다."
+                    } else if work_request && !is_session_question {
+                        "작업 대화를 열어 내용을 보고 승인해 주세요."
+                    } else if work_request {
+                        "답하면 작업이 이어져요. 자세한 내용은 작업 대화에 있어요."
                     } else {
                         "질문 내용과 맥락 요약을 확인한 뒤 승인 또는 거절을 선택하세요."
                     },
@@ -1454,8 +1467,11 @@ fn render_inbox_row(
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_decide = is_open
+        && item.can_approve_deny()
+        && !is_session_question
+        && !is_busy
+        && !pane.gate_blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let session_id = item.session_id.clone();
 
@@ -2273,6 +2289,16 @@ mod tests {
         assert!(!open[1].can_dismiss());
         assert!(!open[2].can_approve_deny());
         assert!(open[2].can_dismiss());
+    }
+
+    #[test]
+    fn a_work_request_is_answered_in_its_conversation_and_never_hidden() {
+        for kind in ["approval", "question"] {
+            let item = sample_item("wreq-1", kind, "open");
+            assert!(item.is_actionable());
+            assert!(!item.can_approve_deny());
+            assert!(!item.can_dismiss());
+        }
     }
 
     #[test]

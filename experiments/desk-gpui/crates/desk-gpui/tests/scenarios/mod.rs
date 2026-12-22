@@ -121,3 +121,6 @@ pub mod ux_reliability_layout;
 pub use crate::diff_pane::code_analysis::journey as lsp_real_server_journey;
 #[path = "../support/mac_settings_profiles.rs"]
 pub mod mac_settings_profiles;
+#[cfg(unix)]
+#[path = "../work_panel_journey.rs"]
+pub mod work_panel_journey;

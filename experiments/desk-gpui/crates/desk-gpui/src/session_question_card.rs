@@ -26,6 +26,7 @@ use crate::theme::{
     ThemePalette, amber_rimmed_card, border, danger_pill_colors, is_primary_shortcut_modifier,
     primary_action_style, radius, space, type_scale,
 };
+use crate::work_request::is_work_request_id;
 
 #[derive(Debug, Clone)]
 pub(crate) enum QuestionCardOrigin {
@@ -83,9 +84,11 @@ impl SessionQuestionMeta {
             .request_id
             .as_deref()
             .and_then(|v| validate_session_question_identifier(v, "requestId").ok())?;
+        let own_id = is_work_request_id(&item.id).then_some(item.id.as_str());
         let item_id = item
             .item_id
             .as_deref()
+            .or(own_id)
             .and_then(|v| validate_session_question_identifier(v, "itemId").ok())?;
         validate_question_schema(&item.questions).ok()?;
         Some(Self {
@@ -176,8 +179,9 @@ impl SessionQuestionMeta {
         {
             return Err(SessionQuestionValidationError::SessionMismatch);
         }
-        validate_swarm_action_key(&self.request_id)
-            .ok_or(SessionQuestionValidationError::InvalidIdentifier("requestId"))?;
+        validate_swarm_action_key(&self.request_id).ok_or(
+            SessionQuestionValidationError::InvalidIdentifier("requestId"),
+        )?;
         validate_swarm_action_key(&self.item_id)
             .ok_or(SessionQuestionValidationError::InvalidIdentifier("itemId"))?;
         if self.request_id != self.item_id {
@@ -185,12 +189,12 @@ impl SessionQuestionMeta {
         }
         if transcript_item.is_some() {
             return Err(SessionQuestionValidationError::InvalidSchema(
-                "묶음 작업 결정 질문에는 대화 항목을 연결할 수 없습니다.".to_string(),
+                "이 질문에는 대화 항목을 연결할 수 없어요.".to_string(),
             ));
         }
         if self.questions.len() != 1 || self.questions[0].id != "decision" {
             return Err(SessionQuestionValidationError::InvalidSchema(
-                "묶음 작업 결정 질문은 단일 decision 프롬프트만 허용합니다.".to_string(),
+                "이 질문에는 답을 하나만 보낼 수 있어요.".to_string(),
             ));
         }
         if self.questions[0].multi_select {
@@ -817,9 +821,8 @@ impl SessionQuestionDraftStore {
     pub(crate) fn clear_request_draft(&mut self, session_id: &str, request_id: &str) {
         self.drafts
             .retain(|k, _| !(k.session_id == session_id && k.request_id == request_id));
-        self.custom_input_focus.retain(|(k, _), _| {
-            !(k.session_id == session_id && k.request_id == request_id)
-        });
+        self.custom_input_focus
+            .retain(|(k, _), _| !(k.session_id == session_id && k.request_id == request_id));
         self.control_focus.borrow_mut().retain(|ck, _| {
             let k = ck.draft_key();
             !(k.session_id == session_id && k.request_id == request_id)
@@ -1064,9 +1067,7 @@ impl SessionQuestionTextInputModel {
                 }
                 true
             }
-            "enter"
-                if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform =>
-            {
+            "enter" if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
                 self.buffer.insert_newline();
                 self.emit_change(cx);
                 cx.notify();
@@ -1272,16 +1273,16 @@ impl EntityInputHandler for SessionQuestionTextInputModel {
 }
 
 #[derive(IntoElement)]
-struct SessionQuestionTextInput {
-    id: ElementId,
-    state_id: ElementId,
-    focus_handle: FocusHandle,
-    external_value: String,
-    placeholder: String,
-    palette: &'static ThemePalette,
-    on_change: TextChangeCallback,
-    on_submit: TextSubmitCallback,
-    on_focus_ready: FocusRegisterCallback,
+pub(crate) struct SessionQuestionTextInput {
+    pub(crate) id: ElementId,
+    pub(crate) state_id: ElementId,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) external_value: String,
+    pub(crate) placeholder: String,
+    pub(crate) palette: &'static ThemePalette,
+    pub(crate) on_change: TextChangeCallback,
+    pub(crate) on_submit: TextSubmitCallback,
+    pub(crate) on_focus_ready: FocusRegisterCallback,
 }
 
 impl RenderOnce for SessionQuestionTextInput {
@@ -1708,17 +1709,15 @@ fn dispatch_question_cancel<V: 'static>(
     gate_blocked: bool,
     on_respond: &SessionQuestionRespondHandler,
 ) {
-    if let Ok(payload) = draft_store_mut(this).begin_cancel(
-        meta,
-        expected_session_id,
-        transcript_item,
-        gate_blocked,
-    ) && let Err(err_msg) = on_respond(
-        meta.inbox_id.clone(),
-        meta.session_id.clone(),
-        meta.request_id.clone(),
-        payload,
-    ) {
+    if let Ok(payload) =
+        draft_store_mut(this).begin_cancel(meta, expected_session_id, transcript_item, gate_blocked)
+        && let Err(err_msg) = on_respond(
+            meta.inbox_id.clone(),
+            meta.session_id.clone(),
+            meta.request_id.clone(),
+            payload,
+        )
+    {
         draft_store_mut(this).abort_in_flight(&meta.session_id, &meta.request_id, err_msg);
     }
 }
@@ -1970,11 +1969,7 @@ fn render_question_card_with_origin<V: 'static>(
                             }
                             if is_plain_activation_key(event) {
                                 cx.stop_propagation();
-                                draft_store_mut(this).toggle_option(
-                                    &key_key,
-                                    &q_key,
-                                    &opt_id_key,
-                                );
+                                draft_store_mut(this).toggle_option(&key_key, &q_key, &opt_id_key);
                                 cx.notify();
                                 return;
                             }
@@ -2102,8 +2097,7 @@ fn render_question_card_with_origin<V: 'static>(
                                 .tab_stop(true)
                                 .tab_index(0)
                                 .focus(|s| {
-                                    s.border_color(palette.active_border())
-                                        .bg(rgb(palette.s3))
+                                    s.border_color(palette.active_border()).bg(rgb(palette.s3))
                                 })
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -2181,11 +2175,8 @@ fn render_question_card_with_origin<V: 'static>(
                         .is_some_and(|existing| *existing == handle);
                     if !already_registered {
                         entity_focus.update(app, |this, _| {
-                            draft_store_mut(this).register_custom_input_focus(
-                                &key_focus,
-                                &qid_focus,
-                                handle,
-                            );
+                            draft_store_mut(this)
+                                .register_custom_input_focus(&key_focus, &qid_focus, handle);
                         });
                     }
                 });
@@ -2288,10 +2279,8 @@ fn render_question_card_with_origin<V: 'static>(
         );
     }
 
-    let submit_focus = store.ensure_control_focus(
-        QuestionControlFocusKey::Submit(draft_key.clone()),
-        cx,
-    );
+    let submit_focus =
+        store.ensure_control_focus(QuestionControlFocusKey::Submit(draft_key.clone()), cx);
     let submit_focus_click = submit_focus.clone();
 
     let meta_submit_btn = meta.clone();
@@ -2315,12 +2304,11 @@ fn render_question_card_with_origin<V: 'static>(
         expected_session_id,
         transcript_item,
     } = origin
+        && !is_work_request_id(&meta.request_id)
     {
         let (cancel_fg, cancel_bg, cancel_border) = danger_pill_colors(palette);
-        let cancel_focus = store.ensure_control_focus(
-            QuestionControlFocusKey::Cancel(draft_key),
-            cx,
-        );
+        let cancel_focus =
+            store.ensure_control_focus(QuestionControlFocusKey::Cancel(draft_key), cx);
         let cancel_focus_click = cancel_focus.clone();
 
         let meta_cancel_btn = meta.clone();
@@ -2374,27 +2362,25 @@ fn render_question_card_with_origin<V: 'static>(
                             );
                             cx.notify();
                         }))
-                        .on_key_down(cx.listener(
-                            move |this, event: &KeyDownEvent, window, cx| {
-                                if handle_tab_key(event, window) {
-                                    cx.stop_propagation();
-                                    return;
-                                }
-                                if is_plain_activation_key(event) {
-                                    cx.stop_propagation();
-                                    dispatch_question_cancel(
-                                        this,
-                                        draft_store_mut,
-                                        &meta_cancel_key,
-                                        expected_sid_cancel_key.as_deref(),
-                                        transcript_cancel_key.as_ref(),
-                                        gate_cancel,
-                                        &respond_cancel_key,
-                                    );
-                                    cx.notify();
-                                }
-                            },
-                        ))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if handle_tab_key(event, window) {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if is_plain_activation_key(event) {
+                                cx.stop_propagation();
+                                dispatch_question_cancel(
+                                    this,
+                                    draft_store_mut,
+                                    &meta_cancel_key,
+                                    expected_sid_cancel_key.as_deref(),
+                                    transcript_cancel_key.as_ref(),
+                                    gate_cancel,
+                                    &respond_cancel_key,
+                                );
+                                cx.notify();
+                            }
+                        }))
                 })
                 .child("취소"),
         );
@@ -2439,26 +2425,24 @@ fn render_question_card_with_origin<V: 'static>(
                         );
                         cx.notify();
                     }))
-                    .on_key_down(cx.listener(
-                        move |this, event: &KeyDownEvent, window, cx| {
-                            if handle_tab_key(event, window) {
-                                cx.stop_propagation();
-                                return;
-                            }
-                            if is_plain_activation_key(event) {
-                                cx.stop_propagation();
-                                dispatch_question_submit(
-                                    this,
-                                    draft_store_mut,
-                                    &meta_submit_key,
-                                    &origin_submit_key,
-                                    gate_btn,
-                                    &respond_submit_key,
-                                );
-                                cx.notify();
-                            }
-                        },
-                    ))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if handle_tab_key(event, window) {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if is_plain_activation_key(event) {
+                            cx.stop_propagation();
+                            dispatch_question_submit(
+                                this,
+                                draft_store_mut,
+                                &meta_submit_key,
+                                &origin_submit_key,
+                                gate_btn,
+                                &respond_submit_key,
+                            );
+                            cx.notify();
+                        }
+                    }))
             })
             .child(if is_in_flight {
                 "응답 저장 중…"
@@ -2467,7 +2451,10 @@ fn render_question_card_with_origin<V: 'static>(
             }),
     );
 
-    div().w_full().flex_shrink_0().child(card.child(actions_row))
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .child(card.child(actions_row))
 }
 
 #[cfg(test)]
@@ -2779,6 +2766,26 @@ mod tests {
     }
 
     #[test]
+    fn a_work_request_question_is_read_without_a_transcript_item() {
+        let item = |id: &str| -> InboxItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "kind": "question", "status": "open", "title": "어느 지역을 볼까요?",
+                "sessionId": "session-survey", "requestId": id,
+                "questions": [{
+                    "id": "answer", "question": "어느 지역을 볼까요?",
+                    "options": [{"id": "option-1", "label": "서울"}, {"id": "option-2", "label": "부산"}],
+                    "multiSelect": false, "allowFreeText": true
+                }]
+            }))
+            .expect("inbox item")
+        };
+        let meta = SessionQuestionMeta::from_inbox_item(&item("wreq-survey")).expect("answerable");
+        assert_eq!(meta.item_id, "wreq-survey");
+        assert_eq!(meta.verify_for_surface(None, None), Ok(()));
+        assert_eq!(SessionQuestionMeta::from_inbox_item(&item("req-1")), None);
+    }
+
+    #[test]
     fn from_desk_error_redacts_confidential_server_text_and_classifies_safely() {
         let confidential_401 = DeskError::HttpStatus {
             status: 401,
@@ -2828,9 +2835,11 @@ mod tests {
             );
         }
 
-        let err_io = SessionQuestionRespondError::from_desk_error(&DeskError::Io(
-            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "/private/var/secret.sock"),
-        ));
+        let err_io =
+            SessionQuestionRespondError::from_desk_error(&DeskError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "/private/var/secret.sock",
+            )));
         assert!(err_io.message.contains("연결"));
         assert!(!err_io.message.contains("secret.sock"));
 
@@ -3016,10 +3025,11 @@ mod tests {
             not_found_err.fallback_pane_error(true),
             Some(not_found_err.message.clone())
         );
-        let af_readonly_err = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
-            status: 409,
-            message: r#"{"error":{"code":"af_inbox_read_only"}}"#.to_string(),
-        });
+        let af_readonly_err =
+            SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"af_inbox_read_only"}}"#.to_string(),
+            });
         assert_eq!(
             af_readonly_err.fallback_pane_error(true),
             Some(af_readonly_err.message.clone())

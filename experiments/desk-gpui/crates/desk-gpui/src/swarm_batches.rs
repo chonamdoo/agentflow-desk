@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use desk_protocol::orchestration::swarm_batches::{SwarmDecision, validate_swarm_action_key};
 use desk_protocol::orchestration::{
-    SwarmBatchDecisionAction, SwarmBatchDecisionResponse, SwarmBatchDetail,
-    SwarmBatchListResponse, SwarmBatchRealtimeEvent, SwarmBatchRetryResponse,
-    SwarmBatchSliceDetail, SwarmBatchSliceStatus, SwarmBatchState,
+    SwarmBatchDecisionAction, SwarmBatchDecisionResponse, SwarmBatchDetail, SwarmBatchListResponse,
+    SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchSliceDetail, SwarmBatchSliceStatus,
+    SwarmBatchState,
 };
 use desk_protocol::{
     DeskError, HostMode, InboxItem, InboxItemKind, InboxItemStatus, validate_question_schema,
@@ -95,7 +95,7 @@ pub struct SwarmBatchPresentation {
     pub batch_id: String,
     pub plan_sha: String,
     pub state: SwarmBatchState,
-    pub title: &'static str,
+    pub title: String,
     pub badge: SwarmBadgePresentation,
     pub is_proposed: bool,
     pub can_approve: bool,
@@ -289,7 +289,8 @@ pub fn format_swarm_error_ko(err: &DeskError) -> String {
                             .to_string();
                     }
                     Some("scope_measurement_degraded") => {
-                        return "범위 측정이 불안정해 실행과 통합을 보류했어요.".to_string();
+                        return "바뀐 파일을 정확히 세지 못해서 시작과 합치기를 멈췄어요."
+                            .to_string();
                     }
                     Some("estop_active" | "global_hold_active" | "boot_hold_active") => {
                         return "안전 보류가 활성화되어 실행을 중단했어요.".to_string();
@@ -302,18 +303,22 @@ pub fn format_swarm_error_ko(err: &DeskError) -> String {
             }
             match *status {
                 403 => "권한이 없어 요청이 거절되었어요.".to_string(),
-                404 | 405 | 501 => "이 서버는 묶음 작업 API를 지원하지 않아요.".to_string(),
+                404 | 405 | 501 => {
+                    "이 서버에서는 일을 나눠서 할 수 없어요. 서버를 업데이트해 주세요.".to_string()
+                }
                 409 => "상태가 변경되어 요청을 처리할 수 없어요. 새로고침해 주세요.".to_string(),
                 503 => "서버가 현재 작업을 시작할 수 없는 상태예요.".to_string(),
                 code => format!("서버 요청에 실패했어요 (HTTP {code})."),
             }
         }
         DeskError::InvalidConfig(msg) => format!("잘못된 요청이에요: {msg}"),
-        DeskError::Transport(_) => "서버와 연결할 수 없어요. 연결 상태를 확인해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 연결할 수 없어요. 연결 상태를 확인해 주세요.".to_string()
+        }
         DeskError::Protocol(_) | DeskError::Decode(_) => {
             "서버 응답 형식을 확인할 수 없어요.".to_string()
         }
-        _ => "묶음 작업 요청을 처리하지 못했어요.".to_string(),
+        _ => "요청을 처리하지 못했어요.".to_string(),
     }
 }
 
@@ -431,6 +436,10 @@ impl SwarmBatchesState {
         self.load_error.as_deref()
     }
 
+    pub fn clear_success_notice(&mut self) {
+        self.action_notice.take_if(|notice| !notice.is_error);
+    }
+
     pub fn action_notice(&self) -> Option<&SwarmActionNotice> {
         self.action_notice.as_ref()
     }
@@ -529,10 +538,7 @@ impl SwarmBatchesState {
         Some((pid, self.project_generation, epoch))
     }
 
-    pub fn take_pending_question_refresh(
-        &mut self,
-        connected: bool,
-    ) -> Option<(String, u64, u64)> {
+    pub fn take_pending_question_refresh(&mut self, connected: bool) -> Option<(String, u64, u64)> {
         if !self.pending_question_refresh {
             return None;
         }
@@ -656,7 +662,9 @@ impl SwarmBatchesState {
                     .or_default();
                 let mut reconciled = Vec::with_capacity(response.batches.len());
                 for batch in response.batches {
-                    let existing = observed.iter().find(|entry| entry.batch_id == batch.batch_id);
+                    let existing = observed
+                        .iter()
+                        .find(|entry| entry.batch_id == batch.batch_id);
                     let next_batch =
                         reconcile_batch_with_observation(batch, existing, Some(read_epoch));
                     if next_batch.state != SwarmBatchState::Proposed {
@@ -718,7 +726,9 @@ impl SwarmBatchesState {
                     .observed_by_project
                     .entry(project_id.to_string())
                     .or_default();
-                let existing = observed.iter().find(|entry| entry.batch_id == detail.batch_id);
+                let existing = observed
+                    .iter()
+                    .find(|entry| entry.batch_id == detail.batch_id);
                 let next_detail =
                     reconcile_batch_with_observation(detail, existing, Some(read_epoch));
                 if let Some(slot) = self
@@ -735,13 +745,13 @@ impl SwarmBatchesState {
             }
             Err(err) => {
                 if is_detail_not_found_error(&err) {
-                    self.batches.retain(|existing| existing.batch_id != batch_id);
+                    self.batches
+                        .retain(|existing| existing.batch_id != batch_id);
                     let key = batch_selection_key(project_id, batch_id);
                     self.selected_retry_refs_by_key.remove(&key);
                     self.ensure_valid_selected_batch();
                     self.action_notice = Some(SwarmActionNotice {
-                        message: "요청한 작업 묶음을 찾을 수 없어요. 최신 목록을 확인해 주세요."
-                            .to_string(),
+                        message: "그 계획을 찾을 수 없어요. 최신 목록을 확인해 주세요.".to_string(),
                         is_error: true,
                     });
                 } else {
@@ -811,16 +821,16 @@ impl SwarmBatchesState {
 
     pub fn can_mutate(&self, guard: SwarmActionGuardInput) -> Result<(), &'static str> {
         if !guard.connected {
-            return Err("오프라인 상태에서는 묶음 작업을 실행할 수 없어요.");
+            return Err("서버와 연결이 끊겨서 시작할 수 없어요.");
         }
         if guard.host_mode != HostMode::Normal {
-            return Err("읽기 전용 또는 점검 모드에서는 묶음 작업을 실행할 수 없어요.");
+            return Err("읽기 전용이거나 점검 중이라 시작할 수 없어요.");
         }
         if !guard.can_start_work || guard.bots_estop {
             return Err("안전 보류 또는 읽기 전용 상태에서는 실행할 수 없어요.");
         }
         if self.unsupported_server {
-            return Err("이 서버는 묶음 작업 실행을 지원하지 않아요.");
+            return Err("이 서버에서는 일을 나눠서 할 수 없어요. 서버를 업데이트해 주세요.");
         }
         if self.loading
             || self.load_error.is_some()
@@ -829,7 +839,7 @@ impl SwarmBatchesState {
             return Err("최신 상태를 불러온 뒤 다시 시도해 주세요.");
         }
         if !self.in_flight_batches.is_empty() {
-            return Err("이미 처리 중인 묶음 작업 요청이 있어요.");
+            return Err("앞서 누른 요청을 처리하고 있어요.");
         }
         Ok(())
     }
@@ -860,7 +870,7 @@ impl SwarmBatchesState {
         if action == SwarmBatchDecisionAction::Approve
             && (batch.slices.is_empty() || batch.slices.iter().any(|s| !s.has_non_empty_task()))
         {
-            return Err("작업 설명이 비어 있는 조각이 있어 승인할 수 없어요.");
+            return Err("설명이 비어 있는 작업이 있어서 시작할 수 없어요.");
         }
         self.in_flight_batches.insert(batch_id.to_string());
         self.action_notice = None;
@@ -892,7 +902,11 @@ impl SwarmBatchesState {
                 let started_count = resp
                     .slices
                     .iter()
-                    .filter(|s| s.af_run_id.as_deref().is_some_and(|id| !id.trim().is_empty()))
+                    .filter(|s| {
+                        s.af_run_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty())
+                    })
                     .count();
                 if let Some(dispatch_err) = resp.dispatch_error {
                     self.action_notice = Some(SwarmActionNotice {
@@ -904,12 +918,15 @@ impl SwarmBatchesState {
                     });
                 } else if action == SwarmBatchDecisionAction::Reject {
                     self.action_notice = Some(SwarmActionNotice {
-                        message: "제안된 작업 묶음을 거절했어요.".to_string(),
+                        message: "나누지 않기로 했어요.".to_string(),
                         is_error: false,
                     });
                 } else {
                     self.action_notice = Some(SwarmActionNotice {
-                        message: format!("승인 완료 · 작업 {started_count}건을 시작했어요."),
+                        message: match started_count {
+                            0 => "승인했어요. 준비된 작업부터 시작해요.".to_string(),
+                            _ => format!("승인 완료 · 작업 {started_count}건을 시작했어요."),
+                        },
                         is_error: false,
                     });
                 }
@@ -939,7 +956,7 @@ impl SwarmBatchesState {
             .batches
             .iter()
             .find(|b| b.batch_id == batch_id)
-            .ok_or("대상 묶음을 찾을 수 없어요.")?;
+            .ok_or("그 계획을 찾을 수 없어요.")?;
         if !allows_batch_retry(batch.state) {
             return Err("현재 상태에서는 재시도할 수 없어요.");
         }
@@ -1508,10 +1525,7 @@ fn resolve_visible_batches_decisions(
                     .get(entry.decision.run_id.as_str())
                     .copied()
                     == Some(1)
-                    && claim_counts_inbox
-                        .get(&entry.decision.inbox_id)
-                        .copied()
-                        == Some(1)
+                    && claim_counts_inbox.get(&entry.decision.inbox_id).copied() == Some(1)
                     && claim_counts_action_key
                         .get(&entry.decision.action_key)
                         .copied()
@@ -1527,7 +1541,8 @@ fn resolve_visible_batches_decisions(
                 .values()
                 .flat_map(|entries| entries.iter().map(|entry| entry.decision.inbox_id.clone()))
                 .collect();
-            *unlinked = count_unlinked_open_project_questions(validated_project_id, inbox, &matched);
+            *unlinked =
+                count_unlinked_open_project_questions(validated_project_id, inbox, &matched);
         }
     }
 
@@ -1550,7 +1565,7 @@ fn slice_badge(status: SwarmBatchSliceStatus, waiting_for_answer: bool) -> Swarm
         },
         SwarmBatchSliceStatus::Merged => SwarmBadgePresentation {
             glyph: "✓",
-            label: "통합됨",
+            label: "합침",
             tone: StatusTone::Merged,
         },
         SwarmBatchSliceStatus::Running => SwarmBadgePresentation {
@@ -1609,6 +1624,14 @@ fn format_model_summary(slice: &SwarmBatchSliceDetail) -> String {
     }
 }
 
+fn plan_question(tasks: usize) -> String {
+    if tasks == 1 {
+        "이 작업을 따로 시작할까요?".to_string()
+    } else {
+        format!("이렇게 {tasks}개로 나눠서 시작할까요?")
+    }
+}
+
 fn build_withheld_reason(batch: &SwarmBatchDetail) -> Option<String> {
     if batch.state == SwarmBatchState::Proposed {
         return None;
@@ -1620,27 +1643,23 @@ fn build_withheld_reason(batch: &SwarmBatchDetail) -> Option<String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Some(format!("범위 측정 불가: {degraded}"));
+            return Some(format!("바뀐 파일을 세지 못했어요: {degraded}"));
         }
         let conflict_count = scope.conflicts.len();
         let drift_count = scope.scope_drift.len();
         if conflict_count > 0 && drift_count > 0 {
             return Some(format!(
-                "동일 파일 충돌 {conflict_count}건 및 승인 범위 이탈 {drift_count}건으로 통합을 보류했어요."
+                "같은 파일을 고친 곳이 {conflict_count}건, 맡은 범위 밖 변경이 {drift_count}건 있어요."
             ));
         }
         if conflict_count > 0 {
-            return Some(format!(
-                "동일 파일 충돌 {conflict_count}건으로 통합을 보류했어요."
-            ));
+            return Some(format!("같은 파일을 고친 곳이 {conflict_count}건 있어요."));
         }
         if drift_count > 0 {
-            return Some(format!(
-                "승인 범위를 벗어난 변경 {drift_count}건으로 통합을 보류했어요."
-            ));
+            return Some(format!("맡은 범위 밖 변경이 {drift_count}건 있어요."));
         }
         if scope.completion_withheld {
-            return Some("범위 검증이 완료되지 않아 통합을 보류했어요.".to_string());
+            return Some("바뀐 파일을 아직 다 확인하지 못했어요.".to_string());
         }
     }
     if batch
@@ -1649,7 +1668,7 @@ fn build_withheld_reason(batch: &SwarmBatchDetail) -> Option<String> {
         .is_some_and(|integration| integration.completion_withheld)
         || batch.state == SwarmBatchState::Conflict
     {
-        return Some("범위 충돌 또는 검증 보류로 통합을 보류했어요.".to_string());
+        return Some("겹친 변경이 있거나 아직 다 확인하지 못했어요.".to_string());
     }
     None
 }
@@ -1763,7 +1782,7 @@ fn build_batch_presentation_with_resolved(
 
     let (title, badge) = match effective_state {
         SwarmBatchState::Proposed => (
-            "제안된 작업 묶음 검토",
+            plan_question(batch.slices.len()),
             SwarmBadgePresentation {
                 glyph: "◌",
                 label: "승인 대기",
@@ -1771,7 +1790,7 @@ fn build_batch_presentation_with_resolved(
             },
         ),
         SwarmBatchState::Active => (
-            "병렬 작업 진행 현황",
+            "나눠서 하는 중".to_string(),
             if any_waiting_question {
                 SwarmBadgePresentation {
                     glyph: "?",
@@ -1787,7 +1806,7 @@ fn build_batch_presentation_with_resolved(
             },
         ),
         SwarmBatchState::PartialFailure => (
-            "일부 작업 실패 · 선택 재시도",
+            "실패한 작업이 있어요".to_string(),
             SwarmBadgePresentation {
                 glyph: "✕",
                 label: "부분 실패",
@@ -1795,36 +1814,36 @@ fn build_batch_presentation_with_resolved(
             },
         ),
         SwarmBatchState::Conflict => (
-            "범위 충돌 · 통합 보류",
+            "합치기 전에 확인할 것이 있어요".to_string(),
             SwarmBadgePresentation {
                 glyph: "▲",
-                label: "통합 보류",
+                label: "합치기 전 확인",
                 tone: StatusTone::Refusal,
             },
         ),
         SwarmBatchState::Completed => {
             if integration_ready {
                 (
-                    "묶음 통합 준비 완료",
+                    "모두 끝났어요".to_string(),
                     SwarmBadgePresentation {
                         glyph: "✓",
-                        label: "통합 가능",
+                        label: "합칠 수 있음",
                         tone: StatusTone::Done,
                     },
                 )
             } else {
                 (
-                    "개별 실행 완료 · 통합 미확정",
+                    "작업은 끝났고 합칠 수 있는지 확인 중이에요".to_string(),
                     SwarmBadgePresentation {
                         glyph: "✓",
-                        label: "통합 미확정",
+                        label: "확인 중",
                         tone: StatusTone::Needs,
                     },
                 )
             }
         }
         SwarmBatchState::Rejected => (
-            "거절된 작업 묶음",
+            "나누지 않은 계획".to_string(),
             SwarmBadgePresentation {
                 glyph: "⊘",
                 label: "거절됨",
@@ -1832,7 +1851,7 @@ fn build_batch_presentation_with_resolved(
             },
         ),
         SwarmBatchState::Unknown => (
-            "묶음 상태 확인 필요",
+            "상태를 확인해 주세요".to_string(),
             SwarmBadgePresentation {
                 glyph: "▲",
                 label: "상태 확인",
@@ -1842,23 +1861,26 @@ fn build_batch_presentation_with_resolved(
     };
 
     let (integration_label, integration_tone) = if is_proposed {
-        ("승인 전 · 실행 0회", StatusTone::Idle)
+        ("아직 시작하지 않았어요", StatusTone::Idle)
     } else if completion_withheld_reason.is_some() {
-        ("통합 보류", StatusTone::Refusal)
+        ("합치기 전 확인", StatusTone::Refusal)
     } else if integration_ready {
-        ("통합 가능", StatusTone::Done)
+        ("합칠 수 있음", StatusTone::Done)
     } else if any_waiting_question {
-        ("답변 대기 중 · 통합 대기", StatusTone::Needs)
+        ("답을 기다려요", StatusTone::Needs)
     } else if any_failed_or_unknown {
-        ("실패·미확정 조각 있음 · 통합 불가", StatusTone::Failed)
+        ("다 끝나야 합칠 수 있어요", StatusTone::Failed)
     } else if effective_state == SwarmBatchState::Completed {
-        ("개별 실행 완료 · 통합 미확정", StatusTone::Needs)
+        ("합칠 수 있는지 확인 중", StatusTone::Needs)
     } else {
-        ("개별 작업 진행 중 · 통합 대기", StatusTone::Running)
+        ("다 끝나면 합쳐요", StatusTone::Running)
     };
 
-    let all_tasks_present =
-        !batch.slices.is_empty() && batch.slices.iter().all(SwarmBatchSliceDetail::has_non_empty_task);
+    let all_tasks_present = !batch.slices.is_empty()
+        && batch
+            .slices
+            .iter()
+            .all(SwarmBatchSliceDetail::has_non_empty_task);
     let bulk_retry_refs = if allows_retry {
         batch.known_failed_retry_refs()
     } else {
@@ -1895,9 +1917,7 @@ fn build_batch_presentation_with_resolved(
 mod tests {
     use super::*;
     use desk_protocol::orchestration::{SwarmBatchIntegration, SwarmBatchScope};
-    use desk_protocol::{
-        InboxNotify, InboxPriority, UserQuestionOption, UserQuestionPrompt,
-    };
+    use desk_protocol::{InboxNotify, InboxPriority, UserQuestionOption, UserQuestionPrompt};
     use serde_json::json;
 
     fn normal_guard() -> SwarmActionGuardInput {
@@ -2259,8 +2279,12 @@ mod tests {
     #[test]
     fn discards_stale_project_response_and_prevents_cross_project_leak() {
         let mut state = SwarmBatchesState::default();
-        let (p1, g1, e1) = state.select_project(Some("proj-a".into())).expect("select a");
-        let (p2, g2, e2) = state.select_project(Some("proj-b".into())).expect("select b");
+        let (p1, g1, e1) = state
+            .select_project(Some("proj-a".into()))
+            .expect("select a");
+        let (p2, g2, e2) = state
+            .select_project(Some("proj-b".into()))
+            .expect("select b");
         assert_ne!(g1, g2);
 
         let stale_batch = SwarmBatchDetail {
@@ -2326,8 +2350,13 @@ mod tests {
             "직접 답변",
             "기존 설정을 유지할까요?",
         );
-        let ordinary_unlinked =
-            make_ordinary_question("inb-unlinked", "proj-1", Some("sess-cfg"), Some("req-1"), "일반 질문");
+        let ordinary_unlinked = make_ordinary_question(
+            "inb-unlinked",
+            "proj-1",
+            Some("sess-cfg"),
+            Some("req-1"),
+            "일반 질문",
+        );
         let choice_decision = SwarmDecision::from_inbox(&af_choice).expect("valid choice decision");
         let text_decision = SwarmDecision::from_inbox(&af_text).expect("valid text decision");
         assert_ne!(choice_decision.action_key, text_decision.action_key);
@@ -2628,8 +2657,11 @@ mod tests {
 
         let mut dup_slice_run_batch = sample_three_slice_active_batch();
         dup_slice_run_batch.slices[1].af_run_id = Some("run-cfg".to_string());
-        let dup_slice_pres =
-            present_single_batch("proj-1", dup_slice_run_batch, std::slice::from_ref(&valid_af));
+        let dup_slice_pres = present_single_batch(
+            "proj-1",
+            dup_slice_run_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(
             dup_slice_pres
                 .slices
@@ -2650,15 +2682,21 @@ mod tests {
 
         let mut dup_slice_id_batch = sample_three_slice_active_batch();
         dup_slice_id_batch.slices[1].slice_id = dup_slice_id_batch.slices[2].slice_id.clone();
-        let pres =
-            present_single_batch("proj-1", dup_slice_id_batch, std::slice::from_ref(&valid_af));
+        let pres = present_single_batch(
+            "proj-1",
+            dup_slice_id_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
         assert_eq!(pres.unlinked_open_project_questions, 1);
 
         let mut completed_at_batch = sample_three_slice_active_batch();
         completed_at_batch.slices[2].completed_at = Some("2026-12-21T01:00:00Z".to_string());
-        let pres =
-            present_single_batch("proj-1", completed_at_batch, std::slice::from_ref(&valid_af));
+        let pres = present_single_batch(
+            "proj-1",
+            completed_at_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
         assert_eq!(pres.unlinked_open_project_questions, 1);
 
@@ -3191,10 +3229,17 @@ mod tests {
         assert!(!done_pres.can_reject);
         assert!(done_pres.bulk_retry_refs.is_empty());
         assert!(done_pres.selected_retry_refs.is_empty());
-        assert!(done_pres.slices.iter().all(|s| !s.retryable && !s.selected_for_retry));
+        assert!(
+            done_pres
+                .slices
+                .iter()
+                .all(|s| !s.retryable && !s.selected_for_retry)
+        );
 
         let mut completed_only = SwarmBatchesState::default();
-        let (pid2, gen2, ep2) = completed_only.select_project(Some("proj-1".into())).unwrap();
+        let (pid2, gen2, ep2) = completed_only
+            .select_project(Some("proj-1".into()))
+            .unwrap();
         assert!(completed_only.apply_list_result(
             &pid2,
             gen2,
@@ -3286,8 +3331,8 @@ mod tests {
         let ready_pres = ready_presentations.pop().expect("ready presentation");
         assert_eq!(ready_pres.state, SwarmBatchState::Completed);
         assert!(ready_pres.integration_ready);
-        assert_eq!(ready_pres.badge.label, "통합 가능");
-        assert_eq!(ready_pres.integration_label, "통합 가능");
+        assert_eq!(ready_pres.badge.label, "합칠 수 있음");
+        assert_eq!(ready_pres.integration_label, "합칠 수 있음");
         assert!(ready_pres.completion_withheld_reason.is_none());
         assert_eq!(ready_pres.excluded_cancelled_count, 1);
         assert!(ready_pres.selected_retry_refs.is_empty());
@@ -3308,8 +3353,8 @@ mod tests {
         let not_ready_pres = present_single_batch("proj-1", run_done_not_ready, &[]);
         assert_eq!(not_ready_pres.state, SwarmBatchState::Completed);
         assert!(!not_ready_pres.integration_ready);
-        assert_ne!(not_ready_pres.badge.label, "통합 가능");
-        assert_ne!(not_ready_pres.integration_label, "통합 가능");
+        assert_ne!(not_ready_pres.badge.label, "합칠 수 있음");
+        assert_ne!(not_ready_pres.integration_label, "합칠 수 있음");
         assert!(not_ready_pres.completion_withheld_reason.is_none());
 
         let mut withheld_batch = ready_batch;
@@ -3332,8 +3377,8 @@ mod tests {
         let withheld_pres = present_single_batch("proj-1", withheld_batch, &[]);
         assert_eq!(withheld_pres.state, SwarmBatchState::Conflict);
         assert!(!withheld_pres.integration_ready);
-        assert_eq!(withheld_pres.badge.label, "통합 보류");
-        assert_eq!(withheld_pres.integration_label, "통합 보류");
+        assert_eq!(withheld_pres.badge.label, "합치기 전 확인");
+        assert_eq!(withheld_pres.integration_label, "합치기 전 확인");
         assert!(withheld_pres.completion_withheld_reason.is_some());
     }
 
@@ -3501,7 +3546,9 @@ mod tests {
         assert!(state.can_mutate(normal_guard()).is_err());
 
         let mut list_404_state = SwarmBatchesState::default();
-        let (pid2, gen2, ep2) = list_404_state.select_project(Some("proj-1".into())).unwrap();
+        let (pid2, gen2, ep2) = list_404_state
+            .select_project(Some("proj-1".into()))
+            .unwrap();
         assert!(list_404_state.apply_list_result(
             &pid2,
             gen2,
@@ -3623,10 +3670,16 @@ mod tests {
                 Ok(SwarmBatchDecisionResponse::default()),
             )
             .expect("generation 3 decision finishes and triggers refresh");
+        assert_eq!(
+            state.action_notice().map(|notice| notice.message.as_str()),
+            Some("승인했어요. 준비된 작업부터 시작해요.")
+        );
+        state.clear_success_notice();
+        assert!(state.action_notice().is_none());
+
         assert_eq!(refresh.0, "proj-a");
         assert_eq!(refresh.1, g3);
         assert!(!state.has_in_flight());
-        assert!(state.action_notice().is_some_and(|n| !n.is_error));
     }
 
     #[test]

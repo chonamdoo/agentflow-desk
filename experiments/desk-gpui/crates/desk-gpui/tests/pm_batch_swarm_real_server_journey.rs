@@ -5641,10 +5641,10 @@ async fn run_swarm_third_task_question_journey(
                 .expect("completed plan_q_id presentation on DeskApp");
             assert_eq!(completed_pres.state, SwarmBatchState::Completed);
             assert!(completed_pres.integration_ready);
-            assert_eq!(completed_pres.title, "묶음 통합 준비 완료");
+            assert_eq!(completed_pres.title, "모두 끝났어요");
             assert_eq!(completed_pres.badge.glyph, "✓");
-            assert_eq!(completed_pres.badge.label, "통합 가능");
-            assert_eq!(completed_pres.integration_label, "통합 가능");
+            assert_eq!(completed_pres.badge.label, "합칠 수 있음");
+            assert_eq!(completed_pres.integration_label, "합칠 수 있음");
             assert!(completed_pres.completion_withheld_reason.is_none());
             assert!(!completed_pres.is_proposed);
             assert!(!completed_pres.can_approve);
