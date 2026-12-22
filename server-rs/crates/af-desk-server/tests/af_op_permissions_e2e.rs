@@ -22,8 +22,9 @@ const FORWARD_ORIGIN: &str = "http://127.0.0.1:54327";
 const RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdef";
 const REQUEST_ID: &str = "5b3c1d2e-8f9a-4b0c-9d1e-2f3a4b5c6d7e";
 const HOST_ID: &str = "11111111-1111-4111-8111-111111111111";
-const BACKGROUND_CALLS: [&str; 6] = [
+const BACKGROUND_CALLS: [&str; 7] = [
     "[status][--all]",
+    "[status][--project]",
     "[capabilities]",
     "[host][id]",
     "[project][list]",
