@@ -777,6 +777,12 @@ public struct RootView: View {
         switch card.origin {
         case .approval(let approvalId):
             router.push(.approval(approvalId: approvalId))
+        case .workTask(let projectId, let sessionId):
+            router.push(
+                AppRouter.workTaskRoute(
+                    sessionId: sessionId, projectId: projectId, title: card.title, projects: stores.projects.state.projects
+                )
+            )
         case .afRun:
             router.push(.runEvidence(cardId: card.id))
         }

@@ -317,7 +317,9 @@ public final class AppRouter {
     }
 
     func openNotification(_ item: NotificationItem, bots: [BotSummary], projects: [ProjectSummary]) {
-        if item.isApproval {
+        if item.isWorkRequest, let sessionId = item.sessionId {
+            open(Self.workTaskRoute(sessionId: sessionId, projectId: item.projectId ?? "", title: item.title, projects: projects))
+        } else if item.isApproval {
             open(.approval(approvalId: item.id))
         } else if let sessionId = item.sessionId {
             if let bot = bots.first(where: { $0.id == sessionId || $0.activeRunId == sessionId }) {
@@ -334,6 +336,13 @@ public final class AppRouter {
     private func open(_ route: AppRoute) {
         guard self[keyPath: selectedPath].last != route else { return }
         push(route)
+    }
+
+    static func workTaskRoute(sessionId: String, projectId: String, title: String, projects: [ProjectSummary]) -> AppRoute {
+        .workTask(
+            projectId: projectId, sessionId: sessionId,
+            projectName: projects.first { $0.id == projectId }?.name ?? "", title: title
+        )
     }
 
     private static func botRoute(id: String, bots: [BotSummary]) -> AppRoute {

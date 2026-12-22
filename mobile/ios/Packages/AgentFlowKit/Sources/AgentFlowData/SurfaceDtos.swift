@@ -1004,7 +1004,8 @@ enum SurfaceMapper {
 
     static func board(
         state: AfStateDTO,
-        approvals: [ApprovalRequest]
+        approvals: [ApprovalRequest],
+        workRequests: [NotificationItem] = []
     ) -> BoardSnapshot {
         var cards: [BoardCard] = []
         var titles: [String: String] = [:]
@@ -1055,6 +1056,25 @@ enum SurfaceMapper {
         }
         appendRuns(state.runs, project: nil, name: nil)
 
+        var projectNames: [String: String] = [:]
+        for project in state.projects ?? [] { projectNames[project.id] = projectName(path: project.path, id: project.id) }
+        for request in workRequests {
+            guard let sessionId = request.sessionId else { continue }
+            let projectId = request.projectId ?? ""
+            cards.append(
+                BoardCard(
+                    id: "work:\(request.id)",
+                    title: request.title,
+                    cardState: .needsYou,
+                    waitingKind: .human,
+                    kindTag: request.isApproval ? "approval" : "question",
+                    origin: .workTask(projectId: projectId, sessionId: sessionId),
+                    characterSeed: request.projectId ?? request.id,
+                    projectName: projectNames[projectId],
+                    waitingSince: request.createdAt
+                )
+            )
+        }
         for approval in approvals {
             cards.append(
                 BoardCard(

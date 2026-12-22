@@ -616,7 +616,7 @@ final class WorkTasksTests: XCTestCase {
         let asked = try XCTUnwrap(archiving.prompt)
         XCTAssertEqual(asked.title, "끝나지 않은 작업이 2개 있어요")
         XCTAssertEqual(asked.note(after: .stop), "작업 2개를 모두 멈췄어요. 바뀐 파일은 남아 있어요.")
-        XCTAssertEqual(asked.note(after: .keep), "작업 2개는 계속하고 있어요.")
+        XCTAssertEqual(asked.note(after: .keep), "작업 2개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요.")
         await waitForScreen("요청 끝") { !archiving.action.busy }
 
         desk.server.reply(route, status: 409, refusal(stuck))
@@ -643,6 +643,33 @@ final class WorkTasksTests: XCTestCase {
         XCTAssertEqual(notes, ["확인하지 못한 작업 1개는 그대로 뒀어요."])
         XCTAssertNil(archiving.prompt)
         XCTAssertEqual(desk.server.requests(route).map(\.body), ["{}", #"{"workTasks":"stop"}"#, #"{"workTasks":"keep"}"#])
+    }
+
+    func testARequestOfAnArchivedConversationIsConfirmedInItsOwnSession() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply("GET /api/af/state", #"{"projects":[{"id":"p","path":"/Users/me/reading"}]}"#)
+        desk.server.reply("GET /api/bots/approvals", #"{"approvals":[]}"#)
+        desk.server.reply("GET /api/inbox", #"""
+        [{"id":"wreq-1","kind":"approval","status":"open","notify":"needs_you","title":"책방 메일로 보낼까요?","projectId":"p","sessionId":"s-poster","createdAt":"2026-12-23T00:00:00.123456Z"},
+         {"id":"wreq-2","kind":"question","status":"open","notify":"needs_you","title":"시안을 골라 주세요","projectId":"p","sessionId":"s-copy"},
+         {"id":"n-1","kind":"approval","status":"open","title":"다른 승인","projectId":"p","sessionId":"s-x"}]
+        """#)
+        let surface = LiveSurfaceRepository(apiClient: desk.api, profileStore: desk.profiles, approvals: desk.repository)
+        let cards = try await surface.fetchBoard().cards
+        XCTAssertEqual(cards.map(\.id), ["work:wreq-1", "work:wreq-2", "approval:n-1"])
+        XCTAssertEqual(cards[0].origin, .workTask(projectId: "p", sessionId: "s-poster"))
+        XCTAssertEqual(cards[0].projectName, "reading")
+        let approvals = try await desk.repository.fetchPendingApprovals()
+        XCTAssertEqual(approvals.map(\.id), ["n-1"])
+
+        let router = AppRouter()
+        for item in try await surface.fetchNotifications().prefix(2) {
+            router.openNotification(item, bots: [], projects: [])
+        }
+        XCTAssertEqual(router.homePath, [
+            .workTask(projectId: "p", sessionId: "s-poster", projectName: "", title: "책방 메일로 보낼까요?"),
+            .workTask(projectId: "p", sessionId: "s-copy", projectName: "", title: "시안을 골라 주세요")
+        ])
     }
 
     func testAnArchiveRefusedForAnotherReasonSaysWhyWithoutAskingAboutTasks() async throws {
