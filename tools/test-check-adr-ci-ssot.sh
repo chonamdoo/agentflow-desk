@@ -54,7 +54,7 @@ TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
 TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix+--test+agy_terms_rules_matrix+--test+arch_lint+--test+routing_boundary+--test+rust_module_graph_adapter+--test+secret_prefix_ssot_matrix
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+room_runner_e2e+--test+room_summary_e2e+--test+triangulation_e2e+--test+qa_codemode_mcp_e2e+--test+property_suite+--test+provider_account_api_key+--bin+desk-doctor
 TEST|server-rs/Cargo.toml|af-review-gate|flags:--lib+--bin+af-review-gate+--test+attribute+--test+calibrate+--test+shadow_and_breaker+--test+eval_b8+--test+golden_set+--test+metrics_breaker+--test+review_gate+--test+tier_eligibility
-TEST|server-rs/Cargo.toml|af-factory-core|flags:--test+checks_limits_and_metrics+--test+state_machine_and_plan
+TEST|server-rs/Cargo.toml|af-factory-core|flags:--test+checks_limits_and_metrics+--test+regression+--test+state_machine_and_plan
 TEST|server-rs/Cargo.toml|af-redact|flags:--lib+--test+corpus+--test+png_corpus
 TEST|server-rs/Cargo.toml|af-skills-sync|flags:--lib+--test+list_pages+--test+sync_identity+--test+sync_matrix
 TEST|server-rs/Cargo.toml|af-factory-eval|flags:--lib
@@ -299,6 +299,7 @@ node -e '
     [hasTarget(serverMeta, "af-desk-db", "usage_cache_metrics", "test"), "af-desk-db::usage_cache_metrics test"],
     [hasTarget(serverMeta, "af-desk-db", "usage_initiator_kind", "test"), "af-desk-db::usage_initiator_kind test"],
     [hasTarget(serverMeta, "af-factory-core", "checks_limits_and_metrics", "test"), "af-factory-core::checks_limits_and_metrics test"],
+    [hasTarget(serverMeta, "af-factory-core", "regression", "test"), "af-factory-core::regression test"],
     [hasTarget(serverMeta, "af-factory-core", "state_machine_and_plan", "test"), "af-factory-core::state_machine_and_plan test"],
     [hasPkg(serverMeta, "af-redact"), "server-rs package af-redact"],
     [hasTarget(serverMeta, "af-redact", "corpus", "test"), "af-redact::corpus test"],
@@ -854,7 +855,7 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary --test rust_module_graph_adapter --test secret_prefix_ssot_matrix" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key --bin desk-doctor" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-review-gate --lib --bin af-review-gate --test attribute --test calibrate --test shadow_and_breaker --test eval_b8 --test golden_set --test metrics_breaker --test review_gate --test tier_eligibility" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-factory-core --test checks_limits_and_metrics --test state_machine_and_plan" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-factory-core --test checks_limits_and_metrics --test regression --test state_machine_and_plan" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-redact --lib --test corpus --test png_corpus" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-skills-sync --lib --test list_pages --test sync_identity --test sync_matrix" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-factory-eval --lib" \
