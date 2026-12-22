@@ -2,6 +2,7 @@ pub mod attach;
 pub mod attach_inbox;
 pub mod attach_plan;
 pub mod cli;
+pub(crate) mod cli_capabilities;
 pub mod completion_receipt;
 pub mod compositions;
 pub mod delegation;

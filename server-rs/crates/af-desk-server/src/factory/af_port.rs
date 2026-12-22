@@ -32,14 +32,21 @@ pub struct AfInvokerPort {
     home_dir: PathBuf,
     state_root_override: Option<PathBuf>,
     publish_credential: Option<Arc<PublishCredentialHandle>>,
+    af_cli_probe: Arc<crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe>,
 }
 
 impl AfInvokerPort {
     pub fn new(home_dir: PathBuf) -> Self {
+        let af_cli_probe = Arc::new(
+            crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe::new(Some(
+                home_dir.clone(),
+            )),
+        );
         Self {
             home_dir,
             state_root_override: None,
             publish_credential: None,
+            af_cli_probe,
         }
     }
 
@@ -1118,6 +1125,23 @@ impl AfPort for AfInvokerPort {
                 .ok_or_else(|| {
                     PortError::InvalidInput("unsupported af operation 'start'".to_string())
                 })?;
+            let argv = crate::features::af_cli::cli::apply_factory_stage_overrides(
+                crate::features::af_cli::cli::FactoryStageOverrideParams {
+                    home_dir: &self.home_dir,
+                    repo_path: &project.repo_path,
+                    state_root_override: self.state_root_override.as_deref(),
+                    isolation_active: self.publish_credential.is_some(),
+                    probe: &self.af_cli_probe,
+                    composition: req.composition.as_deref(),
+                    provider: req.provider.as_deref(),
+                },
+                argv,
+            )
+            .await
+            .map_err(|(code, message)| PortError::AfUnavailable {
+                code: code.to_string(),
+                message,
+            })?;
 
             let Some(host_id) = desk_host_id_with_state_root(
                 &self.home_dir,

@@ -260,6 +260,54 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                 ctx,
             );
         }
+        let launch =
+            match super::cli::resolve_af_launch_for_probe(ctx.data_dir, &project_root, None, false)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return crate::capability::unavailable_response(
+                        crate::capability::Capability::AfParallelReview,
+                        crate::capability::Reason::MissingDependency,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+            };
+        let parallel_support = match ctx.server_state.as_deref() {
+            Some(state) => {
+                let caps = state
+                    .af_cli_probe
+                    .probe_or_cached_with_launch(
+                        ctx.data_dir,
+                        &project_root,
+                        &launch.0,
+                        launch.1.as_deref(),
+                        false,
+                    )
+                    .await;
+                if caps.executable_path != launch.0 {
+                    super::cli_capabilities::FeatureSupport::ProbeFailed
+                } else {
+                    caps.parallel_review
+                }
+            }
+            None => super::cli_capabilities::FeatureSupport::Unsupported,
+        };
+        if parallel_support != super::cli_capabilities::FeatureSupport::Supported {
+            let reason = match parallel_support {
+                super::cli_capabilities::FeatureSupport::Unsupported => {
+                    crate::capability::Reason::Disabled
+                }
+                _ => crate::capability::Reason::MissingDependency,
+            };
+            return crate::capability::unavailable_response(
+                crate::capability::Capability::AfParallelReview,
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
 
         let bundle =
             build_review_status_bundle(&project_id, &project_root, disk_kit.clone(), false, ctx)
@@ -324,6 +372,19 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         }
 
         let refreshed = build_review_status(&project_id, &project_root, disk_kit, false, ctx).await;
+        if !refreshed
+            .get("supportsPolicyConfig")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || !verify_refreshed_review_policy(&refreshed, &normalized)
+        {
+            return review_error(
+                StatusCode::BAD_GATEWAY,
+                "review_verify_failed",
+                "Failed to verify applied review policy via af review show.",
+                ctx,
+            );
+        }
         return json_response_opts(
             StatusCode::OK,
             &json!({
@@ -1039,6 +1100,18 @@ fn build_provider_model_metadata(
         available_models.insert(pid.to_string(), models);
     }
     (available_models, supports_effort)
+}
+
+fn verify_refreshed_review_policy(refreshed: &Value, expected: &ReviewPolicy) -> bool {
+    let Some(actual_val) = refreshed.get("policy") else {
+        return false;
+    };
+    let Ok(actual) = serde_json::from_value::<ReviewPolicy>(actual_val.clone()) else {
+        return false;
+    };
+    actual.parallel == expected.parallel
+        && actual.max_rounds == expected.max_rounds
+        && actual.slots == expected.slots
 }
 
 pub fn format_slot_arg(slot: &DeclaredReviewSlot) -> String {

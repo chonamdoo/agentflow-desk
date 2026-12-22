@@ -51,6 +51,7 @@ use crate::factory::loop_task::{
 use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
+use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
 use crate::features::af_cli::projector::{
     AfProjector, refresh_projection_once_for_publish_startup,
 };
@@ -171,6 +172,7 @@ pub struct ServerState {
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub af_projector: Option<Arc<AfProjector>>,
+    pub(crate) af_cli_probe: Arc<AfCliCapabilityProbe>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
@@ -1013,6 +1015,7 @@ impl ServerState {
         } else {
             None
         };
+        let af_cli_probe = Arc::new(AfCliCapabilityProbe::new(data_dir.clone()));
         Ok(Self {
             config,
             auth,
@@ -1038,6 +1041,7 @@ impl ServerState {
             skills_sync,
             af_attach: None,
             af_projector,
+            af_cli_probe,
             factory_supervisor: None,
             power_gate,
             provider_update,
@@ -1056,6 +1060,7 @@ impl ServerState {
         if let Some(projector) = &state.af_projector {
             projector.start();
         }
+        state.af_cli_probe.spawn_refresh();
         Ok(())
     }
 
@@ -3922,6 +3927,7 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         )
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
+        .with_af_cli_capabilities(state.af_cli_probe.cached_summary())
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {

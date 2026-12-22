@@ -36,6 +36,46 @@ const BUILTIN_IDS: &[&str] = &[
     "orchestrate",
 ];
 
+pub(crate) fn known_composition_step_ids(flow_key: &str) -> Option<Vec<String>> {
+    let norm = crate::session_runner::normalize_workflow_default_key(flow_key);
+    let seed = BUILTIN_SEEDS.iter().find(|seed| seed.id == norm)?;
+    let nodes: Value = serde_json::from_str(seed.nodes_json).ok()?;
+    let arr = nodes.as_array()?;
+    let ids = arr
+        .iter()
+        .filter_map(|node| node.get("name").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    (!ids.is_empty()).then_some(ids)
+}
+
+pub(crate) async fn resolve_composition_step_ids(
+    data_dir: &Path,
+    project_root: &Path,
+    flow_key: &str,
+) -> Option<Vec<String>> {
+    if let Some(steps) = known_composition_step_ids(flow_key) {
+        return Some(steps);
+    }
+    let norm = crate::session_runner::normalize_workflow_default_key(flow_key);
+    if norm.is_empty() || norm.contains('/') || norm.contains("..") {
+        return None;
+    }
+    let item = read_custom_item(data_dir, project_root, &norm, false)
+        .await
+        .ok()?;
+    if item.get("valid").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let nodes = item.get("nodes")?.as_array()?;
+    let ids = nodes
+        .iter()
+        .filter_map(|node| node.get("name").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    (!ids.is_empty()).then_some(ids)
+}
+
 struct BuiltinSeed {
     id: &'static str,
     label: &'static str,
