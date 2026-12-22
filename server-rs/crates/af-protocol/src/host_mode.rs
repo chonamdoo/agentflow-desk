@@ -1,6 +1,8 @@
 pub use af_policy::{HostMode, ParseHostModeError};
 use serde::{Deserialize, Serialize};
 
+pub const EXIT_UNKNOWN_MIGRATIONS: u8 = 78;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]

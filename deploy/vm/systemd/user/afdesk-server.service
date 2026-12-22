@@ -18,6 +18,7 @@ Environment=CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential
 ExecStart=/usr/local/bin/af-desk-server --port 4317 --home /home/afdesk/.agentflow-desk --headless-host --host-mode-file /run/afdesk/mode --attach-port 4327
 Restart=always
 RestartSec=2
+RestartPreventExitStatus=78
 
 [Install]
 WantedBy=default.target
