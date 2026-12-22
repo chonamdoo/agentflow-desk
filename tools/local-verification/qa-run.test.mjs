@@ -433,7 +433,7 @@ test('existing, deferred, unresolved and empty selections stay visible and never
 })
 
 const release=verifiedRelease('1.1.0').tree.sha256
-const delivered=provider=>({provider,live:false,selected:true,delivered:procedureParts('1.1.0').join('\n\n'),
+const delivered=provider=>({provider,live:false,selected:true,delivered:procedureParts('1.1.0')[0],
   loadedReceipt:[{slug:'qa',version:'1.1.0',source:'host_pre_turn_injection',sha256:release,pinnedRef:`qa@sha256:${release}`}]})
 
 test('three providers share pending work, agree, and a finished run is never reused',async t=>{
@@ -467,8 +467,10 @@ test('an explicit request needs trusted delivery while an inactive skill is fine
     const report=await run(explicit,{session})
     assert.deepEqual([report.verdict,report.reasons,report.counts.passed],['blocked',absent,5])
   }
-  const partial={...delivered('codex'),delivered:procedureParts('1.1.0')[0]}
+  const partial={...delivered('codex'),delivered:'qa/SKILL.md'}
   assert.deepEqual((await run(explicit,{session:partial})).reasons,['qa_procedure'])
+  const withReference={...delivered('codex'),delivered:procedureParts('1.1.0').join('\n\n')}
+  assert.deepEqual((await run(explicit,{session:withReference})).reasons,['qa_procedure'])
   const wrong=delivered('codex')
   wrong.loadedReceipt[0].sha256='0'.repeat(64)
   assert.deepEqual((await run(explicit,{session:wrong})).reasons,['qa_digest'])

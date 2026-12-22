@@ -60,13 +60,22 @@ function turnConflicts({ id, runId, turn }, provider, head) {
     }).map(([, conflict]) => conflict);
 }
 
-function replayRun(run, provider, { wantsQa, version = "1.1.0", head, required }) {
+function hasDeliveredProcedure(delivered, version, delivery) {
+  const parts = procedureParts(version);
+  if (!nonempty(delivered)) return false;
+  if (delivery === "full") return parts.every(part => delivered.includes(part));
+  return delivered.includes(parts[0]) &&
+    !parts.slice(1).some(part => delivered.includes(part)) &&
+    !delivered.includes(`qa/${procedureReference}`);
+}
+
+function replayRun(run, provider, { wantsQa, version = "1.1.0", head, required, delivery = "skill_only" }) {
+  if (delivery !== "skill_only" && delivery !== "full") throw Error(`invalid_delivery:${delivery}`);
   const touchedQa = run.loadedReceipt?.some?.(r => r?.slug === "qa") || nonempty(run.delivered);
   const selection = typeof run.selected !== "boolean" ? null
     : wantsQa ? run.selected : !run.selected && !touchedQa;
   const digest = wantsQa ? loadedQa(run, version) : null;
-  const procedure = wantsQa
-    ? nonempty(run.delivered) && procedureParts(version).every(part => run.delivered.includes(part)) : null;
+  const procedure = wantsQa ? hasDeliveredProcedure(run.delivered, version, delivery) : null;
   const checks = required.map(id => ({ id, problem: checkProblem(id, run, head) }));
   const undelivered = Object.entries({ selection, digest, procedure })
     .filter(([, ok]) => wantsQa && !ok).map(([stage]) => `qa_${stage}`);

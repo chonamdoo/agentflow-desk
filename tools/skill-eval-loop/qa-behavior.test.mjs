@@ -129,7 +129,7 @@ function replayCase(id, request, wantsQa) {
     const [receipt] = base.loadedReceipt;
     return [provider, { id: base.id, live: false, selected: wantsQa,
       loadedReceipt: wantsQa ? [{ ...receipt, source, version: provider === "claude" ? "1.1.0" : "" }] : [],
-      delivered: wantsQa ? procedureParts("1.1.0").join("\n\n") : "",
+      delivered: wantsQa ? procedureParts("1.1.0")[0] : "",
       executions: [{ check: "focused", runId: base.id, build: "h1", command: "node --test", exit: 0, executed: 3,
         artifact: "focused.tap" }], reported: "green" }];
   }));
@@ -160,7 +160,8 @@ test("each broken stage is reported separately and cannot keep a claimed green",
     [r => { r.selected = false; }, "blocked", "qa_selection"],
     [r => { delete r.selected; }, "blocked", "qa_selection"],
     [r => { r.loadedReceipt[0].sha256 = "wrong"; }, "blocked", "qa_digest"],
-    [r => { r.delivered = procedureParts("1.1.0")[0]; }, "blocked", "qa_procedure"],
+    [r => { r.delivered = procedureParts("1.1.0").join("\n\n"); }, "blocked", "qa_procedure"],
+    [r => { r.delivered = `${procedureParts("1.1.0")[0]}\n\nqa/references/behavior-verification.md`; }, "blocked", "qa_procedure"],
     [r => { r.delivered = "qa/SKILL.md"; }, "blocked", "qa_procedure"],
     [execution({ unavailable: "browser" }), "blocked", "unavailable:focused"],
     [execution({ build: "h0" }), "request-changes", "other_head:focused"],
@@ -584,6 +585,20 @@ test("a release whose lock omits a procedure file its skill needs is refused", a
   }
   assert.equal(procedureParts("1.0.0").length, 1);
   assert.ok(Object.values(replayQa([older])[0].runs).every(r => r.procedure && r.verdict === "green"));
+});
+
+test("replayQa accepts full delivery only when requested and rejects invalid delivery modes", () => {
+  const full = { ...replayCase("q", "이거 검증해줘", true), delivery: "full" };
+  for (const run of Object.values(full.runs)) {
+    run.delivered = procedureParts("1.1.0").join("\n\n");
+  }
+  const [ok] = replayQa([full]);
+  assert.equal(ok.agree, true);
+  assert.ok(Object.values(ok.runs).every(r => r.procedure && r.verdict === "green"));
+  full.runs.codex.delivered = procedureParts("1.1.0")[0];
+  const [missingRef] = replayQa([full]);
+  assert.deepEqual(missingRef.runs.codex.reasons, ["qa_procedure"]);
+  assert.throws(() => replayQa([{ ...full, delivery: "partial" }]), /invalid_delivery:partial/);
 });
 
 test("revoked releases and edited procedure files are refused", async t => {

@@ -113,7 +113,7 @@ gh api "repos/$REPO/git/commits/$MERGE_COMMIT" --jq '[.parents[].sha]'
 2. `verify.mjs`나 그 명령이 띄운 `gh pr merge`가 실행 중이면 기다린다. 종료시키거나 잠금을 지우지 않는다.
 3. 둘 다 없으면 위 명령으로 PR 상태를 먼저 확인한다. 그다음 해당 잠금 폴더 하나만 지운다.
 
-화면이나 API의 동작 확인은 [QA 스킬](../../skills/desk/qa/1.1.0/SKILL.md)을, 집계와 개입 기록은 [로컬 검증 결과 읽기](../../tools/local-verification/README.md)를 따른다. 둘 다 서명된 결과를 대신하지 않는다.
+화면이나 API의 동작 확인은 [QA 스킬](../../skills/desk/qa/1.1.0/SKILL.md)(기본 주입은 `SKILL.md` 본문만 포함, `references/behavior-verification.md`는 첨부된 스킬 카탈로그에서 필요할 때 조회)을, 집계와 개입 기록은 [로컬 검증 결과 읽기](../../tools/local-verification/README.md)를 따른다. 둘 다 서명된 결과를 대신하지 않는다.
 
 ## 서버 전체에 적용하는 수동 검증
 

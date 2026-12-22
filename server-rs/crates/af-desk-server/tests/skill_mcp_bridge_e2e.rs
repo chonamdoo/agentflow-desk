@@ -1697,13 +1697,20 @@ fn rust_fixture_verifies_raw_body_and_resource_bytes_before_serving() {
 async fn behavior_requests_deliver_the_reviewed_qa_procedure_in_the_matching_turn() {
     let release = find_reviewed_release("qa", "1.1.0").unwrap().unwrap();
     let body = std::str::from_utf8(release.raw_skill_md).unwrap();
-    let reference = release
+    let reference_entry = release
         .files
         .iter()
         .find(|(path, _)| *path == "references/behavior-verification.md")
         .unwrap();
-    let reference = std::str::from_utf8(reference.1).unwrap();
-    for provider in ["claude", "codex", "agy"] {
+    let reference = std::str::from_utf8(reference_entry.1).unwrap();
+    let legacy_procedure = format!(
+        "\n\nApply the attached qa procedure and behavior checks to this request only. Use the project's acceptance criteria. Report observed evidence separately from any verification you could not perform.\n\nqa/SKILL.md\n{body}\n\nqa/references/behavior-verification.md\n{reference}"
+    );
+    let procedure_marker = "\n\nApply the attached qa procedure";
+    let catalog_note = "Do not open relative reference paths on disk; fetch companion files only if listed in the attached skill catalog.";
+    let mut delivered_procedures: Vec<String> = Vec::new();
+    for provider_kind in SupportedProvider::ALL {
+        let provider = provider_kind.id();
         let tmp = TempDirGuard::new("af-qa-procedure");
         let data_dir = tmp.root.join("data");
         fs::create_dir_all(&data_dir).unwrap();
@@ -1714,6 +1721,7 @@ async fn behavior_requests_deliver_the_reviewed_qa_procedure_in_the_matching_tur
             ("테스트해봐", true),
             ("테스트 코드 작성해줘", false),
             ("왜 검증해?", false),
+            ("버튼 문구를 '저장'에서 '변경 저장'으로 바꿔줘", false),
         ] {
             let prepared = prepare_session_turn_context_with_skill_mcp_options(
                 &db,
@@ -1733,7 +1741,7 @@ async fn behavior_requests_deliver_the_reviewed_qa_procedure_in_the_matching_tur
                 },
             )
             .await;
-            assert!(prepared.skill_mcp.is_some(), "{provider}");
+            let active = prepared.skill_mcp.as_ref().expect(provider);
             af_desk_server::agent_instructions::persist_session_skill_receipts(
                 &data_dir,
                 &session.id,
@@ -1753,9 +1761,133 @@ async fn behavior_requests_deliver_the_reviewed_qa_procedure_in_the_matching_tur
             );
             assert_eq!(
                 delivered.matches(reference).count(),
-                usize::from(expected),
+                0,
                 "{provider}: {prompt}"
             );
+            assert!(
+                !delivered.contains("qa/references/behavior-verification.md"),
+                "{provider}: {prompt}"
+            );
+            if expected {
+                assert!(
+                    !delivered.contains("and behavior checks"),
+                    "{provider}: {prompt}"
+                );
+                assert!(delivered.contains(catalog_note), "{provider}: {prompt}");
+                let start = delivered.find(procedure_marker).expect("procedure marker");
+                let suffix = &delivered[start..];
+                let end = suffix.find(body).expect("body") + body.len();
+                let attached = &suffix[..end];
+                assert!(
+                    attached.len() < legacy_procedure.len(),
+                    "{provider}: expected {} < {}",
+                    attached.len(),
+                    legacy_procedure.len()
+                );
+                delivered_procedures.push(attached.to_string());
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(&active.manifest_path).unwrap()).unwrap();
+                let qa_skill = manifest["skills"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["name"] == "qa")
+                    .expect("qa in manifest");
+                let ref_file = qa_skill["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["rel"] == "references/behavior-verification.md")
+                    .expect("behavior-verification.md reachable in catalog");
+                assert_eq!(ref_file["bytes"], json!(reference_entry.1.len()));
+                assert_eq!(
+                    ref_file["sha256"],
+                    json!(sha256_lower_hex(reference_entry.1))
+                );
+            } else {
+                assert!(
+                    !delivered.contains(procedure_marker),
+                    "{provider}: {prompt}"
+                );
+                if prompt == "버튼 문구를 '저장'에서 '변경 저장'으로 바꿔줘" {
+                    assert!(
+                        prepared.loaded_receipt.iter().all(|r| r.slug != "qa"),
+                        "{provider}: copy change without verification must load zero qa receipts"
+                    );
+                    assert!(
+                        !delivered.contains("<<<skill-mcp qa "),
+                        "{provider}: copy change without verification must add zero qa bytes"
+                    );
+                }
+            }
         }
+    }
+    assert!(!delivered_procedures.is_empty());
+    assert!(
+        delivered_procedures
+            .windows(2)
+            .all(|pair| pair[0] == pair[1]),
+        "all providers must receive identical default qa payload bytes"
+    );
+}
+
+#[tokio::test]
+async fn pinned_qa_1_1_0_keeps_full_companion_files_for_all_providers() {
+    let tmp = TempDirGuard::new("af-qa-pinned-1-1-0");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+    let db = Arc::new(DeskDb::open(&data_dir.join("desk.db"), None).expect("open db"));
+
+    let bot = db
+        .create_bot(&json!({
+            "botId": "bot-qa-pinned-test",
+            "title": "QA Bot",
+            "role": "custom",
+            "provider": "claude",
+            "autonomyLevel": 0,
+            "instructionsMd": "# QA Bot",
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId");
+
+    let rel = find_reviewed_release("qa", "1.1.0")
+        .expect("reviewed releases")
+        .expect("qa@1.1.0");
+    let ref_entry = rel
+        .files
+        .iter()
+        .find(|(path, _)| *path == "references/behavior-verification.md")
+        .expect("behavior-verification.md");
+    let bots_root = data_dir.join("bots");
+    db.install_bot_skill_release(bot_id, &bots_root, "qa", "1.1.0", &rel.release.tree.sha256)
+        .expect("install qa@1.1.0 release");
+
+    for provider in SupportedProvider::ALL {
+        let active = maybe_prepare_bot_skill_mcp_with_af_bin(
+            Arc::clone(&db),
+            data_dir.clone(),
+            bot_id,
+            fake_af.clone(),
+            provider,
+            false,
+        )
+        .await
+        .expect("pinned qa@1.1.0 must attach");
+        assert_skill_rpc(&active, "qa", &sha256_lower_hex(rel.raw_skill_md));
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(&active.manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+        let files = manifest["skills"][0]["files"]
+            .as_array()
+            .expect("companion files");
+        let ref_file = files
+            .iter()
+            .find(|f| f["rel"] == "references/behavior-verification.md")
+            .expect("pinned qa@1.1.0 must keep references/behavior-verification.md");
+        assert_eq!(ref_file["bytes"], json!(ref_entry.1.len()));
+        assert_eq!(ref_file["sha256"], json!(sha256_lower_hex(ref_entry.1)));
+        let materialized = fs::read(ref_file["path"].as_str().expect("path")).expect("read file");
+        assert_eq!(materialized.as_slice(), ref_entry.1);
     }
 }
