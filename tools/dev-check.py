@@ -62,7 +62,6 @@ TTL = 86400
 RUST_SLOT_CPUS = 4
 RUST_SLOT_BYTES = 10 * 2**30
 SYSTEM_BYTES = 8 * 2**30
-PRESSURE_RECHECK_SECONDS = 5
 
 
 def rust_slots(cpus, memory):
@@ -139,24 +138,14 @@ def admit(stack, folder, lane, parallel, deadline):
     acquire_any(lane_files[::-1], lane, deadline)
     with lock_file(Path(f"{prefix}-admission.lock")) as gate:
         acquire_blocking(gate, fcntl.LOCK_EX, "admission", deadline)
-        if not parallel:
-            acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
-            return None, False
-        while (level := pressure()) != 1:
-            if level is None:
-                acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
-                return None, False
-            until = min(deadline, time.monotonic() + PRESSURE_RECHECK_SECONDS)
-            try:
-                acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", until)
-            except TimeoutError:
-                if until >= deadline:
-                    raise
-                continue
-            acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", max(deadline, time.monotonic() + PRESSURE_RECHECK_SECONDS))
-            return level, False
-        acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
-        return level, True
+        level = pressure() if parallel else None
+        if level == 1:
+            acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
+            return level, True
+        acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
+        if level is not None:
+            acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
+        return level, False
 
 
 def git(*args, feed=b""):

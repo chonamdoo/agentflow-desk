@@ -96,14 +96,6 @@ class BuildChecks(unittest.TestCase):
                 with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "af-heavy"):
                     self.enter(serial, "client", False)
 
-    def test_run_waiting_on_pressure_enters_as_soon_as_it_ends(self):
-        levels = [2, 2, 1]
-        with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
-            with patch.dict(API, pressure=lambda: 1):
-                self.enter(first, "rust")
-            with patch.dict(API, pressure=lambda: levels.pop(0), PRESSURE_RECHECK_SECONDS=0.05):
-                self.assertEqual(API["admit"](second, self.folder, "rust", True, time.monotonic() + 60), (1, True))
-
     def test_run_waiting_on_pressure_blocks_on_the_shared_lock(self):
         holder = lock_handle(self.legacy)
         fcntl.flock(holder, fcntl.LOCK_EX)
