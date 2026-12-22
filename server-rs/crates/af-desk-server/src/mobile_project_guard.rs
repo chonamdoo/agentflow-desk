@@ -95,7 +95,9 @@ pub(crate) async fn authorize(
     let is_read = matches!(req.parts.method, Method::GET | Method::HEAD);
     let policy = classify_mobile_read_route(req.path).map(|entry| entry.policy);
     let denied = match policy {
-        Some(MobileReadScopePolicy::DeniedWhenProjectScoped) => true,
+        Some(MobileReadScopePolicy::DeniedWhenProjectScoped) => {
+            is_read || !req.path.starts_with("/api/af/")
+        }
         Some(MobileReadScopePolicy::DeniedForMobile) | None => is_read,
         Some(_) => false,
     };
