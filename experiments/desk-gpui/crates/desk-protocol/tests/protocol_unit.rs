@@ -131,7 +131,7 @@ fn snapshot_parses_real_contract_shape_and_skips_unknown_events() {
             "status": "running",
             "cwd": "/repo/wt",
             "provider": "claude",
-            "af_run": "run-123",
+            "afRun": "run-123",
             "createdAt": "2026-11-26T00:00:00.000Z",
             "updatedAt": "2026-11-26T00:00:00.000Z"
         }],

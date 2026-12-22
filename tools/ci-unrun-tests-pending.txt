@@ -1,12 +1,4 @@
-experiments/desk-gpui/crates/desk-protocol#lib
-experiments/desk-gpui/crates/desk-protocol/tests/connectors_real_server_journey.rs
-experiments/desk-gpui/crates/desk-protocol/tests/github_sdk_real_server_e2e.rs
-experiments/desk-gpui/crates/desk-protocol/tests/project_add_real_server_e2e.rs
-experiments/desk-gpui/crates/desk-protocol/tests/protocol_unit.rs
-experiments/desk-gpui/crates/desk-protocol/tests/routine_dry_run_server_e2e.rs
 experiments/desk-gpui/crates/desk-protocol/tests/think_session_real_server_e2e.rs
-server-rs/crates/af-arch-lint/tests/rust_module_graph_adapter.rs
-server-rs/crates/af-arch-lint/tests/secret_prefix_ssot_matrix.rs
 server-rs/crates/af-desk-server#lib
 server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs
 server-rs/crates/af-desk-server/tests/account_failover_session_e2e.rs
@@ -129,8 +121,4 @@ server-rs/crates/af-desk-server/tests/wave0_integration.rs
 server-rs/crates/af-desk-server/tests/work_items_compaction_e2e.rs
 server-rs/crates/af-desk-server/tests/workbench_git_ahead_behind_and_turns.rs
 server-rs/crates/af-desk-server/tests/workbench_git_write_lease.rs
-server-rs/crates/af-journey-runner/tests/j09_fake_cost.rs
 server-rs/crates/af-journey-runner/tests/journey_l1_core.rs
-server-rs/crates/af-journey-runner/tests/journey_l1_sandbox.rs
-server-rs/crates/af-qa-node/tests/qa_node_cli_e2e.rs
-server-rs/crates/af-vault/tests/vault_opt_a.rs
