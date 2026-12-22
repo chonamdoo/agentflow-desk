@@ -1746,6 +1746,9 @@ struct SanitizationContext<'a> {
     expected_room_epochs: BTreeMap<String, i64>,
     expected_estop_active: bool,
     expected_estop_epoch: i64,
+    reset_effect_ids: Vec<String>,
+    reset_occurrence_ids: Vec<String>,
+    reset_delivery_ids: Vec<String>,
     report: SqliteRestoreSanitizationReport,
 }
 
@@ -1768,6 +1771,9 @@ pub(crate) fn sanitize_and_verify_restored_desk_db(
         expected_room_epochs: BTreeMap::new(),
         expected_estop_active: live_estop_active,
         expected_estop_epoch: live_estop_epoch + 1,
+        reset_effect_ids: Vec::new(),
+        reset_occurrence_ids: Vec::new(),
+        reset_delivery_ids: Vec::new(),
         report: SqliteRestoreSanitizationReport {
             sanitized_desk_db: true,
             ..Default::default()
@@ -2338,6 +2344,18 @@ fn sanitize_p45_tables(
         .map_err(sqlite_stage_err)?;
     }
     if tables.contains("bot_external_effects") {
+        let mut stmt = conn
+            .prepare(
+                "SELECT effect_id FROM bot_external_effects
+                 WHERE state IN ('reserved', 'submitted')",
+            )
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            ctx.reset_effect_ids.push(row.map_err(sqlite_stage_err)?);
+        }
         conn.execute(
             "UPDATE bot_external_effects
              SET state = 'released', pending_cost_micros = 0, confirmed_cost_micros = 0, updated_at = ?1
@@ -2353,6 +2371,19 @@ fn sanitize_p45_tables(
         .map_err(sqlite_stage_err)?;
     }
     if tables.contains("bot_occurrences") {
+        let mut stmt = conn
+            .prepare(
+                "SELECT occurrence_id FROM bot_occurrences
+                 WHERE state IN ('pending', 'claimed')",
+            )
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            ctx.reset_occurrence_ids
+                .push(row.map_err(sqlite_stage_err)?);
+        }
         conn.execute(
             "UPDATE bot_occurrences SET state = 'failed', updated_at = ?1
              WHERE state IN ('pending', 'claimed')",
@@ -2361,10 +2392,24 @@ fn sanitize_p45_tables(
         .map_err(sqlite_stage_err)?;
     }
     if tables.contains("bot_outbox_deliveries") {
+        let mut stmt = conn
+            .prepare(
+                "SELECT delivery_id FROM bot_outbox_deliveries
+                 WHERE state IN ('pending', 'claimed')
+                    OR (state = 'failed' AND (consumer_lease_owner IS NOT NULL OR lease_until IS NOT NULL))",
+            )
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            ctx.reset_delivery_ids.push(row.map_err(sqlite_stage_err)?);
+        }
         conn.execute(
             "UPDATE bot_outbox_deliveries
              SET consumer_lease_owner = NULL, lease_until = NULL, state = 'failed', updated_at = ?1
-             WHERE state IN ('pending', 'claimed')",
+             WHERE state IN ('pending', 'claimed')
+                OR (state = 'failed' AND (consumer_lease_owner IS NOT NULL OR lease_until IS NOT NULL))",
             params![ctx.now_ms],
         )
         .map_err(sqlite_stage_err)?;
@@ -2647,7 +2692,7 @@ fn assert_zero_rows(
     if count != 0 {
         return Err(HostAdoptError::new(
             HostAdoptErrorCode::AdoptVerificationFailed,
-            error_message,
+            format!("{error_message} (violations={count})"),
         ));
     }
     Ok(())
@@ -2779,7 +2824,20 @@ fn verify_core_tables_read_only(
         conn,
         tables,
         "p4_rooms",
-        "SELECT COUNT(*) FROM p4_rooms WHERE state != 'ESTOPPED' OR pending_bot_id IS NOT NULL OR active_chain_id IS NOT NULL",
+        "SELECT COUNT(*) FROM p4_rooms
+         WHERE state != 'ESTOPPED'
+            OR turn_owner IS NOT NULL
+            OR turn_deadline IS NOT NULL
+            OR active_chain_id IS NOT NULL
+            OR active_turn_body IS NOT NULL
+            OR active_turn_envelope_xml IS NOT NULL
+            OR pending_bot_id IS NOT NULL
+            OR pending_from_bot_id IS NOT NULL
+            OR pending_delivery_body IS NOT NULL
+            OR pending_delivery_envelope_xml IS NOT NULL
+            OR pending_pipeline_targets_json != '[]'
+            OR pending_pipeline_index != 0
+            OR ingress_queue_json != '[]'",
         "Post-restore verification failed: active or pending p4_rooms remain",
     )?;
     if tables.contains("p4_rooms") && !ctx.expected_room_epochs.is_empty() {
@@ -2928,9 +2986,36 @@ fn verify_p45_tables_read_only(
         conn,
         tables,
         "bot_external_effects",
-        "SELECT COUNT(*) FROM bot_external_effects WHERE state IN ('reserved', 'submitted')",
-        "Post-restore verification failed: reserved or submitted bot_external_effects remain",
+        "SELECT COUNT(*) FROM bot_external_effects
+         WHERE state IN ('reserved', 'submitted')
+            OR (state = 'released' AND (pending_cost_micros != 0 OR confirmed_cost_micros != 0))
+            OR updated_at IS NULL
+            OR updated_at < 0",
+        "Post-restore verification failed: reserved, submitted, leaked-cost, or invalid-timestamp bot_external_effects remain",
     )?;
+    if tables.contains("bot_external_effects") && !ctx.reset_effect_ids.is_empty() {
+        let mut check = conn
+            .prepare("SELECT updated_at FROM bot_external_effects WHERE effect_id = ?1")
+            .map_err(sqlite_verify_err)?;
+        let mut violations = 0u64;
+        for effect_id in &ctx.reset_effect_ids {
+            let updated_at: Option<i64> = check
+                .query_row(params![effect_id], |r| r.get(0))
+                .optional()
+                .map_err(sqlite_verify_err)?;
+            if updated_at != Some(ctx.now_ms) {
+                violations += 1;
+            }
+        }
+        if violations != 0 {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                format!(
+                    "Post-restore verification failed: reset bot_external_effects updated_at mismatch (violations={violations})"
+                ),
+            ));
+        }
+    }
     assert_zero_rows(
         conn,
         tables,
@@ -2956,16 +3041,69 @@ fn verify_p45_tables_read_only(
         conn,
         tables,
         "bot_occurrences",
-        "SELECT COUNT(*) FROM bot_occurrences WHERE state IN ('pending', 'claimed')",
-        "Post-restore verification failed: active bot_occurrences remain",
+        "SELECT COUNT(*) FROM bot_occurrences
+         WHERE state IN ('pending', 'claimed')
+            OR updated_at IS NULL
+            OR updated_at < 0",
+        "Post-restore verification failed: active or invalid-timestamp bot_occurrences remain",
     )?;
+    if tables.contains("bot_occurrences") && !ctx.reset_occurrence_ids.is_empty() {
+        let mut check = conn
+            .prepare("SELECT updated_at FROM bot_occurrences WHERE occurrence_id = ?1")
+            .map_err(sqlite_verify_err)?;
+        let mut violations = 0u64;
+        for occurrence_id in &ctx.reset_occurrence_ids {
+            let updated_at: Option<i64> = check
+                .query_row(params![occurrence_id], |r| r.get(0))
+                .optional()
+                .map_err(sqlite_verify_err)?;
+            if updated_at != Some(ctx.now_ms) {
+                violations += 1;
+            }
+        }
+        if violations != 0 {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                format!(
+                    "Post-restore verification failed: reset bot_occurrences updated_at mismatch (violations={violations})"
+                ),
+            ));
+        }
+    }
     assert_zero_rows(
         conn,
         tables,
         "bot_outbox_deliveries",
-        "SELECT COUNT(*) FROM bot_outbox_deliveries WHERE state IN ('pending', 'claimed')",
-        "Post-restore verification failed: active bot_outbox_deliveries remain",
+        "SELECT COUNT(*) FROM bot_outbox_deliveries
+         WHERE state IN ('pending', 'claimed')
+            OR (state = 'failed' AND (consumer_lease_owner IS NOT NULL OR lease_until IS NOT NULL))
+            OR updated_at IS NULL
+            OR updated_at < 0",
+        "Post-restore verification failed: active, leased, or invalid-timestamp bot_outbox_deliveries remain",
     )?;
+    if tables.contains("bot_outbox_deliveries") && !ctx.reset_delivery_ids.is_empty() {
+        let mut check = conn
+            .prepare("SELECT updated_at FROM bot_outbox_deliveries WHERE delivery_id = ?1")
+            .map_err(sqlite_verify_err)?;
+        let mut violations = 0u64;
+        for delivery_id in &ctx.reset_delivery_ids {
+            let updated_at: Option<i64> = check
+                .query_row(params![delivery_id], |r| r.get(0))
+                .optional()
+                .map_err(sqlite_verify_err)?;
+            if updated_at != Some(ctx.now_ms) {
+                violations += 1;
+            }
+        }
+        if violations != 0 {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                format!(
+                    "Post-restore verification failed: reset bot_outbox_deliveries updated_at mismatch (violations={violations})"
+                ),
+            ));
+        }
+    }
     assert_zero_rows(
         conn,
         tables,
@@ -2996,9 +3134,30 @@ fn verify_p45_tables_read_only(
         conn,
         tables,
         "bot_mcp_tasks",
-        "SELECT COUNT(*) FROM bot_mcp_tasks WHERE terminal_at IS NULL AND (send_intent_state IS NULL OR send_intent_state != 'reconcile_required')",
-        "Post-restore verification failed: unreconciled bot_mcp_tasks remain",
+        "SELECT COUNT(*) FROM bot_mcp_tasks
+         WHERE (terminal_at IS NULL AND (send_intent_state IS NULL OR send_intent_state != 'reconcile_required'))
+            OR updated_at IS NULL
+            OR updated_at < 0",
+        "Post-restore verification failed: unreconciled or invalid-timestamp bot_mcp_tasks remain",
     )?;
+    if tables.contains("bot_mcp_tasks") {
+        let violations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_mcp_tasks
+                 WHERE terminal_at IS NULL AND updated_at != ?1",
+                params![ctx.now_ms],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_verify_err)?;
+        if violations != 0 {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                format!(
+                    "Post-restore verification failed: reset bot_mcp_tasks updated_at mismatch (violations={violations})"
+                ),
+            ));
+        }
+    }
     assert_zero_rows(
         conn,
         tables,

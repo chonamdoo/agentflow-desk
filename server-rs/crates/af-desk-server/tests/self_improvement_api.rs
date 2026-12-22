@@ -3931,3 +3931,239 @@ async fn skill_evaluation_disabled_rejects_approval() {
     handle.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn capture_review_lessons_blocked_when_class_b_off() {
+    if std::env::var_os("AFDESK_B_OFF").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("AFDESK_B_OFF", "1")
+            .args(["--exact", "capture_review_lessons_blocked_when_class_b_off"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = unique_temp_dir("cap-class-b-off");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("locks");
+    let project_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    fs::create_dir_all(&project_dir).expect("project dir");
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "draft_only"
+            }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_proj, created_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Class B Off Lessons",
+            "path": project_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = created_proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st_post, post_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        Some(json!({ "text": "Must be blocked when Class B is off" })),
+    )
+    .await;
+    assert_eq!(st_post, StatusCode::CONFLICT);
+    assert_eq!(post_err["error"]["code"], "class_b_disabled");
+
+    let (st_refresh, refreshed) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({ "retro": sample_review_findings_retro_report() })),
+    )
+    .await;
+    assert_eq!(st_refresh, StatusCode::OK);
+    assert_eq!(refreshed["lessons"].as_array().expect("lessons").len(), 0);
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn proposal_mode_draft_only_enforced_without_auto_execute() {
+    let root = unique_temp_dir("proposal-mode-draft-only");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("locks");
+    let project_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    fs::create_dir_all(&project_dir).expect("project dir");
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "auto_promote"
+            }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_proj, created_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Draft Only Policy",
+            "path": project_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let project_id = created_proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st_get, state) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(state["settings"]["proposalMode"], "draft_only");
+    assert_eq!(state["settings"]["enabled"], false);
+    assert_eq!(state["g7PromotionBlocked"], true);
+    assert_eq!(state["maxAllowedStage"], "proposed");
+
+    let (st_tampered, tampered_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({ "retro": sample_retro_report() })),
+    )
+    .await;
+    assert_eq!(st_tampered, StatusCode::CONFLICT);
+    assert_eq!(tampered_err["error"]["code"], "self_improvement_disabled");
+
+    let (st_patch_tampered, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "draft_only"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_patch_tampered, StatusCode::INTERNAL_SERVER_ERROR);
+
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "draft_only"
+            }
+        }))
+        .expect("serialize"),
+    )
+    .expect("restore valid draft_only settings");
+
+    let (st_refresh, refreshed) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({ "retro": sample_retro_report() })),
+    )
+    .await;
+    assert_eq!(st_refresh, StatusCode::OK);
+    assert_eq!(refreshed["settings"]["proposalMode"], "draft_only");
+    assert_eq!(refreshed["g7PromotionBlocked"], true);
+    assert_eq!(refreshed["maxAllowedStage"], "proposed");
+
+    let lx_id = refreshed["proposals"]
+        .as_array()
+        .expect("proposals")
+        .iter()
+        .find(|p| p["kind"] == "lx_experience_draft")
+        .and_then(|p| p["id"].as_str())
+        .expect("lx proposal id")
+        .to_string();
+
+    let (st_auto, auto_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}/review"),
+        Some(json!({
+            "confirmedDeviceClass": "class_j",
+            "decision": "approve",
+            "autoExecute": true,
+            "autoDeploy": true
+        })),
+    )
+    .await;
+    assert_eq!(st_auto, StatusCode::FORBIDDEN);
+    assert_eq!(auto_err["error"]["code"], "promotion_gated_by_m7_g7");
+
+    let (st_patch, patched) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}"),
+        Some(json!({ "lesson": "Draft lesson kept non-deployed" })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK);
+    assert_eq!(patched["g7PromotionBlocked"], true);
+    assert_eq!(patched["autoDeployBlocked"], true);
+    assert_eq!(patched["maxAllowedStage"], "proposed");
+
+    let (st_export, exported) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement/proposals/{lx_id}/export"),
+        None,
+    )
+    .await;
+    assert_eq!(st_export, StatusCode::OK);
+    assert_eq!(exported["g7PromotionBlocked"], true);
+    assert!(!project_dir.join(".agent-flow").exists());
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
