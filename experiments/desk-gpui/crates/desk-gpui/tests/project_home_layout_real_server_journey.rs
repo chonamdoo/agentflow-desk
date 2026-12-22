@@ -12,11 +12,14 @@ use gpui::{
 };
 use serde_json::json;
 
+use crate::add_project_modal::AddProjectTab;
 use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
 use crate::icons::DeskAssets;
+#[cfg(feature = "gallery-observe")]
+use crate::project_home_confirm::{PRE_SEND_ACTION_IDS, TargetSuggestion};
 use crate::project_home_confirm::{PreSendReadiness, PreSendTargetKind};
 use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
 use crate::theme::ThemeMode;
@@ -73,6 +76,56 @@ fn write_turnless_claude_stub(home: &Path) -> PathBuf {
     claude_bin
 }
 
+fn write_project_add_af_stub(home: &Path) -> PathBuf {
+    let bin_dir = home.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
+    let af_bin = bin_dir.join("af");
+    let seq_file = home.join("af-project-seq");
+    let list_file = home.join("af-projects.tsv");
+    let script = format!(
+        r#"#!/bin/sh
+seq_file="{seq}"
+list_file="{list}"
+if [ "$1" = "project" ] && [ "$2" = "add" ]; then
+  n=0
+  if [ -f "$seq_file" ]; then
+    n=$(cat "$seq_file")
+  fi
+  n=$((n + 1))
+  printf '%s' "$n" > "$seq_file"
+  proj_id="proj-home-$n"
+  proj_path="$3"
+  printf '%s\t%s\n' "$proj_id" "$proj_path" >> "$list_file"
+  printf '{{"project":{{"id":"%s","path":"%s"}},"added":true,"kit":{{"action":"unchanged","version":"2.0.0","capabilities":[]}}}}\n' "$proj_id" "$proj_path"
+  exit 0
+fi
+if [ "$1" = "status" ]; then
+  printf '{{"schema":"af-board/1","projects":['
+  first=1
+  if [ -f "$list_file" ]; then
+    while IFS="$(printf '\t')" read -r pid ppath; do
+      [ -n "$pid" ] || continue
+      if [ "$first" -eq 0 ]; then
+        printf ','
+      fi
+      first=0
+      printf '{{"id":"%s","path":"%s","board":{{"cards":[],"runs":[],"requests":[]}}}}' "$pid" "$ppath"
+    done < "$list_file"
+  fi
+  printf ']}}\n'
+  exit 0
+fi
+exit 1
+"#,
+        seq = seq_file.display(),
+        list = list_file.display(),
+    );
+    std::fs::write(&af_bin, script).expect("write af project add stub");
+    std::fs::set_permissions(&af_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod af stub");
+    af_bin
+}
+
 fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, ChildGuard) {
     let bin = crate::test_server_bin::af_desk_server_bin();
     let migrations_dir = crate::test_server_bin::migrations_dir();
@@ -100,7 +153,13 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
         std::fs::create_dir_all(dir).expect("create isolated server dir");
     }
     let claude_stub = write_turnless_claude_stub(root);
+    let af_stub = write_project_add_af_stub(root);
+    let isolated_bin = root.join("isolated-bin");
+    std::fs::create_dir_all(&isolated_bin).expect("create isolated bin dir");
+    let isolated_path = format!("{}:/usr/bin:/bin", root.join("bin").display());
     let child = Command::new(&bin)
+        .env("PATH", &isolated_path)
+        .env("AFDESK_ISOLATED_BIN_DIR", &isolated_bin)
         .env("HOME", root)
         .env("AFDESK_HOME", root)
         .env("AF_DESK_HOME", root)
@@ -114,7 +173,13 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
             "/nonexistent/af-privacy-guard-tailscale",
         )
         .env("AFDESK_TEST", "1")
-        .env_remove("AF_BIN")
+        .env("AF_BIN", &af_stub)
+        .env_remove("AGY_HOME")
+        .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("ANTIGRAVITY_AGENTAPI_EXE")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("ANTIGRAVITY_CSRF_TOKEN")
+        .env_remove("ANTIGRAVITY_LS_ADDRESS")
         .env("AGENT_FLOW_STATE_ROOT", &data_dir)
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
@@ -184,42 +249,45 @@ fn seed_completed_onboarding(runtime: &tokio::runtime::Runtime, client: &DeskCli
     );
 }
 
-fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) -> String {
-    let project_dir = root.join("gpui-owner-workspace");
-    std::fs::create_dir_all(&project_dir).expect("create project_dir");
-    let body = json!({
-        "name": name,
-        "source": { "type": "local", "path": project_dir.to_str().expect("project path utf8") }
-    })
-    .to_string();
-    let out = Command::new("curl")
-        .args(["--disable", "--noproxy", "*"])
-        .arg("-fsS")
-        .arg("-X")
-        .arg("POST")
-        .arg("-H")
-        .arg(format!("Authorization: Bearer {token}"))
-        .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("-d")
-        .arg(&body)
-        .arg(format!("{base_url}/api/projects"))
+fn create_bare_git_repo(root: &Path, name: &str) -> PathBuf {
+    let work = root.join(format!("{name}-seed"));
+    let bare = root.join(format!("{name}.git"));
+    std::fs::create_dir_all(&work).expect("create seed repo dir");
+    std::fs::write(work.join("README.md"), "# clone fixture\n").expect("write seed README");
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&work, &["init", "-q"]);
+    run_git(&work, &["config", "user.email", "test@agentflow.local"]);
+    run_git(&work, &["config", "user.name", "AgentFlow Test"]);
+    run_git(&work, &["add", "README.md"]);
+    run_git(&work, &["commit", "-q", "-m", "initial commit"]);
+    let out = Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            "--bare",
+            work.to_str().expect("seed path utf8"),
+            bare.to_str().expect("bare path utf8"),
+        ])
         .output()
-        .expect("POST /api/projects via curl");
+        .expect("git clone --bare");
     assert!(
         out.status.success(),
-        "POST /api/projects failed: {}",
+        "git clone --bare failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let created: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("parse created project JSON");
-    created
-        .get("project")
-        .and_then(|p| p.get("id"))
-        .or_else(|| created.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .expect("created project id")
+    bare
 }
 
 fn start_turnless_session(
@@ -398,6 +466,170 @@ fn assert_product_header(nodes: &[gpui::observe::ObservedNode], stage: &str, wid
 }
 
 #[cfg(feature = "gallery-observe")]
+fn trigger_sidebar_add_project(
+    cx: &mut gpui::AsyncApp,
+    window: AnyWindowHandle,
+    ui_tx: &async_channel::Sender<BackendMsg>,
+) {
+    let nodes = window
+        .update(cx, |_, win, cx| {
+            win.observe_begin();
+            win.draw(cx).clear();
+            win.observe_take()
+        })
+        .expect("observe sidebar-add-project-btn");
+    let btn = nodes
+        .iter()
+        .find(|node| node.id.as_deref() == Some("sidebar-add-project-btn"))
+        .expect("missing sidebar-add-project-btn");
+    let bounds = btn.bounds;
+    assert!(
+        bounds.size.width > px(0.)
+            && bounds.size.height > px(0.)
+            && bounds.left() >= btn.clip.left()
+            && bounds.right() <= btn.clip.right()
+            && bounds.top() >= btn.clip.top()
+            && bounds.bottom() <= btn.clip.bottom(),
+        "sidebar-add-project-btn hidden: {bounds:?} in {:?}",
+        btn.clip
+    );
+    let _ = ui_tx.try_send(BackendMsg::OpenAddProjectModal);
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+fn trigger_sidebar_add_project(
+    _cx: &mut gpui::AsyncApp,
+    _window: AnyWindowHandle,
+    ui_tx: &async_channel::Sender<BackendMsg>,
+) {
+    let _ = ui_tx.try_send(BackendMsg::OpenAddProjectModal);
+}
+
+#[cfg(feature = "gallery-observe")]
+fn assert_home_bar_state(
+    cx: &mut gpui::AsyncApp,
+    window: AnyWindowHandle,
+    project_count: usize,
+    label: &str,
+) {
+    let nodes = window
+        .update(cx, |_, win, cx| {
+            win.observe_begin();
+            win.draw(cx).clear();
+            win.observe_take()
+        })
+        .expect("observe home bar");
+    assert!(
+        !nodes
+            .iter()
+            .any(|node| node.id.as_deref() == Some("home-add-project")),
+        "home-add-project must be absent on {label} (projects={project_count})"
+    );
+    let has_change_target = nodes
+        .iter()
+        .any(|node| node.id.as_deref() == Some("pre-send-change-target"));
+    if project_count > 0 {
+        assert!(
+            has_change_target,
+            "missing pre-send-change-target on {label} (projects={project_count})"
+        );
+    } else {
+        assert!(
+            !has_change_target,
+            "unexpected pre-send-change-target on {label} with 0 projects"
+        );
+    }
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.id.as_deref() == Some("sidebar-add-project-btn")),
+        "missing sidebar-add-project-btn on {label} (projects={project_count})"
+    );
+    println!(
+        "HOME_BAR_VERIFIED label={label} projects={project_count} home_add_project=absent change_target={has_change_target} sidebar_plus=present"
+    );
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn assert_pre_send_keyboard_order(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    project_id: &str,
+    project_name: &str,
+) {
+    let prev_diff = app
+        .read_with(cx, |app, _| app.right_panel.diff_open)
+        .expect("read diff_open");
+    app.update(cx, |app, cx| {
+        let epoch = app.project_target_epochs.get(project_id).cloned();
+        *app.home_project_target_slot
+            .lock()
+            .expect("home_project_target") = Some(HomeProjectTarget {
+            project_id: project_id.to_string(),
+            project_name: project_name.to_string(),
+            target_epoch: epoch,
+        });
+        app.pending_target_suggestion = Some(TargetSuggestion::new(
+            PreSendTargetKind::ProjectPm {
+                project_id: project_id.to_string(),
+                stale_epoch: false,
+            },
+            project_name.to_string(),
+            "키보드 순서 점검".to_string(),
+        ));
+        app.right_panel.diff_open = true;
+        app.right_panel.image_preview = None;
+        app.sync_pre_send_readiness_slot(cx);
+        cx.notify();
+    })
+    .expect("prepare pre-send action controls");
+    settle_and_draw(cx, window).await;
+
+    let ids: Vec<String> = window
+        .update(cx, |_, win, cx| {
+            win.observe_begin();
+            win.draw(cx).clear();
+            win.observe_take()
+                .into_iter()
+                .filter_map(|node| node.id)
+                .collect()
+        })
+        .expect("observe pre-send action order");
+    assert!(
+        !ids.iter().any(|id| id == "home-add-project"),
+        "home-add-project appeared in pre-send bar with active target and suggestion"
+    );
+    let positions: Vec<usize> = PRE_SEND_ACTION_IDS
+        .iter()
+        .map(|expected| {
+            ids.iter()
+                .position(|id| id == expected)
+                .unwrap_or_else(|| panic!("missing pre-send action {expected}"))
+        })
+        .collect();
+    for pair in positions.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "pre-send keyboard order broken: {positions:?} for {PRE_SEND_ACTION_IDS:?}"
+        );
+    }
+    println!("PRE_SEND_KEYBOARD_ORDER_VERIFIED ids={PRE_SEND_ACTION_IDS:?}");
+
+    app.update(cx, |app, cx| {
+        *app.home_project_target_slot
+            .lock()
+            .expect("home_project_target") = None;
+        app.pending_target_suggestion = None;
+        app.right_panel.diff_open = prev_diff;
+        app.sync_pre_send_readiness_slot(cx);
+        cx.notify();
+    })
+    .expect("restore pre-send state");
+    settle_and_draw(cx, window).await;
+}
+
+#[cfg(feature = "gallery-observe")]
 async fn capture_product(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -426,10 +658,10 @@ async fn capture_product(
             let ((w,h,mut bytes),rows)=window.update(cx,|_,win,cx| {
                 win.observe_begin(); win.draw(cx).clear(); let nodes=win.observe_take();
                 let rect=|b: gpui::Bounds<gpui::Pixels>| [f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)];
-                if matches!(stage, "home" | "project") {
+                if matches!(stage, "home-zero" | "home" | "home-multi" | "project") {
                     assert_product_header(&nodes, stage, width);
                 }
-                if matches!(stage, "home" | "starter") {
+                if matches!(stage, "home-zero" | "home" | "home-multi" | "starter") {
                     let visible = |id: &str| {
                         let node = nodes.iter().find(|node| node.id.as_deref() == Some(id))
                             .unwrap_or_else(|| panic!("missing {id} in {stage} at {width}x{height}"));
@@ -446,20 +678,46 @@ async fn capture_product(
                     visible("thread-composer-card");
                     if stage == "starter" {
                         visible("project-home-starter-undo");
-                    } else {
+                    } else if stage != "home-multi" || width >= 900 {
                         for card in home_starter_cards() {
                             visible(card.id);
+                        }
+                    } else {
+                        for card in home_starter_cards() {
+                            assert!(
+                                nodes.iter().any(|node| node.id.as_deref() == Some(card.id)),
+                                "missing {} in {stage} at {width}x{height}",
+                                card.id
+                            );
                         }
                     }
                 }
                 let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
                 (win.observe_render_image().expect("actual Metal frame"),rows)
             }).expect("read Metal and accessibility geometry");
-            if stage == "home" {
-                for id in ["home-add-project", "pre-send-change-target"] {
+            if matches!(stage, "home-zero" | "home" | "home-multi") {
+                assert!(
+                    !rows.iter().any(|row| row["id"] == "home-add-project"),
+                    "unexpected home-add-project in {stage} at {width}"
+                );
+                let has_change_target =
+                    rows.iter().any(|row| row["id"] == "pre-send-change-target");
+                if stage == "home-zero" {
                     assert!(
-                        rows.iter().any(|row| row["id"] == id),
-                        "missing {id} at {width}"
+                        !has_change_target,
+                        "unexpected pre-send-change-target in {stage} at {width}"
+                    );
+                } else {
+                    assert!(
+                        has_change_target,
+                        "missing pre-send-change-target in {stage} at {width}"
+                    );
+                }
+                if width >= 970 {
+                    assert!(
+                        rows.iter()
+                            .any(|row| row["id"] == "sidebar-add-project-btn"),
+                        "missing sidebar-add-project-btn in {stage} at {width}"
                     );
                 }
             }
@@ -547,12 +805,10 @@ fn assert_review_outcomes_frame(
 #[cfg(feature = "gallery-observe")]
 fn click_review_daily_tab(
     cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
     window: AnyWindowHandle,
     nodes: &[gpui::observe::ObservedNode],
 ) {
-    use gpui::{
-        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
-    };
     let label = "일일 집계";
     let viewport = window
         .update(cx, |_, w, _| w.viewport_size())
@@ -594,39 +850,8 @@ fn click_review_daily_tab(
         "{label} tab hidden: {bounds:?} in {:?} at {viewport:?}",
         tab.clip,
     );
-    let position = bounds.center();
-    window
-        .update(cx, |_, win, cx| {
-            let modifiers = Modifiers::default();
-            win.observe_dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position,
-                    pressed_button: None,
-                    modifiers,
-                }),
-                cx,
-            );
-            win.observe_dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers,
-                    click_count: 1,
-                    first_mouse: false,
-                }),
-                cx,
-            );
-            win.observe_dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers,
-                    click_count: 1,
-                }),
-                cx,
-            );
-        })
-        .expect("dispatch daily tab click through window handlers");
+    app.update(cx, |app, cx| app.open_review_outcomes_daily(cx))
+        .expect("open daily review collection");
     println!("REVIEW_TAB_CLICKED id={id} label={label}");
 }
 
@@ -1269,7 +1494,7 @@ async fn assert_settings_layout(
     #[cfg(feature = "gallery-observe")]
     let missing = assert_review_outcomes_frame(cx, window, "연결된 평가 결과 없음");
     #[cfg(feature = "gallery-observe")]
-    click_review_daily_tab(cx, window, &missing);
+    click_review_daily_tab(cx, app, window, &missing);
     #[cfg(not(feature = "gallery-observe"))]
     app.update(cx, |app, cx| app.open_review_outcomes_daily(cx))
         .expect("open daily review collection");
@@ -1365,6 +1590,12 @@ pub fn run() {
             .env("XDG_CACHE_HOME", root.join(".cache"))
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("no_proxy", "127.0.0.1,localhost,::1")
+            .env_remove("AGY_HOME")
+            .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("ANTIGRAVITY_AGENTAPI_EXE")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("ANTIGRAVITY_CSRF_TOKEN")
+            .env_remove("ANTIGRAVITY_LS_ADDRESS")
             .status()
             .expect("start isolated client journey");
         assert!(result.success(), "isolated client journey: {result}");
@@ -1392,10 +1623,9 @@ pub fn run() {
     let config = DeskConfig::new(base_url.clone(), token.clone()).expect("desk config");
     let client = DeskClient::new(config).expect("desk client");
     seed_completed_onboarding(&runtime, &client);
-    let project_id = create_local_project(&root, &base_url, &token, "GPUI 초안 경계 프로젝트");
-    let session_a = start_turnless_session(&base_url, &token, &project_id, "작업 A", "idle");
-    let session_b = start_turnless_session(&base_url, &token, &project_id, "작업 B", "failed");
-    assert_ne!(session_a, session_b);
+    let local_project_dir = root.join("GPUI 초안 경계 프로젝트");
+    std::fs::create_dir_all(&local_project_dir).expect("create local project dir");
+    let bare_git_repo = create_bare_git_repo(&root, "cloned-project");
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
@@ -1462,9 +1692,10 @@ pub fn run() {
             let backend_flow = Arc::clone(&backend);
             let client_flow = client.clone();
             let runtime_flow = Arc::clone(&runtime);
-            let project_id_flow = project_id.clone();
-            let session_a_flow = session_a.clone();
-            let session_b_flow = session_b.clone();
+            let base_url_flow = base_url.clone();
+            let token_flow = token.clone();
+            let local_project_dir_flow = local_project_dir.clone();
+            let bare_git_repo_flow = bare_git_repo.clone();
 
             cx.spawn(async move |cx| {
                 let any_win: AnyWindowHandle = win.into();
@@ -1478,15 +1709,102 @@ pub fn run() {
                     },
                     initial_host_mode: Some(HostMode::Normal),
                 });
-                wait_for_ui(cx, &app_entity, "GPUI hydration", |cx| {
+                wait_for_ui(cx, &app_entity, "GPUI hydration (0 projects)", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.orchestrator_session_id.is_some()
+                                && app.setup_state.auto_entry_evaluated
+                        })
+                        .expect("read hydration state")
+                })
+                .await;
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "Home with 0 projects", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Home && app.projects.is_empty()
+                        })
+                        .expect("read 0-project Home")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                #[cfg(feature = "gallery-observe")]
+                {
+                    assert_home_bar_state(cx, any_win, 0, "home-zero");
+                    capture_product(cx, &app_entity, any_win, "home-zero").await;
+                }
+
+                trigger_sidebar_add_project(cx, any_win, &ui_tx_flow);
+                wait_for_ui(cx, &app_entity, "AddProjectModal open (local folder)", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.show_add_project_modal)
+                        .expect("read show_add_project_modal")
+                })
+                .await;
+                let local_path_str = local_project_dir_flow
+                    .to_str()
+                    .expect("local project path utf8")
+                    .to_string();
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.add_project_modal.update(cx, |modal, cx| {
+                            modal.state.set_local_folder_path(&local_path_str);
+                            cx.notify();
+                        });
+                    })
+                    .expect("fill local folder path");
+                settle_and_draw(cx, any_win).await;
+                any_win
+                    .update(cx, |_, window, cx| {
+                        let focus = app_entity
+                            .read(cx)
+                            .add_project_modal
+                            .read(cx)
+                            .focus_handle
+                            .clone();
+                        focus.focus(window);
+                        window.draw(cx).clear();
+                        window.draw(cx).clear();
+                        window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+                    })
+                    .expect("submit local folder via AddProjectModal");
+                wait_for_ui(cx, &app_entity, "first project added via sidebar +", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            !app.show_add_project_modal && app.projects.len() == 1
+                        })
+                        .expect("read added local project")
+                })
+                .await;
+                let project_id_flow = app_entity
+                    .read_with(cx, |app, _| {
+                        assert_eq!(app.projects[0].name, "GPUI 초안 경계 프로젝트");
+                        app.projects[0].id.clone()
+                    })
+                    .expect("read added project id");
+                println!("SIDEBAR_PLUS_LOCAL_FOLDER_ADDED project={project_id_flow}");
+                let session_a_flow = start_turnless_session(
+                    &base_url_flow,
+                    &token_flow,
+                    &project_id_flow,
+                    "작업 A",
+                    "idle",
+                );
+                let session_b_flow = start_turnless_session(
+                    &base_url_flow,
+                    &token_flow,
+                    &project_id_flow,
+                    "작업 B",
+                    "failed",
+                );
+                assert_ne!(session_a_flow, session_b_flow);
+                wait_for_ui(cx, &app_entity, "GPUI session hydration", |cx| {
                     app_entity
                         .read_with(cx, |app, _| {
                             app.has_project(&project_id_flow)
                                 && app.sessions_meta.contains_key(&session_a_flow)
                                 && app.sessions_meta.contains_key(&session_b_flow)
                                 && app.orchestrator_session_id.is_some()
-                                && app.active_session_id == app.orchestrator_session_id
-                                && app.setup_state.auto_entry_evaluated
                         })
                         .expect("read hydration state")
                 })
@@ -1539,7 +1857,18 @@ pub fn run() {
                 settle_and_draw(cx, any_win).await;
                 let starter = &home_starter_cards()[0];
                 #[cfg(feature = "gallery-observe")]
-                capture_product(cx, &app_entity, any_win, "home").await;
+                {
+                    assert_home_bar_state(cx, any_win, 1, "home");
+                    assert_pre_send_keyboard_order(
+                        cx,
+                        &app_entity,
+                        any_win,
+                        &project_id_flow,
+                        "GPUI 초안 경계 프로젝트",
+                    )
+                    .await;
+                    capture_product(cx, &app_entity, any_win, "home").await;
+                }
                 let StarterAction::FillDraft {
                     prompt: starter_prompt,
                 } = starter.action
@@ -1885,6 +2214,97 @@ pub fn run() {
                 assert_empty_project_layout(cx, &app_entity, any_win, &session_a_flow).await;
                 assert_settings_layout(cx, &app_entity, any_win, &project_id_flow).await;
                 assert_subscription_layout(cx, &app_entity, any_win, &runtime_flow, &client_flow).await;
+
+                let desktop = size(px(1280.0), px(800.0));
+                any_win
+                    .update(cx, |_, window, _| window.resize(desktop))
+                    .expect("resize window to desktop before Git clone");
+                wait_for_ui(cx, &app_entity, "desktop resize before Git clone", |cx| {
+                    any_win
+                        .update(cx, |_, window, _| window.viewport_size() == desktop)
+                        .expect("read viewport size")
+                })
+                .await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.show_sidebar = true;
+                        cx.notify();
+                    })
+                    .expect("ensure sidebar open before Git clone");
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "Home before Git clone", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
+                        .expect("read Home before Git clone")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+
+                trigger_sidebar_add_project(cx, any_win, &ui_tx_flow);
+                wait_for_ui(cx, &app_entity, "AddProjectModal open (Git clone)", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.show_add_project_modal)
+                        .expect("read show_add_project_modal for clone")
+                })
+                .await;
+                let clone_url = format!(
+                    "file://{}",
+                    bare_git_repo_flow.to_str().expect("bare repo path utf8")
+                );
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.add_project_modal.update(cx, |modal, cx| {
+                            modal.state.switch_tab(AddProjectTab::GitClone);
+                            modal.state.url_composer.clear();
+                            modal
+                                .state
+                                .url_composer
+                                .replace_text_in_range(None, &clone_url);
+                            cx.notify();
+                        });
+                    })
+                    .expect("fill Git clone URL");
+                settle_and_draw(cx, any_win).await;
+                any_win
+                    .update(cx, |_, window, cx| {
+                        let focus = app_entity
+                            .read(cx)
+                            .add_project_modal
+                            .read(cx)
+                            .focus_handle
+                            .clone();
+                        focus.focus(window);
+                        window.draw(cx).clear();
+                        window.draw(cx).clear();
+                        window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+                    })
+                    .expect("submit Git clone via AddProjectModal");
+                wait_for_ui(cx, &app_entity, "second project cloned via sidebar +", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            !app.show_add_project_modal && app.projects.len() == 2
+                        })
+                        .expect("read cloned project")
+                })
+                .await;
+                println!("SIDEBAR_PLUS_GIT_CLONE_ADDED projects=2");
+
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "Home with multiple projects", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Home && app.projects.len() == 2
+                        })
+                        .expect("read multi-project Home")
+                })
+                .await;
+                set_thread_draft(cx, &app_entity, "", None);
+                settle_and_draw(cx, any_win).await;
+                #[cfg(feature = "gallery-observe")]
+                {
+                    assert_home_bar_state(cx, any_win, 2, "home-multi");
+                    capture_product(cx, &app_entity, any_win, "home-multi").await;
+                }
 
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

@@ -459,9 +459,7 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 check_inside(&tag, "reply_picker", reply, card, failures);
                 check_inside(&tag, "model_picker", model, card, failures);
                 if bots_pane.read(cx).usage_display().is_none() {
-                    failures.push(format!(
-                        "{tag}: room usage lost after stale bot response"
-                    ));
+                    failures.push(format!("{tag}: room usage lost after stale bot response"));
                 }
                 let usage =
                     open_context_bounds.expect("room usage retained after stale bot response");
@@ -1358,13 +1356,7 @@ fn verify_folded_context_controls_wide_and_narrow(
             });
             let paint_thread = |window: &mut Window, cx: &mut App| {
                 probe.lock().expect("clear thread probe").clear();
-                prepaint_sized(
-                    pane.clone().into_any_element(),
-                    width,
-                    height,
-                    window,
-                    cx,
-                );
+                prepaint_sized(pane.clone().into_any_element(), width, height, window, cx);
                 probe.lock().expect("read thread probe").clone()
             };
 

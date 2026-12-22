@@ -1001,8 +1001,11 @@ fn render_inbox_detail(
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_decide = is_open
+        && item.can_approve_deny()
+        && !is_session_question
+        && !is_busy
+        && !pane.gate_blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
     let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
@@ -1454,8 +1457,11 @@ fn render_inbox_row(
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_decide = is_open
+        && item.can_approve_deny()
+        && !is_session_question
+        && !is_busy
+        && !pane.gate_blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let session_id = item.session_id.clone();
 

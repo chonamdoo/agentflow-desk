@@ -53,9 +53,8 @@ impl ImeComposition {
         new_selected_range_utf16: Option<Range<usize>>,
     ) {
         let (start_u8, end_u8, start_u16) = self.resolve_utf8_range(range_utf16);
-        let mut updated = String::with_capacity(
-            self.marked_text.len() - (end_u8 - start_u8) + new_text.len(),
-        );
+        let mut updated =
+            String::with_capacity(self.marked_text.len() - (end_u8 - start_u8) + new_text.len());
         updated.push_str(&self.marked_text[..start_u8]);
         updated.push_str(new_text);
         updated.push_str(&self.marked_text[end_u8..]);

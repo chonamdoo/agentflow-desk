@@ -1362,15 +1362,13 @@ pub fn render_setup_body_observed(
                             div()
                                 .w_full()
                                 .text_size(px(type_scale::XS3))
-                                .text_color(rgb(if item
-                                    .resolved
-                                    .availability
-                                    .is_unverified_or_blocked()
-                                {
-                                    palette.needs
-                                } else {
-                                    palette.text_tertiary
-                                }))
+                                .text_color(rgb(
+                                    if item.resolved.availability.is_unverified_or_blocked() {
+                                        palette.needs
+                                    } else {
+                                        palette.text_tertiary
+                                    },
+                                ))
                                 .child(format!("출처: {}", item.source_summary)),
                         )
                         .when_some(item.clamp_note.clone(), |row, note| {

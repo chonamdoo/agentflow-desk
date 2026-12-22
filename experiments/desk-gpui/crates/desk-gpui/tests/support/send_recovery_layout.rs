@@ -191,7 +191,8 @@ fn measure_earlier_draft_pill_insets(window: &mut Window, cx: &mut App) {
             });
 
             probe.lock().unwrap().clear();
-            let _outer_with_pill = prepaint_entity_in_window(pane.clone(), width, height, window, cx);
+            let _outer_with_pill =
+                prepaint_entity_in_window(pane.clone(), width, height, window, cx);
             {
                 let map = probe.lock().unwrap();
                 let box_b = map["thread-composer-card"];
@@ -258,9 +259,11 @@ fn measure_earlier_draft_pill_insets(window: &mut Window, cx: &mut App) {
                 );
             }
             pane.update(cx, |view, _| {
-                view.composer.replace_text_in_range(None, "두 번째 이전 초안");
+                view.composer
+                    .replace_text_in_range(None, "두 번째 이전 초안");
                 view.begin_new_task_draft(Some("proj-1".into()));
-                view.composer.replace_text_in_range(None, "세 번째 이전 초안");
+                view.composer
+                    .replace_text_in_range(None, "세 번째 이전 초안");
                 view.begin_new_task_draft(Some("proj-1".into()));
                 view.new_task_project_name = Some("agentflow-desk".into());
             });

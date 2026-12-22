@@ -3337,9 +3337,9 @@ impl DiffPane {
             ));
         }
 
-        let analysis_enabled =
-            self.is_capability_available(desk_protocol::CapabilityId::LspManager)
-                && self.analysis_enabled();
+        let analysis_enabled = self
+            .is_capability_available(desk_protocol::CapabilityId::LspManager)
+            && self.analysis_enabled();
         if analysis_enabled {
             root = root.child(
                 div()
