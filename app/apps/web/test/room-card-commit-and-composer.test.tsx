@@ -22,6 +22,7 @@ import {
   resolveRoomWorkspaceLabel,
 } from "@/components/bots/bot-workspace";
 import {
+  BOT_MESSAGE_SEND_TIMEOUT_MS,
   checkRoomDelivery,
   commitRoomCard,
   fetchBotRoomDetail,
@@ -1038,6 +1039,56 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
     expect(input.value).toBe("동일한 요청");
     expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
+  });
+
+  it("unlocks a room send that never gets an answer and retries it with the same id", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const posts: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        if (!String(input).endsWith("/rooms/silent-room/messages")) {
+          return Promise.resolve(jsonResponse({}));
+        }
+        posts.push(JSON.parse(String(init?.body)).clientMessageId);
+        return new Promise((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      });
+      render(
+        <ClientProvider client={createMockClient()}>
+          <BotWorkspace
+            bots={SAMPLE_BOTS}
+            rooms={[
+              {
+                roomId: "silent-room",
+                name: "silent-room",
+                memberCount: 1,
+                activeChainStatus: "idle",
+                roomSendScope: "c".repeat(64),
+              },
+            ]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="silent-room"
+            onDispatchTicket={vi.fn()}
+          />
+        </ClientProvider>,
+      );
+      const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+      await waitFor(() => expect(input.disabled).toBe(false));
+      fireEvent.change(input, { target: { value: "답 없는 요청" } });
+      fireEvent.submit(screen.getByTestId("room-composer-form"));
+      await waitFor(() => expect(posts).toHaveLength(1));
+      expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(BOT_MESSAGE_SEND_TIMEOUT_MS));
+      fireEvent.click(await screen.findByText("같은 요청 다시 보내기"));
+      await waitFor(() => expect(posts).toHaveLength(2));
+      expect(posts[1]).toBe(posts[0]);
+      expect(input.value).toBe("답 없는 요청");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("blocks re-POST on §39 409 unknown/reserved and exposes read-only status recheck only", async () => {
