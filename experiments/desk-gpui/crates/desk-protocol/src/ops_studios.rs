@@ -647,6 +647,21 @@ pub struct IncidentsStoreResponse {
     pub incidents: Vec<Value>,
     #[serde(default, deserialize_with = "deserialize_incident_drafts")]
     pub drafts: BTreeMap<String, IncidentRecordEntry>,
+    #[serde(default)]
+    pub publish_supported: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub approvals: BTreeMap<String, IncidentApproval>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentApproval {
+    pub approval_id: String,
+    pub target_repo: String,
+    pub action: String,
+    #[serde(default)]
+    pub existing_issue_number: Option<u64>,
+    #[serde(default)]
+    pub used: bool,
 }
 
 impl IncidentsStoreResponse {
@@ -744,6 +759,8 @@ pub struct IncidentActionResponse {
     pub id: String,
     #[serde(default)]
     pub record: Value,
+    #[serde(default)]
+    pub tracking: Value,
 }
 
 /// Studio record returned by `/api/studios`.
@@ -2509,6 +2526,7 @@ mod tests {
                     data: json!({ "target": "org/repo#12" }),
                 },
             )]),
+            ..Default::default()
         };
 
         let merged = store.merged_records();

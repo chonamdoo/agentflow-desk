@@ -3538,10 +3538,19 @@ fn execute_incident_action_inner(
             ))
         }
         "link" => {
-            if let Some(issue_ref) = non_empty_json_str(body.get("issueRef"))
+            let issue_ref = non_empty_json_str(body.get("issueRef"))
                 .or_else(|| non_empty_json_str(body.get("linkedIssue")))
-                .or_else(|| non_empty_json_str(body.get("linked_issue")))
-            {
+                .or_else(|| non_empty_json_str(body.get("linked_issue")));
+            let pr_url = non_empty_json_str(body.get("prUrl"))
+                .or_else(|| non_empty_json_str(body.get("pullRequestUrl")));
+            if issue_ref.is_none() && pr_url.is_none() {
+                return Err(IncidentHttpError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "link requires issueRef or prUrl",
+                ));
+            }
+            if let Some(issue_ref) = issue_ref {
                 if !is_valid_issue_ref(issue_ref) {
                     return Err(IncidentHttpError::new(
                         StatusCode::BAD_REQUEST,
@@ -3552,9 +3561,7 @@ fn execute_incident_action_inner(
                 tracking.issue_reference.issue_ref = Some(issue_ref.to_string());
                 tracking.issue_reference.referenced_only = true;
             }
-            if let Some(pr_url) = non_empty_json_str(body.get("prUrl"))
-                .or_else(|| non_empty_json_str(body.get("pullRequestUrl")))
-            {
+            if let Some(pr_url) = pr_url {
                 if !is_valid_pr_url(pr_url) {
                     return Err(IncidentHttpError::new(
                         StatusCode::BAD_REQUEST,
@@ -4055,6 +4062,13 @@ fn execute_incident_action_inner(
                 .or_else(|| non_empty_json_str(body.get("source_id")));
             let legacy_source = non_empty_json_str(body.get("mergedWith"));
             let source_id_opt = explicit_source.or(legacy_source).map(ToString::to_string);
+            if source_id_opt.is_none() {
+                return Err(IncidentHttpError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "merge requires sourceId",
+                ));
+            }
             if let Some(ref src_id) = source_id_opt
                 && (!is_valid_incident_id(src_id) || src_id == &id)
             {
@@ -6719,6 +6733,41 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         assert_eq!(bad_merge_missing["error"]["code"], "draft_not_found");
+
+        for (action, missing) in [("merge", "sourceId"), ("link", "issueRef or prUrl")] {
+            let (st, before) = send_request(
+                port,
+                "GET",
+                &format!("/api/af/incidents/drafts/{long_id}"),
+                Some(TEST_TOKEN),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{before}");
+            let (st, refused) = send_request(
+                port,
+                "POST",
+                &format!("/api/af/incidents/{action}"),
+                Some(TEST_TOKEN),
+                Some(&json!({ "draftId": long_id, "target": "chonamdoo/agentflow-desk#844" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{action}: {refused}");
+            assert_eq!(refused["error"]["code"], "invalid_request");
+            assert_eq!(
+                refused["error"]["message"],
+                format!("{action} requires {missing}")
+            );
+            let (_, after) = send_request(
+                port,
+                "GET",
+                &format!("/api/af/incidents/drafts/{long_id}"),
+                Some(TEST_TOKEN),
+                None,
+            )
+            .await;
+            assert_eq!(after, before, "a refused {action} must change nothing");
+        }
 
         let (st, merged_resp) = send_request(
             port,

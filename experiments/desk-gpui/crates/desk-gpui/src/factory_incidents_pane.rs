@@ -1471,6 +1471,111 @@ fn incident_action_label_ko(action: &str) -> &'static str {
         .unwrap_or("초안 처리")
 }
 
+fn incident_action_needs_publishing(action: &str) -> bool {
+    matches!(action, "approve" | "publish")
+}
+
+fn github_reference(typed: &str) -> Option<(&'static str, String)> {
+    let Some(path) = typed.strip_prefix("https://github.com/") else {
+        let (repo, number) = typed.split_once('#')?;
+        let named = repo.split('/').filter(|part| !part.is_empty()).count() == 2;
+        return (named && number.parse::<u64>().is_ok()).then(|| ("issueRef", typed.to_string()));
+    };
+    let mut parts = path.trim_end_matches('/').split('/');
+    let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    number
+        .parse::<u64>()
+        .ok()
+        .filter(|_| parts.next().is_none())?;
+    match kind {
+        "issues" => Some(("issueRef", format!("{owner}/{repo}#{number}"))),
+        "pull" => Some((
+            "prUrl",
+            format!("https://github.com/{path}")
+                .trim_end_matches('/')
+                .to_string(),
+        )),
+        _ => None,
+    }
+}
+
+fn incident_action_fields(
+    action: &str,
+    typed: &str,
+    draft_id: Option<&str>,
+    store: Option<&IncidentsStoreResponse>,
+) -> Result<serde_json::Map<String, Value>, &'static str> {
+    let mut fields = serde_json::Map::new();
+    let mut put = |key: &str, value: Value| fields.insert(key.to_string(), value);
+    match action {
+        "report" => {}
+        "link" => {
+            let (key, reference) = github_reference(typed).ok_or(
+                "연결할 이슈를 owner/repo#번호로 적거나 GitHub 이슈·PR 주소를 붙여 넣어 주세요.",
+            )?;
+            put(key, reference.into());
+        }
+        "merge" if typed.is_empty() => {
+            return Err("합칠 다른 초안의 번호를 적어 주세요.");
+        }
+        "merge" if Some(typed) == draft_id => {
+            return Err("같은 초안끼리는 합칠 수 없어요. 다른 초안의 번호를 적어 주세요.");
+        }
+        "merge" => {
+            put("sourceId", typed.into());
+        }
+        "reassign" => {
+            if !matches!(typed, "core" | "desk" | "both") {
+                return Err("맡을 저장소를 core, desk, both 가운데 하나로 적어 주세요.");
+            }
+            put("ownerRepo", typed.into());
+        }
+        "approve" => {
+            if !typed.is_empty() {
+                put("targetRepo", typed.into());
+            }
+        }
+        "publish" => {
+            let approval = draft_id
+                .and_then(|id| store?.approvals.get(id))
+                .ok_or("먼저 승인해 주세요.")?;
+            if approval.used {
+                return Err("이미 게시에 쓴 승인이에요. 다시 승인해 주세요.");
+            }
+            put("approvalId", approval.approval_id.clone().into());
+            put("targetRepo", approval.target_repo.clone().into());
+            put("action", approval.action.clone().into());
+            if let Some(number) = approval.existing_issue_number {
+                put("issueNumber", number.into());
+            }
+        }
+        _ if typed.is_empty() => {}
+        _ => {
+            put("target", typed.into());
+        }
+    }
+    Ok(fields)
+}
+
+fn incident_action_was_saved(action: &str, sent: &Value, ack: &IncidentActionResponse) -> bool {
+    let wanted = |key: &str| sent.get(key).filter(|value| !value.is_null());
+    let saved = |pointer: &str, key: &str| {
+        wanted(key).is_none_or(|value| ack.tracking.pointer(pointer) == Some(value))
+    };
+    match action {
+        "link" => {
+            saved("/issue_reference/issue_ref", "issueRef") && saved("/pull_request/url", "prUrl")
+        }
+        "merge" => wanted("sourceId").is_none_or(|source| {
+            ack.record
+                .get("aliases")
+                .and_then(Value::as_array)
+                .is_some_and(|aliases| aliases.contains(source))
+        }),
+        _ => ack.ok,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FiField {
     AdmitWorkKey,
@@ -3241,17 +3346,26 @@ impl FactoryIncidentsPane {
             self.record_error("장애 증상이나 재현 방법을 먼저 입력해 주세요.", cx);
             return;
         }
-        let target = self.incident_target.text().trim().to_string();
-        let mut payload = serde_json::Map::new();
+        let typed = self.incident_target.text().trim().to_string();
+        let fields = incident_action_fields(
+            action,
+            &typed,
+            draft_id.as_deref(),
+            self.incidents_store.as_ref(),
+        );
+        let mut payload = match fields {
+            Ok(fields) => fields,
+            Err(reason) => {
+                self.record_error(reason, cx);
+                return;
+            }
+        };
         if let Some(id) = draft_id.filter(|s| !s.is_empty()) {
             payload.insert("id".to_string(), Value::String(id.clone()));
             payload.insert("draftId".to_string(), Value::String(id));
         }
         if !summary.is_empty() {
             payload.insert("summary".to_string(), Value::String(summary));
-        }
-        if !target.is_empty() {
-            payload.insert("target".to_string(), Value::String(target));
         }
         if let Some(pid) = self.active_project_id.as_deref() {
             payload.insert("projectId".to_string(), Value::String(pid.to_string()));
@@ -3261,10 +3375,14 @@ impl FactoryIncidentsPane {
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let res = client
-                .post_incident_action(action, &body)
-                .await
-                .map_err(|e| e.to_string());
+            let res = match client.post_incident_action(action, &body).await {
+                Ok(ack) if incident_action_was_saved(action, &body, &ack) => Ok(ack),
+                Ok(_) => Err(format!(
+                    "서버가 {} 결과를 저장하지 않았어요. 다시 해 주세요.",
+                    incident_action_label_ko(action)
+                )),
+                Err(err) => Err(err.to_string()),
+            };
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -3276,12 +3394,14 @@ impl FactoryIncidentsPane {
                             pane.error_message = None;
                             if action == "report" {
                                 set_composer(&mut pane.incident_summary, "");
+                            } else {
+                                set_composer(&mut pane.incident_target, "");
                             }
                             let store = pane
                                 .incidents_store
                                 .get_or_insert_with(IncidentsStoreResponse::default);
                             store.upsert_record_value(&ack.record);
-                            pane.selected_incident_id = Some(ack.id.clone());
+                            pane.load_incident_draft_detail(ack.id.clone(), cx);
                             pane.status_message = Some(format!(
                                 "{} 처리를 기록했습니다 ({}).",
                                 incident_action_label_ko(action),
@@ -5540,7 +5660,14 @@ impl FactoryIncidentsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(space::S1_5U));
+            let publishes = self
+                .incidents_store
+                .as_ref()
+                .is_some_and(|store| store.publish_supported);
             for (ix, (act, label)) in INCIDENT_TRIAGE_ACTIONS.into_iter().enumerate() {
+                if incident_action_needs_publishing(act) && !publishes {
+                    continue;
+                }
                 let target_id = sel_id.clone();
                 action_row = action_row.child(
                     render_secondary_button(("fi-inc-act", ix), label, palette)
@@ -5622,6 +5749,14 @@ impl FactoryIncidentsPane {
                                 .and_then(|t| t.get("status").or_else(|| t.get("url")))
                                 .and_then(Value::as_str)
                                 .unwrap_or("없음");
+                            let linked: Vec<String> = [
+                                "/tracking/issue_reference/issue_ref",
+                                "/tracking/pull_request/url",
+                            ]
+                            .into_iter()
+                            .filter_map(|pointer| detail.pointer(pointer)?.as_str())
+                            .map(|reference| format!("연결: {reference}"))
+                            .collect();
                             d.child(
                                 div()
                                     .id("fi-inc-draft-detail")
@@ -5645,14 +5780,17 @@ impl FactoryIncidentsPane {
                                     .child(
                                         render_mono_caption(palette)
                                             .child(format!("추적: {tracking_state}")),
-                                    ),
+                                    )
+                                    .children(linked.into_iter().map(|reference| {
+                                        render_mono_caption(palette).child(reference)
+                                    })),
                             )
                         },
                     )
                     .child(self.render_input_box(
                         "fi-inc-target",
                         FiField::IncidentTarget,
-                        "대상 저장소, 담당자, 연결할 이슈 번호 (선택)",
+                        "이슈 연결은 owner/repo#12, 합치기는 다른 초안 번호, 담당자 변경은 core·desk·both",
                         window,
                         palette,
                         cx,
@@ -6501,6 +6639,118 @@ impl gpui::Element for FiFieldHook {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
+    use super::{
+        IncidentActionResponse, IncidentsStoreResponse, incident_action_fields,
+        incident_action_was_saved,
+    };
+
+    fn fields(action: &str, typed: &str) -> Result<Value, &'static str> {
+        incident_action_fields(action, typed, Some("inc-1"), None).map(Value::Object)
+    }
+
+    #[test]
+    fn each_incident_action_sends_the_field_the_server_reads() {
+        for (action, typed, sent) in [
+            (
+                "link",
+                "owner/repo#12",
+                json!({"issueRef": "owner/repo#12"}),
+            ),
+            (
+                "link",
+                "https://github.com/owner/repo/issues/12",
+                json!({"issueRef": "owner/repo#12"}),
+            ),
+            (
+                "link",
+                "https://github.com/owner/repo/pull/7/",
+                json!({"prUrl": "https://github.com/owner/repo/pull/7"}),
+            ),
+            ("merge", "inc-2", json!({"sourceId": "inc-2"})),
+            ("reassign", "both", json!({"ownerRepo": "both"})),
+            ("approve", "owner/repo", json!({"targetRepo": "owner/repo"})),
+            ("split", "", json!({})),
+        ] {
+            assert_eq!(fields(action, typed), Ok(sent), "{action} {typed}");
+        }
+        for (action, typed) in [
+            ("link", ""),
+            ("link", "12"),
+            ("link", "owner/repo"),
+            ("link", "https://github.com/owner/repo/pull/7/files"),
+            ("merge", ""),
+            ("merge", "inc-1"),
+            ("reassign", "someone"),
+            ("publish", ""),
+        ] {
+            assert!(fields(action, typed).is_err(), "{action} {typed}");
+        }
+    }
+
+    #[test]
+    fn publishing_uses_the_recorded_approval_once() {
+        let store = |used: bool| -> IncidentsStoreResponse {
+            serde_json::from_value(json!({
+                "publishSupported": true,
+                "approvals": {"inc-1": {
+                    "schema": 1, "approval_id": "appr-1", "draft_id": "inc-1",
+                    "target_repo": "owner/repo", "action": "reopen",
+                    "existing_issue_number": 12, "visibility": "public", "body_sha256": "ab",
+                    "approved_by": "desktop_owner:local-human",
+                    "approved_at": "2026-12-23T00:00:00Z", "used": used
+                }}
+            }))
+            .expect("incident store")
+        };
+        let publish = |store| {
+            incident_action_fields("publish", "", Some("inc-1"), Some(&store)).map(Value::Object)
+        };
+        assert_eq!(
+            publish(store(false)),
+            Ok(json!({
+                "approvalId": "appr-1", "targetRepo": "owner/repo",
+                "action": "reopen", "issueNumber": 12
+            }))
+        );
+        assert!(publish(store(true)).is_err());
+    }
+
+    #[test]
+    fn an_answer_without_the_saved_value_is_not_a_success() {
+        let ack = |tracking: Value, record: Value| IncidentActionResponse {
+            ok: true,
+            id: "inc-1".to_string(),
+            record,
+            tracking,
+        };
+        let link = json!({"issueRef": "owner/repo#12"});
+        let kept = json!({"issue_reference": {"issue_ref": "owner/repo#12"}});
+        assert!(incident_action_was_saved(
+            "link",
+            &link,
+            &ack(kept, json!({}))
+        ));
+        assert!(!incident_action_was_saved(
+            "link",
+            &link,
+            &ack(json!({}), json!({}))
+        ));
+        let merge = json!({"sourceId": "inc-2"});
+        let joined = json!({"aliases": ["inc-2"]});
+        assert!(incident_action_was_saved(
+            "merge",
+            &merge,
+            &ack(json!({}), joined)
+        ));
+        assert!(!incident_action_was_saved(
+            "merge",
+            &merge,
+            &ack(json!({}), json!({}))
+        ));
+    }
+
     #[test]
     fn spot_check_note_single_line_scroll_keeps_caret_and_last_glyph_visible() {
         use gpui::{Pixels, px};

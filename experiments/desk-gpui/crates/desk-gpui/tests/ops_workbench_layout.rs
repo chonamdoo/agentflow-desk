@@ -243,6 +243,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             Some(IncidentsStoreResponse {
                 incidents: Vec::new(),
                 drafts,
+                ..Default::default()
             }),
         );
         p

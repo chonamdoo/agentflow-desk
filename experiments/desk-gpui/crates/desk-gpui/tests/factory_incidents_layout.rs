@@ -1186,6 +1186,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                     Some(IncidentsStoreResponse {
                         incidents: Vec::new(),
                         drafts,
+                        ..Default::default()
                     }),
                 );
                 p.set_tab(FactoryIncidentsTab::Factory, cx);
@@ -2194,8 +2195,20 @@ pub fn run() {
                 "draftId": inc_id,
                 "projectId": project_id
             });
-            if ix == 1 {
-                payload["target"] = json!("owner/repo#42");
+            match action {
+                "reassign" => payload["target"] = json!("owner/repo#42"),
+                "link" => payload["issueRef"] = json!("owner/repo#41"),
+                "merge" => {
+                    let twin = client
+                        .post_incident_action(
+                            "report",
+                            &json!({"summary": "같은 장애의 다른 초안"}),
+                        )
+                        .await
+                        .expect("report the draft to merge");
+                    payload["sourceId"] = json!(twin.id);
+                }
+                _ => {}
             }
             let ack = client
                 .post_incident_action(action, &payload)
