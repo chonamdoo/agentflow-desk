@@ -24,6 +24,9 @@ const NEEDS_YOU_STATES: [&str; 4] = [
 ];
 const IN_PROGRESS_STATES: [&str; 4] = ["PRECHECK", "RUNNING", "VERIFYING", "WAITING_DELEGATION"];
 const PLANNED_STATE: &str = "QUEUED";
+const BOTS_SQL: &str = "SELECT bot_id, display_name, state, \
+     (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || bot_id) \
+     FROM bots WHERE state != 'archived'";
 const SEALED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM bot_deliverables \
      WHERE run_id = ?1 AND receipt_state = 'SEALED')";
 
@@ -97,10 +100,9 @@ fn page_sql(bucket: Option<&str>) -> String {
     };
     format!(
         "SELECT r.run_id, r.bot_id, r.routine_id, r.state, r.updated_at \
-         FROM bots b CROSS JOIN bot_runs r ON r.run_id IN ( \
-           SELECT run_id FROM bot_runs {index} WHERE bot_id = b.bot_id {state_filter} \
+         FROM json_each(?1) b CROSS JOIN bot_runs r ON r.run_id IN ( \
+           SELECT run_id FROM bot_runs {index} WHERE bot_id = b.value {state_filter} \
            ORDER BY updated_at DESC, run_id DESC LIMIT ?2) \
-         WHERE b.state != 'archived' AND (?1 IS NULL OR b.bot_id = ?1) \
          ORDER BY r.updated_at DESC, r.run_id DESC LIMIT ?2"
     )
 }
@@ -263,6 +265,7 @@ impl DeskDb {
         query: &WorkBoardQuery,
         epoch: i64,
         seq: &AtomicI64,
+        project_visible: impl Fn(&str) -> bool,
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             let conn = conn.unchecked_transaction()?;
@@ -271,26 +274,35 @@ impl DeskDb {
             let estop = is_estop_on_conn(&conn)?;
             let estop_epoch = estop_epoch_on_conn(&conn)?;
 
-            let mut bots: BTreeMap<String, BotSummary> = conn
-                .prepare("SELECT bot_id, display_name, state FROM bots WHERE state != 'archived'")?
-                .query_map([], |r| {
-                    let bot_id: String = r.get(0)?;
-                    let name: String = r.get(1)?;
-                    let display_name = match name.trim() {
-                        "" => bot_id.clone(),
-                        trimmed => trimmed.to_string(),
-                    };
-                    Ok((
-                        bot_id,
-                        BotSummary {
-                            display_name,
-                            state: r.get(2)?,
-                            working_count: 0,
-                            needs_you_count: 0,
-                        },
-                    ))
-                })?
-                .collect::<Result<_, _>>()?;
+            let mut bots: BTreeMap<String, BotSummary> = BTreeMap::new();
+            let mut bot_query = conn.prepare(BOTS_SQL)?;
+            let mut bot_rows = bot_query.query([])?;
+            while let Some(row) = bot_rows.next()? {
+                let project_id: Option<String> = row.get(3)?;
+                if !project_visible(project_id.as_deref().unwrap_or_default().trim()) {
+                    continue;
+                }
+                let bot_id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let display_name = match name.trim() {
+                    "" => bot_id.clone(),
+                    trimmed => trimmed.to_string(),
+                };
+                bots.insert(
+                    bot_id,
+                    BotSummary {
+                        display_name,
+                        state: row.get(2)?,
+                        working_count: 0,
+                        needs_you_count: 0,
+                    },
+                );
+            }
+            let selected: BTreeSet<String> = bots
+                .keys()
+                .filter(|id| query.bot_id.as_ref().is_none_or(|wanted| wanted == *id))
+                .cloned()
+                .collect();
 
             let mut working_count = 0i64;
             let mut needs_you_count = 0i64;
@@ -302,7 +314,6 @@ impl DeskDb {
                     continue;
                 };
                 let count: i64 = row.get(2)?;
-                let selected = query.bot_id.as_ref().is_none_or(|id| *id == bot_id);
                 let (bot_total, board_total) =
                     if bucket_for_run_state(&row.get::<_, String>(0)?) == "needs_you" {
                         (&mut bot.needs_you_count, &mut needs_you_count)
@@ -310,7 +321,7 @@ impl DeskDb {
                         (&mut bot.working_count, &mut working_count)
                     };
                 *bot_total += count;
-                if selected {
+                if selected.contains(&bot_id) {
                     *board_total += count;
                 }
             }
@@ -324,7 +335,8 @@ impl DeskDb {
             let mut has_more = false;
 
             let mut runs = conn.prepare(&page_sql(query.bucket.as_deref()))?;
-            let mut run_rows = runs.query(params![query.bot_id, query.window() as i64])?;
+            let mut run_rows =
+                runs.query(params![json!(selected).to_string(), query.window() as i64])?;
             while let Some(row) = run_rows.next()? {
                 let run_id: String = row.get(0)?;
                 let bot_id: String = row.get(1)?;
@@ -510,7 +522,9 @@ mod tests {
             DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
         crate::test_support::seed_room_bots(&db, &["live", "old"]);
         let seq = AtomicI64::new(0);
-        let read = |params: &[(&str, &str)]| db.work_board_snapshot(&board_query(params), 1, &seq);
+        let read = |params: &[(&str, &str)]| {
+            db.work_board_snapshot(&board_query(params), 1, &seq, |_| true)
+        };
         insert_runs(&db, "live-", "live", 3, 5_000.0);
         insert_runs(&db, "unreadable-live-", "live", 1, 10.5);
         insert_runs(&db, "unreadable-old-", "old", 3, 9_000.5);
@@ -563,7 +577,7 @@ mod tests {
         insert_runs(&db, "run-", "live", SEARCH_WINDOW as i64, 9_000.0);
         insert_runs(&db, "unreadable-", "live", 1, 10.5);
         let read = |params: &[(&str, &str)]| {
-            db.work_board_snapshot(&board_query(params), 1, &seq)
+            db.work_board_snapshot(&board_query(params), 1, &seq, |_| true)
                 .expect("snapshot")
         };
         let last = format!("run-{}", SEARCH_WINDOW - 1);
@@ -610,10 +624,114 @@ mod tests {
         .expect("archive bots");
         let seq = AtomicI64::new(0);
         let snap = db
-            .work_board_snapshot(&board_query(&[("limit", "10")]), 1, &seq)
+            .work_board_snapshot(&board_query(&[("limit", "10")]), 1, &seq, |_| true)
             .expect("archived bot runs stay unread");
         assert_eq!(snap["rows"].as_array().map(Vec::len), Some(3));
         assert_eq!(snap["bots"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn hidden_projects_neither_appear_nor_use_up_the_page() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        crate::test_support::seed_room_bots(&db, &["mine", "theirs", "unbound"]);
+        db.set_policy_flag("bot_project_id:mine", " proj-a ")
+            .expect("bind mine");
+        db.set_policy_flag("bot_project_id:theirs", "proj-b")
+            .expect("bind theirs");
+        insert_runs(&db, "mine-", "mine", 3, 1_000.0);
+        insert_runs(&db, "unreadable-theirs-", "theirs", 5, 9_000.5);
+        insert_runs(&db, "unreadable-unbound-", "unbound", 5, 8_000.5);
+        let seq = AtomicI64::new(0);
+        let read = |params: &[(&str, &str)]| {
+            db.work_board_snapshot(&board_query(params), 1, &seq, |project| project == "proj-a")
+                .expect("runs of hidden projects stay unread")
+        };
+
+        let first = read(&[("limit", "2")]);
+        assert_eq!(first["bots"].as_array().map(Vec::len), Some(1));
+        assert_eq!(first["rows"][0]["rowId"], "bot:mine-0");
+        assert_eq!(first["rows"][1]["rowId"], "bot:mine-1");
+        let cursor = first["nextCursor"].as_str().expect("cursor");
+        let second = read(&[("limit", "2"), ("cursor", cursor)]);
+        assert_eq!(second["rows"].as_array().map(Vec::len), Some(1));
+        assert_eq!(second["rows"][0]["rowId"], "bot:mine-2");
+        assert!(second["nextCursor"].is_null());
+        for params in [[("botId", "theirs")], [("search", "unreadable")]] {
+            assert_eq!(read(&params)["rows"], json!([]), "{params:?}");
+        }
+    }
+
+    #[test]
+    fn index_migration_applies_once_to_an_existing_database_and_keeps_its_rows() {
+        const NAME: &str = "20261222060000_work_board_indexes";
+        let dir = std::env::temp_dir().join(format!("af-work-board-{}", crate::write::new_uuid()));
+        let current = crate::test_support::migrations_dir();
+        let before = dir.join("migrations-before");
+        for entry in std::fs::read_dir(&current).expect("list migrations") {
+            let name = entry.expect("migration entry").file_name();
+            if name.to_str().is_some_and(|name| name < NAME) {
+                std::fs::create_dir_all(before.join(&name)).expect("create migration folder");
+                std::fs::copy(
+                    current.join(&name).join("migration.sql"),
+                    before.join(&name).join("migration.sql"),
+                )
+                .expect("copy migration");
+            }
+        }
+        let path = dir.join("board.db");
+        let read = |db: &DeskDb| {
+            db.with_conn(|conn| {
+                let list = |sql: &str| {
+                    conn.prepare(sql)?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                };
+                Ok((
+                    list(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN \
+                         ('bot_runs_bot_updated', 'bot_runs_state_bot', 'bot_deliverables_run') \
+                         ORDER BY name",
+                    )?,
+                    list(&format!(
+                        "SELECT applied_at FROM __drizzle_migrations WHERE name = '{NAME}'"
+                    ))?,
+                    list(
+                        "SELECT json_array(bot_id, display_name, state) FROM bots UNION ALL \
+                         SELECT json_array(run_id, bot_id, state, updated_at) FROM bot_runs \
+                         ORDER BY 1",
+                    )?,
+                ))
+            })
+            .expect("read database")
+        };
+
+        let old = DeskDb::open(&path, Some(&before)).expect("open old database");
+        crate::test_support::seed_room_bots(&old, &["live", "old"]);
+        insert_runs(&old, "live-", "live", 40, 5_000.0);
+        insert_runs(&old, "old-", "old", 20, 4_000.0);
+        let (indexes, applied, rows) = read(&old);
+        assert_eq!((indexes.len(), applied.len(), rows.len()), (0, 0, 62));
+        drop(old);
+
+        let upgraded = DeskDb::open(&path, Some(&current)).expect("open with new migration");
+        let (indexes, first_applied, upgraded_rows) = read(&upgraded);
+        assert_eq!(
+            indexes,
+            [
+                "bot_deliverables_run",
+                "bot_runs_bot_updated",
+                "bot_runs_state_bot"
+            ]
+        );
+        assert_eq!(first_applied.len(), 1);
+        assert_eq!(upgraded_rows, rows);
+        drop(upgraded);
+
+        let reopened = DeskDb::open(&path, Some(&current)).expect("reopen");
+        assert_eq!(read(&reopened), (indexes, first_applied, rows));
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[test]
@@ -659,7 +777,7 @@ mod tests {
             let torn = (0..2_000)
                 .map(|_| {
                     reader
-                        .work_board_snapshot(&query, 1, &seq)
+                        .work_board_snapshot(&query, 1, &seq, |_| true)
                         .unwrap_or_default()
                 })
                 .find(|snap| {

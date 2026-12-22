@@ -561,6 +561,113 @@ async fn work_board_snapshot_matches_contract_and_keeps_default_view_and_refusal
     fx.stop();
 }
 
+const PHONE_A: &str = "cds_phone_project_a";
+const PHONE_A_READONLY: &str = "cds_phone_project_a_readonly";
+const PHONE_ALL: &str = "cds_phone_every_project";
+
+fn write_phones(data_dir: &std::path::Path, port: u16) {
+    let devices: Vec<Value> = [
+        (PHONE_A, "mobile:standard", json!(["proj-a"])),
+        (PHONE_A_READONLY, "mobile:readonly", json!(["proj-a"])),
+        (PHONE_ALL, "mobile:standard", json!([])),
+    ]
+    .into_iter()
+    .map(|(token, scope, projects)| {
+        json!({
+            "id": format!("dev-{token}"),
+            "tokenHash": af_desk_db::write::sha256_lower_hex(token.as_bytes()),
+            "label": "Test phone",
+            "scope": scope,
+            "boundHost": format!("127.0.0.1:{port}"),
+            "expiresAt": "2099-01-01T00:00:00Z",
+            "projectIds": projects
+        })
+    })
+    .collect();
+    fs::write(
+        data_dir.join("remote-access.json"),
+        json!({ "devices": devices }).to_string(),
+    )
+    .expect("write remote-access");
+}
+
+#[tokio::test]
+async fn work_board_hides_bots_and_runs_of_other_projects_from_a_phone_limited_to_one_project() {
+    let fx = Harness::start("phone-scope").await;
+    write_phones(&fx.data_dir, fx.port);
+    let mut bot_ids = Vec::new();
+    for (name, slug, project) in [
+        ("Mine Bot", "mine-bot", json!("proj-a")),
+        ("Theirs Secret Bot", "theirs-bot", json!("proj-b")),
+        ("Unbound Secret Bot", "unbound-bot", Value::Null),
+    ] {
+        let mut body = json!({ "displayName": name, "slug": slug, "role": "researcher" });
+        if !project.is_null() {
+            body["projectId"] = project;
+        }
+        let (st, created) = send(fx.port, "POST", "/api/bots", Some(&body)).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        bot_ids.push(created["bot"]["botId"].as_str().expect("botId").to_string());
+    }
+    for index in 0..3 {
+        insert_run(
+            fx.db(),
+            &format!("mine-{index}"),
+            &bot_ids[0],
+            None,
+            "RUNNING",
+            1_000 - index,
+        );
+        for (label, bot_id) in [("theirs", &bot_ids[1]), ("unbound", &bot_ids[2])] {
+            let run_id = format!("{label}-{index}");
+            insert_run(fx.db(), &run_id, bot_id, None, "RUNNING", 9_000 - index);
+        }
+    }
+    let board = async |token: &str, params: &str| {
+        let uri = format!("/api/bots/board?view=snapshot{params}");
+        let (st, snap) = send_with_auth(fx.port, "GET", &uri, Some(token), None).await;
+        assert_eq!(st, StatusCode::OK, "{token} {params}: {snap}");
+        snap
+    };
+
+    for token in [TEST_TOKEN, PHONE_ALL] {
+        let snap = board(token, "").await;
+        assert_eq!(snap["bots"].as_array().map(Vec::len), Some(3), "{token}");
+        assert_eq!(row_ids(&snap).len(), 9, "{token}");
+        assert_eq!(snap["workingCount"], 9, "{token}");
+    }
+    for token in [PHONE_A, PHONE_A_READONLY] {
+        let first = board(token, "&limit=2").await;
+        assert_eq!(first["bots"].as_array().map(Vec::len), Some(1), "{token}");
+        assert_eq!(first["bots"][0]["botId"], bot_ids[0].as_str(), "{token}");
+        assert_eq!(first["workingCount"], 3, "{token}");
+        assert_eq!(row_ids(&first), ["bot:mine-0", "bot:mine-1"], "{token}");
+        let cursor = first["nextCursor"].as_str().expect("cursor");
+        let second = board(token, &format!("&limit=2&cursor={cursor}")).await;
+        assert_eq!(row_ids(&second), ["bot:mine-2"], "{token}");
+        assert!(second["nextCursor"].is_null(), "{token}");
+
+        let missing = board(token, "&botId=missing-bot").await;
+        for hidden in [
+            board(token, &format!("&botId={}", bot_ids[1])).await,
+            board(token, &format!("&botId={}", bot_ids[2])).await,
+            board(token, "&search=theirs").await,
+            board(token, "&search=secret").await,
+        ] {
+            assert_eq!(hidden["rows"], json!([]), "{token}");
+            assert_eq!(hidden["bots"], missing["bots"], "{token}");
+            assert_eq!(hidden["nextCursor"], missing["nextCursor"], "{token}");
+        }
+        for snap in [first, second] {
+            let text = snap.to_string();
+            assert!(!text.contains("Secret"), "{token}: {text}");
+            assert!(!text.contains("theirs"), "{token}: {text}");
+            assert!(!text.contains("unbound"), "{token}: {text}");
+        }
+    }
+    fx.stop();
+}
+
 async fn snapshot_epoch(port: u16) -> i64 {
     let (st, snap) = send(port, "GET", "/api/bots/board?view=snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{snap}");

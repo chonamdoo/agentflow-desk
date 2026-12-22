@@ -4806,9 +4806,18 @@ pub async fn handle(
                     Ok(query) => query,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
+                let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                    Ok(scope) => scope,
+                    Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+                };
                 let state = Arc::clone(ctx.state);
                 let res = run_db(ctx.db, move |db| {
-                    db.work_board_snapshot(&query, state.work_board_epoch, &state.work_board_seq)
+                    db.work_board_snapshot(
+                        &query,
+                        state.work_board_epoch,
+                        &state.work_board_seq,
+                        scope.project_filter(db)?,
+                    )
                 })
                 .await;
                 return Some(match res {
