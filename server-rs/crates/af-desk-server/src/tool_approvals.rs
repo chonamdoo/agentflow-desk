@@ -1599,8 +1599,14 @@ fn list_approvals(
     broker: &ToolApprovalBroker,
     session: Option<&str>,
     status: Option<&str>,
+    allowed: Option<&[String]>,
 ) -> Result<Vec<ListedApproval>, af_desk_db::DbError> {
-    Ok(broker.listed(db.list_session_tool_approvals(session, status, &Utc::now().to_rfc3339())?))
+    Ok(broker.listed(db.list_session_tool_approvals_in_projects(
+        session,
+        status,
+        allowed,
+        &Utc::now().to_rfc3339(),
+    )?))
 }
 
 pub async fn handle_route(
@@ -1627,25 +1633,13 @@ pub async fn handle_route(
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
         let broker = Arc::clone(&ctx.state.tool_approvals);
         let res = run_db(ctx.db, move |d| {
-            let mut list = list_approvals(
+            list_approvals(
                 d,
                 &broker,
                 session_filter.as_deref(),
                 status_filter.as_deref(),
-            )?;
-            if scope.is_restricted() {
-                let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
-                list.retain(|entry| {
-                    crate::mobile_project_scope::session_in_scope(
-                        d,
-                        &aliases,
-                        &scope,
-                        &entry.record.session_id,
-                    )
-                    .unwrap_or(false)
-                });
-            }
-            Ok(list)
+                scope.allowed_in(d)?.as_deref(),
+            )
         })
         .await;
         return Some(match res {
@@ -1696,7 +1690,13 @@ pub async fn handle_route(
                 .map(ToString::to_string);
             let broker = Arc::clone(&ctx.state.tool_approvals);
             let res = run_db(ctx.db, move |d| {
-                list_approvals(d, &broker, Some(&session_id), status_filter.as_deref())
+                list_approvals(
+                    d,
+                    &broker,
+                    Some(&session_id),
+                    status_filter.as_deref(),
+                    None,
+                )
             })
             .await;
             return Some(match res {
@@ -2200,7 +2200,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied() {
+    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied()
+    {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open memory db"),

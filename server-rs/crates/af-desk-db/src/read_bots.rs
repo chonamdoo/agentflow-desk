@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::projection::ProjectionReader;
+use crate::read::{allowed_projects_param, bot_in_allowed_projects, in_allowed_projects};
 use crate::settings::{is_provider_disabled, normalize_provider_id, read_disabled_providers};
 use crate::types::BotMessagePhase;
 use crate::write::{now_millis, sha256_lower_hex};
@@ -1156,19 +1157,28 @@ impl DeskDb {
     }
 
     pub fn list_bot_approvals(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
-        let bid = bot_id.map(ToString::to_string);
+        self.list_bot_approvals_in_projects(bot_id, None)
+    }
+
+    pub fn list_bot_approvals_in_projects(
+        &self,
+        bot_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
+        let allowed = allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT a.approval_id, a.bot_id, COALESCE(b.display_name, a.bot_id), a.run_id, \
                  a.action_id, a.action_class, a.reversible, a.tainted, a.payload_sha256, \
                  a.policy_epoch, a.status, a.created_at, a.expires_at, a.approved_at, \
                  a.consumed_at, a.approved_by, a.channel \
                  FROM bot_approvals a LEFT JOIN bots b ON b.bot_id = a.bot_id \
-                 WHERE (?1 IS NULL OR a.bot_id = ?1) \
+                 WHERE (?1 IS NULL OR a.bot_id = ?1) AND {} \
                  ORDER BY a.created_at DESC LIMIT 200",
-            )?;
+                bot_in_allowed_projects("a.bot_id", 2)
+            ))?;
             let rows = stmt
-                .query_map([bid.as_deref()], |r| {
+                .query_map(params![bot_id, allowed], |r| {
                     let aid: String = r.get(0)?;
                     let action_id: String = r.get(4)?;
                     let action_class: String = r.get(5)?;
@@ -1545,6 +1555,30 @@ impl DeskDb {
             Ok(bot_id)
         })
     }
+
+    pub fn get_bot_run_bot_id(&self, run_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT bot_id FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+                    [run_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn get_bot_tool_call_bot_id(&self, call_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT bot_id FROM bot_tool_intents WHERE call_id = ?1 LIMIT 1",
+                    [call_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1732,18 +1766,27 @@ pub(crate) fn attach_workflow_delegation_progress_on_conn(
 
 impl DeskDb {
     pub fn list_workflow_runs(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
-        let bid = bot_id.map(ToString::to_string);
+        self.list_workflow_runs_in_projects(bot_id, None)
+    }
+
+    pub fn list_workflow_runs_in_projects(
+        &self,
+        bot_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
+        let allowed = allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, \
                  status, step_count, completed_steps, current_step_index, state_seq, state_json, \
                  state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at \
                  FROM workflow_runs \
-                 WHERE (?1 IS NULL OR bot_id = ?1) \
+                 WHERE (?1 IS NULL OR bot_id = ?1) AND {} \
                  ORDER BY updated_at DESC, workflow_run_id ASC LIMIT 100",
-            )?;
+                bot_in_allowed_projects("bot_id", 2)
+            ))?;
             let mut rows = stmt
-                .query_map([bid.as_deref()], row_to_workflow_run_json)?
+                .query_map(params![bot_id, allowed], row_to_workflow_run_json)?
                 .collect::<Result<Vec<_>, _>>()?;
             attach_workflow_delegation_progress_on_conn(conn, &mut rows)?;
             Ok(rows)
@@ -1855,17 +1898,26 @@ impl DeskDb {
     }
 
     pub fn list_bot_watch_cursors(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
-        let bid = bot_id.map(ToString::to_string);
+        self.list_bot_watch_cursors_in_projects(bot_id, None)
+    }
+
+    pub fn list_bot_watch_cursors_in_projects(
+        &self,
+        bot_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
+        let allowed = allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, \
                  watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at \
                  FROM bot_watch_cursors \
-                 WHERE (?1 IS NULL OR bot_id = ?1) \
+                 WHERE (?1 IS NULL OR bot_id = ?1) AND {} \
                  ORDER BY updated_at DESC, watch_id ASC LIMIT 100",
-            )?;
+                bot_in_allowed_projects("bot_id", 2)
+            ))?;
             let rows = stmt
-                .query_map([bid.as_deref()], row_to_watch_cursor_json)?
+                .query_map(params![bot_id, allowed], row_to_watch_cursor_json)?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -1929,7 +1981,11 @@ impl DeskDb {
         })
     }
 
-    pub fn list_harness_progress(&self) -> Result<Vec<Value>, DbError> {
+    pub fn list_harness_progress(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
+        let allowed = allowed_projects_param(allowed_project_ids);
         let mut runs = Vec::new();
         let mut seen = HashSet::new();
 
@@ -1946,13 +2002,14 @@ impl DeskDb {
 
         let db_runs = self.with_conn(|conn| {
             let mut out = Vec::new();
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT s.id, s.af_run, s.project_id, s.provider, s.status, s.model, s.updated_at \
-                 FROM sessions s WHERE s.af_run IS NOT NULL AND s.archived_at IS NULL \
+                 FROM sessions s WHERE s.af_run IS NOT NULL AND s.archived_at IS NULL AND {} \
                  ORDER BY s.updated_at DESC LIMIT 100",
-            )?;
+                in_allowed_projects("s.project_id", 1)
+            ))?;
             let session_rows = stmt
-                .query_map([], |r| {
+                .query_map([allowed.as_deref()], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -1979,15 +2036,17 @@ impl DeskDb {
                 }));
             }
 
-            let mut bot_stmt = conn.prepare(
+            let mut bot_stmt = conn.prepare(&format!(
                 "SELECT r.run_id, r.bot_id, r.domain, r.state, r.updated_at, COALESCE(pb.harness, 'codex') \
                  FROM bot_runs r \
                  LEFT JOIN bots b ON b.bot_id = r.bot_id \
                  LEFT JOIN provider_bindings pb ON pb.binding_id = b.binding_id \
+                 WHERE {} \
                  ORDER BY r.updated_at DESC LIMIT 100",
-            )?;
+                bot_in_allowed_projects("r.bot_id", 1)
+            ))?;
             let bot_rows = bot_stmt
-                .query_map([], |r| {
+                .query_map([allowed.as_deref()], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -2026,8 +2085,12 @@ impl DeskDb {
         Ok(runs)
     }
 
-    pub fn get_harness_progress(&self, run_id: &str) -> Result<Value, DbError> {
-        let runs = self.list_harness_progress()?;
+    pub fn get_harness_progress(
+        &self,
+        run_id: &str,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Value, DbError> {
+        let runs = self.list_harness_progress(allowed_project_ids)?;
         runs.into_iter()
             .find(|r| r.get("runId").and_then(Value::as_str) == Some(run_id))
             .ok_or_else(|| DbError::NotFound {
@@ -2094,9 +2157,20 @@ impl DeskDb {
         until_ms: i64,
         limit: usize,
     ) -> Result<Vec<Value>, DbError> {
+        self.list_all_bot_routine_runs_in_projects(since_ms, until_ms, None, limit)
+    }
+
+    pub fn list_all_bot_routine_runs_in_projects(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        allowed_project_ids: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<Value>, DbError> {
         let clamped_limit = (limit.clamp(1, 2000)) as i64;
+        let allowed = allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT r.run_id, r.bot_id, COALESCE(b.display_name, r.bot_id), b.avatar_seed, \
                  r.routine_id, r.domain, r.state, r.created_at, r.updated_at, r.finished_at \
                  FROM bot_runs r \
@@ -2104,11 +2178,13 @@ impl DeskDb {
                  WHERE r.routine_id IS NOT NULL \
                    AND b.state != 'archived' \
                    AND r.created_at BETWEEN ?1 AND ?2 \
+                   AND {} \
                  ORDER BY r.created_at DESC \
                  LIMIT ?3",
-            )?;
+                bot_in_allowed_projects("r.bot_id", 4)
+            ))?;
             let rows = stmt
-                .query_map(params![since_ms, until_ms, clamped_limit], |r| {
+                .query_map(params![since_ms, until_ms, clamped_limit, allowed], |r| {
                     Ok(json!({
                         "runId": r.get::<_, String>(0)?,
                         "botId": r.get::<_, String>(1)?,
@@ -2128,9 +2204,12 @@ impl DeskDb {
     }
 
     /// Lists currently active routine runs (`RUNNING` or `WAITING_APPROVAL`) across non-archived bots.
-    pub fn list_active_bot_routine_runs(&self) -> Result<Vec<Value>, DbError> {
+    pub fn list_active_bot_routine_runs(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT r.run_id, r.bot_id, COALESCE(b.display_name, r.bot_id), b.avatar_seed, \
                  r.routine_id, r.domain, r.state, r.created_at, r.updated_at, r.finished_at \
                  FROM bot_runs r \
@@ -2139,11 +2218,13 @@ impl DeskDb {
                    AND b.state != 'archived' \
                    AND r.finished_at IS NULL \
                    AND r.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                   AND {} \
                  ORDER BY r.created_at ASC \
                  LIMIT 200",
-            )?;
+                bot_in_allowed_projects("r.bot_id", 1)
+            ))?;
             let rows = stmt
-                .query_map([], |r| {
+                .query_map([allowed_projects_param(allowed_project_ids)], |r| {
                     Ok(json!({
                         "runId": r.get::<_, String>(0)?,
                         "botId": r.get::<_, String>(1)?,

@@ -45,14 +45,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let matrix = crate::policy_api::execution_matrix(
                     db, &data_dir, &settings, host_mode, grant,
                 )?;
-                let mut sessions = db.snapshot_sessions()?;
+                let allowed_ids = scope.allowed_in(db)?;
+                let mut sessions = db.snapshot_sessions_in_projects(allowed_ids.as_deref())?;
                 let mut archived_counts = db.archived_session_counts()?;
-                let inbox_limit = if scope.is_restricted() {
-                    usize::MAX
-                } else {
-                    500
-                };
-                let mut inbox = db.list_inbox(Some("open"), None, inbox_limit)?;
+                let mut inbox = db.list_inbox_for_session(
+                    Some("open"),
+                    None,
+                    None,
+                    allowed_ids.as_deref(),
+                    500,
+                )?;
                 let af_inbox_version = af_view.as_deref().map(|view| {
                     let (computed, version) = view.versioned_inbox();
                     inbox.extend(computed);
@@ -72,15 +74,23 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     .unwrap_or(false);
                 let (mut automations, mut scheduled) = if automations_enabled {
                     let mut records = db.list_automations()?;
+                    let aliases = if scope.is_restricted() {
+                        super::registry::Registry::aliases(db)?
+                    } else {
+                        super::registry::Registry::default()
+                    };
+                    let scheduled = crate::automations_catalog::upcoming_for_automations(
+                        db,
+                        &records,
+                        None,
+                        |project_id| scope.allows(project_id, &aliases),
+                        20,
+                    )?;
                     if scope.is_restricted() {
-                        let aliases = super::registry::Registry::aliases(db)?;
                         records.retain(|record| {
                             scope.allows(record.target["projectId"].as_str(), &aliases)
                         });
                     }
-                    let scheduled = crate::automations_catalog::upcoming_for_automations(
-                        db, &records, None, 20,
-                    )?;
                     let automations = records
                         .iter()
                         .map(crate::automation_engine::automation_to_contract)
@@ -160,13 +170,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     let mut filtered_projects = std::mem::take(&mut registry.projects);
                     filtered_projects.retain(|project| scope.allows(Some(&project.id), &registry));
                     registry.projects = filtered_projects;
-                    sessions
-                        .retain(|session| scope.allows(session.project_id.as_deref(), &registry));
                     inbox.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
                     archived_counts.retain(|pid, _| scope.allows(Some(pid), &registry));
                     pms.retain(|pid, _| scope.allows(Some(pid), &registry));
                     orchestrator = None;
-                    inbox.truncate(500);
                     let visible_sessions: std::collections::HashSet<&str> =
                         sessions.iter().map(|session| session.id.as_str()).collect();
                     runners.retain(|runner| match (&runner.project_id, &runner.session_id) {

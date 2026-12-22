@@ -5244,7 +5244,8 @@ async fn handle_orchestration(
             let (mut orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
-            let mut notices = db.list_notices(None)?;
+            let mut notices =
+                db.list_notices(None, scope.allowed_ids(None, &registry).as_deref())?;
             let mut conflicts = if conflicts::owner(&actor).is_ok() {
                 db.list_session_conflicts(None, &actor, "open")?
             } else {
@@ -5257,11 +5258,6 @@ async fn handle_orchestration(
             if scope.is_restricted() {
                 orch = None;
                 pms.retain(|pid, _| scope.allows(Some(pid), &registry));
-                notices.retain(|row| {
-                    row.get("projectId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|pid| scope.allows(Some(pid), &registry))
-                });
             }
             Ok(json!({
                 "orchestrator": orch,
@@ -5304,14 +5300,10 @@ async fn handle_orchestration(
                 registry.storage_id(&mut id);
                 id
             });
-            let mut notices = db.list_notices(db_pid.as_deref())?;
-            if scope.is_restricted() {
-                notices.retain(|row| {
-                    row.get("projectId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| scope.allows(Some(p), &registry))
-                });
-            }
+            let mut notices = db.list_notices(
+                db_pid.as_deref(),
+                scope.allowed_ids(None, &registry).as_deref(),
+            )?;
             registry.public_rows(&mut notices);
             Ok(notices)
         })

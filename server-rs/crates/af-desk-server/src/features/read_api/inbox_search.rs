@@ -22,14 +22,22 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(200);
         let computed = match (&ctx.af_attach, status.as_deref(), &session_id) {
-            (Some(view), None | Some("open"), None) => view.computed_inbox(project_id.as_deref()),
+            (Some(view), None | Some("open"), None) => {
+                view.computed_inbox(project_id.as_deref().filter(|_| !scope.is_restricted()))
+            }
             _ => Vec::new(),
         };
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
             let mut computed = computed;
             if scope.is_restricted() {
-                computed.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
+                computed.retain(|item| {
+                    scope.allows_requested(
+                        project_id.as_deref(),
+                        item.project_id.as_deref(),
+                        &registry,
+                    )
+                });
             }
             let db_project_filter = if scope.is_restricted() {
                 None
@@ -39,27 +47,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     id
                 })
             };
-            let fetch_limit = if scope.is_restricted() {
-                usize::MAX
-            } else {
-                limit
-            };
             let mut items = db.list_inbox_for_session(
                 status.as_deref(),
                 db_project_filter.as_deref(),
                 session_id.as_deref(),
-                fetch_limit,
+                scope
+                    .allowed_ids(project_id.as_deref(), &registry)
+                    .as_deref(),
+                limit,
             )?;
-            if scope.is_restricted() {
-                items.retain(|item| {
-                    scope.allows_requested(
-                        project_id.as_deref(),
-                        item.project_id.as_deref(),
-                        &registry,
-                    )
-                });
-                items.truncate(limit);
-            }
             for item in &mut items {
                 if let Some(id) = &mut item.project_id {
                     registry.public_id(id);
@@ -87,27 +83,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let mut counts = if scope.is_restricted() {
                 let registry = Registry::aliases(db)?;
                 computed.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
-                let all = db.list_inbox_for_session(None, None, None, usize::MAX)?;
-                let mut open = 0i64;
-                let mut needs_you = 0i64;
-                let mut total = 0i64;
-                for item in all {
-                    if !scope.allows(item.project_id.as_deref(), &registry) {
-                        continue;
-                    }
-                    total = total.saturating_add(1);
-                    if item.status == "open" {
-                        open = open.saturating_add(1);
-                        if item.notify == "needs_you" {
-                            needs_you = needs_you.saturating_add(1);
-                        }
-                    }
-                }
-                af_desk_db::InboxCounts {
-                    open,
-                    needs_you,
-                    total,
-                }
+                db.inbox_counts_in_projects(scope.allowed_ids(None, &registry).as_deref())?
             } else {
                 db.inbox_counts()?
             };
@@ -173,8 +149,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let mut item = db.get_inbox_item(&item_id)?;
             if scope.is_restricted() && !scope.allows(item.project_id.as_deref(), &aliases) {
                 return Err(af_desk_db::DbError::NotFound {
-                    code: "inbox_item_not_found",
-                    message: format!("Inbox item {item_id} not found"),
+                    code: "inbox_not_found",
+                    message: format!("No inbox item {item_id}"),
                 });
             }
             if let Some(id) = &mut item.project_id {

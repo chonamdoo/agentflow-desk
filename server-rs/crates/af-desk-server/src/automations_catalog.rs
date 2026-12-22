@@ -390,18 +390,26 @@ pub fn list_upcoming_runs(
     db: &DeskDb,
     data_dir: &Path,
     project_id_filter: Option<&str>,
+    visible: impl Fn(Option<&str>) -> bool,
     limit: usize,
 ) -> Result<Value, DbError> {
     if !read_automations_enabled(&read_settings_json(data_dir)) {
         return Ok(json!([]));
     }
-    upcoming_for_automations(db, &db.list_automations()?, project_id_filter, limit)
+    upcoming_for_automations(
+        db,
+        &db.list_automations()?,
+        project_id_filter,
+        visible,
+        limit,
+    )
 }
 
 pub(crate) fn upcoming_for_automations(
     db: &DeskDb,
     automations: &[AutomationRecord],
     project_id_filter: Option<&str>,
+    visible: impl Fn(Option<&str>) -> bool,
     limit: usize,
 ) -> Result<Value, DbError> {
     if !automations
@@ -465,6 +473,9 @@ pub(crate) fn upcoming_for_automations(
         let wk = scheduled_work_key(auto);
 
         for scope_pid in scopes {
+            if !visible(scope_pid.as_deref()) {
+                continue;
+            }
             let eff = crate::automation_engine::resolve_project_schedule_state(
                 auto,
                 scope_pid.as_deref(),

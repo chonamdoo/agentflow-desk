@@ -5465,15 +5465,21 @@ impl DeskDb {
         })
     }
 
-    pub fn list_notices(&self, project_id: Option<&str>) -> Result<Vec<Value>, DbError> {
-        let pid = project_id.map(ToString::to_string);
+    pub fn list_notices(
+        &self,
+        project_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, type, target, project_id, session_id, notice, created_at, delivered_at, not_before \
-                 FROM notices WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at DESC LIMIT 200",
-            )?;
+                 FROM notices WHERE (?1 IS NULL OR project_id = ?1) AND {} \
+                 ORDER BY created_at DESC LIMIT 200",
+                crate::read::in_allowed_projects("project_id", 2)
+            ))?;
             let rows = stmt
-                .query_map([pid.as_deref()], |r| {
+                .query_map(params![project_id, allowed], |r| {
                     let notice_raw: String = r.get(5)?;
                     let notice_json: Value =
                         serde_json::from_str(&notice_raw).unwrap_or(Value::String(notice_raw));
@@ -8577,7 +8583,7 @@ mod tests {
                 })
             ));
         }
-        let resumable = db.list_resumable_sessions().unwrap();
+        let resumable = db.list_resumable_sessions(None).unwrap();
         assert!(
             resumable
                 .iter()

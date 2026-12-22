@@ -134,8 +134,8 @@ pub(crate) async fn authorize(
     .await;
     match binding {
         Ok(Binding::Visible) => Ok(scope),
-        Ok(Binding::Unbound) if !is_read && !quote_gated => Ok(scope),
-        Ok(Binding::Unbound | Binding::Foreign) => Err(deny(status, code, &message)),
+        Ok(Binding::Missing) if !is_read && !quote_gated => Ok(scope),
+        Ok(_) => Err(deny(status, code, &message)),
         Err(_) => Err(deny(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -226,7 +226,8 @@ impl BoundResource {
         Ok(match (first, second) {
             (Binding::Foreign, _) | (_, Binding::Foreign) => Binding::Foreign,
             (Binding::Visible, _) | (_, Binding::Visible) => Binding::Visible,
-            _ => Binding::Unbound,
+            (Binding::Projectless, _) | (_, Binding::Projectless) => Binding::Projectless,
+            _ => Binding::Missing,
         })
     }
 

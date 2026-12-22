@@ -111,6 +111,37 @@ impl RecallProjectScope {
             })
     }
 
+    pub(crate) fn allowed_ids(
+        &self,
+        requested: Option<&str>,
+        aliases: &Registry,
+    ) -> Option<Vec<String>> {
+        let Self::Projects(allowed) = self else {
+            return None;
+        };
+        let visible: Vec<&str> = match requested {
+            Some(id) if self.allows(Some(id), aliases) => vec![id],
+            Some(_) => Vec::new(),
+            None => allowed.iter().map(String::as_str).collect(),
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for id in visible {
+            let mut stored = id.to_string();
+            aliases.storage_id(&mut stored);
+            let mut public = stored.clone();
+            aliases.public_id(&mut public);
+            ids.extend([id.to_string(), stored, public]);
+        }
+        Some(ids.into_iter().collect())
+    }
+
+    pub(crate) fn allowed_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
+        if !self.is_restricted() {
+            return Ok(None);
+        }
+        Ok(self.allowed_ids(None, &Registry::aliases(db)?))
+    }
+
     pub(crate) fn project_filter(
         self,
         db: &DeskDb,

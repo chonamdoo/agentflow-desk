@@ -429,29 +429,16 @@ impl<'a> ScopedUsageProjects<'a> {
         scope: &RecallProjectScope,
         requested: Option<&'a str>,
     ) -> Result<Self, DbError> {
-        let RecallProjectScope::Projects(allowed) = scope else {
+        if !scope.is_restricted() {
             return Ok(Self {
                 requested,
                 allowed: None,
             });
-        };
-        let aliases = super::registry::Registry::aliases(db)?;
-        let visible: Vec<&str> = match requested {
-            Some(id) if scope.allows(Some(id), &aliases) => vec![id],
-            Some(_) => Vec::new(),
-            None => allowed.iter().map(String::as_str).collect(),
-        };
-        let mut ids = std::collections::BTreeSet::new();
-        for id in visible {
-            let mut stored = id.to_string();
-            aliases.storage_id(&mut stored);
-            let mut public = stored.clone();
-            aliases.public_id(&mut public);
-            ids.extend([id.to_string(), stored, public]);
         }
+        let aliases = super::registry::Registry::aliases(db)?;
         Ok(Self {
             requested: None,
-            allowed: Some(ids.into_iter().collect()),
+            allowed: scope.allowed_ids(requested, &aliases),
         })
     }
 }

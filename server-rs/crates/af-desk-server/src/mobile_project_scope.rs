@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::EphemeralEvent;
+use crate::features::af_cli::attach_inbox::{AF_INBOX_FRAME_DB_LIMIT, is_af_inbox_id};
 use crate::features::read_api::registry::Registry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +48,7 @@ pub struct RealtimeEventPolicyEntry {
 pub enum RealtimeFrameScopePolicy {
     GlobalSafe,
     PayloadProjectId(&'static str),
-    FilterItemsByProjectId(&'static str),
+    ScopedInboxItems,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1072,6 +1073,11 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy("agent.item.started", RealtimeEventScopePolicy::SessionBound),
+    event_policy("agent.item.updated", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "agent.thread.started",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
     event_policy(
         "agent.turn.cancelled",
         RealtimeEventScopePolicy::SessionBound,
@@ -1365,6 +1371,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy("room.halted_loop", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("room.message", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "room.policy_stopped",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
     event_policy("room.progress", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("room.updated", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("schedule.updated", RealtimeEventScopePolicy::BotOrRoomBound),
@@ -1542,7 +1552,7 @@ pub const REALTIME_FRAME_POLICIES: &[RealtimeFramePolicyEntry] = &[
     },
     RealtimeFramePolicyEntry {
         frame_type: "inbox",
-        policy: RealtimeFrameScopePolicy::FilterItemsByProjectId("/items"),
+        policy: RealtimeFrameScopePolicy::ScopedInboxItems,
     },
 ];
 
@@ -1576,7 +1586,8 @@ pub fn realtime_frame_policy(frame_type: &str) -> Option<RealtimeFrameScopePolic
 pub(crate) enum Binding {
     Visible,
     Foreign,
-    Unbound,
+    Projectless,
+    Missing,
 }
 
 impl Binding {
@@ -1586,7 +1597,7 @@ impl Binding {
         scope: &RecallProjectScope,
     ) -> Self {
         match project_id.map(str::trim).filter(|id| !id.is_empty()) {
-            None => Self::Unbound,
+            None => Self::Projectless,
             Some(id) if scope.allows(Some(id), aliases) => Self::Visible,
             Some(_) => Self::Foreign,
         }
@@ -1597,9 +1608,9 @@ impl Binding {
             .reduce(|left, right| match (left, right) {
                 (Self::Foreign, _) | (_, Self::Foreign) => Self::Foreign,
                 (Self::Visible, Self::Visible) => Self::Visible,
-                _ => Self::Unbound,
+                _ => Self::Projectless,
             })
-            .unwrap_or(Self::Unbound)
+            .unwrap_or(Self::Projectless)
     }
 }
 
@@ -1624,7 +1635,7 @@ pub(crate) fn project_binding(
     aliases.storage_id(&mut stored);
     Ok(match found(db.get_project(&stored))? {
         Some(_) => Binding::Foreign,
-        None => Binding::Unbound,
+        None => Binding::Missing,
     })
 }
 
@@ -1636,7 +1647,7 @@ pub(crate) fn session_binding(
 ) -> Result<Binding, DbError> {
     Ok(match found(db.get_session(session_id))? {
         Some(session) => Binding::of_project(session.project_id.as_deref(), aliases, scope),
-        None => Binding::Unbound,
+        None => Binding::Missing,
     })
 }
 
@@ -1650,7 +1661,7 @@ pub(crate) fn bot_binding(
         Some(bot) => {
             Binding::of_project(bot.get("projectId").and_then(Value::as_str), aliases, scope)
         }
-        None => Binding::Unbound,
+        None => Binding::Missing,
     })
 }
 
@@ -1661,7 +1672,7 @@ pub(crate) fn room_binding(
     room_id: &str,
 ) -> Result<Binding, DbError> {
     let Some(detail) = found(db.room_detail(room_id, false))? else {
-        return Ok(Binding::Unbound);
+        return Ok(Binding::Missing);
     };
     let members = detail.get("members").and_then(Value::as_array);
     let bindings = members
@@ -1679,6 +1690,58 @@ pub(crate) fn room_binding(
         .map(|bot_id| bot_binding(db, aliases, scope, bot_id))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Binding::combine(bindings))
+}
+
+fn automation_binding(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    automation_id: &str,
+) -> Result<Binding, DbError> {
+    Ok(match found(db.get_automation(automation_id))? {
+        Some(automation) => {
+            Binding::of_project(automation.target["projectId"].as_str(), aliases, scope)
+        }
+        None => Binding::Missing,
+    })
+}
+
+fn automation_run_binding(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    run_id: &str,
+) -> Result<Binding, DbError> {
+    let Some(owners) = db.automation_run_project_ids(run_id)? else {
+        return Ok(Binding::Missing);
+    };
+    Ok(Binding::combine(owners.iter().map(|project_id| {
+        Binding::of_project(Some(project_id), aliases, scope)
+    })))
+}
+
+pub(crate) fn automation_run_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    run_id: &str,
+) -> Result<bool, DbError> {
+    Ok(!scope.is_restricted()
+        || automation_run_binding(db, aliases, scope, run_id)? == Binding::Visible)
+}
+
+pub(crate) fn owner_bot_in_scope(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+    owner: impl FnOnce(&DeskDb) -> Result<Option<String>, DbError>,
+) -> Result<bool, DbError> {
+    if !scope.is_restricted() {
+        return Ok(true);
+    }
+    let Some(bot_id) = owner(db)? else {
+        return Ok(false);
+    };
+    bot_in_scope(db, &Registry::aliases(db)?, scope, &bot_id)
 }
 
 pub(crate) fn session_in_scope(
@@ -1798,6 +1861,23 @@ fn payload_first_project_id<'a>(payload: &'a Value, pointers: &[&str]) -> Option
         .find_map(|ptr| non_empty_pointer(payload, ptr))
 }
 
+fn named_ids<'a>(
+    explicit: Option<&'a str>,
+    payload: &'a Value,
+    pointers: &[&str],
+) -> BTreeSet<&'a str> {
+    explicit
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .into_iter()
+        .chain(
+            pointers
+                .iter()
+                .filter_map(|pointer| non_empty_pointer(payload, pointer)),
+        )
+        .collect()
+}
+
 fn check_session_bound(
     db: &DeskDb,
     aliases: &Registry,
@@ -1860,55 +1940,30 @@ fn check_automation_bound(
     scope: &RecallProjectScope,
     session_id: Option<&str>,
     payload: &Value,
-) -> bool {
-    if let Some(pid) = payload_first_project_id(
-        payload,
-        &[
-            "/projectId",
-            "/automation/target/projectId",
-            "/target/projectId",
-        ],
-    ) {
-        return scope.allows(Some(pid), aliases);
-    }
-    if let Some(auto_id) = non_empty_pointer(payload, "/automationId")
-        .or_else(|| non_empty_pointer(payload, "/automation/id"))
-        && let Ok(auto) = db.get_automation(auto_id)
-    {
-        return scope.allows(
-            auto.target
-                .get("projectId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            aliases,
-        );
-    }
-    if let Some(run_id) = non_empty_pointer(payload, "/runId")
-        && let Ok(run) = db.get_automation_run(run_id)
-    {
-        if let Ok(auto) = db.get_automation(&run.automation_id) {
-            return scope.allows(
-                auto.target
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                aliases,
-            );
-        }
-        if let Some(sid) = run.session_id.as_deref() {
-            return session_in_scope(db, aliases, scope, sid).unwrap_or(false);
+) -> Result<bool, DbError> {
+    let mut owners: Vec<Binding> = [
+        "/projectId",
+        "/automation/target/projectId",
+        "/target/projectId",
+    ]
+    .into_iter()
+    .filter_map(|pointer| non_empty_pointer(payload, pointer))
+    .map(|project_id| Binding::of_project(Some(project_id), aliases, scope))
+    .collect();
+    for pointer in ["/runId", "/skippedRunId"] {
+        if let Some(run_id) = non_empty_pointer(payload, pointer) {
+            owners.push(automation_run_binding(db, aliases, scope, run_id)?);
         }
     }
-    if let Some(sid) = session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| non_empty_pointer(payload, "/sessionId"))
-    {
-        return session_in_scope(db, aliases, scope, sid).unwrap_or(false);
+    for pointer in ["/automationId", "/automation/id"] {
+        if let Some(automation_id) = non_empty_pointer(payload, pointer) {
+            owners.push(automation_binding(db, aliases, scope, automation_id)?);
+        }
     }
-    false
+    for session_id in named_ids(session_id, payload, &["/sessionId"]) {
+        owners.push(session_binding(db, aliases, scope, session_id)?);
+    }
+    Ok(!owners.contains(&Binding::Foreign) && owners.contains(&Binding::Visible))
 }
 
 fn check_qa_bound(
@@ -1940,37 +1995,35 @@ fn check_bot_or_room_bound(
     bot_id: Option<&str>,
     session_id: Option<&str>,
     payload: &Value,
-) -> bool {
-    if let Some(pid) = payload_first_project_id(payload, &["/projectId", "/bot/projectId"]) {
-        return scope.allows(Some(pid), aliases);
+) -> Result<bool, DbError> {
+    let named_project = payload_first_project_id(payload, &["/projectId", "/bot/projectId"]);
+    let mut bots = Vec::new();
+    for bot_id in named_ids(bot_id, payload, &["/botId", "/bot/botId", "/bot/id"]) {
+        bots.push(bot_binding(db, aliases, scope, bot_id)?);
     }
-    if let Some(bid) = bot_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| non_empty_pointer(payload, "/botId"))
-        .or_else(|| non_empty_pointer(payload, "/bot/botId"))
-        .or_else(|| non_empty_pointer(payload, "/bot/id"))
+    if let Some(run_id) = non_empty_pointer(payload, "/workflowRunId")
+        && let Some(bot_id) = db.get_workflow_run_bot_id(run_id)?
     {
-        return bot_in_scope(db, aliases, scope, bid).unwrap_or(false);
+        bots.push(bot_binding(db, aliases, scope, &bot_id)?);
     }
-    if let Some(wf_run_id) = non_empty_pointer(payload, "/workflowRunId")
-        && let Ok(Some(bid)) = db.get_workflow_run_bot_id(wf_run_id)
+    let mut rooms = Vec::new();
+    for room_id in named_ids(None, payload, &["/roomId", "/room/roomId"]) {
+        rooms.push(room_binding(db, aliases, scope, room_id)?);
+    }
+    if rooms.contains(&Binding::Projectless)
+        || (named_project.is_none() && bots.contains(&Binding::Projectless))
     {
-        return bot_in_scope(db, aliases, scope, &bid).unwrap_or(false);
+        return Ok(false);
     }
-    if let Some(rid) =
-        non_empty_pointer(payload, "/roomId").or_else(|| non_empty_pointer(payload, "/room/roomId"))
-    {
-        return room_in_scope(db, aliases, scope, rid).unwrap_or(false);
+    let mut owners = bots;
+    owners.append(&mut rooms);
+    if let Some(project_id) = named_project {
+        owners.push(Binding::of_project(Some(project_id), aliases, scope));
     }
-    if let Some(sid) = session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| non_empty_pointer(payload, "/sessionId"))
-    {
-        return session_in_scope(db, aliases, scope, sid).unwrap_or(false);
+    for session_id in named_ids(session_id, payload, &["/sessionId"]) {
+        owners.push(session_binding(db, aliases, scope, session_id)?);
     }
-    false
+    Ok(!owners.contains(&Binding::Foreign) && owners.contains(&Binding::Visible))
 }
 
 pub(crate) fn filter_persisted_ws_event(
@@ -2026,7 +2079,8 @@ pub(crate) fn filter_persisted_ws_event(
             scope,
             event.session_id.as_deref(),
             &event.payload,
-        ),
+        )
+        .unwrap_or(false),
         RealtimeEventScopePolicy::QaBound => check_qa_bound(db, aliases, scope, &event.payload),
         RealtimeEventScopePolicy::BotOrRoomBound => check_bot_or_room_bound(
             db,
@@ -2035,7 +2089,8 @@ pub(crate) fn filter_persisted_ws_event(
             None,
             event.session_id.as_deref(),
             &event.payload,
-        ),
+        )
+        .unwrap_or(false),
     }
 }
 
@@ -2079,7 +2134,8 @@ pub(crate) fn filter_ephemeral_ws_event(
             scope,
             event.session_id.as_deref(),
             &event.payload,
-        ),
+        )
+        .unwrap_or(false),
         RealtimeEventScopePolicy::QaBound => check_qa_bound(db, aliases, scope, &event.payload),
         RealtimeEventScopePolicy::BotOrRoomBound => check_bot_or_room_bound(
             db,
@@ -2088,11 +2144,13 @@ pub(crate) fn filter_ephemeral_ws_event(
             event.bot_id.as_deref(),
             event.session_id.as_deref(),
             &event.payload,
-        ),
+        )
+        .unwrap_or(false),
     }
 }
 
 pub(crate) fn filter_raw_ws_frame(
+    db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
     raw_text: &str,
@@ -2111,14 +2169,28 @@ pub(crate) fn filter_raw_ws_frame(
                 .allows(Some(pid), aliases)
                 .then(|| raw_text.to_string())
         }
-        RealtimeFrameScopePolicy::FilterItemsByProjectId(pointer) => {
-            let items = parsed.pointer_mut(pointer)?.as_array_mut()?;
-            items.retain(|item| {
-                item.get("projectId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|pid| scope.allows(Some(pid), aliases))
+        RealtimeFrameScopePolicy::ScopedInboxItems => {
+            let mut items = db
+                .list_inbox_for_session(
+                    Some("open"),
+                    None,
+                    None,
+                    scope.allowed_ids(None, aliases).as_deref(),
+                    AF_INBOX_FRAME_DB_LIMIT,
+                )
+                .ok()?;
+            for project_id in items.iter_mut().filter_map(|item| item.project_id.as_mut()) {
+                aliases.public_id(project_id);
+            }
+            let mut visible = serde_json::to_value(items).ok()?;
+            let computed = parsed.get_mut("items")?.as_array_mut()?;
+            computed.retain(|item| {
+                non_empty_pointer(item, "/id").is_some_and(is_af_inbox_id)
+                    && scope.allows(non_empty_pointer(item, "/projectId"), aliases)
             });
-            (!items.is_empty()).then(|| parsed.to_string())
+            visible.as_array_mut()?.append(computed);
+            parsed["items"] = visible;
+            Some(parsed.to_string())
         }
     }
 }

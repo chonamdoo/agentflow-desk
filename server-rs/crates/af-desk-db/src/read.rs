@@ -578,20 +578,36 @@ impl DeskDb {
     }
 
     pub fn snapshot_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {
+        self.snapshot_sessions_in_projects(None)
+    }
+
+    pub fn snapshot_sessions_in_projects(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<SessionRecord>, DbError> {
         self.with_conn(|conn| {
             let since = (Utc::now() - Duration::days(SNAPSHOT_ARCHIVED_DAYS)).to_rfc3339();
+            let in_projects = in_allowed_projects("project_id", 3);
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE archived_at IS NULL
+                 WHERE {in_projects} AND (archived_at IS NULL
                     OR id IN (
                       SELECT id FROM sessions
                       WHERE archived_at IS NOT NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
+                        AND {in_projects}
                       ORDER BY archived_at DESC LIMIT ?2
-                    )
+                    ))
                  ORDER BY created_at ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![since, SNAPSHOT_ARCHIVED_MAX], row_to_session)?;
+            let rows = stmt.query_map(
+                params![
+                    since,
+                    SNAPSHOT_ARCHIVED_MAX,
+                    allowed_projects_param(allowed_project_ids)
+                ],
+                row_to_session,
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 let session = row?;
@@ -692,14 +708,19 @@ impl DeskDb {
         })
     }
 
-    pub fn list_resumable_sessions(&self) -> Result<Vec<ResumableSessionItem>, DbError> {
+    pub fn list_resumable_sessions(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<ResumableSessionItem>, DbError> {
         self.with_conn(|conn| {
+            let in_projects = in_allowed_projects("project_id", 1);
             let sql = format!(
                 "SELECT id, project_id, title, role, status, provider, account_id, updated_at
                  FROM sessions
                  WHERE archived_at IS NULL
                    AND status != 'archived'
                    AND {CANONICAL_WIRE_ROLE_SQL}
+                   AND {in_projects}
                    AND (
                        status IN ('interrupted', 'stalled')
                        OR (
@@ -715,7 +736,7 @@ impl DeskDb {
                  LIMIT 200"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], |r| {
+            let rows = stmt.query_map([allowed_projects_param(allowed_project_ids)], |r| {
                 let status: String = r.get(4)?;
                 let reason = if status == "interrupted" {
                     "interrupted".to_string()
@@ -1071,7 +1092,7 @@ impl DeskDb {
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<InboxItemRecord>, DbError> {
-        self.list_inbox_for_session(status, project_id, None, limit)
+        self.list_inbox_for_session(status, project_id, None, None, limit)
     }
 
     pub fn list_inbox_for_session(
@@ -1079,6 +1100,7 @@ impl DeskDb {
         status: Option<&str>,
         project_id: Option<&str>,
         session_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<InboxItemRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit);
@@ -1097,6 +1119,12 @@ impl DeskDb {
                 args.push(SqlValue::Text(sid.to_string()));
                 clauses.push(format!("session_id = ?{}", args.len()));
             }
+            push_allowed_projects_clause(
+                &mut clauses,
+                &mut args,
+                "project_id",
+                allowed_project_ids,
+            );
             let where_sql = if clauses.is_empty() {
                 String::new()
             } else {
@@ -1121,14 +1149,24 @@ impl DeskDb {
     }
 
     pub fn inbox_counts(&self) -> Result<InboxCounts, DbError> {
+        self.inbox_counts_in_projects(None)
+    }
+
+    pub fn inbox_counts_in_projects(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<InboxCounts, DbError> {
         self.with_conn(|conn| {
             let (open, needs_you, total): (i64, i64, i64) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
-                    COUNT(*)
-                 FROM inbox_items",
-                [],
+                &format!(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
+                        COUNT(*)
+                     FROM inbox_items WHERE {}",
+                    in_allowed_projects("project_id", 1)
+                ),
+                [allowed_projects_param(allowed_project_ids)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             Ok(InboxCounts {
@@ -1186,6 +1224,7 @@ impl DeskDb {
         project_id: Option<&str>,
         automation_id: Option<&str>,
         status: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<AutomationRunRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit) as i64;
@@ -1203,6 +1242,10 @@ impl DeskDb {
             if let Some(st) = status {
                 args.push(SqlValue::Text(st.to_string()));
                 clauses.push(format!("status = ?{}", args.len()));
+            }
+            if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+                args.push(SqlValue::Text(allowed));
+                clauses.push(automation_run_in_allowed_projects(args.len()));
             }
             args.push(SqlValue::Integer(clamped));
             let limit_param = args.len();
@@ -1241,6 +1284,22 @@ impl DeskDb {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    pub fn automation_run_project_ids(&self, run_id: &str) -> Result<Option<Vec<String>>, DbError> {
+        self.with_conn(|conn| {
+            let owners = conn
+                .query_row(
+                    &format!(
+                        "SELECT (SELECT json_group_array(id) FROM ({AUTOMATION_RUN_PROJECTS_SQL}))
+                         FROM automation_runs WHERE automation_runs.id = ?1"
+                    ),
+                    [run_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(owners.map(|ids| serde_json::from_str(&ids).unwrap_or_default()))
         })
     }
 
@@ -5484,6 +5543,55 @@ pub(crate) fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
             .map(|ndt| Utc.from_utc_datetime(&ndt));
     }
     None
+}
+
+const AUTOMATION_RUN_PROJECTS_SQL: &str = "\
+    SELECT TRIM(owner.id) AS id FROM (
+      SELECT automation_runs.project_id AS id
+      UNION ALL
+      SELECT CASE WHEN json_valid(target) THEN json_extract(target, '$.projectId') END
+      FROM automations WHERE automations.id = automation_runs.automation_id
+      UNION ALL
+      SELECT sessions.project_id FROM sessions WHERE sessions.id = automation_runs.session_id
+    ) owner WHERE TRIM(owner.id) != ''";
+
+pub(crate) fn allowed_projects_param(allowed_project_ids: Option<&[String]>) -> Option<String> {
+    allowed_project_ids.map(|ids| json!(ids).to_string())
+}
+
+pub(crate) fn in_allowed_projects(project_expr: &str, param: usize) -> String {
+    format!("(?{param} IS NULL OR {project_expr} IN (SELECT value FROM json_each(?{param})))")
+}
+
+pub(crate) fn projectless_or_in_allowed_projects(project_expr: &str, param: usize) -> String {
+    format!(
+        "({} OR COALESCE(TRIM({project_expr}), '') = '')",
+        in_allowed_projects(project_expr, param)
+    )
+}
+
+pub(crate) fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {
+    in_allowed_projects(
+        &format!("(SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || {bot_expr})"),
+        param,
+    )
+}
+
+pub(crate) fn session_in_allowed_projects(session_expr: &str, param: usize) -> String {
+    in_allowed_projects(
+        &format!("(SELECT project_id FROM sessions WHERE id = {session_expr})"),
+        param,
+    )
+}
+
+fn automation_run_in_allowed_projects(param: usize) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL}))
+         AND NOT EXISTS (
+           SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL})
+           WHERE id NOT IN (SELECT value FROM json_each(?{param}))
+         )"
+    )
 }
 
 fn push_allowed_projects_clause(

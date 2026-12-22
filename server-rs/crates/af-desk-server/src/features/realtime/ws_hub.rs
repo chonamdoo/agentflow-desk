@@ -554,6 +554,7 @@ async fn run_main_ws(
                                 let aliases =
                                     crate::features::read_api::registry::Registry::aliases(d)?;
                                 Ok(crate::mobile_project_scope::filter_raw_ws_frame(
+                                    d,
                                     &aliases,
                                     &check_scope,
                                     &raw,

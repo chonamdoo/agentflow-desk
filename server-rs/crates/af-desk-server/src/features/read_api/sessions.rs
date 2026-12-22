@@ -67,11 +67,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 
     if path == "/sessions/resumable" {
         let res = run_db(ctx.db, move |db| {
-            let mut sessions = db.list_resumable_sessions()?;
             let registry = Registry::aliases(db)?;
-            if scope.is_restricted() {
-                sessions.retain(|session| scope.allows(session.project_id.as_deref(), &registry));
-            }
+            let mut sessions =
+                db.list_resumable_sessions(scope.allowed_ids(None, &registry).as_deref())?;
             for session in &mut sessions {
                 if let Some(id) = &mut session.project_id {
                     registry.public_id(id);

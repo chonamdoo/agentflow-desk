@@ -2171,16 +2171,17 @@ async fn handle_harness_qa_evidence(
         let project_filter = q.get("projectId").filter(|s| !s.is_empty()).cloned();
         let provider_filter = q.get("provider").filter(|s| !s.is_empty()).cloned();
         let res = run_db(ctx.db, move |db| {
-            let mut runs = db.list_harness_progress()?;
+            let mut runs = db.list_harness_progress(scope.allowed_in(db)?.as_deref())?;
+            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut runs)?;
             let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
             runs.retain(|run| {
-                scope.allows_requested(
-                    project_filter.as_deref(),
-                    run.get("projectId").and_then(Value::as_str),
-                    &aliases,
-                ) && provider_filter
+                let project_id = run.get("projectId").and_then(Value::as_str);
+                project_filter
                     .as_deref()
-                    .is_none_or(|p| run.get("provider").and_then(Value::as_str) == Some(p))
+                    .is_none_or(|wanted| scope.allows_requested(Some(wanted), project_id, &aliases))
+                    && provider_filter
+                        .as_deref()
+                        .is_none_or(|p| run.get("provider").and_then(Value::as_str) == Some(p))
             });
             Ok(runs)
         })
@@ -2214,7 +2215,7 @@ async fn handle_harness_qa_evidence(
         let rid = run_id.to_string();
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
-            let mut found = vec![db.get_harness_progress(&rid)?];
+            let mut found = vec![db.get_harness_progress(&rid, scope.allowed_in(db)?.as_deref())?];
             crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut found)?;
             found.pop().ok_or_else(|| DbError::NotFound {
                 code: "harness_progress_not_found",
@@ -2247,11 +2248,15 @@ async fn handle_harness_qa_evidence(
             let rid = query.run_id.clone().map(SegmentId::into_string);
             let lyr = query.layer.as_ref().map(wire_name);
             let res = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
                 db.list_qa_evidence(
-                    pid.as_deref(),
+                    pid.as_deref().filter(|_| !scope.is_restricted()),
                     rid.as_deref(),
                     lyr.as_deref(),
-                    scope.project_filter(db)?,
+                    |project_id| {
+                        !scope.is_restricted()
+                            || scope.allows_requested(pid.as_deref(), Some(project_id), &aliases)
+                    },
                 )
             })
             .await;
