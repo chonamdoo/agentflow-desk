@@ -36,11 +36,11 @@ import {
 } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
+import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
 import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
 import {
-  AutonomySettings,
   GeneralSettings,
   ProviderSettings,
   UtilitySettings,

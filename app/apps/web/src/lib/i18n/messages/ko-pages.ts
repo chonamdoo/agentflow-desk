@@ -327,6 +327,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.levelHint.supervised": "파일을 수정하거나 명령을 실행하기 전에 승인을 요청해요.",
   "composer.levelHint.auto": "작업 공간 안에서 진행하고 위험한 작업만 승인을 요청해요.",
   "composer.levelHint.full": "승인을 요청하지 않아요.",
+  "composer.capNote": "상한이 {level}이에요. 설정의 권한에서 바꿀 수 있어요.",
   "composer.noReadOnly": "이 제공자는 읽기 전용을 보장할 수 없어요.",
   "composer.plan": "계획",
   "composer.planMode": "계획 모드",

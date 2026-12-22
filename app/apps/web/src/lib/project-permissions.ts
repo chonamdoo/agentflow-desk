@@ -17,12 +17,12 @@ const ENDED: readonly SessionStatus[] = ["completed", "failed", "stopped"];
  */
 export function sessionsKeepingLevel(
   sessions: readonly Session[],
-  projectId: string,
+  projectId: string | null,
   level: AutonomyLevel,
 ): Session[] {
   return sessions.filter(
     (s) =>
-      s.projectId === projectId &&
+      (projectId === null || s.projectId === projectId) &&
       s.role === "agent" &&
       !s.archivedAt &&
       !ENDED.includes(s.status) &&

@@ -327,6 +327,7 @@ export const enPages = {
   "composer.levelHint.supervised": "Asks before edits and commands.",
   "composer.levelHint.auto": "Works freely in its worktree and asks only for risky actions.",
   "composer.levelHint.full": "Never asks.",
+  "composer.capNote": "The limit is {level}. Change it in Settings, Autonomy.",
   "composer.noReadOnly": "This provider can't enforce read-only.",
   "composer.plan": "Plan",
   "composer.planMode": "Plan mode",

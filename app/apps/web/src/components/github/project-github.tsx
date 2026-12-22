@@ -41,7 +41,7 @@ import {
 import { toast } from "sonner";
 import { PrBadge } from "@/components/common/bits";
 import { ConflictCard, type ConflictOutcome } from "@/components/project/conflict-card";
-import { AUTONOMY, AUTONOMY_LEVELS, supportsReadOnly } from "@/components/thread/autonomy";
+import { AUTONOMY, supportsReadOnly } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -54,6 +54,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { GithubState } from "@/lib/api/feature-apis";
+import { levelsWithin, useOwnerCap, withinCap } from "@/lib/autonomy-cap";
 import { ago } from "@/lib/format";
 import {
   buildStartRequest,
@@ -491,7 +492,9 @@ function IssueStartDialog({
     [providers, project, agent, defaultAutonomy],
   );
   const [providerId, setProviderId] = useState<string>(defaultResolved.provider?.id ?? "");
-  const [autonomy, setAutonomy] = useState<AutonomyLevel>(defaultResolved.autonomy);
+  const cap = useOwnerCap();
+  const [autonomyChoice, setAutonomy] = useState<AutonomyLevel>(defaultResolved.autonomy);
+  const autonomy = withinCap(autonomyChoice, cap);
   const [serverConflict, setServerConflict] = useState<{
     record: ConflictRecord;
     request: StartSessionRequestInit;
@@ -621,7 +624,7 @@ function IssueStartDialog({
   };
 
   const allowReadOnly = selectedProvider ? supportsReadOnly(selectedProvider) : true;
-  const availableLevels = AUTONOMY_LEVELS.filter((lvl) => lvl !== "read_only" || allowReadOnly);
+  const availableLevels = levelsWithin(cap).filter((lvl) => lvl !== "read_only" || allowReadOnly);
 
   return (
     <Dialog open onOpenChange={onOpenChange}>

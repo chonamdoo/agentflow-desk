@@ -1,6 +1,7 @@
 import type { AutonomyLevel } from "@codeden/contracts";
 import { AlertTriangle } from "lucide-react";
-import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { AUTONOMY } from "@/components/thread/autonomy";
+import { levelsWithin, useOwnerCap, withinCap } from "@/lib/autonomy-cap";
 import { cn } from "@/lib/utils";
 
 /**
@@ -19,6 +20,8 @@ export function PermissionsField({
   disabled?: boolean;
   readOnlySupported?: boolean;
 }) {
+  const cap = useOwnerCap();
+  const shown = withinCap(value, cap);
   return (
     <div className="space-y-2">
       <fieldset
@@ -26,10 +29,10 @@ export function PermissionsField({
         className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4"
         data-testid="permissions-field"
       >
-        {AUTONOMY_LEVELS.map((level) => {
+        {levelsWithin(cap).map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
-          const selected = level === value;
+          const selected = level === shown;
           return (
             <button
               key={level}
@@ -49,7 +52,7 @@ export function PermissionsField({
           );
         })}
       </fieldset>
-      {value === "full" && (
+      {shown === "full" && (
         <p className="flex items-start gap-1.5 text-2xs text-status-waiting">
           <AlertTriangle className="mt-px size-3.5 shrink-0" />
           Full never asks before acting, even unattended. Use it only for work you trust.

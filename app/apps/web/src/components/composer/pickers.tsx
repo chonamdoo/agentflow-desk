@@ -2,7 +2,7 @@ import type { AutonomyLevel } from "@codeden/contracts";
 import { Check, ChevronDown, ClipboardList } from "lucide-react";
 import { useId } from "react";
 import { useTapTooltip } from "@/components/common/tap-tooltip";
-import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { AUTONOMY } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { levelsWithin, useOwnerCap, withinCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { TRIGGER_CLASS } from "./model-picker/trigger";
@@ -132,7 +133,9 @@ export function AutonomyPicker({
   disabled?: boolean;
 }) {
   const { t } = useI18n();
-  const a = AUTONOMY[value];
+  const cap = useOwnerCap();
+  const shown = withinCap(value, cap);
+  const a = AUTONOMY[shown];
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -145,7 +148,7 @@ export function AutonomyPicker({
           disabled={disabled}
         >
           <a.icon className={cn("size-3.5", a.tone)} />
-          {t(`composer.level.${value}`)}
+          {t(`composer.level.${shown}`)}
           <ChevronDown className="size-4" aria-hidden />
         </Button>
       </DropdownMenuTrigger>
@@ -153,7 +156,7 @@ export function AutonomyPicker({
         <DropdownMenuLabel className="text-2xs">
           {heading ?? t("composer.sessionPermissions")}
         </DropdownMenuLabel>
-        {AUTONOMY_LEVELS.map((level) => {
+        {levelsWithin(cap).map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
           return (
@@ -170,10 +173,15 @@ export function AutonomyPicker({
                   {unavailable ? t("composer.noReadOnly") : t(`composer.levelHint.${level}`)}
                 </span>
               </span>
-              {level === value && <Check className="mt-0.5 size-3.5" />}
+              {level === shown && <Check className="mt-0.5 size-3.5" />}
             </DropdownMenuItem>
           );
         })}
+        {cap !== "full" && (
+          <p className="px-2 py-1.5 text-2xs text-muted-foreground" data-testid="permissions-cap">
+            {t("composer.capNote", { level: t(`composer.level.${cap}`) })}
+          </p>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
