@@ -365,6 +365,8 @@ pub struct FailWebhookBotWakeInput {
     pub delivery_key: String,
     pub lease_owner: String,
     pub error_code: String,
+    pub is_recovery: bool,
+    pub stale_before_ms: Option<i64>,
     pub now_ms: i64,
 }
 
@@ -1567,7 +1569,8 @@ impl RoutineWakeCursorStore for DeskDb {
                     let reset_eval = now_ms.max(existing.evaluated_through_ms);
                     tx.execute(
                         "UPDATE routine_wake_cursors \
-                         SET evaluated_through_ms=?3, pending_slot_ms=NULL, \
+                         SET evaluated_through_ms=?3, last_claimed_slot_ms=NULL, \
+                             pending_slot_ms=NULL, claimed_run_id=NULL, \
                              status='disabled', updated_at=?3 \
                          WHERE bot_id=?1 AND routine_id=?2",
                         params![bot_id, routine_id, reset_eval],
@@ -1576,7 +1579,8 @@ impl RoutineWakeCursorStore for DeskDb {
                     let reset_eval = now_ms.max(existing.evaluated_through_ms);
                     tx.execute(
                         "UPDATE routine_wake_cursors \
-                         SET evaluated_through_ms=?3, pending_slot_ms=NULL, \
+                         SET evaluated_through_ms=?3, last_claimed_slot_ms=NULL, \
+                             pending_slot_ms=NULL, claimed_run_id=NULL, \
                              status='idle', updated_at=?3 \
                          WHERE bot_id=?1 AND routine_id=?2",
                         params![bot_id, routine_id, reset_eval],
@@ -1872,6 +1876,23 @@ impl WebhookBotWakeStore for DeskDb {
                     });
                 }
 
+                let reported_delivery_id = input
+                    .delivery
+                    .explicit_delivery_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(input.delivery.envelope_digest);
+                let delivery_key = format!("{provider}:{connector_id}:{reported_delivery_id}");
+                let existing_job: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM webhook_bot_wake_jobs WHERE delivery_key=?1 LIMIT 1",
+                        [&delivery_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if existing_job.is_some() {
+                    return Ok(WebhookBotWakeEnqueueOutcome::Duplicate { delivery_key });
+                }
+
                 let (inserted, delivery_id) =
                     record_signed_webhook_delivery_on_tx(tx, input.delivery, input.now_ms)?;
                 let delivery_key = format!("{provider}:{connector_id}:{delivery_id}");
@@ -1879,7 +1900,7 @@ impl WebhookBotWakeStore for DeskDb {
                     return Ok(WebhookBotWakeEnqueueOutcome::Duplicate { delivery_key });
                 }
                 let job_inserted = tx.execute(
-                    "INSERT INTO webhook_bot_wake_jobs \
+                    "INSERT OR IGNORE INTO webhook_bot_wake_jobs \
                      (delivery_key,connector_id,bot_id,payload_json,taint_level,\
                       authority_ceiling,status,lease_owner,error_code,created_at,\
                       claimed_at,completed_at) \
@@ -1895,10 +1916,7 @@ impl WebhookBotWakeStore for DeskDb {
                     ],
                 )?;
                 if job_inserted != 1 {
-                    return Err(DbError::Conflict {
-                        code: "webhook_bot_wake_duplicate",
-                        message: format!("Webhook wake job {delivery_key} already exists"),
-                    });
+                    return Ok(WebhookBotWakeEnqueueOutcome::Duplicate { delivery_key });
                 }
                 append_event_on_conn(
                     tx,
@@ -2001,22 +2019,60 @@ impl WebhookBotWakeStore for DeskDb {
         if input.now_ms < 0 {
             return Err(invalid_arg("invalid_webhook_wake", "now_ms must be >= 0"));
         }
+        let stale_cutoff = if input.is_recovery {
+            let cutoff = input.stale_before_ms.ok_or_else(|| {
+                invalid_arg(
+                    "invalid_webhook_wake",
+                    "stale_before_ms is required when is_recovery is true",
+                )
+            })?;
+            if cutoff < 0 {
+                return Err(invalid_arg(
+                    "invalid_webhook_wake",
+                    "stale_before_ms must be >= 0",
+                ));
+            }
+            Some(cutoff)
+        } else {
+            None
+        };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
-                    "UPDATE webhook_bot_wake_jobs \
-                     SET status='failed', error_code=?3, completed_at=MAX(claimed_at, ?4) \
-                     WHERE delivery_key=?1 AND status='claimed' AND lease_owner=?2",
-                    params![delivery_key, lease_owner, error_code, input.now_ms],
-                )?;
+                let changed = if let Some(cutoff) = stale_cutoff {
+                    tx.execute(
+                        "UPDATE webhook_bot_wake_jobs \
+                         SET status='failed', error_code=?3, completed_at=MAX(claimed_at, ?4) \
+                         WHERE delivery_key=?1 AND status='claimed' \
+                           AND (lease_owner=?2 OR claimed_at<=?5)",
+                        params![delivery_key, lease_owner, error_code, input.now_ms, cutoff],
+                    )?
+                } else {
+                    tx.execute(
+                        "UPDATE webhook_bot_wake_jobs \
+                         SET status='failed', error_code=?3, completed_at=MAX(claimed_at, ?4) \
+                         WHERE delivery_key=?1 AND status='claimed' AND lease_owner=?2",
+                        params![delivery_key, lease_owner, error_code, input.now_ms],
+                    )?
+                };
                 if changed != 1 {
                     return Err(DbError::Conflict {
                         code: "webhook_bot_wake_claim_conflict",
                         message: format!(
-                            "Webhook wake job {delivery_key} is not claimed by {lease_owner}"
+                            "Webhook wake job {delivery_key} is not recoverable by {lease_owner}"
                         ),
                     });
                 }
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "webhook.bot_wake.failed",
+                    &json!({
+                        "deliveryKey": delivery_key,
+                        "leaseOwner": lease_owner,
+                        "errorCode": error_code,
+                        "recovered": input.is_recovery,
+                    }),
+                )?;
                 load_webhook_wake_job_on_conn(tx, delivery_key)
             })
         })
@@ -2868,5 +2924,168 @@ mod workflow_routine_webhook_tests {
             assert!(none_left.is_empty());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webhook_stale_claimed_recovery_and_post_ttl_replay_return_duplicate() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        seed_bot(&db, "bot-wh-rec");
+        seed_connector_and_binding(&db, "bot-wh-rec", "conn-slack-rec");
+        let now = now_millis();
+        let env_digest = sha256_lower_hex(b"env-rec");
+        let body_digest = sha256_lower_hex(b"body-rec");
+
+        let enq = db
+            .record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
+                delivery: RecordSignedWebhookDeliveryInput {
+                    provider: "slack",
+                    connector_id: "conn-slack-rec",
+                    envelope_digest: &env_digest,
+                    body_digest: &body_digest,
+                    explicit_delivery_id: Some("del-rec-1"),
+                    body_event_id: Some("evt-rec-1"),
+                    ttl_ms: 60_000,
+                },
+                bot_id: "bot-wh-rec",
+                payload_json: "{\"event\":\"retry\"}",
+                taint_level: 1,
+                authority_ceiling: 1,
+                now_ms: now,
+            })
+            .expect("enqueue");
+        let WebhookBotWakeEnqueueOutcome::Enqueued(job) = enq else {
+            panic!("expected Enqueued");
+        };
+        let key = job.delivery_key;
+
+        let claimed = db
+            .claim_pending_webhook_bot_wakes(&ClaimPendingWebhookBotWakesInput {
+                lease_owner: "wh-worker-1".into(),
+                limit: 10,
+                now_ms: now + 20,
+            })
+            .expect("claim");
+        assert_eq!(claimed.len(), 1);
+
+        let wrong_owner = db
+            .fail_webhook_bot_wake(&FailWebhookBotWakeInput {
+                delivery_key: key.clone(),
+                lease_owner: "wh-worker-2".into(),
+                error_code: "lease_expired_uncertain_wake".into(),
+                is_recovery: false,
+                stale_before_ms: None,
+                now_ms: now + 200,
+            })
+            .expect_err("non-recovery fail by different owner must fail");
+        assert!(matches!(
+            wrong_owner,
+            DbError::Conflict {
+                code: "webhook_bot_wake_claim_conflict",
+                ..
+            }
+        ));
+
+        let too_fresh = db
+            .fail_webhook_bot_wake(&FailWebhookBotWakeInput {
+                delivery_key: key.clone(),
+                lease_owner: "wh-worker-2".into(),
+                error_code: "lease_expired_uncertain_wake".into(),
+                is_recovery: true,
+                stale_before_ms: Some(now + 10),
+                now_ms: now + 200,
+            })
+            .expect_err("fresh claim must not be recovered");
+        assert!(matches!(
+            too_fresh,
+            DbError::Conflict {
+                code: "webhook_bot_wake_claim_conflict",
+                ..
+            }
+        ));
+
+        let stale_list = db
+            .list_recoverable_webhook_bot_wakes(now + 100, 10)
+            .expect("list stale");
+        assert_eq!(stale_list.len(), 1);
+        assert_eq!(stale_list[0].delivery_key, key);
+
+        let recovered = db
+            .fail_webhook_bot_wake(&FailWebhookBotWakeInput {
+                delivery_key: key.clone(),
+                lease_owner: "wh-worker-2".into(),
+                error_code: "lease_expired_uncertain_wake".into(),
+                is_recovery: true,
+                stale_before_ms: Some(now + 100),
+                now_ms: now + 200,
+            })
+            .expect("stale claim recovery succeeds");
+        assert_eq!(recovered.status, "failed");
+        assert_eq!(
+            recovered.error_code.as_deref(),
+            Some("lease_expired_uncertain_wake")
+        );
+        assert!(
+            db.list_recoverable_webhook_bot_wakes(now + 500, 10)
+                .expect("none recoverable after fail")
+                .is_empty()
+        );
+
+        let replay_after_ttl = db
+            .record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
+                delivery: RecordSignedWebhookDeliveryInput {
+                    provider: "slack",
+                    connector_id: "conn-slack-rec",
+                    envelope_digest: &env_digest,
+                    body_digest: &body_digest,
+                    explicit_delivery_id: Some("del-rec-1"),
+                    body_event_id: Some("evt-rec-1"),
+                    ttl_ms: 60_000,
+                },
+                bot_id: "bot-wh-rec",
+                payload_json: "{\"event\":\"retry\"}",
+                taint_level: 1,
+                authority_ceiling: 1,
+                now_ms: now + 120_000,
+            })
+            .expect("replay after desk_flags TTL expiry must return Duplicate");
+        assert!(matches!(
+            replay_after_ttl,
+            WebhookBotWakeEnqueueOutcome::Duplicate { .. }
+        ));
+        let verified_events: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE type='webhook.verified'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count webhook.verified events");
+        assert_eq!(verified_events, 1);
+
+        let toggle_init = db
+            .load_or_init_routine_wake_cursor("bot-wh-rec", "rt-toggle", 1, true, now)
+            .expect("init routine cursor");
+        assert_eq!(toggle_init.status, "idle");
+        let claimed = db
+            .claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                bot_id: "bot-wh-rec".into(),
+                routine_id: "rt-toggle".into(),
+                schedule_version: 1,
+                enabled: true,
+                now_ms: now + 1_000,
+                candidate_slot_ms: Some(now + 500),
+                quiet_hours: false,
+                dark_wake: false,
+                proposed_run_id: Some("rrun-toggle-1".into()),
+            })
+            .expect("claim routine slot");
+        assert!(matches!(claimed, RoutineWakeClaimOutcome::Claimed { .. }));
+        let disabled = db
+            .load_or_init_routine_wake_cursor("bot-wh-rec", "rt-toggle", 1, false, now + 2_000)
+            .expect("disable routine cursor");
+        assert_eq!(disabled.status, "disabled");
+        assert_eq!(disabled.last_claimed_slot_ms, None);
+        assert_eq!(disabled.claimed_run_id, None);
     }
 }
