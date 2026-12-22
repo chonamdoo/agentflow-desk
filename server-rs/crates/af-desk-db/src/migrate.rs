@@ -2,6 +2,7 @@ mod template;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -281,15 +282,19 @@ fn reject_unknown_migrations(
 ) -> Result<(), DbError> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     let checked = check_unknown_migrations(conn, migrations_dir);
-    if checked.is_ok() || !has_wal_frames(conn) {
+    if checked.is_ok() || wal_is_confirmed_empty(conn.path()) {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     }
     checked
 }
 
-fn has_wal_frames(conn: &Connection) -> bool {
-    conn.path()
-        .is_some_and(|path| fs::metadata(format!("{path}-wal")).is_ok_and(|meta| meta.len() > 0))
+fn wal_is_confirmed_empty(db_path: Option<&str>) -> bool {
+    db_path.filter(|path| !path.is_empty()).is_some_and(|path| {
+        match fs::metadata(format!("{path}-wal")) {
+            Ok(meta) => meta.len() == 0,
+            Err(err) => err.kind() == ErrorKind::NotFound,
+        }
+    })
 }
 
 fn check_unknown_migrations(
@@ -1058,5 +1063,102 @@ mod tests {
                 "{name} is retired but still has a folder"
             );
         }
+    }
+
+    fn refused_with_checkpoint_disabled(conn: &Connection) -> bool {
+        let err = reject_unknown_migrations(conn, Some(&crate::test_support::migrations_dir()))
+            .expect_err("unknown migration must be refused");
+        assert!(matches!(err, DbError::UnknownMigrations { .. }), "{err}");
+        conn.db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+            .expect("read checkpoint setting")
+    }
+
+    #[test]
+    fn unknown_migration_refusal_checkpoints_on_close_only_without_wal_frames() {
+        let root = template::PrivateDir::new().expect("temp dir");
+        let crashed = root.0.join("crashed.sqlite");
+        crate::test_support::seed_crashed_newer_db(&root.0, &crashed);
+        let empty_wal = root.0.join("empty-wal.sqlite");
+        let no_wal = root.0.join("no-wal.sqlite");
+        fs::copy(&crashed, &empty_wal).expect("copy database");
+        fs::copy(&crashed, &no_wal).expect("copy database");
+        Connection::open(&no_wal)
+            .expect("open copy")
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .expect("leave wal mode");
+
+        for (db_path, wal_len, protected) in [
+            (&crashed, None, true),
+            (&empty_wal, Some(Some(0)), false),
+            (&no_wal, Some(None), false),
+        ] {
+            let before = crate::test_support::db_file_bytes(db_path);
+            let conn = Connection::open(db_path).expect("open database");
+            assert_eq!(
+                refused_with_checkpoint_disabled(&conn),
+                protected,
+                "{}",
+                db_path.display()
+            );
+            let open_wal = crate::test_support::db_file_bytes(db_path).1;
+            match wal_len {
+                Some(expected) => assert_eq!(open_wal.map(|wal| wal.len()), expected),
+                None => assert!(open_wal.is_some_and(|wal| !wal.is_empty())),
+            }
+            drop(conn);
+            assert!(
+                before == crate::test_support::db_file_bytes(db_path),
+                "{} changed",
+                db_path.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_migration_refusal_keeps_files_when_wal_metadata_is_unreadable() {
+        let root = template::PrivateDir::new().expect("temp dir");
+        let db_path = root.0.join("crashed.sqlite");
+        crate::test_support::seed_crashed_newer_db(&root.0, &db_path);
+        let conn = Connection::open(&db_path).expect("open database");
+        assert!(has_table(&conn, "future_only").expect("read through the wal"));
+        let wal = root.0.join("crashed.sqlite-wal");
+        let held_wal = root.0.join("held-wal");
+        fs::rename(&wal, &held_wal).expect("move the open wal");
+        std::os::unix::fs::symlink(&wal, &wal).expect("create symlink loop");
+        let err = fs::metadata(&wal).expect_err("symlink loop has no metadata");
+        assert_ne!(err.kind(), ErrorKind::NotFound);
+        let read = |path: &Path| fs::read(path).expect("read file");
+        let before = (read(&db_path), read(&held_wal));
+
+        let protected = refused_with_checkpoint_disabled(&conn);
+        drop(conn);
+
+        assert!(
+            before == (read(&db_path), read(&held_wal)),
+            "database files changed"
+        );
+        assert!(protected);
+    }
+
+    #[test]
+    fn unknown_migration_refusal_disables_checkpoint_when_database_path_is_unknown() {
+        let conn = Connection::open_in_memory().expect("open in memory");
+        conn.execute_batch(
+            "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, name TEXT);
+             INSERT INTO __drizzle_migrations (hash, name) VALUES ('new', 'really_unknown');",
+        )
+        .expect("seed unknown migration");
+        assert!(conn.path().is_none_or(str::is_empty));
+        assert!(refused_with_checkpoint_disabled(&conn));
+    }
+
+    #[test]
+    fn unknown_migration_wal_is_confirmed_empty_only_for_a_known_database_path() {
+        let root = template::PrivateDir::new().expect("temp dir");
+        let db_path = root.0.join("no-wal.sqlite");
+        assert!(wal_is_confirmed_empty(db_path.to_str()));
+        assert!(!wal_is_confirmed_empty(None));
+        assert!(!wal_is_confirmed_empty(Some("")));
     }
 }
