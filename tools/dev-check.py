@@ -63,6 +63,14 @@ RUST_SLOT_CPUS = 4
 RUST_SLOT_BYTES = 10 * 2**30
 SYSTEM_BYTES = 8 * 2**30
 
+RUST_TARGETS = ("server-rs/target", "experiments/desk-gpui/target")
+SWEEP_EVERY = 600
+TARGET_IDLE = 12 * 3600
+TARGET_GRACE = 3600
+TARGET_BUDGET = 100 * 2**30
+STALE_TEST_AGE = 6 * 3600
+STALE_TEST_BYTES = 20 * 2**20
+
 
 def rust_slots(cpus, memory):
     return max(2, min(cpus // RUST_SLOT_CPUS, (memory - SYSTEM_BYTES) // RUST_SLOT_BYTES))
@@ -156,6 +164,142 @@ def git(*args, feed=b""):
     except OSError:
         return 127, b""
     return done.returncode, done.stdout
+
+
+def worktree_lock(root):
+    code, out = git("-C", str(root), "rev-parse", "--absolute-git-dir")
+    return None if code else lock_file(Path(os.fsdecode(out.rstrip(b"\n"))) / "af-dev-check.lock")
+
+
+def hold_targets(stack, deadline):
+    handle = worktree_lock(ROOT)
+    if handle:
+        acquire_blocking(stack.enter_context(handle), fcntl.LOCK_SH, "build-folder", deadline)
+
+
+def linked_worktrees():
+    code, out = git("worktree", "list", "--porcelain", "-z")
+    found = []
+    for block in [] if code else out.split(b"\0\0")[1:]:
+        fields = block.split(b"\0")
+        if fields[0].startswith(b"worktree ") and not any(field.split(b" ")[0] == b"locked" for field in fields):
+            path = Path(os.fsdecode(fields[0][len(b"worktree "):]))
+            if path.is_dir():
+                found.append(path)
+    return found
+
+
+def last_use(target):
+    paths = (target, target / "debug", target / "debug/deps", target / "debug/.fingerprint")
+    return max(path.stat().st_mtime for path in paths if path.exists())
+
+
+def disk_bytes(folder):
+    total = 0
+    try:
+        entries = list(os.scandir(folder))
+    except FileNotFoundError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                total += disk_bytes(entry.path)
+            else:
+                total += entry.stat(follow_symlinks=False).st_blocks * 512
+        except FileNotFoundError:
+            continue
+    return total
+
+
+def drop_stale_tests(target, now):
+    deps = target / "debug/deps"
+    entries = list(os.scandir(deps)) if deps.is_dir() else []
+    stale = set()
+    for entry in entries:
+        info = entry.stat(follow_symlinks=False)
+        if ("." not in entry.name and stat.S_ISREG(info.st_mode) and info.st_mode & 0o100
+                and info.st_size > STALE_TEST_BYTES and now - info.st_mtime > STALE_TEST_AGE):
+            stale.add(entry.name)
+    freed = 0
+    for entry in entries:
+        if entry.name.split(".", 1)[0] in stale:
+            freed += entry.stat(follow_symlinks=False).st_blocks * 512
+            os.unlink(entry.path)
+    return freed
+
+
+def drop_target(target):
+    freed = disk_bytes(target)
+    shutil.rmtree(target)
+    return freed
+
+
+def cargo_idle(stack, target):
+    for path in target.glob("*/.cargo-lock"):
+        try:
+            fcntl.flock(stack.enter_context(lock_file(path, create=False)), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+def clean_target(root, target, clean):
+    with ExitStack() as stack:
+        handle = worktree_lock(root)
+        if handle is None:
+            return 0
+        try:
+            fcntl.flock(stack.enter_context(handle), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return clean(target) if target.is_dir() and cargo_idle(stack, target) else 0
+
+
+def sweep():
+    code, out = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code:
+        return
+    with lock_file(Path(os.fsdecode(out.rstrip(b"\n"))) / "af-dev-check-sweep.lock") as gate:
+        try:
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        now = time.time()
+        gate.seek(0)
+        if now - float(gate.read() or 0) < SWEEP_EVERY:
+            return
+        gate.seek(0)
+        gate.truncate()
+        gate.write(b"%d" % now)
+        targets = [(root, root / name) for root in linked_worktrees() for name in RUST_TARGETS
+                   if (root / name).is_dir() and not (root / name).is_symlink()]
+
+        def expire(target):
+            return drop_target(target) if now - last_use(target) > TARGET_IDLE else drop_stale_tests(target, now)
+
+        def evict(target):
+            return drop_target(target) if now - last_use(target) > TARGET_GRACE else 0
+
+        freed = sum(clean_target(root, target, expire) for root, target in targets)
+        targets = [item for item in targets if item[1].is_dir()]
+        total = sum(disk_bytes(target) for _, target in targets)
+        for root, target in sorted(targets, key=lambda item: last_use(item[1])):
+            if total <= TARGET_BUDGET:
+                break
+            dropped = clean_target(root, target, evict)
+            total -= dropped
+            freed += dropped
+        if freed:
+            print(json.dumps({"event": "af-dev-check-sweep", "timestamp": int(now), "freed_bytes": freed,
+                              "kept_bytes": total}), file=sys.stderr, flush=True)
+
+
+def swept(code):
+    try:
+        sweep()
+    except (OSError, ValueError) as exc:
+        print(f"dev-check: build folder sweep skipped: {exc}", file=sys.stderr)
+    return code
 
 
 def covers(prefix, path):
@@ -546,6 +690,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
     if lane == "rust":
         env.setdefault("CARGO_BUILD_JOBS", "6")
+        env.pop("CARGO_INCREMENTAL", None)
     start = time.monotonic()
     tools = toolchain(task) if cacheable(task, args) else None
     with ExitStack() as stack:
@@ -559,6 +704,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     spent.append(waited)
                 report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
                 return 0
+            if lane == "rust":
+                hold_targets(stack, start + wait)
             level, shared = admit(stack, folder, lane, parallel, start + wait)
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
@@ -609,7 +756,7 @@ def main():
         if args and args[0].startswith("-"):
             parser.error("put options before changed; the base ref must not start with -")
         try:
-            return run_changed(args, opts.wait, opts.force)
+            return swept(run_changed(args, opts.wait, opts.force))
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
@@ -619,7 +766,8 @@ def main():
         if not scoped or {"--workspace", "--all", "--all-targets"}.intersection(flags):
             parser.error("parallel Rust tests require --test or --lib without --workspace, --all or --all-targets")
     try:
-        return run(task, args, opts.wait, opts.parallel, force=opts.force)
+        code = run(task, args, opts.wait, opts.parallel, force=opts.force)
+        return swept(code) if TASKS[task][0] == "rust" else code
     except (OSError, ValueError) as exc:
         print(f"dev-check: {exc}", file=sys.stderr)
         return 1

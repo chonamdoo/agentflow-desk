@@ -18,6 +18,8 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).with_name("dev-check.py")
 RUN = runpy.run_path(str(SCRIPT))["run"]
 API = RUN.__globals__
+SWEEP = API["sweep"]
+API["sweep"] = lambda: None
 READS = dict(API["READS"])
 
 
@@ -940,6 +942,131 @@ class SameContentRuns(unittest.TestCase):
         self.assertFalse(self.check()[1]["cached"])
         self.assertTrue(self.check()[1]["cached"])
         self.assertEqual(self.runs(), 7)
+
+
+class BuildFolders(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.main = self.base / "main"
+        self.main.mkdir()
+        git(self.main, "init", "-q", "-b", "main")
+        git(self.main, "commit", "-q", "--allow-empty", "-m", "base")
+        patcher = patch.dict(API, ROOT=self.main)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def worktree(self, name, idle_hours):
+        root = self.base / name
+        git(self.main, "worktree", "add", "-q", "-b", name, str(root))
+        self.fill(root, idle_hours)
+        return root
+
+    def fill(self, root, idle_hours):
+        deps = root / "server-rs/target/debug/deps"
+        deps.mkdir(parents=True)
+        (deps / "lib.rlib").write_bytes(b"x" * 2**20)
+        self.age(root, idle_hours)
+
+    def age(self, root, hours):
+        when = time.time() - hours * 3600
+        target = root / "server-rs/target"
+        for path in [*target.rglob("*"), target]:
+            os.utime(path, (when, when))
+
+    def sweep(self):
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            SWEEP()
+        return json.loads(output.getvalue()) if output.getvalue() else None
+
+    def kept(self, root):
+        return (root / "server-rs/target").exists()
+
+    def test_only_idle_linked_worktrees_lose_their_build_folder(self):
+        self.fill(self.main, 100)
+        idle, recent, pinned = self.worktree("idle", 13), self.worktree("recent", 11), self.worktree("pinned", 100)
+        git(self.main, "worktree", "lock", str(pinned))
+        (idle / "note.md").write_text("uncommitted")
+        self.assertGreaterEqual(self.sweep()["freed_bytes"], 2**20)
+        self.assertEqual([self.kept(root) for root in (self.main, idle, recent, pinned)], [True, False, True, True])
+        self.assertEqual((idle / "note.md").read_text(), "uncommitted")
+
+    def test_folders_in_use_by_a_check_or_by_cargo_are_kept(self):
+        checked, built = self.worktree("checked", 100), self.worktree("built", 100)
+        cargo_lock = built / "server-rs/target/debug/.cargo-lock"
+        cargo_lock.touch()
+        self.age(built, 100)
+        with contextlib.ExitStack() as held, lock_handle(cargo_lock) as cargo:
+            fcntl.flock(cargo, fcntl.LOCK_EX)
+            with patch.dict(API, ROOT=checked):
+                API["hold_targets"](held, 0)
+            self.assertIsNone(self.sweep())
+        self.assertTrue(self.kept(checked) and self.kept(built))
+        with patch.dict(API, SWEEP_EVERY=0):
+            self.sweep()
+        self.assertFalse(self.kept(checked) or self.kept(built))
+
+    def test_budget_evicts_the_oldest_first_and_spares_the_last_hour(self):
+        old, middle, fresh = self.worktree("old", 5), self.worktree("middle", 3), self.worktree("fresh", 0)
+        with patch.dict(API, TARGET_BUDGET=int(2.5 * 2**20)):
+            self.sweep()
+        self.assertEqual([self.kept(root) for root in (old, middle, fresh)], [False, True, True])
+        with patch.dict(API, TARGET_BUDGET=0, SWEEP_EVERY=0):
+            self.sweep()
+        self.assertEqual([self.kept(root) for root in (middle, fresh)], [False, True])
+
+    def test_stale_test_binaries_go_with_their_objects(self):
+        root = self.worktree("active", 0)
+        deps = root / "server-rs/target/debug/deps"
+        names = ["old-1", "old-1.a.rcgu.o", "old-1.d", "new-2", "new-2.a.rcgu.o", "small-3", "libold-1.rlib"]
+        for name in names:
+            path = deps / name
+            path.write_bytes(b"x" * (2048 if name != "small-3" else 10))
+            path.chmod(0o755 if "." not in name else 0o644)
+            hours = 1 if name.startswith("new") else 7
+            os.utime(path, (time.time() - hours * 3600,) * 2)
+        with patch.dict(API, STALE_TEST_BYTES=1024):
+            self.sweep()
+        self.assertEqual(sorted(path.name for path in deps.iterdir()),
+                         ["lib.rlib", "libold-1.rlib", "new-2", "new-2.a.rcgu.o", "small-3"])
+
+    def test_files_that_vanish_while_measuring_are_skipped(self):
+        root = self.worktree("active", 0)
+        scandir = os.scandir
+
+        def racing(folder):
+            entries = list(scandir(folder))
+            for entry in entries:
+                if entry.name == "lib.rlib":
+                    os.unlink(entry.path)
+            return entries
+
+        with patch.object(os, "scandir", racing):
+            self.assertEqual(API["disk_bytes"](root / "server-rs/target"), 0)
+        self.assertEqual(API["disk_bytes"](root / "gone"), 0)
+
+    def test_sweeps_are_spaced_out(self):
+        self.assertIsNone(self.sweep())
+        idle = self.worktree("idle", 100)
+        self.assertIsNone(self.sweep())
+        self.assertTrue(self.kept(idle))
+
+    def test_failed_sweep_keeps_the_check_result(self):
+        def broken():
+            raise PermissionError("denied")
+
+        with patch.dict(API, sweep=broken), contextlib.redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(API["swept"](7), 7)
+        self.assertIn("denied", output.getvalue())
+
+    def test_rust_runs_use_the_incremental_default_of_the_profile(self):
+        child = "import os, sys; sys.exit('CARGO_INCREMENTAL' in os.environ)"
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CARGO_INCREMENTAL="0"):
+            with patch.dict(API, TASKS={"trial": ("rust", None, [sys.executable, "-c", child])}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(RUN("trial", [], 0, False, Path(folder)), 0)
 
 
 class GpuiObserveGate(unittest.TestCase):
