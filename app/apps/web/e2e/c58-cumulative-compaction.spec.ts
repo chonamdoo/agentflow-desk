@@ -988,6 +988,9 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await expect(
       restartedDesktopComposerContext.surface.getByTestId("context-window-reading"),
     ).toBeVisible();
+    await restartedDesktopComposerContext.surface
+      .getByTestId("session-compaction-override")
+      .click();
     await expect(
       restartedDesktopComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
