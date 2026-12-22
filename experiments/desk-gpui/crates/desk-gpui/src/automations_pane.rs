@@ -150,6 +150,8 @@ fn parse_run_automation_value(val: Value) -> Result<RunAutomationOutcome, String
     Ok(RunAutomationOutcome::Started { run, session_id })
 }
 
+const DELETED_NOTICE: &str = "자동화가 삭제되어 목록을 새로 고쳤습니다.";
+
 fn is_not_found_error(err: &desk_protocol::DeskError) -> bool {
     matches!(
         err,
@@ -602,6 +604,7 @@ pub struct AutomationsPane {
     request_gen: u64,
     edit_request_gen: u64,
     pub(crate) error_message: Option<String>,
+    load_error: Option<String>,
     pub(crate) status_message: Option<String>,
     pub(crate) editor_open: bool,
     editing: Option<AutomationRecord>,
@@ -653,6 +656,7 @@ impl AutomationsPane {
             request_gen: 0,
             edit_request_gen: 0,
             error_message: None,
+            load_error: None,
             status_message: None,
             editor_open: false,
             editing: None,
@@ -751,6 +755,13 @@ impl AutomationsPane {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.client.is_some() {
+            self.error_message = None;
+        }
+        self.refresh(cx);
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -759,7 +770,6 @@ impl AutomationsPane {
         self.request_gen = self.request_gen.wrapping_add(1);
         let req_gen = self.request_gen;
         self.loading = true;
-        self.error_message = None;
         if !fetch_upcoming {
             self.upcoming.clear();
             self.upcoming_error = None;
@@ -788,14 +798,23 @@ impl AutomationsPane {
                     pane.loading = false;
                     match autos {
                         Ok(list) => {
+                            if pane.load_error.is_some() && pane.load_error == pane.error_message {
+                                pane.error_message = None;
+                            }
+                            pane.load_error = None;
                             if let Some(ref editing) = pane.editing
                                 && !list.iter().any(|item| item.id == editing.id)
                             {
                                 pane.close_editor();
+                                pane.error_message = Some(DELETED_NOTICE.to_string());
                             }
                             pane.automations = list;
                         }
-                        Err(err) => pane.error_message = Some(err.to_string()),
+                        Err(err) if pane.error_message.is_none() => {
+                            pane.load_error = Some(err.to_string());
+                            pane.error_message = pane.load_error.clone();
+                        }
+                        Err(_) => {}
                     }
                     if let Ok(run_list) = runs {
                         pane.runs = run_list;
@@ -987,8 +1006,8 @@ impl AutomationsPane {
 
     fn leave_deleted(&mut self, cx: &mut Context<Self>) {
         self.close_editor();
-        self.reload(cx);
-        self.error_message = Some("자동화가 삭제되어 목록을 새로 고쳤습니다.".to_string());
+        self.error_message = Some(DELETED_NOTICE.to_string());
+        self.refresh(cx);
     }
 
     fn close_editor(&mut self) {
@@ -1112,8 +1131,10 @@ impl AutomationsPane {
                             );
                             pane.reload(cx);
                         }
-                        Err(err) if still_open && is_not_found_error(&err) => {
-                            pane.leave_deleted(cx);
+                        Err(err) if is_not_found_error(&err) => {
+                            if still_open {
+                                pane.leave_deleted(cx);
+                            }
                         }
                         Err(err) => pane.error_message = Some(err.to_string()),
                     }

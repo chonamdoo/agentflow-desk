@@ -160,6 +160,32 @@ impl Screen<'_> {
         assert_eq!(saved, expected);
     }
 
+    async fn outlive_a_change_elsewhere(
+        &self,
+        cx: &mut AsyncApp,
+        still: impl Fn(&AutomationsPane) -> bool,
+    ) {
+        let other = self.seed(json!({ "type": "manual" }), session_action());
+        self.wait(cx, "the server event to refresh the list", |pane| {
+            !pane.loading && pane.automations.iter().any(|auto| auto.id == other.id)
+        })
+        .await;
+        self.remove(&other.id);
+        self.wait(cx, "the server event to refresh the list again", |pane| {
+            !pane.loading && pane.automations.iter().all(|auto| auto.id != other.id)
+        })
+        .await;
+        self.pane
+            .read_with(cx, |pane, _| {
+                assert!(
+                    still(pane),
+                    "a change elsewhere erased what the screen was telling the user: {:?}",
+                    pane.error_message
+                );
+            })
+            .expect("read automations pane");
+    }
+
     fn remove(&self, id: &str) {
         self.runtime
             .block_on(self.client.delete_automation(id))
@@ -358,16 +384,16 @@ async fn edits_from_elsewhere_survive(screen: &Screen<'_>, cx: &mut AsyncApp) {
         .expect("change the same prompt elsewhere");
     screen.retype(cx, AutoField::Prompt, "mine", "newer");
     screen.act(cx, |pane, _, cx| pane.save_editor(cx));
-    screen
-        .wait(cx, "the clash to be reported", |pane| {
-            !pane.busy
-                && pane.editor_open
-                && pane
-                    .error_message
-                    .as_deref()
-                    .is_some_and(|text| text.contains("요청"))
-        })
-        .await;
+    let reported = |pane: &AutomationsPane| {
+        !pane.busy
+            && pane.editor_open
+            && pane
+                .error_message
+                .as_deref()
+                .is_some_and(|text| text.contains("요청"))
+    };
+    screen.wait(cx, "the clash to be reported", reported).await;
+    screen.outlive_a_change_elsewhere(cx, reported).await;
     screen.expect_saved(theirs.clone());
     screen.save(cx).await;
     theirs.action["prompt"] = json!("newer");
@@ -376,29 +402,31 @@ async fn edits_from_elsewhere_survive(screen: &Screen<'_>, cx: &mut AsyncApp) {
 }
 
 async fn deleted_elsewhere_is_explained(screen: &Screen<'_>, cx: &mut AsyncApp) {
-    for delete_before_opening in [true, false] {
+    for step in ["open", "save", "wait"] {
         let seeded = screen.seed(cron_trigger(), session_action());
-        if delete_before_opening {
+        if step == "open" {
             screen.remove(&seeded.id);
             screen.act(cx, |pane, _, cx| pane.open_edit_editor(&seeded, cx));
         } else {
             screen.open(cx, &seeded.id).await;
             screen.remove(&seeded.id);
+        }
+        if step == "save" {
             screen.retype(cx, AutoField::Name, "before", "after");
             screen.act(cx, |pane, _, cx| pane.save_editor(cx));
         }
+        let explained = |pane: &AutomationsPane| {
+            !pane.busy
+                && !pane.editor_open
+                && pane
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|text| text.contains("삭제되어"))
+        };
         screen
-            .wait(cx, "the deletion to be explained", |pane| {
-                !pane.busy
-                    && !pane.loading
-                    && !pane.editor_open
-                    && pane.automations.is_empty()
-                    && pane
-                        .error_message
-                        .as_deref()
-                        .is_some_and(|text| text.contains("삭제되어"))
-            })
+            .wait(cx, "the deletion to be explained", explained)
             .await;
+        screen.outlive_a_change_elsewhere(cx, explained).await;
     }
 }
 
