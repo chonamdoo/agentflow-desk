@@ -142,7 +142,9 @@ public struct ProjectSessionView: View {
                 if state.sessionId == sessionId, state.isUnavailable {
                     ConversationUnavailableNotice { store.send(.forceRefresh) }
                 } else if let workTasks, let workTaskBoard, let assignedTask {
-                    AssignedWorkTask(ui: workTasks, board: workTaskBoard, task: assignedTask, canWrite: canCompose) {
+                    AssignedWorkTask(ui: workTasks, board: workTaskBoard, task: assignedTask, canWrite: canCompose,
+                                     blockedReason: questionBlockedReason(state, isConnected: isConnected),
+                                     onSettled: { store.send(.forceRefresh) }) {
                         questionCard($0, state: state, isConnected: isConnected, expires: false)
                     }
                 }
@@ -305,8 +307,12 @@ public struct ProjectSessionView: View {
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                if let workTasks, let workTaskBoard, workTaskBoard.isStarted {
-                    WorkTasksStrip(ui: workTasks, board: workTaskBoard, currentSessionId: sessionId, canWrite: canCompose)
+                if let workTasks, let workTaskBoard {
+                    if workTaskBoard.isShown {
+                        WorkTasksStrip(ui: workTasks, board: workTaskBoard, currentSessionId: sessionId, canWrite: canCompose)
+                    }
+                } else if let workTasks, let pmSessionId, workTasks.model.binding == workTasks.binding(pmSessionId: pmSessionId) {
+                    WorkTasksUnavailable(model: workTasks.model)
                 }
                 composerBar(state: state, palette: palette)
             }
@@ -314,7 +320,7 @@ public struct ProjectSessionView: View {
         .task(id: workTasksKey) {
             guard let workTasks, scenePhase == .active, openedSession != nil else { return }
             workTasks.model.bind(
-                pmSessionId.map(workTasks.binding(pmSessionId:)), repository: workTasks.repository, viewingPm: pmSessionId == sessionId
+                pmSessionId.map(workTasks.binding(pmSessionId:)), repository: workTasks.repository, viewing: sessionId
             )
         }
         .onChange(of: TaskQuestionKey(sessionId: state.sessionId, question: assignedTask?.request?.question), initial: true) { _, key in
@@ -473,6 +479,16 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func questionBlockedReason(_ state: ProjectSessionState, isConnected: Bool) -> String? {
+        SessionQuestionCard.blockedReason(
+            sessionScope: sessionScope,
+            isConnected: isConnected,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isArchived: state.session?.isArchived == true
+        )
+    }
+
     private func questionCard(
         _ item: SessionUserQuestion, state: ProjectSessionState, isConnected: Bool, expires: Bool
     ) -> SessionQuestionCard {
@@ -480,13 +496,7 @@ public struct ProjectSessionView: View {
             item: item,
             draft: state.questionDrafts[item.requestId] ?? SessionQuestionDraft(),
             phase: state.questionPhases[item.requestId],
-            blockedReason: SessionQuestionCard.blockedReason(
-                sessionScope: sessionScope,
-                isConnected: isConnected,
-                estopActive: estopActive,
-                hostMode: hostMode,
-                isArchived: state.session?.isArchived == true
-            ),
+            blockedReason: questionBlockedReason(state, isConnected: isConnected),
             expires: expires,
             send: { store.send($0) }
         )

@@ -102,6 +102,7 @@ public struct WorkTask: Identifiable, Sendable, Equatable, Hashable {
     public let endedAt: Date?
     public let canResume: Bool
     public let request: WorkTaskRequest?
+    public let batchId: String?
 
     public init(
         id: String,
@@ -116,7 +117,8 @@ public struct WorkTask: Identifiable, Sendable, Equatable, Hashable {
         startedAt: Date? = nil,
         endedAt: Date? = nil,
         canResume: Bool = false,
-        request: WorkTaskRequest? = nil
+        request: WorkTaskRequest? = nil,
+        batchId: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -131,7 +133,10 @@ public struct WorkTask: Identifiable, Sendable, Equatable, Hashable {
         self.endedAt = endedAt
         self.canResume = canResume
         self.request = request
+        self.batchId = batchId
     }
+
+    public var awaitsPlanApproval: Bool { status == .notStarted && reason == "plan_not_approved" }
 
     public var progressLabel: String? {
         guard status == .running, let todoDone, let todoTotal, todoTotal > 0 else { return nil }
@@ -185,28 +190,34 @@ public struct WorkTaskBoard: Sendable, Equatable, Hashable {
     public let revision: String
     public let pmAnswerCount: Int
     public let tasks: [WorkTask]
+    public let projectId: String
 
-    public init(sessionId: String, revision: String, pmAnswerCount: Int, tasks: [WorkTask]) {
+    public init(sessionId: String, revision: String, pmAnswerCount: Int, tasks: [WorkTask], projectId: String = "") {
         self.sessionId = sessionId
         self.revision = revision
         self.pmAnswerCount = pmAnswerCount
         self.tasks = tasks
+        self.projectId = projectId
     }
 
     public var active: [WorkTask] {
         tasks.filter { [.running, .needsReview, .paused, .failed].contains($0.status) }
     }
 
+    public var planned: [WorkTask] {
+        tasks.filter(\.awaitsPlanApproval)
+    }
+
     public var waiting: [WorkTask] {
-        tasks.filter { [.waiting, .notStarted].contains($0.status) }
+        tasks.filter { [.waiting, .notStarted].contains($0.status) && !$0.awaitsPlanApproval }
     }
 
     public var done: [WorkTask] {
         tasks.filter { $0.status == .done }
     }
 
-    public var isStarted: Bool {
-        tasks.contains { $0.status != .notStarted }
+    public var isShown: Bool {
+        !planned.isEmpty || tasks.contains { $0.status != .notStarted }
     }
 
     private func count(_ status: WorkTaskStatus) -> Int {
@@ -215,7 +226,7 @@ public struct WorkTaskBoard: Sendable, Equatable, Hashable {
 
     public var stripStatus: WorkTaskStatus {
         [WorkTaskStatus.needsReview, .running, .paused].first { count($0) > 0 }
-            ?? (tasks.allSatisfy { $0.status == .done } ? .done : .waiting)
+            ?? (!planned.isEmpty ? .notStarted : tasks.allSatisfy { $0.status == .done } ? .done : .waiting)
     }
 
     public var stripLabel: String {
@@ -223,7 +234,8 @@ public struct WorkTaskBoard: Sendable, Equatable, Hashable {
         case .needsReview: "확인 필요 \(count(.needsReview)) · 작업 \(tasks.count)개"
         case .running: "작업 \(count(.running))개 진행 중"
         case .paused: "멈춘 작업 \(count(.paused))개"
-        case .notStarted, .waiting, .failed, .done: "작업 \(tasks.count)개"
+        case .notStarted: "승인할 계획 · 작업 \(planned.count)개"
+        case .waiting, .failed, .done: "작업 \(tasks.count)개"
         }
     }
 
@@ -232,6 +244,7 @@ public struct WorkTaskBoard: Sendable, Equatable, Hashable {
             count(status) > 0 ? "\(count(status))개 \(status.label)" : nil
         }
         if !counts.isEmpty { return counts.joined(separator: " · ") }
+        if !planned.isEmpty { return "승인을 기다리는 중" }
         return waiting.isEmpty ? "모두 끝남" : "시작을 기다리는 중"
     }
 }
@@ -239,4 +252,7 @@ public struct WorkTaskBoard: Sendable, Equatable, Hashable {
 public protocol WorkTasksRepository: Sendable {
     func workTasks(sessionId: String) async throws -> WorkTaskBoard?
     func resumeWorkTask(sessionId: String, taskId: String) async throws
+    func workTaskDetail(sessionId: String, taskId: String) async throws -> WorkTaskDetail
+    func answerWorkTask(taskSessionId: String, requestId: String, answer: WorkTaskAnswer) async throws
+    func proposedWorkPlans(projectId: String) async throws -> [WorkPlan]
 }

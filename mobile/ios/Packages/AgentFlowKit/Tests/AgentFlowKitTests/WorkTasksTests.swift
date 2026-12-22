@@ -4,6 +4,7 @@
 @testable import AgentFlowFeatures
 import Factory
 import SwiftUI
+import WebKit
 import XCTest
 
 private struct ScriptedRealtimeClient: RoomRealtimeClient {
@@ -18,6 +19,10 @@ final class WorkTasksTests: XCTestCase {
     private let list = "GET /api/sessions/s-pm/work-tasks"
     private let resume = "POST /api/sessions/s-pm/work-tasks/t-dev/resume"
     private let respond = "POST /api/sessions/s-copy/respond"
+    private let poster = "GET /api/sessions/s-pm/work-tasks/t-poster"
+    private let respondPoster = "POST /api/sessions/s-poster/respond"
+    private let plans = "GET /api/projects/p/swarm/batches"
+    private let recipients = (1...12).map { "reader\($0)@example.com" }
 
     override func tearDown() async throws {
         UserDefaults.standard.removeObject(forKey: LastChatStore.key)
@@ -45,6 +50,27 @@ final class WorkTasksTests: XCTestCase {
         """#
     }
 
+    private func posterDetail(format: String = "svg") -> String {
+        #"""
+        {"task":{"id":"t-poster"},"request":{"id":"wreq-2","type":"result","title":"시안을 골라 주세요","content":{"summary":"두 가지를 만들었어요.","options":[
+        {"id":"a","title":"따뜻한 색","format":"\#(format)","content":"<svg></svg>"},
+        {"id":"b","title":"차분한 색","format":"markdown","content":"차분한 시안 설명"}]}},"result":null}
+        """#
+    }
+
+    private func plannedJSON() -> String {
+        #"""
+        {"schema":"desk-work-tasks/1","sessionId":"s-pm","projectId":"p","revision":"0000000000000001","pm":{"answerCount":0},"tasks":[
+        {"id":"t-1","ref":"copy","batchId":"b-1","title":"모집 문구","sessionId":null,"status":"not_started","reason":"plan_not_approved"},
+        {"id":"t-2","ref":"post","batchId":"b-1","title":"예약 게시","sessionId":null,"status":"not_started","reason":"plan_not_approved"}]}
+        """#
+    }
+
+    private func review(_ content: String, type: String = "result") throws -> WorkTaskReview? {
+        let json = #"{"task":{"id":"t"},"request":{"id":"r","type":"\#(type)","content":\#(content)},"result":null}"#
+        return try JSONDecoder().decode(WorkTaskDetailDTO.self, from: Data(json.utf8)).toDomain(expectedTaskId: "t").review
+    }
+
     private func sessionJSON(_ id: String, _ title: String) -> String {
         id == "s-pm"
             ? #"{"id":"s-pm","projectId":"p","title":"\#(title)","status":"idle","role":"pm","updatedAt":"2026-12-02T00:00:00.000Z"}"#
@@ -53,6 +79,11 @@ final class WorkTasksTests: XCTestCase {
 
     private func replyWithSessions(_ desk: ScreenActionDesk) {
         desk.server.reply(list, tasksJSON())
+        desk.server.reply(poster, posterDetail())
+        desk.server.reply(
+            "GET /api/sessions/s-pm/work-tasks/t-copy",
+            #"{"task":{"id":"t-copy"},"request":{"id":"wreq-1","type":"question","content":{"context":"회원이 읽을 글이에요."}},"result":null}"#
+        )
         for (id, title) in [("s-pm", "봄 모집 준비"), ("s-copy", "모집 문구"), ("s-poster", "포스터 시안")] {
             desk.server.reply("GET /api/sessions/\(id)", #"{"session":\#(sessionJSON(id, title)),"items":[]}"#)
         }
@@ -106,7 +137,7 @@ final class WorkTasksTests: XCTestCase {
         let planned = WorkTaskBoard(
             sessionId: "s-pm", revision: "", pmAnswerCount: 0, tasks: [WorkTask(id: "t", title: "작업", status: .notStarted)]
         )
-        XCTAssertFalse(planned.isStarted)
+        XCTAssertFalse(planned.isShown)
         XCTAssertThrowsError(
             try JSONDecoder().decode(WorkTasksResponseDTO.self, from: Data(tasksJSON().utf8)).toDomain(expectedSessionId: "other")
         )
@@ -158,13 +189,193 @@ final class WorkTasksTests: XCTestCase {
     func testAResultThatCannotBeShownIsNotAnswerableFromThePhone() async throws {
         let desk = try await ScreenActionDesk()
         replyWithSessions(desk)
+        desk.server.reply(poster, posterDetail(format: "pdf"))
         let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
-        let screen = screen("s-poster", desk, store, ui(desk, WorkTasksModel()), colorScheme: .dark)
+        let model = WorkTasksModel()
+        let screen = screen("s-poster", desk, store, ui(desk, model), colorScheme: .dark)
         defer { screen.close() }
-        await appeared("assigned-work-task", on: screen)
+        await waitForScreen("작업 내용") {
+            screen.settle()
+            return model.detail != nil && screen.identifiers().contains("work-task-review-on-mac")
+        }
+        XCTAssertNil(screen.element("work-task-accept"))
         XCTAssertTrue(screen.identifiers().contains("work-task-review-on-mac"))
         XCTAssertNil(screen.element("session-question-send"))
         XCTAssertNil(store.state.taskQuestion)
+    }
+
+    func testAChosenResultIsSentOnce() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let model = WorkTasksModel()
+        let screen = screen("s-poster", desk, store, ui(desk, model))
+        defer { screen.close() }
+        await appeared("work-choice-b", on: screen)
+        XCTAssertFalse(screen.press("work-task-accept"))
+        XCTAssertFalse(screen.press("work-task-decline"))
+        XCTAssertTrue(screen.press("work-choice-b"))
+        desk.server.reply(respondPoster, #"{"ok":true,"requestId":"wreq-2"}"#)
+        XCTAssertTrue(screen.press("work-task-accept"))
+        await waitForScreen("보낸 답") { model.answeredRequestId == "wreq-2" }
+        screen.settle()
+        XCTAssertNil(screen.element("work-task-accept"))
+        let sent = desk.server.requests(respondPoster)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: Data(XCTUnwrap(sent.first).body.utf8)) as? NSDictionary,
+            ["requestId": "wreq-2", "response": ["kind": "answer", "answers": ["choice": ["b"]]]]
+        )
+    }
+
+    func testAnUnconfirmedAnswerIsNotShownAsSent() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let model = WorkTasksModel()
+        let screen = screen("s-poster", desk, store, ui(desk, model))
+        defer { screen.close() }
+        await appeared("work-choice-b", on: screen)
+        XCTAssertTrue(screen.press("work-choice-b"))
+        desk.server.reply(respondPoster, #"{"ok":true,"requestId":"other"}"#)
+        XCTAssertTrue(screen.press("work-task-accept"))
+        await waitForScreen("답 오류") { model.answerError != nil }
+        XCTAssertNil(model.answeredRequestId)
+    }
+
+    func testAMessageCarriesEveryRecipientOrCannotBeApproved() throws {
+        let listed = recipients.map { "\"\($0)\"" }.joined(separator: ",")
+        let whole = #"{"accountLabel":"책방 메일","recipients":[\#(listed)],"subject":"봄 모집 안내","body":"첫 줄\n마지막 줄","threadId":null}"#
+        XCTAssertEqual(
+            try review(whole, type: "send"),
+            .send(WorkSend(account: "책방 메일", recipients: recipients, subject: "봄 모집 안내", body: "첫 줄\n마지막 줄", threadId: nil))
+        )
+        for broken in [
+            #"{"recipients":["a"],"body":"글"}"#, #"{"accountLabel":"메일","recipients":[],"body":"글"}"#,
+            #"{"accountLabel":"메일","recipients":["a",7],"body":"글"}"#, #"{"accountLabel":"메일","recipients":["a"]}"#,
+            #"{"accountLabel":"메일","recipients":["a"],"body":"글","subject":{"text":"제목"}}"#
+        ] {
+            XCTAssertNil(try review(broken, type: "send"), broken)
+        }
+        XCTAssertNil(try review(#"{"format":"pdf","content":"x"}"#))
+        XCTAssertNil(try review(#"{"options":[{"id":"a","title":"가","format":"markdown","content":"x"},{"id":"a","title":"나","format":"markdown","content":"y"}]}"#))
+        XCTAssertNil(try review(whole, type: "something_new"))
+        XCTAssertEqual(
+            try review(#"{"summary":null,"format":"html","content":"<p>안내</p>"}"#),
+            .approval(summary: nil, document: WorkDocument(format: .html, content: "<p>안내</p>"))
+        )
+    }
+
+    func testTheSendScreenShowsEverythingBeforeApproval() async throws {
+        let send = WorkSend(account: "책방 메일", recipients: recipients, subject: nil, body: "첫 줄\n마지막 줄", threadId: "이전 글")
+        var answers: [WorkTaskAnswer] = []
+        func card(_ blockedReason: String?) -> HostedScreen {
+            HostedScreen(
+                WorkTaskReviewCard(
+                    title: "책방 메일로 보낼까요?", review: .send(send), blockedReason: blockedReason, isSending: false, isSent: false,
+                    errorMessage: nil, answer: { answers.append($0) }
+                ),
+                width: 320
+            )
+        }
+        let blocked = card("보기 전용")
+        XCTAssertTrue(blocked.identifiers().contains("work-send-facts"))
+        XCTAssertFalse(blocked.press("work-task-accept"))
+        blocked.close()
+        let screen = card(nil)
+        defer { screen.close() }
+        XCTAssertTrue(screen.press("work-task-accept"))
+        XCTAssertTrue(screen.press("work-task-decline"))
+        XCTAssertEqual(answers, [.approve, .deny(nil)])
+    }
+
+    func testAProposedPlanCanBeReadButOnlyApprovedOnTheMac() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(list, plannedJSON())
+        desk.server.reply(plans, #"""
+        {"batches":[{"batchId":"b-1","slices":[
+        {"ref":"copy","task":"모집 문구 세 가지를 써 주세요","title":"모집 문구","completion":"human_choice","dependsOn":[],"ownedPaths":[],"acceptanceCommand":""},
+        {"ref":"post","task":"예약해 주세요","title":"예약 게시","completion":"human_approval","dependsOn":["copy"],"ownedPaths":["a.md"],"acceptanceCommand":"make check"}]},
+        {"batchId":"b-other","slices":[]}]}
+        """#)
+        let model = WorkTasksModel()
+        let ui = ui(desk, model)
+        model.bind(ui.binding(pmSessionId: "s-pm"), repository: ui.repository, viewing: "s-pm")
+        await waitForScreen("계획") { !model.plans.isEmpty }
+        XCTAssertEqual(model.board?.stripLabel, "승인할 계획 · 작업 2개")
+        XCTAssertEqual(model.plans.map(\.batchId), ["b-1"])
+        XCTAssertEqual(model.plans.first?.items.last?.note, "결과를 승인하면 완료 · 모집 문구 뒤에 시작")
+        let screen = HostedScreen(
+            WorkTaskList(ui: ui, board: try XCTUnwrap(model.board), currentSessionId: "s-pm", canWrite: true, close: {}), width: 320
+        )
+        defer { screen.close() }
+        XCTAssertFalse(screen.identifiers().contains("work-plan-goal-copy"))
+        XCTAssertTrue(screen.press("work-plan-copy"))
+        XCTAssertTrue(screen.identifiers().contains("work-plan-goal-copy"))
+        XCTAssertFalse(screen.identifiers().contains { $0.contains("accept") })
+    }
+
+    func testARefusedPlanStillShowsItsTitles() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(list, plannedJSON())
+        desk.server.reply(plans, status: 403, #"{"error":{"code":"project_forbidden","message":"denied"}}"#)
+        let model = WorkTasksModel()
+        let ui = ui(desk, model)
+        model.bind(ui.binding(pmSessionId: "s-pm"), repository: ui.repository, viewing: "s-pm")
+        await waitForScreen("계획 요청") { model.board != nil && desk.server.requests(plans).count == 1 }
+        let screen = HostedScreen(
+            WorkTaskList(ui: ui, board: try XCTUnwrap(model.board), currentSessionId: "s-pm", canWrite: true, close: {}), width: 320
+        )
+        defer { screen.close() }
+        XCTAssertTrue(screen.identifiers().contains("work-plan-title-t-1"))
+        XCTAssertNil(screen.element("work-plan-copy"))
+    }
+
+    func testARefusedPhoneIsToldItHasNoPermissionInsteadOfSeeingNoTasks() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let model = WorkTasksModel()
+        let screen = screen("s-pm", desk, store, ui(desk, model))
+        defer { screen.close() }
+        await appeared("work-tasks-strip", on: screen)
+        desk.server.reply(list, status: 403, #"{"error":{"code":"project_forbidden","message":"denied"}}"#)
+        model.refresh()
+        await appeared("work-tasks-refused", on: screen)
+        XCTAssertNil(screen.element("work-tasks-strip"))
+        XCTAssertNil(screen.element("work-tasks-retry"))
+        XCTAssertNil(model.board)
+    }
+
+    func testAFailedFirstLoadCanBeRetried() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        desk.server.reply(list, status: 500, #"{"error":{"code":"internal","message":"오류"}}"#)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let screen = screen("s-pm", desk, store, ui(desk, WorkTasksModel()))
+        defer { screen.close() }
+        await appeared("work-tasks-retry", on: screen)
+        desk.server.reply(list, tasksJSON())
+        XCTAssertTrue(screen.press("work-tasks-retry"))
+        await appeared("work-tasks-strip", on: screen)
+        XCTAssertNil(screen.element("work-tasks-failed"))
+    }
+
+    func testGeneratedPagesCannotRunScriptsOrNavigate() async throws {
+        let view = LockedPage.makeView()
+        XCTAssertFalse(view.configuration.defaultWebpagePreferences.allowsContentJavaScript)
+        XCTAssertFalse(view.configuration.websiteDataStore.isPersistent)
+        var failures = 0
+        let loader = LockedPageLoader { failures += 1 }
+        let page = "<title>안내</title><script>document.title='바뀜'</script><img src=x onerror=\"document.title='바뀜'\">"
+        await loader.load(WorkDocument(format: .html, content: page), in: view)
+        await waitForScreen("잠긴 화면") { loader.isFinished }
+        XCTAssertEqual(view.title, "안내")
+        XCTAssertEqual(failures, 0)
+        XCTAssertFalse(loader.allows(URL(string: "https://example.com")))
+        XCTAssertFalse(loader.allows(URL(string: "about:blank")))
+        XCTAssertFalse(LockedPageLoader {}.allows(URL(string: "file:///etc/hosts")))
+        XCTAssertTrue(LockedPage.html(WorkDocument(format: .svg, content: "<svg></svg>")).contains("default-src 'none'"))
     }
 
     func testTheListOpensATaskAndResumesAPausedOneOnce() async throws {
@@ -175,7 +386,7 @@ final class WorkTasksTests: XCTestCase {
         var opened: [String] = []
         var closed = 0
         let ui = ui(desk, model, openTask: { opened.append("\($0.id) \($1)") })
-        model.bind(ui.binding(pmSessionId: "s-pm"), repository: ui.repository, viewingPm: true)
+        model.bind(ui.binding(pmSessionId: "s-pm"), repository: ui.repository, viewing: "s-pm")
         await waitForScreen("목록") { model.board != nil }
         func listScreen(canWrite: Bool) throws -> HostedScreen {
             HostedScreen(
@@ -222,7 +433,7 @@ final class WorkTasksTests: XCTestCase {
         await waitForScreen("바뀐 목록") { model.board?.revision == "0000000000000002" }
         XCTAssertEqual(desk.server.requests(list).count, loads + 1)
         XCTAssertEqual(model.unreadPmAnswers, 2)
-        model.bind(model.binding, repository: ui(desk, model).repository, viewingPm: true)
+        model.bind(model.binding, repository: ui(desk, model).repository, viewing: "s-pm")
         XCTAssertEqual(model.unreadPmAnswers, 0)
     }
 
