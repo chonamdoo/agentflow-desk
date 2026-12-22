@@ -1025,12 +1025,14 @@ pub struct GenUiStepContext<'a> {
 /// Formats the non-removable provenance banner required by `ds-genui.html`.
 pub fn genui_provenance_banner(bot_name: &str) -> String {
     let trimmed = bot_name.trim();
-    let display = if trimmed.is_empty() {
-        "에이전트"
+    if trimmed.is_empty() {
+        return "이 영역은 에이전트 봇이 생성했습니다 · 승인 전 실행되지 않음".to_string();
+    }
+    if trimmed.ends_with("봇") {
+        format!("이 영역은 {trimmed}이 생성했습니다 · 승인 전 실행되지 않음")
     } else {
-        trimmed
-    };
-    format!("이 영역은 {display} 봇이 생성했습니다 · 승인 전 실행되지 않음")
+        format!("이 영역은 {trimmed} 봇이 생성했습니다 · 승인 전 실행되지 않음")
+    }
 }
 
 /// Classifies a [`GenUiBlock`] through the policy gate into one of the six allowed views, `Suppressed`, or `Fallback`.
@@ -4805,6 +4807,10 @@ mod tests {
         assert_eq!(
             genui_provenance_banner("콘텐츠 스튜디오"),
             "이 영역은 콘텐츠 스튜디오 봇이 생성했습니다 · 승인 전 실행되지 않음"
+        );
+        assert_eq!(
+            genui_provenance_banner("배선 봇"),
+            "이 영역은 배선 봇이 생성했습니다 · 승인 전 실행되지 않음"
         );
         assert_eq!(
             genui_provenance_banner("   "),
