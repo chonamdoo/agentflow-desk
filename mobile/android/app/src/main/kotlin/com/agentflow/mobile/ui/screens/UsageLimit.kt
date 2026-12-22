@@ -31,6 +31,7 @@ import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.StatusTone
@@ -72,19 +73,38 @@ internal fun usageLimitReset(nowMs: Long, resetsAtMs: Long?, zone: ZoneId = Zone
 
 internal fun usageLimitBody(limit: UsageLimitUi, zone: ZoneId = ZoneId.systemDefault()): String {
     val resetsAt = limit.resetsAtEpochMs
+    val wait = resetsAt?.minus(limit.nowMs)
     val next = when {
-        limit.resumesItself == false || (resetsAt != null && resetsAt - limit.nowMs > LONGEST_WAIT_MS) ->
-            "한도가 풀리면 직접 다시 보내 주세요."
-        limit.resumesItself == true && resetsAt != null ->
-            "한도가 풀리면 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요."
+        limit.resumesItself == false -> {
+            val send = if (wait != null && wait > 0) "그 뒤에 직접 다시 보내 주세요." else "한도가 풀리면 직접 다시 보내 주세요."
+            "$send 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요."
+        }
+        wait != null && wait > LONGEST_WAIT_MS -> "그 뒤에 직접 다시 보내 주세요."
+        limit.resumesItself == true && wait != null && wait > 0 ->
+            "한도가 풀리면 이 대화를 저절로 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요."
         else -> "한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요."
     }
     val account = if (limit.canPickAccount) {
-        "다른 계정으로 새 대화를 시작하려면 한도 설정의 연결 계정에서 먼저 고르세요."
+        "다른 계정으로 하려면 한도 설정의 연결 계정에서 고른 뒤, 프로젝트의 새 작업으로 새 대화를 시작하세요."
     } else {
         "다른 계정으로 새 대화를 시작하려면 Mac에서 하세요."
     }
     return listOf(usageLimitReset(limit.nowMs, resetsAt, zone), next, account).joinToString(" ")
+}
+
+internal fun canStartWithAnotherAccount(
+    accounts: AccountFailoverUiState,
+    provider: String?,
+    projectProvider: String?,
+): Boolean {
+    val limited = AccountFailoverProvider.fromWire(provider) ?: return false
+    val startsWithPick = if (projectProvider == null) {
+        accounts.selectedNewChatAccounts.keys.all { it == limited }
+    } else {
+        AccountFailoverProvider.fromWire(projectProvider) == limited
+    }
+    return accounts.allowConversationAccountSwitch && startsWithPick &&
+        accounts.slices.any { slice -> slice.provider == limited && slice.allAccounts.count { it.isVerified } > 1 }
 }
 
 @Composable
@@ -156,11 +176,7 @@ internal fun UsageLimitSettings(
             resumes?.let { enabled ->
                 SettingsRow(
                     "한도가 풀리면 이어서 하기",
-                    subtitle = if (enabled) {
-                        "멈춘 대화를 같은 계정으로 이어서 해요. 끄면 직접 다시 보낼 때까지 기다려요."
-                    } else {
-                        "직접 다시 보낼 때까지 기다려요. 지금 켜도 이미 멈춘 대화는 이어지지 않아요."
-                    },
+                    subtitle = "켜 둔 동안 한도가 차면 같은 계정으로 저절로 이어서 해요. 이미 멈춘 대화에는 적용되지 않아요.",
                     trailing = {
                         DsSwitch(
                             checked = enabled,
@@ -187,7 +203,7 @@ internal fun UsageLimitSettings(
             SettingsRow(
                 "휴대폰에서 계정 바꾸기",
                 subtitle = if (canPickAccount) {
-                    "켜져 있어요. 새 대화에 쓸 계정은 아래 연결 계정에서 골라요."
+                    "켜져 있어요. 아래 연결 계정에서 고른 계정은 프로젝트의 새 작업으로 시작하는 새 대화에 써요."
                 } else {
                     "Mac의 설정에서 켜요. 쓸 수 있는 프로젝트를 정해서 연결한 휴대폰에서만 돼요."
                 },

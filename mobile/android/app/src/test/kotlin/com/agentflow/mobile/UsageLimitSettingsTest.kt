@@ -6,9 +6,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isOff
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -114,12 +116,14 @@ class UsageLimitSettingsTest {
     private val switch get() = compose.onNodeWithTag("usage-limit-resume-switch")
 
     @Test
-    fun turningItOffIsSavedAndSaysWhatHappensNext() {
+    fun turningItOffIsSavedAndTheSwitchFollows() {
         open()
-        awaitText("멈춘 대화를 같은 계정으로 이어서 해요.")
+        awaitText("이미 멈춘 대화에는 적용되지 않아요.")
         switch.assertIsOn().performClick()
-        awaitText("지금 켜도 이미 멈춘 대화는 이어지지 않아요.")
-        switch.assertIsOff()
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasTestTag("usage-limit-resume-switch") and isOff()).fetchSemanticsNodes().isNotEmpty()
+        }
+        switch.assertIsEnabled()
         assertEquals(listOf("""{"sessions":{"autoRetry":false}}"""), patches.toList())
     }
 
@@ -153,7 +157,7 @@ class UsageLimitSettingsTest {
     fun aServerThatDoesNotSayShowsNoSwitch() {
         settings = """{"sessions":{}}"""
         open(canPickAccount = true)
-        awaitText("켜져 있어요. 새 대화에 쓸 계정은 아래 연결 계정에서 골라요.")
+        awaitText("켜져 있어요. 아래 연결 계정에서 고른 계정은 프로젝트의 새 작업으로 시작하는 새 대화에 써요.")
         compose.waitUntil(10_000) { server.requestCount == 1 }
         compose.waitForIdle()
         switch.assertDoesNotExist()

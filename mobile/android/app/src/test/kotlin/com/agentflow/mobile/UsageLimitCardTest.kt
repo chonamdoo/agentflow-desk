@@ -10,24 +10,33 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderAccountItem
+import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.UsageLimitUi
+import com.agentflow.mobile.ui.screens.canStartWithAnotherAccount
 import com.agentflow.mobile.ui.screens.usageLimitBody
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import java.time.Instant
 import java.time.ZoneId
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -87,16 +96,19 @@ class UsageLimitCardTest {
         val today = at("2026-12-23T05:30:00Z")
         val mac = "다른 계정으로 새 대화를 시작하려면 Mac에서 하세요."
         assertEquals(
-            "오늘 14:30에 다시 쓸 수 있어요. 한도가 풀리면 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요. $mac",
+            "오늘 14:30에 다시 쓸 수 있어요. 한도가 풀리면 이 대화를 저절로 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요. $mac",
             usageLimitBody(limit(today, resumes = true), seoul),
         )
-        assertEquals("오늘 14:30에 다시 쓸 수 있어요. 한도가 풀리면 직접 다시 보내 주세요. $mac", usageLimitBody(limit(today, resumes = false), seoul))
+        assertEquals(
+            "오늘 14:30에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요. $mac",
+            usageLimitBody(limit(today, resumes = false), seoul),
+        )
         assertEquals(
             "내일 00:10에 다시 쓸 수 있어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요. $mac",
             usageLimitBody(limit(at("2026-12-23T15:10:00Z")), seoul),
         )
         assertEquals(
-            "1월 2일 12:00에 다시 쓸 수 있어요. 한도가 풀리면 직접 다시 보내 주세요. $mac",
+            "1월 2일 12:00에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. $mac",
             usageLimitBody(limit(at("2027-01-02T03:00:00Z"), resumes = true), seoul),
         )
         assertEquals(
@@ -104,8 +116,50 @@ class UsageLimitCardTest {
             usageLimitBody(limit(resumes = true), seoul),
         )
         assertEquals(
-            "다시 쓸 수 있는 시각이 지났어요. 한도가 풀리면 직접 다시 보내 주세요. 다른 계정으로 새 대화를 시작하려면 한도 설정의 연결 계정에서 먼저 고르세요.",
+            "다시 쓸 수 있는 시각이 지났어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요. $mac",
+            usageLimitBody(limit(now, resumes = true), seoul),
+        )
+        assertEquals(
+            "다시 쓸 수 있는 시각이 지났어요. 한도가 풀리면 직접 다시 보내 주세요. 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요. " +
+                "다른 계정으로 하려면 한도 설정의 연결 계정에서 고른 뒤, 프로젝트의 새 작업으로 새 대화를 시작하세요.",
             usageLimitBody(limit(now, resumes = false, canPick = true), seoul),
+        )
+    }
+
+    private fun account(id: String, state: String = "verified") = ProviderAccountItem(
+        id = id,
+        provider = AccountFailoverProvider.CLAUDE,
+        label = id,
+        authMode = "subscription_cli",
+        enabled = true,
+        priority = 1,
+        verificationState = state,
+    )
+
+    private fun accounts(vararg items: ProviderAccountItem, allowed: Boolean = true) = AccountFailoverUiState(
+        slices = persistentListOf(
+            ProviderFailoverSlice(AccountFailoverProvider.CLAUDE, availableAccounts = items.toList().toImmutableList()),
+        ),
+        allowConversationAccountSwitch = allowed,
+    )
+
+    @Test
+    fun anotherAccountIsOfferedOnlyWhenTheNewConversationWouldUseIt() {
+        val two = accounts(account("a"), account("b"))
+        assertTrue(canStartWithAnotherAccount(two, "claude", "claude"))
+        assertTrue(canStartWithAnotherAccount(two, "claude", null))
+        assertFalse(canStartWithAnotherAccount(two, "claude", "codex"))
+        assertFalse(canStartWithAnotherAccount(two, "codex", "codex"))
+        assertFalse(canStartWithAnotherAccount(two, null, null))
+        assertFalse(canStartWithAnotherAccount(accounts(account("a")), "claude", "claude"))
+        assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b", "needs_login")), "claude", "claude"))
+        assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b"), allowed = false), "claude", "claude"))
+        assertFalse(
+            canStartWithAnotherAccount(
+                two.copy(selectedNewChatAccounts = persistentMapOf(AccountFailoverProvider.CODEX to "c")),
+                "claude",
+                null,
+            ),
         )
     }
 

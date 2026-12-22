@@ -98,6 +98,7 @@ import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.UsageLimitUi
 import com.agentflow.mobile.ui.screens.UsageScreen
+import com.agentflow.mobile.ui.screens.canStartWithAnotherAccount
 import com.agentflow.mobile.ui.screens.MobileQuickMenuSheet
 import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
@@ -1001,7 +1002,11 @@ fun AgentFlowAppShell(
                             nowMs = nowMs,
                             resetsAtEpochMs = limitResets[key.sessionId],
                             resumesItself = resumesAfterLimit,
-                            canPickAccount = allowEdit && accountFailoverState.allowConversationAccountSwitch,
+                            canPickAccount = allowEdit && canStartWithAnotherAccount(
+                                accounts = accountFailoverState,
+                                provider = projectSessionState.session?.provider,
+                                projectProvider = cachedMatch?.first?.defaultProvider,
+                            ),
                             onOpenSettings = { push(AppDestination.Settings(SettingsStart.LIMIT)) },
                         ),
                         sideChat = if (sideChatParent != null && sideChatState.parentSessionId == sideChatParent) {

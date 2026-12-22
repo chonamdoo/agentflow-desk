@@ -15,6 +15,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isOff
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -412,7 +413,7 @@ class AndroidWiringServerTest {
         compose.runOnIdle { device = owner }
         compose.waitForIdle()
         flip()
-        await { compose.onAllNodesWithText("이미 멈춘 대화는 이어지지 않아요.", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodes(hasTestTag("usage-limit-resume-switch") and isOff()).fetchSemanticsNodes().isNotEmpty() }
         assertEquals("false", saved())
     }
 
