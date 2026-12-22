@@ -654,7 +654,8 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
 
     const menu = await screen.findByTestId("project-title-menu");
     expect(menu.textContent).toBe(project.name);
-    expect(menu.getAttribute("title")).toBe(project.name);
+    expect(screen.getByRole("button", { name: project.name })).toBe(menu);
+    expect(menu.getAttribute("title")).toContain(project.name);
     expect(screen.queryByTestId("ambient-route-title")).toBeNull();
     fireEvent.pointerDown(menu, { button: 0, pointerType: "mouse" });
     const list = await screen.findByTestId("project-title-menu-list");
