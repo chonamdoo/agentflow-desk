@@ -431,6 +431,37 @@ fn corrupt_db_reports_fail_in_json_and_korean_summary() {
 }
 
 #[test]
+fn unknown_migration_fails_the_db_check_and_names_the_recovery() {
+    use af_desk_db::test_support::{FUTURE_MIGRATION, future_rows, seed_crashed_newer_db};
+
+    let guard = TempDirGuard::new("unknown-migration");
+    let db_path = guard.path.join("agentflow.db");
+    let newer = seed_crashed_newer_db(&guard.path, &db_path);
+    assert_eq!(future_rows(&db_path, &newer), 3);
+    for (migrations, fails) in [(migrations_dir(), true), (newer, false)] {
+        let output = Command::new(doctor_bin())
+            .arg("--home")
+            .arg(&guard.path)
+            .arg("--migrations-dir")
+            .arg(&migrations)
+            .args(["--no-server", "--json"])
+            .output()
+            .expect("run desk-doctor");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("parse json");
+        let check = find_check(&report, "db_readonly");
+        assert_eq!(check["status"] == "fail", fails, "{check}");
+        let summary = check["summary"].as_str().expect("summary");
+        assert_eq!(summary.contains(FUTURE_MIGRATION), fails, "{summary}");
+        let remediation = check["remediation"].as_str().unwrap_or_default();
+        assert_eq!(
+            remediation.contains("백업을 복원하세요"),
+            fails,
+            "{remediation}"
+        );
+    }
+}
+
+#[test]
 fn stale_lock_and_permissive_token_warn_and_strict_exits_1() {
     let guard = TempDirGuard::new("warn-strict");
     let tools_guard = TempDirGuard::new("warn-tools");
