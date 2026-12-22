@@ -16,6 +16,10 @@ import {
   CreateProjectResponse,
   DeviceDiscoveryRequestSchema,
   DeviceDiscoveryResponseSchema,
+  DevicePermissionRequestSchema,
+  DevicePermissionResponseSchema,
+  DeviceQueryRequestSchema,
+  DeviceQueryResponseSchema,
   DiffResult,
   DisconnectGithubResponse,
   DismissInboxResponse,
@@ -483,11 +487,26 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     updateSettings: (patch) => call("PATCH", "/settings", patch, (v) => Settings.parse(v)),
     getFeatureStatus: () =>
       get("/settings/feature-status", (v) => FeatureStatusResponseSchema.parse(v)),
-    discoverDeviceQueries: (input) =>
+    discoverDeviceQueries: (input, signal) =>
       post(
         "/personal-connections/device/discovery",
         DeviceDiscoveryRequestSchema.parse(input),
         (v) => DeviceDiscoveryResponseSchema.parse(v),
+        signal ? { signal } : {},
+      ),
+    setDeviceQueryPermission: (input) =>
+      call(
+        "PUT",
+        "/personal-connections/device-permission",
+        DevicePermissionRequestSchema.parse(input),
+        (v) => DevicePermissionResponseSchema.parse(v),
+      ),
+    askDevice: (input, signal) =>
+      post(
+        "/personal-connections/device/query",
+        DeviceQueryRequestSchema.parse(input),
+        (v) => DeviceQueryResponseSchema.parse(v),
+        signal ? { signal } : {},
       ),
     secrets: httpSecretsApi(http),
     network: httpNetworkApi(http),

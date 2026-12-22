@@ -212,13 +212,13 @@
 | Web (공급자 계정·CLI 탭) | `testid:provider-tab-accounts`, `testid:provider-tab-cli-updates`, `testid:accounts-project-select`, `testid:change-project-default-account-btn`, `testid:connection-troubleshoot-btn`, `testid:mobile-account-switch-toggle`, `testid:detail-set-project-default-btn`, `testid:detail-rename-alias-btn`, `testid:rename-alias-save-btn`, `testid:detail-individual-logout-btn`, `testid:detail-disconnect-account-btn`, `testid:confirm-impact-action-btn` | `/settings/providers` 로컬 소유자 세션 (`provider-accounts.tsx`) | `testid:provider-tab-accounts`와 `testid:provider-tab-cli-updates`로 계정·CLI 업데이트 탭을 전환한다. 프로젝트 선택(`testid:accounts-project-select`) 후 `testid:change-project-default-account-btn` 또는 계정 상세의 `testid:detail-set-project-default-btn`으로 기본 계정을 지정하고, `testid:connection-troubleshoot-btn`과 `testid:mobile-account-switch-toggle`로 연결 점검 및 모바일 전환 허용을 조작한다. 상세 패널에서 `testid:detail-rename-alias-btn`→`testid:rename-alias-save-btn`으로 별칭을 저장하고, `testid:detail-individual-logout-btn`·`testid:detail-disconnect-account-btn` 클릭 시 영향 확인창의 `testid:confirm-impact-action-btn`으로 실행을 확정한다. |
 | Web (호스트 재연결 확인) | `testid:host-reconnect-recheck-btn` | 인증 만료·호스트 미연결 화면 (`unauthorized.tsx`) | `testid:host-reconnect-recheck-btn` 클릭 시 현재 호스트 연결과 인증 상태를 다시 조회한다. |
 
-### 6.4 페어링 기기 조회 지원 확인 (Device Query Discovery, #2371)
+### 6.4 휴대폰에 한 번만 물어보기 (Device Query, #2849)
 
-설정 연결 화면(`/settings/connections`)에서 페어링된 `mobile:standard` 기기·봇 ID·대화 ID별 조회 지원 종류와 현재 허용·사용 가능 종류를 읽기 전용으로 확인하는 여정입니다.
+채널 화면(`/channels`)의 연결 관리 탭에서 페어링된 `mobile:standard` 휴대폰에 오늘과 내일의 바쁜 시간 또는 고른 연락처 한 건을 한 번 묻는 여정입니다.
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| Web | `testid:device-discovery-select`, `testid:device-discovery-bot-id`, `testid:device-discovery-conversation-id`, `testid:device-discovery-check`, `testid:device-discovery-result`, `testid:device-discovery-supported`, `testid:device-discovery-allowed`, `testid:device-discovery-available`, `testid:device-discovery-error` | 로컬 소유자 세션(`!remote`), `personal_assist.device_query` 활성, `mobile:standard` 페어링 기기 1대 이상, 기기 로그아웃 요청 미진행 (`device-query-support.tsx`) | `testid:device-discovery-select`로 기기를 선택하고 `testid:device-discovery-bot-id`·`testid:device-discovery-conversation-id`를 입력한다(세 값 중 하나라도 비거나 조회 중이면 `testid:device-discovery-check` 비활성). 입력값을 바꾸면 이전 결과·오류를 즉시 비우고 이전 요청 응답을 버린다. `testid:device-discovery-check` 클릭 시 `POST /api/personal-connections/device/discovery` 조회 결과를 `testid:device-discovery-result`(온라인/오프라인·기기 ID, `testid:device-discovery-supported`, `testid:device-discovery-allowed`, `testid:device-discovery-available`)에 표시하고 실패 시 `testid:device-discovery-error`(`role="alert"`)를 표시한다. |
+| Web | `testid:device-ask`, `testid:device-ask-phone`, `testid:device-ask-bot`, `testid:device-ask-prepare` | 로컬 소유자 세션(`!remote`). 휴대폰이 없으면 연결 화면으로 가는 단추만 보인다 (`device-ask.tsx`) | 휴대폰과 봇을 고르고 질문마다 `켜기`를 누르면 `PUT /api/personal-connections/device-permission`으로 저장한다. 휴대폰이 준비되기 전에는 `testid:device-ask-prepare` 안내만 보이고 `물어보기`는 보이지 않는다. 준비되면 `물어보기`가 `POST /api/personal-connections/device/query`를 한 번 보낸다. 답은 화면에만 보이고 휴대폰·봇을 바꾸거나 `지우기`를 누르면 사라진다. 거절·시간 초과·꺼짐은 서로 다른 글로 보인다. |
 
 ---
 

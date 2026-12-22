@@ -36,7 +36,6 @@ import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { DeviceQuerySupport } from "./device-query-support";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
 import { PersonalStyleDevices } from "./personal-style-devices";
 import { SettingRow, SettingsSection } from "./settings-ui";
@@ -705,7 +704,6 @@ export function NetworkSettings() {
       />
 
       {!remote && !signOut.isPending && <PersonalStyleDevices status={status} />}
-      {!remote && !signOut.isPending && <DeviceQuerySupport status={status} />}
 
       <SettingsSection title={t("settings.network.title")} description={t("settings.network.desc")}>
         <SettingRow
