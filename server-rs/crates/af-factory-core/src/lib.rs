@@ -5,6 +5,7 @@ pub mod events;
 pub mod limits;
 pub mod metrics;
 pub mod plan;
+pub mod regression;
 pub mod state;
 pub mod vision;
 
@@ -35,6 +36,13 @@ pub use metrics::{
 pub use plan::{
     AbortCause, Effect, InboxKind, InboxPriority, LoopPhase, LoopState, Observations, PauseReason,
     PrObs, StopReason, plan,
+};
+pub use regression::{
+    ChangedFile, Deployment, DeploymentStatus, HEALTH_FAILURE_STREAK, HEALTH_MAX_GAP_SECONDS,
+    HealthProgress, HumanReason, MergeCommitFacts, PostMergeRecord, PullRequestFacts, RevertCheck,
+    RevertComparison, RevertFacts, RevertPrRecord, SignalReading, SignalReadings, SignalSource,
+    SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult, WorkflowRun,
+    check_revert_conditions, compare_revert, decide_watch, judge_ci, judge_deployments,
 };
 pub use state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,
