@@ -144,7 +144,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "에이전트 세션을 자동으로 이어가기 위해 AgentFlow가 수행하는 동작입니다.",
   "settings.general.prFeedback": "PR 피드백 자동 전달",
   "settings.general.prFeedbackHelp":
-    "직접 시작한 세션에서 PR 체크 실패, 리뷰어 수정 요청 또는 병합 충돌이 발생하면 에이전트에 알립니다. 커밋당 1회, PR당 최대 3회까지 전달합니다. 프로젝트 대화에서 시작한 작업은 해당 대화에서 후속 처리합니다.",
+    '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용량 한도에 도달하면 초기화 후 이어갑니다. 모든 에이전트 세션에 적용됩니다.",
@@ -759,4 +759,26 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.features.reasonMissingRuntime": "필수 런타임 또는 시스템 샌드박스가 없음",
   "settings.features.reasonUnsupportedPlatform": "이 운영체제에서 지원하지 않음",
   "settings.features.reasonReleasePrerequisiteUnmet": "출시 선행 조건 미충족",
+  "settings.utility.title": "유틸리티 모델",
+  "settings.utility.desc":
+    "보조 작업에 쓸 모델입니다. 설치된 프로바이더로 실행되며 추가 API 키가 필요 없습니다. 자동에서는 모델을 부르지 않고, 제목은 첫 답변 글에서 만들며 후속 제안과 요약은 건너뜁니다.",
+  "settings.utility.model": "모델",
+  "settings.utility.modelHelp": "단발 글 호출을 지원하는 프로바이더만 표시됩니다.",
+  "settings.utility.incapableWarning":
+    "{provider} 프로바이더는 단발 글 호출을 지원하지 않아 보조 작업을 실행할 수 없습니다. 다른 모델을 고르기 전까지 모델이 실행되지 않습니다.",
+  "settings.utility.noCapableProviders":
+    "연결된 프로바이더 중 단발 글 호출을 지원하는 항목이 없습니다. 자동(모델 없음)으로 동작합니다.",
+  "settings.utility.autoPlaceholder": "자동 (모델 없음)",
+  "settings.utility.autoFooter": "자동: 모델 없이 로컬 규칙만 사용",
+  "settings.utility.oneShotUnavailableError":
+    "선택한 프로바이더는 단발 글 호출을 지원하지 않아 보조 모델로 저장할 수 없습니다. 다른 프로바이더나 자동(모델 없음)을 선택하세요.",
+  "settings.utility.job.followups.label": "후속 제안",
+  "settings.utility.job.followups.help": "에이전트가 직접 제안하지 않았을 때 후속 질문을 만듭니다.",
+  "settings.utility.job.sessionTitles.label": "세션 제목",
+  "settings.utility.job.sessionTitles.help": "제목이 없는 세션의 첫 답변에서 짧은 제목을 만듭니다.",
+  "settings.utility.job.noticeSummaries.label": "알림 요약",
+  "settings.utility.job.noticeSummaries.help": "긴 확인 항목에 짧은 요약을 붙입니다.",
+  "settings.utility.job.handoffSummaries.label": "인수인계 요약",
+  "settings.utility.job.handoffSummaries.help":
+    "인수인계 브리프에 세션 작업 내용을 요약합니다. 끄면 마지막 답변을 그대로 씁니다.",
 };

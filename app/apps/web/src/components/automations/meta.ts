@@ -5,15 +5,18 @@ import type {
   AutomationRunStatus,
   AutomationTrigger,
   OverlapPolicy,
+  UiLanguage,
 } from "@codeden/contracts";
 import type { DsStatusTone } from "@/components/ui/badge";
 import { describeCron } from "@/lib/cron";
+import { useLocaleStore } from "@/stores/locale";
 
 /** Plain names of the events an automation can react to (§10), read after "When". */
 export const EVENT_LABEL: Record<AutomationEventName, string> = {
   "session.finished": "A session finishes its work",
   "session.failed": "A session fails",
   "session.needs_input": "A session is waiting on you",
+  "session.pr_feedback": "A session's pull request needs a fix",
   "pr.opened": "A pull request is opened",
   "pr.merged": "A pull request is merged",
   "pr.checks_failed": "A pull request's checks fail",
@@ -64,21 +67,65 @@ const SESSION: Placeholder[] = [
   { token: "{{session.outcome}}", label: "Session outcome" },
 ];
 
+const PR_FEEDBACK: Placeholder[] = [
+  { token: "{{category}}", label: "What needs a fix" },
+  { token: "{{url}}", label: "PR link" },
+  { token: "{{prNumber}}", label: "PR number" },
+  { token: "{{headSha}}", label: "Checked commit" },
+  { token: "{{sessionId}}", label: "Session id" },
+];
+
+const PR_FEEDBACK_KO: Placeholder[] = [
+  { token: "{{category}}", label: "수정이 필요한 항목" },
+  { token: "{{url}}", label: "PR 링크" },
+  { token: "{{prNumber}}", label: "PR 번호" },
+  { token: "{{headSha}}", label: "검사한 커밋" },
+  { token: "{{sessionId}}", label: "세션 ID" },
+];
+
+export function describeEventOption(
+  event: AutomationEventName,
+  lang: UiLanguage = useLocaleStore.getState().language,
+): string {
+  if (lang === "ko" && event === "session.pr_feedback") {
+    return "세션의 PR에 수정이 필요할 때";
+  }
+  const label = EVENT_LABEL[event];
+  return `When ${label.charAt(0).toLowerCase()}${label.slice(1)}`;
+}
+
 /** Placeholders a trigger fills: always the project and date, plus the event's fields. */
-export function placeholdersFor(t: AutomationTrigger): { group: string; items: Placeholder[] }[] {
+export function placeholdersFor(
+  t: AutomationTrigger,
+  lang: UiLanguage = useLocaleStore.getState().language,
+): { group: string; items: Placeholder[] }[] {
   const groups = [{ group: "Always", items: ALWAYS }];
   if (t.type !== "event") return groups;
   if (t.event.startsWith("issue.")) groups.push({ group: "Issue", items: ISSUE });
   if (t.event === "issue.commented") groups.push({ group: "Comment", items: COMMENT });
   if (t.event.startsWith("pr.")) groups.push({ group: "Pull request", items: PR });
-  if (t.event.startsWith("session.")) groups.push({ group: "Session", items: SESSION });
+  if (t.event === "session.pr_feedback")
+    groups.push(
+      lang === "ko"
+        ? { group: "PR 피드백", items: PR_FEEDBACK_KO }
+        : { group: "Pull request feedback", items: PR_FEEDBACK },
+    );
+  else if (t.event.startsWith("session.")) groups.push({ group: "Session", items: SESSION });
   return groups;
 }
 
 /** "Every Monday at 03:00", "When a pull request is opened", "Only when you run it". */
-export function describeTrigger(t: AutomationTrigger): string {
+export function describeTrigger(
+  t: AutomationTrigger,
+  lang: UiLanguage = useLocaleStore.getState().language,
+): string {
   if (t.type === "manual") return "Only when you run it";
-  if (t.type === "event") return `When ${EVENT_LABEL[t.event].toLowerCase()}`;
+  if (t.type === "event") {
+    if (lang === "ko" && t.event === "session.pr_feedback") {
+      return "세션의 PR에 수정이 필요할 때";
+    }
+    return `When ${EVENT_LABEL[t.event].toLowerCase()}`;
+  }
   return describeCron(t.expression);
 }
 
