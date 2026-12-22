@@ -24,6 +24,8 @@ import com.agentflow.mobile.core.network.dto.ProjectAddReceiptDto
 import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorReceiptDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
+import com.agentflow.mobile.core.network.dto.SessionQuestionReceiptDto
+import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
 import com.agentflow.mobile.core.network.dto.SessionToolApprovalsListDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.ToneResponseDto
@@ -188,6 +190,13 @@ interface BotParityApi {
         @Path("approvalId") approvalId: String,
         @Body request: ToolDecisionRequestDto,
     ): Response<ToolDecisionResponseDto>
+
+    @POST("/api/sessions/{sessionId}/respond")
+    suspend fun respondToQuestion(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Body request: SessionQuestionResponseRequestDto,
+    ): Response<SessionQuestionReceiptDto>
 
     @GET("/api/af/review/status")
     suspend fun reviewStatus(

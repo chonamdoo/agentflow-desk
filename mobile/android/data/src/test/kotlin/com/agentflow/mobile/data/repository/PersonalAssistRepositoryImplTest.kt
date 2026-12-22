@@ -410,4 +410,125 @@ class PersonalAssistRepositoryImplTest {
             assertTrue(res is PersonalAssistResult.InvalidPayload)
         }
     }
+
+    private fun actionJson(state: String, sha: String = "sha-v1", expiresAt: Long = 4102444800000L) =
+        """{"actionId":"act-1","approvalId":"apr-1","actionKind":"mail.send","state":"$state","canonicalPayloadSha256":"$sha","effectId":"eff-1","permissionVersion":2,"approvedAt":1800000012000,"expiresAt":$expiresAt}"""
+
+    private fun runActionRequests(
+        scope: String,
+        latest: String,
+        outcomeCode: Int,
+        outcome: String,
+        call: suspend (PersonalAssistRepositoryImpl) -> PersonalAssistResult<PersonalActionSummaryModel>,
+    ): Pair<PersonalAssistResult<PersonalActionSummaryModel>, List<String>> = runBlocking {
+        MockWebServer().use { server ->
+            val requests = CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requests += "${request.method} ${request.path.orEmpty().substringAfterLast("/actions/")} ${request.body.readUtf8()}".trim()
+                    return if (request.method == "GET") {
+                        MockResponse().setBody("""{"action":$latest}""")
+                    } else {
+                        MockResponse().setResponseCode(outcomeCode).setBody(outcome)
+                    }
+                }
+            }
+            val (repo, _) = buildRepo(server, scope)
+            call(repo) to requests.toList()
+        }
+    }
+
+    private val approved = sampleAction(approvedAt = 1800000012000L)
+    private val executeRequest =
+        """POST act-1/execute {"approvalId":"apr-1","canonicalPayloadSha256":"sha-v1","permissionVersion":2,"effectId":"eff-1"}"""
+
+    @Test
+    fun executeRechecksThenPostsTheApprovedBindingOnceAndKeepsUncertainOutcome() {
+        val standard = MobileScope.MOBILE_STANDARD.wire
+        val (done, doneRequests) = runActionRequests(
+            standard, actionJson("pending_approval"), 200, """{"ok":true,"action":${actionJson("succeeded")}}""",
+        ) { it.executePersonalAction(approved) }
+        assertEquals(PersonalActionState.SUCCEEDED, (done as PersonalAssistResult.Success).value.effectiveState)
+        assertEquals(listOf("GET act-1", executeRequest), doneRequests)
+
+        val (uncertain, uncertainRequests) = runActionRequests(
+            standard,
+            actionJson("pending_approval"),
+            502,
+            """{"ok":false,"reconcileRequired":true,"action":${actionJson("outcome_uncertain")}}""",
+        ) { it.executePersonalAction(approved) }
+        assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, (uncertain as PersonalAssistResult.Success).value.effectiveState)
+        assertEquals(listOf("GET act-1", executeRequest), uncertainRequests)
+    }
+
+    @Test
+    fun executeNeverPostsWhenTheActionChangedOrTheScopeIsReadonly() {
+        val standard = MobileScope.MOBILE_STANDARD.wire
+        val execute: suspend (PersonalAssistRepositoryImpl) -> PersonalAssistResult<PersonalActionSummaryModel> =
+            { it.executePersonalAction(approved) }
+        val (claimed, claimedRequests) = runActionRequests(standard, actionJson("claimed"), 200, "{}", execute)
+        assertEquals(PersonalActionState.CLAIMED, (claimed as PersonalAssistResult.AlreadyDecided).latestAction?.effectiveState)
+        assertEquals(listOf("GET act-1"), claimedRequests)
+        val (expired, expiredRequests) =
+            runActionRequests(standard, actionJson("pending_approval", expiresAt = 1L), 200, "{}", execute)
+        assertTrue(expired is PersonalAssistResult.AlreadyDecided)
+        assertEquals(listOf("GET act-1"), expiredRequests)
+        val (changed, changedRequests) =
+            runActionRequests(standard, actionJson("pending_approval", sha = "sha-v2"), 200, "{}", execute)
+        assertTrue(changed is PersonalAssistResult.PermissionChanged)
+        assertEquals(listOf("GET act-1"), changedRequests)
+        val (readonly, readonlyRequests) =
+            runActionRequests(MobileScope.MOBILE_READONLY.wire, actionJson("pending_approval"), 200, "{}", execute)
+        assertTrue(readonly is PersonalAssistResult.Forbidden)
+        assertEquals(emptyList<String>(), readonlyRequests)
+    }
+
+    @Test
+    fun reconcileReadsInconclusiveBodyAndSurfacesRefusal() {
+        val standard = MobileScope.MOBILE_STANDARD.wire
+        val reconcile: suspend (PersonalAssistRepositoryImpl) -> PersonalAssistResult<PersonalActionSummaryModel> =
+            { it.reconcilePersonalAction("act-1") }
+        val (pending, pendingRequests) = runActionRequests(
+            standard, "{}", 503, """{"reconciled":false,"action":${actionJson("outcome_uncertain")}}""", reconcile,
+        )
+        assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, (pending as PersonalAssistResult.Success).value.effectiveState)
+        assertEquals(1, pendingRequests.size)
+        assertTrue(pendingRequests.single().startsWith("POST act-1/reconcile"))
+        val (refused, _) = runActionRequests(
+            standard, "{}", 409, """{"error":{"code":"estop_active","message":"stopped"}}""", reconcile,
+        )
+        assertEquals("estop_active", (refused as PersonalAssistResult.Forbidden).code)
+        val (readonly, readonlyRequests) = runActionRequests(MobileScope.MOBILE_READONLY.wire, "{}", 200, "{}", reconcile)
+        assertTrue(readonly is PersonalAssistResult.Forbidden)
+        assertEquals(emptyList<String>(), readonlyRequests)
+    }
+
+    @Test
+    fun executeRefusalsNameTheCauseAndUnknownCodesStayVisible() {
+        fun refusal(status: Int, code: String): PersonalAssistResult<PersonalActionSummaryModel> = runActionRequests(
+            MobileScope.MOBILE_STANDARD.wire,
+            actionJson("pending_approval"),
+            status,
+            """{"error":{"code":"$code","message":"refused"}}""",
+        ) { it.executePersonalAction(approved) }.first
+
+        val expected = mapOf(
+            (409 to "calendar_conflict_reconfirm_required") to "다른 일정이 있어",
+            (409 to "reauth_required") to "로그인이 풀렸습니다",
+            (409 to "connector_credentials_missing") to "로그인 정보가 없습니다",
+            (404 to "connector_not_found") to "외부 계정을 찾을 수 없습니다",
+            (409 to "action_already_claimed") to "이미 실행 중",
+            (409 to "outcome_uncertain_reconcile_required") to "실행 결과 확인",
+            (503 to "provider_endpoint_unavailable") to "외부 서비스에는 아직",
+            (503 to "source_unavailable") to "외부 서비스에 연결하지 못했습니다",
+            (409 to "a_new_server_code") to "HTTP 409 · a_new_server_code",
+        )
+        expected.forEach { (refused, text) ->
+            val message = (refusal(refused.first, refused.second) as PersonalAssistResult.Failure).message
+            assertTrue("${refused.second}: $message", text in message)
+        }
+        val scope = refusal(403, "insufficient_scope") as PersonalAssistResult.Forbidden
+        assertEquals("insufficient_scope", scope.code)
+        assertTrue(scope.message, "권한을 다시 허용" in scope.message)
+    }
 }
