@@ -10,7 +10,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
@@ -60,6 +62,7 @@ import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
+import com.agentflow.mobile.data.repository.SideChatRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
@@ -90,6 +93,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
@@ -144,6 +148,7 @@ class AndroidWiringServerTest {
         val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
+        val side = SideChatRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
         val workspace = WorkspaceViewModel(
             WorkspaceRepository(hosts, registry, NetworkModule.provideWorkspaceApi(retrofit), expiry) { error("Unexpected note") },
@@ -288,6 +293,10 @@ class AndroidWiringServerTest {
             "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$text\",\"session_id\":\"cl-1\"}'",
         ).joinToString("\n", postfix = "\n"),
     )
+
+    private fun savedItems(sessionId: String, kind: String): List<JsonObject> =
+        call("GET", "/api/sessions/$sessionId").getValue("items").jsonArray
+            .map { it.jsonObject.getValue("item").jsonObject }.filter { it.text("kind") == kind }
 
     private fun newProject(name: String): String {
         val path = File(root, "work/$name").apply { mkdirs() }
@@ -629,6 +638,29 @@ class AndroidWiringServerTest {
             await { spoken() == "회의를 정리했어요." }
         }
         prefs.setReadAloud(false)
+    }
+
+    @Test
+    fun aRealSideQuestionIsAnsweredWithoutTouchingTheConversationAndRefusedForReadonly() {
+        answerWith("마감일부터 계산해요.")
+        val project = newProject("reading-club")
+        val main = newConversation(project, "모임 준비")
+        val refused = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        assertTrue(runBlocking { refused.side.start(refused.host, main, "언제부터 계산해?") }.isFailure)
+
+        val inSheet = hasAnyAncestor(hasTestTag("side-chat-sheet"))
+        onPhone(LastChat(project, main)) { _, _ ->
+            awaitText("모임 준비")
+            await { compose.onAllNodesWithTag("composer-plus-button").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("composer-plus-button").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("composer-side-chat-option").performClick()
+            compose.waitForIdle()
+            compose.onNode(hasSetTextAction() and inSheet).performTextInput("언제부터 계산해?")
+            compose.onNode(hasTestTag("composer-primary-action") and inSheet).performClick()
+            awaitText("마감일부터 계산해요.")
+        }
+        assertEquals(0, savedItems(main, "user_message").size + savedItems(main, "assistant_message").size)
     }
 
     @Test
