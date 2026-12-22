@@ -5097,6 +5097,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Ready {
                 run: "run-12".to_string(),
                 done_sha: "abc123def456".to_string(),
@@ -5136,6 +5137,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-13".to_string(),
                 run: Some("run-13".to_string()),
@@ -5502,6 +5504,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Held {
                 reason: HeldReason::IssueClosed,
                 previous: Box::new(af_factory_core::HeldPreviousStage::Ready {
@@ -6514,6 +6517,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data,
         };
         let pr = PrRef {
@@ -7032,6 +7036,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Ci,
                 run: "run-701".to_string(),
@@ -7471,6 +7476,7 @@ mod tests {
                 protected_touched: false,
                 retry_count: 0,
                 spec_approval: None,
+                post_merge: None,
                 data: StageData::Verifying {
                     substage: VerifySubstage::Ci,
                     run: format!("run-{num}"),
@@ -7795,6 +7801,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 run: "run-701".to_string(),
@@ -7965,6 +7972,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Ready {
                 run: "run-702".to_string(),
                 done_sha: sha_head.clone(),
@@ -8134,6 +8142,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 run: "run-703".to_string(),
@@ -8257,6 +8266,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-901".to_string(),
                 run: Some("run-901".to_string()),
@@ -8444,6 +8454,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-910".to_string(),
                 run: None,
@@ -8649,6 +8660,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-920".to_string(),
                 run: Some("run-920".to_string()),
@@ -8669,6 +8681,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 run: "run-921".to_string(),
@@ -9054,6 +9067,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-930".to_string(),
                 run: Some("run-930".to_string()),
@@ -9069,6 +9083,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Ci,
                 run: "run-931".to_string(),
@@ -9327,6 +9342,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-940".to_string(),
                 run: Some("run-940".to_string()),
@@ -9459,6 +9475,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-950".to_string(),
                 run: Some("run-950".to_string()),
