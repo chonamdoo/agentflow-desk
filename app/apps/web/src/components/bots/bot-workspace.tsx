@@ -2,11 +2,13 @@ import {
   BOT_BROWSER_INTERACT_CAPABILITY,
   BOT_BROWSER_READ_CAPABILITY,
   type BotRealtimeEvent,
+  type BotResultChecklistResponse,
   isBotEnvelope,
   type MaterialRef,
   type PatchBotResultChecklistItemRequest,
   type RoomReplyProgress,
   type StopReason,
+  type UiLanguage,
   type VerifiedScopeReceipt,
   type WorkBoardSnapshot,
   type WorkBoardStreamMessage,
@@ -214,6 +216,66 @@ export type BotInspectorTab = "overview" | "permissions" | "history";
 const fallbackChecklistQueryClient = new QueryClient({
   defaultOptions: { queries: { retry: false } },
 });
+
+type ChecklistFailure = Extract<BotResultChecklistResult, { readonly ok: false }>;
+
+interface ChecklistToggleFailure {
+  readonly itemId: string;
+  readonly requestedChecked: boolean;
+  readonly result: ChecklistFailure;
+}
+
+interface ChecklistServerState {
+  readonly checklist: BotResultChecklistResponse | null;
+  readonly failure: ChecklistFailure | null;
+  readonly toggleFailure: ChecklistToggleFailure | null;
+}
+
+let nextChecklistScope = 0;
+
+const botResultChecklistKey = (scope: number, botId: string, blockId: string) =>
+  ["bot-result-checklist", scope, botId, blockId] as const;
+
+function unconfirmedToggleFailure(
+  lang: UiLanguage,
+  toggleFailure: ChecklistToggleFailure | null | undefined,
+  checklist: BotResultChecklistResponse | null | undefined,
+): ChecklistToggleFailure | null {
+  if (!toggleFailure) return null;
+  const { itemId, requestedChecked, result } = toggleFailure;
+  const serverItem = checklist?.items.find((item) => item.itemId === itemId);
+  if (serverItem?.checked !== requestedChecked) return toggleFailure;
+  return formatChecklistErrorMessage(lang, result.code, result.statusCode).readOnly
+    ? toggleFailure
+    : null;
+}
+
+function withoutChecklistItem(
+  items: Readonly<Record<string, boolean>> | undefined,
+  itemId: string,
+): Record<string, boolean> {
+  return Object.fromEntries(Object.entries(items ?? {}).filter(([id]) => id !== itemId));
+}
+
+function mergeSavedChecklist(
+  current: BotResultChecklistResponse | null | undefined,
+  saved: BotResultChecklistResponse,
+  savedItemId: string,
+): BotResultChecklistResponse {
+  if (!current) return saved;
+  const itemsById = new Map(current.items.map((item) => [item.itemId, item]));
+  for (const item of saved.items) {
+    const known = itemsById.get(item.itemId);
+    if (
+      !known ||
+      item.itemId === savedItemId ||
+      Date.parse(item.updatedAt) > Date.parse(known.updatedAt)
+    ) {
+      itemsById.set(item.itemId, item);
+    }
+  }
+  return { ...saved, items: [...itemsById.values()] };
+}
 
 export interface LiveComputerFrame {
   readonly seq?: number;
@@ -2069,13 +2131,13 @@ export function BotWorkspace({
 
   type ChecklistBlockState = {
     readonly items: Record<string, boolean>;
-    readonly conversationId: string | null;
     readonly readOnly: boolean;
     readonly pendingItemId: string | null;
     readonly error: { readonly code?: string; readonly message: string } | null;
   };
-  const [checklistOverrideByKey, setChecklistOverrideByKey] = useState<
-    Record<string, ChecklistBlockState>
+  const [checklistScope] = useState(() => nextChecklistScope++);
+  const [checklistPendingByKey, setChecklistPendingByKey] = useState<
+    Record<string, Readonly<Record<string, boolean>>>
   >({});
   const [botMaterialBlocked, setBotMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
   const [roomMaterialBlocked, setRoomMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
@@ -2096,156 +2158,144 @@ export function BotWorkspace({
   const checklistQueries = useQueries(
     {
       queries: toggleBlockIds.map((blockId) => ({
-        queryKey: ["bot-result-checklist", activeBot?.botId ?? "", blockId, disconnected ? 0 : 1],
+        queryKey: botResultChecklistKey(checklistScope, activeBot?.botId ?? "", blockId),
         enabled: Boolean(
           ambientQueryClient && activeBot && resultChecklistsSupported && !disconnected,
         ),
         staleTime: 0,
-        gcTime: 0,
         retry: false,
         networkMode: "always" as const,
-        queryFn: ({ signal }: { signal: AbortSignal }) =>
-          checklistLoader(activeBot?.botId ?? "", blockId, signal),
+        queryFn: async ({ signal }: { signal: AbortSignal }): Promise<ChecklistServerState> => {
+          const botId = activeBot?.botId ?? "";
+          const result = await checklistLoader(botId, blockId, signal);
+          const known = checklistQueryClient.getQueryData<ChecklistServerState>(
+            botResultChecklistKey(checklistScope, botId, blockId),
+          );
+          const toggleFailure = known?.toggleFailure ?? null;
+          if (result.ok) {
+            return {
+              checklist: result.checklist,
+              failure: null,
+              toggleFailure: unconfirmedToggleFailure(lang, toggleFailure, result.checklist),
+            };
+          }
+          if (result.statusCode === 404) return { checklist: null, failure: null, toggleFailure };
+          return { checklist: known?.checklist ?? null, failure: result, toggleFailure };
+        },
       })),
     },
     checklistQueryClient,
   );
 
   const checklistStateByKey = useMemo(() => {
-    const out: Record<string, ChecklistBlockState> = { ...checklistOverrideByKey };
+    const out: Record<string, ChecklistBlockState> = {};
     if (!activeBot || !resultChecklistsSupported) return out;
     toggleBlockIds.forEach((blockId, index) => {
       const stateKey = `${activeBot.botId}:${blockId}`;
-      if (out[stateKey]) return;
-      const result = checklistQueries[index]?.data;
-      if (!result) return;
-      if (result.ok) {
-        const itemMap: Record<string, boolean> = {};
-        for (const item of result.checklist.items) {
-          itemMap[item.itemId] = item.checked;
-        }
-        out[stateKey] = {
-          items: itemMap,
-          conversationId: result.checklist.conversationId,
-          readOnly: false,
-          pendingItemId: null,
-          error: null,
-        };
-        return;
+      const server = checklistQueries[index]?.data;
+      const pendingItems = checklistPendingByKey[stateKey];
+      const items: Record<string, boolean> = {};
+      for (const item of server?.checklist?.items ?? []) {
+        items[item.itemId] = item.checked;
       }
-      if (result.statusCode === 404) return;
-      const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
+      const failure =
+        unconfirmedToggleFailure(lang, server?.toggleFailure, server?.checklist)?.result ??
+        server?.failure ??
+        null;
+      const formatted = failure
+        ? formatChecklistErrorMessage(lang, failure.code, failure.statusCode)
+        : null;
       out[stateKey] = {
-        items: {},
-        conversationId: activeConversationId,
-        readOnly: formatted.readOnly,
-        pendingItemId: null,
-        error: { code: result.code, message: formatted.message },
+        items: { ...items, ...pendingItems },
+        readOnly: formatted?.readOnly ?? false,
+        pendingItemId: Object.keys(pendingItems ?? {}).at(-1) ?? null,
+        error: formatted ? { code: failure?.code, message: formatted.message } : null,
       };
     });
     return out;
   }, [
     activeBot,
-    activeConversationId,
-    checklistOverrideByKey,
+    checklistPendingByKey,
     checklistQueries,
     lang,
     resultChecklistsSupported,
     toggleBlockIds,
   ]);
-  const checklistStateRef = useRef(checklistStateByKey);
-  checklistStateRef.current = checklistStateByKey;
-  const checklistSeqRef = useRef(0);
-  const checklistItemSeqRef = useRef<Record<string, number>>({});
-  const checklistPendingItemsRef = useRef<Record<string, Set<string>>>({});
+  const checklistRequestByItemRef = useRef(new Map<string, Promise<BotResultChecklistResult>>());
 
   const handleToggleChecklistItem = useCallback(
     async (botId: string, blockId: string, itemId: string, nextChecked: boolean) => {
       if (!resultChecklistsSupported) return;
       const stateKey = `${botId}:${blockId}`;
       const itemKey = `${stateKey}:${itemId}`;
-      const reqSeq = ++checklistSeqRef.current;
-      checklistItemSeqRef.current[itemKey] = reqSeq;
-      let pendingSet = checklistPendingItemsRef.current[stateKey];
-      if (!pendingSet) {
-        pendingSet = new Set<string>();
-        checklistPendingItemsRef.current[stateKey] = pendingSet;
+      const queryKey = botResultChecklistKey(checklistScope, botId, blockId);
+      const known = checklistQueryClient.getQueryData<ChecklistServerState>(queryKey);
+      const conversationId = known?.checklist?.conversationId ?? activeConversationId;
+      if (known?.toggleFailure) {
+        checklistQueryClient.setQueryData<ChecklistServerState>(queryKey, {
+          ...known,
+          toggleFailure: null,
+        });
       }
-      pendingSet.add(itemId);
-      const prevBlock = checklistStateRef.current[stateKey];
-      const baseItems = prevBlock?.items ?? {};
-      const prevChecked = baseItems[itemId] ?? !nextChecked;
-      const effectiveConversationId =
-        prevBlock?.conversationId ?? activeConversationId ?? undefined;
-      setChecklistOverrideByKey((prev) => ({
+      setChecklistPendingByKey((prev) => ({
         ...prev,
-        [stateKey]: {
-          items: { ...baseItems, ...(prev[stateKey]?.items ?? {}), [itemId]: nextChecked },
-          conversationId:
-            prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
-          readOnly: prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false,
-          pendingItemId: itemId,
-          error: null,
-        },
+        [stateKey]: { ...withoutChecklistItem(prev[stateKey], itemId), [itemId]: nextChecked },
       }));
       const patcher = onToggleResultChecklistItem ?? patchBotResultChecklistItem;
-      const result = await patcher(botId, blockId, itemId, {
-        checked: nextChecked,
-        ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
-      });
-      const isLatestForItem = checklistItemSeqRef.current[itemKey] === reqSeq;
-      if (isLatestForItem) {
-        pendingSet.delete(itemId);
-      }
-      const nextPendingItemId = pendingSet.size > 0 ? (Array.from(pendingSet)[0] ?? null) : null;
-      if (result.ok) {
-        setChecklistOverrideByKey((prev) => {
-          const mergedItems: Record<string, boolean> = {
-            ...baseItems,
-            ...(prev[stateKey]?.items ?? {}),
-          };
-          for (const item of result.checklist.items) {
-            const otherKey = `${stateKey}:${item.itemId}`;
-            const otherSeq = checklistItemSeqRef.current[otherKey] ?? 0;
-            if (item.itemId === itemId) {
-              if (isLatestForItem) {
-                mergedItems[item.itemId] = item.checked;
-              }
-            } else if (!pendingSet.has(item.itemId) && otherSeq <= reqSeq) {
-              mergedItems[item.itemId] = item.checked;
+      const send = async (): Promise<BotResultChecklistResult> => {
+        try {
+          return await patcher(botId, blockId, itemId, {
+            checked: nextChecked,
+            ...(conversationId ? { conversationId } : {}),
+          });
+        } catch {
+          return { ok: false, error: "Failed to save checklist item" };
+        }
+      };
+      const requests = checklistRequestByItemRef.current;
+      const earlierRequest = requests.get(itemKey);
+      const request = earlierRequest ? earlierRequest.then(send) : send();
+      requests.set(itemKey, request);
+      const result = await request;
+
+      const shouldRefetch = !result.ok || checklistQueryClient.isFetching({ queryKey }) > 0;
+      const earlierFailure =
+        checklistQueryClient.getQueryData<ChecklistServerState>(queryKey)?.toggleFailure ?? null;
+      await checklistQueryClient.cancelQueries({ queryKey });
+      const isLatestRequest = requests.get(itemKey) === request;
+      checklistQueryClient.setQueryData<ChecklistServerState>(queryKey, (current) =>
+        result.ok
+          ? {
+              checklist: mergeSavedChecklist(current?.checklist, result.checklist, itemId),
+              failure: null,
+              toggleFailure: earlierFailure,
             }
-          }
-          return {
-            ...prev,
-            [stateKey]: {
-              items: mergedItems,
-              conversationId: result.checklist.conversationId,
-              readOnly: false,
-              pendingItemId: nextPendingItemId,
-              error: prev[stateKey]?.error ?? null,
+          : {
+              checklist: current?.checklist ?? null,
+              failure: current?.failure ?? null,
+              toggleFailure: isLatestRequest
+                ? { itemId, requestedChecked: nextChecked, result }
+                : earlierFailure,
             },
-          };
-        });
-        return;
+      );
+      if (isLatestRequest) {
+        requests.delete(itemKey);
+        setChecklistPendingByKey((prev) => ({
+          ...prev,
+          [stateKey]: withoutChecklistItem(prev[stateKey], itemId),
+        }));
       }
-      if (!isLatestForItem) {
-        return;
+      if (shouldRefetch) {
+        void checklistQueryClient.invalidateQueries({ queryKey });
       }
-      const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
-      setChecklistOverrideByKey((prev) => ({
-        ...prev,
-        [stateKey]: {
-          items: { ...baseItems, ...(prev[stateKey]?.items ?? {}), [itemId]: prevChecked },
-          conversationId:
-            prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
-          readOnly:
-            formatted.readOnly || (prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false),
-          pendingItemId: nextPendingItemId,
-          error: { code: result.code, message: formatted.message },
-        },
-      }));
     },
-    [activeConversationId, lang, onToggleResultChecklistItem, resultChecklistsSupported],
+    [
+      activeConversationId,
+      checklistQueryClient,
+      checklistScope,
+      onToggleResultChecklistItem,
+      resultChecklistsSupported,
+    ],
   );
 
   const selectBot = (botId: string) => {

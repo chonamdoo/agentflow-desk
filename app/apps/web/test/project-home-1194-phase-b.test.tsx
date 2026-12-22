@@ -1668,6 +1668,261 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
     expect(venueSwitch.getAttribute("aria-checked")).toBe("true");
     expect(cateringSwitch.getAttribute("aria-checked")).toBe("true");
   });
+
+  async function renderServerChecklist() {
+    const server = new Map<string, boolean>([
+      ["item-venue", false],
+      ["item-catering", true],
+    ]);
+    const readServer = (): BotResultChecklistResult => ({
+      ok: true,
+      checklist: {
+        botId: "bot-event",
+        blockId: "blk-event-checklist",
+        conversationId: "conv-event-1",
+        items: Array.from(server.entries()).map(([itemId, checked]) => ({
+          itemId,
+          checked,
+          updatedAt: "2026-12-14T06:20:00Z",
+        })),
+        isRunDoneTruth: false,
+        createsApproval: false,
+      },
+    });
+    const onLoad = vi.fn(async (): Promise<BotResultChecklistResult> => readServer());
+    const patches: Array<{
+      readonly itemId: string;
+      readonly checked: boolean;
+      readonly settle: (result: BotResultChecklistResult) => void;
+    }> = [];
+    const onToggle = vi.fn(
+      (
+        _botId: string,
+        _blockId: string,
+        itemId: string,
+        body: PatchBotResultChecklistItemRequest,
+      ) =>
+        new Promise<BotResultChecklistResult>((resolve) => {
+          patches.push({ itemId, checked: body.checked, settle: resolve });
+        }),
+    );
+    const view = renderWithClient(
+      <BotWorkspace
+        bots={[SAMPLE_BOT]}
+        rooms={[]}
+        studios={[]}
+        needsYouCards={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+        selectedBotId="bot-event"
+        activeConversationId="conv-event-1"
+        genUiBlocks={[SAMPLE_CHECKLIST_GENUI_ROW]}
+        onLoadResultChecklist={onLoad}
+        onToggleResultChecklistItem={onToggle}
+      />,
+      makeBotClient(makePhaseBCapabilities({ resultChecklists: true })),
+    );
+    const venue = await screen.findByRole("switch", { name: "장소 계약 확인" });
+    const catering = await screen.findByRole("switch", { name: "다과 주문 확정" });
+    await waitFor(() => {
+      expect(catering.getAttribute("aria-checked")).toBe("true");
+    });
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+
+    const runAndFlush = (action: () => void) =>
+      act(async () => {
+        action();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    const refetch = () =>
+      runAndFlush(() => {
+        void view.queryClient.invalidateQueries({ queryKey: ["bot-result-checklist"] });
+      });
+    return { server, readServer, onLoad, patches, venue, catering, runAndFlush, refetch };
+  }
+
+  it("shows the saved server value after a checklist toggle response is lost and the client reconnects", async () => {
+    const { server, readServer, onLoad, patches, venue, catering, runAndFlush, refetch } =
+      await renderServerChecklist();
+    let reachable = true;
+    onLoad.mockImplementation(async () =>
+      reachable ? readServer() : { ok: false, error: "unreachable" },
+    );
+
+    fireEvent.click(venue);
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+    server.set("item-venue", true);
+    reachable = false;
+    await runAndFlush(() => patches[0]?.settle({ ok: false, error: "unreachable" }));
+
+    const notice = await screen.findByTestId("bot-checklist-error");
+    expect(notice.textContent).toBe("체크 상태를 저장하지 못해 이전 상태로 되돌렸습니다.");
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+    expect(catering.getAttribute("aria-checked")).toBe("true");
+
+    await runAndFlush(() => useConnectionStore.setState({ disconnected: true }));
+    expect(catering.getAttribute("aria-checked")).toBe("true");
+
+    reachable = true;
+    await runAndFlush(() => useConnectionStore.setState({ disconnected: false }));
+    await waitFor(() => {
+      expect(venue.getAttribute("aria-checked")).toBe("true");
+    });
+    expect(catering.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByTestId("bot-checklist-error")).toBeNull();
+
+    server.set("item-venue", false);
+    await refetch();
+    await waitFor(() => {
+      expect(venue.getAttribute("aria-checked")).toBe("false");
+    });
+    expect(catering.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByTestId("bot-checklist-error")).toBeNull();
+  });
+
+  it("keeps a read-only checklist blocked even when the server value matches the refused toggle", async () => {
+    const { server, patches, venue, runAndFlush, refetch } = await renderServerChecklist();
+
+    fireEvent.click(venue);
+    await runAndFlush(() =>
+      patches[0]?.settle({
+        ok: false,
+        error: "readonly token",
+        statusCode: 403,
+        code: "readonly_forbidden",
+      }),
+    );
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+
+    server.set("item-venue", true);
+    await refetch();
+    await waitFor(() => {
+      expect(venue.getAttribute("aria-checked")).toBe("true");
+    });
+    expect(screen.getByTestId("bot-checklist-error").getAttribute("data-error-code")).toBe(
+      "readonly_forbidden",
+    );
+    expect((venue as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("keeps an in-flight checklist toggle against older refetches while other items follow the server", async () => {
+    const { server, readServer, onLoad, patches, venue, catering, runAndFlush, refetch } =
+      await renderServerChecklist();
+
+    fireEvent.click(venue);
+    server.set("item-catering", false);
+    await refetch();
+    await waitFor(() => {
+      expect(catering.getAttribute("aria-checked")).toBe("false");
+    });
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+
+    const olderRead = readServer();
+    let releaseOlderRead: (() => void) | undefined;
+    onLoad.mockImplementationOnce(
+      () =>
+        new Promise<BotResultChecklistResult>((resolve) => {
+          releaseOlderRead = () => resolve(olderRead);
+        }),
+    );
+    await refetch();
+    expect(releaseOlderRead).toBeDefined();
+
+    server.set("item-venue", true);
+    await runAndFlush(() => patches[0]?.settle(readServer()));
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+    await runAndFlush(() => releaseOlderRead?.());
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+    expect(catering.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("rolls back a rejected checklist toggle with its notice and still accepts later server values", async () => {
+    const { server, readServer, onLoad, patches, venue, catering, runAndFlush, refetch } =
+      await renderServerChecklist();
+    onLoad.mockImplementation(async () => ({ ok: false, error: "failed", statusCode: 500 }));
+
+    fireEvent.click(venue);
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+    await runAndFlush(() =>
+      patches[0]?.settle({
+        ok: false,
+        error: "approval block conflict",
+        statusCode: 409,
+        code: "checklist_approval_block_conflict",
+      }),
+    );
+
+    const notice = await screen.findByTestId("bot-checklist-error");
+    expect(notice.getAttribute("data-error-code")).toBe("checklist_approval_block_conflict");
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+    expect(catering.getAttribute("aria-checked")).toBe("true");
+
+    server.set("item-catering", false);
+    onLoad.mockImplementation(async () => readServer());
+    await refetch();
+    await waitFor(() => {
+      expect(catering.getAttribute("aria-checked")).toBe("false");
+    });
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("bot-checklist-error").getAttribute("data-error-code")).toBe(
+      "checklist_approval_block_conflict",
+    );
+
+    server.set("item-venue", true);
+    await refetch();
+    await waitFor(() => {
+      expect(venue.getAttribute("aria-checked")).toBe("true");
+    });
+  });
+
+  it("shows a checklist change from another device after a local toggle was saved", async () => {
+    const { server, readServer, patches, venue, catering, runAndFlush, refetch } =
+      await renderServerChecklist();
+
+    fireEvent.click(venue);
+    server.set("item-venue", true);
+    await runAndFlush(() => patches[0]?.settle(readServer()));
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+
+    server.set("item-venue", false);
+    server.set("item-catering", false);
+    await refetch();
+    await waitFor(() => {
+      expect(venue.getAttribute("aria-checked")).toBe("false");
+      expect(catering.getAttribute("aria-checked")).toBe("false");
+    });
+  });
+
+  it("sends repeated toggles of one checklist item in order and rolls back to the last saved value", async () => {
+    const { server, readServer, patches, venue, catering, runAndFlush } =
+      await renderServerChecklist();
+    const venuePatches = () => patches.filter((patch) => patch.itemId === "item-venue");
+
+    fireEvent.click(venue);
+    fireEvent.click(catering);
+    fireEvent.click(venue);
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+    expect(venuePatches().map((patch) => patch.checked)).toEqual([true]);
+
+    server.set("item-venue", true);
+    await runAndFlush(() => venuePatches()[0]?.settle(readServer()));
+    expect(venuePatches().map((patch) => patch.checked)).toEqual([true, false]);
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+
+    await runAndFlush(() =>
+      venuePatches()[1]?.settle({
+        ok: false,
+        error: "forbidden",
+        statusCode: 403,
+        code: "forbidden",
+      }),
+    );
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+    expect(catering.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("bot-checklist-error").getAttribute("data-error-code")).toBe(
+      "forbidden",
+    );
+  });
 });
 
 describe("Issue #1193 Web Localization: 390 /new Korean mode zero English leaks", () => {
