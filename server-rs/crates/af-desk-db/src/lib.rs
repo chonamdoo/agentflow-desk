@@ -70,6 +70,7 @@ pub mod tool_schema;
 pub mod types;
 pub mod validation;
 pub mod work_items;
+pub mod workflow_routine_webhook;
 pub mod worktree_claims;
 pub mod write;
 pub mod write_bots;
@@ -226,6 +227,17 @@ pub use work_items::{
     UpsertSessionWorkItemInput, UpsertSessionWorkItemOutcome, WORK_ITEM_STATUS_BLOCKED,
     WORK_ITEM_STATUS_DROPPED_BY_USER, WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN,
     WORK_ITEM_STATUS_VERIFIED_DONE, WORK_ITEM_USER_CONFIRMED_EVIDENCE, WorkItemActor,
+};
+pub use workflow_routine_webhook::{
+    BotWorkflowModelHandoffStore, BotWorkflowTriggerDedupStore, ClaimPendingWebhookBotWakesInput,
+    ClaimRoutineWakeSlotInput, ClaimWorkflowModelHandoffInput, ClaimWorkflowTriggerInput,
+    ClaimedWorkflowModelHandoff, CompleteWebhookBotWakeInput, FailWebhookBotWakeInput,
+    FailWorkflowModelHandoffInput, FinishWorkflowModelHandoffInput,
+    FinishWorkflowModelHandoffOutcome, ModelHandoffKind, ModelHandoffReviewVerdict,
+    RoutineWakeClaimOutcome, RoutineWakeCursorRecord, RoutineWakeCursorStore,
+    WebhookBotWakeEnqueueOutcome, WebhookBotWakeJobRecord, WebhookBotWakeStore,
+    WebhookDeliveryWakeInput, WorkflowModelHandoffClaimRecord, WorkflowTriggerClaimOutcome,
+    WorkflowTriggerFiringRecord, WorkflowTriggerKind,
 };
 pub use write::CreateQaRequestOutcome;
 pub use write_sessions::{
