@@ -333,15 +333,20 @@ impl Server<'_> {
         http_json(self.base_url, "GET", &path, HOST_TOKEN, None)
     }
 
-    fn task(&self, pm: &str, name: &str) -> Value {
-        let (_, board) = self.work_tasks(pm);
+    fn task(&self, pm: &str, name: &str) -> Result<Value, String> {
+        let (status, board) = self.work_tasks(pm);
         board["tasks"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|task| task["ref"] == name)
             .cloned()
-            .unwrap_or_default()
+            .ok_or_else(|| format!("no {name} in the list: {status} {board}"))
+    }
+
+    fn finished(&self, pm: &str, name: &str) -> bool {
+        self.task(pm, name)
+            .is_ok_and(|task| task["status"] == "done")
     }
 }
 
@@ -389,26 +394,37 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
             {"id": project, "path": place, "cards": [], "runs": []}
         ]}),
     );
-    let bound = server.ok(
+    server.ok(
         "POST",
         &format!("/api/orchestration/projects/{project}/pm"),
         Some(json!({"provider": "claude"})),
     );
-    let plain = server.ok(
-        "POST",
-        "/api/sessions",
-        Some(json!({
-            "projectId": project, "provider": "claude", "model": MODEL,
-            "autonomy": "supervised", "role": "pm", "title": "나누지 않은 대화"
-        })),
-    );
-    World {
-        pm: bound["session"]["id"].as_str().expect("pm id").to_string(),
-        plain: plain["sessionId"]
+    let conversation = |title: &str| {
+        let created = server.ok(
+            "POST",
+            "/api/sessions",
+            Some(json!({
+                "projectId": project, "provider": "claude", "model": MODEL,
+                "autonomy": "supervised", "role": "pm", "title": title
+            })),
+        );
+        let id = created["sessionId"]
             .as_str()
-            .or_else(|| plain["session"]["id"].as_str())
-            .expect("plain id")
-            .to_string(),
+            .or_else(|| created["session"]["id"].as_str())
+            .expect("session id")
+            .to_string();
+        server.ok(
+            "POST",
+            &format!("/api/sessions/{id}/messages"),
+            Some(json!({"text": "안녕하세요"})),
+        );
+        id
+    };
+    let pm = conversation("봄 모집");
+    let plain = conversation("나누지 않은 대화");
+    World {
+        pm,
+        plain,
         server,
         provider,
     }
@@ -862,16 +878,17 @@ async fn a_plan_is_asked_and_approved(
             provider.holds("poster") && provider.holds("copy")
         })
         .await?;
+    let last = world.server.task(&world.pm, "post")?;
     check(
-        world.server.task(&world.pm, "post")["status"] == "waiting",
-        "the last task must wait for the two before it",
+        last["status"] == "waiting",
+        &format!("the last task must wait for the two before it: {last}"),
     )
 }
 
 async fn a_result_is_chosen(stage: &mut Stage<'_>, world: &World<'_>) -> Result<(), String> {
     world.provider.release("poster");
     let request = stage.ready_request("시안을 골라 주세요").await?;
-    let task = world.server.task(&world.pm, "poster");
+    let task = world.server.task(&world.pm, "poster")?;
     let session = task["sessionId"].as_str().unwrap_or_default().to_string();
     stage.shows(
         &[
@@ -920,9 +937,7 @@ async fn a_result_is_chosen(stage: &mut Stage<'_>, world: &World<'_>) -> Result<
         .await?;
     let (server, pm) = (&world.server, world.pm.as_str());
     stage
-        .until_real("the poster is done", || {
-            server.task(pm, "poster")["status"] == "done"
-        })
+        .until_real("the poster is done", || server.finished(pm, "poster"))
         .await?;
     let path = format!(
         "/api/sessions/{pm}/work-tasks/{}",
@@ -996,13 +1011,13 @@ async fn a_result_is_sent_back_and_then_approved(
         })
         .await?;
     check(
-        world.server.task(&world.pm, "copy")["status"] == "done",
+        world.server.finished(&world.pm, "copy"),
         "an approved result must finish its task",
     )
 }
 
 async fn paused_work_resumes_once(stage: &mut Stage<'_>, world: &World<'_>) -> Result<(), String> {
-    let task = world.server.task(&world.pm, "post");
+    let task = world.server.task(&world.pm, "post")?;
     let id = task["id"].as_str().unwrap_or_default().to_string();
     let session = task["sessionId"].as_str().unwrap_or_default().to_string();
     stage.press_row(&id, &session)?;

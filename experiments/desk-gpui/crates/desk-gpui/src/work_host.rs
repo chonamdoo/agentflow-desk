@@ -237,7 +237,7 @@ impl DeskApp {
             }
             WorkRequestAction::OpenInBrowser(draft_id) => {
                 match requests.write_draft_page(request_id, &draft_id) {
-                    Some(url) => cx.open_url(&url),
+                    Some(page) => cx.open_with_system(&page),
                     None => requests.fail(
                         request_id,
                         "브라우저에서 열지 못했어요. 잠시 뒤 다시 해 주세요.".to_string(),
@@ -340,7 +340,7 @@ impl DeskApp {
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn work_board(&self) -> Option<&Arc<WorkBoard>> {
+    pub(crate) fn work_board(&self) -> Option<&Arc<crate::work_board::WorkBoard>> {
         self.work.board.board()
     }
 

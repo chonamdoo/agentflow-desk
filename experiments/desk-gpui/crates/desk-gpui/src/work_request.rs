@@ -186,7 +186,6 @@ pub struct WorkRequest {
     pub id: String,
     pub session_id: String,
     pub task_title: String,
-    pub title: String,
     pub note: Option<String>,
     pub content: WorkRequestContent,
 }
@@ -241,7 +240,6 @@ impl WorkRequest {
                 .get("task")
                 .and_then(|task| text(task, "title"))
                 .unwrap_or_default(),
-            title: text(request, "title")?,
             note,
             content,
         })
@@ -432,7 +430,7 @@ impl WorkRequestState {
         }
     }
 
-    pub fn write_draft_page(&self, request_id: &str, draft_id: &str) -> Option<String> {
+    pub fn write_draft_page(&self, request_id: &str, draft_id: &str) -> Option<PathBuf> {
         let card = self
             .cards
             .iter()
@@ -447,8 +445,7 @@ impl WorkRequestState {
             WorkRequestContent::Approval(draft) => draft,
             _ => return None,
         };
-        let path = draft.write_browser_page(request_id).ok()?;
-        url::Url::from_file_path(path).ok().map(String::from)
+        draft.write_browser_page(request_id).ok()
     }
 
     pub fn begin_typed(&mut self, request_id: &str) -> Option<(String, WorkAnswer)> {
