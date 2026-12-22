@@ -22,10 +22,10 @@
 | 공장 루프의 `maxFixAttempts` 기본값과 상한은 `2`(`MAX_FACTORY_FIX_ATTEMPTS`)다 | `app/packages/contracts/src/factory-api.ts:353`, `app/packages/contracts/src/checks.ts:7` |
 | 일반 세션 턴 시작 경로는 `spawn_session_turn_with_provenance`다 | `server-rs/crates/af-desk-server/src/session_runner.rs:8338` |
 | `TurnProvenance`는 `attended`와 `grant`만 가지며 `AutonomyLevel`을 갖지 않는다. `build_session_autonomy_input`은 현재 설정만 읽는다 | `server-rs/crates/af-desk-server/src/policy_shadow.rs:149`, `:960`, `server-rs/crates/af-policy/src/lib.rs:140-159` |
-| `resolve_unattended_automation_stop_flags`는 비자동화 세션에서 `(false, false)`를 반환하고 `projects.kill_switch`를 읽지 않는다. 프로젝트 정지는 `set_project_kill_switch`(`POST /api/projects/:projectId/kill-switch`)가 `projects.kill_switch`에 저장한다 | `server-rs/crates/af-desk-server/src/policy_shadow.rs:1941`, `:1982-1985`, `server-rs/crates/af-desk-db/src/factory.rs:856`, `server-rs/crates/af-desk-server/src/factory/mod.rs:255`, `:568` |
+| `resolve_unattended_automation_stop_flags`는 비자동화 세션에서 `(false, false)`를 반환하고 `projects.kill_switch`를 읽지 않는다. 프로젝트 정지는 `set_project_kill_switch`(`POST /api/projects/:projectId/kill-switch`)와 `update_project`(`PATCH /api/projects/:id`) 두 경로가 `projects.kill_switch`에 저장한다 | `server-rs/crates/af-desk-server/src/policy_shadow.rs:1941`, `:1982-1985`, `server-rs/crates/af-desk-db/src/factory.rs:856`, `server-rs/crates/af-desk-server/src/factory/mod.rs:255`, `:568`, `server-rs/crates/af-desk-db/src/write.rs:468-473`, `server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:347` |
 | `usage_ledger`에는 `origin` 열이 없고 기존 `turn_kind` 열(기본 `'normal'`, `CHECK` 제약 없음)이 있다. 현재 세션 턴 기록은 `turn_kind: None`을 넘긴다 | `server-rs/crates/af-desk-db/migrations/20261204090000_usage_cache_metrics/migration.sql:1`, `server-rs/crates/af-desk-db/src/write_usage.rs:109`, `:612-613`, `:641-650`, `server-rs/crates/af-desk-db/src/read.rs:2462`, `server-rs/crates/af-desk-server/src/session_runner.rs:6639` |
 | 소유자 승인 주체 판정 함수는 `is_owner_approval_actor`(`desktop_owner:`, `ssh_attach:`)다 | `server-rs/crates/af-desk-server/src/oncall_repro.rs:381` |
-| `af-desk-server`의 `reap_process_group_async`는 `is_safe_child_pgid`와 생존 여부만 본다. 신원 검증형 `ProcessIdentity`·`current_boot_id`·`capture_process_identity`·`verify_process_identity`·`reap_verified_process_group_async`는 `af-qa-node`에 있으며 `af-desk-server/Cargo.toml`은 아직 이에 의존하지 않는다 | `server-rs/crates/af-desk-server/src/providers/drivers.rs:2410`, `:2517`, `server-rs/crates/af-qa-node/src/journal.rs:29-34`, `server-rs/crates/af-qa-node/src/executor.rs:904`, `:935`, `:1005`, `:1126`, `:1160-1165` |
+| `af-desk-server`의 `reap_process_group_async`는 `is_safe_child_pgid`와 생존 여부만 본다(살아 있는 서버의 보유 자식 핸들 정리용). 재시작 뒤 검증에 쓸 `current_boot_id`와 `lstart` 조회는 `af-qa-node`에 있으며 `af-desk-server/Cargo.toml`은 아직 이에 의존하지 않는다. macOS 실측에서 `sh -c "sleep 5"`의 `comm`은 `exec` 뒤 바뀌고 시스템 셸 환경 변수는 `ps`로 읽히지 않으므로 `exe`/`comm`과 환경 표식은 쓰지 않는다 | `server-rs/crates/af-desk-server/src/providers/drivers.rs:2410`, `:2517`, `server-rs/crates/af-qa-node/src/executor.rs:904`, `:959` |
 | 오프라인 백업 복원 정화 함수 `sanitize_and_verify_restored_desk_db`는 `post_restore_generation`을 새 UUID로 바꾸고 `estop_epoch`를 1 올린다 | `server-rs/crates/af-desk-server/src/host_adopt.rs:1755`, `:2507`, `:2530` |
 | `redact_sensitive_text`는 `DEFAULT_PREVIEW_LIMIT = 200`으로 잘라 8KB 전달에 쓸 수 없다. `redact_sensitive_text_untruncated`는 200자 절단 없이 비밀을 가린다 | `server-rs/crates/af-redact/src/lib.rs:58`, `server-rs/crates/af-redact/src/lib.rs:2134`, `server-rs/crates/af-redact/src/lib.rs:2141` |
 | `ProviderDescriptor`는 정적 능력 표다. `Capabilities`에는 현재 일반 코딩 세션 이어 보내기 필드가 없다(`supports_isolated_bot_resume`는 격리 봇 전용이다) | `server-rs/crates/af-desk-server/src/providers/mod.rs:725`, `server-rs/crates/af-desk-server/src/providers/mod.rs:1110-1122` |
@@ -56,15 +56,15 @@
 2. **명령 신뢰**: 소유자(`is_owner_approval_actor`)가 내용을 보고 승인한 SHA-256 해시와 일치할 때만 실행한다. 바뀌면 다시 승인받는다. `PATCH /api/settings`로 `projects.<pid>.completionChecks`를 보내면(부모 객체 우회 포함) `400 invalid_settings_patch`로 거절한다. 기능 표지 `sessions.completion_checks`가 `disabled`인 동안에도 소유자 승인 철회는 `DELETE /api/projects/:projectId/completion-checks`(게이트 예외)로 허용한다.
 3. **실행 조건**: 정상 종료한 쓰기 가능 코딩 턴에서 코드 지문이 바뀌었을 때만 연쇄를 시작한다. 그 밖의 턴은 검사 0, 자동 턴 0이다.
 4. **작은 작업**: 문서·문구 변경도 검사를 건너뛰지 않는다. 통과하면 모델 호출은 0회다.
-5. **상한과 영속성**: 반환은 최대 3회다. 같은 (코드 지문, 실패 서명)이면 조기 중단한다. 횟수·해시·마지막 결과·`auto_turn_ids_json`·원래 권한(`origin_elevation_grant`, `origin_autonomy`)·`estop_epoch`·`stop_detail`·프로세스 신원 6열(`check_pgid`, `check_boot_id`, `check_leader_lstart`, `check_leader_exe`, `check_owner_marker`, `check_restore_generation`, 전수 `NULL` 또는 전수 `NOT NULL`)은 `completion_check_chains` 표에 저장한다.
+5. **상한과 영속성**: 반환은 최대 3회다. 같은 (코드 지문, 실패 서명)이면 조기 중단한다. 횟수·해시·마지막 결과·`auto_turn_ids_json`·원래 권한(`origin_elevation_grant`, `origin_autonomy`)·`estop_epoch`·`stop_detail`·프로세스 신원 4열(`check_pgid`, `check_boot_id`, `check_leader_lstart`, `check_restore_generation`, 전수 `NULL` 또는 전수 `NOT NULL`)은 `completion_check_chains` 표에 저장한다.
 6. **사용자 우선**: 검사 중·대기 중 사용자 메시지나 취소가 오면 자동 재시도를 멈추고, `retry_queued` 상태면 대기 턴도 같은 트랜잭션에서 지운다. `retry_running` 상태는 `cancel`과 `estop` 외에는 즉시 닫지 않고 자동 턴 종료 시 닫는다.
-7. **정지와 권한**: `estop`(`estop_epoch` 고정 포함), `project_paused`(`projects.kill_switch` 직접 조회 및 `set_project_kill_switch` 트랜잭션 기록), `provider_disabled`, `usage_limit`(사건 시점 미기록, 자동 턴 시작 직전 판정 전용), `policy_denied`(§30.2 순서 1–7 거부 코드와 `stop_detail` 기록; `host_boot_hold`는 대기), `AFDESK_B_OFF=1`·표지 비활성(`feature_disabled`, 부팅 정리·대기 턴 삭제·재활성 후 비재개)을 시작 지점마다 다시 확인한다. 자동 턴은 DB에 고정한 `origin_elevation_grant`와 `origin_autonomy`를 각각 `narrow_elevation_grant`와 `min`으로 좁힌 값만 쓰며(`attended: false`), 무인 쓰기 불가(`read_only`·`supervised`)면 자동 턴 없이 `failed`/`retry_unavailable`(`stop_detail = 'unattended_write_unavailable'`)로 닫는다.
+7. **정지와 권한**: `estop`(`estop_epoch` 고정 포함), `project_paused`(`projects.kill_switch` 직접 조회 및 `set_project_kill_switch`·`update_project` 두 경로의 동일 트랜잭션 기록), `provider_disabled`, `usage_limit`(사건 시점 미기록, 자동 턴 시작 직전 판정 전용), `policy_denied`(§30.2 순서 1–7 거부 코드와 `stop_detail` 기록; `host_boot_hold`는 대기), `AFDESK_B_OFF=1`·표지 비활성(`feature_disabled`, 부팅 정리·대기 턴 삭제·재활성 후 비재개)을 시작 지점마다 다시 확인한다. 자동 턴은 DB에 고정한 `origin_elevation_grant`와 `origin_autonomy`를 각각 `narrow_elevation_grant`와 `min`으로 좁힌 값만 쓰며(`attended: false`), 무인 쓰기 불가(`read_only`·`supervised`)면 자동 턴 없이 `failed`/`retry_unavailable`(`stop_detail = 'unattended_write_unavailable'`)로 닫는다.
 8. **비용과 직접 API**: 자동 턴 사용량은 기존 표·열을 바꾸지 않고 기존 `usage_ledger.turn_kind` 열에 `"completion_check"`를 기록해 따로 합산하며 `usage_ledger.initiator_kind`(§26.7)는 바꾸지 않는다. 자동 턴 ID 목록은 `completion_check_chains.auto_turn_ids_json`에 저장한다. 직접 API 런타임은 `§26.7 P14`에 따라 자동 재시도를 빼고 결과만 남긴다.
 9. **전달 내용**: 실패한 명령·종료 코드·시간 초과·로그 끝 8KB(8,192바이트)만 신뢰하지 않는 자료로 표시해 보낸다. 기존 `redact_sensitive_text`는 200자 절단(`DEFAULT_PREVIEW_LIMIT`)이 있어 쓰지 않고, **`redact_sensitive_text_untruncated`**(`server-rs/crates/af-redact/src/lib.rs:2141`)로 먼저 비밀을 가린 뒤 끝 8KB를 UTF-8 경계에서 자른다.
 10. **완료 의미**: 결과는 `passed`("검사 통과"), `failed`("검사 실패"), `not_run`("실행하지 못함") 세 가지뿐이며 `run.done`과 `af` 원장을 바꾸지 않는다.
 11. **중복 실행**: 고객 CLI 종료 훅을 찾거나 끄지 않는다. 설정 화면에서 `duplicateHookNotice: true`로 알린다.
 12. **프로바이더 분기 금지(서술자 전용)**: 어떤 코드도 프로바이더 이름 문자열로 동작을 가르지 않는다. 같은 세션 이어 보내기 가능 여부와 직접 API 여부는 모두 정적 서술자(`ProviderDescriptor.capabilities`)와 레지스트리 등록부로만 판정한다. 현재 `Capabilities`에 일반 코딩 세션 이어 보내기 필드가 없으므로 `#2526`이 전용 불리언 필드를 추가한다(`supports_isolated_bot_resume`는 격리 봇 전용이므로 재사용하지 않는다).
-13. **실행 환경**: 세션 작업 폴더에서 서버 비밀 환경 변수를 빼고 `PATH`, `HOME`, `LANG`, `TMPDIR`, `CI=1`, 비비밀 소유 표식 `AFDESK_CHECK_OWNER`만 넘긴다. 프로젝트당 동시 1개. 저장된 `check_pgid`는 기존 `reap_process_group_async`로 정리하지 않고, `af-qa-node`의 `ProcessIdentity`·`current_boot_id`·`reap_verified_process_group_async` 방식을 공용화해 5조건(`is_safe_child_pgid`, `post_restore_generation`, `boot_id`, `lstart`·`exe`, `AFDESK_CHECK_OWNER`)이 `SIGTERM` 전과 `SIGKILL` 직전 모두 맞을 때만 신호를 보낸다. 불일치·확인 불가·백업 복원 행은 신호 0건으로 6열을 `NULL`로 비우고 행만 넘긴다. 원격 호스트는 첫 버전에서 실행하지 않고 `not_run`/`remote_host`로 표시한다.
+13. **실행 환경 (규칙 A·B·C)**: 세션 작업 폴더에서 서버 비밀 환경 변수를 빼고 `PATH`, `HOME`, `LANG`, `TMPDIR`, `CI=1`만 넘긴다. 프로젝트당 동시 1개. (A) 살아 있는 서버의 중단(`cancel`·`user_message`·`estop`·`project_paused`·`provider_disabled`·`approval_changed`)과 시간 초과는 보유한 미수확 자식 핸들과 `reap_process_group_async`로 즉시 정리한다(런타임 기능 비활성은 부팅 또는 다음 시작 지점에서 관측). (B) 재시작 뒤 저장된 `check_pgid`는 같은 부팅 ID(macOS `kern.bootsessionuuid`), 같은 `post_restore_generation`, 같은 `TZ=UTC LC_ALL=C` `lstart`(`SIGKILL` 직전 재검증 포함)일 때만 신호를 보낸다(`comm`·환경 표식 미사용). (C) 다른 부팅·복원·다른 `lstart`는 신호 0건으로 4열·`check_unverified_since`를 비우고 `check_pending`으로 이동한다. 같은 부팅·세대에서 그룹 생존·신원 미확인이면 신호 0건으로 4열을 유지하고 `check_unverified_since`(최초 1회 고정)를 기록한 뒤 `check_pending`으로 되돌리며 그룹 종료까지 프로젝트 새 검사를 막는다(기한은 대기 중인 모든 연쇄에 적용, 만료 시 `interrupted`·`stop_detail = 'check_group_unverified'`, 차단 유지). `check_running`에 4열이 모두 `NULL`이면 신호 0건으로 `check_pending`으로 되돌린다. 원격 호스트는 첫 버전에서 실행하지 않고 `not_run`/`remote_host`로 표시한다.
 
 ## 4. Class B 경계, 삭제(Unship) 조건, 끄는 방법
 
@@ -77,7 +77,7 @@
 | 완료 검사 연쇄 실행기, 검사 프로세스 기동·수확, 자동 반환 생성, 로그 끝 8KB 조립 | **Class B (삭제 가능)** | `completion_check` 전용 모듈 및 `sessions.completion_checks` 표지 |
 | `completion_check_chains` DB 표와 전용 마이그레이션 | **Class B (삭제 가능)** | 단일 표(`af-desk-db/migrations/`), 기존 표·열 변경 0 |
 | `GET/PUT/DELETE /api/projects/:projectId/completion-checks` 및 `settings.json` 전용 키 | **Class B (삭제 가능)** | `GET`/`PUT`은 `/api/projects/*/completion-checks` 정적 라우트 게이트(`DELETE`는 승인 철회를 위해 게이트 예외) |
-| `af` 원장, `run.done`, `effective_policy`, `desk_flags.estop`, `is_owner_approval_actor`, `redact_sensitive_text_untruncated`, `diagnose_project_config`, `ProcessIdentity`·`current_boot_id`·`reap_verified_process_group_async`(`af-qa-node`에서 공용화), `usage_ledger.turn_kind`, `projects.kill_switch` | **Class A (영구)** | 기존 코어 재사용만 하며, 복원 정화(`sanitize_and_verify_restored_desk_db`)의 `check_*` 6열 비움과 `set_project_kill_switch`의 연쇄 중단 기록은 단일 경계로 훅 연결한다 |
+| `af` 원장, `run.done`, `effective_policy`, `desk_flags.estop`, `is_owner_approval_actor`, `redact_sensitive_text_untruncated`, `diagnose_project_config`, `reap_process_group_async`(살아 있는 핸들 전용), `current_boot_id`·`lstart` 조회(`af-qa-node`에서 공용화), `usage_ledger.turn_kind`, `projects.kill_switch` | **Class A (영구)** | 기존 코어 재사용만 하며, 복원 정화(`sanitize_and_verify_restored_desk_db`)의 `check_*` 4열 비움과 `set_project_kill_switch`·`update_project`의 연쇄 중단 기록은 단일 경계로 훅 연결한다 |
 
 ### 4.2 삭제(Unship) 조건
 
@@ -90,14 +90,14 @@
 
 | 범위 | 방법 | 효과 |
 |---|---|---|
-| 프로젝트 1개 | `PUT /api/projects/:projectId/completion-checks` `{ "enabled": false }` | 항상 허용한다. 승인 해시를 지우고 열린 연쇄에 `approval_changed`를 기록한다. 이후 검사·자동 턴 0 |
+| 프로젝트 1개 | 표지 `available`일 때 `PUT /api/projects/:projectId/completion-checks` `{ "enabled": false }`, `disabled` 중에도 가능한 `DELETE /api/projects/:projectId/completion-checks` | 승인 해시를 지우고 열린 연쇄에 `approval_changed`를 기록한다(`DELETE`는 기능 표지 게이트 예외로 항상 철회 가능). 이후 검사·자동 턴 0 |
 | 서버 전체(기능 표지) | `sessions.completion_checks`를 `Unavailable(Disabled)`로 유지 | `GET/PUT`은 `503 capability_unavailable`, `DELETE`는 소유자 승인 철회 허용, 턴 종료는 연쇄 미생성, 부팅 시 열린 연쇄는 `feature_disabled`로 닫고 대기 턴을 지운다. 기존 결과는 읽기만 남는다 |
 | 서버 전체(환경변수) | `AFDESK_B_OFF=1` | 표지가 `disabled`가 되고 검사와 자동 턴이 0이다. 이 상태로 뜨면 열린 연쇄 전체를 `feature_disabled`로 닫고 대기 턴을 지우며, 런타임에도 다음 시작 지점(`check_pending`·`retry_queued`)에서 닫는다. 스위치를 내려도 닫힌 연쇄는 재개하지 않는다 |
 | 스키마 되돌리기 | `completion_check_chains` 표 삭제 | 다른 표와 기능이 참조하지 않으므로 영향이 없다 |
 
 ## 5. 모델 검증 범위와 병합·생략 항목
 
-모델: [`design/model/src/bin/completion_check_model.rs`](../../design/model/src/bin/completion_check_model.rs) (`completion_check_output.txt`: 403,201상태, 1,007,232전이, 반례 0, 순환 0, 도달 가능성 26/26, 변이 36/36).
+모델: [`design/model/src/bin/completion_check_model.rs`](../../design/model/src/bin/completion_check_model.rs) (`completion_check_output.txt`: 757,521상태, 1,730,880전이, 반례 0, 순환 0, 도달 가능성 29/29, 변이 38/38).
 
 ### 5.1 상태·결과 1:1 대응
 
@@ -114,7 +114,7 @@
 | `(Failed, LimitReached)` | `failed` / `limit_reached` | 1:1 |
 | `(Failed, NoProgress)` | `failed` / `no_progress` | 1:1 |
 | `(Failed, RetryUnavailable)` | `failed` / `retry_unavailable` | 1:1 |
-| `(Failed, Interrupted)` | `failed` / `interrupted` | 1:1 |
+| `(NotRun \| Failed, Interrupted)` | `not_run \| failed` / `interrupted` | 규칙 C 기한 만료 시 `returned_count == 0`이면 `not_run`, `>= 1`이면 `failed` (`retry_running` 재시작은 `failed`/`interrupted`) |
 | `(NotRun, ApprovalRequired)` | `not_run` / `approval_required` | 1:1 |
 | `(NotRun \| Failed, CheckError)` | `not_run \| failed` / `check_error` | 도달 가능성 점검은 `not_run:check_error`만 포함 |
 | `(NotRun \| Failed, Stopped(s))` | `not_run \| failed` / `stopped` + `stoppedBy` | 도달 가능성 점검은 `failed:stopped:*`만 포함 |
@@ -134,7 +134,9 @@
 | `feature_disabled` | `Stop::FeatureDisabled` | 런타임 및 부팅 시 `AFDESK_B_OFF=1`과 표지 비활성화 병합(`MutKeepOpenOnBOffBoot`, `MutKeepQueuedOnBOff`, `EV_B_OFF_CLEAR` 비재개 검증) |
 
 **모델이 추가 검증하는 항목:**
-- `RESTART_CASES`: `CheckRunning` 중 재시작은 `SameBootOwnCheck`(신호 허용, `reaped_own_check_on_restart`), `RebootWrongBoot`·`ReusedWrongLstart`·`ReusedWrongMarker`·`BackupRestored`(신호 금지, `skipped_signal_on_reused_or_restored`) 다섯 가지로 나뉜다. 변이 `MutSignalBarePgid`, `MutIgnoreBootId`, `MutIgnoreLeaderLstart`, `MutIgnoreOwnerMarker`, `MutSignalRestoredRow`가 모두 `G1_no_signal_to_unowned_process`를 깨뜨린다.
+- **규칙 A (살아 있는 서버 중단):** `CheckRunning` 중 `recorded_stop_event`는 보유한 자식 핸들을 정리(`live_cut_reaped_child`)한다. 변이 `MutLiveCutLeavesChild`는 `orphan = true`인 채 `Reported`로 닫아 실제 상태 불변식 `A2_live_cut_kills_child`를 깨뜨린다.
+- **규칙 B·C (`RESTART_CASES`):** `CheckRunning` 중 재시작은 `SameBootMatch`(신호 허용, `reaped_own_check_on_restart`), `DifferentBoot`·`RestoredCopy`·`SameBootWrongLstart`(신호 금지·4열 초기화, `skipped_signal_on_reused_or_restored`), `SameBootUnprovable`(신호 금지·4열 유지·프로젝트 차단, `unprovable_blocks_then_clears`, `unprovable_deadline_keeps_block`) 다섯 가지로 나뉜다. 변이 `MutSignalBarePgid`, `MutIgnoreBootId`, `MutIgnoreLeaderLstart`, `MutSignalRestoredRow`, `MutSignalUnprovable`이 모두 `G1_no_signal_to_unowned_process`를 깨뜨리고, `MutCheckBesideUnprovable`이 `C1_one_check_per_project`를 깨뜨린다. (`AFDESK_B_OFF=1` 부팅 전이는 `SameBootMatch`에서만 모델링하며 미확인 생존 그룹·다른 부팅·복원·다른 `lstart` 조합은 별도 분기로 두지 않는다.)
+- **열린 연쇄 승인 변경 단일화:** `user_turn_end`만 `not_run`/`approval_required`를 내고, 열린 연쇄(`check_start`·`check_finish`·`auto_start`·`auto_turn_end`)는 `stopped`/`approval_changed`로 통일한다.
 - `boot_hold`: `check_start`·`auto_start`에서 대기하며 `MutIgnoreBootHold`가 `H1_wait_during_boot_hold`를 깨뜨린다.
 - `unattended_writable`: 무인 편집 불가 전환 시 자동 턴 없이 `RetryUnavailable`로 닫으며 `MutRetryWhenNotWritable`가 `T1_retry_capability`를 깨뜨린다.
 - `MutKeepOpenOnBOffBoot`: `AFDESK_B_OFF=1` 부팅 시 열린 연쇄를 닫지 않아 재활성 뒤 재개되는 반례(`S1_no_auto_turn_after_stop`)를 낸다. `MutKeepQueuedOnBOff`는 `D2_no_stale_queued_turn_after_disable`를 낸다.
@@ -149,7 +151,7 @@
 6. 여러 `checks` 명령(최대 20개)과 시간 초과 여부 → 단일 검사 단계와 실패 서명 2종(`Sig::A`, `Sig::B`).
 7. 프로젝트 내 다른 세션의 동시 검사들 → 불리언 `other_running` 1개.
 8. 서버 재시작 횟수 상한 `MAX_RESTARTS = 1`, 권한 순서 2단계(`Narrow < Wide`).
-9. 바이트 해시·지문 계산, 8KB 절단과 비밀 가리기, OS별 `boot_id`·`lstart`·`comm`·`AFDESK_CHECK_OWNER` 실측 조회(환경 변수 읽기 차단 시 fail-closed), `SIGTERM`→`SIGKILL` 유예 중 PID 재사용 재검증, SQLite 원자성, UI 표시는 모델 밖(`#2526` 및 화면 이슈 시험 범위).
+9. 바이트 해시·지문 계산, 8KB 절단과 비밀 가리기, OS별 부팅 ID(macOS `kern.bootsessionuuid`)·`TZ=UTC LC_ALL=C` `lstart` 실측 조회, `SIGTERM`→`SIGKILL` 유예 중 PID 재사용 재검증, `spawn()`–신원 4열 저장 사이 급사 창(§51.9 잔여 위험), SQLite 원자성, UI 표시는 모델 밖(`#2526` 및 화면 이슈 시험 범위).
 
 ## 6. 검증 기준과 후속 이슈
 
@@ -160,8 +162,8 @@
   - `sessions.completion_checks`는 `#2526` 서버 검증과 `#2547`–`#2550` 네 앱 결과 표시 검증이 모두 끝난 뒤에만 `available`로 연다.
 - **남은 위험**:
   - `policy_denied`의 개별 §30.2 거부 코드(순서 2a–7)와 `stop_detail` 보존은 `#2526` 서버 시험에서 각 거부 코드별로 검증한다.
-  - `af-desk-server`는 현재 `af-qa-node`에 의존하지 않으므로 `#2526`이 `ProcessIdentity`·`current_boot_id`·`reap_verified_process_group_async` 공용화와 `AFDESK_CHECK_OWNER` 플랫폼별 조회(읽기 불가 시 fail-closed)·`sanitize_and_verify_restored_desk_db`의 `check_*` 6열 비움을 구현·시험한다.
+  - `af-desk-server`는 현재 `af-qa-node`에 의존하지 않으므로 `#2526`이 `current_boot_id`·`lstart` 조회 공용화(규칙 B·C), 보유 핸들 기반 즉시 정리(규칙 A), `sanitize_and_verify_restored_desk_db`의 `check_*` 4열 비움, 범용 대기 턴 소비자 차단(fence)을 구현·시험한다.
   - `drain_next_queued_turn`(`server-rs/crates/af-desk-server/src/session_runner.rs:2999`)에는 부팅 호출자가 없으므로 `#2526`이 부팅 복구 패스(`retry_queued → retry_running`과 대기 턴 소비의 단일 트랜잭션)를 직접 구현·시험한다.
-  - `resolve_unattended_automation_stop_flags`는 비자동화 세션에서 `projects.kill_switch`를 읽지 않으므로 `#2526`이 직접 조회와 `set_project_kill_switch` 트랜잭션 기록을 시험한다.
+  - `resolve_unattended_automation_stop_flags`는 비자동화 세션에서 `projects.kill_switch`를 읽지 않으므로 `#2526`이 직접 조회와 `set_project_kill_switch`·`update_project` 두 경로의 트랜잭션 기록을 시험한다.
   - `validate_project_override_entry`는 현재 `completionChecks` 키를 거절하지 않는다. `#2526`에서 부모 객체 우회를 포함해 거절 시험을 추가한다.
   - `ProviderDescriptor.capabilities`의 일반 코딩 세션 이어 보내기 필드는 `#2526`에서 추가하고, 프로바이더 이름 분기 0건을 확인한다.

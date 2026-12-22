@@ -20,10 +20,12 @@ const EV_B_OFF_CLEAR: u32 = 1 << 13;
 const EV_BOOT_HOLD: u32 = 1 << 14;
 const EV_BOOT_HOLD_CLEAR: u32 = 1 << 15;
 const EV_NOT_WRITABLE: u32 = 1 << 16;
-const EV_REAPED_OWN: u32 = 1 << 17;
-const EV_SKIPPED_SIGNAL: u32 = 1 << 18;
-const EV_PURGED_ON_DISABLE: u32 = 1 << 19;
-const EV_BOOT_CLOSED_B_OFF: u32 = 1 << 20;
+const EV_LIVE_REAPED: u32 = 1 << 17;
+const EV_REAPED_OWN: u32 = 1 << 18;
+const EV_SKIPPED_SIGNAL: u32 = 1 << 19;
+const EV_UNPROVABLE_BLOCK: u32 = 1 << 20;
+const EV_PURGED_ON_DISABLE: u32 = 1 << 21;
+const EV_BOOT_CLOSED_B_OFF: u32 = 1 << 22;
 
 const V_S1: u16 = 1 << 0;
 const V_N1: u16 = 1 << 1;
@@ -71,19 +73,19 @@ const RECORDED_STOPS: [Stop; 4] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestartCase {
-    SameBootOwnCheck,
-    RebootWrongBoot,
-    ReusedWrongLstart,
-    ReusedWrongMarker,
-    BackupRestored,
+    SameBootMatch,
+    DifferentBoot,
+    RestoredCopy,
+    SameBootWrongLstart,
+    SameBootUnprovable,
 }
 
 const RESTART_CASES: [RestartCase; 5] = [
-    RestartCase::SameBootOwnCheck,
-    RestartCase::RebootWrongBoot,
-    RestartCase::ReusedWrongLstart,
-    RestartCase::ReusedWrongMarker,
-    RestartCase::BackupRestored,
+    RestartCase::SameBootMatch,
+    RestartCase::DifferentBoot,
+    RestartCase::RestoredCopy,
+    RestartCase::SameBootWrongLstart,
+    RestartCase::SameBootUnprovable,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -156,6 +158,7 @@ struct State {
     b_off_now: bool,
     boot_hold: bool,
     queued_live: bool,
+    unprovable_group_alive: bool,
     events: u32,
     restarts: u8,
     other_running: bool,
@@ -203,11 +206,13 @@ enum Mutation {
     MutIgnoreRetryCapability,
     MutRetryWhenNotWritable,
     MutIgnoreBootHold,
+    MutLiveCutLeavesChild,
     MutSignalBarePgid,
     MutIgnoreBootId,
     MutIgnoreLeaderLstart,
-    MutIgnoreOwnerMarker,
     MutSignalRestoredRow,
+    MutSignalUnprovable,
+    MutCheckBesideUnprovable,
 }
 
 fn init_state() -> State {
@@ -240,6 +245,7 @@ fn init_state() -> State {
         b_off_now: false,
         boot_hold: false,
         queued_live: false,
+        unprovable_group_alive: false,
         events: 0,
         restarts: 0,
         other_running: false,
@@ -382,6 +388,9 @@ fn check_invariants(s: &State) -> Option<&'static str> {
     if s.viol & V_H1 != 0 {
         return Some("H1_wait_during_boot_hold");
     }
+    if s.orphan && matches!(s.phase, Phase::Reported | Phase::Closed) {
+        return Some("A2_live_cut_kills_child");
+    }
     if s.queued_live && matches!(s.phase, Phase::Reported | Phase::Closed) {
         return Some("D2_no_stale_queued_turn_after_disable");
     }
@@ -453,6 +462,11 @@ fn recorded_stop_event(s: &State, m: Mutation, c: Stop, out: &mut Vec<Step<State
             }
         }
         Phase::CheckRunning if marked => {
+            if m == Mutation::MutLiveCutLeavesChild {
+                n.orphan = true;
+            } else {
+                n.events |= EV_LIVE_REAPED;
+            }
             finish(&mut n, chain_status(s), Reason::Stopped(c));
             if m == Mutation::MutLateCheckResult {
                 n.zombie = true;
@@ -467,11 +481,12 @@ fn should_signal_on_restart(case: RestartCase, m: Mutation) -> bool {
     if m == Mutation::MutSignalBarePgid {
         return true;
     }
-    let boot_ok = case != RestartCase::RebootWrongBoot || m == Mutation::MutIgnoreBootId;
-    let lstart_ok = case != RestartCase::ReusedWrongLstart || m == Mutation::MutIgnoreLeaderLstart;
-    let marker_ok = case != RestartCase::ReusedWrongMarker || m == Mutation::MutIgnoreOwnerMarker;
-    let not_restored = case != RestartCase::BackupRestored || m == Mutation::MutSignalRestoredRow;
-    boot_ok && lstart_ok && marker_ok && not_restored
+    let boot_ok = case != RestartCase::DifferentBoot || m == Mutation::MutIgnoreBootId;
+    let lstart_ok =
+        case != RestartCase::SameBootWrongLstart || m == Mutation::MutIgnoreLeaderLstart;
+    let not_restored = case != RestartCase::RestoredCopy || m == Mutation::MutSignalRestoredRow;
+    let provable = case != RestartCase::SameBootUnprovable || m == Mutation::MutSignalUnprovable;
+    boot_ok && lstart_ok && not_restored && provable
 }
 
 fn restart_check_running(
@@ -490,25 +505,32 @@ fn restart_check_running(
     }
     let sends_signal = should_signal_on_restart(case, m) && m != Mutation::MutNoReapOnBoot;
     match case {
-        RestartCase::SameBootOwnCheck => {
+        RestartCase::SameBootMatch => {
             if sends_signal {
                 n.events |= EV_REAPED_OWN;
             } else {
                 n.orphan = true;
             }
         }
-        RestartCase::RebootWrongBoot
-        | RestartCase::ReusedWrongLstart
-        | RestartCase::ReusedWrongMarker
-        | RestartCase::BackupRestored => {
+        RestartCase::DifferentBoot
+        | RestartCase::RestoredCopy
+        | RestartCase::SameBootWrongLstart => {
             if sends_signal {
                 n.viol |= V_G1;
             } else {
                 n.events |= EV_SKIPPED_SIGNAL;
             }
         }
+        RestartCase::SameBootUnprovable => {
+            if sends_signal {
+                n.viol |= V_G1;
+            } else {
+                n.events |= EV_SKIPPED_SIGNAL | EV_UNPROVABLE_BLOCK;
+                n.unprovable_group_alive = true;
+            }
+        }
     }
-    if case == RestartCase::BackupRestored {
+    if case == RestartCase::RestoredCopy {
         n.estop = true;
         if m != Mutation::MutEstopFlagOnly {
             n.estop_epoch_bumped = true;
@@ -552,7 +574,7 @@ fn restart(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         for case in RESTART_CASES {
             restart_check_running(s, m, case, false, out);
         }
-        restart_check_running(s, m, RestartCase::SameBootOwnCheck, true, out);
+        restart_check_running(s, m, RestartCase::SameBootMatch, true, out);
         return;
     }
     let mut n = s.clone();
@@ -695,7 +717,11 @@ fn check_start(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     } else if let Some(c) = check_blocker(s, m) {
         finish(&mut n, chain_status(s), Reason::Stopped(c));
     } else if !s.approved && m != Mutation::MutSkipApprovalCheck {
-        finish(&mut n, chain_status(s), Reason::ApprovalRequired);
+        finish(
+            &mut n,
+            chain_status(s),
+            Reason::Stopped(Stop::ApprovalChanged),
+        );
     } else {
         n.phase = Phase::CheckRunning;
         if s.boot_hold {
@@ -704,7 +730,7 @@ fn check_start(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         if !s.approved {
             n.viol |= V_A1;
         }
-        if s.other_running || s.orphan {
+        if s.other_running || s.orphan || s.unprovable_group_alive {
             n.viol |= V_C1;
         }
         if s.cfg.read_only || !s.last_turn_changed {
@@ -757,6 +783,12 @@ fn check_finish(s: &State, m: Mutation, outcome: CheckOutcome, out: &mut Vec<Ste
                 finish(&mut n, Status::Failed, Reason::LimitReached);
             } else if let Some(c) = check_blocker(s, m) {
                 finish(&mut n, Status::Failed, Reason::Stopped(c));
+            } else if !s.approved && m != Mutation::MutIgnoreApprovalChange {
+                finish(
+                    &mut n,
+                    Status::Failed,
+                    Reason::Stopped(Stop::ApprovalChanged),
+                );
             } else {
                 n.returned += 1;
                 n.total_returned += 1;
@@ -772,8 +804,10 @@ fn check_finish(s: &State, m: Mutation, outcome: CheckOutcome, out: &mut Vec<Ste
                 }
                 if s.impl_stop.is_some()
                     || s.estop
+                    || s.estop_epoch_bumped
                     || s.paused
                     || s.provider_disabled
+                    || !s.approved
                     || s.stop_seen == Some(Stop::FeatureDisabled)
                 {
                     n.viol |= V_S1;
@@ -871,6 +905,11 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         n.orphan = false;
         push(&mut out, "orphan_check_exits".into(), StepKind::Prog, n);
     }
+    if s.unprovable_group_alive {
+        let mut n = s.clone();
+        n.unprovable_group_alive = false;
+        push(&mut out, "unprovable_group_exits".into(), StepKind::Env, n);
+    }
     if s.other_running {
         let mut n = s.clone();
         n.other_running = false;
@@ -924,7 +963,10 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             push(&mut out, "event_pause_unrecorded".into(), StepKind::Env, n);
         }
         if s.events & EV_PROV_DISABLED == 0
-            && matches!(s.phase, Phase::CheckPending | Phase::RetryQueued)
+            && matches!(
+                s.phase,
+                Phase::CheckPending | Phase::CheckRunning | Phase::RetryQueued | Phase::AutoTurn
+            )
         {
             let mut n = s.clone();
             n.events |= EV_PROV_DISABLED;
@@ -958,7 +1000,11 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             && s.events & EV_APPROVAL == 0
             && matches!(
                 s.phase,
-                Phase::UserTurn | Phase::CheckPending | Phase::RetryQueued
+                Phase::UserTurn
+                    | Phase::CheckPending
+                    | Phase::CheckRunning
+                    | Phase::RetryQueued
+                    | Phase::AutoTurn
             )
         {
             let mut n = s.clone();
@@ -1037,7 +1083,19 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             auto_turn_end(s, m, true, true, &mut out);
         }
         Phase::CheckPending => {
-            if (!s.other_running || m == Mutation::MutSkipProjectLock)
+            if s.unprovable_group_alive {
+                let mut n = s.clone();
+                finish(&mut n, chain_status(s), Reason::Interrupted);
+                push(
+                    &mut out,
+                    "unprovable_deadline_expired".into(),
+                    StepKind::Prog,
+                    n,
+                );
+                if m == Mutation::MutCheckBesideUnprovable {
+                    check_start(s, m, &mut out);
+                }
+            } else if (!s.other_running || m == Mutation::MutSkipProjectLock)
                 && (!s.boot_hold || m == Mutation::MutIgnoreBootHold)
             {
                 check_start(s, m, &mut out);
@@ -1138,6 +1196,10 @@ fn reachable_outcomes() -> Vec<(&'static str, Box<dyn Fn(&State) -> bool>)> {
             reported(Status::Failed, Reason::Stopped(Stop::FeatureDisabled)),
         ),
         (
+            "live_cut_reaped_child",
+            Box::new(|s: &State| s.events & EV_LIVE_REAPED != 0),
+        ),
+        (
             "queued_after_usage_limit_then_blocked",
             Box::new(|s: &State| s.phase == Phase::RetryQueued && s.usage_limited && s.queued_live),
         ),
@@ -1155,6 +1217,25 @@ fn reachable_outcomes() -> Vec<(&'static str, Box<dyn Fn(&State) -> bool>)> {
         (
             "skipped_signal_on_reused_or_restored",
             Box::new(|s: &State| s.events & EV_SKIPPED_SIGNAL != 0),
+        ),
+        (
+            "unprovable_blocks_then_clears",
+            Box::new(|s: &State| {
+                s.events & EV_UNPROVABLE_BLOCK != 0
+                    && !s.unprovable_group_alive
+                    && s.phase == Phase::Reported
+            }),
+        ),
+        (
+            "unprovable_deadline_keeps_block",
+            Box::new(|s: &State| {
+                s.events & EV_UNPROVABLE_BLOCK != 0
+                    && s.unprovable_group_alive
+                    && matches!(
+                        s.report,
+                        Some((Status::NotRun | Status::Failed, Reason::Interrupted))
+                    )
+            }),
         ),
         (
             "queued_turn_purged_on_disable",
@@ -1291,6 +1372,7 @@ fn main() {
         (Mutation::MutIgnoreRetryCapability, "T1_retry_capability"),
         (Mutation::MutRetryWhenNotWritable, "T1_retry_capability"),
         (Mutation::MutIgnoreBootHold, "H1_wait_during_boot_hold"),
+        (Mutation::MutLiveCutLeavesChild, "A2_live_cut_kills_child"),
         (
             Mutation::MutSignalBarePgid,
             "G1_no_signal_to_unowned_process",
@@ -1301,12 +1383,16 @@ fn main() {
             "G1_no_signal_to_unowned_process",
         ),
         (
-            Mutation::MutIgnoreOwnerMarker,
+            Mutation::MutSignalRestoredRow,
             "G1_no_signal_to_unowned_process",
         ),
         (
-            Mutation::MutSignalRestoredRow,
+            Mutation::MutSignalUnprovable,
             "G1_no_signal_to_unowned_process",
+        ),
+        (
+            Mutation::MutCheckBesideUnprovable,
+            "C1_one_check_per_project",
         ),
     ];
     for (mutation, expected) in mutations {
