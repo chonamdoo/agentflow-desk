@@ -3783,7 +3783,7 @@ pub async fn run_routine_scheduler_tick(
     let prev_state = scheduler_state.clone();
     let tick_db = Arc::clone(&runtime.db);
     let tick_data_dir = runtime.data_dir.clone();
-    let Ok((next_state, due_res)) = tokio::task::spawn_blocking(move || {
+    let Ok((mut next_state, due_res)) = tokio::task::spawn_blocking(move || {
         let mut st = prev_state;
         let due = collect_due_routine_slots_in_dir(&tick_db, &tick_data_dir, &mut st, tick_now);
         (st, due)
@@ -3880,6 +3880,11 @@ pub async fn run_routine_scheduler_tick(
         .await
         .is_ok()
         {
+            next_state
+                .last_dispatched_slot_ms
+                .entry(slot_key.clone())
+                .and_modify(|prev| *prev = (*prev).max(slot_ms))
+                .or_insert(slot_ms);
             scheduler_state
                 .last_dispatched_slot_ms
                 .entry(slot_key)
@@ -6052,13 +6057,51 @@ mod tests {
         let mut init_state = RoutineSchedulerState::new(start_ms);
         run_routine_scheduler_tick(&runtime, &awake_gate, &mut init_state, start_ms, &rx).await;
 
-        let dark_fake = FakePowerStateProvider::new(true, true, 2);
-        let dark_gate = Arc::new(PowerGate::from_provider(
-            Arc::clone(&dark_fake) as Arc<dyn PowerStateProvider>
+        struct FlipAfterFirstHoldProvider {
+            inner: Arc<FakePowerStateProvider>,
+            hold_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl PowerStateProvider for FlipAfterFirstHoldProvider {
+            fn state(&self) -> (bool, bool, u64) {
+                self.inner.state()
+            }
+            fn hold_awake(&self, reason: &str) -> crate::power_gate::AwakeHoldGuard {
+                let n = self
+                    .hold_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let guard = self.inner.hold_awake(reason);
+                if n == 0 {
+                    self.inner.set_dark_wake(true);
+                    self.inner.bump_epoch();
+                }
+                guard
+            }
+            fn awake_now_ms(&self) -> u64 {
+                self.inner.awake_now_ms()
+            }
+            fn wall_now_ms(&self) -> u64 {
+                self.inner.wall_now_ms()
+            }
+        }
+
+        let flip_inner = FakePowerStateProvider::new(false, true, 1);
+        let flip_provider = Arc::new(FlipAfterFirstHoldProvider {
+            inner: Arc::clone(&flip_inner),
+            hold_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let flip_gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&flip_provider) as Arc<dyn PowerStateProvider>
         ));
         let mut wake_state = RoutineSchedulerState::new(wake_ms);
-        run_routine_scheduler_tick(&runtime, &dark_gate, &mut wake_state, wake_ms, &rx).await;
+        run_routine_scheduler_tick(&runtime, &flip_gate, &mut wake_state, wake_ms, &rx).await;
 
+        assert_eq!(
+            flip_provider
+                .hold_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "tick must enter loop and invoke begin_run/hold_awake on routine A before flipping to dark wake"
+        );
         let claimed_count: i64 = db
             .with_conn(|conn| {
                 conn.query_row(
@@ -6070,8 +6113,8 @@ mod tests {
             })
             .expect("count claimed");
         assert_eq!(
-            claimed_count, 0,
-            "failed wake/lease must commit 0 claims for A, B, and C"
+            claimed_count, 1,
+            "only routine A may claim before dark wake; B and C must remain unclaimed"
         );
 
         drop(runtime);
@@ -6083,8 +6126,8 @@ mod tests {
             .expect("collect after reopen");
         assert_eq!(
             due_after_reopen.len(),
-            3,
-            "all 3 routines A, B, C must remain preserved across reopen"
+            2,
+            "routines B and C must remain preserved across reopen"
         );
 
         drop(db2);
