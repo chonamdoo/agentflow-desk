@@ -341,7 +341,9 @@
       "unverifiedScopeNote": null,
       "verdict": {
         "status": "observed_valid",
-        "reasons": ["Device QA observation recorded (external observation only; not af run.done or M6 observe gate)"],
+        "reasons": [
+          "Device QA observation recorded (external observation only; not af run.done or M6 observe gate)"
+        ],
         "blockingAndIncompleteCoexist": false,
         "isStoreApproval": false,
         "isAfRunDone": false,
@@ -883,6 +885,80 @@
           "buildVariant": "release",
           "producer": "ci"
         }
+      }
+    },
+    {
+      "name": "mime_not_allowed_for_artifact_kind",
+      "payload": {
+        "projectId": "proj-mobile",
+        "runId": "run-01",
+        "layer": "android_qa_observation",
+        "hostCli": "codex",
+        "externalManualHandoff": true,
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "internal_test",
+          "producer": "play-internal"
+        },
+        "device": {
+          "deviceAlias": "pixel-lab-01",
+          "deviceSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "dedicatedTestDevice": true,
+          "dedicatedTestAccount": true,
+          "notificationsDisabled": true,
+          "preCaptureConsentRecorded": true,
+          "screenWidthPx": 1080,
+          "screenHeightPx": 2400,
+          "resetAfterRunStatus": "pending_human_reset"
+        },
+        "triage": {
+          "playTrack": "internal",
+          "playReleaseStatus": "completed",
+          "playVersionCodes": [42],
+          "sentryRelease": "com.example.lowpoly@1.2.0+42",
+          "sentryOverriddenName": false,
+          "accessStatus": "matched"
+        },
+        "transitions": [
+          {
+            "stepId": "step-launch",
+            "actionSent": true,
+            "conditionPreexistingTrue": false,
+            "verificationMatched": true,
+            "observedBehaviorConfirmed": true,
+            "uiNodesAvailable": true,
+            "baselinePresent": true,
+            "baselineSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "candidateSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "baselineViewport": "1080x2400",
+            "candidateViewport": "1080x2400",
+            "note": "Home screen rendered after tap"
+          }
+        ],
+        "staticPreflight": null,
+        "manualVerification": null,
+        "storeDecision": null,
+        "artifacts": [
+          {
+            "artifactId": "art-strip",
+            "kind": "moru_record_frames_png_strip",
+            "relativePath": "android-qa/frames.json",
+            "mimeType": "application/json",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "sizeBytes": 2048,
+            "capturedAt": "2026-12-22T04:30:00.000Z",
+            "humanExportApproved": false,
+            "frameCount": 12,
+            "durationSec": 6,
+            "fps": 2
+          }
+        ],
+        "unverifiedScopeNote": null
       }
     }
   ],

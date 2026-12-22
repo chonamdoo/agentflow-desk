@@ -45,6 +45,9 @@ fn merge_qa_evidence_row(
     verdict_status: Option<String>,
 ) -> Value {
     let mut value = parse_json_str(record_json, json!({}));
+    if !value.is_object() {
+        value = json!({});
+    }
     if let Some(obj) = value.as_object_mut() {
         obj.insert("evidenceId".to_string(), Value::String(evidence_id));
         obj.insert("hostCli".to_string(), Value::String(host_cli));
@@ -2216,25 +2219,20 @@ impl DeskDb {
         })
     }
 
-    pub fn find_qa_evidence_ids_matching<F>(&self, mut matches: F) -> Result<Vec<String>, DbError>
-    where
-        F: FnMut(&str) -> bool,
-    {
+    pub fn find_qa_evidence_id(
+        &self,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT evidence_id FROM qa_evidence_records ORDER BY created_seq DESC")?;
-            let mut found = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let evidence_id: String = row.get(0)?;
-                if matches(&evidence_id) {
-                    found.push(evidence_id);
-                    if found.len() > 1 {
-                        break;
-                    }
+            let mut stmt = conn.prepare("SELECT evidence_id FROM qa_evidence_records")?;
+            let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for id in ids {
+                let id = id?;
+                if matches(&id) {
+                    return Ok(Some(id));
                 }
             }
-            Ok(found)
+            Ok(None)
         })
     }
 

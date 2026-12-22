@@ -15,7 +15,7 @@ pub mod mobile_crypto;
 pub mod mobile_parity;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
-pub mod qa_evidence_contract;
+pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 pub mod room_summary;
 pub mod sessions_inbox_orch;

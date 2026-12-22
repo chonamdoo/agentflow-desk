@@ -43,22 +43,11 @@ fn load_shared_fixture() -> Value {
 }
 
 fn is_millis_utc_z(ts: &str) -> bool {
-    let bytes = ts.as_bytes();
-    bytes.len() == 24
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[10] == b'T'
-        && bytes[13] == b':'
-        && bytes[16] == b':'
-        && bytes[19] == b'.'
-        && bytes[23] == b'Z'
-        && bytes[0..4].iter().all(u8::is_ascii_digit)
-        && bytes[5..7].iter().all(u8::is_ascii_digit)
-        && bytes[8..10].iter().all(u8::is_ascii_digit)
-        && bytes[11..13].iter().all(u8::is_ascii_digit)
-        && bytes[14..16].iter().all(u8::is_ascii_digit)
-        && bytes[17..19].iter().all(u8::is_ascii_digit)
-        && bytes[20..23].iter().all(u8::is_ascii_digit)
+    let shape: String = ts
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
+    shape == "0000-00-00T00:00:00.000Z"
 }
 
 fn assert_strict_record_envelope(rec: &Value) {
@@ -431,6 +420,23 @@ async fn qa_evidence_http_strict_parse_verdict_and_legacy_isolation() {
         "desktop_owner:local-human",
     )
     .expect("insert legacy row");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_evidence_records SET submitted_at = '2026-11-02T03:04:05.678901+00:00' \
+             WHERE evidence_id = ?1",
+            af_desk_db::rusqlite::params![legacy_raw_id],
+        )?;
+        conn.execute(
+            "INSERT INTO qa_evidence_records \
+             (evidence_id, project_id, layer, host_cli, external_manual_handoff, submitted_by, \
+              submitted_at, verdict_status, record_json, created_seq) \
+             VALUES ('qa-non-object', 'default', 'release_build', 'af-desk-server', 0, \
+              'desktop_owner:local-human', '2026-11-02T03:04:05+00:00', 'recorded', '[]', 999)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("age legacy rows");
 
     let expected_alias = format!("qa-legacy-{}", sha256_lower_hex(legacy_raw_id.as_bytes()));
     let legacy_bad_step_id = "qa-legacy-bad-step-1";
@@ -448,9 +454,10 @@ async fn qa_evidence_http_strict_parse_verdict_and_legacy_isolation() {
     assert_eq!(st, StatusCode::OK);
     assert!(list_with_legacy.get("items").is_none());
     let records = list_with_legacy["records"].as_array().expect("records");
-    assert_eq!(records.len(), 10);
+    assert_eq!(records.len(), 11);
+    assert!(!list_with_legacy.to_string().contains("must-not-leak"));
     let counts = &list_with_legacy["countsByLayer"];
-    assert_eq!(counts["release_build"], 1);
+    assert_eq!(counts["release_build"], 2);
     assert_eq!(counts["android_qa_observation"], 2);
     assert_eq!(counts["static_preflight"], 4);
     assert_eq!(counts["manual_verification"], 1);
@@ -481,13 +488,18 @@ async fn qa_evidence_http_strict_parse_verdict_and_legacy_isolation() {
         .expect("legacy alias listed");
     assert_strict_record_envelope(legacy_entry);
     assert_eq!(legacy_entry["verdict"]["status"], "unverified_source");
+    assert_eq!(legacy_entry["submittedAt"], "2026-11-02T03:04:05.678Z");
+    let non_object = records
+        .iter()
+        .find(|r| r["evidenceId"] == "qa-non-object")
+        .expect("row with a non-object body listed");
+    assert_eq!(non_object["verdict"]["status"], "unverified_source");
     assert!(
         !legacy_entry["verdict"]["reasons"]
             .as_array()
             .expect("reasons")
             .is_empty()
     );
-    assert!(legacy_entry.get("unknownSecret").is_none());
 
     let (st, legacy_detail) = send_json(
         port,
@@ -509,7 +521,7 @@ async fn qa_evidence_http_strict_parse_verdict_and_legacy_isolation() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(img_bytes.as_slice(), VALID_PNG);
 
-    let (st, amb_alias) = send_json(
+    let (st, missing_alias) = send_json(
         port,
         "GET",
         &format!("/api/qa-evidence/qa-legacy-{}", "0".repeat(64)),
@@ -517,7 +529,7 @@ async fn qa_evidence_http_strict_parse_verdict_and_legacy_isolation() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    assert_eq!(amb_alias["error"]["code"], "evidence_not_found");
+    assert_eq!(missing_alias["error"]["code"], "evidence_not_found");
 
     let (st, bad_ev_id) = send_json(port, "GET", "/api/qa-evidence/..bad", None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);

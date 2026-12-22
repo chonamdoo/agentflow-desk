@@ -5533,9 +5533,6 @@ impl DeskDb {
             .to_string();
         let mut record = body.clone();
         if let Some(obj) = record.as_object_mut() {
-            if obj.get("schema").and_then(Value::as_str) != Some("mobile-qa-evidence/1") {
-                obj.insert("id".to_string(), Value::String(evidence_id.clone()));
-            }
             obj.insert("evidenceId".to_string(), Value::String(evidence_id.clone()));
             obj.insert("projectId".to_string(), Value::String(project_id.clone()));
             obj.insert("layer".to_string(), Value::String(layer.clone()));

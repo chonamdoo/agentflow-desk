@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 
+use af_desk_db::DbError;
 use af_desk_db::write::{new_uuid, now_iso, sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
@@ -15,10 +16,9 @@ use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_evidence_contract::{
-    QaArtifactRef, artifact_relative_path, build_qa_evidence_list_response,
-    build_stored_record_from_submission, is_canonical_evidence_id, is_legacy_evidence_alias,
-    legacy_evidence_alias, now_iso_utc_millis, parse_qa_evidence_list_raw_query,
-    parse_qa_evidence_submission, parse_stored_qa_evidence_record,
+    QaArtifactRef, QaEvidenceListQuery, SegmentId, is_legacy_evidence_alias, legacy_evidence_alias,
+    parse_qa_evidence_list_query, parse_qa_evidence_submission, qa_evidence_list_response,
+    qa_evidence_record_from_submission, read_stored_qa_evidence, wire_name,
 };
 use crate::routes_wave0::json_response_opts;
 
@@ -2092,7 +2092,7 @@ fn read_strict_qa_artifact_bytes(
     )
 }
 
-fn verify_typed_qa_artifacts(
+fn verify_qa_artifacts_on_disk(
     root: &Path,
     artifacts: &[QaArtifactRef],
     max_bytes: u64,
@@ -2125,43 +2125,17 @@ fn verify_typed_qa_artifacts(
     Ok(())
 }
 
-async fn fetch_qa_evidence_by_route_id(
-    ctx: &Batch3Context<'_>,
-    route_id: &str,
-) -> Result<Value, Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
-    if is_legacy_evidence_alias(route_id) {
-        let target = route_id.to_string();
-        let matches = run_db(ctx.db, move |db| {
-            db.find_qa_evidence_ids_matching(|row_id| {
-                !is_canonical_evidence_id(row_id) && legacy_evidence_alias(row_id) == target
-            })
-        })
-        .await
-        .map_err(|err| db_error_response(err, &b1))?;
-        return match matches.as_slice() {
-            [] => Err(ctx.err(
-                StatusCode::NOT_FOUND,
-                "evidence_not_found",
-                &format!("QA evidence not found: {route_id}"),
-            )),
-            [resolved_id] => {
-                let eid = resolved_id.clone();
-                run_db(ctx.db, move |db| db.get_qa_evidence(&eid))
-                    .await
-                    .map_err(|err| db_error_response(err, &b1))
-            }
-            _ => Err(ctx.err(
-                StatusCode::CONFLICT,
-                "evidence_id_ambiguous",
-                "Multiple legacy QA evidence records share this alias",
-            )),
+async fn fetch_qa_evidence(ctx: &Batch3Context<'_>, route_id: &str) -> Result<Value, DbError> {
+    let requested = route_id.to_string();
+    run_db(ctx.db, move |db| {
+        let stored_id = if is_legacy_evidence_alias(&requested) {
+            db.find_qa_evidence_id(|raw_id| legacy_evidence_alias(raw_id) == requested)?
+        } else {
+            None
         };
-    }
-    let eid = route_id.to_string();
-    run_db(ctx.db, move |db| db.get_qa_evidence(&eid))
-        .await
-        .map_err(|err| db_error_response(err, &b1))
+        db.get_qa_evidence(stored_id.as_deref().unwrap_or(&requested))
+    })
+    .await
 }
 
 fn qa_evidence_artifact_root(ctx: &Batch3Context<'_>) -> PathBuf {
@@ -2235,22 +2209,22 @@ async fn handle_harness_qa_evidence(
 
     if path == "/qa-evidence" {
         if *method == Method::GET {
-            let query = match parse_qa_evidence_list_raw_query(ctx.raw_query) {
+            let query = match parse_qa_evidence_list_query(ctx.raw_query) {
                 Ok(parsed) => parsed,
                 Err(msg) => {
                     return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &msg));
                 }
             };
-            let pid = query.project_id.clone();
-            let rid = query.run_id.clone();
-            let lyr = query.layer.map(|l| l.as_str().to_string());
+            let pid = query.project_id.clone().map(SegmentId::into_string);
+            let rid = query.run_id.clone().map(SegmentId::into_string);
+            let lyr = query.layer.as_ref().map(wire_name);
             let res = run_db(ctx.db, move |db| {
                 db.list_qa_evidence(pid.as_deref(), rid.as_deref(), lyr.as_deref())
             })
             .await;
             return Some(match res {
                 Ok(items) => {
-                    let payload = build_qa_evidence_list_response(&items, &query);
+                    let payload = qa_evidence_list_response(&items, &query);
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
@@ -2274,12 +2248,12 @@ async fn handle_harness_qa_evidence(
             };
             let root = qa_evidence_artifact_root(ctx);
             let verified_req = tokio::task::spawn_blocking(move || {
-                let artifacts = parsed_req
-                    .artifacts
-                    .as_ref()
-                    .map_or(&[][..], |v| v.as_slice());
-                verify_typed_qa_artifacts(&root, artifacts, MAX_QA_ARTIFACT_BYTES)
-                    .map(|()| parsed_req)
+                verify_qa_artifacts_on_disk(
+                    &root,
+                    parsed_req.artifacts.as_slice(),
+                    MAX_QA_ARTIFACT_BYTES,
+                )
+                .map(|()| parsed_req)
             })
             .await;
             let parsed_req = match verified_req {
@@ -2294,34 +2268,17 @@ async fn handle_harness_qa_evidence(
                 }
             };
             let submitted_by = ctx.actor.to_string();
-            let submitted_at = now_iso_utc_millis();
-            let evidence_id = format!("qa-{}", new_uuid());
-            let record_struct = match build_stored_record_from_submission(
-                parsed_req,
-                &evidence_id,
-                &submitted_by,
-                &submitted_at,
-            ) {
-                Ok(r) => r,
+            let record = match qa_evidence_record_from_submission(parsed_req, &submitted_by) {
+                Ok(v) => v,
                 Err(err) => return Some(ctx.err(StatusCode::BAD_REQUEST, err.code, &err.message)),
             };
-            let record_value = match serde_json::to_value(&record_struct) {
-                Ok(v) => v,
-                Err(_) => {
-                    return Some(ctx.err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        "Failed to serialize QA evidence record",
-                    ));
-                }
-            };
             let res = run_db(ctx.db, move |db| {
-                db.create_qa_evidence(&record_value, &submitted_by)
+                db.create_qa_evidence(&serde_json::to_value(&record)?, &submitted_by)
             })
             .await;
             return Some(match res {
                 Ok(record) => {
-                    let typed = parse_stored_qa_evidence_record(&record, None);
+                    let typed = read_stored_qa_evidence(&record, &QaEvidenceListQuery::default());
                     json_response_opts(StatusCode::CREATED, &typed, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
@@ -2350,9 +2307,9 @@ async fn handle_harness_qa_evidence(
                     "Invalid artifactId",
                 ));
             }
-            let record = match fetch_qa_evidence_by_route_id(ctx, evidence_id).await {
+            let record = match fetch_qa_evidence(ctx, evidence_id).await {
                 Ok(r) => r,
-                Err(resp) => return Some(resp),
+                Err(err) => return Some(db_error_response(err, &b1)),
             };
             let artifacts = record
                 .get("artifacts")
@@ -2380,8 +2337,10 @@ async fn handle_harness_qa_evidence(
                 ));
             };
             let rel_path = artifact
-                .as_object()
-                .and_then(artifact_relative_path)
+                .get("relativePath")
+                .or_else(|| artifact.get("relPath"))
+                .or_else(|| artifact.get("path"))
+                .and_then(Value::as_str)
                 .unwrap_or("");
             if rel_path.is_empty() {
                 return Some(ctx.err(
@@ -2454,12 +2413,12 @@ async fn handle_harness_qa_evidence(
                     "Invalid evidenceId",
                 ));
             }
-            return Some(match fetch_qa_evidence_by_route_id(ctx, rest).await {
+            return Some(match fetch_qa_evidence(ctx, rest).await {
                 Ok(record) => {
-                    let typed = parse_stored_qa_evidence_record(&record, None);
+                    let typed = read_stored_qa_evidence(&record, &QaEvidenceListQuery::default());
                     json_response_opts(StatusCode::OK, &typed, ctx.csp_host, ctx.skip_csp)
                 }
-                Err(resp) => resp,
+                Err(err) => db_error_response(err, &b1),
             });
         }
     }
@@ -2468,7 +2427,7 @@ async fn handle_harness_qa_evidence(
 
 #[cfg(test)]
 mod qa_evidence_security_tests {
-    use super::{is_allowed_qa_evidence_actor, verify_typed_qa_artifacts};
+    use super::{is_allowed_qa_evidence_actor, verify_qa_artifacts_on_disk};
     use crate::routes_batch3::qa_evidence_contract::{
         MAX_QA_ARTIFACTS_PER_RECORD, parse_qa_evidence_submission,
     };
@@ -2545,10 +2504,10 @@ mod qa_evidence_security_tests {
             payload.len() as u64
         )])))
         .expect("valid lowercase sha");
-        let valid_artifacts = valid_req.artifacts.expect("artifacts");
-        verify_typed_qa_artifacts(&root, valid_artifacts.as_slice(), 64).expect("fits in limit");
+        let valid_artifacts = valid_req.artifacts;
+        verify_qa_artifacts_on_disk(&root, valid_artifacts.as_slice(), 64).expect("fits in limit");
 
-        let err = verify_typed_qa_artifacts(&root, valid_artifacts.as_slice(), 8)
+        let err = verify_qa_artifacts_on_disk(&root, valid_artifacts.as_slice(), 8)
             .expect_err("oversize rejected");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert_eq!(err.1, "artifact_unverified");
@@ -2589,12 +2548,8 @@ mod qa_evidence_security_tests {
                     payload.len() as u64
                 )])))
                 .expect("syntactically valid path");
-            let err = verify_typed_qa_artifacts(
-                &root,
-                dir_sym_req.artifacts.expect("artifacts").as_slice(),
-                64,
-            )
-            .expect_err("intermediate dir symlink rejected");
+            let err = verify_qa_artifacts_on_disk(&root, dir_sym_req.artifacts.as_slice(), 64)
+                .expect_err("intermediate dir symlink rejected");
             assert_eq!(err.0, StatusCode::BAD_REQUEST);
             assert_eq!(err.1, "invalid_path");
 
@@ -2607,12 +2562,8 @@ mod qa_evidence_security_tests {
                     payload.len() as u64
                 )])))
                 .expect("syntactically valid path");
-            let err = verify_typed_qa_artifacts(
-                &root,
-                in_root_req.artifacts.expect("artifacts").as_slice(),
-                64,
-            )
-            .expect_err("in-root intermediate dir symlink rejected");
+            let err = verify_qa_artifacts_on_disk(&root, in_root_req.artifacts.as_slice(), 64)
+                .expect_err("in-root intermediate dir symlink rejected");
             assert_eq!(err.0, StatusCode::BAD_REQUEST);
             assert_eq!(err.1, "invalid_path");
         }
