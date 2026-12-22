@@ -62,6 +62,7 @@ TTL = 86400
 RUST_SLOT_CPUS = 4
 RUST_SLOT_BYTES = 10 * 2**30
 SYSTEM_BYTES = 8 * 2**30
+PRESSURE_RECHECK_SECONDS = 5
 
 
 def rust_slots(cpus, memory):
@@ -145,15 +146,14 @@ def admit(stack, folder, lane, parallel, deadline):
             if level is None:
                 acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
                 return None, False
+            until = min(deadline, time.monotonic() + PRESSURE_RECHECK_SECONDS)
             try:
-                fcntl.flock(legacy, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                delay = deadline - time.monotonic()
-                if delay <= 0:
-                    raise TimeoutError("af-heavy") from None
-                time.sleep(min(delay, 1))
+                acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", until)
+            except TimeoutError:
+                if until >= deadline:
+                    raise
                 continue
-            acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
+            acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", max(deadline, time.monotonic() + PRESSURE_RECHECK_SECONDS))
             return level, False
         acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
         return level, True

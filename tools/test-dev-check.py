@@ -101,8 +101,18 @@ class BuildChecks(unittest.TestCase):
         with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
             with patch.dict(API, pressure=lambda: 1):
                 self.enter(first, "rust")
-            with patch.dict(API, pressure=lambda: levels.pop(0)), patch.object(API["time"], "sleep"):
+            with patch.dict(API, pressure=lambda: levels.pop(0), PRESSURE_RECHECK_SECONDS=0.05):
                 self.assertEqual(API["admit"](second, self.folder, "rust", True, time.monotonic() + 60), (1, True))
+
+    def test_run_waiting_on_pressure_blocks_on_the_shared_lock(self):
+        holder = lock_handle(self.legacy)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        timer = threading.Timer(0.3, holder.close)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with patch.dict(API, pressure=lambda: 2), contextlib.ExitStack() as stack:
+            with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
+                self.assertEqual(API["admit"](stack, self.folder, "rust", True, time.monotonic() + 30), (2, False))
 
     def test_run_with_unknown_pressure_stays_alone(self):
         with contextlib.ExitStack() as first:
