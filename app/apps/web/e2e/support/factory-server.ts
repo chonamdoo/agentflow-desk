@@ -1,10 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./server";
 
 const host = "0190a1b2-c3d4-7e5f-8a9b-0000000000aa";
+
+const SIGNED_IN_GH = `#!/bin/sh
+case "$1 $2" in
+  "api user") echo '{"login":"owner"}' ;;
+  *) echo '[]' ;;
+esac
+`;
 
 export async function startFactoryServer(
   extraEnv: (base: string) => Record<string, string> = () => ({}),
@@ -13,7 +20,15 @@ export async function startFactoryServer(
     legacyFixture: true,
     env: (base, env) => {
       writeFileSync(join(base, "af-state", "cost.json"), JSON.stringify({ usd: 0 }));
-      return { ...env, AF_STUB_HOST_ID: host, ...extraEnv(base) };
+      const gh = join(base, "signed-in-gh");
+      mkdirSync(gh);
+      writeFileSync(join(gh, "gh"), SIGNED_IN_GH, { mode: 0o755 });
+      return {
+        ...env,
+        AF_STUB_HOST_ID: host,
+        AFDESK_TEST_GH_BIN: join(gh, "gh"),
+        ...extraEnv(base),
+      };
     },
   });
 }
@@ -48,6 +63,9 @@ export async function openFactoryProject(server: E2eServer, page: Page, github =
     schema: "af-board/1",
     host,
     state_root: server.afStateDir,
+    runs: [],
+    requests: [],
+    prs: [],
     projects: [
       {
         id: project.id,
