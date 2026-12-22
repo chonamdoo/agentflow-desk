@@ -155,7 +155,6 @@ pub(crate) struct UtilityModelSettings {
     pub provider: String,
     pub model: Option<String>,
     pub jobs: UtilityModelJobs,
-    pub voice_read_aloud_content: Option<String>,
 }
 
 impl Default for UtilityModelSettings {
@@ -164,7 +163,6 @@ impl Default for UtilityModelSettings {
             provider: "auto".to_string(),
             model: None,
             jobs: UtilityModelJobs::default(),
-            voice_read_aloud_content: None,
         }
     }
 }
@@ -193,12 +191,6 @@ pub(crate) fn read_utility_model_settings(settings: &Value) -> UtilityModelSetti
             .and_then(Value::as_bool)
             .unwrap_or(true)
     };
-    let voice_read_aloud_content = settings
-        .pointer("/voice/readAloud/content")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
     UtilityModelSettings {
         provider,
         model,
@@ -209,7 +201,6 @@ pub(crate) fn read_utility_model_settings(settings: &Value) -> UtilityModelSetti
             notice_summaries: job_flag("noticeSummaries"),
             handoff_summaries: job_flag("handoffSummaries"),
         },
-        voice_read_aloud_content,
     }
 }
 
@@ -332,18 +323,11 @@ pub(crate) fn resolve_utility_route(
 ) -> UtilityRoute {
     let cfg = read_utility_model_settings(settings);
     if job == UtilityJob::ReadAloudSummary {
-        if let Some(ref content_mode) = cfg.voice_read_aloud_content {
-            if content_mode != "summary" {
-                return UtilityRoute::Disabled {
-                    reason: "voice_read_aloud_content_precedence",
-                };
-            }
-        } else if !cfg.jobs.is_enabled(job) {
-            return UtilityRoute::Disabled {
-                reason: "job_disabled",
-            };
-        }
-    } else if !cfg.jobs.is_enabled(job) {
+        return UtilityRoute::Disabled {
+            reason: "contract_plain_only",
+        };
+    }
+    if !cfg.jobs.is_enabled(job) {
         return UtilityRoute::Disabled {
             reason: "job_disabled",
         };
@@ -1123,17 +1107,6 @@ pub(crate) async fn resolve_handoff_summary_with_executor(
         .unwrap_or_else(|| sanitize_utility_output(fallback_summary, 4_096).unwrap_or_default())
 }
 
-pub(crate) fn resolve_voice_summary_route(settings: &Value, dedup_key: &str) -> UtilityRoute {
-    let policy = UtilityPolicy::from_settings(settings);
-    let caller = UtilityCaller {
-        session_id: None,
-        project_id: None,
-        origin: UtilityOrigin::VoiceReadAloud,
-        dedup_key: dedup_key.to_string(),
-    };
-    resolve_utility_route(settings, UtilityJob::ReadAloudSummary, &caller, &policy)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1377,7 +1350,24 @@ mod tests {
                 &policy
             ),
             UtilityRoute::Disabled {
-                reason: "voice_read_aloud_content_precedence"
+                reason: "contract_plain_only"
+            }
+        );
+        let voice_summary_mode = json!({
+            "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+            "utilityModel": { "provider": "claude", "model": "haiku-4.5", "jobs": { "readAloudSummary": true } },
+            "voice": { "readAloud": { "content": "summary" } }
+        });
+        let voice_summary_policy = UtilityPolicy::from_settings(&voice_summary_mode);
+        assert_eq!(
+            resolve_utility_route(
+                &voice_summary_mode,
+                UtilityJob::ReadAloudSummary,
+                &voice_caller,
+                &voice_summary_policy
+            ),
+            UtilityRoute::Disabled {
+                reason: "contract_plain_only"
             }
         );
 

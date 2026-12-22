@@ -1651,6 +1651,48 @@ impl SessionPrFeedbackStore for DeskDb {
                     "inbox.created",
                     &json!({ "item": item, "category": input.category.as_str(), "headSha": head_sha }),
                 )?;
+                let pr_url = input
+                    .pr_json
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                    .unwrap_or("");
+                let review_ids: Vec<Value> = input
+                    .summary_json
+                    .get("reviewIds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                let comment_ids: Vec<Value> = input
+                    .summary_json
+                    .get("commentIds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                append_event_on_conn(
+                    tx,
+                    Some(session_id),
+                    "session.pr_feedback",
+                    &json!({
+                        "sessionId": session_id,
+                        "projectId": project_id,
+                        "repository": &repository,
+                        "prNumber": pr_number,
+                        "headSha": head_sha,
+                        "category": input.category.as_str(),
+                        "url": pr_url,
+                        "inboxItemId": &inbox_item_id,
+                        "reviewIds": review_ids,
+                        "commentIds": comment_ids,
+                        "untrustedExternal": true,
+                    }),
+                )?;
                 let delivery = SessionPrFeedbackDeliveryRecord {
                     session_id: session_id.to_string(),
                     repository,

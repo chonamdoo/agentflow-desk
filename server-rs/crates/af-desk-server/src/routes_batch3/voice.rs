@@ -1397,12 +1397,6 @@ fn handle_speech_summary(ctx: &Batch3Context<'_>) -> RespRes {
     let text = jstr(&body, "text")
         .filter(|t| !t.trim().is_empty() && t.chars().count() <= 200_000)
         .ok_or_else(|| bad_req("invalid_speech_summary_request", "`text` 1..=200000 chars"))?;
-    let settings = try_read_settings_json(ctx.data_dir).unwrap_or_else(|_| json!({}));
-    let dedup_key = format!(
-        "voice:speech-summary:{}",
-        crate::utility_model::digest_hex(text)
-    );
-    let _route = crate::utility_model::resolve_voice_summary_route(&settings, &dedup_key);
     let out = speech_excerpt(&strip_for_speech(text), 220, 2);
     ok_json(ctx, &json!({ "text": out, "source": "plain" }))
 }

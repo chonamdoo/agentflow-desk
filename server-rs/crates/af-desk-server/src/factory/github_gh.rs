@@ -104,6 +104,28 @@ fn normalize_issue_json(item: &Value) -> Option<Value> {
     }))
 }
 
+fn normalize_author_association(raw: &Value) -> Option<String> {
+    let assoc = str_field(raw, "authorAssociation", None)
+        .or_else(|| str_field(raw, "author_association", None))?
+        .to_ascii_lowercase();
+    if [
+        "owner",
+        "member",
+        "collaborator",
+        "contributor",
+        "first_time_contributor",
+        "first_timer",
+        "mannequin",
+        "none",
+    ]
+    .contains(&assoc.as_str())
+    {
+        Some(assoc)
+    } else {
+        None
+    }
+}
+
 fn normalize_pr_reviews(raw: Option<&Value>) -> Vec<Value> {
     let Some(arr) = raw.and_then(Value::as_array) else {
         return Vec::new();
@@ -119,9 +141,7 @@ fn normalize_pr_reviews(raw: Option<&Value>) -> Vec<Value> {
             "id": id, "author": author_login(r), "state": state,
             "body": r["body"].as_str().unwrap_or(""), "submittedAt": r["submittedAt"].as_str(), "url": r["url"].as_str(),
         });
-        if let Some(assoc) = str_field(r, "authorAssociation", None).map(str::to_ascii_lowercase)
-            && ["owner", "member", "collaborator", "contributor", "first_time_contributor", "first_timer", "mannequin", "none"].contains(&assoc.as_str())
-        {
+        if let Some(assoc) = normalize_author_association(r) {
             obj["authorAssociation"] = Value::String(assoc);
         }
         Some(obj)
@@ -192,6 +212,11 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
     {
         obj.insert("headRepository".into(), Value::String(hr));
     }
+    if let Some(assoc) = normalize_author_association(item)
+        && let Some(obj) = pr.as_object_mut()
+    {
+        obj.insert("authorAssociation".into(), Value::String(assoc));
+    }
     Some(pr)
 }
 
@@ -205,7 +230,11 @@ fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
         let id = c.get("databaseId").or_else(|| c.get("id")).and_then(Value::as_i64)
             .or_else(|| url.rsplit("issuecomment-").next().and_then(|s| s.parse::<i64>().ok()))
             .unwrap_or((ix + 1) as i64);
-        Some(serde_json::json!({ "id": id, "author": author_login(c), "body": body, "createdAt": created_at, "url": url }))
+        let mut obj = serde_json::json!({ "id": id, "author": author_login(c), "body": body, "createdAt": created_at, "url": url });
+        if let Some(assoc) = normalize_author_association(c) {
+            obj["authorAssociation"] = Value::String(assoc);
+        }
+        Some(obj)
     }).collect()
 }
 
@@ -538,11 +567,16 @@ impl GhCli {
         if number == 0 {
             return Err(PortError::ParseError("PR number must be positive".into()));
         }
-        let path = format!("repos/{}/pulls/{number}/comments?per_page=30", repo.slug());
+        let path = format!(
+            "repos/{}/pulls/{number}/comments?sort=created&direction=desc&per_page=30",
+            repo.slug()
+        );
         let raw = self
             .run_gh_json(&["api", &path], "gh pr review comments")
             .await?;
-        Ok(raw.as_array().cloned().unwrap_or_default())
+        Ok(filter_and_sort_inline_review_comments(
+            raw.as_array().cloned().unwrap_or_default(),
+        ))
     }
 
     pub(super) async fn check_spot_check_label(
@@ -795,6 +829,55 @@ fn summarize_gh_error(stderr: &str, stdout: &str) -> String {
         .unwrap_or("gh command failed")
         .trim()
         .to_string()
+}
+
+fn is_active_inline_review_comment(comment: &Value) -> bool {
+    if comment.get("outdated").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if comment.get("resolved").and_then(Value::as_bool) == Some(true)
+        || comment.get("isResolved").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    let is_file_comment = comment
+        .get("subject_type")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file"));
+    if !is_file_comment && comment.get("position").is_some_and(Value::is_null) {
+        return false;
+    }
+    true
+}
+
+fn inline_comment_sort_key(idx: usize, comment: &Value) -> (Option<i64>, Option<i64>, usize) {
+    let ts = comment
+        .get("created_at")
+        .or_else(|| comment.get("createdAt"))
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis());
+    let id = comment.get("id").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    });
+    (ts, id, idx)
+}
+
+pub(crate) fn filter_and_sort_inline_review_comments(raw: Vec<Value>) -> Vec<Value> {
+    let mut active: Vec<(usize, Value)> = raw
+        .into_iter()
+        .enumerate()
+        .filter(|(_, c)| is_active_inline_review_comment(c))
+        .collect();
+    active.sort_by(|(ia, a), (ib, b)| {
+        let (ta, ida, _) = inline_comment_sort_key(*ia, a);
+        let (tb, idb, _) = inline_comment_sort_key(*ib, b);
+        tb.cmp(&ta)
+            .then_with(|| idb.cmp(&ida))
+            .then_with(|| ib.cmp(ia))
+    });
+    active.into_iter().map(|(_, c)| c).collect()
 }
 
 fn is_gh_unauthenticated(code: Option<i32>, stderr: &str, stdout: &str) -> bool {
@@ -1287,5 +1370,87 @@ impl GithubPort for GhCli {
                 "gh run list JSON must be an array or object with check_runs".to_string(),
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod review_comment_tests {
+    use serde_json::json;
+
+    use super::{
+        filter_and_sort_inline_review_comments, normalize_author_association, parse_issue_comments,
+    };
+
+    #[test]
+    fn inline_review_comments_filter_outdated_resolved_and_sort_newest_first() {
+        let raw = vec![
+            json!({
+                "id": 1,
+                "body": "oldest active",
+                "created_at": "2026-12-20T01:00:00Z",
+                "position": 4
+            }),
+            json!({
+                "id": 2,
+                "body": "outdated flag",
+                "created_at": "2026-12-22T05:00:00Z",
+                "outdated": true,
+                "position": 4
+            }),
+            json!({
+                "id": 3,
+                "body": "resolved flag",
+                "created_at": "2026-12-22T04:00:00Z",
+                "resolved": true,
+                "position": 4
+            }),
+            json!({
+                "id": 4,
+                "body": "null position diff comment",
+                "created_at": "2026-12-22T03:00:00Z",
+                "position": null
+            }),
+            json!({
+                "id": 5,
+                "body": "active file comment",
+                "created_at": "2026-12-21T02:00:00Z",
+                "position": null,
+                "subject_type": "file"
+            }),
+            json!({
+                "id": 6,
+                "body": "newest active",
+                "created_at": "2026-12-22T01:00:00Z",
+                "position": 8
+            }),
+        ];
+        let out = filter_and_sort_inline_review_comments(raw);
+        let ids: Vec<i64> = out.iter().filter_map(|c| c["id"].as_i64()).collect();
+        assert_eq!(ids, vec![6, 5, 1]);
+    }
+
+    #[test]
+    fn author_association_normalizes_known_and_drops_unknown() {
+        assert_eq!(
+            normalize_author_association(&json!({ "authorAssociation": "OWNER" })).as_deref(),
+            Some("owner")
+        );
+        assert_eq!(
+            normalize_author_association(&json!({ "author_association": "COLLABORATOR" }))
+                .as_deref(),
+            Some("collaborator")
+        );
+        assert!(normalize_author_association(&json!({ "authorAssociation": "UNKNOWN" })).is_none());
+        assert!(normalize_author_association(&json!({})).is_none());
+
+        let comments = parse_issue_comments(
+            Some(&json!([
+                { "id": 10, "body": "hi", "createdAt": "2026-12-22T01:00:00Z", "authorAssociation": "MEMBER" },
+                { "id": 11, "body": "yo", "createdAt": "2026-12-22T02:00:00Z", "authorAssociation": "MYSTERY" }
+            ])),
+            "https://github.com/acme/demo/issues/1",
+        );
+        assert_eq!(comments[0]["authorAssociation"], "member");
+        assert!(comments[1].get("authorAssociation").is_none());
     }
 }

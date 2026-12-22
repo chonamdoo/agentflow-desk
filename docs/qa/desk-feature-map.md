@@ -307,14 +307,14 @@
 
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|
-| 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `testid:workflow-trigger-section`, `testid:workflow-skills-section` 및 카드 트리거 표시 (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
-| 루틴의 "깨어나면 한 번 실행" | `bots.routine_run_once_on_wake` | `testid:routine-missed-policy-select` 내 `run_once_on_wake` 선택지 (신규 기본값 `skip`, 기존 저장값 편집 시 보존; hidden: `bots.routine_run_once_on_wake`) | ADR-0035 §5.1 (L208) | `hidden` |
+| 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `testid:workflow-trigger-section`, `testid:workflow-skills-section` 및 카드 트리거 표시 | ADR-0035 §5.1 (L187) | `available` |
+| 루틴의 "깨어나면 한 번 실행" | `bots.routine_run_once_on_wake` | `testid:routine-missed-policy-select` 내 `run_once_on_wake` 선택지 (신규 기본값 `skip`, 기존 저장값 편집 시 보존) | ADR-0035 §5.1 (L208) | `available` |
 | 자동화 확장 가드 (`maxConcurrent`·`maxPerDay`·`quietHours`·`catchUpMissed`) | `automations.extended_guards` | `testid:automation-extended-guards` (`overlapPolicy`만 표시; hidden: `automations.extended_guards`) | ADR-0035 §5.1 (L191–L192) | `hidden` |
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지·코드 리뷰 설정 | `af.parallel_review` | `testid:af-review-panel`, `testid:af-review-preflight-banner`, `testid:af-review-stage-summary`, `testid:af-run-reviewers`, `testid:af-run-review-independence`, `testid:code-review-settings`, `testid:code-review-project-select`, `testid:code-review-refresh-btn`, `testid:code-review-parallel-switch`, `testid:code-review-max-rounds-select`, `testid:code-review-floor-toggle-btn`, `testid:code-review-floor-confirm-btn`, `testid:code-review-floor-cancel-btn`, `testid:code-review-slot-add-btn`, `testid:code-review-slot-remove-btn`, `testid:code-review-backup-add-btn`, `testid:code-review-backup-up-btn`, `testid:code-review-backup-down-btn`, `testid:code-review-backup-remove-btn`, `testid:code-review-save-btn`, `testid:code-review-reset-btn`, `testid:code-review-reload-conflict-btn` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
 | `af start` codex 관리 모드 모델 선택 | `af.unverified_start_models` | codex일 때 `testid:af-task-model-select`·`testid:af-task-effort-select` 대신 `testid:af-start-codex-model-hidden`(사유 "codex 관리 모드 비용 미관측" 하나). claude 모델은 표지와 무관하게 서버 조회 목록(`runner.providers[].models`)을 그대로 보이고, 모델을 고르면 `testid:af-start-managed-notice`로 관리 모드를 알림(`CONTRACTS.md` §30.7; hidden: `af.unverified_start_models`) | ADR-0035 §5.2 (L225)·§5.3 (L231) | `hidden` |
-| `prFeedback` 설정 | `sessions.pr_feedback` | `testid:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
-| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `testid:settings-utility-model-section`, `testid:settings-rail`·`testid:settings-section-picker` 및 명령 팔레트 `utility` 항목 (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
-| 웹훅으로 봇 깨우기 카드 | `channels.webhook_bot_wake` | `testid:catalog-webhook-ingress-card` (hidden: `channels.webhook_bot_wake`) | ADR-0035 §5.2 (L224) | `hidden` |
+| `prFeedback` 설정 | `sessions.pr_feedback` | `testid:settings-pr-feedback-row` | ADR-0035 §5.1 (L201) | `available` |
+| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `testid:settings-utility-model-section`, `testid:settings-rail`·`testid:settings-section-picker` 및 명령 팔레트 `utility` 항목 | ADR-0035 §5.1 (L202) | `available` |
+| 웹훅으로 봇 깨우기 카드 | `channels.webhook_bot_wake` | `testid:catalog-webhook-ingress-card` | ADR-0035 §5.2 (L224) | `available` |
 
 ### 10.2 미배선·보류 Mac 앱(GPUI) 표면 숨김 (ADR-0035 §5, PR10)
 
@@ -334,11 +334,11 @@
 
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|
-| 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `gpui-id:wf-trigger-section`, `gpui-id:wf-cron-field`, `gpui-id:wf-skills-section` (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
+| 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `gpui-id:wf-trigger-section`, `gpui-id:wf-cron-field`, `gpui-id:wf-skills-section` | ADR-0035 §5.1 (L187) | `available` |
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지 | `af.parallel_review` | `gpui-id:af-review-panel`, `gpui-id:af-review-subscription-summary`, `gpui-id:af-review-refresh-status`, `gpui-id:af-review-parallel-1`, `gpui-id:af-review-parallel-2`, `gpui-id:af-review-degraded-notice`, `gpui-id:af-review-floor-toggle`, `gpui-id:af-review-stage-summary`, `gpui-id:af-review-preflight-banner`, `gpui-id:af-run-reviewers`, `gpui-id:af-run-review-independence` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
 | `af start` codex 관리 모드 모델 선택 | `af.unverified_start_models` | codex 관리 모드 비용 미관측. codex는 `gpui-id:af-start-codex-model-hidden`에 사유를 보인다. claude 모델은 서버 조회 목록에서 고르며 `gpui-id:af-start-managed-notice`에 실행 방식을 보인다 (hidden: `af.unverified_start_models`) | ADR-0035 §5.3 · CONTRACTS §30.7 | `hidden` |
-| `prFeedback` 설정 | `sessions.pr_feedback` | `gpui-id:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
-| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `gpui-id:settings-utility-model-section` (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
+| `prFeedback` 설정 | `sessions.pr_feedback` | `gpui-id:settings-pr-feedback-row` | ADR-0035 §5.1 (L201) | `available` |
+| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `gpui-id:settings-utility-model-section` | ADR-0035 §5.1 (L202) | `available` |
 
 ### 10.3 모바일(Android·iOS) 숨김 및 해당 없음 (ADR-0035 §5, PR11)
 
