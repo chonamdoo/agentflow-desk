@@ -28,6 +28,8 @@ import {
   accountQuotaSummary,
   classifyAccountRecovery,
   createHttpProviderAccountsApi,
+  decodeFailoverSettings,
+  defaultProviderFailoverSettingsState,
   effectiveAccountDisplayName,
   validateAccountAlias,
 } from "@/lib/api/provider-accounts-api";
@@ -894,5 +896,39 @@ describe("Multi-account & session settings UI (#1989)", () => {
     expect(legacyRow.textContent).not.toContain("초기화");
 
     expect(screen.queryByTestId("account-failover-section")).toBeNull();
+  });
+
+  it("decodes legacy failover settings payloads without obsolete fields", () => {
+    const defaults = defaultProviderFailoverSettingsState();
+    expect(defaults.autoFailoverScopes).toEqual({ bots: false, sessions: false });
+    expect("failoverChain" in defaults).toBe(false);
+    expect("returnOnReset" in defaults).toBe(false);
+
+    const decoded = decodeFailoverSettings({
+      providers: {
+        autoSwitchOnLimit: false,
+        returnOnReset: false,
+        failoverChain: [{ provider: "claude", model: "claude-sonnet-4-6" }],
+        autoFailoverScopes: {
+          roles: false,
+          bots: false,
+          sessions: true,
+          afPreStart: false,
+        },
+        accountFailover: {
+          claude: { autoSwitchOnLimit: false, backupAccountIds: ["acct-b"] },
+        },
+      },
+    });
+    expect(decoded.autoSwitchOnLimit).toBe(false);
+    expect(decoded.autoFailoverScopes).toEqual({ bots: false, sessions: true });
+    expect(decoded.accountFailover.claude).toEqual({
+      autoSwitchOnLimit: false,
+      backupAccountIds: ["acct-b"],
+    });
+    expect("failoverChain" in decoded).toBe(false);
+    expect("returnOnReset" in decoded).toBe(false);
+    expect("roles" in decoded.autoFailoverScopes).toBe(false);
+    expect("afPreStart" in decoded.autoFailoverScopes).toBe(false);
   });
 });

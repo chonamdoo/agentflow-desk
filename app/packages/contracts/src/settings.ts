@@ -260,13 +260,10 @@ const SettingsObject = z.object({
        * other. Agent sessions aren't moved; they wait for the reset (`sessions.autoRetry`).
        */
       autoSwitchOnLimit: z.boolean().default(false),
-      failoverChain: z.array(ModelRef).max(8).default([]),
       autoFailoverScopes: z
         .object({
-          roles: z.boolean().default(true),
           bots: z.boolean().default(true),
           sessions: z.boolean().default(true),
-          afPreStart: z.boolean().default(true),
         })
         .prefault({}),
       failoverCooldownMs: z
@@ -274,7 +271,6 @@ const SettingsObject = z.object({
         .min(60_000)
         .max(86_400_000)
         .default(30 * 60_000),
-      returnOnReset: z.boolean().default(true),
       disabled: z
         .array(ProviderId)
         .default([])

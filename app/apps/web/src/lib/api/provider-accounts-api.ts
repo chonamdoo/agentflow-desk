@@ -1,7 +1,6 @@
 import {
   AccountLoginCommandResponse,
   type CreateProviderAccountRequest,
-  ModelRef,
   type ProfileIsolation,
   ProviderAccountImpactResponse,
   ProviderAccountLogoutResponse,
@@ -41,14 +40,10 @@ export interface AccountFailoverSettings {
 
 export interface ProviderFailoverSettingsState {
   readonly autoSwitchOnLimit: boolean;
-  readonly returnOnReset: boolean;
   readonly autoFailoverScopes: {
-    readonly roles: boolean;
     readonly bots: boolean;
     readonly sessions: boolean;
-    readonly afPreStart: boolean;
   };
-  readonly failoverChain: readonly ModelRef[];
   readonly accountFailover: AccountFailoverSettings;
 }
 
@@ -366,14 +361,10 @@ export function defaultAccountFailoverSettings(): AccountFailoverSettings {
 export function defaultProviderFailoverSettingsState(): ProviderFailoverSettingsState {
   return {
     autoSwitchOnLimit: false,
-    returnOnReset: false,
     autoFailoverScopes: {
-      roles: false,
       bots: false,
       sessions: false,
-      afPreStart: false,
     },
-    failoverChain: [],
     accountFailover: defaultAccountFailoverSettings(),
   };
 }
@@ -592,26 +583,13 @@ export function decodeFailoverSettings(raw: unknown): ProviderFailoverSettingsSt
   const providers = isRecord(unwrapped.providers) ? unwrapped.providers : {};
   const scopes = isRecord(providers.autoFailoverScopes) ? providers.autoFailoverScopes : {};
   const accountFailoverObj = isRecord(providers.accountFailover) ? providers.accountFailover : null;
-  const chainRaw = Array.isArray(providers.failoverChain) ? providers.failoverChain : [];
-  const failoverChain: ModelRef[] = [];
-  for (const entry of chainRaw) {
-    const parsed = ModelRef.safeParse(entry);
-    if (parsed.success) {
-      failoverChain.push(parsed.data);
-      if (failoverChain.length >= 8) break;
-    }
-  }
   return {
     autoSwitchOnLimit:
       typeof providers.autoSwitchOnLimit === "boolean" ? providers.autoSwitchOnLimit : true,
-    returnOnReset: typeof providers.returnOnReset === "boolean" ? providers.returnOnReset : true,
     autoFailoverScopes: {
-      roles: typeof scopes.roles === "boolean" ? scopes.roles : true,
       bots: typeof scopes.bots === "boolean" ? scopes.bots : true,
       sessions: typeof scopes.sessions === "boolean" ? scopes.sessions : true,
-      afPreStart: typeof scopes.afPreStart === "boolean" ? scopes.afPreStart : true,
     },
-    failoverChain,
     accountFailover: {
       claude: decodeProviderPolicy(accountFailoverObj, "claude"),
       codex: decodeProviderPolicy(accountFailoverObj, "codex"),
