@@ -5,6 +5,8 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.WORK_TASKS_ACTIVE_KO
+import com.agentflow.mobile.core.model.WorkTask
 
 data class ImageEngine(val id: String, val label: String, val available: Boolean, val active: Boolean)
 data class TranscriptHit(val sessionId: String, val snippet: String, val itemId: String)
@@ -24,6 +26,10 @@ data class AnswerTone(val preset: AnswerTonePreset, val customText: String) {
 
 data class WorkspacePage<T>(val records: List<T>, val cursor: String?)
 
+enum class OpenTasksChoice(val wire: String) { KEEP("keep"), STOP("stop") }
+
+class OpenTasksException(val tasks: List<WorkTask>) : Exception(WORK_TASKS_ACTIVE_KO)
+
 sealed interface WorkspaceEdit {
     data class Add(val name: String, val path: String) : WorkspaceEdit
     data class Pin(val project: String, val pinned: Boolean) : WorkspaceEdit
@@ -38,7 +44,7 @@ sealed interface WorkspaceEdit {
         val accountId: String? = null,
     ) : WorkspaceEdit
     data class Rename(val session: String, val title: String) : WorkspaceEdit
-    data class Archive(val session: String, val restore: Boolean) : WorkspaceEdit
+    data class Archive(val session: String, val restore: Boolean, val openTasks: OpenTasksChoice? = null) : WorkspaceEdit
     data class DailyAlert(val limit: Double) : WorkspaceEdit
     data class Account(val provider: AccountFailoverProvider, val label: String) : WorkspaceEdit
     data class Image(val engine: String) : WorkspaceEdit

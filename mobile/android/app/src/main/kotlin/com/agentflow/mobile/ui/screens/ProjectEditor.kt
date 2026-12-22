@@ -76,7 +76,7 @@ internal fun ProjectEditor(
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
                 if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
                 when (form) {
-                    ProjectForm.ARCHIVE -> Text("${session?.title} 대화를 보관하면 실행 중인 작업은 중지되고 작업 폴더가 정리될 수 있습니다.")
+                    ProjectForm.ARCHIVE -> Text("${session?.title} 대화를 보관하면 하던 답변은 멈추고 작업 폴더가 정리될 수 있습니다.")
                     ProjectForm.DISCONNECT -> Text("이 프로젝트의 GitHub 연결을 끊습니다.")
                     ProjectForm.VISION -> when {
                         loaded -> OutlinedTextField(input, { input = it }, readOnly = !writable || busy, label = { Text("비전") }, minLines = 4)

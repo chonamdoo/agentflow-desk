@@ -78,6 +78,8 @@ data class WorkTask(
     val request: WorkTaskRequest? = null,
     val batchId: String? = null,
 ) {
+    val startIsUnknown: Boolean get() = reason == START_UNKNOWN
+
     val awaitsPlanApproval: Boolean get() = status == WorkTaskStatus.NOT_STARTED && reason == PLAN_NOT_APPROVED
 
     val progressLabel: String?
@@ -87,10 +89,11 @@ data class WorkTask(
             null
         }
 
+    val detail: String? get() = activity ?: reasonNote()
+
     val note: String
         get() {
-            val doing = activity ?: reasonNote()
-            return if (status in PLAIN_NOTE_STATUSES) doing ?: status.label else listOfNotNull(status.label, doing).joinToString(" · ")
+            return if (status in PLAIN_NOTE_STATUSES) detail ?: status.label else listOfNotNull(status.label, detail).joinToString(" · ")
         }
 
     fun elapsedLabel(nowMs: Long): String? {
@@ -108,7 +111,7 @@ data class WorkTask(
         "send" -> "보내기 전에 확인이 필요해요"
         "send_check" -> "보냈는지 확인해 주세요"
         "no_result" -> "결과 없이 끝났어요"
-        "start_unknown" -> "시작했는지 알 수 없어요"
+        START_UNKNOWN -> "시작했는지 알 수 없어요"
         "run_needs_you" -> "실행 중에 확인이 필요해요"
         "estop" -> "전체 정지로 멈췄어요"
         "server_restarted" -> "서버를 다시 켜서 멈췄어요"
@@ -122,6 +125,7 @@ data class WorkTask(
 
     private companion object {
         const val PLAN_NOT_APPROVED = "plan_not_approved"
+        const val START_UNKNOWN = "start_unknown"
         val PLAIN_NOTE_STATUSES =
             setOf(WorkTaskStatus.NOT_STARTED, WorkTaskStatus.WAITING, WorkTaskStatus.RUNNING, WorkTaskStatus.DONE)
     }

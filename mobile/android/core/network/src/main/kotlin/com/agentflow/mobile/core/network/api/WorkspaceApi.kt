@@ -187,7 +187,7 @@ interface WorkspaceApi {
     suspend fun rename(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<SessionDto>
 
     @POST("/api/sessions/{id}/archive")
-    suspend fun archiveSession(@Tag host: HostBinding, @Path("id") id: String): Response<SessionResultDto>
+    suspend fun archiveSession(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<SessionResultDto>
 
     @POST("/api/sessions/{id}/unarchive")
     suspend fun restoreSession(@Tag host: HostBinding, @Path("id") id: String): Response<SessionResultDto>

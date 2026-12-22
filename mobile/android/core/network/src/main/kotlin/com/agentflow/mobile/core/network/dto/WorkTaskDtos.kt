@@ -14,6 +14,9 @@ data class WorkTasksResponseDto(
 )
 
 @Serializable
+data class OpenWorkTasksDto(val tasks: List<WorkTaskDto> = emptyList())
+
+@Serializable
 data class WorkTaskPmDto(val answerCount: Int = 0)
 
 @Serializable

@@ -4,10 +4,13 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.WORK_TASKS_ACTIVE_KO
 import com.agentflow.mobile.core.network.api.WorkspaceApi
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.OpenWorkTasksDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.WorkTaskMapper
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
@@ -16,6 +19,7 @@ import com.agentflow.mobile.domain.repository.AnswerTonePreset
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.ImageEngine
+import com.agentflow.mobile.domain.repository.OpenTasksException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -48,6 +52,8 @@ class WorkspaceRepository @Inject constructor(
     private val sessionExpiry: SessionExpiry,
     private val notes: Lazy<WorkspaceNotes>,
 ) : Workspace {
+    private val refusalJson = NetworkModule.provideJson()
+
     private class Rejected(message: String) : Exception(message)
 
     private suspend fun <T> request(host: HostProfile, write: Boolean = false, call: suspend (HostBinding) -> T): Result<T> {
@@ -66,6 +72,8 @@ class WorkspaceRepository @Inject constructor(
                 sessionExpiry.expire(host)
             }
             Result.failure(error)
+        } catch (error: OpenTasksException) {
+            Result.failure(error)
         } catch (error: Rejected) {
             Result.failure(error)
         } catch (_: SerializationException) {
@@ -83,8 +91,12 @@ class WorkspaceRepository @Inject constructor(
     }
 
     private fun <T> Response<T>.refusingOpenTasks(): Response<T> {
-        if (code() == 409 && errorBody()?.string().orEmpty().contains("\"work_tasks_active\"")) throw Rejected(WORK_TASKS_ACTIVE_KO)
-        return this
+        if (code() != 409) return this
+        val body = errorBody()?.string().orEmpty()
+        if (parseApiError(body)?.code != "work_tasks_active") return this
+        val refusal = refusalJson.decodeFromString<OpenWorkTasksDto>(body)
+        if (refusal.tasks.isEmpty()) throw Rejected(WORK_TASKS_ACTIVE_KO)
+        throw OpenTasksException(WorkTaskMapper.mapOpenTasks(refusal))
     }
 
     private fun <T> Response<T>.value(): T {
@@ -290,7 +302,7 @@ class WorkspaceRepository @Inject constructor(
                 val result = if (change.restore) {
                     api.restoreSession(binding, change.session).refusingReplacedFolder()
                 } else {
-                    api.archiveSession(binding, change.session).refusingOpenTasks()
+                    api.archiveSession(binding, change.session, buildJsonObject { change.openTasks?.let { put("workTasks", it.wire) } }).refusingOpenTasks()
                 }
                 result.value().session.id
             }
