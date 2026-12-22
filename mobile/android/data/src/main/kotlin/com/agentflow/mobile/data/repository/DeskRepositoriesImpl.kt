@@ -212,6 +212,8 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     parallelReviewAvailable = parallelReviewAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    sideChatAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
+                        ?.items?.get("sessions.side_chat")?.state == "available",
                 ),
             )
         } catch (ce: CancellationException) {

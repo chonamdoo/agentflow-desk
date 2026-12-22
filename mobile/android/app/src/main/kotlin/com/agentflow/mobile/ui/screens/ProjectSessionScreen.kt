@@ -117,7 +117,7 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
 }
 
 @Composable
-fun ProjectSessionScreen(
+internal fun ProjectSessionScreen(
     state: ProjectSessionUiState,
     scope: String,
     estopActive: Boolean,
@@ -148,6 +148,7 @@ fun ProjectSessionScreen(
     onOpenDrawer: (() -> Unit)? = null,
     onSwitchProject: (() -> Unit)? = null,
     headerStatus: (@Composable () -> Unit)? = null,
+    sideChat: SideChatUi? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -585,8 +586,12 @@ fun ProjectSessionScreen(
                     onPickPhoto = picker.launchPhotoPicker,
                     onPickFile = picker.launchFilePicker,
                     onOpenRecallQuote = recallActions.onOpenSearchSheet,
+                    onAskAside = sideChat?.takeIf { session != null && !session.isArchived && session.sideChatOf == null }?.onOpen,
                 )
             }
+        }
+        if (sideChat?.state?.isOpen == true) {
+            SideChatSheet(sideChat, lockNotice = lockReason?.let(::projectSessionLockNoticeText))
         }
         if (state.recall.isSearchSheetOpen) {
             OwnerRecallSearchSheet(

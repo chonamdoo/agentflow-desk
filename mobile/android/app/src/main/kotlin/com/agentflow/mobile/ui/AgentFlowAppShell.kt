@@ -91,6 +91,7 @@ import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.SchedulesScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
+import com.agentflow.mobile.ui.screens.SideChatUi
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
@@ -133,6 +134,7 @@ import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
+import com.agentflow.mobile.viewmodel.SideChatViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.toImmutableList
@@ -182,6 +184,7 @@ fun AgentFlowAppShell(
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
+    val sideChatViewModel: SideChatViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -206,6 +209,7 @@ fun AgentFlowAppShell(
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
     val sessionParityState by sessionParityViewModel.state.collectAsStateWithLifecycle()
+    val sideChatState by sideChatViewModel.state.collectAsStateWithLifecycle()
     val personalLifecycleOwner = LocalLifecycleOwner.current
     val currentActivity = LocalActivity.current
     DisposableEffect(personalLifecycleOwner, currentActivity) {
@@ -931,6 +935,14 @@ fun AgentFlowAppShell(
                     LaunchedEffect(homeState.activeHost, key.sessionId) {
                         sessionParityViewModel.bind(homeState.activeHost, key.sessionId)
                     }
+                    val sideChatParent = key.sessionId.takeIf { snapshot?.sideChatAvailable == true && !homeState.authExpired }
+                    LaunchedEffect(homeState.activeHost, sideChatParent) {
+                        sideChatViewModel.bind(homeState.activeHost, sideChatParent)
+                    }
+                    DisposableEffect(sideChatParent) { onDispose(sideChatViewModel::close) }
+                    val pastSideChats = remember(snapshot?.projects, key.sessionId) {
+                        snapshot?.projects.orEmpty().flatMap { it.sideChats }.filter { it.sideChatOf == key.sessionId }.toImmutableList()
+                    }
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -971,6 +983,20 @@ fun AgentFlowAppShell(
                         onOpenDrawer = if (chatRoot) ({ drawer = ProjectDrawer.MENU }) else null,
                         onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                         headerStatus = chatStatus,
+                        sideChat = if (sideChatParent != null && sideChatState.parentSessionId == sideChatParent) {
+                            SideChatUi(
+                                state = sideChatState,
+                                past = pastSideChats,
+                                onOpen = sideChatViewModel::open,
+                                onClose = sideChatViewModel::close,
+                                onEdit = sideChatViewModel::edit,
+                                onAsk = { sideChatViewModel.ask(homeViewModel::refresh) },
+                                onShow = sideChatViewModel::show,
+                                onReload = sideChatViewModel::reload,
+                            )
+                        } else {
+                            null
+                        },
                         state = projectSessionState,
                         scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
                         estopActive = snapshot?.estop?.active == true,

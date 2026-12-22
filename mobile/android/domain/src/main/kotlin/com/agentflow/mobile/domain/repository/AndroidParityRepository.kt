@@ -73,6 +73,10 @@ interface BotParityRepository {
     suspend fun forgetMemory(host: HostProfile, botId: String, noteId: String, expectedRev: Long): Result<BotMemoryForgetReceipt>
 }
 
+interface SideChatRepository {
+    suspend fun start(host: HostProfile, sessionId: String, question: String): Result<String>
+}
+
 interface SessionParityRepository {
     suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt>
     suspend fun listToolApprovals(

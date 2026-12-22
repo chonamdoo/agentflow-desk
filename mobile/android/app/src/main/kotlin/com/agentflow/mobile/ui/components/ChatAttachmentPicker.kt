@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.QuestionAnswer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -213,6 +214,7 @@ internal fun ChatAttachmentSheet(
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
     onOpenRecallQuote: (() -> Unit)? = null,
+    onAskAside: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     ModalBottomSheet(
@@ -269,6 +271,18 @@ internal fun ChatAttachmentSheet(
                     onClick = {
                         onDismiss()
                         onOpenRecallQuote()
+                    },
+                )
+            }
+            if (onAskAside != null) {
+                AttachmentSheetOption(
+                    icon = Icons.Rounded.QuestionAnswer,
+                    title = "잠깐 물어보기",
+                    subtitle = "하던 대화를 건드리지 않고 따로 물어봅니다",
+                    modifier = Modifier.testTag("composer-side-chat-option"),
+                    onClick = {
+                        onDismiss()
+                        onAskAside()
                     },
                 )
             }

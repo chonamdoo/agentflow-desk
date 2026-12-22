@@ -551,6 +551,7 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
+    val sideChatAvailable: Boolean = false,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -853,6 +854,7 @@ data class ProjectSessionSummary(
     val updatedAtEpochMs: Long = 0L,
     val afRun: String? = null,
     val linkedCardState: CardState? = null,
+    val sideChatOf: String? = null,
 ) {
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
@@ -901,6 +903,7 @@ data class RegisteredProject(
     val defaultEffort: String? = null,
     val autonomy: String? = null,
     val githubConnected: Boolean = false,
+    val sideChats: ImmutableList<ProjectSessionSummary> = persistentListOf(),
 )
 
 @Immutable

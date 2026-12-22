@@ -27,6 +27,8 @@ import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionReceiptDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
 import com.agentflow.mobile.core.network.dto.SessionToolApprovalsListDto
+import com.agentflow.mobile.core.network.dto.SideChatRequestDto
+import com.agentflow.mobile.core.network.dto.SideChatResponseDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.ToneResponseDto
 import com.agentflow.mobile.core.network.dto.ToolDecisionRequestDto
@@ -175,6 +177,13 @@ interface BotParityApi {
         @Path("sessionId") sessionId: String,
         @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
     ): Response<CompactReceiptDto>
+
+    @POST("/api/sessions/{sessionId}/side-chat")
+    suspend fun startSideChat(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Body request: SideChatRequestDto,
+    ): Response<SideChatResponseDto>
 
     @GET("/api/sessions/{sessionId}/tool-approvals")
     suspend fun toolApprovals(

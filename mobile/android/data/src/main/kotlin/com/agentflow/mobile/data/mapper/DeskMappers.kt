@@ -995,7 +995,14 @@ object DeskMappers {
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
+            sideChatOf = sideChatSource(dto),
         )
+    }
+
+    private fun sideChatSource(dto: SessionDto): String? {
+        val origin = dto.forkedFrom as? JsonObject ?: return null
+        if ((origin["kind"] as? JsonPrimitive)?.contentOrNull != "side_chat") return null
+        return (origin["sessionId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     fun mapAfRunCardStates(af: AfStateDto?): Map<String, CardState> {
@@ -1028,18 +1035,19 @@ object DeskMappers {
                 project.path.trimEnd('/').substringAfterLast('/'),
                 project.id,
             )
-            val mappedSessions = sessionsByProject[project.id]
+            val (sideChats, mappedSessions) = sessionsByProject[project.id]
                 .orEmpty()
                 .map { session -> mapProjectSession(session, displayName, afRunCardStates) }
                 .sortedWith(compareByDescending<ProjectSessionSummary> { it.updatedAtEpochMs }.thenBy { it.sessionId })
-                .toImmutableList()
+                .partition { it.sideChatOf != null }
             RegisteredProject(
                 projectId = project.id,
                 name = displayName,
                 path = project.path,
                 defaultProvider = project.defaultProvider?.takeIf { it.isNotBlank() },
                 defaultModel = project.defaultModel?.takeIf { it.isNotBlank() },
-                sessions = mappedSessions,
+                sessions = mappedSessions.toImmutableList(),
+                sideChats = sideChats.toImmutableList(),
                 pinned = project.pinned,
                 defaultBranch = project.defaultBranch,
                 defaultEffort = project.defaultEffort,

@@ -1,0 +1,226 @@
+package com.agentflow.mobile
+
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ActivityScenario
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
+import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
+import java.security.Security
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.runBlocking
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
+class SideChatShellTest {
+    @get:Rule
+    val composeRule = createEmptyComposeRule()
+
+    private val writes = CopyOnWriteArrayList<Pair<String, String>>()
+    private val asked = CopyOnWriteArrayList<String>()
+    private var scenario: ActivityScenario<MainActivity>? = null
+
+    @Volatile
+    private var capability = "available"
+
+    @Volatile
+    private var refusal: MockResponse? = null
+    private val store by lazy {
+        EncryptedHostProfileStore(RuntimeEnvironment.getApplication(), KeystoreTokenCipher(), NetworkModule.provideJson())
+    }
+
+    private val main = """{"id":"s-main","projectId":"p-alpha","title":"신청 화면","status":"running","role":"pm","updatedAt":"2026-12-01T00:00:00Z"}"""
+    private val side = """{"id":"s-side","projectId":"p-alpha","title":"남은 자리는 어디에서 계산해?","status":"idle","role":"agent",
+        "parentSessionId":"s-main","forkedFrom":{"sessionId":"s-main","checkpoint":null,"kind":"side_chat"},"updatedAt":"2026-12-05T00:00:00Z"}"""
+
+    private fun item(turn: Int, kind: String, text: String) =
+        """{"sessionId":"s-side","threadId":"t","turnId":"turn-$turn","position":${turn * 2 + if (kind == "user_message") 0 else 1},
+           "item":{"id":"$kind-$turn","kind":"$kind","text":"$text"}}"""
+
+    private val server = MockWebServer().apply {
+        dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.getHeader("Upgrade").equals("websocket", ignoreCase = true)) {
+                    return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
+                }
+                val path = request.path.orEmpty().substringBefore('?')
+                if (request.method == "POST") writes += path to request.body.readUtf8()
+                return when (path) {
+                    "/api/snapshot" -> MockResponse().setBody(
+                        """{"seq":1,"projects":[{"id":"p-alpha","name":"Alpha"}],
+                           "sessions":[${listOfNotNull(main, side.takeIf { asked.isNotEmpty() }).joinToString(",")}],
+                           "capabilities":{"schema":1,"items":{"sessions.side_chat":{"state":"$capability"}}}}""",
+                    )
+                    "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
+                    "/api/sessions/s-main" -> MockResponse().setBody("""{"session":$main,"items":[]}""")
+                    "/api/sessions/s-main/side-chat" -> refusal ?: run {
+                        asked += "남은 자리는 어디에서 계산해?"
+                        MockResponse().setResponseCode(201).setBody("""{"sessionId":"s-side","session":$side,"seq":2}""")
+                    }
+                    "/api/sessions/s-side/messages" -> {
+                        asked += "마감일이 없으면 어떻게 돼?"
+                        MockResponse().setResponseCode(202).setBody("""{"status":"accepted"}""")
+                    }
+                    "/api/sessions/s-side" -> MockResponse().setBody(
+                        """{"session":$side,"items":[${
+                            asked.flatMapIndexed { turn, text ->
+                                listOf(item(turn, "user_message", text), item(turn, "assistant_message", "답 ${turn + 1}"))
+                            }.joinToString(",")
+                        }]}""",
+                    )
+                    else -> MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"missing"}}""")
+                }
+            }
+        }
+        start()
+    }
+
+    private fun launch(scope: MobileScope = MobileScope.MOBILE_STANDARD) {
+        runBlocking {
+            store.saveProfiles(
+                listOf(
+                    HostProfile(
+                        id = "desk",
+                        displayName = "desk",
+                        baseUrl = server.url("/").toString().trimEnd('/'),
+                        transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                        scope = scope.wire,
+                        isActive = true,
+                        pairedAtEpochMs = 1L,
+                    ),
+                ),
+            )
+            store.saveToken("desk", "token")
+        }
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        await("신청 화면")
+    }
+
+    @Before
+    fun installKeyStore() {
+        SoftwareAndroidKeyStore.key.set(null)
+        Security.addProvider(SoftwareAndroidKeyStore)
+    }
+
+    @After
+    fun close() {
+        scenario?.close()
+        runBlocking {
+            store.saveProfiles(emptyList())
+            store.saveToken("desk", null)
+        }
+        server.shutdown()
+        Security.removeProvider(SoftwareAndroidKeyStore.name)
+    }
+
+    private fun await(text: String) = composeRule.waitUntil(30_000) {
+        composeRule.waitForIdle()
+        composeRule.onAllNodes(hasText(text, substring = true)).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    private val sideInput = hasSetTextAction() and hasAnyAncestor(hasTestTag("side-chat-sheet"))
+    private val sideSend = hasTestTag("composer-primary-action") and hasAnyAncestor(hasTestTag("side-chat-sheet"))
+
+    private fun openTools() {
+        composeRule.onNodeWithTag("composer-plus-button").performClick()
+        composeRule.waitForIdle()
+    }
+
+    private fun openSideChat() {
+        openTools()
+        composeRule.onNodeWithTag("composer-side-chat-option").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("side-chat-sheet").assertIsDisplayed()
+    }
+
+    private fun ask(text: String) {
+        composeRule.onNode(sideInput).performTextInput(text)
+        composeRule.onNode(sideSend).performClick()
+    }
+
+    @Test
+    fun aSideQuestionIsAskedAndFollowedUpWithoutTouchingTheRunningConversation() {
+        launch()
+        openSideChat()
+        composeRule.onNode(sideSend).assertIsNotEnabled()
+        ask("남은 자리는 어디에서 계산해?")
+        await("답 1")
+        ask("마감일이 없으면 어떻게 돼?")
+        await("답 2")
+        assertEquals(
+            listOf("/api/sessions/s-main/side-chat", "/api/sessions/s-side/messages"),
+            writes.map { it.first }.filter { it.startsWith("/api/sessions/") },
+        )
+        assertTrue("""{"question":"남은 자리는 어디에서 계산해?"}""" == writes.first { it.first.endsWith("/side-chat") }.second)
+        composeRule.onNodeWithTag("side-chat-close").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("side-chat-sheet").assertDoesNotExist()
+        openSideChat()
+        composeRule.onNodeWithText("답 2").assertIsDisplayed()
+        composeRule.onNodeWithTag("side-chat-new").performClick()
+        composeRule.waitUntil(30_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodes(hasTestTag("side-chat-past-s-side")).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("side-chat-past-s-side").performClick()
+        await("답 1")
+    }
+
+    @Test
+    fun aSideQuestionIsNeverOpenedOrListedAsAProjectConversation() {
+        asked += "남은 자리는 어디에서 계산해?"
+        launch()
+        composeRule.onNodeWithTag("home-project-target-picker").assertTextContains("신청 화면", substring = true)
+        composeRule.onNode(isSelectable() and hasText("프로젝트")).performClick()
+        await("Alpha")
+        composeRule.onNode(hasText("남은 자리는 어디에서 계산해?", substring = true)).assertDoesNotExist()
+    }
+
+    @Test
+    fun aRefusedQuestionStaysInTheInputWithTheReason() {
+        refusal = MockResponse().setResponseCode(409).setBody("""{"error":{"code":"session_archived","message":"보관한 대화예요"}}""")
+        launch()
+        openSideChat()
+        ask("남은 자리는 어디에서 계산해?")
+        await("보관한 대화예요")
+        composeRule.onNode(sideInput).assertTextContains("남은 자리는 어디에서 계산해?")
+    }
+
+    @Test
+    fun theSideQuestionIsHiddenWhenTheServerCannotTakeIt() {
+        capability = "not_built"
+        launch()
+        openTools()
+        composeRule.onNodeWithText("사진 선택").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-side-chat-option").assertDoesNotExist()
+    }
+}
