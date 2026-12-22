@@ -5,13 +5,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Duration;
 
 use chrono::Utc;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const AF_DELEGATION_APPROVALS_MIGRATION: &str = "20261126121645_af_delegation_approvals_run_step";
+const RETIRED_MIGRATIONS: &[&str] = &[
+    "20261122163108_af_project_bindings",
+    "20261122163913_snapshot_pagination_indexes",
+    "20261123005307_af_session_fields",
+    "20261124183124_p4_p45_bot_platform",
+    "20261217100000_provider_account_key_generations",
+    "20261217110000_provider_account_key_registration_ids",
+];
 const AF_DELEGATION_APPROVALS_MILLIS: i64 = 1_795_695_405_000;
 
 #[derive(Debug, Error)]
@@ -24,6 +34,16 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("drizzle migrations directory not found")]
     MigrationsNotFound,
+    #[error(
+        "database was created by a newer or different server version: this server knows \
+         migrations up to {newest_known}, but the database also has {}; the database was not \
+         changed; install that server version again or restore a backup made by this version",
+        .unknown.join(", ")
+    )]
+    UnknownMigrations {
+        newest_known: String,
+        unknown: Vec<String>,
+    },
     #[error("foreign key check failed after migrations: {0}")]
     ForeignKeyCheck(String),
     #[error("not found: {code}: {message}")]
@@ -202,6 +222,7 @@ pub(crate) fn apply_migrations_to_staging_conn(
         "PRAGMA foreign_keys = OFF;
          PRAGMA busy_timeout = 5000;",
     )?;
+    reject_unknown_migrations(conn, migrations_dir)?;
     migrate_directory(conn, migrations_dir)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -216,6 +237,8 @@ pub(crate) fn init_connection(
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<bool, DbError> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    reject_unknown_migrations(conn, migrations_dir)?;
     configure_connection(conn)?;
     migrate_directory(conn, migrations_dir)?;
     finish_connection(conn, data_dir)
@@ -241,6 +264,83 @@ fn configure_connection(conn: &Connection) -> Result<(), DbError> {
     )?;
 
     Ok(())
+}
+
+pub fn refuse_unknown_migrations(
+    db_path: &Path,
+    migrations_dir: Option<&Path>,
+) -> Result<(), DbError> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    reject_unknown_migrations(&conn, migrations_dir)
+}
+
+fn reject_unknown_migrations(
+    conn: &Connection,
+    migrations_dir: Option<&Path>,
+) -> Result<(), DbError> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    let checked = check_unknown_migrations(conn, migrations_dir);
+    if checked.is_ok() || !has_wal_frames(conn) {
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    }
+    checked
+}
+
+fn has_wal_frames(conn: &Connection) -> bool {
+    conn.path()
+        .is_some_and(|path| fs::metadata(format!("{path}-wal")).is_ok_and(|meta| meta.len() > 0))
+}
+
+fn check_unknown_migrations(
+    conn: &Connection,
+    migrations_dir: Option<&Path>,
+) -> Result<(), DbError> {
+    if !has_table(conn, "__drizzle_migrations")? {
+        return Ok(());
+    }
+    let dir = find_migrations_dir(migrations_dir)?;
+    let unknown = unknown_migrations(conn, &dir)?;
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let newest_known = read_migrations(&dir)?
+        .last()
+        .transpose()?
+        .map(|migration| migration.name)
+        .unwrap_or_default();
+    Err(DbError::UnknownMigrations {
+        newest_known,
+        unknown,
+    })
+}
+
+pub(crate) fn unknown_migrations(conn: &Connection, dir: &Path) -> Result<Vec<String>, DbError> {
+    if !table_columns(conn, "__drizzle_migrations")?.contains("name") {
+        return Ok(Vec::new());
+    }
+    let applied: Vec<(String, String)> = conn
+        .prepare("SELECT name, hash FROM __drizzle_migrations WHERE name IS NOT NULL ORDER BY id")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let (known, mut unknown): (Vec<_>, Vec<_>) = applied.into_iter().partition(|(name, _)| {
+        RETIRED_MIGRATIONS.contains(&name.as_str())
+            || dir.join(name).join("migration.sql").is_file()
+    });
+    if unknown.is_empty() {
+        return Ok(Vec::new());
+    }
+    for migration in read_migrations(dir)? {
+        let Migration { name, sql } = migration?;
+        if known.iter().any(|(applied, _)| *applied == name) {
+            continue;
+        }
+        let hash = sha256_hex(sql.as_bytes());
+        if let Some(renamed) = unknown.iter().position(|(_, applied)| *applied == hash) {
+            unknown.remove(renamed);
+        }
+    }
+    Ok(unknown.into_iter().map(|(name, _)| name).collect())
 }
 
 fn migrate_directory(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(), DbError> {
@@ -894,4 +994,69 @@ fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf-8 git output")
+    }
+
+    #[test]
+    fn unknown_migration_every_folder_in_git_history_is_still_known() {
+        assert_eq!(
+            git(&["rev-parse", "--is-shallow-repository"]).trim(),
+            "false",
+            "full git history is required to prove the retired list"
+        );
+        let history = git(&[
+            "log",
+            "-m",
+            "--no-renames",
+            "--diff-filter=A",
+            "--name-only",
+            "--format=",
+            "HEAD",
+            "--",
+            ":(top)server-rs/crates/af-desk-db/migrations",
+            ":(top)app/apps/server/drizzle",
+        ]);
+        let dir = crate::test_support::migrations_dir();
+        let removed: std::collections::BTreeSet<&str> = history
+            .lines()
+            .filter_map(|path| path.strip_suffix("/migration.sql"))
+            .filter_map(|folder| folder.rsplit('/').next())
+            .filter(|name| !dir.join(name).join("migration.sql").is_file())
+            .collect();
+        assert!(!removed.is_empty(), "git history lists no removed folder");
+        let missing: Vec<_> = removed
+            .into_iter()
+            .filter(|name| !RETIRED_MIGRATIONS.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "removed or renamed migrations need a RETIRED_MIGRATIONS entry: {missing:?}"
+        );
+        for name in RETIRED_MIGRATIONS {
+            assert!(
+                !dir.join(name).exists(),
+                "{name} is retired but still has a folder"
+            );
+        }
+    }
 }
