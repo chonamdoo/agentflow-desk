@@ -41,7 +41,9 @@ export function ProjectTitleMenu({
             className,
           )}
         >
-          <span className="min-w-0 truncate">{project.name}</span>
+          <span className="min-w-0 truncate" title={project.name}>
+            {project.name}
+          </span>
           <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-[var(--fg3)]" />
         </button>
       </DropdownMenuTrigger>
