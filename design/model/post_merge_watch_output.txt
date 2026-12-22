@@ -1,30 +1,54 @@
-병합 뒤 감시 모델 #2566  상태 960  전이 2728  반례 0  순환 0
+병합 뒤 감시 모델 #2566  상태 301536  전이 1921820  반례 0  순환 0
   도달 꺼짐: 바로 merged
+  도달 감시 중 끔: 확인 못 함
   도달 통과
   도달 확인 못 함
+  도달 확인 못 함으로 닫힌 뒤 늦은 실패
   도달 정확한 되돌리기 준비
+  도달 기본 브랜치가 바뀐 뒤에도 정확한 역
   도달 역이 아닌 PR
-  도달 되돌림 완료
-  도달 생성 직후 종료 뒤 연결
+  도달 되돌림 완료, 아직 정지
+  도달 되돌림 완료 뒤 사람이 재개
+  도달 생성 직후 종료
+  도달 늦게 생긴 PR을 연결
+  도달 세 번 찾아도 없어 사람 확인
+  도달 의도 저장 뒤 비상 정지
   도달 사람 확인
+  도달 사람 확인 뒤 재개로 종료
+  도달 닫힌 PR을 다시 엶
   도달 재개 뒤에도 PR 관찰
+  도달 앞 병합 감시 중 뒤 병합이 먼저 실패
   도달 작업자 미지원 프로바이더에서 되돌림
-도달 가능성: 10 / 10
+도달 가능성: 20 / 20
   UnreadableIsPass -> U1_unknown_is_not_pass
   DeadlineIsPass -> U1_unknown_is_not_pass
+  SkipFinalRead -> U2_final_read_before_unknown
+  LateFailureReopens -> I6
   StopWithoutPause -> P1_failure_pauses_factory
+  KeepBudgetPause -> P1_failure_pauses_factory
+  LaterFailureWithoutPause -> P1_failure_pauses_factory
   StartWhilePaused -> P2_no_start_while_paused
   PauseAgainAfterResume -> P3_resume_is_respected
+  RevertMergeResumes -> P4_only_human_resumes
+  MidnightClearsRegression -> P4_only_human_resumes
   NoticeEveryPass -> N1_one_stop_notice
-  CreateWhileBlocked -> B1_no_write_while_blocked
+  LeaveNoticeOpen -> N2_finished_item_has_no_notice
+  WatchBlocksStart -> S1_watch_holds_no_slot
+  CreateWhileBlocked -> B1_no_github_while_stopped
   CreateWithoutCauseRecheck -> C1_only_for_sole_cause
+  CreateInChangedRepository -> D1_same_repository
   CreateWithoutMarkerLookup -> R1_one_revert_pr
+  CreateAgainWhenNotFound -> R1_one_revert_pr
   NoticeBeforeCheck -> E1_ready_only_when_exact
-  KeepCheckAfterChange -> E1_ready_only_when_exact
+  CompareHeadTreeOnly -> E1_ready_only_when_exact
+  KeepCheckAfterChange -> E2_recheck_after_change
   MergeRevertAutomatically -> H1_human_merges_revert
   WorkerWritesRevert -> M1_same_for_every_provider
+  NeverCreateRevert -> C2_create_when_allowed
   DropFailureWithoutPr -> L2_failure_stays_visible
-  LoseRevertAfterResume -> L2_failure_stays_visible
-  WatchWhenDisabled -> O1_off_changes_nothing
-변이 검출: 16 / 16
+  LoseRevertAfterResume -> L3_open_revert_is_watched
+  IgnoreReopenedRevert -> L1_always_advances
+  WatchWhenDisabled -> O1_off_reads_nothing
+  ReadAfterOff -> O1_off_reads_nothing
+변이 검출: 30 / 30
 결과: 기대대로

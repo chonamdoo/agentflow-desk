@@ -1,4 +1,9 @@
-use af_design_model::{Outcome, Step, StepKind, explore, trace};
+use std::thread;
+
+use af_design_model::{ExploreResult, Outcome, Step, StepKind, explore, trace};
+
+const MAX_LOOKUPS: u8 = 3;
+const MUTATIONS_PER_THREAD: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Phase {
@@ -6,6 +11,7 @@ enum Phase {
     Watching,
     Failed,
     CreatingRevert,
+    FindingRevert,
     RevertOpen,
     NeedsHuman,
     Merged,
@@ -21,11 +27,41 @@ enum Signal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Outcome4 {
+enum WatchResult {
     None,
     Passed,
     Unknown,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Gate {
+    Open,
+    HostStop,
+    ProjectKill,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Pause {
+    None,
+    DailyBudget,
+    Regression,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LaterMerge {
+    None,
+    Watching,
+    Broken,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RevertPr {
+    None,
+    Open,
+    Closed,
+    Merged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,26 +72,103 @@ enum Check {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Notice {
+    None,
+    Message,
+    PrReview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct State {
     phase: Phase,
     enabled: bool,
+    worker_supported: bool,
+    gate: Gate,
+    pause: Pause,
     signal: Signal,
     deadline: bool,
-    result: Outcome4,
-    paused: bool,
-    stop_notices: u8,
+    result: WatchResult,
     resumed: bool,
-    blocked: bool,
-    sole_cause: bool,
+    notice: Notice,
+    notices: u8,
+    later: LaterMerge,
+    later_notices: u8,
+    cause_ok: bool,
     gh_ready: bool,
-    worker_supported: bool,
+    same_repo: bool,
+    revert: RevertPr,
+    request_in_flight: bool,
     revert_prs: u8,
     revert_known: bool,
+    lookups: u8,
     content_exact: bool,
     checked: Check,
-    ready_notice: bool,
-    revert_merged: bool,
-    revert_closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Environment(&'static str),
+    Resume,
+    StartWork,
+    CloseWithoutWatch,
+    StartWatch,
+    ReadSignals,
+    CloseAfterOff,
+    ConfirmFailure,
+    ConfirmLaterFailure,
+    ClearBudgetPause,
+    RemindStop,
+    SaveIntent,
+    DropIntent,
+    CreateRevert,
+    FindRevert,
+    AskHuman,
+    Compare,
+    ReadRevert,
+    MergeRevert,
+    CloseAfterResume,
+}
+
+impl Action {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Environment(label) => label,
+            Self::Resume => "사람이 재개",
+            Self::StartWork => "새 작업 시작",
+            Self::CloseWithoutWatch => "병합 관측, 종료",
+            Self::StartWatch => "병합 관측, 감시 시작",
+            Self::ReadSignals => "신호를 읽고 종료",
+            Self::CloseAfterOff => "감시를 꺼서 종료",
+            Self::ConfirmFailure => "실패 확정과 정지",
+            Self::ConfirmLaterFailure => "뒤 병합의 실패 확정과 정지",
+            Self::ClearBudgetPause => "자정에 예산 정지 해제",
+            Self::RemindStop => "정지 알림 다시 보냄",
+            Self::SaveIntent => "되돌리기 의도 저장",
+            Self::DropIntent => "정지 장치가 켜져 의도 지움",
+            Self::CreateRevert => "되돌리기 PR 생성 호출",
+            Self::FindRevert => "표식으로 PR 찾기",
+            Self::AskHuman => "사람 확인",
+            Self::Compare => "정확한 역인지 비교",
+            Self::ReadRevert => "되돌리기 PR 상태 읽기",
+            Self::MergeRevert => "되돌리기 PR 자동 병합",
+            Self::CloseAfterResume => "사람 확인 뒤 종료",
+        }
+    }
+
+    fn uses_github(self) -> bool {
+        matches!(
+            self,
+            Self::StartWatch
+                | Self::ReadSignals
+                | Self::ConfirmFailure
+                | Self::ConfirmLaterFailure
+                | Self::CreateRevert
+                | Self::FindRevert
+                | Self::Compare
+                | Self::ReadRevert
+                | Self::MergeRevert
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,98 +176,292 @@ enum Mutation {
     None,
     UnreadableIsPass,
     DeadlineIsPass,
+    SkipFinalRead,
+    LateFailureReopens,
     StopWithoutPause,
+    KeepBudgetPause,
+    LaterFailureWithoutPause,
     StartWhilePaused,
     PauseAgainAfterResume,
+    RevertMergeResumes,
+    MidnightClearsRegression,
     NoticeEveryPass,
+    LeaveNoticeOpen,
+    WatchBlocksStart,
     CreateWhileBlocked,
     CreateWithoutCauseRecheck,
+    CreateInChangedRepository,
     CreateWithoutMarkerLookup,
+    CreateAgainWhenNotFound,
     NoticeBeforeCheck,
+    CompareHeadTreeOnly,
     KeepCheckAfterChange,
     MergeRevertAutomatically,
     WorkerWritesRevert,
+    NeverCreateRevert,
     DropFailureWithoutPr,
-    WatchWhenDisabled,
     LoseRevertAfterResume,
+    IgnoreReopenedRevert,
+    WatchWhenDisabled,
+    ReadAfterOff,
 }
 
 fn init() -> State {
     State {
         phase: Phase::Verifying,
         enabled: false,
+        worker_supported: true,
+        gate: Gate::Open,
+        pause: Pause::None,
         signal: Signal::Pending,
         deadline: false,
-        result: Outcome4::None,
-        paused: false,
-        stop_notices: 0,
+        result: WatchResult::None,
         resumed: false,
-        blocked: false,
-        sole_cause: true,
+        notice: Notice::None,
+        notices: 0,
+        later: LaterMerge::None,
+        later_notices: 0,
+        cause_ok: true,
         gh_ready: true,
-        worker_supported: true,
+        same_repo: true,
+        revert: RevertPr::None,
+        request_in_flight: false,
         revert_prs: 0,
         revert_known: false,
+        lookups: 0,
         content_exact: true,
         checked: Check::None,
-        ready_notice: false,
-        revert_merged: false,
-        revert_closed: false,
     }
-}
-
-fn step(label: &str, kind: StepKind, target: Outcome<State>) -> Step<State> {
-    Step {
-        label: label.to_string(),
-        kind,
-        target,
-    }
-}
-
-fn env(label: &str, target: State) -> Step<State> {
-    step(label, StepKind::Env, Outcome::State(target))
-}
-
-fn prog(label: &str, target: State) -> Step<State> {
-    step(label, StepKind::Prog, Outcome::State(target))
-}
-
-fn viol(label: &str, message: &'static str) -> Step<State> {
-    step(label, StepKind::Prog, Outcome::Viol(message))
 }
 
 fn finished(s: &State) -> bool {
     matches!(s.phase, Phase::Merged | Phase::Reverted)
 }
 
-fn environment(s: &State, out: &mut Vec<Step<State>>) {
+fn readable_signal(s: &State) -> Signal {
+    if s.same_repo {
+        s.signal
+    } else {
+        Signal::Unreadable
+    }
+}
+
+fn may_create(s: &State) -> bool {
+    s.cause_ok && s.later == LaterMerge::None && s.gh_ready && s.same_repo
+}
+
+fn may_start(s: &State) -> bool {
+    s.gate == Gate::Open && s.pause == Pause::None
+}
+
+fn actual_check(s: &State) -> Check {
+    if s.content_exact {
+        Check::Exact
+    } else {
+        Check::Different
+    }
+}
+
+fn violation(before: &State, action: Action, after: &State) -> Option<&'static str> {
+    let program = !matches!(action, Action::Environment(_) | Action::Resume);
+    let newly_failed = before.result != WatchResult::Failed && after.result == WatchResult::Failed;
+    let newly_later_failed =
+        before.later != LaterMerge::Failed && after.later == LaterMerge::Failed;
+    let newly_paused = before.pause != Pause::Regression && after.pause == Pause::Regression;
+    let newly_unknown =
+        before.result != WatchResult::Unknown && after.result == WatchResult::Unknown;
+    let signal = readable_signal(before);
+
+    if action.uses_github() && before.gate != Gate::Open {
+        return Some("B1_no_github_while_stopped");
+    }
+    if action.uses_github() && action != Action::ConfirmLaterFailure && !before.enabled {
+        return Some("O1_off_reads_nothing");
+    }
+    if action == Action::StartWork && !may_start(before) {
+        return Some("P2_no_start_while_paused");
+    }
+    if after.result == WatchResult::Passed
+        && before.result != after.result
+        && signal != Signal::Pass
+    {
+        return Some("U1_unknown_is_not_pass");
+    }
+    if newly_unknown
+        && before.enabled
+        && (!before.deadline || matches!(signal, Signal::Pass | Signal::Fail))
+    {
+        return Some("U2_final_read_before_unknown");
+    }
+    if (newly_failed || newly_later_failed) && after.pause != Pause::Regression {
+        return Some("P1_failure_pauses_factory");
+    }
+    if newly_paused && !newly_failed && !newly_later_failed {
+        return Some("P3_resume_is_respected");
+    }
+    if before.pause == Pause::Regression
+        && after.pause != Pause::Regression
+        && action != Action::Resume
+    {
+        return Some("P4_only_human_resumes");
+    }
+    if after.notices > 1
+        || after.later_notices > 1
+        || (newly_failed && after.notices != 1)
+        || (newly_later_failed && after.later_notices != 1)
+    {
+        return Some("N1_one_stop_notice");
+    }
+    if finished(after) && after.notice != Notice::None {
+        return Some("N2_finished_item_has_no_notice");
+    }
+    if action == Action::CreateRevert {
+        if !before.same_repo {
+            return Some("D1_same_repository");
+        }
+        if !before.cause_ok || before.later != LaterMerge::None {
+            return Some("C1_only_for_sole_cause");
+        }
+    }
+    if after.revert_prs > 1 {
+        return Some("R1_one_revert_pr");
+    }
+    if before.phase == Phase::Failed
+        && after.phase == Phase::NeedsHuman
+        && before.enabled
+        && may_create(before)
+    {
+        return Some(if before.worker_supported {
+            "C2_create_when_allowed"
+        } else {
+            "M1_same_for_every_provider"
+        });
+    }
+    if program && before.revert != RevertPr::Merged && after.revert == RevertPr::Merged {
+        return Some("H1_human_merges_revert");
+    }
+    if program
+        && before.phase == Phase::RevertOpen
+        && ((after.notice == Notice::PrReview && before.notice != Notice::PrReview)
+            || after.checked != before.checked)
+        && (after.checked != actual_check(before)
+            || (after.notice == Notice::PrReview) != before.content_exact)
+    {
+        return Some("E1_ready_only_when_exact");
+    }
+    if after.phase == Phase::Merged && before.result == WatchResult::Failed {
+        if !before.resumed {
+            return Some("L2_failure_stays_visible");
+        }
+        if before.enabled
+            && before.same_repo
+            && before.revert_known
+            && matches!(before.revert, RevertPr::Open | RevertPr::Merged)
+        {
+            return Some("L3_open_revert_is_watched");
+        }
+    }
+    None
+}
+
+struct Steps {
+    from: State,
+    out: Vec<Step<State>>,
+    start_offered: bool,
+}
+
+impl Steps {
+    fn push(&mut self, action: Action, after: State) {
+        if action == Action::StartWork {
+            self.start_offered = true;
+        }
+        let kind = if matches!(action, Action::Environment(_) | Action::Resume) {
+            StepKind::Env
+        } else {
+            StepKind::Prog
+        };
+        let target = match violation(&self.from, action, &after) {
+            Some(message) => Outcome::Viol(message),
+            None => Outcome::State(after),
+        };
+        self.out.push(Step {
+            label: action.label().to_string(),
+            kind,
+            target,
+        });
+    }
+
+    fn env(&mut self, label: &'static str, after: State) {
+        self.push(Action::Environment(label), after);
+    }
+}
+
+fn environment(s: &State, steps: &mut Steps) {
     if s.phase == Phase::Verifying {
-        out.push(env(
-            "켜기 전환",
-            State {
-                enabled: !s.enabled,
-                ..*s
-            },
-        ));
-        out.push(env(
+        steps.env(
             "작업자 미지원 프로바이더로 변경",
             State {
                 worker_supported: !s.worker_supported,
                 ..*s
             },
-        ));
+        );
+        steps.env(
+            "되돌리기 조건 바뀜",
+            State {
+                cause_ok: !s.cause_ok,
+                ..*s
+            },
+        );
     }
-    if finished(s) {
-        return;
+    for (label, gate) in [
+        ("정지 장치 해제", Gate::Open),
+        ("비상 정지 또는 부팅 대기", Gate::HostStop),
+        ("프로젝트 kill switch", Gate::ProjectKill),
+    ] {
+        if gate != s.gate {
+            steps.env(label, State { gate, ..*s });
+        }
     }
-    out.push(env(
-        "정지 장치 전환",
-        State {
-            blocked: !s.blocked,
-            ..*s
-        },
-    ));
-    if s.phase == Phase::Watching && s.signal != Signal::Fail && s.signal != Signal::Pass {
+    if s.pause == Pause::None && s.gate == Gate::Open {
+        steps.env(
+            "일일 예산 도달",
+            State {
+                pause: Pause::DailyBudget,
+                ..*s
+            },
+        );
+    }
+    if s.gate != Gate::HostStop && (s.pause == Pause::Regression || s.gate == Gate::ProjectKill) {
+        steps.push(
+            Action::Resume,
+            State {
+                gate: Gate::Open,
+                pause: if s.pause == Pause::Regression {
+                    Pause::None
+                } else {
+                    s.pause
+                },
+                resumed: s.resumed || (s.result == WatchResult::Failed && !finished(s)),
+                notice: if s.notice == Notice::Message {
+                    Notice::None
+                } else {
+                    s.notice
+                },
+                ..*s
+            },
+        );
+    }
+    if s.later == LaterMerge::Watching {
+        steps.env(
+            "뒤 병합의 신호 실패",
+            State {
+                later: LaterMerge::Broken,
+                ..*s
+            },
+        );
+    }
+    let late_signal = s.phase == Phase::Merged && s.result == WatchResult::Unknown;
+    if s.phase == Phase::Watching || late_signal {
         for (label, signal) in [
             ("신호 통과", Signal::Pass),
             ("신호 실패", Signal::Fail),
@@ -162,427 +469,746 @@ fn environment(s: &State, out: &mut Vec<Step<State>>) {
             ("신호 대기", Signal::Pending),
         ] {
             if signal != s.signal {
-                out.push(env(label, State { signal, ..*s }));
+                steps.env(label, State { signal, ..*s });
             }
         }
-        if !s.deadline {
-            out.push(env(
-                "감시 기한",
-                State {
-                    deadline: true,
-                    ..*s
-                },
-            ));
-        }
     }
-    if s.sole_cause && s.revert_prs == 0 {
-        out.push(env(
-            "다른 병합",
+    if finished(s) {
+        return;
+    }
+    steps.env(
+        "켜기 전환",
+        State {
+            enabled: !s.enabled,
+            ..*s
+        },
+    );
+    if s.phase == Phase::Watching {
+        steps.env(
+            if s.deadline {
+                "시계가 기한 전으로 돌아감"
+            } else {
+                "감시 기한 또는 시계가 앞으로 감"
+            },
             State {
-                sole_cause: false,
+                deadline: !s.deadline,
                 ..*s
             },
-        ));
+        );
     }
-    if s.revert_prs == 0 {
-        out.push(env(
-            "GitHub 쓰기 전환",
+    if s.phase != Phase::Verifying {
+        if s.later == LaterMerge::None {
+            steps.env(
+                "뒤 병합으로 기본 브랜치가 바뀜",
+                State {
+                    later: LaterMerge::Watching,
+                    ..*s
+                },
+            );
+        }
+        if s.same_repo {
+            steps.env(
+                "저장소 이름 또는 원격 변경",
+                State {
+                    same_repo: false,
+                    ..*s
+                },
+            );
+        }
+    }
+    if matches!(
+        s.phase,
+        Phase::Failed
+            | Phase::CreatingRevert
+            | Phase::FindingRevert
+            | Phase::RevertOpen
+            | Phase::NeedsHuman
+    ) {
+        steps.env(
+            "gh 사용 가능 여부 전환",
             State {
                 gh_ready: !s.gh_ready,
                 ..*s
             },
-        ));
+        );
     }
-    if s.paused {
-        out.push(env(
-            "사람이 재개",
+    if s.phase == Phase::CreatingRevert {
+        steps.env(
+            "의도 저장 뒤 서버 종료",
             State {
-                paused: false,
-                resumed: true,
+                phase: Phase::FindingRevert,
                 ..*s
             },
-        ));
+        );
     }
-    if s.revert_prs > 0 && !s.revert_merged && !s.revert_closed {
-        out.push(env(
-            "되돌리기 PR 또는 기본 브랜치 변경",
+    if s.request_in_flight {
+        steps.env(
+            "늦은 요청이 PR을 만듦",
             State {
-                content_exact: !s.content_exact,
+                request_in_flight: false,
+                revert: if s.revert == RevertPr::None {
+                    RevertPr::Open
+                } else {
+                    s.revert
+                },
+                revert_prs: s.revert_prs + 1,
                 ..*s
             },
-        ));
-        out.push(env(
-            "사람이 병합",
+        );
+        steps.env(
+            "늦은 요청이 사라짐",
             State {
-                revert_merged: true,
+                request_in_flight: false,
                 ..*s
             },
-        ));
-        out.push(env(
-            "사람이 닫음",
+        );
+    }
+    match s.revert {
+        RevertPr::None => {}
+        RevertPr::Open => {
+            steps.env(
+                "되돌리기 PR 내용 변경",
+                State {
+                    content_exact: !s.content_exact,
+                    ..*s
+                },
+            );
+            steps.env(
+                "사람이 되돌리기 PR 병합",
+                State {
+                    revert: RevertPr::Merged,
+                    ..*s
+                },
+            );
+            steps.env(
+                "사람이 되돌리기 PR 닫음",
+                State {
+                    revert: RevertPr::Closed,
+                    ..*s
+                },
+            );
+        }
+        RevertPr::Closed => steps.env(
+            "사람이 되돌리기 PR 다시 엶",
             State {
-                revert_closed: true,
+                revert: RevertPr::Open,
                 ..*s
             },
-        ));
+        ),
+        RevertPr::Merged => {}
     }
 }
 
-fn watch(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
-    let passed = s.signal == Signal::Pass
-        || (m == Mutation::UnreadableIsPass && s.signal == Signal::Unreadable)
-        || (m == Mutation::DeadlineIsPass && s.deadline && s.signal != Signal::Fail);
-    if passed {
-        if s.signal != Signal::Pass {
-            out.push(viol("통과로 종료", "U1_unknown_is_not_pass"));
-            return;
-        }
-        out.push(prog(
-            "통과로 종료",
+fn close(s: &State, m: Mutation, phase: Phase) -> State {
+    State {
+        phase,
+        notice: if m == Mutation::LeaveNoticeOpen {
+            s.notice
+        } else {
+            Notice::None
+        },
+        ..*s
+    }
+}
+
+fn needs_human(s: &State) -> State {
+    State {
+        phase: Phase::NeedsHuman,
+        notice: if s.resumed {
+            Notice::None
+        } else {
+            Notice::Message
+        },
+        ..*s
+    }
+}
+
+fn watch(s: &State, m: Mutation, steps: &mut Steps) {
+    if !s.enabled && m != Mutation::ReadAfterOff {
+        steps.push(
+            Action::CloseAfterOff,
             State {
-                phase: Phase::Merged,
-                result: Outcome4::Passed,
-                ..*s
+                result: WatchResult::Unknown,
+                ..close(s, m, Phase::Merged)
             },
-        ));
-    } else if s.signal == Signal::Fail {
-        let paused = m != Mutation::StopWithoutPause;
-        if !paused {
-            out.push(viol("실패 확정", "P1_failure_pauses_factory"));
-            return;
-        }
-        out.push(prog(
-            "실패 확정과 정지",
+        );
+        return;
+    }
+    let signal = readable_signal(s);
+    let passed = signal == Signal::Pass
+        || (m == Mutation::UnreadableIsPass && signal == Signal::Unreadable)
+        || (m == Mutation::DeadlineIsPass && s.deadline && signal != Signal::Fail);
+    let unknown = State {
+        result: WatchResult::Unknown,
+        ..close(s, m, Phase::Merged)
+    };
+    if m == Mutation::SkipFinalRead && s.deadline {
+        steps.push(Action::ReadSignals, unknown);
+    } else if passed {
+        steps.push(
+            Action::ReadSignals,
+            State {
+                result: WatchResult::Passed,
+                ..close(s, m, Phase::Merged)
+            },
+        );
+    } else if signal == Signal::Fail {
+        let pause = match (m, s.pause) {
+            (Mutation::StopWithoutPause, pause)
+            | (Mutation::KeepBudgetPause, pause @ Pause::DailyBudget) => pause,
+            _ => Pause::Regression,
+        };
+        steps.push(
+            Action::ConfirmFailure,
             State {
                 phase: Phase::Failed,
-                result: Outcome4::Failed,
-                paused,
-                stop_notices: 1,
+                result: WatchResult::Failed,
+                pause,
+                notice: Notice::Message,
+                notices: s.notices + 1,
                 ..*s
             },
-        ));
+        );
     } else if s.deadline {
-        out.push(prog(
-            "확인 못 함으로 종료",
-            State {
-                phase: Phase::Merged,
-                result: Outcome4::Unknown,
-                ..*s
-            },
-        ));
+        steps.push(Action::ReadSignals, unknown);
     }
 }
 
-fn failed(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
-    let worker_blocks = m == Mutation::WorkerWritesRevert && !s.worker_supported;
-    if s.sole_cause && s.gh_ready && !worker_blocks {
-        out.push(prog(
-            "되돌리기 의도 저장",
+fn failed(s: &State, m: Mutation, steps: &mut Steps) {
+    let blocked = (m == Mutation::WorkerWritesRevert && !s.worker_supported)
+        || m == Mutation::NeverCreateRevert;
+    if s.enabled && may_create(s) && !blocked {
+        steps.push(
+            Action::SaveIntent,
             State {
                 phase: Phase::CreatingRevert,
                 ..*s
             },
-        ));
+        );
+    } else if m == Mutation::DropFailureWithoutPr {
+        steps.push(Action::AskHuman, close(s, m, Phase::Merged));
     } else {
-        if s.sole_cause && s.gh_ready {
-            out.push(viol("사람 확인", "M1_same_for_every_provider"));
-            return;
-        }
-        if m == Mutation::DropFailureWithoutPr {
-            out.push(viol("조용히 종료", "L2_failure_stays_visible"));
-            return;
-        }
-        out.push(prog(
-            "사람 확인",
-            State {
-                phase: Phase::NeedsHuman,
-                ..*s
-            },
-        ));
+        steps.push(Action::AskHuman, needs_human(s));
     }
 }
 
-fn create_revert(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
-    if s.revert_prs > 0 && m != Mutation::CreateWithoutMarkerLookup {
-        out.push(prog(
-            "표식으로 기존 PR 연결",
-            State {
-                phase: Phase::RevertOpen,
-                revert_known: true,
-                ..*s
-            },
-        ));
-        return;
-    }
-    if !(s.sole_cause && s.gh_ready) && m != Mutation::CreateWithoutCauseRecheck {
-        out.push(prog(
-            "조건이 바뀌어 사람 확인",
-            State {
-                phase: Phase::NeedsHuman,
-                ..*s
-            },
-        ));
-        return;
-    }
-    if s.blocked {
-        out.push(viol("되돌리기 PR 생성", "B1_no_write_while_blocked"));
-        return;
-    }
-    if !s.sole_cause {
-        out.push(viol("되돌리기 PR 생성", "C1_only_for_sole_cause"));
-        return;
-    }
-    if s.revert_prs > 0 {
-        out.push(viol("되돌리기 PR 생성", "R1_one_revert_pr"));
-        return;
-    }
+fn call_create(s: &State, steps: &mut Steps) {
     let created = State {
-        revert_prs: 1,
+        revert: RevertPr::Open,
+        revert_prs: s.revert_prs + 1,
         ..*s
     };
-    out.push(prog(
-        "되돌리기 PR 생성",
+    steps.push(
+        Action::CreateRevert,
         State {
             phase: Phase::RevertOpen,
             revert_known: true,
             ..created
         },
-    ));
-    out.push(prog(
-        "되돌리기 PR 생성 직후 종료",
+    );
+    steps.push(
+        Action::CreateRevert,
         State {
-            phase: Phase::CreatingRevert,
+            phase: Phase::FindingRevert,
             ..created
         },
-    ));
-    out.push(prog(
-        "생성 실패로 사람 확인",
+    );
+    steps.push(
+        Action::CreateRevert,
         State {
-            phase: Phase::NeedsHuman,
+            phase: Phase::FindingRevert,
+            request_in_flight: true,
             ..*s
         },
-    ));
+    );
+    steps.push(Action::CreateRevert, needs_human(s));
 }
 
-fn revert_open(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
-    if s.revert_merged {
-        out.push(prog(
-            "되돌림 기록",
-            State {
-                phase: Phase::Reverted,
-                ..*s
-            },
-        ));
+fn create_revert(s: &State, m: Mutation, steps: &mut Steps) {
+    if !s.enabled {
+        steps.push(Action::AskHuman, needs_human(s));
         return;
     }
-    if s.revert_closed {
-        out.push(prog(
-            "닫힌 PR 확인",
+    if s.gate != Gate::Open && m != Mutation::CreateWhileBlocked {
+        steps.push(
+            Action::DropIntent,
             State {
-                phase: Phase::NeedsHuman,
+                phase: Phase::Failed,
                 ..*s
             },
-        ));
+        );
         return;
     }
-    if m == Mutation::MergeRevertAutomatically && s.checked == Check::Exact {
-        out.push(viol("자동 병합", "H1_human_merges_revert"));
+    let ignore = m == Mutation::CreateWithoutCauseRecheck && s.same_repo && s.gh_ready
+        || m == Mutation::CreateInChangedRepository && !s.same_repo;
+    if may_create(s) || ignore {
+        call_create(s, steps);
+    } else {
+        steps.push(Action::AskHuman, needs_human(s));
+    }
+}
+
+fn find_revert(s: &State, m: Mutation, steps: &mut Steps) {
+    if !s.enabled || !s.same_repo {
+        steps.push(Action::AskHuman, needs_human(s));
+        return;
+    }
+    if m == Mutation::CreateWithoutMarkerLookup && may_create(s) {
+        call_create(s, steps);
+        return;
+    }
+    if !s.gh_ready {
+        return;
+    }
+    if s.revert_prs > 0 {
+        steps.push(
+            Action::FindRevert,
+            State {
+                phase: Phase::RevertOpen,
+                revert_known: true,
+                ..*s
+            },
+        );
+    } else if m == Mutation::CreateAgainWhenNotFound && may_create(s) {
+        call_create(s, steps);
+    } else if s.lookups + 1 < MAX_LOOKUPS {
+        steps.push(
+            Action::FindRevert,
+            State {
+                lookups: s.lookups + 1,
+                ..*s
+            },
+        );
+    } else {
+        steps.push(
+            Action::FindRevert,
+            State {
+                lookups: MAX_LOOKUPS,
+                ..needs_human(s)
+            },
+        );
+    }
+}
+
+fn revert_open(s: &State, m: Mutation, steps: &mut Steps) {
+    if !s.enabled || !s.same_repo {
+        steps.push(Action::AskHuman, needs_human(s));
+        return;
     }
     if m == Mutation::LoseRevertAfterResume && s.resumed {
-        out.push(viol("재개 뒤 관찰 중단", "L2_failure_stays_visible"));
+        steps.push(Action::CloseAfterResume, close(s, m, Phase::Merged));
+        return;
     }
-    let current = if s.content_exact {
-        Check::Exact
-    } else {
-        Check::Different
-    };
-    let skip = m == Mutation::KeepCheckAfterChange && s.checked != Check::None;
-    if s.checked != current && !skip {
-        if m == Mutation::NoticeBeforeCheck && !s.ready_notice && current == Check::Different {
-            out.push(viol("준비됨 알림", "E1_ready_only_when_exact"));
+    if !s.gh_ready {
+        return;
+    }
+    match s.revert {
+        RevertPr::Merged => {
+            let mut done = close(s, m, Phase::Reverted);
+            if m == Mutation::RevertMergeResumes {
+                done.pause = Pause::None;
+            }
+            steps.push(Action::ReadRevert, done);
             return;
         }
-        out.push(prog(
-            "정확한 역인지 비교",
+        RevertPr::Closed => {
+            steps.push(Action::ReadRevert, needs_human(s));
+            return;
+        }
+        RevertPr::None | RevertPr::Open => {}
+    }
+    if m == Mutation::MergeRevertAutomatically && s.checked == Check::Exact {
+        steps.push(
+            Action::MergeRevert,
             State {
-                checked: current,
-                ready_notice: current == Check::Exact,
+                revert: RevertPr::Merged,
                 ..*s
             },
-        ));
-    } else if skip && s.checked == Check::Exact && current == Check::Different {
-        out.push(viol("준비됨 유지", "E1_ready_only_when_exact"));
+        );
+    }
+    if m == Mutation::NoticeBeforeCheck && s.checked == Check::None {
+        steps.push(
+            Action::Compare,
+            State {
+                notice: Notice::PrReview,
+                ..*s
+            },
+        );
+    }
+    let checked = if m == Mutation::CompareHeadTreeOnly && s.later != LaterMerge::None {
+        Check::Different
+    } else {
+        actual_check(s)
+    };
+    let keep = m == Mutation::KeepCheckAfterChange && s.checked != Check::None;
+    if s.checked != checked && !keep {
+        steps.push(
+            Action::Compare,
+            State {
+                checked,
+                notice: if checked == Check::Exact {
+                    Notice::PrReview
+                } else {
+                    Notice::Message
+                },
+                ..*s
+            },
+        );
+    }
+}
+
+fn human(s: &State, m: Mutation, steps: &mut Steps) {
+    let observed = s.revert_known && s.enabled && s.same_repo;
+    if observed && !s.gh_ready {
+        return;
+    }
+    if observed
+        && matches!(s.revert, RevertPr::Open | RevertPr::Merged)
+        && m != Mutation::IgnoreReopenedRevert
+    {
+        steps.push(
+            Action::ReadRevert,
+            State {
+                phase: Phase::RevertOpen,
+                checked: Check::None,
+                ..*s
+            },
+        );
+    } else if s.resumed {
+        steps.push(Action::CloseAfterResume, close(s, m, Phase::Merged));
+    }
+}
+
+fn factory(s: &State, m: Mutation, steps: &mut Steps) {
+    if s.gate != Gate::Open {
+        return;
+    }
+    let held_by_watch = m == Mutation::WatchBlocksStart && s.phase == Phase::Watching;
+    let ignore_pause = m == Mutation::StartWhilePaused && s.pause == Pause::Regression;
+    if (may_start(s) || ignore_pause) && !held_by_watch {
+        steps.push(Action::StartWork, *s);
+    }
+    if s.pause == Pause::DailyBudget
+        || (m == Mutation::MidnightClearsRegression && s.pause == Pause::Regression)
+    {
+        steps.push(
+            Action::ClearBudgetPause,
+            State {
+                pause: Pause::None,
+                ..*s
+            },
+        );
+    }
+    if s.later == LaterMerge::Broken {
+        steps.push(
+            Action::ConfirmLaterFailure,
+            State {
+                later: LaterMerge::Failed,
+                pause: if m == Mutation::LaterFailureWithoutPause {
+                    s.pause
+                } else {
+                    Pause::Regression
+                },
+                later_notices: s.later_notices + 1,
+                ..*s
+            },
+        );
+    }
+    if m == Mutation::NoticeEveryPass && s.phase == Phase::NeedsHuman && !s.resumed {
+        steps.push(
+            Action::RemindStop,
+            State {
+                notices: s.notices + 1,
+                ..*s
+            },
+        );
+    }
+    if m == Mutation::PauseAgainAfterResume && s.resumed && s.pause == Pause::None {
+        steps.push(
+            Action::ConfirmFailure,
+            State {
+                pause: Pause::Regression,
+                ..*s
+            },
+        );
+    }
+    if m == Mutation::LateFailureReopens
+        && s.phase == Phase::Merged
+        && s.result == WatchResult::Unknown
+        && s.enabled
+        && s.signal == Signal::Fail
+    {
+        steps.push(
+            Action::ConfirmFailure,
+            State {
+                phase: Phase::Failed,
+                result: WatchResult::Failed,
+                pause: Pause::Regression,
+                notice: Notice::Message,
+                notices: s.notices + 1,
+                ..*s
+            },
+        );
     }
 }
 
 fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
     let m = *m;
-    let mut out = Vec::new();
-    environment(s, &mut out);
-    if s.paused {
-        if m == Mutation::StartWhilePaused {
-            out.push(viol("새 작업 시작", "P2_no_start_while_paused"));
-        }
-        if m == Mutation::NoticeEveryPass && s.stop_notices > 0 {
-            out.push(viol("정지 알림 반복", "N1_one_stop_notice"));
-        }
+    let mut steps = Steps {
+        from: *s,
+        out: Vec::new(),
+        start_offered: false,
+    };
+    environment(s, &mut steps);
+    factory(s, m, &mut steps);
+    if may_start(s) && !steps.start_offered {
+        steps.out.push(Step {
+            label: "시작 후보 고르기".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("S1_watch_holds_no_slot"),
+        });
     }
-    if m == Mutation::PauseAgainAfterResume && s.resumed && s.result == Outcome4::Failed {
-        out.push(viol("같은 실패로 다시 정지", "P3_resume_is_respected"));
-    }
-    if s.blocked && !(m == Mutation::CreateWhileBlocked && s.phase == Phase::CreatingRevert) {
-        return out;
+    if s.gate != Gate::Open && s.phase != Phase::CreatingRevert {
+        return steps.out;
     }
     match s.phase {
+        Phase::Verifying if s.enabled || m == Mutation::WatchWhenDisabled => steps.push(
+            Action::StartWatch,
+            State {
+                phase: Phase::Watching,
+                ..*s
+            },
+        ),
         Phase::Verifying => {
-            if s.enabled {
-                out.push(prog(
-                    "병합 관측, 감시 시작",
-                    State {
-                        phase: Phase::Watching,
-                        ..*s
-                    },
-                ));
-            } else if m == Mutation::WatchWhenDisabled {
-                out.push(viol("병합 관측, 감시 시작", "O1_off_changes_nothing"));
-            } else {
-                out.push(prog(
-                    "병합 관측, 종료",
-                    State {
-                        phase: Phase::Merged,
-                        ..*s
-                    },
-                ));
-            }
+            steps.push(Action::CloseWithoutWatch, close(s, m, Phase::Merged));
         }
-        Phase::Watching => watch(s, m, &mut out),
-        Phase::Failed => failed(s, m, &mut out),
-        Phase::CreatingRevert => create_revert(s, m, &mut out),
-        Phase::RevertOpen => revert_open(s, m, &mut out),
-        Phase::NeedsHuman => {
-            if s.resumed {
-                out.push(prog(
-                    "사람 확인 뒤 종료",
-                    State {
-                        phase: Phase::Merged,
-                        ..*s
-                    },
-                ));
-            }
-        }
+        Phase::Watching => watch(s, m, &mut steps),
+        Phase::Failed => failed(s, m, &mut steps),
+        Phase::CreatingRevert => create_revert(s, m, &mut steps),
+        Phase::FindingRevert => find_revert(s, m, &mut steps),
+        Phase::RevertOpen => revert_open(s, m, &mut steps),
+        Phase::NeedsHuman => human(s, m, &mut steps),
         Phase::Merged | Phase::Reverted => {}
     }
-    out
+    steps.out
 }
 
 fn sinks(s: &State) -> Vec<&'static str> {
-    let waiting = s.blocked
-        || finished(s)
-        || (s.phase == Phase::Watching && !s.deadline)
-        || (s.phase == Phase::NeedsHuman && s.paused)
-        || (s.phase == Phase::RevertOpen && s.checked != Check::None);
+    let revert_active = s.revert_known
+        && s.enabled
+        && s.same_repo
+        && matches!(s.revert, RevertPr::Open | RevertPr::Merged);
+    let waiting = s.gate != Gate::Open
+        || match s.phase {
+            Phase::Merged | Phase::Reverted => true,
+            Phase::Watching => !s.deadline,
+            Phase::FindingRevert => !s.gh_ready,
+            Phase::RevertOpen => {
+                !s.gh_ready || (s.revert == RevertPr::Open && s.checked == actual_check(s))
+            }
+            Phase::NeedsHuman => {
+                if revert_active {
+                    !s.gh_ready
+                } else {
+                    !s.resumed || (s.revert_known && !s.gh_ready)
+                }
+            }
+            Phase::Verifying | Phase::Failed | Phase::CreatingRevert => false,
+        };
     if waiting {
         Vec::new()
+    } else if s.phase == Phase::RevertOpen {
+        vec!["E2_recheck_after_change"]
     } else {
         vec!["L1_always_advances"]
     }
 }
 
-fn main() {
-    let show_trace = std::env::args().any(|arg| arg == "--trace");
+fn run(mutation: Mutation) -> ExploreResult<State> {
     let no_class: Option<fn(&State) -> &'static str> = None;
     let terminal: Option<fn(&State) -> bool> = Some(finished);
-    let base = explore(
+    explore(
         init(),
-        &Mutation::None,
-        show_trace,
+        &mutation,
+        false,
         transitions,
         sinks,
         no_class,
         terminal,
+    )
+}
+
+fn counterexample(res: &ExploreResult<State>, property: &str) -> Option<Vec<String>> {
+    if let Some((_, state, label)) = res.viol.get(property) {
+        let mut steps = trace(&res.parent, *state);
+        steps.push(label.clone());
+        return Some(steps);
+    }
+    res.bad
+        .get(property)
+        .map(|(_, state)| trace(&res.parent, *state))
+}
+
+type Goal = (&'static str, fn(&State) -> bool);
+
+const GOALS: [Goal; 20] = [
+    ("꺼짐: 바로 merged", |s| {
+        s.phase == Phase::Merged && s.result == WatchResult::None
+    }),
+    ("감시 중 끔: 확인 못 함", |s| {
+        s.phase == Phase::Merged && s.result == WatchResult::Unknown && !s.enabled
+    }),
+    ("통과", |s| s.result == WatchResult::Passed),
+    ("확인 못 함", |s| {
+        s.result == WatchResult::Unknown && s.enabled
+    }),
+    ("확인 못 함으로 닫힌 뒤 늦은 실패", |s| {
+        s.phase == Phase::Merged
+            && s.result == WatchResult::Unknown
+            && s.signal == Signal::Fail
+            && s.pause == Pause::None
+    }),
+    ("정확한 되돌리기 준비", |s| {
+        s.notice == Notice::PrReview && s.checked == Check::Exact
+    }),
+    ("기본 브랜치가 바뀐 뒤에도 정확한 역", |s| {
+        s.checked == Check::Exact && s.later != LaterMerge::None
+    }),
+    ("역이 아닌 PR", |s| s.checked == Check::Different),
+    ("되돌림 완료, 아직 정지", |s| {
+        s.phase == Phase::Reverted && s.pause == Pause::Regression
+    }),
+    ("되돌림 완료 뒤 사람이 재개", |s| {
+        s.phase == Phase::Reverted && s.pause == Pause::None
+    }),
+    ("생성 직후 종료", |s| {
+        s.phase == Phase::FindingRevert && s.revert_prs == 1
+    }),
+    ("늦게 생긴 PR을 연결", |s| {
+        s.phase == Phase::RevertOpen && s.lookups > 0
+    }),
+    ("세 번 찾아도 없어 사람 확인", |s| {
+        s.phase == Phase::NeedsHuman && s.lookups == MAX_LOOKUPS
+    }),
+    ("의도 저장 뒤 비상 정지", |s| {
+        s.phase == Phase::CreatingRevert && s.gate == Gate::HostStop
+    }),
+    ("사람 확인", |s| {
+        s.phase == Phase::NeedsHuman && s.pause == Pause::Regression
+    }),
+    ("사람 확인 뒤 재개로 종료", |s| {
+        s.phase == Phase::Merged && s.result == WatchResult::Failed
+    }),
+    ("닫힌 PR을 다시 엶", |s| {
+        s.phase == Phase::NeedsHuman && s.revert_known && s.revert == RevertPr::Open && s.enabled
+    }),
+    ("재개 뒤에도 PR 관찰", |s| {
+        s.phase == Phase::RevertOpen && s.resumed
+    }),
+    ("앞 병합 감시 중 뒤 병합이 먼저 실패", |s| {
+        s.phase == Phase::Watching && s.later == LaterMerge::Failed && s.pause == Pause::Regression
+    }),
+    ("작업자 미지원 프로바이더에서 되돌림", |s| {
+        s.phase == Phase::Reverted && !s.worker_supported
+    }),
+];
+
+const MUTATIONS: [(Mutation, &str); 30] = [
+    (Mutation::UnreadableIsPass, "U1_unknown_is_not_pass"),
+    (Mutation::DeadlineIsPass, "U1_unknown_is_not_pass"),
+    (Mutation::SkipFinalRead, "U2_final_read_before_unknown"),
+    (Mutation::LateFailureReopens, "I6"),
+    (Mutation::StopWithoutPause, "P1_failure_pauses_factory"),
+    (Mutation::KeepBudgetPause, "P1_failure_pauses_factory"),
+    (
+        Mutation::LaterFailureWithoutPause,
+        "P1_failure_pauses_factory",
+    ),
+    (Mutation::StartWhilePaused, "P2_no_start_while_paused"),
+    (Mutation::PauseAgainAfterResume, "P3_resume_is_respected"),
+    (Mutation::RevertMergeResumes, "P4_only_human_resumes"),
+    (Mutation::MidnightClearsRegression, "P4_only_human_resumes"),
+    (Mutation::NoticeEveryPass, "N1_one_stop_notice"),
+    (Mutation::LeaveNoticeOpen, "N2_finished_item_has_no_notice"),
+    (Mutation::WatchBlocksStart, "S1_watch_holds_no_slot"),
+    (Mutation::CreateWhileBlocked, "B1_no_github_while_stopped"),
+    (
+        Mutation::CreateWithoutCauseRecheck,
+        "C1_only_for_sole_cause",
+    ),
+    (Mutation::CreateInChangedRepository, "D1_same_repository"),
+    (Mutation::CreateWithoutMarkerLookup, "R1_one_revert_pr"),
+    (Mutation::CreateAgainWhenNotFound, "R1_one_revert_pr"),
+    (Mutation::NoticeBeforeCheck, "E1_ready_only_when_exact"),
+    (Mutation::CompareHeadTreeOnly, "E1_ready_only_when_exact"),
+    (Mutation::KeepCheckAfterChange, "E2_recheck_after_change"),
+    (Mutation::MergeRevertAutomatically, "H1_human_merges_revert"),
+    (Mutation::WorkerWritesRevert, "M1_same_for_every_provider"),
+    (Mutation::NeverCreateRevert, "C2_create_when_allowed"),
+    (Mutation::DropFailureWithoutPr, "L2_failure_stays_visible"),
+    (Mutation::LoseRevertAfterResume, "L3_open_revert_is_watched"),
+    (Mutation::IgnoreReopenedRevert, "L1_always_advances"),
+    (Mutation::WatchWhenDisabled, "O1_off_reads_nothing"),
+    (Mutation::ReadAfterOff, "O1_off_reads_nothing"),
+];
+
+fn main() {
+    let show_trace = std::env::args().any(|arg| arg == "--trace");
+    let base = run(Mutation::None);
+    for property in base.viol.keys().chain(base.bad.keys()) {
+        println!(
+            "반례 {property}: {}",
+            counterexample(&base, property)
+                .unwrap_or_default()
+                .join(" -> ")
+        );
+    }
+    assert!(
+        base.viol.is_empty() && base.bad.is_empty(),
+        "counterexample"
     );
-    assert!(base.viol.is_empty(), "violations: {:?}", base.viol);
-    assert!(base.bad.is_empty(), "stuck: {:?}", base.bad);
     assert!(base.cycle.is_none(), "progress cycle");
     println!(
         "병합 뒤 감시 모델 #2566  상태 {}  전이 {}  반례 0  순환 0",
         base.states, base.transitions
     );
 
-    let goals: [(&str, fn(&State) -> bool); 10] = [
-        ("꺼짐: 바로 merged", |s| {
-            s.phase == Phase::Merged && s.result == Outcome4::None
-        }),
-        ("통과", |s| s.result == Outcome4::Passed),
-        ("확인 못 함", |s| s.result == Outcome4::Unknown),
-        ("정확한 되돌리기 준비", |s| {
-            s.ready_notice && !s.revert_merged
-        }),
-        ("역이 아닌 PR", |s| s.checked == Check::Different),
-        ("되돌림 완료", |s| s.phase == Phase::Reverted),
-        ("생성 직후 종료 뒤 연결", |s| {
-            s.phase == Phase::CreatingRevert && s.revert_prs == 1 && !s.revert_known
-        }),
-        ("사람 확인", |s| {
-            s.phase == Phase::NeedsHuman && s.paused
-        }),
-        ("재개 뒤에도 PR 관찰", |s| {
-            s.phase == Phase::RevertOpen && s.resumed
-        }),
-        ("작업자 미지원 프로바이더에서 되돌림", |s| {
-            s.phase == Phase::Reverted && !s.worker_supported
-        }),
-    ];
-    for (name, matches_goal) in &goals {
+    for (name, matches_goal) in &GOALS {
         assert!(
             base.state_table.iter().any(matches_goal),
             "unreachable: {name}"
         );
         println!("  도달 {name}");
     }
-    println!("도달 가능성: {} / {}", goals.len(), goals.len());
+    println!("도달 가능성: {} / {}", GOALS.len(), GOALS.len());
 
-    let mutations = [
-        (Mutation::UnreadableIsPass, "U1_unknown_is_not_pass"),
-        (Mutation::DeadlineIsPass, "U1_unknown_is_not_pass"),
-        (Mutation::StopWithoutPause, "P1_failure_pauses_factory"),
-        (Mutation::StartWhilePaused, "P2_no_start_while_paused"),
-        (Mutation::PauseAgainAfterResume, "P3_resume_is_respected"),
-        (Mutation::NoticeEveryPass, "N1_one_stop_notice"),
-        (Mutation::CreateWhileBlocked, "B1_no_write_while_blocked"),
-        (
-            Mutation::CreateWithoutCauseRecheck,
-            "C1_only_for_sole_cause",
-        ),
-        (Mutation::CreateWithoutMarkerLookup, "R1_one_revert_pr"),
-        (Mutation::NoticeBeforeCheck, "E1_ready_only_when_exact"),
-        (Mutation::KeepCheckAfterChange, "E1_ready_only_when_exact"),
-        (Mutation::MergeRevertAutomatically, "H1_human_merges_revert"),
-        (Mutation::WorkerWritesRevert, "M1_same_for_every_provider"),
-        (Mutation::DropFailureWithoutPr, "L2_failure_stays_visible"),
-        (Mutation::LoseRevertAfterResume, "L2_failure_stays_visible"),
-        (Mutation::WatchWhenDisabled, "O1_off_changes_nothing"),
-    ];
-    for (mutation, expected) in mutations {
-        let res = explore(
-            init(),
-            &mutation,
-            show_trace,
-            transitions,
-            sinks,
-            no_class,
-            terminal,
-        );
-        let Some((_, state, label)) = res.viol.get(expected) else {
-            panic!("{mutation:?} missed {expected}: {:?}", res.viol);
+    let detected: Vec<Option<Vec<String>>> = thread::scope(|scope| {
+        let workers: Vec<_> = MUTATIONS
+            .chunks(MUTATIONS_PER_THREAD)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(mutation, expected)| counterexample(&run(*mutation), expected))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("mutation worker"))
+            .collect()
+    });
+    for ((mutation, expected), steps) in MUTATIONS.iter().zip(&detected) {
+        let Some(steps) = steps else {
+            panic!("{mutation:?} missed {expected}");
         };
         println!("  {mutation:?} -> {expected}");
         if show_trace {
-            let mut steps = trace(&res.parent, *state);
-            steps.push(label.clone());
             println!("    {}", steps.join(" -> "));
         }
     }
-    println!("변이 검출: {} / {}", mutations.len(), mutations.len());
+    assert_eq!(detected.len(), MUTATIONS.len());
+    println!("변이 검출: {} / {}", MUTATIONS.len(), MUTATIONS.len());
     println!("결과: 기대대로");
 }
