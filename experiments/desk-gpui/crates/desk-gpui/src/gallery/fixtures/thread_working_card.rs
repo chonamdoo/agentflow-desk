@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use desk_protocol::ItemStatus;
 use gpui::{IntoElement, ParentElement, Styled, div, px};
 
 use crate::gallery::registry::{
@@ -7,7 +8,10 @@ use crate::gallery::registry::{
 };
 use crate::theme::{ThemePalette, space};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind, build_thread_working_card_data};
-use crate::working_card::{WorkingCardCallbacks, format_elapsed_ko, render_working_card};
+use crate::working_card::{
+    SubagentPanelCallbacks, SubagentRowRenderModel, WorkingCardCallbacks, format_elapsed_ko,
+    render_subagent_panel, render_working_card, subagent_status_badge,
+};
 
 const SOURCES: &[&str] = &["working_card.rs", "thread_pane.rs"];
 const SESSION_ID: &str = "session-demo";
@@ -47,6 +51,17 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(expected_auth_expired),
         min_nodes: Some(12),
     },
+    GalleryEntry {
+        screen: ScreenId::ThreadWorkingCard,
+        state: "helpers",
+        class: StateClass::Dense,
+        build: helpers,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_helpers),
+        min_nodes: None,
+    },
 ];
 
 fn expected_elapsed() -> Vec<String> {
@@ -55,6 +70,68 @@ fn expected_elapsed() -> Vec<String> {
 
 fn expected_auth_expired() -> Vec<String> {
     vec!["프로바이더 로그인이 만료되었습니다.".to_string()]
+}
+
+fn expected_helpers() -> Vec<String> {
+    [
+        "도우미 3개를 불렀어요",
+        "저장 위치 찾기",
+        "2분째 · src/apply/seats.ts 읽기",
+        "멈추기",
+        "마감일을 다루는 시험은 아직 없어요.",
+        "접기",
+        "결과 보기",
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
+fn helper(title: &str, status: ItemStatus, line: &str) -> SubagentRowRenderModel {
+    SubagentRowRenderModel {
+        child_thread_id: title.to_string(),
+        title: title.to_string(),
+        badge: subagent_status_badge(status),
+        line: line.to_string(),
+        result: None,
+        tool_lines: Vec::new(),
+        expanded: false,
+        shows_stop_button: status == ItemStatus::InProgress,
+        is_stopping: false,
+    }
+}
+
+fn helpers(fx: &mut FixtureCx) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    let mut tests = helper("지난 시험 살펴보기", ItemStatus::Completed, "1분 걸렸어요");
+    tests.result = Some("마감일을 다루는 시험은 아직 없어요.".to_string());
+    tests.tool_lines = vec!["끝남 · tests/apply 찾기".to_string()];
+    tests.expanded = true;
+    let mut long = helper(
+        "https://example.com/reading-club/apply-window-and-seats-and-deadline-review",
+        ItemStatus::Failed,
+        "3분 걸렸어요",
+    );
+    long.result = Some("주소를 열지 못했어요.".to_string());
+    let rows = [
+        helper(
+            "저장 위치 찾기",
+            ItemStatus::InProgress,
+            "2분째 · src/apply/seats.ts 읽기",
+        ),
+        tests,
+        long,
+    ];
+    Box::new(move || {
+        div()
+            .size_full()
+            .p(px(space::S6U))
+            .child(render_subagent_panel(
+                &rows,
+                &SubagentPanelCallbacks::default(),
+                palette,
+            ))
+            .into_any_element()
+    })
 }
 
 fn item(id: &str, role_kind: ThreadRoleKind, body: &str) -> ThreadItemView {

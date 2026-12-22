@@ -115,6 +115,8 @@ pub struct SubagentChildProjection {
     pub tool_calls: Vec<SubagentChildToolSummary>,
     pub latest_activity: Option<String>,
     pub autonomy: SubagentAutonomyLevel,
+    pub started_at: String,
+    pub updated_at: String,
 }
 
 impl SubagentChildProjection {
@@ -364,6 +366,8 @@ impl SubagentParentProjection {
                 tool_calls: child_tools,
                 latest_activity,
                 autonomy: child_autonomy,
+                started_at: rec.created_at.clone(),
+                updated_at: rec.updated_at.clone(),
             };
 
             if let Some(&existing_ix) = seen_child_ids.get(&sub.child_thread_id) {

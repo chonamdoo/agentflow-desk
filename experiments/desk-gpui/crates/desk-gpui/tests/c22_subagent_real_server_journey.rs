@@ -561,40 +561,42 @@ pub fn run() {
                 app_entity
                     .update(cx, |app, cx| {
                         app.thread_pane.update(cx, |pane, _| {
-                            pane.open_subagent_child(&first_child);
+                            pane.toggle_subagent_result(&first_child);
                             pane.request_stop_subagent(&first_child);
                         });
                     })
-                    .expect("open child and request stop");
+                    .expect("open the result and request stop");
                 app_entity
                     .read_with(cx, |app, cx| {
                         let pane = app.thread_pane.read(cx);
                         let coord = pane.subagent_coordinator().expect("coordinator");
-                        let crumb = coord.active_return_breadcrumb().expect("return breadcrumb");
-                        assert_eq!(crumb.child_thread_id, first_child);
-                        assert_eq!(crumb.parent_title, "C22 부모 세션");
+                        let rows = pane.subagent_row_models();
+                        let open: Vec<_> = rows.iter().filter(|row| row.expanded).collect();
+                        assert_eq!(open.len(), 1, "one result opens at a time: {rows:?}");
+                        assert_eq!(open[0].child_thread_id, first_child);
+                        assert!(open[0].result.is_some());
+                        assert!(rows.iter().all(|row| row.line.contains("걸렸어요")), "{rows:?}");
                         assert_eq!(coord.side_effect_count(), 0);
                         assert_eq!(
                             pane.error_message.as_deref(),
-                            Some("이미 끝난 하위 작업입니다.")
+                            Some("이미 끝난 도우미입니다.")
                         );
                     })
-                    .expect("read breadcrumb");
+                    .expect("read the open result");
                 app_entity
                     .update(cx, |app, cx| {
                         app.thread_pane.update(cx, |pane, _| {
-                            pane.return_to_subagent_parent();
+                            pane.toggle_subagent_result(&first_child);
                         });
                     })
-                    .expect("return to parent");
+                    .expect("close the result");
                 app_entity
                     .read_with(cx, |app, cx| {
                         let pane = app.thread_pane.read(cx);
-                        let coord = pane.subagent_coordinator().expect("coordinator");
-                        assert!(coord.active_return_breadcrumb().is_none());
+                        assert!(pane.subagent_row_models().iter().all(|row| !row.expanded));
                     })
-                    .expect("breadcrumb cleared");
-                eprintln!("C22_STEP2_RETURN_BREADCRUMB_AND_ZERO_SIDE_EFFECTS_VERIFIED");
+                    .expect("result closed");
+                eprintln!("C22_STEP2_RESULT_TOGGLE_AND_ZERO_SIDE_EFFECTS_VERIFIED");
 
                 journey.stop_server();
                 let base_url_after = start_isolated_server(&journey, host_token);

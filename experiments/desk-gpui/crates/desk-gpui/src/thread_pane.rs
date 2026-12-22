@@ -3447,6 +3447,7 @@ impl ThreadPane {
                 crate::working_card::build_subagent_panel_models(
                     coord,
                     &self.subagent_stop_context(coord),
+                    chrono::Utc::now().timestamp_millis(),
                 )
             })
             .unwrap_or_default()
@@ -3476,15 +3477,15 @@ impl ThreadPane {
         }
     }
 
-    pub fn open_subagent_child(&mut self, child_thread_id: &str) {
-        if let Some(coord) = self.subagents.as_mut() {
-            coord.open_child(child_thread_id);
-        }
-    }
-
-    pub fn return_to_subagent_parent(&mut self) {
-        if let Some(coord) = self.subagents.as_mut() {
+    pub fn toggle_subagent_result(&mut self, child_thread_id: &str) {
+        let Some(coord) = self.subagents.as_mut() else {
+            return;
+        };
+        let open = coord.active_return_breadcrumb();
+        if open.is_some_and(|open| open.child_thread_id == child_thread_id) {
             coord.return_to_parent();
+        } else {
+            coord.open_child(child_thread_id);
         }
     }
 
@@ -3495,7 +3496,7 @@ impl ThreadPane {
             .is_some_and(|coord| coord.invalidate_sent_control(plan))
         {
             self.error_message = Some(
-                "멈춤 요청 결과를 확인하지 못했습니다. 하위 작업 상태를 다시 확인해 주세요."
+                "멈춤 요청 결과를 확인하지 못했습니다. 도우미 상태를 다시 확인해 주세요."
                     .to_string(),
             );
         }
@@ -3528,15 +3529,14 @@ impl ThreadPane {
     fn render_subagent_panel(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Option<Div> {
         let coord = self.visible_subagents()?;
         let ctx = self.subagent_stop_context(coord);
-        let rows = crate::working_card::build_subagent_panel_models(coord, &ctx);
-        let breadcrumb = coord.active_return_breadcrumb();
-        let weak_open = cx.entity().downgrade();
-        let weak_stop = weak_open.clone();
-        let weak_return = weak_open.clone();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let rows = crate::working_card::build_subagent_panel_models(coord, &ctx, now_ms);
+        let weak_toggle = cx.entity().downgrade();
+        let weak_stop = weak_toggle.clone();
         let callbacks = crate::working_card::SubagentPanelCallbacks {
-            on_open_child: Some(Arc::new(move |cid: String, cx: &mut App| {
-                let _ = weak_open.update(cx, |pane, cx| {
-                    pane.open_subagent_child(&cid);
+            on_toggle_result: Some(Arc::new(move |cid: String, cx: &mut App| {
+                let _ = weak_toggle.update(cx, |pane, cx| {
+                    pane.toggle_subagent_result(&cid);
                     cx.notify();
                 });
             })),
@@ -3546,19 +3546,9 @@ impl ThreadPane {
                     cx.notify();
                 });
             })),
-            on_return_parent: Some(Arc::new(move |cx: &mut App| {
-                let _ = weak_return.update(cx, |pane, cx| {
-                    pane.return_to_subagent_parent();
-                    cx.notify();
-                });
-            })),
         };
         Some(crate::working_card::render_subagent_panel(
-            coord.projection(),
-            &rows,
-            breadcrumb.as_ref(),
-            &callbacks,
-            palette,
+            &rows, &callbacks, palette,
         ))
     }
 
@@ -7163,12 +7153,12 @@ fn flush_prose(prose_lines: &mut Vec<&str>, blocks: &mut Vec<MessageBlock>) {
 
 fn subagent_stop_denial_message_ko(denial: SubagentStopDenial) -> &'static str {
     match denial {
-        SubagentStopDenial::ObservationOnly => "이 하위 작업은 관찰만 할 수 있습니다.",
+        SubagentStopDenial::ObservationOnly => "이 도우미는 따로 멈출 수 없습니다.",
         SubagentStopDenial::WrongSession | SubagentStopDenial::WrongParentThread => {
-            "다른 부모의 하위 작업은 멈출 수 없습니다."
+            "다른 작업이 부른 도우미는 멈출 수 없습니다."
         }
-        SubagentStopDenial::ChildNotFound => "하위 작업을 찾지 못했습니다.",
-        SubagentStopDenial::ChildNotRunning(_) => "이미 끝난 하위 작업입니다.",
+        SubagentStopDenial::ChildNotFound => "도우미를 찾지 못했습니다.",
+        SubagentStopDenial::ChildNotRunning(_) => "이미 끝난 도우미입니다.",
         SubagentStopDenial::ReadOnly => "읽기 전용 상태에서는 멈출 수 없습니다.",
         SubagentStopDenial::AuthRevoked => "권한이 철회되어 멈출 수 없습니다.",
         SubagentStopDenial::Offline => "연결이 끊겨 멈출 수 없습니다.",
