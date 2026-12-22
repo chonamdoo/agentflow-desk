@@ -267,7 +267,7 @@ pub use network::{
     build_mobile_pair_deeplink,
 };
 pub use ops_studios::{
-    AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
+    AutomationExportFile, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
     FactoryScorecardStageDuration, FactoryStartThrottle, FactoryThrottleReason,

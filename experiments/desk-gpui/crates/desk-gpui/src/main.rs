@@ -5,6 +5,7 @@ pub(crate) mod add_bot_modal;
 pub(crate) mod add_project_modal;
 pub(crate) mod agent_config_pane;
 pub mod app_updates;
+pub(crate) mod automation_files;
 pub(crate) mod automations_pane;
 mod backend;
 pub(crate) mod banners;

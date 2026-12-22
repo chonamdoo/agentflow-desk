@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks};
 use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView, TicketsLoadState};
+use crate::composer::decode_base64;
 use crate::theme::{ThemeMode, ThemePalette, space};
 
 struct TempDirGuard(PathBuf);
@@ -415,15 +416,65 @@ async fn check_automation_export(
             pane
         })
         .expect("automations pane");
-    pane.update(cx, |pane, cx| pane.load_export_json(cx))
-        .expect("press export");
+    let folder = std::env::temp_dir().join(format!("af-automation-export-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("export folder");
+    let target = folder.clone();
+    pane.update(cx, |pane, cx| {
+        pane.set_export_folder(target);
+        pane.save_export(cx);
+    })
+    .expect("press export");
     wait_for_pane(cx, &pane).await;
-    let exported = pane
-        .read_with(cx, |pane, _| pane.exported().to_string())
-        .expect("read the export");
+    let path = pane
+        .read_with(cx, |pane, _| {
+            assert_eq!(pane.notices(), (Some("자동화 2개를 저장했어요."), None));
+            pane.exported().and_then(|saved| saved.path.clone())
+        })
+        .expect("read the export")
+        .expect("a saved file");
+    let sent = runtime
+        .block_on(client.export_automations())
+        .expect("export again");
+    assert_eq!(
+        std::fs::read(&path).expect("saved file"),
+        decode_base64(&sent.zip_base64).expect("server file"),
+        "the saved file must be the server's file"
+    );
+
+    let saved = path.display().to_string();
+    pane.update(cx, |pane, cx| {
+        pane.set_import_text(&saved);
+        pane.execute_import_json(cx);
+    })
+    .expect("import the saved file");
+    wait_for_pane(cx, &pane).await;
+    let listed = runtime
+        .block_on(client.list_all_automations(None))
+        .expect("list automations");
     for name in names {
-        assert!(exported.contains(name), "{name} is missing: {exported}");
+        let same: Vec<_> = listed.iter().filter(|item| item.name == name).collect();
+        assert_eq!(same.len(), 2, "{name} must come back from the file");
+        assert_eq!(same[0].trigger, same[1].trigger, "{name}");
+        assert_eq!(same[0].action["prompt"], same[1].action["prompt"], "{name}");
     }
+
+    pane.update(cx, |pane, cx| {
+        pane.set_export_folder(folder.join("missing"));
+        pane.save_export(cx);
+    })
+    .expect("export into a missing folder");
+    wait_for_pane(cx, &pane).await;
+    pane.read_with(cx, |pane, _| {
+        assert!(
+            matches!(pane.notices(), (None, Some(_))),
+            "{:?}",
+            pane.notices()
+        );
+        assert!(pane.exported().is_none());
+    })
+    .expect("read the refusal");
+    let _ = std::fs::remove_dir_all(&folder);
+    println!("channels_ops_real_server_journey: automation export PASSED");
 }
 
 async fn wait_for_pane(cx: &mut AsyncApp, pane: &Entity<AutomationsPane>) {
