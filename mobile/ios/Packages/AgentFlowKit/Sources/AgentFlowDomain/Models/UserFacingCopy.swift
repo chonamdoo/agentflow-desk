@@ -189,6 +189,10 @@ public enum UserFacingCopy {
             return "만료된 카드입니다."
         case "card_not_found":
             return "해당 카드를 찾을 수 없습니다."
+        case "task_already_done":
+            return "이미 끝난 작업이에요."
+        case "work_task_not_running":
+            return "지금은 이어서 할 수 없는 작업이에요."
         case "request_already_settled", "turn_not_active":
             return "이미 처리되었거나 답할 시간이 지난 요청입니다."
         case "request_not_found":

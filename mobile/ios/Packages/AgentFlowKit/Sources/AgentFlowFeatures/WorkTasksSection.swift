@@ -51,7 +51,7 @@ final class WorkTasksModel {
             seenPmAnswers = nil
             clear()
         } else if let board {
-            show(board)
+            show(board, notice: nil)
         }
         refresh()
     }
@@ -61,14 +61,16 @@ final class WorkTasksModel {
         refresh()
     }
 
-    func refresh() {
+    func refresh() { load(notice: nil) }
+
+    private func load(notice: String?) {
         guard let current = binding, let repository else { return }
         loading?.cancel()
         loading = Task { [weak self] in
             do {
                 let loaded = try await repository.workTasks(sessionId: current.pmSessionId)
                 guard let self, !Task.isCancelled, self.binding == current else { return }
-                if let loaded { self.show(loaded) } else { self.clear() }
+                if let loaded { self.show(loaded, notice: notice) } else { self.clear() }
             } catch {
                 guard let self, !Task.isCancelled, self.binding == current else { return }
                 self.failed(error)
@@ -89,7 +91,12 @@ final class WorkTasksModel {
             } catch {
                 guard let self, self.binding == current else { return }
                 self.resumingTaskId = nil
-                self.errorMessage = UserFacingCopy.errorMessageKo(error)
+                let message = UserFacingCopy.errorMessageKo(error)
+                if case .serverRefused = error as? DomainError {
+                    self.load(notice: message)
+                } else {
+                    self.errorMessage = message
+                }
             }
         }
     }
@@ -195,12 +202,12 @@ final class WorkTasksModel {
         errorMessage = nil
     }
 
-    private func show(_ next: WorkTaskBoard) {
+    private func show(_ next: WorkTaskBoard, notice: String?) {
         let seen = viewingSessionId == next.sessionId ? next.pmAnswerCount : seenPmAnswers ?? next.pmAnswerCount
         seenPmAnswers = seen
         board = next
         unreadPmAnswers = max(0, next.pmAnswerCount - seen)
-        errorMessage = nil
+        errorMessage = notice
         isRefused = false
         loadDetail(next)
         loadPlans(next)
