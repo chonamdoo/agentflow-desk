@@ -359,6 +359,25 @@ fn missing_migration_is_detected_without_mutating_db() {
 }
 
 #[test]
+fn unknown_migration_is_reported_without_mutating_db() {
+    let guard = TempDirGuard::new("unknown-mig");
+    let db_path = guard.path.join("agentflow.db");
+    let newer = af_desk_db::test_support::seed_crashed_newer_db(&guard.path, &db_path);
+    assert_eq!(af_desk_db::test_support::future_rows(&db_path, &newer), 3);
+    let before_sha = sha256_file(&db_path);
+
+    let older = probe_readonly(&db_path, Some(&migrations_dir()));
+    assert_eq!(
+        older.unknown_migrations,
+        [af_desk_db::test_support::FUTURE_MIGRATION]
+    );
+    let same = probe_readonly(&db_path, Some(&newer));
+    assert!(same.error.is_none());
+    assert!(same.unknown_migrations.is_empty());
+    assert_eq!(sha256_file(&db_path), before_sha);
+}
+
+#[test]
 fn invalid_explicit_migrations_dir_fails_closed() {
     let guard = TempDirGuard::new("bad-mig-dir");
     let db_path = guard.path.join("agentflow.db");

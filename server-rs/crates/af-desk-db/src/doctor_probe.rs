@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::migrate::find_migrations_dir;
+use crate::migrate::{find_migrations_dir, unknown_migrations};
 
 const DF_TIMEOUT: Duration = Duration::from_millis(500);
 const DF_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -100,6 +100,8 @@ pub struct DbProbeReport {
     pub observed_applied_migrations: Option<usize>,
     pub expected_migrations: Option<usize>,
     pub missing_migrations: Vec<String>,
+    #[serde(default)]
+    pub unknown_migrations: Vec<String>,
     pub latest_migration: Option<String>,
     pub tables: DoctorTableCounts,
     #[serde(default)]
@@ -126,6 +128,7 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
         observed_applied_migrations: None,
         expected_migrations: None,
         missing_migrations: Vec::new(),
+        unknown_migrations: Vec::new(),
         latest_migration: None,
         tables: DoctorTableCounts::default(),
         tables_observed: None,
@@ -226,6 +229,20 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
             "migration inspection error: {err}"
         )));
         return report;
+    }
+
+    if report.migrations_table_present
+        && let Some(dir) = resolved_migrations_dir.as_deref()
+    {
+        match unknown_migrations(&conn, dir) {
+            Ok(names) => report.unknown_migrations = names,
+            Err(err) => {
+                report.error = Some(redact_sensitive_text(&format!(
+                    "migration inspection error: {err}"
+                )));
+                return report;
+            }
+        }
     }
 
     match collect_table_counts(&conn, &mut report.tables) {
