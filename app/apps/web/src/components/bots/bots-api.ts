@@ -1093,6 +1093,30 @@ export interface BotUpload {
 
 export type BotModelSelection = Pick<BrowserDecisionModel, "provider" | "accountId" | "model">;
 
+export const BOT_MESSAGE_SEND_TIMEOUT_MS = 60_000;
+export const BOT_MESSAGE_UPLOAD_BYTES_PER_MS = 125;
+export const BOT_MESSAGE_TIMEOUT_ERROR = "Send bot message timed out";
+
+function startBotSendDeadline(attachments: readonly Attachment[] = []) {
+  const controller = new AbortController();
+  const uploadBytes = attachments.reduce(
+    (total, { source }) => total + (source?.type === "base64" ? source.data.length : 0),
+    0,
+  );
+  const timer = setTimeout(
+    () => controller.abort(),
+    BOT_MESSAGE_SEND_TIMEOUT_MS + uploadBytes / BOT_MESSAGE_UPLOAD_BYTES_PER_MS,
+  );
+  return {
+    signal: controller.signal,
+    clear: () => clearTimeout(timer),
+    failure: () =>
+      controller.signal.aborted
+        ? { ok: false as const, error: BOT_MESSAGE_TIMEOUT_ERROR, code: "send_timeout" }
+        : { ok: false as const, error: SERVER_UNREACHABLE_MESSAGE },
+  };
+}
+
 export async function postBotMessage(
   botId: string,
   payload: {
@@ -1114,10 +1138,11 @@ export async function postBotMessage(
       fallbackToRuns?: boolean;
     }
 > {
+  const deadline = startBotSendDeadline(payload.attachments);
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
       method: "POST",
-      ...(payload.attachments?.length ? { signal: AbortSignal.timeout(30_000) } : {}),
+      signal: deadline.signal,
       credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -1141,6 +1166,7 @@ export async function postBotMessage(
     });
     if (res.status === 404 || res.status === 405) {
       const parsedErr = await readApiErrorDetails(res, "Bot chat route unavailable");
+      if (deadline.signal.aborted) return deadline.failure();
       return {
         ok: false,
         error: parsedErr.message,
@@ -1167,6 +1193,7 @@ export async function postBotMessage(
       statusCode?: string;
       reasonCode?: string | null;
     } | null;
+    if (deadline.signal.aborted) return deadline.failure();
     if (!body?.userMessage || !body?.assistantMessage) {
       return {
         ok: false,
@@ -1189,7 +1216,9 @@ export async function postBotMessage(
       reasonCode: body.reasonCode,
     };
   } catch {
-    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+    return deadline.failure();
+  } finally {
+    deadline.clear();
   }
 }
 
@@ -1372,9 +1401,11 @@ export async function postBotRun(
 ): Promise<
   { ok: true; run: BotRunSummaryRow } | { ok: false; error: string; readonly statusCode?: number }
 > {
+  const deadline = startBotSendDeadline();
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/runs`, {
       method: "POST",
+      signal: deadline.signal,
       credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -1395,7 +1426,9 @@ export async function postBotRun(
     }
     return { ok: true, run: body.run };
   } catch {
-    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+    return deadline.failure();
+  } finally {
+    deadline.clear();
   }
 }
 
@@ -2064,11 +2097,13 @@ export async function postBotRoomMessage(
   roomId: string,
   payload: PostBotRoomMessagePayload,
 ): Promise<PostBotRoomMessageResult> {
+  const deadline = startBotSendDeadline(payload.attachments);
   try {
     const res = await fetch(
       `${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/messages`,
       {
         method: "POST",
+        signal: deadline.signal,
         credentials: "include",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -2097,6 +2132,7 @@ export async function postBotRoomMessage(
       };
     }
     const body = readRecord(await res.json().catch(() => null));
+    if (deadline.signal.aborted) return deadline.failure();
     const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
     const room = roomSource ? normalizeRoomSummary(roomSource) : null;
     const messageSource = readRecord(body?.message);
@@ -2106,7 +2142,9 @@ export async function postBotRoomMessage(
     }
     return { ok: true, room, message, queued: body?.queued === true };
   } catch {
-    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+    return deadline.failure();
+  } finally {
+    deadline.clear();
   }
 }
 

@@ -20,9 +20,11 @@ import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspac
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
+import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import { BotsPage } from "@/routes/bots";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useBotDraftStore } from "@/stores/bot-drafts";
+import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
@@ -93,6 +95,9 @@ afterEach(() => {
     seq: 0,
     hostInstanceId: null,
     accountScope: null,
+    viewOnly: false,
+    draftScope: null,
+    checkingDrafts: false,
   });
 });
 
@@ -1192,6 +1197,22 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     }
   });
 
+  const UNSEEN_MODEL = { provider: "unseen-provider", accountId: "acct-9", model: "unseen-1" };
+
+  const VERIFIED_SCOPE = {
+    origin: "http://127.0.0.1:4317",
+    hostEnvironmentId: "host-1",
+    accountScope: "user-1",
+    deviceId: "dev-1",
+  };
+
+  const reconnectUnverified = () =>
+    act(() => {
+      useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+      purgePersistedComposerDrafts();
+      useConnectionStore.setState({ checkingDrafts: false });
+    });
+
   function mountBotPage() {
     useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-1", accountScope: "user-1" });
     useBotDraftStore.getState().purgeAll();
@@ -1212,12 +1233,17 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         phase: pending ? "pending" : "done",
         isFinal: !pending,
       });
-    const server = { rows: [row("u-0", 1, "user"), row("m-0", 2, "assistant")] };
+    const server: { rows: BotChatMessageRow[]; hold: Promise<void> | null } = {
+      rows: [row("u-0", 1, "user"), row("m-0", 2, "assistant")],
+      hold: null,
+    };
     const sends: {
       readonly clientMessageId: string;
+      readonly modelSelection: unknown;
       readonly reply: PromiseWithResolvers<Response>;
     }[] = [];
     const stopPosts: string[] = [];
+    const patches: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const rawUrl =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -1242,6 +1268,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         });
       }
       if (pathname === "/api/bots/bot-dup/messages" && method === "GET") {
+        await server.hold;
         return jsonResponse({
           ok: true,
           botId: "bot-dup",
@@ -1254,9 +1281,17 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       if (pathname === "/api/bots/bot-dup/messages" && method === "POST") {
         const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
         const reply = Promise.withResolvers<Response>();
-        sends.push({ clientMessageId: String(body.clientMessageId ?? ""), reply });
+        sends.push({
+          clientMessageId: String(body.clientMessageId ?? ""),
+          modelSelection: body.modelSelection,
+          reply,
+        });
         return reply.promise;
       }
+      if (pathname === "/api/bots/bot-dup/chat-models") {
+        return jsonResponse({ models: [{ ...UNSEEN_MODEL, label: "Unseen One" }] });
+      }
+      if (method === "PATCH") patches.push(pathname);
       if (pathname === "/api/bots/bot-dup/runs" && method === "POST") {
         return jsonResponse({
           run: {
@@ -1343,7 +1378,9 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       view,
       row,
       server,
+      sends,
       stopPosts,
+      patches,
       input,
       stopBtn,
       submit,
@@ -1420,6 +1457,305 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     });
     expect(page.stopPosts).toHaveLength(0);
     if (name !== "another conversation") await page.expectNextAnswerUntouched();
+    page.view.unmount();
+  });
+
+  const attachNote = () =>
+    fireEvent.change(screen.getByTestId("bot-attach-input"), {
+      target: { files: [new File(["hello"], "note.txt", { type: "text/plain" })] },
+    });
+
+  it("restores text and attachment without a stop when a stopped send is refused", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    attachNote();
+    const refused = await page.submit("거절될 원문");
+    expect(page.input().value).toBe("");
+    expect(page.input().disabled).toBe(true);
+    fireEvent.click(page.stopBtn());
+    await page.settle(refused, jsonResponse({ error: { message: "refused by host" } }, 500));
+
+    expect(page.input().value).toBe("거절될 원문");
+    expect(page.input().disabled).toBe(false);
+    expect(screen.getByText("note.txt")).toBeTruthy();
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
+    expect(page.stopPosts).toHaveLength(0);
+    expect(useBotConversationStopStore.getState().entries).toEqual({});
+
+    const retry = await page.submit("거절될 원문");
+    expect(retry.clientMessageId).toBe(refused.clientMessageId);
+    const answer = page.row("m-1", 4, "assistant");
+    await page.settle(retry, page.accepted(page.row("u-1", 3, "user"), answer));
+    expect(page.input().value).toBe("");
+    expect(page.input().disabled).toBe(false);
+    expect(screen.queryByText("note.txt")).toBeNull();
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    expect(page.sends).toHaveLength(2);
+    page.view.unmount();
+  });
+
+  it("keeps the lock and shows the refusal after leaving, before the conversation has loaded", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("떠난 뒤 거절");
+    page.view.unmount();
+    const hold = Promise.withResolvers<void>();
+    page.server.hold = hold.promise;
+    const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await waitFor(() => expect(page.input()).toBeTruthy());
+    expect(page.input().disabled).toBe(true);
+
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    expect(page.input().disabled).toBe(false);
+    expect(page.input().value).toBe("떠난 뒤 거절");
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
+    expect(page.sends).toHaveLength(1);
+    await act(async () => {
+      hold.resolve();
+      await hold.promise;
+    });
+    back.unmount();
+  });
+
+  it("shows the running send and can stop it after leaving and coming back", async () => {
+    const page = mountBotPage();
+    page.server.rows = [];
+    await waitFor(() => expect(page.input()).toBeTruthy());
+    const send = await page.submit("떠난 뒤 멈춤");
+    page.view.unmount();
+    const hold = Promise.withResolvers<void>();
+    page.server.hold = hold.promise;
+    const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await waitFor(() => expect(page.input()).toBeTruthy());
+    expect(screen.getByTestId("bot-chat-working-card")).toBeTruthy();
+    expect(screen.queryByText("Dup Bot와 대화를 시작하세요")).toBeNull();
+    expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+
+    page.server.rows = [page.row("u-0", 1, "user"), page.row("m-0", 2, "assistant")];
+    await act(async () => {
+      hold.resolve();
+      await hold.promise;
+    });
+    await page.ready();
+    expect(page.stopBtn().disabled).toBe(false);
+    fireEvent.click(page.stopBtn());
+    expect(page.stopBtn().disabled).toBe(true);
+    expect(page.stopPosts).toHaveLength(0);
+
+    const user = page.row("u-1", 3, "user");
+    const answer = page.row("m-1", 4, "assistant", true);
+    page.server.rows = [...page.server.rows, user, answer];
+    await page.settle(send, page.accepted(user, answer));
+    expect(page.stopPosts).toEqual(["/api/bots/bot-dup/conversations/conv-dup/stop"]);
+    expect(page.patches).toEqual([]);
+    back.unmount();
+  });
+
+  it("sends the restored text again with the same model after leaving and coming back", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const picker = () => {
+      const trigger = screen
+        .getByTestId("bot-run-form")
+        .querySelector<HTMLButtonElement>('.message-role-options button[aria-haspopup="menu"]');
+      if (!trigger) throw new Error("expected the model picker");
+      return trigger;
+    };
+    fireEvent.keyDown(picker(), { key: "Enter" });
+    fireEvent.click(await screen.findByText("Unseen One"));
+    await waitFor(() => expect(picker().textContent).toContain("unseen-1"));
+    const first = await page.submit("고른 모델로 전송");
+    expect(first.modelSelection).toEqual(UNSEEN_MODEL);
+    page.view.unmount();
+    const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await page.ready();
+    expect(picker().textContent).not.toContain("unseen-1");
+    await page.settle(first, new TypeError("network lost after server commit"));
+    expect(page.input().value).toBe("고른 모델로 전송");
+    expect(picker().textContent).toContain("unseen-1");
+
+    const retry = await page.submit("고른 모델로 전송");
+    expect(retry.modelSelection).toEqual(UNSEEN_MODEL);
+    expect(retry.clientMessageId).toBe(first.clientMessageId);
+    await page.settle(
+      retry,
+      page.accepted(page.row("u-1", 3, "user"), page.row("m-1", 4, "assistant")),
+    );
+    expect(picker().textContent).not.toContain("unseen-1");
+    back.unmount();
+  });
+
+  it.each([
+    ["as a new message with the default", false],
+    ["as the refused message with its model", true],
+  ])("keeps the default picked after a refusal, then sends %s", async (_name, pickAgain) => {
+    const page = mountBotPage();
+    await page.ready();
+    const form = () => screen.getByTestId("bot-run-form");
+    const picker = () => {
+      const trigger = form().querySelector<HTMLButtonElement>(
+        '.message-role-options button[aria-haspopup="menu"]',
+      );
+      if (!trigger) throw new Error("expected the model picker");
+      return trigger;
+    };
+    const pick = async (label: RegExp) => {
+      fireEvent.keyDown(picker(), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitem", { name: label }));
+    };
+    await pick(/Unseen One/);
+    const first = await page.submit("모델을 바꿀 글");
+    await page.settle(first, new TypeError("network lost"));
+    expect(picker().textContent).toContain("unseen-1");
+    await pick(/Bot default|봇 기본값/);
+    expect(picker().textContent).not.toContain("unseen-1");
+    page.view.unmount();
+
+    const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await page.ready();
+    expect(page.input().value).toBe("모델을 바꿀 글");
+    expect(picker().textContent).not.toContain("unseen-1");
+    if (pickAgain) await pick(/Unseen One/);
+    const next = await page.submit("모델을 바꿀 글");
+    expect(next.modelSelection).toEqual(pickAgain ? UNSEEN_MODEL : undefined);
+    expect(next.clientMessageId === first.clientMessageId).toBe(pickAgain);
+    await page.settle(next, new TypeError("network lost"));
+    back.unmount();
+  });
+
+  it.each([
+    ["returns to the same device", "dev-1", true],
+    ["never reaches another device", "dev-2", false],
+  ])("hides a failed send while the user is checked, then it %s", async (_name, deviceId, kept) => {
+    const page = mountBotPage();
+    act(() => useConnectionStore.setState({ draftScope: VERIFIED_SCOPE }));
+    await page.ready();
+    const send = await page.submit("확인 전 글");
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
+
+    act(() => useConnectionStore.setState({ draftScope: null, checkingDrafts: true }));
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    expect(page.input().value).toBe("");
+
+    act(() =>
+      useConnectionStore.setState({
+        draftScope: { ...VERIFIED_SCOPE, deviceId },
+        checkingDrafts: false,
+      }),
+    );
+    await page.ready();
+    expect(page.input().value).toBe(kept ? "확인 전 글" : "");
+    expect(screen.queryByTestId("bots-dispatch-error") !== null).toBe(kept);
+    const next = await page.submit("확인 전 글");
+    expect(next.clientMessageId === send.clientMessageId).toBe(kept);
+    await page.settle(next, new TypeError("network lost"));
+    page.view.unmount();
+  });
+
+  it.each([
+    ["keeps the text and its id", "was never verified", null, true],
+    ["drops everything", "can no longer be verified", VERIFIED_SCOPE, false],
+  ])("%s when a reconnected device %s", async (_result, _name, draftScope, kept) => {
+    const page = mountBotPage();
+    act(() => useConnectionStore.setState({ draftScope }));
+    await page.ready();
+    const send = await page.submit("재연결 전 글");
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    reconnectUnverified();
+    await page.ready();
+    expect(page.input().value).toBe(kept ? "재연결 전 글" : "");
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    const next = await page.submit("재연결 전 글");
+    expect(next.clientMessageId === send.clientMessageId).toBe(kept);
+    await page.settle(next, new TypeError("network lost"));
+    page.view.unmount();
+  });
+
+  it("drops the refusal when the restored text is edited", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("고칠 글");
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
+    fireEvent.change(page.input(), { target: { value: "" } });
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    page.view.unmount();
+  });
+
+  it("drops a view-only refusal but keeps the text when the device may send again", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("권한 회복 뒤 보낼 글");
+    await page.settle(
+      send,
+      jsonResponse({ error: { code: "readonly_forbidden", message: "Read-only." } }, 403),
+    );
+    expect(useConnectionStore.getState().viewOnly).toBe(true);
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe(VIEW_ONLY_CHANGE_REASON);
+    act(() => {
+      useConnectionStore.setState({ viewOnly: false });
+    });
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    expect(page.input().disabled).toBe(false);
+    expect(page.input().value).toBe("권한 회복 뒤 보낼 글");
+    page.view.unmount();
+  });
+
+  it("reuses the message id for an untouched first message and not for text typed again", async () => {
+    const page = mountBotPage();
+    const hold = Promise.withResolvers<void>();
+    page.server.hold = hold.promise;
+    await waitFor(() => expect(page.input()).toBeTruthy());
+    const first = await page.submit("계속");
+    await page.settle(first, new TypeError("network lost after server commit"));
+    hold.resolve();
+    await page.ready();
+
+    const retry = await page.submit("계속");
+    expect(retry.clientMessageId).toBe(first.clientMessageId);
+    await page.settle(retry, new TypeError("network lost again"));
+    fireEvent.change(page.input(), { target: { value: "" } });
+    const typedAgain = await page.submit("계속");
+    expect(typedAgain.clientMessageId).not.toBe(first.clientMessageId);
+    await page.settle(typedAgain, new TypeError("network lost"));
+    page.view.unmount();
+  });
+
+  it.each<[string, () => void, boolean]>([
+    [
+      "nothing back after the account changed",
+      () => {
+        act(() => {
+          useConnectionStore.setState({ accountScope: "user-2" });
+          useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
+        });
+      },
+      false,
+    ],
+    [
+      "nothing back after another device was verified",
+      () => {
+        act(() =>
+          useConnectionStore.setState({ draftScope: { ...VERIFIED_SCOPE, deviceId: "dev-2" } }),
+        );
+      },
+      false,
+    ],
+    ["the text back after an unverified device reconnected", reconnectUnverified, true],
+  ])("gives %s during a send", async (_name, change, kept) => {
+    const page = mountBotPage();
+    act(() => useConnectionStore.setState({ draftScope: kept ? null : VERIFIED_SCOPE }));
+    await page.ready();
+    const send = await page.submit("전송 중 원문");
+    change();
+    await page.ready();
+    expect(page.input().disabled).toBe(false);
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    expect(page.input().value).toBe(kept ? "전송 중 원문" : "");
+    expect(screen.queryByTestId("bots-dispatch-error") !== null).toBe(kept);
+    fireEvent.change(page.input(), { target: { value: "새로 쓴 글" } });
+    expect(page.input().value).toBe("새로 쓴 글");
     page.view.unmount();
   });
 
