@@ -848,6 +848,7 @@ fun AgentFlowAppShell(
                         }
                     }
                     ProjectSessionScreen(
+                        onReturnToDraft = projectSessionViewModel::returnToDraft,
                         state = projectSessionState,
                         scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
                         estopActive = snapshot?.estop?.active == true,

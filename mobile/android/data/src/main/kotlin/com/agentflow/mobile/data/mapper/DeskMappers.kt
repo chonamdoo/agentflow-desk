@@ -17,6 +17,7 @@ import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotMessagePhase
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
 import com.agentflow.mobile.core.model.ScheduleUpcomingItem
@@ -1061,9 +1062,11 @@ object DeskMappers {
                 ),
             )
         val seenIds = mutableSetOf<String>()
+        val queuedTurnIds = dto.turns.filter { it.status.trim().equals("queued", ignoreCase = true) }.mapTo(mutableSetOf()) { it.id }
+        val waiting = if (session.isActiveTurn) MessageDelivery.QUEUED else MessageDelivery.HELD
         val messages = sortedItems
             .mapIndexedNotNull { index, item ->
-                mapSessionItem(item)?.let { mapped ->
+                mapSessionItem(item, waiting.takeIf { item.turnId in queuedTurnIds })?.let { mapped ->
                     val uniqueId = if (seenIds.add(mapped.messageId)) {
                         mapped.messageId
                     } else {
@@ -1072,6 +1075,7 @@ object DeskMappers {
                     if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
                 }
             }
+            .sortedBy { it.delivery == waiting }
             .toImmutableList()
         val threadsById = dto.threads
             .filter { it.id.isNotBlank() && (it.sessionId.isBlank() || it.sessionId == session.sessionId) }
@@ -1157,7 +1161,7 @@ object DeskMappers {
         }
     }
 
-    private fun mapSessionItem(entry: SessionItemDto): ProjectSessionMessage? {
+    private fun mapSessionItem(entry: SessionItemDto, waiting: MessageDelivery?): ProjectSessionMessage? {
         val obj = entry.item as? JsonObject ?: return null
         val kind = obj["kind"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
         val id = obj["id"].primitiveContentOrNull()?.takeIf { it.isNotBlank() }
@@ -1170,15 +1174,19 @@ object DeskMappers {
                     inputObj?.get("text").primitiveContentOrNull(),
                     obj["text"].primitiveContentOrNull(),
                 )
-                val content = formatSessionMessageContent(
-                    text = text,
-                    attachmentsElement = inputObj?.get("attachments") ?: obj["attachments"],
-                ) ?: return null
+                val attachments = inputObj?.get("attachments") ?: obj["attachments"]
+                val content = formatSessionMessageContent(text = text, attachmentsElement = attachments) ?: return null
                 ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.USER,
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
+                    delivery = when {
+                        obj["status"].primitiveContentOrNull() == "cancelled" -> MessageDelivery.DROPPED
+                        else -> waiting ?: MessageDelivery.SENT
+                    },
+                    typedText = text.trim(),
+                    hasAttachments = !(attachments as? JsonArray).isNullOrEmpty(),
                 )
             }
             "assistant_message", "agent_message" -> {

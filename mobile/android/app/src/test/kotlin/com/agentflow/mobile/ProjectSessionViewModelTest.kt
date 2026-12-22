@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -49,6 +50,41 @@ class ProjectSessionViewModelTest {
     }
 
     @Test
+    fun anUnsentMessageReturnsToTheDraftOnceAndSendsNothing() = runTest(testDispatcher) {
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId = sessionId, projectId = "p", title = "대화", status = "idle"),
+                    messages = listOf(
+                        ProjectSessionMessage("sent", BotChatRole.USER, "보낸 말", typedText = "보낸 말"),
+                        ProjectSessionMessage("waiting", BotChatRole.USER, "줄 선 말", delivery = MessageDelivery.QUEUED, typedText = "줄 선 말"),
+                        ProjectSessionMessage("file", BotChatRole.USER, "첨부 파일: a.png", delivery = MessageDelivery.DROPPED, hasAttachments = true),
+                        ProjectSessionMessage("dropped", BotChatRole.USER, "못 보낸 말\n\n첨부 파일: a.png", delivery = MessageDelivery.DROPPED, typedText = "못 보낸 말", hasAttachments = true),
+                    ).toImmutableList(),
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> = error("unexpected")
+        }
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("sess-1")
+        runCurrent()
+        vm.editInput("쓰던 글")
+        listOf("sent", "waiting", "file").forEach(vm::returnToDraft)
+        assertEquals("쓰던 글", vm.state.value.inputText)
+        val cursor = vm.state.value.starter.cursorToEndRevision
+        vm.returnToDraft("dropped")
+        assertEquals("쓰던 글\n못 보낸 말", vm.state.value.inputText)
+        assertEquals(cursor + 1, vm.state.value.starter.cursorToEndRevision)
+        vm.returnToDraft("dropped")
+        assertEquals("쓰던 글\n못 보낸 말", vm.state.value.inputText)
+        vm.editInput("")
+        vm.returnToDraft("dropped")
+        assertEquals("못 보낸 말", vm.state.value.inputText)
+        vm.closeSession("sess-1")
+        runCurrent()
+    }
+
     fun openSessionLoadsMessagesAndSendMessageRefreshesHistory() = runTest(testDispatcher) {
         val storedMessages = mutableListOf(
             ProjectSessionMessage("m1", BotChatRole.USER, "하잉"),
