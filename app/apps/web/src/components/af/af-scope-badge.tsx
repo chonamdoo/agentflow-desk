@@ -89,7 +89,7 @@ export function useAfScopeDiagnostics(
     retry: false,
     queryFn: async () => {
       if (!available) return null;
-      const result = await client.afOp("doctor", { argv: ["--project", id] });
+      const result = await client.afOp("doctor", { project: id });
       const { doctor } = JSON.parse(result.stdout);
       if (
         doctor?.project?.id !== id ||

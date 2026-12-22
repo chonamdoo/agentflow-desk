@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::git_env::command_std_without_git_env;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -69,8 +70,16 @@ impl Harness {
             root.join("proj-b"),
             root.join("af.log"),
         );
-        fs::create_dir_all(repo_a.join(".git")).expect("repo a");
-        fs::create_dir_all(repo_b.join(".git")).expect("repo b");
+        let repo_c = root.join("renamed-folder");
+        for repo in [&repo_a, &repo_b, &repo_c] {
+            fs::create_dir_all(repo).expect("repo dir");
+            let init = command_std_without_git_env("git")
+                .args(["init", "-q"])
+                .arg(repo)
+                .status()
+                .expect("git init");
+            assert!(init.success());
+        }
         symlink(&repo_b, repo_a.join("link-to-b")).expect("symlink to repo b");
         let board = json!({
             "schema": "af-board/1",
@@ -78,6 +87,7 @@ impl Harness {
             "projects": [
                 { "id": "proj-a", "path": repo_a, "board": { "cards": [], "runs": [] } },
                 { "id": "proj-b", "path": repo_b, "board": { "cards": [], "runs": [] } },
+                { "id": "proj-c", "path": repo_c, "board": { "cards": [], "runs": [] } },
             ]
         });
         fs::write(root.join("board.json"), board.to_string()).expect("board");
@@ -120,6 +130,7 @@ impl Harness {
         };
         h.alias_a = h.create_desk_project(&h.repo_a).await;
         h.alias_b = h.create_desk_project(&h.repo_b).await;
+        h.create_desk_project(&repo_c).await;
         let report = af_desk_db::ProjectionWriter::for_data_dir(&h.data_dir)
             .apply_snapshot_json(&board.to_string())
             .expect("apply board");
@@ -333,6 +344,14 @@ fn owner() -> Caller {
     Caller::Bearer(OWNER_TOKEN.to_string())
 }
 
+fn read_body(path: &str, field: &str, project: &str) -> Value {
+    let mut body = json!({ field: project });
+    if path == "cost" {
+        body["run"] = json!(RUN_ID);
+    }
+    body
+}
+
 fn assert_refused(label: &str, response: &(StatusCode, Value), status: StatusCode, code: &str) {
     assert_eq!(response.0, status, "{label}: {}", response.1);
     assert_eq!(response.1["error"]["code"], code, "{label}: {}", response.1);
@@ -469,6 +488,70 @@ async fn owners_keep_every_af_op_a_phone_loses() {
 }
 
 #[tokio::test]
+async fn owner_project_targets_use_fixed_fields() {
+    let h = Harness::start("fixed-fields").await;
+    let nested = h.repo_a.join("nested");
+    for (op, body, human, cwd, args) in [
+        (
+            "doctor",
+            json!({ "project": "proj-a" }),
+            false,
+            &h.data_dir,
+            vec!["doctor", "--project", "proj-a"],
+        ),
+        ("doctor", json!({}), false, &h.data_dir, vec!["doctor"]),
+        (
+            "reconcile",
+            json!({ "project": h.repo_a, "all": true }),
+            true,
+            &h.repo_a,
+            vec!["reconcile", "--project", "proj-a", "--all"],
+        ),
+        (
+            "reconcile",
+            json!({ "project": nested, "all": true }),
+            true,
+            &h.repo_a,
+            vec!["reconcile", "--project", "proj-a", "--all"],
+        ),
+        (
+            "reconcile",
+            json!({ "all": true }),
+            true,
+            &h.data_dir,
+            vec!["reconcile", "--all"],
+        ),
+    ] {
+        let label = format!("{op} {body}");
+        let (status, response) = h.af(&owner(), op, body).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {response}");
+        assert_eq!(
+            h.calls().last(),
+            Some(&h.call(human, cwd, &args)),
+            "{label}"
+        );
+    }
+    let before = h.calls();
+    for project in [h.repo_a.join("link-to-b/missing"), h.root.join("home")] {
+        let response = h
+            .af(
+                &owner(),
+                "reconcile",
+                json!({ "project": project, "all": true }),
+            )
+            .await;
+        assert_refused(
+            "reconcile outside",
+            &response,
+            StatusCode::NOT_FOUND,
+            "project_not_found",
+        );
+    }
+    assert_eq!(h.calls(), before);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn body_argv_never_reaches_af() {
     let h = Harness::start("argv").await;
     let phone = h.phone("mobile:standard", None).await;
@@ -533,11 +616,12 @@ async fn project_add_works_for_an_unrestricted_phone_only() {
         h.calls(),
         vec![h.call(true, &h.data_dir, &["project", "add", &new_repo])]
     );
-    let (status, projects) = h
-        .send(&owner(), Method::GET, "/api/projects?archived=true", None)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{projects}");
-    assert!(projects.to_string().contains(&new_repo), "{projects}");
+    assert_eq!(added["registration"]["project"]["id"], "proj-new");
+    let registered = af_desk_db::DeskDb::open(&h.data_dir.join("agentflow.db"), None)
+        .expect("db")
+        .get_project("proj-new")
+        .expect("registered project");
+    assert_eq!(registered.path, new_repo);
     h.stop().await;
 }
 
@@ -564,9 +648,7 @@ async fn phone_reads_stay_inside_registered_and_allowed_projects() {
                 vec!["status", "--board"],
             ),
         ] {
-            let (status, response) = h
-                .af(caller, path, json!({ field: project, "run": RUN_ID }))
-                .await;
+            let (status, response) = h.af(caller, path, read_body(path, field, project)).await;
             assert_eq!(status, StatusCode::OK, "{path} {project}: {response}");
             assert_eq!(h.calls().last(), Some(&h.call(false, repo, &args)));
         }
@@ -597,12 +679,10 @@ async fn phone_reads_stay_inside_registered_and_allowed_projects() {
         ("diagnostics/compare", "projectId"),
     ] {
         for project in &outside {
-            let (status, response) = h
-                .af(&phone, path, json!({ field: project, "run": RUN_ID }))
-                .await;
+            let (status, response) = h.af(&phone, path, read_body(path, field, project)).await;
             assert!(status.is_client_error(), "{path} {project}: {response}");
             let response = h
-                .af(&restricted, path, json!({ field: project, "run": RUN_ID }))
+                .af(&restricted, path, read_body(path, field, project))
                 .await;
             assert_refused(
                 &format!("{path} {project}"),
@@ -624,6 +704,22 @@ async fn phone_reads_stay_inside_registered_and_allowed_projects() {
                 &response,
                 StatusCode::FORBIDDEN,
                 "project_forbidden",
+            );
+        }
+    }
+    for caller in [&phone, &restricted] {
+        for (path, field) in [
+            ("board", "project"),
+            ("cost", "project"),
+            ("doctor", "project"),
+            ("diagnostics/compare", "projectId"),
+        ] {
+            let response = h.af(caller, path, read_body(path, field, &h.alias_a)).await;
+            assert_refused(
+                &format!("{path} alias"),
+                &response,
+                StatusCode::NOT_FOUND,
+                "project_not_found",
             );
         }
     }
@@ -693,6 +789,7 @@ async fn sibling_af_writes_check_the_allowed_project() {
             );
         }
     }
+    assert_eq!(h.calls(), Vec::<String>::new());
     for (caller, project) in [
         (&restricted, "proj-a"),
         (&restricted, h.alias_a.as_str()),
@@ -705,6 +802,21 @@ async fn sibling_af_writes_check_the_allowed_project() {
         }
     }
 
+    let reused_name = h
+        .phone("mobile:standard", Some(json!(["renamed-folder"])))
+        .await;
+    for (method, path, body) in writes("renamed-folder") {
+        let label = format!("{method} {path} reused name");
+        let response = h.send(&reused_name, method, &path, body).await;
+        assert_refused(
+            &label,
+            &response,
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+        );
+    }
+
+    let before = h.calls();
     let shared = [
         ("diagnostics/toggle", json!({ "enabled": true })),
         ("diagnostics/render", json!({ "line": "x" })),
@@ -737,7 +849,7 @@ async fn sibling_af_writes_check_the_allowed_project() {
             );
         }
     }
-    assert_eq!(h.calls(), Vec::<String>::new());
+    assert_eq!(h.calls(), before);
     h.stop().await;
 }
 
