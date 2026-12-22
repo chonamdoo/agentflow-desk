@@ -17,7 +17,7 @@ import {
   TONE_VARS,
   ToneBadge,
 } from "./bot-design-tokens";
-import { fetchWorkBoardSnapshot } from "./bot-templates-api";
+import { BotApiError, fetchWorkBoardSnapshot } from "./bot-templates-api";
 import { StopReasonBanner } from "./stop-reason-banner";
 
 export interface WorkBoardPanelProps {
@@ -386,70 +386,90 @@ export interface UseWorkBoardSnapshotResult {
   readonly snapshot: WorkBoardSnapshot | null;
   readonly loading: boolean;
   readonly error: string | null;
-  readonly refresh: (signal?: AbortSignal) => Promise<void>;
-  readonly loadMore: (cursor: string) => Promise<void>;
+  readonly refresh: () => Promise<void>;
+  readonly loadMore: () => Promise<void>;
   readonly retry: () => Promise<void>;
 }
 
 const WORK_BOARD_PAGE_SIZE = 50;
 const WORK_BOARD_MAX_LIMIT = 200;
+const WORK_BOARD_TIMEOUT_MS = 20_000;
 
 export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
   const [projection, setProjection] = useState<WorkBoardProjectionState>(() =>
     createEmptyWorkBoardProjection(),
   );
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const requestIdRef = useRef(0);
-  const wantedRowsRef = useRef(WORK_BOARD_PAGE_SIZE);
-  const lastFailedCursorRef = useRef<string | null>(null);
+  const queueRef = useRef({
+    running: false,
+    refresh: false,
+    more: false,
+    moreFailed: false,
+    rowLimit: WORK_BOARD_PAGE_SIZE,
+    projection: createEmptyWorkBoardProjection(),
+  });
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    const reqId = ++requestIdRef.current;
-    lastFailedCursorRef.current = null;
-    setLoading(true);
-    setError(null);
-    try {
-      const snap = await fetchWorkBoardSnapshot({ limit: wantedRowsRef.current, signal });
-      if (signal?.aborted || reqId !== requestIdRef.current) return;
-      setProjection((prev) => applyWorkBoardSnapshot(prev, snap));
-      setLoading(false);
-    } catch (err) {
-      if (signal?.aborted || reqId !== requestIdRef.current) return;
-      setError(err instanceof Error ? err.message : "작업 보드를 불러오지 못했습니다.");
-      setLoading(false);
+  const drain = useCallback(async () => {
+    const queue = queueRef.current;
+    if (queue.running) return;
+    queue.running = true;
+    const growLimit = () => {
+      queue.rowLimit = Math.min(WORK_BOARD_MAX_LIMIT, queue.rowLimit + WORK_BOARD_PAGE_SIZE);
+    };
+    while (queue.refresh || queue.more) {
+      const cursor = queue.more ? queue.projection.nextCursor : null;
+      queue.more = false;
+      if (!cursor) queue.refresh = false;
+      try {
+        const snap = await fetchWorkBoardSnapshot({
+          ...(cursor ? { cursor } : {}),
+          limit: cursor ? WORK_BOARD_PAGE_SIZE : queue.rowLimit,
+          signal: AbortSignal.timeout(WORK_BOARD_TIMEOUT_MS),
+        });
+        queue.projection = applyWorkBoardSnapshot(queue.projection, snap, {
+          merge: cursor !== null,
+        });
+        if (cursor) growLimit();
+        queue.moreFailed = false;
+        setProjection(queue.projection);
+        setError(null);
+      } catch (err) {
+        if (cursor && err instanceof BotApiError && err.code === "cursor_stale") {
+          growLimit();
+          queue.refresh = true;
+          continue;
+        }
+        queue.moreFailed = cursor !== null;
+        setError(
+          err instanceof Error && err.name !== "TimeoutError"
+            ? err.message
+            : "작업 보드를 불러오지 못했습니다.",
+        );
+      }
+      setLoading(queue.more);
     }
+    queue.running = false;
+    setLoading(false);
   }, []);
 
-  const loadMore = useCallback(async (cursor: string) => {
-    const reqId = ++requestIdRef.current;
-    wantedRowsRef.current = Math.min(
-      WORK_BOARD_MAX_LIMIT,
-      wantedRowsRef.current + WORK_BOARD_PAGE_SIZE,
-    );
-    lastFailedCursorRef.current = null;
+  const refresh = useCallback(() => {
+    queueRef.current.refresh = true;
+    return drain();
+  }, [drain]);
+
+  const loadMore = useCallback(() => {
+    queueRef.current.more = true;
     setLoading(true);
     setError(null);
-    try {
-      const snap = await fetchWorkBoardSnapshot({ cursor, limit: WORK_BOARD_PAGE_SIZE });
-      if (reqId !== requestIdRef.current) return;
-      setProjection((prev) => applyWorkBoardSnapshot(prev, snap, { merge: true }));
-      setLoading(false);
-    } catch (err) {
-      if (reqId !== requestIdRef.current) return;
-      lastFailedCursorRef.current = cursor;
-      setError(err instanceof Error ? err.message : "다음 페이지를 불러오지 못했습니다.");
-      setLoading(false);
-    }
-  }, []);
+    return drain();
+  }, [drain]);
 
-  const retry = useCallback(async () => {
-    const failedCursor = lastFailedCursorRef.current;
-    if (failedCursor) {
-      await loadMore(failedCursor);
-      return;
-    }
-    await refresh();
+  const retry = useCallback(() => {
+    if (queueRef.current.moreFailed) return loadMore();
+    setLoading(true);
+    setError(null);
+    return refresh();
   }, [loadMore, refresh]);
 
   const snapshot = useMemo<WorkBoardSnapshot | null>(

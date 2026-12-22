@@ -77,7 +77,7 @@ function HookHarness() {
         loading={wb.loading}
         error={wb.error}
         onRetry={() => void wb.retry()}
-        onLoadMore={(cursor) => void wb.loadMore(cursor)}
+        onLoadMore={() => void wb.loadMore()}
       />
     </div>
   );
@@ -349,41 +349,105 @@ describe("work board projection merge and panel", () => {
     expect(screen.getByTestId("work-board-row-bot:r-1")).toBeTruthy();
   });
 
-  it("keeps the requested pages when a live refresh overtakes a pending page load", async () => {
+  describe("request queue", () => {
     const allRows = Array.from({ length: 60 }, (_, index) =>
       makeBotRow({ rowId: `bot:r-${index}`, runId: `r-${index}`, updatedAt: 1000 - index }),
     );
-    let seq = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-      const query = new URL(String(input), "http://localhost").searchParams;
-      if (query.has("cursor")) return new Promise<Response>(() => undefined);
-      seq += 1;
+    type Reply = { readonly query: URLSearchParams; readonly send: (res: Response) => void };
+
+    function stubBoard(): Reply[] {
+      const requests: Reply[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(
+        (input) =>
+          new Promise<Response>((send) => {
+            requests.push({ query: new URL(String(input), "http://localhost").searchParams, send });
+          }),
+      );
+      return requests;
+    }
+
+    async function answer(requests: Reply[], index: number, res?: Response): Promise<void> {
+      await waitFor(() => expect(requests.length).toBeGreaterThan(index));
+      const { query, send } = requests[index] as Reply;
       const limit = Number(query.get("limit"));
-      return Promise.resolve(
-        new Response(
-          JSON.stringify(
+      const start = query.has("cursor") ? 50 : 0;
+      send(
+        res ??
+          Response.json(
             makeSnapshot({
-              seq,
-              rows: allRows.slice(0, limit),
-              nextCursor: limit < allRows.length ? "951:5000:bot:r-49" : null,
+              seq: index + 1,
+              rows: allRows.slice(start, start + limit),
+              nextCursor: start + limit < allRows.length ? "951:digest:bot:r-49" : null,
             }),
           ),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
       );
+    }
+
+    const refusal = (status: number, code: string) =>
+      Response.json({ error: { code, message: code } }, { status });
+    const click = (testId: string) => fireEvent.click(screen.getByTestId(testId));
+    const row = (index: number) => screen.queryByTestId(`work-board-row-bot:r-${index}`);
+
+    it("applies a response while newer refreshes wait and sends only one trailing request", async () => {
+      const requests = stubBoard();
+      render(<HookHarness />);
+      await waitFor(() => expect(requests).toHaveLength(1));
+      for (let i = 0; i < 5; i += 1) click("trigger-refresh");
+      await answer(requests, 0);
+      await waitFor(() => expect(row(49)).toBeTruthy());
+      await waitFor(() => expect(requests).toHaveLength(2));
+      expect((screen.getByTestId("work-board-load-more") as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+      await answer(requests, 1);
+      await waitFor(() => expect(row(0)).toBeTruthy());
+      expect(requests).toHaveLength(2);
     });
 
-    render(<HookHarness />);
-    await waitFor(() => {
-      expect(screen.getByTestId("work-board-row-bot:r-49")).toBeTruthy();
+    it("keeps the loaded pages when a refresh arrives during a page load", async () => {
+      const requests = stubBoard();
+      render(<HookHarness />);
+      await answer(requests, 0);
+      await waitFor(() => expect(row(49)).toBeTruthy());
+      expect(row(50)).toBeNull();
+      click("work-board-load-more");
+      click("trigger-refresh");
+      await answer(requests, 1);
+      await waitFor(() => expect(row(59)).toBeTruthy());
+      await answer(requests, 2);
+      expect(requests[2]?.query.has("cursor")).toBe(false);
+      expect(requests[2]?.query.get("limit")).toBe("100");
+      await waitFor(() => expect(row(59)).toBeTruthy());
     });
-    expect(screen.queryByTestId("work-board-row-bot:r-50")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("work-board-load-more"));
-    fireEvent.click(screen.getByTestId("trigger-refresh"));
-    await waitFor(() => {
-      expect(screen.getByTestId("work-board-row-bot:r-59")).toBeTruthy();
+    it("reloads a larger first page when the server refuses a stale cursor", async () => {
+      const requests = stubBoard();
+      render(<HookHarness />);
+      await answer(requests, 0);
+      await waitFor(() => expect(row(49)).toBeTruthy());
+      click("work-board-load-more");
+      await answer(requests, 1, refusal(409, "cursor_stale"));
+      await answer(requests, 2);
+      expect(requests[2]?.query.has("cursor")).toBe(false);
+      await waitFor(() => expect(row(59)).toBeTruthy());
+      expect(screen.queryByTestId("work-board-error")).toBeNull();
     });
-    expect(screen.queryByTestId("work-board-load-more")).toBeNull();
+
+    it("does not enlarge the first page when page loads fail", async () => {
+      const requests = stubBoard();
+      render(<HookHarness />);
+      await answer(requests, 0);
+      await waitFor(() => expect(row(49)).toBeTruthy());
+      click("work-board-load-more");
+      await answer(requests, 1, refusal(500, "database_error"));
+      await waitFor(() => expect(screen.getByTestId("work-board-error")).toBeTruthy());
+      click("work-board-retry");
+      await answer(requests, 2, refusal(500, "database_error"));
+      await waitFor(() => expect(screen.getByTestId("work-board-error")).toBeTruthy());
+      click("trigger-refresh");
+      await waitFor(() => expect(requests).toHaveLength(4));
+      expect(requests[2]?.query.has("cursor")).toBe(true);
+      expect(requests[3]?.query.get("limit")).toBe("50");
+    });
   });
 });

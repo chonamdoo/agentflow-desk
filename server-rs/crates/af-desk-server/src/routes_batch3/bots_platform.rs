@@ -4747,18 +4747,9 @@ pub async fn handle(
                     Ok(query) => query,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let epoch = match ctx
-                    .state
-                    .work_board_epoch
-                    .get_or_try_init(|| run_db(ctx.db, |db| db.advance_work_board_epoch()))
-                    .await
-                {
-                    Ok(epoch) => *epoch,
-                    Err(err) => return Some(db_error_response(err, &b1)),
-                };
                 let state = Arc::clone(ctx.state);
                 let res = run_db(ctx.db, move |db| {
-                    db.work_board_snapshot(&query, epoch, &state.work_board_seq)
+                    db.work_board_snapshot(&query, state.work_board_epoch, &state.work_board_seq)
                 })
                 .await;
                 return Some(match res {

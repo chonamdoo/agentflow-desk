@@ -153,7 +153,7 @@ pub struct Batch3State {
     pub session_switch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
-    pub work_board_epoch: tokio::sync::OnceCell<i64>,
+    pub work_board_epoch: i64,
     pub work_board_seq: std::sync::atomic::AtomicI64,
     pub workflow_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,

@@ -3751,11 +3751,13 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - **행 범위:** 보관되지 않은 봇의 `bot_runs`(`truth: "bot"`)만 싣는다. `af` 행은 `updatedAt`의 출처가 없어 1차 범위에서 뺀다.
 - **`title`:** 루틴 제목(`bot_watch_cursors`의 `routineMeta.title`)이다. 없으면 봇 이름, 이름도 비었으면 `botId`다.
 - **`unread`:** 저장된 읽음 상태가 없으므로 항상 `false`다. 화면은 읽음 여부를 표시하지 않는다.
-- **`epoch`:** 서버가 시작한 뒤 첫 조회에서 `desk_flags['work_board_epoch']`를 `max(저장값 + 1, 현재 시각 ms)`로 올려 저장한다. 재시작, 시계 역행, 이전 DB 복원 뒤에도 앞서 보낸 값보다 작아지지 않는다. 시계 역행과 이전 DB 복원이 함께 일어난 경우는 보장하지 않는다.
-- **`seq`·`asOf`:** DB 잠금 안에서 행을 읽기 직전에 정한다. 같은 `epoch`에서 `seq`는 응답마다 커지고, `seq`가 큰 응답이 더 새로운 상태다.
-- **쪽 넘김:** `(updatedAt, rowId)` 내림차순이다. `nextCursor`는 `<updatedAt>:<발급한 응답의 asOf>:<rowId>`이며 클라이언트는 해석하지 않는다. 다음 쪽은 커서보다 오래된 행을 `limit`(기본 50, 1–200)개까지 싣고, 발급 시각 이후 갱신된 행을 추가로 싣는다. 추가 행은 `limit`에 세지 않으며 앞쪽에서 이미 보낸 행의 새 상태일 수 있다. 클라이언트는 `rowId`로 합친다.
+- **`epoch`:** 서버가 시작할 때 `desk_flags['work_board_epoch']`를 `max(저장값 + 1, 현재 시각 ms)`로 올려 저장하고, 실행 중에는 바꾸지 않는다. 조회는 DB에 쓰지 않는다. 재시작, 시계 역행, 이전 DB 복원 뒤에도 앞서 보낸 값보다 작아지지 않는다. 시계 역행과 이전 DB 복원이 함께 일어난 경우는 보장하지 않는다.
+- **`seq`·`asOf`:** DB 잠금 안에서 행을 읽기 직전에 정한다. 같은 `epoch`에서 `seq`는 응답마다 커지고, `seq`가 큰 응답이 더 새로운 상태다. 한 응답의 봇, 건수, 행은 읽기 트랜잭션 하나로 읽는다.
+- **쪽 넘김:** `(updatedAt, rowId)` 내림차순이며 한 응답의 행은 `limit`(기본 50, 1–200)개를 넘지 않는다. `nextCursor`는 `<updatedAt>:<이미 보낸 rowId 집합의 SHA-256>:<rowId>`이며 클라이언트는 해석하지 않는다.
+- **쪽 사이 변경:** 서버는 커서 위쪽에 지금 있는 행의 집합을 커서의 집합과 비교한다. 새 실행이 생기거나 아직 보내지 않은 행이 위로 올라오면 `409 cursor_stale`로 거절하고 행을 싣지 않는다. 시각에 기대지 않으므로 늦게 저장된 이전 시각도 놓치지 않는다. 이미 보낸 행만 갱신됐다면 계속 넘길 수 있고, 그 행의 새 상태는 다음 첫 쪽에서 보인다.
 - **필터:** `botId`, `bucket`, `search`는 선택 값이다. 잘못된 값은 `400 invalid_bucket`·`invalid_limit`·`invalid_cursor`다.
-- **웹:** 다음 쪽은 기존 행에 합친다. 첫 쪽을 새로 받으면 전체를 교체해 사라진 행을 없앤다. 새로 받을 때는 이미 펼친 행 수만큼(최대 200) 요청한다.
+- **웹:** 다음 쪽은 기존 행에 `rowId`로 합친다. 첫 쪽을 새로 받으면 전체를 교체해 사라진 행을 없앤다. 새로 받을 때는 이미 펼친 쪽만큼(최대 200) 요청한다. `cursor_stale`이면 한 쪽 더 큰 첫 쪽을 다시 받는다. 요청은 한 번에 하나만 보내고, 그사이 온 갱신은 끝난 뒤 한 번으로 모은다.
+- **색인:** 추가 전용 마이그레이션 `20261222060000_work_board_indexes`가 `bot_runs(updated_at, run_id)`, `bot_runs(state, bot_id)`, `bot_deliverables(run_id)`를 더한다. 표와 열은 바꾸지 않는다.
 
 영향 범위는 `af-desk-db`(`work_board.rs`), `af-desk-server`(`routes_batch3`), `@codeden/web`(작업 보드 패널과 `routes/bots.tsx`)이다.
 

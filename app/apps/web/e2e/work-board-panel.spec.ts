@@ -27,7 +27,7 @@ test.beforeEach(async ({ page }) => {
 async function createBot(page: Page, displayName: string, slug: string): Promise<string> {
   const res = await page.request.post(`${server.url}/api/bots`, {
     headers: auth(),
-    data: { displayName, slug, role: "researcher", agentHarness: "claude", model: "offline-model" },
+    data: { displayName, slug, role: "researcher" },
   });
   expect(res.status()).toBe(201);
   return ((await res.json()) as { bot: { botId: string } }).bot.botId;
@@ -132,3 +132,57 @@ test("work board retries a failed load, pages without duplicates and fits both t
     }
   }
 });
+
+test("work board recovers without losing a run when the server refuses a stale cursor", async ({
+  page,
+}) => {
+  const botId = await createBot(page, "Stale Bot", "stale-bot");
+  for (let index = 0; index < 51; index += 1) {
+    await createRun(page, botId, `wb-stale-${index}`, "RUNNING");
+  }
+  await page.goto(`${server.url}/bots`);
+  await page.getByTestId("work-board-toggle").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-stale-1")).toBeVisible();
+  await expect(page.getByTestId("work-board-row-bot:wb-stale-0")).toHaveCount(0);
+
+  let refused = false;
+  await page.route("**/api/bots/board?view=snapshot*", async (route) => {
+    if (!route.request().url().includes("cursor=")) {
+      await (refused ? route.continue() : route.abort());
+      return;
+    }
+    const response = await route.fetch();
+    refused = response.status() === 409;
+    await route.fulfill({ response });
+  });
+  await createRun(page, botId, "wb-stale-new", "RUNNING");
+  await expect(page.getByTestId("work-board-row-bot:wb-stale-new")).toHaveCount(0);
+  await page.getByTestId("work-board-load-more").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-stale-new")).toBeVisible();
+  await expect(page.getByTestId("work-board-row-bot:wb-stale-0")).toBeVisible();
+  expect(refused).toBe(true);
+});
+
+for (const { name, width } of [
+  { name: "phone", width: 390 },
+  { name: "desktop", width: 1440 },
+]) {
+  test(`work board opens the bot of a run on ${name} width`, async ({ page }) => {
+    const first = await createBot(page, `First ${name}`, `first-${name}`);
+    const target = await createBot(page, `Target ${name}`, `target-${name}`);
+    await createRun(page, first, `wb-first-${name}`, "RUNNING");
+    await createRun(page, target, `wb-target-${name}`, "RUNNING");
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${server.url}/bots`);
+    await page.getByTestId("work-board-toggle").click();
+    await page
+      .getByTestId(`work-board-row-bot:wb-target-${name}`)
+      .getByRole("button", { name: "봇 보기" })
+      .click();
+    const thread = page.getByTestId("bot-thread-view");
+    await expect(thread).toBeVisible();
+    await expect(thread).toContainText(`Target ${name}`);
+    await expect(thread).toBeInViewport();
+    if (width === 390) await expect(page).toHaveURL(`${server.url}/bots/${target}`);
+  });
+}

@@ -326,9 +326,7 @@ async fn work_board_snapshot_matches_contract_and_keeps_default_view_and_refusal
         Some(&json!({
             "displayName": "Alpha Bot",
             "slug": "alpha-bot",
-            "role": "researcher",
-            "agentHarness": "claude",
-            "model": "offline-model"
+            "role": "researcher"
         })),
     )
     .await;
@@ -342,9 +340,7 @@ async fn work_board_snapshot_matches_contract_and_keeps_default_view_and_refusal
         Some(&json!({
             "displayName": "Archived Bot",
             "slug": "archived-bot",
-            "role": "researcher",
-            "agentHarness": "claude",
-            "model": "offline-model"
+            "role": "researcher"
         })),
     )
     .await;
@@ -436,7 +432,7 @@ async fn work_board_snapshot_matches_contract_and_keeps_default_view_and_refusal
         ("limit=abc", "invalid_limit"),
         ("cursor=bad", "invalid_cursor"),
         ("cursor=4000:bot:run-digest", "invalid_cursor"),
-        ("cursor=4000:5000:", "invalid_cursor"),
+        ("cursor=4000:5000:bot:run-digest", "invalid_cursor"),
     ] {
         let uri = format!("/api/bots/board?view=snapshot&{param}");
         let (st, body) = send(fx.port, "GET", &uri, None).await;
@@ -572,6 +568,23 @@ async fn work_board_epoch_never_goes_back_across_restart_clock_rollback_or_resto
 }
 
 #[tokio::test]
+async fn work_board_epoch_follows_startup_order_not_first_request_order() {
+    let older = Harness::start("epoch-older").await;
+    let newer = Harness::start_at(
+        older.root.clone(),
+        older.data_dir.clone(),
+        older.root.join("lock-newer"),
+        "epoch-newer",
+    )
+    .await;
+    let newer_epoch = snapshot_epoch(newer.port).await;
+    let older_epoch = snapshot_epoch(older.port).await;
+    assert!(older_epoch < newer_epoch, "{older_epoch} >= {newer_epoch}");
+    newer.stop();
+    older.stop();
+}
+
+#[tokio::test]
 async fn work_board_seq_is_unique_and_ordered_for_concurrent_requests() {
     let fx = Harness::start("seq").await;
     let port = fx.port;
@@ -612,9 +625,7 @@ async fn work_board_snapshot_paging_handles_ties_and_live_updates_without_loss_o
         Some(&json!({
             "displayName": "Pager Bot",
             "slug": "pager-bot",
-            "role": "researcher",
-            "agentHarness": "claude",
-            "model": "offline-model"
+            "role": "researcher"
         })),
     )
     .await;
@@ -642,52 +653,36 @@ async fn work_board_snapshot_paging_handles_ties_and_live_updates_without_loss_o
     assert_eq!(p1_rows[0]["rowId"], "bot:r-5");
     assert_eq!(p1_rows[1]["rowId"], "bot:r-4");
     let c1 = p1["nextCursor"].as_str().expect("cursor 1").to_string();
+    let touch = |run_id: &str, updated_at: i64| {
+        fx.db()
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE bot_runs SET updated_at = ?2 WHERE run_id = ?1",
+                    params![run_id, updated_at],
+                )?;
+                Ok(())
+            })
+            .expect("touch run");
+    };
 
-    fx.db()
-        .with_conn(|conn| {
-            conn.execute(
-                "UPDATE bot_runs SET updated_at = ?1, state = 'FAILED' WHERE run_id IN ('r-5', 'r-1')",
-                params![af_desk_db::write::now_millis()],
-            )?;
-            Ok(())
-        })
-        .expect("update one served and one unserved row");
-
-    let p2_uri = format!("/api/bots/board?view=snapshot&limit=2&cursor={c1}");
+    touch("r-5", 6_000);
+    let p2_uri = format!("/api/bots/board?view=snapshot&limit=1&cursor={c1}");
     let (st, p2) = send(fx.port, "GET", &p2_uri, None).await;
     assert_eq!(st, StatusCode::OK, "{p2}");
     assert_snapshot_matches_contract(&p2, &fixture);
     assert_eq!(p2["seq"], 2);
-    assert_eq!(row_ids(&p2), ["bot:r-5", "bot:r-1", "bot:r-3", "bot:r-2"]);
-    assert_eq!(p2["rows"][0]["botRunState"], "FAILED");
-    assert_eq!(p2["rows"][1]["botRunState"], "FAILED");
-    assert!(p2["nextCursor"].is_null());
+    assert_eq!(row_ids(&p2), ["bot:r-3"]);
+    let c2 = p2["nextCursor"].as_str().expect("cursor 2").to_string();
 
-    let mut merged: BTreeMap<String, Value> = BTreeMap::new();
-    for row in p1_rows
-        .iter()
-        .chain(p2["rows"].as_array().expect("p2 rows"))
-    {
-        merged.insert(
-            row["rowId"].as_str().expect("rowId").to_string(),
-            row.clone(),
-        );
+    touch("r-1", 4_500);
+    let zeros = "0".repeat(64);
+    for cursor in [c2, format!("0:{zeros}:bot:z")] {
+        let uri = format!("/api/bots/board?view=snapshot&limit=1&cursor={cursor}");
+        let (st, refused) = send(fx.port, "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error"]["code"], "cursor_stale");
+        assert!(refused.get("rows").is_none(), "{refused}");
     }
-    let (st, fresh) = send(fx.port, "GET", "/api/bots/board?view=snapshot", None).await;
-    assert_eq!(st, StatusCode::OK, "{fresh}");
-    let fresh: BTreeMap<String, Value> = fresh["rows"]
-        .as_array()
-        .expect("fresh rows")
-        .iter()
-        .map(|row| {
-            (
-                row["rowId"].as_str().expect("rowId").to_string(),
-                row.clone(),
-            )
-        })
-        .collect();
-    assert_eq!(merged.len(), 5);
-    assert_eq!(merged, fresh);
 
     let mut served = Vec::new();
     let mut cursor = String::new();

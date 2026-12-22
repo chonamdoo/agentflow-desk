@@ -1184,7 +1184,7 @@ function ScopedBotsPage({
   useEffect(() => {
     const controller = new AbortController();
     void loadHydration(controller.signal);
-    void refreshWorkBoard(controller.signal);
+    void refreshWorkBoard();
     return () => controller.abort();
   }, [loadHydration, refreshWorkBoard]);
 
@@ -1212,6 +1212,21 @@ function ScopedBotsPage({
     void loadBotScope(effectiveSelectedBotId, controller.signal);
     return () => controller.abort();
   }, [closePage, commitTranscript, effectiveSelectedBotId, loadBotScope]);
+
+  const showBot = (botId: string) => {
+    if (botId !== effectiveSelectedBotIdRef.current) {
+      botScopeSeqRef.current += 1;
+      setScopedLibrary(null);
+      closePage();
+    }
+    setSelectedBotId(botId);
+    setSelectedRoomId(null);
+    effectiveSelectedBotIdRef.current = botId;
+    setBotFocusNonce((n) => n + 1);
+    if (viewport.phone) {
+      void routerRef.current?.navigate({ to: "/bots/$botId", params: { botId } });
+    }
+  };
 
   const handleDispatchTicket = useCallback(
     (ticket: CardTicketDispatch) => {
@@ -1974,17 +1989,8 @@ function ScopedBotsPage({
           loading={workBoard.loading}
           error={workBoard.error}
           onRetry={() => void workBoard.retry()}
-          onLoadMore={(cursor) => void workBoard.loadMore(cursor)}
-          onSelectBot={(id) => {
-            if (id !== effectiveSelectedBotIdRef.current) {
-              botScopeSeqRef.current += 1;
-              setScopedLibrary(null);
-              closePage();
-            }
-            effectiveSelectedBotIdRef.current = id;
-            setSelectedBotId(id);
-            setSelectedRoomId(null);
-          }}
+          onLoadMore={() => void workBoard.loadMore()}
+          onSelectBot={showBot}
         />
         {viewport.phone && !routeBotId && !routeRoomId && !selectedRoomId ? (
           <section
@@ -2187,20 +2193,7 @@ function ScopedBotsPage({
             setCreateNonce((n) => n + 1);
             setCreateModalOpen(true);
           }}
-          onSelectExistingBot={(botId) => {
-            if (botId !== effectiveSelectedBotIdRef.current) {
-              botScopeSeqRef.current += 1;
-              setScopedLibrary(null);
-              closePage();
-            }
-            setSelectedBotId(botId);
-            setSelectedRoomId(null);
-            effectiveSelectedBotIdRef.current = botId;
-            setBotFocusNonce((n) => n + 1);
-            if (viewport.phone) {
-              void routerRef.current?.navigate({ to: "/bots/$botId", params: { botId } });
-            }
-          }}
+          onSelectExistingBot={showBot}
           onDuplicateBot={(bot) => {
             setCreateError(null);
             setCreateInitialDraft({

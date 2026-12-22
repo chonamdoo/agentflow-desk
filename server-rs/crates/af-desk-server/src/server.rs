@@ -691,8 +691,13 @@ impl ServerState {
             }
             _ => None,
         };
+        let work_board_epoch = match &db {
+            Some(db) if config.legacy_upstream.is_none() => db.advance_work_board_epoch()?,
+            _ => 0,
+        };
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
+            work_board_epoch,
             room_devices: Arc::downgrade(&batch2_state),
             report_mcp_host: local_mcp_active.then(|| {
                 Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
