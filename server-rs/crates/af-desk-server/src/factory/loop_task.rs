@@ -337,6 +337,7 @@ struct PassWorkCtx<'a> {
     gh_repo: GhRepoState<'a>,
     observed_issues: &'a BTreeMap<u64, IssueSnapshot>,
     observed_prs: &'a BTreeMap<u64, PrSnapshot>,
+    awaiting_merge_commit: &'a HashSet<String>,
     loop_state: &'a mut LoopState,
     progress: &'a mut PassProgress,
     last_error: &'a mut Option<String>,
@@ -1144,6 +1145,7 @@ impl FactorySupervisor {
             ) {
                 let empty_issues = BTreeMap::new();
                 let empty_prs = BTreeMap::new();
+                let no_merge_wait = HashSet::new();
                 let mut err_slot = None;
                 let mut dirty = false;
                 let mut abort_ctx = PassWorkCtx {
@@ -1158,6 +1160,7 @@ impl FactorySupervisor {
                     gh_repo: GhRepoState::Unconfigured,
                     observed_issues: &empty_issues,
                     observed_prs: &empty_prs,
+                    awaiting_merge_commit: &no_merge_wait,
                     loop_state: &mut loop_state,
                     progress: &mut progress,
                     last_error: &mut err_slot,
@@ -1167,7 +1170,7 @@ impl FactorySupervisor {
                 self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                     .await?;
             }
-            recompute_loop_counts(&mut loop_state, &items);
+            recompute_loop_counts(&mut loop_state, &items, &HashSet::new());
             let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
             normalize_sticky_pause(&mut loop_state, &limits);
             let phase = loop_state.compute_phase(&core_items, &limits);
@@ -1865,7 +1868,10 @@ impl FactorySupervisor {
                 }
             };
             if limits.item_budget_usd.is_some() {
-                for row in &mut items {
+                for row in items
+                    .iter_mut()
+                    .filter(|row| !awaiting_merge_commit.contains(&row.id))
+                {
                     let active_run_id = match &row.state.data {
                         StageData::Building { run: Some(run), .. }
                         | StageData::Verifying { run, .. } => Some(run.clone()),
@@ -1954,7 +1960,7 @@ impl FactorySupervisor {
             }
         }
 
-        recompute_loop_counts(&mut loop_state, &items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
         let mut board_dirty = false;
         let mut start_throttled = cost_unverified_throttle.is_some();
 
@@ -1977,6 +1983,7 @@ impl FactorySupervisor {
                 gh_repo,
                 observed_issues: &observed_issues,
                 observed_prs: &observed_prs,
+                awaiting_merge_commit: &awaiting_merge_commit,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
                 last_error: &mut last_gh_error,
@@ -1989,7 +1996,6 @@ impl FactorySupervisor {
                     &mut items,
                     board_snapshot.as_ref(),
                     start_throttled,
-                    awaiting_merge_commit,
                 )
                 .await?
             {
@@ -2085,7 +2091,7 @@ impl FactorySupervisor {
                 .await
                 .map_err(|err| err.to_string())?;
         }
-        recompute_loop_counts(&mut loop_state, &items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
 
         {
             let mut work_ctx = PassWorkCtx {
@@ -2100,6 +2106,7 @@ impl FactorySupervisor {
                 gh_repo,
                 observed_issues: &observed_issues,
                 observed_prs: &observed_prs,
+                awaiting_merge_commit: &awaiting_merge_commit,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
                 last_error: &mut last_gh_error,
@@ -2153,8 +2160,7 @@ impl FactorySupervisor {
             should_check_cost && cost_unverified_throttle.is_none(),
         );
         let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
-        loop_state.active_builds = count_active_builds(&core_items);
-        loop_state.open_prs = count_open_prs(&core_items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
         let (inbox_raised, inbox_resolved, inbox_err) = self
             .reconcile_inboxes(project_id, &items, &loop_state, &limits, now)
             .await;
@@ -2376,9 +2382,8 @@ impl FactorySupervisor {
         items: &mut [FactoryItemStateRow],
         board: Option<&BoardSnapshot>,
         initial_start_throttled: bool,
-        awaiting_merge_commit: HashSet<String>,
     ) -> Result<StartCallResult, String> {
-        let mut stepped = awaiting_merge_commit;
+        let mut stepped = ctx.awaiting_merge_commit.clone();
         for idx in 0..items.len() {
             if !stepped.contains(&items[idx].id)
                 && matches!(
@@ -2393,7 +2398,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2410,7 +2415,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2421,7 +2426,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2446,7 +2451,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for item in items.iter_mut() {
@@ -2487,7 +2492,7 @@ impl FactorySupervisor {
                 {
                     return Ok(StartCallResult::Stopped(report));
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2505,7 +2510,7 @@ impl FactorySupervisor {
                 {
                     return Ok(StartCallResult::Stopped(report));
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         let mut throttled = initial_start_throttled;
@@ -2523,7 +2528,7 @@ impl FactorySupervisor {
                     StartCallResult::Continued => {}
                     StartCallResult::StopStartingMore => throttled = true,
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         Ok(if throttled {
@@ -3716,7 +3721,7 @@ impl FactorySupervisor {
                         .await?
                     {
                         ctx.progress.spec_requests = ctx.progress.spec_requests.saturating_add(1);
-                        recompute_loop_counts(ctx.loop_state, items);
+                        recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
                     }
                     continue;
                 }
@@ -3730,7 +3735,7 @@ impl FactorySupervisor {
                 StartCallResult::Continued => {}
                 StartCallResult::StopStartingMore => start_throttled = true,
             }
-            recompute_loop_counts(ctx.loop_state, items);
+            recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
         }
         Ok(None)
     }
@@ -3768,10 +3773,11 @@ impl FactorySupervisor {
                             stop_reason == StopReason::GlobalKillSwitch;
                         abort_loop_state.project_kill_switch =
                             stop_reason == StopReason::ProjectKillSwitch;
-                        recompute_loop_counts(&mut abort_loop_state, &items);
+                        recompute_loop_counts(&mut abort_loop_state, &items, &HashSet::new());
                         let project_ref = ProjectRef::new(&project.id, &project.path);
                         let empty_issues = BTreeMap::new();
                         let empty_prs = BTreeMap::new();
+                        let no_merge_wait = HashSet::new();
                         let mut err_slot = None;
                         let mut dirty = false;
                         let mut abort_resume = *args.resume;
@@ -3787,6 +3793,7 @@ impl FactorySupervisor {
                             gh_repo: GhRepoState::Unconfigured,
                             observed_issues: &empty_issues,
                             observed_prs: &empty_prs,
+                            awaiting_merge_commit: &no_merge_wait,
                             loop_state: &mut abort_loop_state,
                             progress: &mut args.progress,
                             last_error: &mut err_slot,
@@ -4514,9 +4521,14 @@ fn af_coding_provider(raw: Option<&str>) -> Option<String> {
         .then(|| provider.id().to_string())
 }
 
-fn recompute_loop_counts(loop_state: &mut LoopState, items: &[FactoryItemStateRow]) {
-    let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
+fn recompute_loop_counts(
+    loop_state: &mut LoopState,
+    items: &[FactoryItemStateRow],
+    awaiting_merge_commit: &HashSet<String>,
+) {
+    let mut core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
     loop_state.active_builds = count_active_builds(&core_items);
+    core_items.retain(|item| !awaiting_merge_commit.contains(&item.id));
     loop_state.open_prs = count_open_prs(&core_items);
 }
 

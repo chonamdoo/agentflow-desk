@@ -20,7 +20,7 @@ use af_desk_server::factory::loop_task::{
 use af_desk_server::factory::ports::{
     AfCallRecord, AfPort, BoardCapacity, BoardPrEntry, BoardRunDesired, BoardRunEntry,
     BoardSnapshot, CostSnapshot, DoneSha, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall,
-    GithubPort, IssueSnapshot, IssueState, PortError, PrMergeable, PrSnapshot, PrState,
+    GithubPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable, PrSnapshot, PrState,
     PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use af_desk_server::routes_wave0::HostRuntimeState;
@@ -1180,6 +1180,10 @@ impl BuildEnv {
     }
 
     async fn boot_hold_pass(&self) -> PassReport {
+        self.fresh_supervisor_pass(HostMode::BootHold).await
+    }
+
+    async fn fresh_supervisor_pass(&self, host_mode: HostMode) -> PassReport {
         let (_tx, rx) = watch::channel(false);
         let ports = FactoryPorts {
             github: self.gh.clone(),
@@ -1187,7 +1191,7 @@ impl BuildEnv {
             clock: self.clock.clone(),
             inbox: Arc::new(FakeInbox::new()),
         };
-        let mode = HostRuntimeState::new(HostMode::BootHold).mode_handle();
+        let mode = HostRuntimeState::new(host_mode).mode_handle();
         let sup = FactorySupervisor::new(
             self.db(),
             self.root.join("data"),
@@ -1199,7 +1203,7 @@ impl BuildEnv {
         );
         sup.run_pass(&self.pid, PassTrigger::Tick)
             .await
-            .expect("bh")
+            .expect("fresh supervisor pass")
     }
 
     async fn post_ok(&self, path: &str, body: Value) -> Value {
@@ -2427,7 +2431,13 @@ async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
     let p5 = env.pass().await;
     assert_eq!(p5.cleanup_events, 1);
     assert_eq!(p5.inbox_resolved, 1);
-    assert_eq!(env.item(101).state.stage(), ItemStage::Merged);
+    assert_ne!(feat_sha, MERGE_SHA);
+    assert_eq!(
+        env.item(101).state.data,
+        StageData::Merged {
+            merge_sha: MERGE_SHA.to_string()
+        }
+    );
     let (_, merged) = http_req(
         env.srv.port(),
         &env.token,
@@ -3000,6 +3010,10 @@ async fn merge_commit_is_recorded_instead_of_pr_head_and_waits_until_github_repo
     assert_eq!(waiting.gates_evaluated, 0);
     assert_eq!(waiting.inbox_raised, 0);
     assert_eq!(env.item(941).state.stage(), ItemStage::Verifying);
+    assert_eq!(
+        factory_status(&env).await["loop"]["loop"]["lastError"],
+        "merge commit for PR #941 is not available yet"
+    );
 
     pr.merge_sha = Some(MERGE_SHA.to_string());
     env.gh.upsert_pr(&env.repo, pr);
@@ -3014,6 +3028,270 @@ async fn merge_commit_is_recorded_instead_of_pr_head_and_waits_until_github_repo
 
     let settled = env.pass().await;
     assert_eq!(settled.cleanup_events, 0);
+    assert_eq!(merged_event_count(&env, 941), 1);
+    env.finish().await;
+}
+
+fn merged_event_count(env: &BuildEnv, num: u64) -> usize {
+    env.event_types(&format!("item-{num}"))
+        .iter()
+        .filter(|kind| *kind == "merged_observed")
+        .count()
+}
+
+fn merged_pr_snapshot(num: u64, head: &str, merge_sha: Option<&str>) -> PrSnapshot {
+    PrSnapshot {
+        state: PrState::Merged,
+        merge_sha: merge_sha.map(ToString::to_string),
+        mergeable: PrMergeable::Unknown,
+        ..open_pr_snapshot(num, head, green_ci())
+    }
+}
+
+#[tokio::test]
+async fn merge_commit_wait_recovers_after_gh_failure_and_restart_without_blocking_next_build() {
+    let env = BuildEnv::new_with_db_inbox(
+        "merge-commit-recovery",
+        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrentBuilds": 1 }),
+    )
+    .await;
+    let head = "e".repeat(40);
+    seed_gates_item(&env, 942, &head);
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(943, "maintainer", "Queued next", 1_764_892_820),
+    );
+    env.set_board(
+        vec![],
+        vec![BoardPrEntry {
+            merged: true,
+            ..b_pr("run-942", 942, &head)
+        }],
+    );
+    env.gh.set_pr_status_error(Some(PortError::CommandFailed {
+        code: Some(1),
+        message: "gh pr view failed".to_string(),
+    }));
+    let before = env.item(942);
+
+    let failed = env.pass().await;
+    assert_eq!(failed.builds_started, 1);
+    assert_eq!(env.item(943).state.stage(), ItemStage::Building);
+    assert_eq!(env.item(942).rev, before.rev);
+    assert_eq!(env.item(942).state, before.state);
+    assert_no_diff_calls(&env);
+    assert!(
+        factory_status(&env).await["loop"]["loop"]["lastError"]
+            .as_str()
+            .is_some_and(|err| err.contains("gh pr view failed"))
+    );
+
+    env.gh.set_pr_status_error(None);
+    env.gh
+        .upsert_pr(&env.repo, merged_pr_snapshot(942, &head, None));
+    env.fresh_supervisor_pass(HostMode::Normal).await;
+    assert_eq!(env.item(942).rev, before.rev);
+    assert_eq!(env.item(942).state, before.state);
+
+    env.gh
+        .upsert_pr(&env.repo, merged_pr_snapshot(942, &head, Some(MERGE_SHA)));
+    env.fresh_supervisor_pass(HostMode::Normal).await;
+    env.fresh_supervisor_pass(HostMode::Normal).await;
+    assert_eq!(
+        env.item(942).state.data,
+        StageData::Merged {
+            merge_sha: MERGE_SHA.to_string()
+        }
+    );
+    assert_eq!(merged_event_count(&env, 942), 1);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn merge_commit_wait_ignores_item_budget_while_open_pr_is_still_held() {
+    let env = BuildEnv::new_with_db_inbox(
+        "merge-commit-budget",
+        json!({ "dailyBudgetUsd": 50.0, "itemBudgetUsd": 4.0, "maxOpenPrs": 3 }),
+    )
+    .await;
+    let merged_head = "e".repeat(40);
+    let open_head = "f".repeat(40);
+    seed_gates_item(&env, 944, &merged_head);
+    seed_gates_item(&env, 945, &open_head);
+    env.gh
+        .upsert_pr(&env.repo, merged_pr_snapshot(944, &merged_head, None));
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(945, &open_head, green_ci()));
+    let by_run = std::collections::BTreeMap::from([
+        ("run-944".to_string(), 4.5),
+        ("run-945".to_string(), 4.5),
+    ]);
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(1_764_892_800, 9.0, by_run)),
+    );
+    let before = env.item(944);
+
+    env.pass().await;
+    assert_eq!(env.item(944).rev, before.rev);
+    assert_eq!(env.item(944).state, before.state);
+    assert!(matches!(
+        env.item(945).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    env.finish().await;
+}
+
+struct EstopDuringIssueList {
+    inner: Arc<FakeGithub>,
+    db: std::sync::Mutex<Option<Arc<DeskDb>>>,
+}
+
+impl EstopDuringIssueList {
+    async fn env(label: &str) -> (BuildEnv, Arc<Self>) {
+        let gh = Arc::new(FakeGithub::new("maintainer"));
+        let port = Arc::new(Self {
+            inner: gh.clone(),
+            db: std::sync::Mutex::new(None),
+        });
+        let af = Arc::new(FakeAf::new());
+        let clock = Arc::new(FakeClock::new(1_764_892_800));
+        let env = BuildEnv::with_opts(BuildEnvOpts {
+            label,
+            root: unique_temp_dir(label),
+            gh_port: port.clone(),
+            gh_fake: gh,
+            af_fake: af.clone(),
+            ports: FactoryPorts {
+                github: port.clone(),
+                af,
+                clock: clock.clone(),
+                inbox: Arc::new(FakeInbox::new()),
+            },
+            clock,
+            limits: json!({ "dailyBudgetUsd": 20.0 }),
+            use_db_inbox: true,
+        })
+        .await;
+        (env, port)
+    }
+
+    fn arm(&self, env: &BuildEnv) {
+        *self.db.lock().expect("arm") = Some(env.db());
+    }
+}
+
+impl GithubPort for EstopDuringIssueList {
+    fn viewer_login(&self) -> PortFuture<'_, Result<String, PortError>> {
+        self.inner.viewer_login()
+    }
+
+    fn list_issues<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        since: Timestamp,
+    ) -> PortFuture<'a, Result<Vec<IssueSnapshot>, PortError>> {
+        if let Some(db) = self.db.lock().expect("armed").take() {
+            db.set_estop(true).expect("estop");
+        }
+        self.inner.list_issues(repo, since)
+    }
+
+    fn issue<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        number: u64,
+    ) -> PortFuture<'a, Result<IssueSnapshot, PortError>> {
+        self.inner.issue(repo, number)
+    }
+
+    fn pr_status<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        number: u64,
+    ) -> PortFuture<'a, Result<PrSnapshot, PortError>> {
+        self.inner.pr_status(repo, number)
+    }
+
+    fn branch_ci<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        branch: &'a str,
+        sha: &'a str,
+    ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
+        self.inner.branch_ci(repo, branch, sha)
+    }
+}
+
+#[tokio::test]
+async fn merge_commit_wait_stops_on_estop_and_records_once_after_release() {
+    let (env, port) = EstopDuringIssueList::env("merge-commit-estop").await;
+    let head = "e".repeat(40);
+    seed_gates_item(&env, 946, &head);
+    env.gh
+        .upsert_pr(&env.repo, merged_pr_snapshot(946, &head, None));
+    let before = env.item(946);
+    assert_eq!(env.pass().await.stop_reason, None);
+
+    env.gh
+        .upsert_pr(&env.repo, merged_pr_snapshot(946, &head, Some(MERGE_SHA)));
+    env.db().set_estop(true).expect("estop");
+    env.gh.clear_calls();
+    assert_eq!(env.pass().await.stop_reason, Some(StopReason::Estop));
+    assert!(env.gh.calls().is_empty());
+    assert_eq!(env.item(946).rev, before.rev);
+
+    env.db().set_estop(false).expect("release");
+    port.arm(&env);
+    assert_eq!(env.pass().await.stop_reason, Some(StopReason::Estop));
+    assert!(
+        env.gh
+            .calls()
+            .iter()
+            .any(|call| matches!(call, GithubCall::PrStatus { .. }))
+    );
+    assert_eq!(env.item(946).rev, before.rev);
+    assert_eq!(env.item(946).state, before.state);
+
+    env.db().set_estop(false).expect("release");
+    env.pass().await;
+    env.pass().await;
+    assert_eq!(env.item(946).state.stage(), ItemStage::Merged);
+    assert_eq!(merged_event_count(&env, 946), 1);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn merge_commit_checks_then_estop_keeps_gates_from_starting() {
+    let (env, port) = EstopDuringIssueList::env("merge-commit-gates-estop").await;
+    env.db()
+        .update_project(&env.pid, &json!({ "factoryLimits": {} }))
+        .expect("drop budget");
+    let head = "e".repeat(40);
+    seed_gates_item(&env, 947, &head);
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &head,
+        Ok(single_file_patch("src/open.rs")),
+    );
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(947, &head, green_ci()));
+    let before = env.item(947);
+
+    port.arm(&env);
+    let stopped = env.pass().await;
+    assert_eq!(stopped.stop_reason, Some(StopReason::Estop));
+    assert_eq!(stopped.gates_evaluated, 0);
+    assert_no_diff_calls(&env);
+    assert_eq!(env.item(947).rev, before.rev);
+
+    env.db().set_estop(false).expect("release");
+    assert_eq!(env.pass().await.gates_evaluated, 1);
+    assert_gates_passed(&env.item(947));
     env.finish().await;
 }
 

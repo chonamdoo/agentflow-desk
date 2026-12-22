@@ -2186,8 +2186,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied()
-    {
+    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied() {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open memory db"),
