@@ -33,7 +33,7 @@
 - `workflow_predicate_output.txt`: `workflow_predicate_model`의 출력이다.
 - `src/bin/completion_check_model.rs`: 고객 프로젝트 완료 검사 상태 기계다(#2525, `SPEC/CONTRACTS.md` §51, `ADR-0038`). 실패 반환 상한, 사용자 우선, 살아 있는 자식 핸들 중단(규칙 A), 재시작 뒤 3조건 신원 검증(규칙 B)과 미확인 생존 그룹 차단·기한 만료(규칙 C), 정지와 미기록 시작 직전 재확인(`estop_epoch`·`paused`·`provider_disabled`·`usage_limit`·`policy_denied`·`approval_changed`), `host_boot_hold` 대기, 무인 쓰기 불가 재시도 차단, `AFDESK_B_OFF=1` 부팅 종결·대기 턴 정리·재활성 비재개, 같은 실패의 조기 중단, 결과 보고를 검사한다(성질 17개, 도달 가능성 29개, 변이 38개).
 - `completion_check_output.txt`: `completion_check_model`의 출력이다.
-- `src/bin/post_merge_watch_model.rs`: 병합 뒤 감시와 되돌리기 PR 상태 기계다(#2566, `SPEC/CONTRACTS.md` §52 초안).
+- `src/bin/post_merge_watch_model.rs`: 병합 뒤 감시와 되돌리기 PR 상태 기계다(#2566, `SPEC/CONTRACTS.md` §52).
 - `post_merge_watch_output.txt`: `post_merge_watch_model`의 출력이다.
 - `coverage.tsv`: 등록된 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
@@ -497,7 +497,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 
 ## 병합 뒤 감시 모델 (`post_merge_watch_model`, #2566)
 
-`CONTRACTS.md` §52 초안을 검사한다. 병합 관측부터 감시, 정지, 되돌리기 PR, 종료까지 항목 하나를 따라간다. 뒤에 병합된 다른 항목 하나의 실패도 함께 다룬다. 정지 장치, 끄기, 시계 변경, 뒤 병합, 저장소 변경, 서버 종료, 늦게 도착한 생성 요청, PR 변경·닫기·다시 열기, 재개가 아무 때나 일어난다.
+`CONTRACTS.md` §52(2026-12-22 승인)를 검사한다. 병합 관측부터 감시, 정지, 되돌리기 PR, 종료까지 항목 하나를 따라간다. 뒤에 병합된 다른 항목 하나의 실패도 함께 다룬다. 정지 장치, 끄기, 시계 변경, 뒤 병합, 원격 저장소 변경, 서버 종료, 늦게 도착한 생성 요청, PR 변경·닫기·다시 열기, 재개가 아무 때나 일어난다.
 
 위반은 전이를 만드는 코드와 따로 둔 `violation`과 `sinks`가 판정한다. 변이는 동작만 바꾸고 위반을 직접 선언하지 않는다.
 
@@ -509,16 +509,16 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 | `P2`, `P3`, `P4` | 멈춘 동안 시작하지 않고, 재개를 존중하고, 사람만 재개한다 | `StartWhilePaused`, `PauseAgainAfterResume`, `RevertMergeResumes`, `MidnightClearsRegression` |
 | `N1`, `N2` | 정지 알림은 하나이고, 항목이 끝나면 닫힌다 | `NoticeEveryPass`, `LeaveNoticeOpen` |
 | `S1` | 정지가 없으면 감시 중에도 새 작업을 시작할 수 있다 | `WatchBlocksStart` |
-| `B1`, `O1` | 정지 장치가 켜졌거나 감시를 끄면 GitHub를 읽거나 쓰지 않는다 | `CreateWhileBlocked`, `WatchWhenDisabled`, `ReadAfterOff` |
-| `C1`, `C2`, `D1` | 원인이 이 병합 하나이고 저장소가 같을 때만 만든다. 조건이 모두 맞으면 반드시 만든다 | `CreateWithoutCauseRecheck`, `NeverCreateRevert`, `CreateInChangedRepository` |
+| `B1`, `O1` | 정지 장치가 켜지면 GitHub를 읽거나 쓰지 않는다. 감시를 끄면 새 감시와 PR 생성이 없다 | `CreateWhileBlocked`, `WatchWhenDisabled`, `ReadAfterOff` |
+| `C1`, `C2`, `C3`, `D1` | 원인이 이 병합 하나이고 저장소가 같을 때만 만든다. 조건이 모두 맞으면 반드시 만든다. 사람이 먼저 재개하면 만들지 않는다 | `CreateWithoutCauseRecheck`, `NeverCreateRevert`, `CreateAfterResume`, `CreateInChangedRepository` |
 | `R1` | 되돌리기 PR은 하나다 | `CreateWithoutMarkerLookup`, `CreateAgainWhenNotFound` |
-| `E1`, `E2` | 지금 내용이 정확한 역일 때만 준비됐다고 알리고, 바뀌면 다시 비교한다 | `NoticeBeforeCheck`, `CompareHeadTreeOnly`, `KeepCheckAfterChange` |
+| `E1`, `E2` | 지금 내용이 정확한 역일 때만 준비됐다고 알리고, 바뀌면 다시 비교한다 | `NoticeBeforeCheck`, `IgnoreMovedBase`, `KeepCheckAfterChange` |
 | `H1` | 병합은 사람만 한다 | `MergeRevertAutomatically` |
 | `M1` | 프로바이더가 작업자를 지원하지 않아도 결과가 같다 | `WorkerWritesRevert` |
 | `L1`, `L2`, `L3` | 멈춰 있지 않고, 실패를 조용히 버리지 않고, 열린 PR을 계속 본다 | `IgnoreReopenedRevert`, `DropFailureWithoutPr`, `LoseRevertAfterResume` |
 
 - **#2566이 요구한 변이 4개**: 정지 중 새 작업 시작 `StartWhilePaused`, 되돌리기 두 번 `CreateWithoutMarkerLookup`·`CreateAgainWhenNotFound`, 확인 못 함을 통과로 처리 `UnreadableIsPass`·`DeadlineIsPass`, 비상 정지 중 PR 생성 `CreateWhileBlocked`.
-- **검증 결과 (`post_merge_watch_output.txt`)**: 301,536상태·1,921,820전이, 반례 0, 순환 0, 도달 20/20, 변이 30/30. `--trace`를 붙이면 변이마다 반례 경로가 나온다.
+- **검증 결과 (`post_merge_watch_output.txt`)**: 277,152상태·1,827,428전이, 반례 0, 순환 0, 도달 22/22, 변이 31/31. `--trace`를 붙이면 변이마다 반례 경로가 나온다.
 - `coverage.tsv`의 `sync_commit`은 구현 전 기준점이다. #2565, #2567–#2570 병합 뒤 갱신한다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
@@ -556,7 +556,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `workflow_predicate_model` | `bf56d0b5d` | #2332 (#2323, M15) B안 구현 전 기준점(#2333–#2335 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `workflow_predicate_output.txt`: 작성·조회 1,280개(유효 180·거절 1,100·불일치 0), 실행 728개(입력 오류 128·불일치 0), 구조 거절 10/10·허용 3/3, 정상 설계 반례 0, 역변이 10/10 검출(`P1`–`P10`). |
 | `direct_api_call_model` | `7476c46bd` | #2418 직접 API 호출별 재판정·정수 `micro_usd` 단일 올림·`(bot_id, turn_id, call_index)` 예약·정산·`budget_locked`·`UNKNOWN_OUTCOME` 보존(v1 런타임 `RELEASED`=`NeverAttempted`만 허용)·재시작 복구·턴 고정값(`key_gen`, `binding_gen`, `estop_epoch`)·표지 분리·루프백 시험 경계 구현 전 기준점(#2419–#2421 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `direct_api_call_output.txt`: 정수 산술 반례 0·변이 5/5, 상태 기계 6,282상태·22,862전이·반례 0·변이 25/25 검출. |
 | `completion_check_model` | `3f39b2320` | #2525 (`ADR-0038`). 완료 검사 연쇄의 구현 전 기준점(#2526 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `completion_check_output.txt`: 757,521상태·1,730,880전이·반례 0·순환 0·도달 가능성 29/29·변이 38/38. |
-| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. `post_merge_watch_output.txt`: 301,536상태·1,921,820전이·반례 0·순환 0·도달 20/20·변이 30/30. |
+| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. `post_merge_watch_output.txt`: 277,152상태·1,827,428전이·반례 0·순환 0·도달 22/22·변이 31/31. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 

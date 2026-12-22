@@ -736,7 +736,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   - **`status`**: `af status --board`(§3.7·§19 관측), `af status --run <run> --summary`(§3.7 완료 sha 조회). 읽기 전용·무잠금.
   - **`cost`**: `af cost --since <RFC3339>` 또는 `af cost --run <run>`(`af:crates/af-cli/src/cost.rs`, `af-cost/1`). 읽기 전용·무잠금. 일일·항목 예산 집계에 읽을 세부 필드 해석은 구현 단계(S8 R5 실측)에서 고정하며, 예산 초과 시에도 `af abort`를 보내지 않고 보류(`held`)와 INBOX로만 알린다(H6).
   - **`start`**: `af start --request-id <uuid> --origin issue:<번호> --host <호스트 id> --title <글> [--provider claude|codex] [--composition <이름>] <작업>`.
-  - **`publish`**: `af publish --run <run>`(§3.8). 헤드리스 호스트의 `publish` 전용 자격 경계는 §7.1을 그대로 따르며, 1차 공장의 GitHub 읽기(`gh`)는 사용자가 `gh auth login`을 해 둔 기계에서만 연다(H5; 미인증 시 `worker.reason = "gh_unauthenticated"`).
+  - **`publish`**: `af publish --run <run>`(§3.8). 헤드리스 호스트의 `publish` 전용 자격 경계는 §7.1을 그대로 따르며, 1차 공장의 GitHub 읽기(`gh`)는 사용자가 `gh auth login`을 해 둔 기계에서만 연다(H5; 미인증 시 `worker.reason = "gh_unauthenticated"`). 공장 루프가 스스로 하는 `gh` 쓰기는 감시를 켠 프로젝트의 되돌리기 PR 초안 생성(`gh pr revert --draft`) 하나다(§52.4, 2026-12-22 승인).
   - **`abort`**: `af abort --run <run> --cause user`(§3.5). 전역 또는 프로젝트 `kill switch`로 미발행 빌드를 멈출 때만 부른다. `--cause` 집합(`user|hold`, §3.5)은 넓히지 않는다.
   - **금지 동사.** **`af merge --expect`(§16.6, 사람 주체 전용 — 1차 자동 병합 금지, `autoMerge: true`는 `409 auto_merge_unavailable`)**, `continue`(특히 `--approve`), `spec approve`, `decision answer`, `pause`, `resume`, `hold`, `project`, `install`, `gc`, `review set`, `skill`·`stack` 쓰기 동사 등 위 다섯 종 밖의 모든 `af` 동사는 공장 루프가 부를 수 없다. 자동 병합은 3차(S12)에서 §16.6 별도 계약 개정 뒤에만 연다.
 - **호출의 유일한 근거는 `board`.** 공장 루프는 직전 `af` 호출의 표준 출력이나 서버 DB 행을 근거로 다음 `af` 동사를 이어 부르지 않는다. 모든 쓰기 호출은 해당 pass에서 새로 읽은 `af status --board`의 **안정 필드**(§19; 진단 필드 금지)로 전제를 확인한 뒤 단발 멱등 호출로 낸다:
@@ -3730,34 +3730,30 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 52. 배포 뒤 문제 감지와 되돌리기: 고객 프로젝트 (`#2564`, `#2566`)
 
-> **초안. 소유자 승인 전이며 구현 근거로 쓰지 않는다.** 방향(사람이 병합, 기본 꺼짐, 병합당 1회, 모든 모델 공통)은 2026-12-22에 승인됐다. 이 절의 문구, §52.4의 새 GitHub 쓰기 하나와 비교용 `git` 명령 두 개는 승인이 필요하다. 근거와 대안 비교는 [설계 노트](notes/post-deploy-rollback.md)다. Desk 서버 자체의 복귀는 `#2575`에서 정한다.
+> **승인됨(2026-12-22).** 소유자가 커밋 `27a4fde10`의 §52를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 승인한 것은 이 절의 계약과 새 GitHub 쓰기 하나다. 공장 루프는 `gh pr revert <번호> --draft`로 되돌리기 PR 초안을 만들 수 있다. 병합과 초안 해제는 사람이 한다. 문구를 다듬는 것은 이 승인 안에 있다. **권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다.** `#2567` 이후의 구현은 이 계약이 `main`에 병합된 뒤 시작한다. 근거와 대안 비교는 [설계 노트](notes/post-deploy-rollback.md)다. Desk 서버 자체의 복귀는 `#2575`에서 정한다.
 
 ### 52.1 범위와 원칙
 
 - **대상.** 공장 루프(§7.7)가 병합을 관측한 PR이고, 감시를 켠 프로젝트다. 꺼진 프로젝트는 지금처럼 바로 `merged`로 닫고 추가 조회는 0건이다.
 - **모델 호출 0회.** 감시, 판정, 정지, PR 생성, 비교, 알림은 `af start`와 프로바이더를 부르지 않는다. 판정 입력에 프로바이더와 모델이 없다.
-- **모든 프로바이더 공통.** 등록된 모든 `SupportedProvider`에서 같은 입력은 같은 상태, INBOX, `gh` 인자를 낸다. 프로바이더 이름, 모델 이름, `af_coding_delegation`으로 분기하지 않는다. §7.7의 `af start --provider` 제한은 이 절에 적용되지 않는다.
+- **모든 프로바이더 공통.** 등록된 모든 `SupportedProvider`에서 같은 입력은 같은 상태, INBOX, `gh` 인자를 낸다. 프로바이더 이름, 모델 이름, `af_coding_delegation`으로 분기하지 않는다. `af start`의 코딩 작업자 제한(§7.7 `--provider`)은 이 절에 적용되지 않는다.
 - **장부.** `run.done`과 `af` 원장을 바꾸지 않는다. 기록은 공장 항목의 기존 상태 JSON에 선택 필드로 두고 새 표를 만들지 않는다. 필드가 없는 옛 기록도 읽는다.
-- **기본 브랜치.** 이 절에서는 그 PR이 병합된 브랜치(`baseRefName`)를 뜻한다.
-- **자리.** `watching` 항목과 되돌리기 PR은 `maxConcurrentBuilds`와 `maxOpenPrs`에 세지 않는다. 감시 중에도 다른 항목은 시작하고 병합할 수 있다. 연속 실패 횟수는 병합을 관측할 때 지금처럼 처리하고 감시 결과로는 바꾸지 않는다.
-- **저장소.** 감시를 시작할 때 `owner/repo`를 저장한다. 프로젝트의 저장소가 그 값과 달라지면(이름 변경 포함) 그 항목의 `gh` 호출은 0건이다. 감시 중이면 읽지 못한 것으로 보고, 실패한 뒤면 `repo_changed`다.
 
 ### 52.2 신호와 판정
 
-| 신호 | 읽는 곳 | 켜는 조건 | 통과 | 실패 |
-|---|---|---|---|---|
-| `ci` | 병합 커밋의 워크플로 결과 | 감시를 켠 프로젝트 | 결과가 1건 이상이고 모두 `success`, `neutral`, `skipped` | `failure`, `timed_out`, `startup_failure`가 하나라도 있음 |
-| `deployment` | GitHub Deployments의 병합 커밋 환경 상태 | 환경 이름을 적은 프로젝트 | 적은 환경이 모두 `success` | 적은 환경 하나라도 `failure`, `error` |
-| `health` | 등록한 HTTPS 주소의 응답 | 주소를 등록한 프로젝트 | 기한에 읽은 마지막 응답이 `2xx` | 60초 이상 간격으로 연속 3회 실패 |
+| 신호 | 읽는 곳 | 켜는 조건 |
+|---|---|---|
+| `ci` | 병합 커밋의 워크플로 결과 | 감시를 켠 프로젝트 |
+| `deployment` | GitHub Deployments의 병합 커밋 환경 상태 | 환경 이름을 적은 프로젝트 |
+| `health` | 등록한 HTTPS 주소의 응답 | 주소를 등록한 프로젝트 |
 
 - 병합 커밋은 GitHub가 알려 준 `mergeCommit`이다. PR head로 대신하지 않는다. 아직 모르면 다음 pass로 미룬다.
-- 켜진 신호가 모두 통과하면 `passed`, 하나라도 실패하면 `failed`다. 표에 없는 값(취소, 대기 포함)은 통과도 실패도 아니다. PR 검사용 `evaluate_ci`는 취소를 실패로 보므로 그대로 쓰지 않는다.
-- 읽지 못했거나 결과가 없으면 통과로 보지 않는다. 기한이 지난 첫 pass에서 마지막으로 한 번 더 읽는다. 이때 통과나 실패를 읽으면 그 결과를 쓰고, 그래도 모르면 `unknown`이다.
-- `health`를 켜면 기한 전에는 `passed`로 닫지 않는다. 배포 전에는 옛 판이 응답하기 때문이다.
-- `health` 한 번의 실패는 `2xx`와 `3xx`가 아닌 응답, 10초 시간 초과, 연결 거부다. 성공하면 횟수가 0이 된다. 리디렉션, 이름 풀이 실패, 사설 주소로 풀린 경우는 읽지 못한 것이고 횟수를 바꾸지 않는다. 리디렉션은 따라가지 않는다. 사설 주소는 등록할 때 거절하고, 요청할 때마다 풀린 IP를 다시 검사해 요청을 보내지 않는다.
-- 감시 시간은 서버의 `limits.mainCiWatchSeconds`(기본 7,200초, 최소 60초)다. 웹의 `watchTimeoutMin`(기본 120분)을 `#2562`가 이 값에 연결한다. 감시를 시작할 때 `since`와 `until`을 저장한다. 시간을 바꾸면 다음 감시부터 적용한다.
+- 켜진 신호가 모두 통과하면 `passed`, 하나라도 실패하면 `failed`다. 취소와 대기는 실패가 아니다. PR 검사용 `evaluate_ci`는 취소를 실패로 보므로 그대로 쓰지 않는다.
+- 읽지 못했거나 결과가 없으면 통과로 보지 않는다. 기한에 마지막으로 한 번 더 읽고 그래도 모르면 `unknown`이다.
+- `health`는 60초 간격 연속 3회 실패일 때만 실패다. 사설 주소와 리디렉션을 거절하고, 요청할 때마다 풀린 IP를 다시 검사한다.
+- 감시 시간은 기존 설정 `watchTimeoutMin`(기본 120분)이다. `#2562`가 이 값을 서버 `limits`에 연결한다. 서버에는 같은 뜻의 `mainCiWatchSeconds`(기본 7,200초)가 이미 있다.
 - 서버 시계가 바뀌면 기한이 당겨지거나 미뤄질 뿐이다. 시간만으로 `passed`나 `failed`가 되지 않는다.
-- 확정한 결과는 바뀌지 않는다. `unknown`이나 `passed`로 닫힌 뒤 온 실패는 정지도 PR도 만들지 않는다. 실패를 확정한 뒤 CI를 다시 돌려 통과해도 정지는 그대로다.
+- `merged`나 `reverted`로 끝난 항목은 뒤에 온 결과로 바뀌지 않는다. 늦은 실패는 정지도 PR도 만들지 않는다.
 
 ### 52.3 상태
 
@@ -3766,26 +3762,25 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | 감시 중 | `watching` | `watching` | 계속 |
 | 모두 통과 | `merged` | `passed` | 계속 |
 | 기한까지 모름 | `merged` | `unknown` | 계속 |
-| 감시 중에 끔(§52.7) | `merged` | `unknown` | 계속 |
 | 실패 확정 | `watching` | `failed` | `paused(regression)` |
-| 되돌리기 PR 병합 관측 | `reverted` | `failed` | 바꾸지 않음. 사람이 재개할 때까지 정지 |
-| `humanReason`이 있고 사람이 재개 | `merged` | `failed` | 계속 |
+| 되돌리기 PR 병합 관측 | `reverted` | `failed` | 사람이 재개할 때까지 정지 |
+| 되돌릴 PR이 없고 사람이 재개 | `merged` | `failed` | 계속 |
 
 - 실패 확정, 정지, INBOX 1건은 한 트랜잭션으로 기록한다. 재시작해도 늘지 않는다.
-- 정지 중 새 `af start`는 0건이다. 실패를 확정한 pass의 남은 시작도 포함한다. 이미 돌던 빌드, 게시, 다른 항목의 감시는 계속한다.
-- `regression`은 `daily_budget`과 `failures`를 덮어쓴다. 두 이유는 `regression`을 덮어쓰지 않는다. 날짜가 바뀌어도, 되돌리기 PR이 병합돼도 풀리지 않는다.
-- 재개는 기존 `factory/resume`만 한다. 재개는 정지만 푼다. 남은 조건 확인, PR 생성, 관측은 이어서 한다. `kill switch`를 풀려고 재개해도 `regression`이 함께 풀린다.
-- 실패는 항목마다 한 번만 정지를 만든다. 재개한 뒤 같은 항목의 실패로 다시 멈추지 않는다. 다른 항목이 실패하면 다시 멈춘다. 이미 정지 중이면 정지는 그대로이고 그 항목의 INBOX 1건만 더한다. 재개 한 번은 그때까지 확정한 실패를 모두 푼다.
-- 앞 병합을 감시하는 동안 뒤 병합도 실패하면 두 항목 모두 되돌리기 PR을 만들지 않는다. 앞은 `later_merge`, 뒤는 `previous_not_green`이다.
+- 정지 중 새 `af start`는 0건이다. 재개는 기존 `factory/resume`만 한다. 재개한 뒤 같은 실패로 다시 멈추지 않는다.
+- 실패를 확정한 pass의 남은 시작도 0건이다. 예산이나 연속 실패로 이미 멈춘 공장도 `regression`으로 바뀐다. 날짜가 바뀌거나 되돌리기 PR이 병합돼도 풀리지 않는다.
+- 같은 실패는 같은 항목의 실패다. 다른 항목이 실패하면 다시 멈춘다. 이미 `regression`으로 멈춰 있으면 그 항목의 INBOX 1건만 더한다.
+- 앞 병합을 감시하는 동안 뒤 병합도 실패하면 앞은 `later_merge`다. 뒤의 직전 커밋이 앞 병합이면 뒤는 `previous_not_green`이다. 둘 다 PR을 만들지 않는다.
+- PR을 만들기 전에 사람이 재개하면 PR을 만들지 않고 닫는다. 생성을 이미 호출했으면 먼저 §52.4의 1로 찾고, 없을 때만 닫는다.
+- `watching`은 지금처럼 동시 작업 수와 열린 PR 수에 세지 않는다. 감시 중에 원래 이슈가 닫혀도 항목은 바뀌지 않는다.
 - 되돌리기 PR이 열려 있으면 재개한 뒤에도 병합이나 닫힘을 계속 관측한다.
-- 감시 중에 원래 이슈가 닫혀도 항목은 바뀌지 않는다. 병합이 이슈를 닫는 것은 정상이다.
-- `boot-hold`, `estop`, `!enabled`, `kill switch`, `!autonomous_mode`는 §7.7의 문지기 순서대로 먼저 적용된다. 그동안 조회와 쓰기는 0건이다. `until`은 늘어나지 않으며, 풀린 뒤 첫 pass에서 마지막 읽기를 한다.
+- `boot-hold`, `estop`, `!enabled`, `kill switch`, `!autonomous_mode`는 §7.7의 문지기 순서대로 먼저 적용된다. 그동안 조회와 쓰기는 0건이다. 기한이 그사이 지났으면 풀린 뒤 첫 pass에서 마지막으로 읽는다.
 
 ### 52.4 되돌리기 PR
 
-공장 루프에 GitHub 쓰기 하나를 더한다. `gh pr revert <PR 번호> --repo <owner/repo> --draft --title <글> --body <글>`이다. 다른 `gh` 쓰기와 `af merge`는 계속 금지한다. 승인되면 §7.7의 GitHub 접근 문장에 이 예외를 함께 적는다.
+공장 루프에 GitHub 쓰기 하나를 더한다. `gh pr revert <PR 번호> --repo <owner/repo> --draft --title <글> --body <글>`이다. 다른 `gh` 쓰기와 `af merge`는 계속 금지한다.
 
-아래가 모두 참일 때만 만든다. 만들기 직전에 다시 확인한다. 확인하지 못한 조건은 거짓으로 본다. 여러 개가 거짓이면 표에서 먼저 나온 이유를 쓴다.
+아래가 모두 참일 때만 만든다. 만들기 직전에 다시 확인한다. 확인하지 못한 조건은 참이 아니다. 여러 개가 거짓이면 표에서 먼저 나온 이유를 쓴다. 정지 장치도 만들기 직전에 다시 확인한다. 켜져 있으면 만들지 않고, 풀린 뒤 1부터 다시 한다.
 
 | 조건 | 거짓일 때 `humanReason` |
 |---|---|
@@ -3796,26 +3791,12 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | 이 병합이 되돌리기 PR이 아니다 | `is_revert` |
 | 여러 커밋을 옮긴 rebase 병합이 아니다 | `multi_commit_rebase` |
 
-- 병합 직전 커밋은 병합 커밋의 첫 부모다. `ci`와 `deployment`는 §52.2의 표로 읽는다. `health`는 감시를 시작한 뒤 실패하기 전에 성공이 1회 이상 있어야 참이다.
-- 기본 브랜치의 끝이 이 병합 커밋이어야 "다른 병합이 없다"가 참이다. 직접 push도 거짓으로 만든다.
-- 바꾼 파일 중 경로 조각이 `migrations`, `migration`, `migrate`(대소문자 무시)이거나 확장자가 `.sql`이면 DB 마이그레이션이다. 보호 경로는 §7.7의 기존 판정을 쓴다.
-- 본문에 아래 표식이 있거나 병합 커밋 메시지에 `This reverts commit`이 있으면 되돌리기 PR이다.
-
-1. 조건이 참이면 의도를 저장한다. 정지 장치, 저장소, 조건을 다시 확인하고 한 번 호출한다. 그 PR 번호의 `mergeCommit`이 저장한 병합 커밋과 다르면 호출하지 않고 `repo_changed`로 남긴다.
-2. 의도를 저장한 뒤 정지 장치가 켜졌으면 호출하지 않고 의도를 지운다. 풀린 뒤 조건부터 다시 확인한다.
-3. **호출은 항목마다 한 번이다.** 결과를 모르면(시간 초과, 연결 끊김, `5xx`, 호출 전후의 서버 종료) 다시 만들지 않고 찾기만 한다. 늦게 도착한 첫 요청과 겹쳐 PR이 둘 생길 수 있기 때문이다.
-4. 찾을 때는 본문 표식 `<!-- afdesk-revert:<항목 id> -->`을 쓴다. 검색 색인이 아니라 PR 목록에서 원래 PR의 `mergedAt` 뒤에 만든 열린 PR과 닫힌 PR을 모두 읽는다. 기본 브랜치가 같고 작성자가 로그인된 `gh` 계정인 PR만 연결한다. 여럿이면 번호가 가장 작은 것이다. pass마다 한 번 찾고, 목록을 끝까지 읽은 횟수가 3번이 돼도 없으면 `create_failed`다. 목록을 못 읽은 pass는 세지 않는다.
-5. `gh`가 없거나 명령을 지원하지 않으면 `gh_unavailable`, 쓰기 권한이 없으면 `gh_permission`, 충돌이면 `conflict`, 그 밖에 만들지 못한 것이 확실하면 `create_failed`다. 다른 방법이나 다른 모델로 대신하지 않는다.
-6. PR이 정확한 역인지 비교한다. 아래 두 트리가 같아야 `exact`다. PR head의 트리만 비교하지 않는다. 기본 브랜치에 관계없는 커밋이 더해지면 정확한 역도 다르게 보이기 때문이다.
-
-   ```sh
-   git merge-tree --write-tree --merge-base=<병합 커밋> <기본 브랜치 끝> <병합 커밋의 첫 부모>
-   git merge-tree --write-tree <기본 브랜치 끝> <PR head>
-   ```
-
-   다르면 `different`, 어느 한쪽이라도 충돌하면 `conflict`, 필요한 커밋을 가져오지 못하면 `pending`이다. PR head나 기본 브랜치가 바뀌면 다시 비교한다. 커밋은 `git fetch --no-write-fetch-head`로 임시 객체 폴더에 가져온다. 프로젝트의 작업 폴더, 색인, 참조, 객체는 바꾸지 않는다.
-7. INBOX는 항목마다 한 줄이다. 실패를 확정하면 `message`로 만든다. `exact`이면 "되돌리기 준비됨"(`pr_review`)으로 바꾼다. `different`나 `conflict`면 `message`로 사람 확인을 알린다. 재개하면 `message`를 닫고, 항목이 끝나면 어느 쪽이든 닫는다.
-8. 병합과 초안 해제는 사람이 한다. 사람이 PR을 닫으면 `revert_closed`다. 항목이 끝나기 전에 PR을 다시 열면 같은 PR을 6부터 이어 본다. 끝난 뒤에는 보지 않는다. 닫힌 PR 대신 새 PR을 만들지 않는다.
+1. 의도를 먼저 저장한다. 그다음 본문 표식 `<!-- afdesk-revert:<항목 id> -->`으로 열린 PR과 닫힌 PR을 찾는다. 있으면 연결하고 새로 만들지 않는다. 검색 색인이 아니라 PR 목록을 읽는다.
+2. 없으면 한 번 만든다. 결과를 모르는 오류(시간 초과, 연결 끊김)는 다음 pass에서 1을 다시 한다. 3번 지나도 모르면 `create_failed`다. 호출하기 직전에 호출했다고 기록한다. 이 기록이 있으면 재시작한 뒤에도 찾기만 하고 다시 만들지 않는다. 늦게 끝난 첫 요청과 겹치면 PR이 둘이 되기 때문이다.
+3. `gh`가 없거나 명령을 지원하지 않으면 `gh_unavailable`, 쓰기 권한이 없으면 `gh_permission`, 충돌이면 `conflict`, 그 밖에 만들지 못한 것이 확실하면 `create_failed`다. 다른 방법이나 다른 모델로 대신하지 않는다.
+4. PR이 정확한 역인지 비교한다. 기본 브랜치 끝에 병합의 역을 적용한 트리와 PR head의 트리가 같아야 `exact`다. PR head나 기본 브랜치가 바뀌면 다시 비교한다. 비교에 필요한 내용을 읽지 못하면 `pending`이다. PR을 만든 뒤 기본 브랜치에 커밋이 더해지면 관계없는 변경이어도 `different`가 된다.
+5. `exact`일 때만 INBOX에 "되돌리기 준비됨"(`pr_review`)을 올린다. `different`나 `conflict`면 사람 확인으로 알린다. INBOX는 지금처럼 항목마다 한 줄이고, 비교 결과가 바뀌면 그 줄을 바꾼다. 항목이 끝나면 닫는다.
+6. 병합과 초안 해제는 사람이 한다. 사람이 PR을 닫으면 `revert_closed`다. 항목이 끝나기 전에 다시 열면 같은 PR을 이어 본다. 닫힌 PR 대신 새 PR을 만들지 않는다.
 
 모델 비용이 0이므로 일일 예산은 이 PR을 막지 않는다. 병합 하나에 PR은 하나다.
 
@@ -3829,15 +3810,15 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   "source": "ci | deployment | health | null",
   "since": "<RFC3339>",
   "until": "<RFC3339>",
-  "humanReason": "<아래 이유 | null>",
+  "humanReason": "<§52.4의 이유 | null>",
   "revert": { "number": 12, "url": "<PR 주소>", "check": "pending | exact | different | conflict" }
 }
 ```
 
-- `source`는 실패한 신호다. 실패가 아니면 `null`이다. 여러 신호가 함께 실패하면 표의 순서에서 먼저 나온 것이다. `revert`는 연결한 PR이 없으면 `null`이다.
-- `humanReason`은 다음으로 닫는다: §52.4 표의 6개, `repo_changed`, `watch_disabled`, `gh_unavailable`, `gh_permission`, `conflict`, `create_failed`, `revert_closed`. 되돌리기 PR이 열려 있으면 `null`이고 비교 결과는 `revert.check`로 본다. 감시를 껐거나 저장소가 달라지면 PR이 열려 있어도 `watch_disabled`, `repo_changed`를 쓴다.
-- **설정.** 프로젝트 `limits`에 `postMergeWatch: {"enabled": false, "environments": [], "healthUrl": null}`을 더한다. 기존 `limits` 저장 경로와 소유자 권한을 쓴다. `postMergeWatch` 안의 모르는 필드와 잘못된 값은 `400 invalid_request`로 거절하고 저장하지 않는다.
-- **표지.** `factory.regression_watch`를 등록한다. 기본은 `disabled`다. 표지가 꺼져 있으면 `enabled: true` 저장을 §28의 `503 capability_unavailable`로 거절하고 화면에서 숨긴다. 서버(`#2568`–`#2570`)와 화면(`#2571`, `#2572`), 모바일 확인(`#2573`)이 끝난 뒤 연다.
+- `source`는 실패한 신호다. 여러 신호가 함께 실패하면 §52.2 표에서 먼저 나온 것이다. `revert`는 연결한 PR이 없으면 `null`이다.
+- `humanReason`은 §52.4 표의 6개와 `gh_unavailable`, `gh_permission`, `conflict`, `create_failed`, `revert_closed`다. 열린 되돌리기 PR의 비교 결과는 `revert.check`로 본다.
+- **설정.** 프로젝트 `limits`에 `postMergeWatch: {"enabled": false, "environments": [], "healthUrl": null}`을 더한다. 기존 `limits` 저장 경로와 소유자 권한을 쓴다. 모르는 필드는 `400 invalid_request`로 거절한다.
+- **표지.** `factory.regression_watch`를 등록한다. 기본은 `disabled`다. 표지가 꺼져 있으면 `enabled: true`를 저장할 수 없고(§28 `503 capability_unavailable`) 화면에서 숨긴다. 서버(`#2568`–`#2570`)와 화면(`#2571`, `#2572`), 모바일 확인(`#2573`)이 끝난 뒤 연다.
 - **알림.** 정지 알림은 기존 `message`, 준비된 PR은 기존 `pr_review` 종류다. 제목은 내부 이름이 아니라 한글 문구다.
 
 ### 52.6 화면
@@ -3851,18 +3832,18 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 52.7 부류, 끄기, 모델 밖
 
 - 상태 전이, 되돌리기 조건, 비교, PR 1개 보장은 Class A다. 신호를 읽는 폴링은 Class B다. 코어가 배포 결과 사건을 직접 주면 폴링을 지운다.
-- 끄는 방법은 `AFDESK_B_OFF=1`, 표지 끄기, 프로젝트 설정 끄기다. 셋의 결과는 같다. 새 감시, `gh` 조회, PR 생성은 0건이다. 감시 중인 항목은 `unknown`으로 닫는다. 이미 실패한 항목은 `watch_disabled`로 남기고 정지는 그대로 둔다. 사람이 재개하면 닫는다. 이미 만든 PR은 건드리지 않는다. 항목이 끝나기 전에 다시 켜면 그 PR을 이어 본다.
-- 모델은 `design/model/src/bin/post_merge_watch_model.rs`다. 301,536상태, 1,921,820전이에서 반례 0, 순환 0, 도달 20/20, 변이 30/30이다. 표 §52.3의 모든 행과 위 거절을 도달 조건이나 변이로 확인한다.
-- 모델은 GitHub 응답 해석, 6개 조건 각각의 계산, 트리 비교의 바이트 계산, 연속 3회 계산, IP 검사, SQLite 트랜잭션을 다루지 않는다. `#2567`–`#2570`의 시험이 맡는다.
-- `[미확인]` `gh pr revert`가 충돌과 rebase 병합에서 내는 결과, 이름이 바뀐 저장소에서 `gh`가 내는 결과. `#2569`가 시험용 저장소에서 먼저 확인한다.
+- `AFDESK_B_OFF=1`이거나 표지가 꺼지면 새 감시와 PR 생성은 0건이다. 감시 중인 항목은 `unknown`으로 닫는다. 이미 실패한 항목과 정지는 그대로 두고 사람이 재개한다. 이미 만든 되돌리기 PR은 계속 관측한다.
+- 모델은 `design/model/src/bin/post_merge_watch_model.rs`다. 277,152상태, 1,827,428전이에서 반례 0, 순환 0, 도달 22/22, 변이 31/31이다.
+- 모델은 GitHub 응답 해석, 조건 6개 각각의 계산, 트리 비교의 바이트 계산, 연속 3회 계산, IP 검사, SQLite 트랜잭션을 다루지 않는다. `#2567`–`#2570`의 시험이 맡는다.
+- `[미확인]` `gh pr revert`가 충돌과 rebase 병합에서 내는 결과. `#2569`가 시험용 저장소에서 먼저 확인한다.
 
 ---
 
 ## 변경 기록
 
-### 2026-12-22 · #2566 배포 뒤 문제 감지와 되돌리기 계약 초안
+### 2026-12-22 · #2566 배포 뒤 문제 감지와 되돌리기 계약
 
-`§52`를 초안으로 추가했다. 공장 루프가 병합 뒤 신호를 보고, 실패하면 멈추고, 모델 없이 `gh pr revert`로 되돌리기 PR 초안을 만든다. Claude, Codex, agy, 앞으로 추가되는 프로바이더에서 같게 동작하도록 판정 입력에서 프로바이더를 뺐다. §7.7의 닫힌 `af` 동사 집합은 바꾸지 않았다. 모델은 `post_merge_watch_model`(301,536상태, 1,921,820전이, 반례 0, 변이 30/30)이다. 소유자 승인 전에는 구현하지 않는다.
+`§52`를 추가했다. 공장 루프가 병합 뒤 신호를 보고, 실패하면 멈추고, 모델 없이 `gh pr revert`로 되돌리기 PR 초안을 만든다. Claude, Codex, agy, 앞으로 추가되는 프로바이더에서 같게 동작하도록 판정 입력에서 프로바이더를 뺐다. §7.7의 닫힌 `af` 동사 집합은 바꾸지 않았고, GitHub 접근 문장에 새 쓰기 예외 하나를 적었다. 소유자가 2026-12-22에 커밋 `27a4fde10`의 §52와 `gh pr revert --draft` 쓰기를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 그 뒤에는 뜻이 같은 보충만 더했다. 권한, 자동 동작, 사람이 결정하는 범위를 바꾸려면 다시 승인을 받는다. 모델은 `post_merge_watch_model`(277,152상태, 1,827,428전이에서 반례 0, 순환 0, 도달 22/22, 변이 31/31)이다.
 
 ### 2026-12-22 · #2525 고객 프로젝트 완료 검사 계약 확정 (`ADR-0038`)
 
