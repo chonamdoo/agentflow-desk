@@ -1362,7 +1362,7 @@ gates:
 - **root는 DB와 `af`를 직접 열지 않는다.** `af status`, 백업(`VACUUM INTO`), 구조 지문, `host restore`는 `afdesk` 사용자로 실행한다. `HOME=/home/afdesk`, `XDG_RUNTIME_DIR=/run/user/<uid>`를 넘기고 DB 위치는 `/home/afdesk/.agentflow-desk`로 고정한다. root로 실행하면 `af`가 다른 원장(`/root/.local/state/agent-flow`)을 읽어 run을 0건으로 보고, root가 만든 DB·`-wal`·`-shm`을 서버가 열지 못한다.
 - 배포는 systemd 시스템 유닛으로 돈다. SSH가 끊겨도 계속된다. 그 프로세스가 비정상으로 끝나면 유닛이 `deploy-recover`를 부른다.
 - 부팅 가드와 `adopt-commit`은 **모드에 `boot-hold` 쓰기 → `deploy-recover` → `start-ok` 쓰기** 순서로 부른다(지금 두 쓰기는 `deploy/vm/afdesk-hostctl:276`과 `:393`에서 붙어 있다). 순서가 바뀌면 복구하지 않은 판이 뜬다. 부팅 가드 때는 `start-ok`도 user systemd도 없으므로 서버가 없다. 그래서 `MainPID`를 묻지 않고, 고른 판은 `start-ok` 뒤에 systemd가 띄운다.
-- 배포, 복귀, 복구, `resume`, `provision.sh`는 같은 `flock` 하나를 잡는다. 못 잡으면 `deploy_in_progress`로 거절한다. `resume`이 복원 중간에 끼어들면 복원한 DB가 사람 확인 없이 `normal`로 열린다.
+- 배포, 복귀, 복구, `resume`, `provision.sh`는 같은 `flock` 하나를 잡는다. 못 잡으면 `deploy_in_progress`로 거절한다. `resume`은 기록의 `phase`가 `settled`나 `halted`가 아닐 때도 `deploy_in_progress`로 거절한다. `hostctl`이 죽으면 잠금은 풀리지만 배포는 끝나지 않았기 때문이다. 기록 파일이 없으면 배포한 적이 없는 것이므로 `resume`과 복구는 지금처럼 동작한다.
 - 종료 코드: `0` 요청한 판을 골랐다(`deploy`의 확정, 사람이 부른 `rollback`의 성공), `1` 거절 또는 취소, `2` 사용법 오류, `3` 새 판이 실패해 자동 복귀, `4` 멈춤.
 - GCP VM에서 root로 들어가는 길은 `cloud-host.sh up`이 설치하는 동안만 여는 IAP 방화벽 규칙뿐이다(`deploy/vm/gcp/cloud-host.sh:36`). `#2576`은 이 규칙을 열고 닫으며 `deploy`를 부르는 하위 명령을 `cloud-host.sh`에 더한다.
 
@@ -1384,16 +1384,17 @@ gates:
 - 끝난 배포의 `result`는 `confirmed`(새 판을 골랐다), `rolled_back`(돌아갈 판을 골랐다), `cancelled`(고른 판을 바꾸지 않았다) 중 하나다. `rolled_back`은 `kind`가 `deploy`면 자동 복귀, 아니면 사람이 되돌린 것이다. `halted`는 `result`가 `null`이고 `reason`이 있다.
 - **취소**는 링크를 바꾸지 않고 시작 전 상태로 돌아가는 것이다. `settled`에서 시작했으면 `server-hold`를 지우고 고른 판을 띄운 뒤 §23.1.5의 확정 조건으로 확인한다. 확인하지 못하면 `verified: false`로 끝낸다. 멈춤에서 시작했으면 **다시 멈춤이다.**
 - `server-hold`를 지워도 systemd는 멈춘 유닛을 스스로 띄우지 않는다. `hostctl`이 `reset-failed` 뒤에 `start`를 부른다. `reset-failed`가 없으면 새 판이 짧은 시간에 여러 번 죽었을 때 systemd가 돌아갈 판의 시작도 거절할 수 있다.
-- 재부팅 뒤 모드는 `boot-hold`이고 `/readyz`는 `503`이다. 그래서 확정하지 않는다. 돌아갈 판을 고르고 `rolled_back`, `verified: false`로 끝낸다.
-- 기록을 읽을 수 없으면 `halted`(`record_unreadable`)다. 돌아갈 판을 모르므로 `rollback`은 거절하고 `deploy`만 받는다. 끝나지 않은 기록의 `dataVolumeSerial`이 지금 볼륨과 다르면 `halted`(`data_volume_changed`)다.
+- **멈춤에서 시작한 `returning`은 `server-hold`를 지우기 전에 모드를 `boot-hold`로 바꾼다.** 실패한 판이 이미 밖으로 메시지를 보냈거나 DB를 복원했을 수 있으므로 사람이 확인하고 `resume`한다.
+- `boot-hold`에서는 `/readyz`가 `503`이라 확정하지 않는다. 재부팅 뒤에도 모드는 `boot-hold`다. 돌아갈 판을 고르고 `rolled_back`, `verified: false`로 끝낸다.
+- 기록을 읽을 수 없으면 `halted`(`record_unreadable`)다. `settled`가 아닌 기록의 `dataVolumeSerial`이 지금 볼륨과 다르면 `halted`(`data_volume_changed`)다. 두 경우 모두 기록의 `fallback`이 지금 DB의 것이 아닐 수 있으므로 비운다. 그래서 `rollback`은 거절하고 `deploy`만 받는다.
 - `quarantine`과 `adopting`에서는 복구하지 않고 기록과 `server-hold`를 그대로 둔다.
 
 기록 필드: `schema`(1), `deployId`, `kind`(`deploy` \| `rollback` \| `restore_db`), `startedFrom`(`settled` \| `halted`), `phase`, `result`, `reason`, `verified`, `target`, `fallback`, `dataVolumeSerial`, `startedAt`, `updatedAt`. 고른 판은 링크가 말하므로 기록에 따로 두지 않는다.
 
-**`fallback`은 `{release, fingerprint, backup}` 한 묶음이다.** 같은 순간에 재고 함께 바꾼다. 복귀, `rollback`, 복원은 모두 이 묶음만 읽는다. 바뀌는 때는 둘뿐이다.
+**`fallback`은 `{release, fingerprint, backup}` 한 묶음이다.** 같은 순간에 잰다. 복귀, `rollback`, 복원은 모두 이 묶음만 읽는다. **`backup`이 있으면 앞 배포가 아직 끝나지 않은 것이다.** 위의 두 `halted`를 빼면 바뀌는 때는 둘뿐이다.
 
-1. **`starting`을 기록할 때.** 고른 판, 멈춘 뒤 잰 지문, 방금 만든 백업으로 새로 쓴다. 단, 멈춤에서 시작했고 `backup`이 남아 있으면 그대로 둔다. 앞 배포가 아직 끝나지 않았다는 뜻이고, 지금 DB는 실패한 판이 바꾼 것일 수 있다.
-2. **`returning`을 기록할 때.** `backup`을 비운다. 돌아갈 판이 다시 쓰기 시작하면 그 백업은 낡는다.
+1. **`starting`을 기록할 때.** `backup`이 비어 있으면 고른 판, 멈춘 뒤 잰 지문, 방금 만든 백업으로 새로 쓴다. 남아 있으면 그대로 둔다. 지금 DB는 실패한 판이 바꾼 것일 수 있다.
+2. **확정이나 `returning`을 기록할 때.** `backup`을 비운다. 고른 판이 그 뒤에 쓴 데이터를 옛 백업으로 덮지 않는다.
 
 예: v1에서 v2를 확정하고 v3이 실패하면 `fallback.release`는 v2다. v2로 복귀한 뒤에는 고른 판과 같아서 v1로 `rollback`할 수 없다(`no_previous_release`). 더 옛 문제는 고친 판을 올려 푼다.
 
@@ -1405,10 +1406,10 @@ gates:
 |---|---|
 | `current`와 첫 판이 있다 | `layout_not_initialized` |
 | 묶음의 SHA-256, 파일별 SHA-256, CPU 종류가 맞다. 묶음 안에 링크와 `..` 경로가 없다. 같은 묶음이 이미 있으면 그대로 쓴다 | `release_invalid` |
-| 호스트 모드가 `normal`이다(멈춤에서 부른 `rollback`은 `boot-hold`도 된다. 이때는 `verified: false`로 끝난다) | `host_mode_not_normal` |
+| 호스트 모드가 `normal`이다. 멈춤에서 부른 `rollback`은 `boot-hold`도 된다 | `host_mode_not_normal` |
 | `deploy`: 새 판의 `buildNumber`가 고른 판보다 크다. 멈춤에서는 같은 판도 된다. 옛 판으로 가는 길은 지문을 비교하는 `rollback`뿐이다 | `release_not_newer` |
 | `rollback`: `fallback`이 있고 고른 판과 다르다. 멈춤에서는 같아도 된다 | `no_previous_release` |
-| `rollback --restore-db`: 멈춤이고 `fallback.backup`이 있다 | `restore_not_allowed` |
+| `rollback --restore-db`: `fallback.backup`이 있다. 확정했거나 복귀한 뒤에는 비어 있다 | `restore_not_allowed` |
 | 끝나지 않은 배포가 없다 | `deploy_in_progress` |
 | `af status --all --board`에서 진행 중인 run이 0건이다. 읽지 못하면 0건으로 보지 않는다 | `active_runs` |
 | `deploy`: DB에 적용된 마이그레이션을 새 판이 모두 안다. `#2574`와 같이 이름이나 해시 하나가 맞으면 아는 것이다(`server-rs/crates/af-desk-db/src/migrate.rs:474`). 서버를 멈추기 전에 먼저 거르는 확인이다 | `unknown_migration` |
@@ -1449,8 +1450,8 @@ gates:
 | 선택 | 조건 | 결과 |
 |---|---|---|
 | `deploy`로 고친 판을 올린다 | §23.1.5 | 성공하면 확정. 실패하면 위의 표를 다시 따른다 |
-| `rollback` | 지문이 `fallback.fingerprint`와 같다. 다르면 다시 멈춤이다 | 돌아갈 판 |
-| `rollback --restore-db` | `fallback.backup`이 있다 | 돌아갈 판. 백업 뒤에 쓴 데이터는 사라진다 |
+| `rollback` | 지문이 `fallback.fingerprint`와 같다. 다르면 다시 멈춤이다 | 돌아갈 판. `boot-hold`로 뜬다 |
+| `rollback --restore-db` | `fallback.backup`이 있다 | 돌아갈 판. `boot-hold`로 뜬다. 백업 뒤에 쓴 데이터는 사라진다 |
 
 **복원 순서.** `server-hold`는 처음부터 끝까지 둔다.
 
@@ -1460,9 +1461,9 @@ gates:
 4. 지문을 `fallback.fingerprint`와 다시 비교한다. 다르면 다시 멈춤(`restore_mismatch`)이다.
 5. `returning`을 기록하고 돌아갈 판을 고른다. 그 뒤는 `rollback`과 같다.
 
-- 5번 전에 끊기면 멈춤으로 돌아가고 `backup`이 남아 있다. 같은 명령을 다시 부르면 된다. DB만 바뀐 채 끊겨도 모드는 이미 `boot-hold`다.
+- 5번 전에 끊기면 멈춤으로 돌아가고 `backup`이 남아 있다. 같은 명령을 다시 부르면 된다.
+- DB만 바뀐 채 끊긴 뒤 사람이 `resume`해도, 돌아갈 판은 다시 `boot-hold`로 뜬다. 고친 판의 `deploy`는 `normal`이 필요하므로 사람이 `resume`한 뒤에만 복원한 DB를 연다. 이 `deploy`는 막지 않는다. 막으면 `restore_mismatch`에서 나갈 길이 없다.
 - 복원은 §26.4의 정화를 그대로 적용한다: `estop` 유지, `estop_epoch` 상향, 미결 승인 무효, 루틴 일시정지, 잊은 기억의 철회 유지.
-- 새 판이 떠 있던 동안 밖으로 보낸 메시지는 되돌릴 수 없다. 그래서 `boot-hold`로 띄우고 사람이 확인한 뒤 `resume`한다.
 - `[미확인]` 돌아갈 판의 `host restore`가 새 구조의 DB에서 철회 기억을 읽는지, 복원한 DB의 지문이 백업 때와 같은지는 `#2576`이 시험한다. 실패하면 멈춤을 유지한다.
 
 **개발 규칙.** 앞 판이 읽지 못하는 데이터를 쓰는 변경은 구조가 그대로여도 마이그레이션을 하나 넣는다. 지문은 값의 형식이 바뀐 것을 알 수 없다.
@@ -1482,7 +1483,7 @@ gates:
 
 #### 23.1.9 모델과 부류
 
-모델은 `design/model/src/bin/server_release_model.rs`다. 판 네 개로 사람의 조작 3번까지(3,101,059상태, 7,956,204전이)와 재부팅 2번까지(648,595상태, 1,662,477전이)를 따로 탐색한다. 둘 다 반례 0, 순환 0이다. 도달 가능성 22/22, 변이 34/34다. 변이와 성질의 전체 표는 `design/model/README.md`에 있다.
+모델은 `design/model/src/bin/server_release_model.rs`다. 판 네 개로 사람의 조작 3번까지(3,577,970상태, 9,104,080전이)와 재부팅 2번까지(803,569상태, 2,050,206전이)를 따로 탐색한다. 둘 다 반례 0, 순환 0이다. 도달 가능성 23/23, 변이 36/36이다. 변이와 성질의 전체 표는 `design/model/README.md`에 있다.
 
 | `#2575`의 반례 | 성질 | 끄면 반례가 나오는 장치 |
 |---|---|---|
@@ -2786,7 +2787,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
    - `currentRelease`는 실행 중인 파일의 경로가 `/opt/afdesk/releases/<판>/af-desk-server`일 때만 `<판>`이고, 아니면 `null`이다. 다른 폴더 이름을 내보내지 않는다.
    - `phase`가 `settled`인데 `currentRelease`가 `/opt/afdesk/current`가 가리키는 판과 다르면 `unknown`이다. 진행 중에는 두 값이 잠시 다를 수 있으므로 비교하지 않는다.
-   - `previousRelease`는 `fallback.release`다. `currentRelease`와 같으면 `null`이다. `finishedAt`은 `settled`와 `halted`에서 기록의 `updatedAt`이고, 그 밖에는 `null`이다.
+   - `previousRelease`는 `fallback.release`다. 비어 있거나 `currentRelease`와 같으면 `null`이다. `finishedAt`은 `settled`와 `halted`에서 기록의 `updatedAt`이고, 그 밖에는 `null`이다.
 
 ---
 
@@ -3938,7 +3939,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2026-12-22 · #2575 (#2564) Desk 서버의 판 배치와 자동 복귀 계약 초안
 
-§23.1을 새로 쓰고 §38에 5번을 더했다. **소유자 승인 전 초안이고 제품 코드는 0줄이다.** 판 디렉터리와 `current` 링크, `server-hold`, 배포 기록의 전이, 확정 조건(120초 안에 같은 프로세스가 연속 3회), DB 구조가 같을 때만 하는 한 번의 자동 복귀, 멈춤에서 사람이 고를 수 있는 것, 배포 결과의 읽기 전용 응답(표지 `updates.server_deployment`, 기본 `disabled`)을 정했다. `app.self_update`는 `disabled`를 유지한다. 1라운드 리뷰(`#2599`)를 반영해 돌아갈 판·구조 지문·백업을 `fallback` 한 묶음으로 합치고 `rollback`의 경로를 하나로 줄였다. 더 옛 판의 `deploy` 거절, 멈춤을 증명하지 못했을 때의 처리, 복원 순서(`boot-hold` 먼저), 부팅 때의 복구 순서, `afdesk` 사용자로 실행할 명령을 정했다. 형식 모델 `design/model/src/bin/server_release_model.rs`(`design/model/server_release_output.txt`): 3,101,059상태·7,956,204전이와 648,595상태·1,662,477전이·반례 0·순환 0·도달 가능성 22/22·변이 34/34. 영향 이슈는 `#2574`, `#2576`, `#2577`, `#2578`이다.
+§23.1을 새로 쓰고 §38에 5번을 더했다. **소유자 승인 전 초안이고 제품 코드는 0줄이다.** 판 디렉터리와 `current` 링크, `server-hold`, 배포 기록의 전이, 확정 조건(120초 안에 같은 프로세스가 연속 3회), DB 구조가 같을 때만 하는 한 번의 자동 복귀, 멈춤에서 사람이 고를 수 있는 것, 배포 결과의 읽기 전용 응답(표지 `updates.server_deployment`, 기본 `disabled`)을 정했다. `app.self_update`는 `disabled`를 유지한다. 1라운드 리뷰(`#2599`)를 반영해 돌아갈 판·구조 지문·백업을 `fallback` 한 묶음으로 합치고 `rollback`의 경로를 하나로 줄였다. 더 옛 판의 `deploy` 거절, 멈춤을 증명하지 못했을 때의 처리, 복원 순서(`boot-hold` 먼저), 부팅 때의 복구 순서, `afdesk` 사용자로 실행할 명령을 정했다. 2라운드 리뷰를 반영해 확정할 때도 백업을 비우고, 멈춤에서 시작한 복귀는 항상 `boot-hold`로 띄우고, 끝나지 않은 배포 중의 `resume`을 거절했다. 형식 모델 `design/model/src/bin/server_release_model.rs`(`design/model/server_release_output.txt`): 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. 영향 이슈는 `#2574`, `#2576`, `#2577`, `#2578`이다.
 
 ### 2026-12-22 · #2421 (#2358) 직접 API 바인딩 저장의 키·단가 검사와 정책 조회의 단가 부재 응답
 

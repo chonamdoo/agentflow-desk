@@ -69,6 +69,14 @@ enum Backup {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Review {
+    None,
+    Pending,
+    Accepted,
+    Opened,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     Deploy,
     Rollback,
@@ -101,6 +109,12 @@ struct Fallback {
     backup: Backup,
 }
 
+const NO_FALLBACK: Fallback = Fallback {
+    release: 0,
+    db: 0,
+    backup: Backup::None,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct State {
     phase: Phase,
@@ -121,7 +135,7 @@ struct State {
     tainted: bool,
     db: u8,
     boot_hold: bool,
-    needs_review: bool,
+    review: Review,
     booting: bool,
     hostctl: bool,
     cancelling: bool,
@@ -174,8 +188,10 @@ enum Mutation {
     MutDeployOlderRelease,
     MutReturningBeforeRestore,
     MutBootHoldAfterRestore,
-    MutResumeIgnoresLock,
-    MutRestoreAfterConfirm,
+    MutHaltedReturnKeepsMode,
+    MutResumeDuringDeploy,
+    MutConfirmKeepsBackup,
+    MutUnusableRecordKeepsFallback,
     MutAutoRestoreDb,
     MutSkipStopWait,
     MutTrustUnprovedStop,
@@ -208,11 +224,7 @@ fn init_state() -> State {
         changes: [Change::Unset; NEWEST as usize + 1],
         origin: 1,
         target: 1,
-        fallback: Fallback {
-            release: 0,
-            db: 0,
-            backup: Backup::None,
-        },
+        fallback: NO_FALLBACK,
         pending: Backup::None,
         link: 1,
         hold: false,
@@ -224,7 +236,7 @@ fn init_state() -> State {
         tainted: false,
         db: 0,
         boot_hold: false,
-        needs_review: false,
+        review: Review::None,
         booting: false,
         hostctl: true,
         cancelling: false,
@@ -300,8 +312,12 @@ fn start_server(n: &mut State) {
     if n.phase == Phase::Starting && n.fallback.backup == Backup::None {
         n.viol |= V_B1;
     }
-    if n.needs_review && !n.boot_hold {
+    let fallback_opens = n.phase == Phase::Returning && n.review == Review::Accepted;
+    if (n.review == Review::Pending || fallback_opens) && !n.boot_hold {
         n.viol |= V_H2;
+    }
+    if n.review != Review::None {
+        n.review = Review::Opened;
     }
     n.procs |= bit(n.link);
     n.ready = false;
@@ -378,7 +394,7 @@ fn replace_db(n: &mut State) {
         n.viol |= V_B2;
     }
     n.db = n.fallback.db;
-    n.needs_review = true;
+    n.review = Review::Pending;
 }
 
 fn failed_after_stop(n: &mut State, m: Mutation) {
@@ -426,7 +442,28 @@ fn attempt_failed(s: &State, label: &str, m: Mutation, out: &mut Vec<Step<State>
     }
 }
 
+fn recover_unusable_record(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
+    if !s.booting || s.phase == Phase::Settled {
+        return;
+    }
+    let mut n = s.clone();
+    n.hostctl = true;
+    n.booting = false;
+    halt(&mut n, m);
+    if m != Mutation::MutUnusableRecordKeepsFallback {
+        n.fallback = NO_FALLBACK;
+    } else if n.fallback.backup != Backup::None {
+        n.fallback.backup = Backup::Stale;
+    }
+    push(out, "recover:record_unreadable", StepKind::Prog, n.clone());
+    n.review = Review::None;
+    n.db = 0;
+    n.db = unapplied(&n, n.link, false);
+    push(out, "recover:data_volume_changed", StepKind::Prog, n);
+}
+
 fn recover(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
+    recover_unusable_record(s, m, out);
     let mut n = s.clone();
     n.hostctl = true;
     n.booting = false;
@@ -513,8 +550,7 @@ fn human_steps(s: &State, m: Mutation, b: Bounds, out: &mut Vec<Step<State>>) {
         n.hold = true;
         push(out, "rollback", StepKind::Env, n);
     }
-    let restore_allowed = halted || m == Mutation::MutRestoreAfterConfirm;
-    if restore_allowed && s.fallback.backup != Backup::None {
+    if s.fallback.backup != Backup::None {
         let mut n = begin(s, Kind::RestoreDb, Phase::Stopping);
         n.hold = true;
         push(out, "rollback(--restore-db)", StepKind::Env, n);
@@ -543,11 +579,16 @@ fn environment_steps(s: &State, m: Mutation, b: Bounds, out: &mut Vec<Step<State
         n.run_active = false;
         push(out, "host_reboots", StepKind::Env, n);
     }
-    let lock_free = !active || m == Mutation::MutResumeIgnoresLock;
-    if s.boot_hold && !s.booting && s.hostctl && lock_free {
+    let deploy_ended = s.hostctl && !active;
+    let may_resume = deploy_ended || m == Mutation::MutResumeDuringDeploy;
+    if s.boot_hold && !s.booting && may_resume {
         let mut n = s.clone();
         n.boot_hold = false;
-        n.needs_review = s.needs_review && active;
+        n.review = match s.review {
+            _ if s.phase == Phase::Settled => Review::None,
+            Review::Pending => Review::Accepted,
+            other => other,
+        };
         push(out, "human_resumes_host", StepKind::Env, n);
     }
     if !s.run_active && matches!(s.phase, Phase::Prepared | Phase::Stopping) && !s.boot_hold {
@@ -601,6 +642,7 @@ fn environment_steps(s: &State, m: Mutation, b: Bounds, out: &mut Vec<Step<State
     let writes_past_pending = s.pending == Backup::Current && s.procs != 0;
     let writes_past_fallback = s.fallback.backup == Backup::Current
         && s.fallback.release != 0
+        && s.fallback.release != s.target
         && s.procs & bit(s.fallback.release) != 0;
     if writes_past_pending || writes_past_fallback {
         let mut n = s.clone();
@@ -632,11 +674,20 @@ fn server_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     }
 }
 
-fn select(s: &State, release: u8, out: &mut Vec<Step<State>>) -> bool {
+fn select(s: &State, release: u8, m: Mutation, out: &mut Vec<Step<State>>) -> bool {
     let mut n = s.clone();
     if s.link != release {
         n.link = release;
         push(out, "switch_link", StepKind::Prog, n);
+        return true;
+    }
+    let needs_mode = s.phase == Phase::Returning
+        && s.from_halted
+        && !s.boot_hold
+        && m != Mutation::MutHaltedReturnKeepsMode;
+    if s.hold && needs_mode {
+        n.boot_hold = true;
+        push(out, "write_boot_hold", StepKind::Prog, n);
         return true;
     }
     if s.hold {
@@ -679,6 +730,9 @@ fn probe_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         n.finish = if s.phase == Phase::Returning {
             Finish::RolledBack
         } else {
+            if m != Mutation::MutConfirmKeepsBackup {
+                n.fallback.backup = Backup::None;
+            }
             Finish::Confirmed
         };
         n.phase = Phase::Settled;
@@ -730,7 +784,7 @@ fn stopping_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         return;
     }
     let same_db = s.db == s.fallback.db;
-    let restoring = s.kind == Kind::RestoreDb && !s.needs_review;
+    let restoring = s.kind == Kind::RestoreDb && s.review != Review::Pending;
     if restoring && m == Mutation::MutReturningBeforeRestore {
         n.phase = Phase::Returning;
         push(out, "record_returning_before_restore", StepKind::Prog, n);
@@ -765,7 +819,7 @@ fn record_fallback(n: &mut State, m: Mutation) {
     };
     n.pending = Backup::None;
     let earlier = n.fallback;
-    let open_attempt = n.from_halted && earlier.backup != Backup::None;
+    let open_attempt = earlier.backup != Backup::None;
     match m {
         Mutation::MutFixRefreshesChangedDb if open_attempt => n.fallback.db = n.db,
         Mutation::MutFallbackNotUpdated if earlier.release != 0 => {}
@@ -835,7 +889,7 @@ fn hostctl_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
             }
         }
         Phase::Starting => {
-            if !select(s, s.target, out) && !start_unit(s, m, out) {
+            if !select(s, s.target, m, out) && !start_unit(s, m, out) {
                 probe_steps(s, m, out);
             }
         }
@@ -849,7 +903,7 @@ fn hostctl_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
                 n.boot_hold = true;
                 replace_db(&mut n);
                 push(out, "restore_db", StepKind::Prog, n);
-            } else if select(s, s.fallback.release, out) || start_unit(s, m, out) {
+            } else if select(s, s.fallback.release, m, out) || start_unit(s, m, out) {
             } else if s.boot_hold {
                 n.phase = Phase::Settled;
                 n.finish = Finish::RolledBack;
@@ -965,8 +1019,11 @@ fn reachable() -> Vec<Reach> {
                 && s.boot_hold
                 && s.procs == bit(s.fallback.release)
         }),
+        ("confirmed_fix_after_unusable_record", |s| {
+            s.finish == Finish::Confirmed && s.from_halted && s.fallback.release == s.link
+        }),
         ("interrupted_restore_then_rollback", |s| {
-            s.kind == Kind::Rollback && s.finish == Finish::RolledBack && s.needs_review
+            s.kind == Kind::Rollback && s.finish == Finish::RolledBack && s.review == Review::Opened
         }),
     ]
 }
@@ -1054,20 +1111,22 @@ fn main() {
         (Mutation::MutCancelAlwaysVerified, C1),
         (Mutation::MutConfirmInBootHold, H1),
         (Mutation::MutBootHoldAfterRestore, H2),
-        (Mutation::MutResumeIgnoresLock, H2),
+        (Mutation::MutHaltedReturnKeepsMode, H2),
+        (Mutation::MutResumeDuringDeploy, H2),
         (Mutation::MutSkipRunRecheck, W1),
         (Mutation::MutSkipBackup, B1),
         (Mutation::MutBackupBeforeStop, B2),
         (Mutation::MutReturnKeepsBackup, B2),
-        (Mutation::MutRestoreAfterConfirm, B3),
+        (Mutation::MutUnusableRecordKeepsFallback, B2),
+        (Mutation::MutConfirmKeepsBackup, B3),
         (Mutation::MutNoRecover, L1),
         (Mutation::MutForgetStart, L2),
     ];
     for (mutation, expected) in unsafe_mutations {
         let bounds = match mutation {
-            Mutation::MutFallbackKeepsOldRelease | Mutation::MutBootHoldAfterRestore => {
-                LONG_HISTORY
-            }
+            Mutation::MutFallbackKeepsOldRelease
+            | Mutation::MutBootHoldAfterRestore
+            | Mutation::MutHaltedReturnKeepsMode => LONG_HISTORY,
             _ => SHORT,
         };
         let res = run(mutation, bounds);

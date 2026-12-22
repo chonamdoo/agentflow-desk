@@ -1,5 +1,5 @@
-서버 판 배치와 자동 복귀 모델 #2575 (재부팅 2회)  상태 648595  전이 1662477  반례 0  순환 0
-서버 판 배치와 자동 복귀 모델 #2575 (사람의 조작 3회)  상태 3101059  전이 7956204  반례 0  순환 0
+서버 판 배치와 자동 복귀 모델 #2575 (재부팅 2회)  상태 803569  전이 2050206  반례 0  순환 0
+서버 판 배치와 자동 복귀 모델 #2575 (사람의 조작 3회)  상태 3577970  전이 9104080  반례 0  순환 0
   도달 confirmed_without_db_change
   도달 confirmed_with_db_change
   도달 automatic_return_verified
@@ -21,8 +21,9 @@
   도달 rollback_refused_after_late_db_change
   도달 failed_rollback_halts
   도달 restore_runs_earlier_release_in_boot_hold
+  도달 confirmed_fix_after_unusable_record
   도달 interrupted_restore_then_rollback
-도달 가능성: 22 / 22
+도달 가능성: 23 / 23
   MutRollbackSkipsDbCheck -> D1_old_release_never_opens_new_db
   MutRollbackChecksDbBeforeStop -> D1_old_release_never_opens_new_db
   MutFallbackKeepsOldRelease -> D1_old_release_never_opens_new_db
@@ -46,16 +47,18 @@
   MutCancelAlwaysVerified -> C1_verified_means_the_selected_process_answered
   MutConfirmInBootHold -> H1_no_confirm_in_boot_hold
   MutBootHoldAfterRestore -> H2_restored_db_opens_in_boot_hold
-  MutResumeIgnoresLock -> H2_restored_db_opens_in_boot_hold
+  MutHaltedReturnKeepsMode -> H2_restored_db_opens_in_boot_hold
+  MutResumeDuringDeploy -> H2_restored_db_opens_in_boot_hold
   MutSkipRunRecheck -> W1_no_switch_while_a_run_is_active
   MutSkipBackup -> B1_backup_before_first_start
   MutBackupBeforeStop -> B2_restore_loses_no_earlier_release_write
   MutReturnKeepsBackup -> B2_restore_loses_no_earlier_release_write
-  MutRestoreAfterConfirm -> B3_no_restore_after_confirm
+  MutUnusableRecordKeepsFallback -> B2_restore_loses_no_earlier_release_write
+  MutConfirmKeepsBackup -> B3_no_restore_after_confirm
   MutNoRecover -> L1_every_deploy_ends
   MutForgetStart -> L2_selected_release_runs
   MutNeverReturn -> 도달 불가 automatic_return_verified
   MutNeverConfirm -> 도달 불가 confirmed_without_db_change
   MutRefuseEveryRollback -> 도달 불가 rollback_from_confirmed
-변이 검출: 34 / 34
+변이 검출: 36 / 36
 결과: 기대대로

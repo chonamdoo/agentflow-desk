@@ -494,7 +494,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 
 ## Desk 서버의 판 전환과 자동 복귀 모델 (`server_release_model`, #2575)
 
-`CONTRACTS.md` §23.1의 배포, `rollback`, 복원을 이어서 검사한다. 판은 넷이고 v1에서 시작한다. 사람은 더 새 판을 올리거나, 되돌리거나, 멈춤에서 복원한다. 판마다 DB 변경은 셋 중 하나다: 없음, 마이그레이션 있음, 마이그레이션 없이 구조만 바뀜. 단계마다 `hostctl` 종료(1회), 서버 재시작(1회), 멈추지 않는 서버(1회), 확인과 멈춤 사이에 시작된 run, 포트를 잡은 다른 프로세스, 백업 뒤 앞 판의 쓰기를 탐색한다. 범위는 둘이다: 사람의 조작 3번과 재부팅 1번, 조작 2번과 재부팅 2번.
+`CONTRACTS.md` §23.1의 배포, `rollback`, 복원을 이어서 검사한다. 판은 넷이고 v1에서 시작한다. 사람은 더 새 판을 올리거나, 되돌리거나, 멈춤에서 복원한다. 판마다 DB 변경은 셋 중 하나다: 없음, 마이그레이션 있음, 마이그레이션 없이 구조만 바뀜. 단계마다 `hostctl` 종료(1회), 서버 재시작(1회), 멈추지 않는 서버(1회), 확인과 멈춤 사이에 시작된 run, 포트를 잡은 다른 프로세스, 백업 뒤 앞 판의 쓰기, 재부팅 뒤 읽을 수 없는 기록과 바뀐 데이터 볼륨을 탐색한다. 범위는 둘이다: 사람의 조작 3번과 재부팅 1번, 조작 2번과 재부팅 2번.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin server_release_model
@@ -512,17 +512,17 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin server_release
 | `K1` | DB 복원은 사람만 한다 | `MutAutoRestoreDb` |
 | `C1` | `verified`는 고른 판의 같은 프로세스가 답했다는 뜻이다 | `MutCountAcrossRestarts`, `MutAcceptForeignAnswer`, `MutCancelAlwaysVerified` |
 | `H1` | `boot-hold`에서는 확정하지 않는다 | `MutConfirmInBootHold` |
-| `H2` | 복원한 DB는 `boot-hold`에서 처음 열린다 | `MutBootHoldAfterRestore`, `MutResumeIgnoresLock` |
+| `H2` | 복원한 DB를 돌아갈 판은 `boot-hold`에서만 처음 열고, 고친 판은 사람이 `resume`한 뒤에만 연다 | `MutBootHoldAfterRestore`, `MutHaltedReturnKeepsMode`, `MutResumeDuringDeploy` |
 | `W1` | 멈춘 뒤 다시 센 run이 있으면 판을 바꾸지 않는다 | `MutSkipRunRecheck` |
 | `B1` | 백업 뒤에만 새 판을 띄운다 | `MutSkipBackup` |
-| `B2` | 복원해도 앞 판이 쓴 데이터를 잃지 않는다 | `MutBackupBeforeStop`, `MutReturnKeepsBackup` |
-| `B3` | 확정한 뒤에는 복원하지 않는다 | `MutRestoreAfterConfirm` |
+| `B2` | 복원해도 앞 판이 쓴 데이터를 잃지 않는다 | `MutBackupBeforeStop`, `MutReturnKeepsBackup`, `MutUnusableRecordKeepsFallback` |
+| `B3` | 확정한 뒤에는 복원하지 않는다 | `MutConfirmKeepsBackup` |
 | `L1` | 배포는 언젠가 끝난다 | `MutNoRecover` |
 | `L2` | 끝나면 고른 판이 돈다 | `MutForgetStart` |
 
 모두 막는 장치도 걸러 낸다. `MutNeverReturn`, `MutNeverConfirm`, `MutRefuseEveryRollback`은 각각 자동 복귀, 확정, 사람의 `rollback`에 도달하지 못해 검출된다.
 
-- **검증 결과 (`server_release_output.txt`)**: 조작 3번 3,101,059상태·7,956,204전이, 재부팅 2번 648,595상태·1,662,477전이. 반례 0, 순환 0, 도달 가능성 22/22, 변이 검출 34/34.
+- **검증 결과 (`server_release_output.txt`)**: 조작 3번 3,577,970상태·9,104,080전이, 재부팅 2번 803,569상태·2,050,206전이. 반례 0, 순환 0, 도달 가능성 23/23, 변이 검출 36/36.
 - **모델이 말하지 않는 것**: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 구조 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 지문 재비교, 120초라는 값. 백업 뒤 새 판이 쓴 데이터는 복원하면 사라지며 모델은 이를 허용한다. `#2576`의 시험이 나머지를 검증한다.
 - **구현 동기화 상태**: `sync_commit`은 구현 전 기준점이다. `#2576` 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
 
@@ -591,7 +591,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `workflow_predicate_model` | `0fd53b98f` | `94419b85c`(#2333)·`a1aab8bc2`(#2334)·`109270d5f`(#2335)·`3ada2ee2a`(#2515)가 엄격 조건식 검증과 `decide_rule` 이동 번호 오류 거절을 반영했다. |
 | `direct_api_call_model` | `0fd53b98f` | `#2419`(`1bd0f5817`) `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)와 `#2420`(`e16c4bbe7`) `direct_api/{executor,policy,transport,pricing,anthropic_messages,openai_responses,google_generate_content,types}.rs` 및 마이그레이션 3종(`20261215090000_direct_api_harness_ids`, `20261218090000_provider_account_key_registrations`, `20261222030000_direct_api_call_ledger`)을 대조해 `coverage.tsv`에 추가했다. **`#2421` 실전 배선은 아직 미병합이다.** 정지·정책 판정을 정의한 `af-policy/src/lib.rs`(`stop_decision`, `effective_policy`)를 추가했다. |
 | `completion_check_model` | `0fd53b98f` | 구현 전 기준점(`#2526` 미병합). `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
-| `server_release_model` | `10cd4e14d` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,101,059상태·7,956,204전이와 648,595상태·1,662,477전이·반례 0·순환 0·도달 가능성 22/22·변이 34/34. |
+| `server_release_model` | `b4035f3b2` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
