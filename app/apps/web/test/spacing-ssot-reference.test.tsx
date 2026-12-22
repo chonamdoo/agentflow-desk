@@ -37,7 +37,6 @@ const MIGRATED_FILES = [
   "src/components/ui/authority.tsx",
   "src/components/ui/empty.tsx",
   "src/components/bots/bot-design-tokens.tsx",
-  "src/components/settings/failover-chain-editor.tsx",
   "src/components/settings/provider-accounts.tsx",
   "src/components/settings/sections-core.tsx",
   "src/components/settings/settings-ui.tsx",
@@ -56,7 +55,7 @@ afterEach(() => {
 });
 
 describe("DS2 Web spacing SSOT reference migration", () => {
-  it("migrates every 9-step static spacing class across all 14 target files and preserves non-grid editor padding", () => {
+  it("migrates every 9-step static spacing class across all 13 target files and preserves non-grid editor padding", () => {
     let totalVarRefs = 0;
     const leftover: string[] = [];
 
@@ -75,7 +74,7 @@ describe("DS2 Web spacing SSOT reference migration", () => {
     }
 
     expect(leftover).toEqual([]);
-    expect(totalVarRefs).toBe(254);
+    expect(totalVarRefs).toBe(241);
 
     const editorSource = readFileSync(
       resolve(WEB_ROOT, "src/components/editor/code-editor.tsx"),

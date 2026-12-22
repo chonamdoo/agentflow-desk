@@ -1172,7 +1172,7 @@ export function DecisionCardHeader(p: {
   return (
     <>
       {(showProvenance || handleOpenMetrics) && (
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-[var(--s2u)]">
           {showProvenance ? (
             <p className="m-0 t-3xs text-fg3">{HOST_PROVENANCE_NOTICE}</p>
           ) : (

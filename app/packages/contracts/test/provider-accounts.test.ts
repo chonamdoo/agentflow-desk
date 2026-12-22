@@ -20,18 +20,37 @@ describe("provider-accounts and quota failover contracts", () => {
 
     const parsedSettings = Settings.parse({});
     expect(parsedSettings.providers.autoSwitchOnLimit).toBe(false);
-    expect(parsedSettings.providers.failoverChain).toEqual([]);
     expect(parsedSettings.providers.autoFailoverScopes).toEqual({
-      roles: true,
       bots: true,
       sessions: true,
-      afPreStart: true,
     });
     expect(parsedSettings.providers.failoverCooldownMs).toBe(30 * 60_000);
-    expect(parsedSettings.providers.returnOnReset).toBe(true);
+    expect("failoverChain" in parsedSettings.providers).toBe(false);
+    expect("returnOnReset" in parsedSettings.providers).toBe(false);
+
+    const legacyParsed = Settings.parse({
+      providers: {
+        failoverChain: [{ provider: "claude", model: "claude-sonnet-4-6" }],
+        returnOnReset: false,
+        autoFailoverScopes: {
+          roles: false,
+          bots: false,
+          sessions: true,
+          afPreStart: false,
+        },
+      },
+    });
+    expect(legacyParsed.providers.autoFailoverScopes).toEqual({
+      bots: false,
+      sessions: true,
+    });
+    expect("failoverChain" in legacyParsed.providers).toBe(false);
+    expect("returnOnReset" in legacyParsed.providers).toBe(false);
+    expect("roles" in legacyParsed.providers.autoFailoverScopes).toBe(false);
+    expect("afPreStart" in legacyParsed.providers.autoFailoverScopes).toBe(false);
   });
 
-  it("accepts up to 6 fallback entries on RouteSpec and up to 8 on failoverChain", () => {
+  it("accepts up to 6 fallback entries on RouteSpec and providers.fallbacks", () => {
     const refs = Array.from({ length: 6 }, (_, i) => ({
       provider: i % 2 === 0 ? "claude" : "codex",
       model: `model-${i}`,
@@ -43,15 +62,10 @@ describe("provider-accounts and quota failover contracts", () => {
     });
     expect(spec.fallback).toHaveLength(6);
 
-    const chainRefs = Array.from({ length: 8 }, (_, i) => ({
-      provider: "claude",
-      model: `model-${i}`,
-      accountId: `acct_chain_${i}`,
-    }));
     const settings = Settings.parse({
-      providers: { failoverChain: chainRefs },
+      providers: { fallbacks: { orchestrator: refs } },
     });
-    expect(settings.providers.failoverChain).toHaveLength(8);
+    expect(settings.providers.fallbacks.orchestrator).toHaveLength(6);
   });
 
   it("validates CreateProviderAccountRequest apiKey rules", () => {
