@@ -456,7 +456,7 @@ impl DirectApiBindingStore for DeskDb {
         body: &Value,
         authorization: &DirectApiBindingAuthorization,
     ) -> Result<Value, DbError> {
-        let actor = validate_owner_actor(&authorization.actor)?;
+        validate_owner_actor(&authorization.actor)?;
         let request = parse_direct_binding_request(binding_id, body)?;
         let bid = binding_id.trim().to_string();
         let vault_ref = direct_api_vault_ref(&request.account_id);
@@ -488,7 +488,7 @@ impl DirectApiBindingStore for DeskDb {
                         adapter: None,
                         account_id: Some(&request.account_id),
                         account_key_present: true,
-                        write_mode_actor: Some(&actor),
+                        write_mode_actor: None,
                     },
                     now,
                 )

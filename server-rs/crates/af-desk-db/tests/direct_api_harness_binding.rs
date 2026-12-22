@@ -1628,7 +1628,7 @@ mod direct_api_call_ledger_tests {
 
         let mut base1 = req0.clone();
         base1.id.call_index = 1;
-        let mismatches: [(&str, DirectApiReservation); 7] = [
+        let mismatches: [(&str, DirectApiReservation); 6] = [
             ("runtime", {
                 let mut r = base1.clone();
                 r.runtime = "openai-responses".to_string();
@@ -1654,11 +1654,6 @@ mod direct_api_call_ledger_tests {
                 r.key_generation = 2;
                 r
             }),
-            ("estop_epoch", {
-                let mut r = base1.clone();
-                r.estop_epoch = 1;
-                r
-            }),
             ("rate_revision", {
                 let mut r = base1.clone();
                 r.rate_revision = 2;
@@ -1677,15 +1672,29 @@ mod direct_api_call_ledger_tests {
                 .expect("matching turn pin succeeds"),
             DirectApiReserveOutcome::Fresh(_)
         ));
+        db.settle_direct_api_call(&base1.id, &sample_settlement(10, 10))
+            .expect("settle 1");
 
         db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', '2', 100)                  ON CONFLICT(key) DO UPDATE SET value = '2'",
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', '2', 100) \
+                 ON CONFLICT(key) DO UPDATE SET value = '2'",
                 [],
             )?;
             Ok(())
         })
         .expect("bump estop_epoch");
+        let mut call2_new_epoch = base1.clone();
+        call2_new_epoch.id.call_index = 2;
+        call2_new_epoch.estop_epoch = 2;
+        let err = db
+            .reserve_direct_api_call(&call2_new_epoch)
+            .expect_err("estop_epoch mismatch against previous call must fail pin check");
+        assert!(
+            err.to_string().contains("Turn-pinned attributes changed"),
+            "expected turn-pin error, got: {err}"
+        );
+        assert_conflict_code(err, DIRECT_API_BINDING_CHANGED);
         let stale_turn = sample_reservation("bot-pin", "turn-stale-estop", 0, 20);
         assert_conflict_code(
             db.reserve_direct_api_call(&stale_turn)
@@ -2133,9 +2142,15 @@ mod direct_api_call_ledger_tests {
                 "UPDATE bots SET state = 'active' WHERE bot_id = 'bot-direct'",
                 [],
             )?;
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) \
+                 VALUES ('bot_write_mode_actor:bot-direct', 'mobile:standard', 100) \
+                 ON CONFLICT(key) DO UPDATE SET value = 'mobile:standard'",
+                [],
+            )?;
             Ok(())
         })
-        .expect("reactivate bot");
+        .expect("reactivate bot and seed mobile write_mode_actor");
 
         let updated_body = json!({
             "harness": "anthropic-messages",
@@ -2147,6 +2162,17 @@ mod direct_api_call_ledger_tests {
             .upsert_verified_direct_api_binding("bind-d", &updated_body, &auth)
             .expect("update shared binding");
         assert_eq!(updated["affectedBots"], json!(["bot-direct"]));
+        let preserved_actor: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value FROM desk_flags WHERE key = 'bot_write_mode_actor:bot-direct'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read preserved write_mode_actor");
+        assert_eq!(preserved_actor, "mobile:standard");
         let snap2 = db
             .load_verified_direct_api_binding("bot-direct")
             .expect("reload verified snapshot");
