@@ -5297,16 +5297,7 @@ pub async fn handle(
         && *method == Method::GET
     {
         let bid = blob_id.to_string();
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
-        let res = run_db(ctx.db, move |db| {
-            let mut found = vec![db.get_tool_output_blob(&bid)?];
-            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut found)?;
-            found.pop().ok_or_else(|| af_desk_db::DbError::NotFound {
-                code: "tool_output_not_found",
-                message: format!("Tool output '{bid}' not found"),
-            })
-        })
-        .await;
+        let res = run_db(ctx.db, move |db| db.get_tool_output_blob(&bid)).await;
         return Some(match res {
             Ok(blob) => json_response_opts(StatusCode::OK, &blob, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),

@@ -882,6 +882,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::ProjectScopedResource,
     ),
     route_policy(
+        "/api/bots/tool-output/*",
+        "/api/bots/tool-output/blob-1",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
+    ),
+    route_policy(
         "/api/bots/*",
         "/api/bots/bot-1",
         MobileReadScopePolicy::ProjectScopedResource,
@@ -2162,5 +2167,42 @@ pub(crate) fn filter_af_state_value(
             Some(project_id) => allowed(Some(project_id)),
             None => non_empty_pointer(entry, "/run").is_some_and(|run| visible_runs.contains(run)),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn blocked_attach_entries_follow_their_project_or_a_visible_run() {
+        let scope = RecallProjectScope::Projects(vec!["proj-alpha".to_string()]);
+        let mut af = json!({
+            "runs": [
+                {"run": "run-alpha", "project": "proj-alpha"},
+                {"run": "run-bravo", "project": "proj-bravo"}
+            ],
+            "attach": {
+                "active_runs": ["run-alpha", "run-bravo"],
+                "blocked": [
+                    {"run": "run-alpha", "reason": "r1"},
+                    {"run": "run-bravo", "reason": "r2"},
+                    {"run": "run-other", "project": "proj-alpha"},
+                    {"run": "run-alpha", "project": "proj-bravo"},
+                    {"reason": "r3"}
+                ]
+            }
+        });
+        filter_af_state_value(&Registry::default(), &scope, &mut af);
+        assert_eq!(af["attach"]["active_runs"], json!(["run-alpha"]));
+        assert_eq!(
+            af["attach"]["blocked"],
+            json!([
+                {"run": "run-alpha", "reason": "r1"},
+                {"run": "run-other", "project": "proj-alpha"}
+            ])
+        );
     }
 }
