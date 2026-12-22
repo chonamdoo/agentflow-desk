@@ -87,10 +87,12 @@ class WorkTasksShellTest {
         EncryptedHostProfileStore(RuntimeEnvironment.getApplication(), KeystoreTokenCipher(), NetworkModule.provideJson())
     }
 
-    private val pm = """{"id":"s-pm","projectId":"p","title":"봄 모집 준비","status":"idle","role":"pm","updatedAt":"2026-12-02T00:00:00Z"}"""
+    private val pm
+        get() = """{"id":"s-pm","projectId":"p","title":"봄 모집 준비","status":"${if (archived) "archived" else "idle"}","role":"pm",
+            "archivedAt":${if (archived) "\"2026-12-23T00:00:00Z\"" else "null"},"updatedAt":"2026-12-02T00:00:00Z"}"""
     private fun work(id: String, title: String) =
         """{"id":"$id","projectId":"p","title":"$title","status":"idle","role":"worker","purpose":"work_task","parentSessionId":"s-pm","updatedAt":"2026-12-23T00:00:00Z"}"""
-    private val sessions = mapOf(
+    private val sessions get() = mapOf(
         "s-pm" to pm,
         "s-copy" to work("s-copy", "모집 문구"),
         "s-poster" to work("s-poster", "포스터 시안"),
@@ -520,6 +522,24 @@ class WorkTasksShellTest {
         composeRule.onNodeWithTag("archive-tasks-open").performClick()
         awaitText("보관됨")
         assertEquals(listOf("{}", """{"workTasks":"stop"}""", """{"workTasks":"keep"}"""), bodies.toList())
+    }
+
+    @Test
+    fun anArchivedConversationKeepsItsTasksWithinReach() {
+        archived = true
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        composeRule.waitUntil(30_000) { "GET /api/snapshot" in requests }
+        composeRule.onNode(isSelectable() and hasText("프로젝트")).performClick()
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("project-p").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("project-p").performClick()
+        composeRule.onNodeWithTag("project-manage-toggle").performScrollTo().performClick()
+        composeRule.onNodeWithText("보관함").performScrollTo().performClick()
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("archived-open-s-pm").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("archived-open-s-pm").performScrollTo().performClick()
+        awaitText("보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.")
+        composeRule.onNodeWithTag("composer-input").assertDoesNotExist()
+        openList("확인 필요 2 · 작업 5개")
+        composeRule.onNodeWithTag("work-task-resume-t-dev").performScrollTo().assertIsDisplayed()
     }
 
     @Test
