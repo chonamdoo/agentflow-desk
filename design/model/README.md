@@ -483,7 +483,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 | `C1` | 한 프로젝트에서 검사는 한 번에 하나다(신원 미확인 생존 그룹 차단 포함) | `MutSkipProjectLock`, `MutNoReapOnBoot`, `MutCheckBesideUnprovable` |
 | `T1` | 이어 보낼 수 없는 프로바이더·직접 API·무인 쓰기 불가(`read_only`·`supervised`) 상태에서는 자동 턴이 0이다 | `MutIgnoreRetryCapability`, `MutRetryWhenNotWritable` |
 | `H1` | `host_boot_hold` 중에는 검사와 자동 턴을 시작하지 않고 기다린다 | `MutIgnoreBootHold` |
-| `A2` | 살아 있는 서버의 중단(규칙 A)은 보유한 자식 핸들을 정리한다 | `MutLiveCutLeavesChild` |
+| `A2` | 살아 있는 서버의 중단(규칙 A)은 보유한 자식 핸들을 정리해 종료(`Reported`·`Closed`) 시점에 살아 있는 고아 자식을 남기지 않는다 | `MutLiveCutLeavesChild` |
 | `G1` | 재시작 뒤 다른 부팅·복원·다른 `lstart`·신원 미확인 생존 그룹(규칙 C)에 신호를 보내지 않는다 | `MutSignalBarePgid`, `MutIgnoreBootId`, `MutIgnoreLeaderLstart`, `MutSignalRestoredRow`, `MutSignalUnprovable` |
 | `D2` | 기능 비활성 등으로 `retry_queued`를 닫으면 대기 자동 턴을 남기지 않는다 | `MutKeepQueuedOnBOff` |
 

@@ -37,7 +37,6 @@ const V_P1: u16 = 1 << 6;
 const V_C1: u16 = 1 << 7;
 const V_G1: u16 = 1 << 8;
 const V_H1: u16 = 1 << 9;
-const V_A2: u16 = 1 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Phase {
@@ -389,7 +388,7 @@ fn check_invariants(s: &State) -> Option<&'static str> {
     if s.viol & V_H1 != 0 {
         return Some("H1_wait_during_boot_hold");
     }
-    if s.viol & V_A2 != 0 {
+    if s.orphan && matches!(s.phase, Phase::Reported | Phase::Closed) {
         return Some("A2_live_cut_kills_child");
     }
     if s.queued_live && matches!(s.phase, Phase::Reported | Phase::Closed) {
@@ -464,7 +463,7 @@ fn recorded_stop_event(s: &State, m: Mutation, c: Stop, out: &mut Vec<Step<State
         }
         Phase::CheckRunning if marked => {
             if m == Mutation::MutLiveCutLeavesChild {
-                n.viol |= V_A2;
+                n.orphan = true;
             } else {
                 n.events |= EV_LIVE_REAPED;
             }

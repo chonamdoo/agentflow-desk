@@ -64,7 +64,7 @@
 10. **완료 의미**: 결과는 `passed`("검사 통과"), `failed`("검사 실패"), `not_run`("실행하지 못함") 세 가지뿐이며 `run.done`과 `af` 원장을 바꾸지 않는다.
 11. **중복 실행**: 고객 CLI 종료 훅을 찾거나 끄지 않는다. 설정 화면에서 `duplicateHookNotice: true`로 알린다.
 12. **프로바이더 분기 금지(서술자 전용)**: 어떤 코드도 프로바이더 이름 문자열로 동작을 가르지 않는다. 같은 세션 이어 보내기 가능 여부와 직접 API 여부는 모두 정적 서술자(`ProviderDescriptor.capabilities`)와 레지스트리 등록부로만 판정한다. 현재 `Capabilities`에 일반 코딩 세션 이어 보내기 필드가 없으므로 `#2526`이 전용 불리언 필드를 추가한다(`supports_isolated_bot_resume`는 격리 봇 전용이므로 재사용하지 않는다).
-13. **실행 환경 (규칙 A·B·C)**: 세션 작업 폴더에서 서버 비밀 환경 변수를 빼고 `PATH`, `HOME`, `LANG`, `TMPDIR`, `CI=1`만 넘긴다. 프로젝트당 동시 1개. (A) 살아 있는 서버의 모든 중단·시간 초과는 보유한 미수확 자식 핸들과 `reap_process_group_async`로 즉시 정리한다. (B) 재시작 뒤 저장된 `check_pgid`는 같은 `boot_id`, 같은 `post_restore_generation`, 같은 `lstart`(`SIGKILL` 직전 재검증 포함)일 때만 신호를 보낸다(`comm`·환경 표식 미사용). (C) 다른 부팅·복원·다른 `lstart`는 신호 0건으로 4열을 비우고 이동한다. 같은 부팅·세대에서 그룹 생존·신원 미확인이면 신호 0건으로 4열을 유지하고 그룹 종료까지 프로젝트 새 검사를 막는다(기한 만료 시 `interrupted`, `stop_detail = 'check_group_unverified'`, 차단 유지). 원격 호스트는 첫 버전에서 실행하지 않고 `not_run`/`remote_host`로 표시한다.
+13. **실행 환경 (규칙 A·B·C)**: 세션 작업 폴더에서 서버 비밀 환경 변수를 빼고 `PATH`, `HOME`, `LANG`, `TMPDIR`, `CI=1`만 넘긴다. 프로젝트당 동시 1개. (A) 살아 있는 서버의 중단(`cancel`·`user_message`·`estop`·`project_paused`·`provider_disabled`·`approval_changed`)과 시간 초과는 보유한 미수확 자식 핸들과 `reap_process_group_async`로 즉시 정리한다(런타임 기능 비활성은 부팅 또는 다음 시작 지점에서 관측). (B) 재시작 뒤 저장된 `check_pgid`는 같은 부팅 ID(macOS `kern.bootsessionuuid`), 같은 `post_restore_generation`, 같은 `TZ=UTC LC_ALL=C` `lstart`(`SIGKILL` 직전 재검증 포함)일 때만 신호를 보낸다(`comm`·환경 표식 미사용). (C) 다른 부팅·복원·다른 `lstart`는 신호 0건으로 4열·`check_unverified_since`를 비우고 `check_pending`으로 이동한다. 같은 부팅·세대에서 그룹 생존·신원 미확인이면 신호 0건으로 4열을 유지하고 `check_unverified_since`(최초 1회 고정)를 기록한 뒤 `check_pending`으로 되돌리며 그룹 종료까지 프로젝트 새 검사를 막는다(기한은 대기 중인 모든 연쇄에 적용, 만료 시 `interrupted`·`stop_detail = 'check_group_unverified'`, 차단 유지). `check_running`에 4열이 모두 `NULL`이면 신호 0건으로 `check_pending`으로 되돌린다. 원격 호스트는 첫 버전에서 실행하지 않고 `not_run`/`remote_host`로 표시한다.
 
 ## 4. Class B 경계, 삭제(Unship) 조건, 끄는 방법
 
@@ -114,7 +114,7 @@
 | `(Failed, LimitReached)` | `failed` / `limit_reached` | 1:1 |
 | `(Failed, NoProgress)` | `failed` / `no_progress` | 1:1 |
 | `(Failed, RetryUnavailable)` | `failed` / `retry_unavailable` | 1:1 |
-| `(Failed, Interrupted)` | `failed` / `interrupted` | 1:1 |
+| `(NotRun \| Failed, Interrupted)` | `not_run \| failed` / `interrupted` | 규칙 C 기한 만료 시 `returned_count == 0`이면 `not_run`, `>= 1`이면 `failed` (`retry_running` 재시작은 `failed`/`interrupted`) |
 | `(NotRun, ApprovalRequired)` | `not_run` / `approval_required` | 1:1 |
 | `(NotRun \| Failed, CheckError)` | `not_run \| failed` / `check_error` | 도달 가능성 점검은 `not_run:check_error`만 포함 |
 | `(NotRun \| Failed, Stopped(s))` | `not_run \| failed` / `stopped` + `stoppedBy` | 도달 가능성 점검은 `failed:stopped:*`만 포함 |
@@ -134,8 +134,8 @@
 | `feature_disabled` | `Stop::FeatureDisabled` | 런타임 및 부팅 시 `AFDESK_B_OFF=1`과 표지 비활성화 병합(`MutKeepOpenOnBOffBoot`, `MutKeepQueuedOnBOff`, `EV_B_OFF_CLEAR` 비재개 검증) |
 
 **모델이 추가 검증하는 항목:**
-- **규칙 A (살아 있는 서버 중단):** `CheckRunning` 중 `recorded_stop_event`는 보유한 자식 핸들을 정리(`live_cut_reaped_child`)한다. 변이 `MutLiveCutLeavesChild`가 `A2_live_cut_kills_child`를 깨뜨린다.
-- **규칙 B·C (`RESTART_CASES`):** `CheckRunning` 중 재시작은 `SameBootMatch`(신호 허용, `reaped_own_check_on_restart`), `DifferentBoot`·`RestoredCopy`·`SameBootWrongLstart`(신호 금지·4열 초기화, `skipped_signal_on_reused_or_restored`), `SameBootUnprovable`(신호 금지·4열 유지·프로젝트 차단, `unprovable_blocks_then_clears`, `unprovable_deadline_keeps_block`) 다섯 가지로 나뉜다. 변이 `MutSignalBarePgid`, `MutIgnoreBootId`, `MutIgnoreLeaderLstart`, `MutSignalRestoredRow`, `MutSignalUnprovable`이 모두 `G1_no_signal_to_unowned_process`를 깨뜨리고, `MutCheckBesideUnprovable`이 `C1_one_check_per_project`를 깨뜨린다.
+- **규칙 A (살아 있는 서버 중단):** `CheckRunning` 중 `recorded_stop_event`는 보유한 자식 핸들을 정리(`live_cut_reaped_child`)한다. 변이 `MutLiveCutLeavesChild`는 `orphan = true`인 채 `Reported`로 닫아 실제 상태 불변식 `A2_live_cut_kills_child`를 깨뜨린다.
+- **규칙 B·C (`RESTART_CASES`):** `CheckRunning` 중 재시작은 `SameBootMatch`(신호 허용, `reaped_own_check_on_restart`), `DifferentBoot`·`RestoredCopy`·`SameBootWrongLstart`(신호 금지·4열 초기화, `skipped_signal_on_reused_or_restored`), `SameBootUnprovable`(신호 금지·4열 유지·프로젝트 차단, `unprovable_blocks_then_clears`, `unprovable_deadline_keeps_block`) 다섯 가지로 나뉜다. 변이 `MutSignalBarePgid`, `MutIgnoreBootId`, `MutIgnoreLeaderLstart`, `MutSignalRestoredRow`, `MutSignalUnprovable`이 모두 `G1_no_signal_to_unowned_process`를 깨뜨리고, `MutCheckBesideUnprovable`이 `C1_one_check_per_project`를 깨뜨린다. (`AFDESK_B_OFF=1` 부팅 전이는 `SameBootMatch`에서만 모델링하며 미확인 생존 그룹·다른 부팅·복원·다른 `lstart` 조합은 별도 분기로 두지 않는다.)
 - **열린 연쇄 승인 변경 단일화:** `user_turn_end`만 `not_run`/`approval_required`를 내고, 열린 연쇄(`check_start`·`check_finish`·`auto_start`·`auto_turn_end`)는 `stopped`/`approval_changed`로 통일한다.
 - `boot_hold`: `check_start`·`auto_start`에서 대기하며 `MutIgnoreBootHold`가 `H1_wait_during_boot_hold`를 깨뜨린다.
 - `unattended_writable`: 무인 편집 불가 전환 시 자동 턴 없이 `RetryUnavailable`로 닫으며 `MutRetryWhenNotWritable`가 `T1_retry_capability`를 깨뜨린다.
@@ -151,7 +151,7 @@
 6. 여러 `checks` 명령(최대 20개)과 시간 초과 여부 → 단일 검사 단계와 실패 서명 2종(`Sig::A`, `Sig::B`).
 7. 프로젝트 내 다른 세션의 동시 검사들 → 불리언 `other_running` 1개.
 8. 서버 재시작 횟수 상한 `MAX_RESTARTS = 1`, 권한 순서 2단계(`Narrow < Wide`).
-9. 바이트 해시·지문 계산, 8KB 절단과 비밀 가리기, OS별 `boot_id`·`lstart` 실측 조회, `SIGTERM`→`SIGKILL` 유예 중 PID 재사용 재검증, SQLite 원자성, UI 표시는 모델 밖(`#2526` 및 화면 이슈 시험 범위).
+9. 바이트 해시·지문 계산, 8KB 절단과 비밀 가리기, OS별 부팅 ID(macOS `kern.bootsessionuuid`)·`TZ=UTC LC_ALL=C` `lstart` 실측 조회, `SIGTERM`→`SIGKILL` 유예 중 PID 재사용 재검증, `spawn()`–신원 4열 저장 사이 급사 창(§51.9 잔여 위험), SQLite 원자성, UI 표시는 모델 밖(`#2526` 및 화면 이슈 시험 범위).
 
 ## 6. 검증 기준과 후속 이슈
 
