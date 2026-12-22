@@ -27,11 +27,11 @@ describe("a2ui fence extraction shared fixture", () => {
     const { fences, textWithoutTargetFences } = fenceCase.expected;
     const indexes = fences.map(({ index }) => index);
     expect(stripA2UiFencesByIndex(fenceCase.text, new Set(indexes))).toBe(textWithoutTargetFences);
-    const untouched = stripA2UiFencesByIndex(fenceCase.text, new Set());
+    const untouched = stripA2UiFencesByIndex(fenceCase.text, new Set([fences.length]));
+    expect(untouched).toBe(fenceCase.text.replaceAll("\r\n", "\n"));
     for (const index of indexes) {
       expect(stripA2UiFencesByIndex(fenceCase.text, new Set([index]))).not.toBe(untouched);
     }
-    expect(stripA2UiFencesByIndex(fenceCase.text, new Set([fences.length]))).toBe(untouched);
   });
 
   it("removes only the fences whose index was rendered", () => {
