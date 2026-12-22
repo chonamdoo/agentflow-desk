@@ -235,7 +235,7 @@ fun AgentFlowAppShell(
             delay(30_000)
         }
     }
-    val speak = rememberSpeaker()
+    val speaker = rememberSpeaker()
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, homeViewModel, qaViewModel) {
@@ -676,6 +676,7 @@ fun AgentFlowAppShell(
                     }
                 },
                 com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
+                LocalSpeaker provides speaker,
             ) {
             NavDisplay(
                 backStack = backStack,
@@ -948,6 +949,16 @@ fun AgentFlowAppShell(
                     val sessionOffline = homeState.isHostOffline ||
                         projectSessionState.isConnectionLost ||
                         (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
+                    ReadFinishedAnswers(
+                        conversation = key.sessionId,
+                        loaded = sessionSynced && !projectSessionState.isLoading && projectSessionState.errorMessage == null,
+                        active = projectSessionState.session?.isActiveTurn == true || projectSessionState.turnStartedAtEpochMs != null,
+                        answer = latestAnswer(projectSessionState.messages, { it.role }) { message ->
+                            SpokenAnswer(message.messageId, message.displayContent).takeIf { !message.isError }
+                        },
+                        prefs = prefs,
+                        speaker = speaker,
+                    )
                     LaunchedEffect(projectSessionState.isConnectionLost) {
                         if (!projectSessionState.isConnectionLost && homeState.isHostOffline) {
                             homeViewModel.refresh()
@@ -1357,12 +1368,15 @@ fun AgentFlowAppShell(
                             botLiveViewModel.setVisible(key.botId, false)
                         }
                     }
-                    val finished = botLiveState.streamState.lastOutcome
-                    LaunchedEffect(finished) {
-                        if (finished != null && prefs.readAloud) {
-                            botLiveState.streamState.messages.lastOrNull()?.content?.takeIf { it.isNotBlank() }?.let(speak)
-                        }
-                    }
+                    ReadFinishedAnswers(
+                        conversation = "${key.botId}/${botLiveState.conversationId}",
+                        loaded = botLiveState.bot?.botId == key.botId && botLiveState.conversationId != null &&
+                            !botLiveState.isLoadingHistory && botLiveState.historyError == null,
+                        active = botLiveState.hasPendingReply,
+                        answer = latestAnswer(botLiveState.chatMessages, { it.role }) { SpokenAnswer(it.messageId, it.content) },
+                        prefs = prefs,
+                        speaker = speaker,
+                    )
                     val botApprovals = remember(visibleApprovals, key.botId) {
                         visibleApprovals.filter { it.botId == key.botId }.toImmutableList()
                     }
@@ -1545,6 +1559,7 @@ fun AgentFlowAppShell(
                         prefs = prefs,
                         onNotifications = settingsViewModel::setNotifications,
                         onReadAloud = settingsViewModel::setReadAloud,
+                        onReadAloudScope = settingsViewModel::setReadAloudScope,
                         onQuietHours = settingsViewModel::setQuietHours,
                         onQuietRange = settingsViewModel::setQuietRange,
                         onDisplayMode = settingsViewModel::setDisplayMode,
