@@ -1424,14 +1424,6 @@ export function BotWorkspace({
   const [roomStartedAt] = useState<number>(() => Date.now());
   const snapshotHostMode = useOptionalSnapshotData((s) => s.hostMode ?? "normal", "normal");
 
-  useEffect(() => {
-    if (runBusy) {
-      setRunBusyStartedAt((prev) => prev ?? Date.now());
-    } else {
-      setRunBusyStartedAt(null);
-    }
-  }, [runBusy]);
-
   const streamingMessageId = streamingChatMessage?.messageId ?? null;
   useEffect(() => {
     if (streamingMessageId) {
@@ -1538,12 +1530,14 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
-  const chronologicalMessages = useMemo(() => {
-    return [...botMessages].sort(compareBotChatMessages);
-  }, [botMessages]);
-  const activeBotConversationId =
-    activeConversationId?.trim() || chronologicalMessages.at(-1)?.conversationId?.trim() || null;
-  const botSendPending = useBotSendPending(activeBotId);
+  const sendBusy = useBotSendPending(activeBotId) || runBusy;
+  useEffect(() => {
+    if (sendBusy) {
+      setRunBusyStartedAt((prev) => prev ?? Date.now());
+    } else {
+      setRunBusyStartedAt(null);
+    }
+  }, [sendBusy]);
   const authEpoch = useBotDraftStore((state) => state.authEpoch);
   const [claimedHandle, setClaimedHandle] = useState<BotDraftHandle | null>(null);
   useLayoutEffect(() => {
@@ -1644,7 +1638,7 @@ export function BotWorkspace({
 
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const changesLocked = estopActive || viewOnly;
-  const runPromptInputDisabled = promptLocked || changesLocked || runBusy || botSendPending;
+  const runPromptInputDisabled = promptLocked || changesLocked || sendBusy;
   const canEditRunPrompt = () =>
     !runPromptInputDisabled &&
     !useConnectionStore.getState().viewOnly &&
@@ -1685,7 +1679,7 @@ export function BotWorkspace({
     botSendLocked ||
     disconnected ||
     changesLocked ||
-    runBusy ||
+    sendBusy ||
     Boolean(controlledBotId && controlledBotId !== activeBotId);
   const activeBotModelScopeKey =
     selectedView === "bot" && activeBotId && !promptLocked
@@ -1704,9 +1698,15 @@ export function BotWorkspace({
     activeBotModelScopeKey && botModelSelectionState?.scopeKey === activeBotModelScopeKey
       ? botModelSelectionState.value
       : null;
+  const failedModelSelection = activeBotDraftEntry?.failedSend?.modelSelection;
   useLayoutEffect(() => {
-    setBotModelSelectionState((prev) => (prev?.scopeKey === activeBotModelScopeKey ? prev : null));
-  }, [activeBotModelScopeKey]);
+    setBotModelSelectionState((prev) => {
+      if (prev?.scopeKey === activeBotModelScopeKey) return prev;
+      return activeBotModelScopeKey && failedModelSelection
+        ? { scopeKey: activeBotModelScopeKey, value: failedModelSelection }
+        : null;
+    });
+  }, [activeBotModelScopeKey, failedModelSelection]);
   const handleBotModelChange = useCallback(
     (targetScopeKey: string, next: BotModelSelection | null) => {
       if (
@@ -2085,6 +2085,12 @@ export function BotWorkspace({
     return [...botRuns].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
   }, [botRuns]);
 
+  const chronologicalMessages = useMemo(() => {
+    return [...botMessages].sort(compareBotChatMessages);
+  }, [botMessages]);
+
+  const activeBotConversationId =
+    activeConversationId?.trim() || chronologicalMessages.at(-1)?.conversationId?.trim() || null;
   const streamConversationId = streamingChatMessage?.conversationId?.trim() || null;
   const scopedStreamingChatMessage =
     streamingChatMessage &&
@@ -2111,7 +2117,7 @@ export function BotWorkspace({
   const activeBotIdForStop = activeBot?.botId ?? null;
   const activeBotStopMessageId =
     liveBotProgress?.messageId?.trim() || scopedStreamingChatMessage?.messageId?.trim() || null;
-  const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || runBusy);
+  const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || sendBusy);
   const botStopPending = useBotConversationStopLocked(
     activeBotIdForStop,
     stopConversationId,
@@ -3372,7 +3378,7 @@ export function BotWorkspace({
       streamingMessageLength ||
       liveProgressPhase ||
       liveProgressLabel ||
-      runBusy
+      sendBusy
     ) {
       scrollBotChatToBottom();
     }
@@ -3385,7 +3391,7 @@ export function BotWorkspace({
     streamingMessageLength,
     liveProgressPhase,
     liveProgressLabel,
-    runBusy,
+    sendBusy,
     scrollBotChatToBottom,
   ]);
 
@@ -3456,7 +3462,7 @@ export function BotWorkspace({
     const material = attachedBotMaterial ? toWireMaterialRef(attachedBotMaterial) : undefined;
     const retryKey = JSON.stringify([material, submittedModelSelection]);
     const clientMessageId =
-      live.retry?.key === retryKey ? live.retry.clientMessageId : roomRequestId();
+      live.failedSend?.key === retryKey ? live.failedSend.clientMessageId : roomRequestId();
     const upload = botFiles?.length
       ? { clientMessageId, attachments: toInputAttachments([...botFiles]) }
       : undefined;
@@ -3464,16 +3470,19 @@ export function BotWorkspace({
     if (!submitToken) return;
     const sendToken = useBotConversationSendStore
       .getState()
-      .beginSend(submittedBotId, activeBotConversationId, clientMessageId);
+      .beginSend(submittedBotId, clientMessageId);
     if (sendToken === null) return;
     setPendingStarter(null);
     setStarterUndo(null);
     setSlashDismissedAt(null);
     const restoreSubmittedDraft = (error: string | null) => {
-      if (!useBotConversationSendStore.getState().failSend(sendToken, error)) return;
-      useBotDraftStore
-        .getState()
-        .restoreFailedSubmit(submitToken, { key: retryKey, clientMessageId });
+      if (!useBotConversationSendStore.getState().endSend(sendToken)) return;
+      useBotDraftStore.getState().restoreFailedSubmit(submitToken, {
+        error,
+        key: retryKey,
+        clientMessageId,
+        modelSelection: submittedModelSelection,
+      });
     };
     const handleSendOutcome = (outcome: unknown) => {
       if (outcome === false) {
@@ -3501,7 +3510,7 @@ export function BotWorkspace({
           return;
         }
       }
-      useBotConversationSendStore.getState().completeSend(sendToken);
+      useBotConversationSendStore.getState().endSend(sendToken);
       if (submittedModelEntry) {
         setBotModelSelectionState((prev) => (prev === submittedModelEntry ? null : prev));
       }
@@ -3541,7 +3550,6 @@ export function BotWorkspace({
     }
   }, [
     activeBot,
-    activeBotConversationId,
     activeBotModelScopeKey,
     activeHandle,
     botMaterialRef,
@@ -4145,7 +4153,7 @@ export function BotWorkspace({
               chronologicalRuns.length === 0 &&
               !streamingChatMessage &&
               !liveBotProgress &&
-              !runBusy ? (
+              !sendBusy ? (
                 <div
                   className={`${AF_SURFACE_WELL} flex flex-col items-center justify-center gap-1.5 px-4 py-8 text-center text-xs text-muted-foreground`}
                 >
@@ -4540,7 +4548,7 @@ export function BotWorkspace({
                           testId="bot-chat-working-card"
                         />
                       </li>
-                    ) : runBusy ? (
+                    ) : sendBusy ? (
                       <li
                         key={`working-${activeBot.botId}-busy`}
                         data-testid="bot-chat-working"
@@ -4686,7 +4694,7 @@ export function BotWorkspace({
                     lang={lang}
                     material={botMaterialRef}
                     blocked={botMaterialBlocked}
-                    busy={runBusy}
+                    busy={sendBusy}
                     onUnlink={() => {
                       setBotMaterialBlocked(null);
                       onChangeBotMaterialRef?.(null);
@@ -5094,7 +5102,7 @@ export function BotWorkspace({
                                 (activeBot.status === "paused" &&
                                   !isPausedAllowedLocalCommand(runPrompt))
                               }
-                              aria-label={runBusy ? "전송 중..." : "보내기"}
+                              aria-label={sendBusy ? "전송 중..." : "보내기"}
                               className="ds-press"
                             />
                           )}

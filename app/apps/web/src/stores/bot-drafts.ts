@@ -1,5 +1,7 @@
 import { create } from "zustand";
+import type { BotModelSelection } from "@/components/bots/bots-api";
 import { serverOrigin } from "@/lib/api";
+import { isViewOnlyReason } from "@/lib/view-only";
 import { useBotConversationSendStore } from "./bot-conversation-send";
 import type { ComposerAttachment } from "./composer";
 import { useConnectionStore } from "./connection";
@@ -17,12 +19,14 @@ export interface BotDraftEntry {
   readonly wasFocused: boolean;
   readonly attachments: readonly ComposerAttachment[];
   readonly generation: number;
-  readonly retry?: BotDraftRetry;
+  readonly failedSend?: BotDraftFailedSend;
 }
 
-export interface BotDraftRetry {
+export interface BotDraftFailedSend {
+  readonly error: string | null;
   readonly key: string;
   readonly clientMessageId: string;
+  readonly modelSelection?: BotModelSelection;
 }
 
 export interface BotDraftSubmitToken {
@@ -48,7 +52,7 @@ const activeEditGenByBot = new Map<string, number>();
 const rekeyedScopeMap = new Map<string, string>();
 
 function isBotSendLocked(botId: string): boolean {
-  return useBotConversationSendStore.getState().hasPendingSendForBot(botId);
+  return useBotConversationSendStore.getState().pending.some((send) => send.botId === botId);
 }
 
 function buildBotDraftScopeKey(host: string, account: string, botId: string): string {
@@ -115,7 +119,10 @@ interface BotDraftStoreState {
   discardComposition: (handle: BotDraftHandle) => void;
   flushComposition: (handle: BotDraftHandle | null) => boolean;
   beginSubmit: (handle: BotDraftHandle | null) => BotDraftSubmitToken | null;
-  restoreFailedSubmit: (token: BotDraftSubmitToken | null, retry?: BotDraftRetry) => boolean;
+  restoreFailedSubmit: (
+    token: BotDraftSubmitToken | null,
+    failedSend?: BotDraftFailedSend,
+  ) => boolean;
   prefillIfEmpty: (
     callerHandle: BotDraftHandle | null,
     targetBotId: string,
@@ -365,7 +372,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
       attachments,
     };
   },
-  restoreFailedSubmit: (token, retry) => {
+  restoreFailedSubmit: (token, failedSend) => {
     if (!token) return false;
     const state = get();
     const key = resolveValidHandleKey(token.handle, state, false);
@@ -383,7 +390,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
           wasFocused: current.wasFocused,
           attachments: token.attachments,
           generation: restoredGeneration,
-          retry,
+          failedSend,
         },
       },
     }));
@@ -485,6 +492,30 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     }));
   },
 }));
+
+export function useBotDraftSendError(botId: string | null): string | null {
+  const key = useConnectionStore((state) => {
+    const account = resolveCurrentAccount(state.auth, state.accountScope);
+    return account && botId
+      ? buildBotDraftScopeKey(resolveBotDraftHost(state.hostInstanceId), account, botId)
+      : null;
+  });
+  return useBotDraftStore((state) => (key && state.entries[key]?.failedSend?.error) || null);
+}
+
+useConnectionStore.subscribe((next, prev) => {
+  if (!prev.viewOnly || next.viewOnly) return;
+  useBotDraftStore.setState(({ entries }) => ({
+    entries: Object.fromEntries(
+      Object.entries(entries).map(([key, entry]) => [
+        key,
+        entry.failedSend && isViewOnlyReason(entry.failedSend.error)
+          ? { ...entry, failedSend: { ...entry.failedSend, error: null } }
+          : entry,
+      ]),
+    ),
+  }));
+});
 
 useConnectionStore.subscribe((next, prev) => {
   if (next.auth === "unauthorized") {

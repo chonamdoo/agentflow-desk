@@ -97,11 +97,9 @@ import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
-import {
-  useBotConversationSendError,
-  useBotConversationSendStore,
-} from "@/stores/bot-conversation-send";
+import { useBotConversationSendStore } from "@/stores/bot-conversation-send";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
+import { useBotDraftSendError } from "@/stores/bot-drafts";
 import {
   getComposerDraftAuthEpoch,
   sameDraftScope,
@@ -517,13 +515,7 @@ function ScopedBotsPage({
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
-  const activeSelectedConversationId = effectiveSelectedBotId
-    ? (botTranscriptsByBotId[effectiveSelectedBotId]?.conversationId ?? null)
-    : null;
-  const activeBotSendError = useBotConversationSendError(
-    selectedRoomId ? null : effectiveSelectedBotId,
-    selectedRoomId ? null : activeSelectedConversationId,
-  );
+  const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
   const displayedDispatchError = dispatchError ?? activeBotSendError;
   const libraryEntries = effectiveSelectedBotId
     ? scopedLibrary?.botId === effectiveSelectedBotId
@@ -1523,19 +1515,17 @@ function ScopedBotsPage({
       setBotRunBusy(botId, true);
       setDispatchError(null);
       const authEpoch = getComposerDraftAuthEpoch();
-      const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
-      const pendingSend = useBotConversationSendStore
-        .getState()
-        .getEntry(botId, currentConversationId);
       const clientMessageId =
         upload?.clientMessageId ??
-        (pendingSend?.state === "pending" ? pendingSend.clientMessageId : null) ??
+        useBotConversationSendStore.getState().pending.find((send) => send.botId === botId)
+          ?.clientMessageId ??
         (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `web-${crypto.randomUUID()}`
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       const stopSendToken = useBotConversationStopStore.getState().beginSend(botId);
       let ownAnswer: BotChatMessageRow | null = null;
       try {
+        const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
         const outcome = await dispatchBotMessageOrFallback(botId, trimmed, {
           conversationId: currentConversationId,
           clientMessageId,

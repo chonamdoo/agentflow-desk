@@ -131,7 +131,8 @@ test("a refused send gives back text and attachment without a stop, and an accep
 }) => {
   test.setTimeout(90_000);
   const { server, sentTexts, expectReply } = await startWithBots(page);
-  const sends = await holdSends(page, [refuse, (route) => route.continue()]);
+  const accept = (route: Route) => route.continue();
+  const sends = await holdSends(page, [refuse, accept, accept]);
   const stops: string[] = [];
   page.on("request", (request) => {
     const { pathname } = new URL(request.url());
@@ -168,6 +169,7 @@ test("a refused send gives back text and attachment without a stop, and an accep
 
     await openBot(page, "bot-a");
     await expect(input).toBeDisabled();
+    await expect(page.getByTestId("bot-chat-working-card")).toBeVisible();
     await openBot(page, "bot-b");
     await expect(input).toBeEnabled();
 
@@ -200,6 +202,19 @@ test("a refused send gives back text and attachment without a stop, and an accep
     expect(await sentTexts("bot-a")).toHaveLength(1);
     expect(sends.clientMessageIds).toHaveLength(2);
     expect(stops).toEqual([]);
+
+    await input.fill("MSG-STOP-AFTER-RETURN");
+    await submit.click();
+    await sends.seen(2);
+    await openBot(page, "bot-b");
+    await openBot(page, "bot-a");
+    await expect(stop).toBeEnabled();
+    await stop.click();
+    await expect(stop).toBeDisabled();
+    sends.release(2);
+    await expect(input).toBeEnabled();
+    await expect(input).toHaveValue("");
+    expect(stops).not.toContain("/api/bots/bot-a");
   } finally {
     await sends.releaseAll();
     await server.stop();
@@ -233,7 +248,7 @@ test("a send with no answer gives the text back at the time limit and its retry 
     await openBot(page, "bot-b");
     await expect(input).toBeEnabled();
 
-    await page.clock.fastForward(31_000);
+    await page.clock.fastForward(61_000);
     await expect(error).toHaveCount(0);
     await openBot(page, "bot-a");
     await expect(input).toBeEnabled();

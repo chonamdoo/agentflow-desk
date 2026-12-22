@@ -20,6 +20,7 @@ import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspac
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
+import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import { BotsPage } from "@/routes/bots";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useBotDraftStore } from "@/stores/bot-drafts";
@@ -93,6 +94,7 @@ afterEach(() => {
     seq: 0,
     hostInstanceId: null,
     accountScope: null,
+    viewOnly: false,
   });
 });
 
@@ -1192,6 +1194,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     }
   });
 
+  const UNSEEN_MODEL = { provider: "unseen-provider", accountId: "acct-9", model: "unseen-1" };
+
   function mountBotPage() {
     useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-1", accountScope: "user-1" });
     useBotDraftStore.getState().purgeAll();
@@ -1218,9 +1222,11 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     };
     const sends: {
       readonly clientMessageId: string;
+      readonly modelSelection: unknown;
       readonly reply: PromiseWithResolvers<Response>;
     }[] = [];
     const stopPosts: string[] = [];
+    const patches: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const rawUrl =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -1258,9 +1264,17 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       if (pathname === "/api/bots/bot-dup/messages" && method === "POST") {
         const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
         const reply = Promise.withResolvers<Response>();
-        sends.push({ clientMessageId: String(body.clientMessageId ?? ""), reply });
+        sends.push({
+          clientMessageId: String(body.clientMessageId ?? ""),
+          modelSelection: body.modelSelection,
+          reply,
+        });
         return reply.promise;
       }
+      if (pathname === "/api/bots/bot-dup/chat-models") {
+        return jsonResponse({ models: [{ ...UNSEEN_MODEL, label: "Unseen One" }] });
+      }
+      if (method === "PATCH") patches.push(pathname);
       if (pathname === "/api/bots/bot-dup/runs" && method === "POST") {
         return jsonResponse({
           run: {
@@ -1349,6 +1363,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       server,
       sends,
       stopPosts,
+      patches,
       input,
       stopBtn,
       submit,
@@ -1485,6 +1500,104 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     back.unmount();
   });
 
+  it("shows the running send and can stop it after leaving and coming back", async () => {
+    const page = mountBotPage();
+    page.server.rows = [];
+    await waitFor(() => expect(page.input()).toBeTruthy());
+    const send = await page.submit("떠난 뒤 멈춤");
+    page.view.unmount();
+    const hold = Promise.withResolvers<void>();
+    page.server.hold = hold.promise;
+    const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await waitFor(() => expect(page.input()).toBeTruthy());
+    expect(screen.getByTestId("bot-chat-working-card")).toBeTruthy();
+    expect(screen.queryByText("Dup Bot와 대화를 시작하세요")).toBeNull();
+    expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+
+    page.server.rows = [page.row("u-0", 1, "user"), page.row("m-0", 2, "assistant")];
+    await act(async () => {
+      hold.resolve();
+      await hold.promise;
+    });
+    await page.ready();
+    expect(page.stopBtn().disabled).toBe(false);
+    fireEvent.click(page.stopBtn());
+    expect(page.stopBtn().disabled).toBe(true);
+    expect(page.stopPosts).toHaveLength(0);
+
+    const user = page.row("u-1", 3, "user");
+    const answer = page.row("m-1", 4, "assistant", true);
+    page.server.rows = [...page.server.rows, user, answer];
+    await page.settle(send, page.accepted(user, answer));
+    expect(page.stopPosts).toEqual(["/api/bots/bot-dup/conversations/conv-dup/stop"]);
+    expect(page.patches).toEqual([]);
+    back.unmount();
+  });
+
+  it("sends the restored text again with the same model after leaving and coming back", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const picker = () => {
+      const trigger = screen
+        .getByTestId("bot-run-form")
+        .querySelector<HTMLButtonElement>('.message-role-options button[aria-haspopup="menu"]');
+      if (!trigger) throw new Error("expected the model picker");
+      return trigger;
+    };
+    fireEvent.keyDown(picker(), { key: "Enter" });
+    fireEvent.click(await screen.findByText("Unseen One"));
+    await waitFor(() => expect(picker().textContent).toContain("unseen-1"));
+    const first = await page.submit("고른 모델로 전송");
+    expect(first.modelSelection).toEqual(UNSEEN_MODEL);
+    page.view.unmount();
+    const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await page.ready();
+    expect(picker().textContent).not.toContain("unseen-1");
+    await page.settle(first, new TypeError("network lost after server commit"));
+    expect(page.input().value).toBe("고른 모델로 전송");
+    expect(picker().textContent).toContain("unseen-1");
+
+    const retry = await page.submit("고른 모델로 전송");
+    expect(retry.modelSelection).toEqual(UNSEEN_MODEL);
+    expect(retry.clientMessageId).toBe(first.clientMessageId);
+    await page.settle(
+      retry,
+      page.accepted(page.row("u-1", 3, "user"), page.row("m-1", 4, "assistant")),
+    );
+    expect(picker().textContent).not.toContain("unseen-1");
+    back.unmount();
+  });
+
+  it("drops the refusal when the restored text is edited", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("고칠 글");
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
+    fireEvent.change(page.input(), { target: { value: "" } });
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    page.view.unmount();
+  });
+
+  it("drops a view-only refusal but keeps the text when the device may send again", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("권한 회복 뒤 보낼 글");
+    await page.settle(
+      send,
+      jsonResponse({ error: { code: "readonly_forbidden", message: "Read-only." } }, 403),
+    );
+    expect(useConnectionStore.getState().viewOnly).toBe(true);
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe(VIEW_ONLY_CHANGE_REASON);
+    act(() => {
+      useConnectionStore.setState({ viewOnly: false });
+    });
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    expect(page.input().disabled).toBe(false);
+    expect(page.input().value).toBe("권한 회복 뒤 보낼 글");
+    page.view.unmount();
+  });
+
   it("reuses the message id for an untouched first message and not for text typed again", async () => {
     const page = mountBotPage();
     const hold = Promise.withResolvers<void>();
@@ -1505,12 +1618,15 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     page.view.unmount();
   });
 
-  it("gives the next user neither the text nor the error of a send refused after the switch", async () => {
+  it.each([
+    ["the account changed", { accountScope: "user-2" }],
+    ["only the sign-in period changed", {}],
+  ])("gives nothing back from a send refused after %s", async (_name, change) => {
     const page = mountBotPage();
     await page.ready();
     const send = await page.submit("이전 사용자 원문");
     act(() => {
-      useConnectionStore.setState({ accountScope: "user-2" });
+      useConnectionStore.setState(change);
       useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
     });
     await page.ready();
