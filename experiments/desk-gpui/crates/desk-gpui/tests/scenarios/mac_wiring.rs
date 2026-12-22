@@ -8,8 +8,8 @@ use crate::theme::ThemeMode;
 use desk_protocol::{CreateBotRequest, StartSessionOutcome, StartSessionRequest, WhenBusy};
 use gpui::observe::ObservedNode;
 use gpui::{
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
-    ScrollDelta, ScrollWheelEvent,
+    EntityInputHandler, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PlatformInput, ScrollDelta, ScrollWheelEvent,
 };
 
 const MODEL: &str = "claude-sonnet-4-6";
@@ -462,6 +462,7 @@ async fn result_checklist(
             screen.shows(cx, Target::Text(crate::result_checklist::OFFLINE_NOTICE))
         })
         .await?;
+    screen.capture(cx, "2-checklist-offline")?;
     screen.place(cx, Target::Text("린트 통과 확인")).await?;
     screen.click_at(cx, toggle_position(probe).ok_or("no toggle")?)?;
     screen.settle(cx).await?;
@@ -574,6 +575,7 @@ async fn material(
                 })?)
         })
         .await?;
+    screen.capture(cx, "3-material-error")?;
     let turns = || server.sql("SELECT count(*) FROM bot_chat_messages WHERE role='user'");
     expect(turns()? == "0", || "the refused material was stored".into())?;
     let listed = server.call("GET", &format!("/api/projects/{project}/materials"), None)?;
@@ -590,6 +592,7 @@ async fn material(
             })
         })
         .map_err(text)?;
+    screen.capture(cx, "3-material-loading")?;
     screen.requested(cx, &send, 1).await?;
     screen
         .click(cx, Target::Id("bots-material-refresh"))
@@ -619,7 +622,8 @@ async fn connections(cx: &mut AsyncApp, screen: &Screen<'_>) -> Result<(), Strin
         .wait(cx, "connections screen", |cx| {
             screen.app(cx, |app, _| app.center_mode == CenterMode::Connections)
         })
-        .await
+        .await?;
+    screen.capture(cx, "6-connections")
 }
 
 async fn fresh_pm(
@@ -707,6 +711,7 @@ async fn fresh_pm(
             })
         })
         .await?;
+    screen.capture(cx, "4-fresh-pm-empty")?;
     let archived = server
         .runtime
         .block_on(server.client.get_session_snapshot(&old, Some(1)))
@@ -906,6 +911,11 @@ async fn read_aloud(
         doc.voice.read_aloud.enabled
     })
     .await?;
+    let voice_pos = screen
+        .place(cx, Target::Id("settings-voice-ra-enabled"))
+        .await?;
+    screen.scroll(cx, voice_pos, -140.)?;
+    screen.settle(cx).await?;
     screen.capture(cx, "7-voice")?;
     turn(cx, "읽어 줄 질문").await?;
     let words = spoken();
@@ -1013,6 +1023,7 @@ async fn followups(
             screen.shows_part(cx, "지금은 보낼 수 없습니다")
         })
         .await?;
+    screen.capture(cx, "7-followups-error")?;
     expect(screen.relay.requests(&send) == 0, || {
         "a chip without a model sent a message".into()
     })?;
@@ -1069,6 +1080,78 @@ async fn followups(
     screen
         .wait(cx, "follow-up stored", |_| Ok(stored()? == "1"))
         .await
+}
+
+async fn readonly_state(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
+    server: &Server<'_>,
+    probe: &crate::genui_view::GenUiLayoutProbe,
+    bot: &str,
+    project: &str,
+) -> Result<(), String> {
+    let ro_token = provision_mobile_token_named(
+        server.base_url,
+        server.token,
+        "mobile:readonly",
+        "GPUI-2561-RO",
+    )?;
+    let ro_client = DeskConfig::new(server.base_url, &ro_token)
+        .and_then(DeskClient::new)
+        .map_err(text)?;
+    let pm_err = server
+        .runtime
+        .block_on(ro_client.start_fresh_project_pm(project, "pm-ro-check"))
+        .err()
+        .ok_or_else(|| "read-only token was allowed to start fresh PM".to_owned())?;
+    expect(pm_err.is_forbidden(), || {
+        format!("read-only PM refusal was not 403: {pm_err}")
+    })?;
+
+    connect(screen.win, &screen.relay.url, &ro_token)?;
+    connected(cx, screen.win, true).await?;
+    open(cx, screen.win, BackendMsg::SelectBot(bot.to_owned())).await?;
+    screen
+        .wait(cx, "readonly checklist loaded", |cx| {
+            screen.shows(cx, Target::Text(crate::result_checklist::NON_TRUTH_NOTE))
+        })
+        .await?;
+    screen.place(cx, Target::Text("린트 통과 확인")).await?;
+    screen.click_at(cx, toggle_position(probe).ok_or("no toggle")?)?;
+    screen
+        .wait(cx, "readonly checklist refusal", |cx| {
+            screen.shows(cx, Target::Text(crate::result_checklist::READ_ONLY_NOTICE))
+        })
+        .await?;
+    screen.capture(cx, "9-readonly-checklist")?;
+    if !screen.shows(cx, Target::Id("bots-inspector-tab-1"))? {
+        screen
+            .click(cx, Target::Id("bots-inspector-toggle-btn"))
+            .await?;
+    }
+    screen.click(cx, Target::Id("bots-inspector-tab-1")).await?;
+    screen
+        .win
+        .handle
+        .update(cx, |_, window, cx| {
+            screen.win.app.update(cx, |app, cx| {
+                app.bots_pane.update(cx, |pane, cx| {
+                    pane.focus_handle.focus(window);
+                    pane.replace_text_in_range(None, "권한 확인", window, cx);
+                });
+            });
+            window.draw(cx).clear();
+            window.dispatch_keystroke(Keystroke::parse("enter").expect("enter"), cx);
+        })
+        .map_err(text)?;
+    screen
+        .wait(cx, "readonly composer lock", |cx| {
+            screen.app(cx, |app, cx| {
+                app.bots_pane.read(cx).read_only_send_reason().is_some()
+            })
+        })
+        .await?;
+    screen.capture(cx, "9-readonly")
 }
 
 pub(super) async fn run(
@@ -1250,6 +1333,10 @@ pub(super) async fn run(
     note(
         "follow-ups and web language",
         followups(cx, &screen, &server, &session_id).await,
+    );
+    note(
+        "read-only refusal",
+        readonly_state(cx, &screen, &server, &probe, &bot, &project).await,
     );
 
     win.shutdown(cx);
