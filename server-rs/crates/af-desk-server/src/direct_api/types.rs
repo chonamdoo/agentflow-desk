@@ -42,7 +42,8 @@ pub struct DirectApiSecret(Zeroizing<String>);
 
 impl DirectApiSecret {
     pub fn new(raw: String) -> Result<Self, DirectApiError> {
-        let trimmed = raw.trim();
+        let zeroed = Zeroizing::new(raw);
+        let trimmed = zeroed.trim();
         if trimmed.is_empty() {
             return Err(DirectApiError::new(
                 "account_unavailable",
@@ -105,11 +106,6 @@ pub struct DirectApiCallContext {
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
     pub initiator_kind: UsageInitiatorKind,
-    pub scope_paused: bool,
-    pub project_paused: bool,
-    pub preferred_harness: Option<String>,
-    pub preferred_model: Option<String>,
-    pub preferred_account_id: Option<String>,
     pub turn_pin: Option<DirectApiTurnPin>,
 }
 
@@ -135,6 +131,7 @@ pub struct DirectApiToolDef {
 #[derive(Clone, PartialEq, Eq)]
 pub struct DirectApiToolCall {
     pub id: String,
+    pub wire_id: Option<String>,
     pub name: String,
     pub arguments: Value,
 }
@@ -142,6 +139,7 @@ pub struct DirectApiToolCall {
 #[derive(Clone, PartialEq, Eq)]
 pub struct DirectApiToolResult {
     pub call_id: String,
+    pub wire_id: Option<String>,
     pub name: String,
     pub content: String,
 }
@@ -195,6 +193,7 @@ pub struct DirectApiResponse {
     pub text: String,
     pub tool_calls: Vec<DirectApiToolCall>,
     pub stop_reason: DirectApiStopReason,
+    pub stop_reason_detail: Option<String>,
     pub usage: DirectApiTokenUsage,
     pub provider_payload: Option<Value>,
 }
@@ -248,6 +247,10 @@ impl DirectApiError {
 
     pub(crate) fn from_db(err: af_desk_db::DbError) -> Self {
         match err {
+            af_desk_db::DbError::InvalidInput {
+                code: af_desk_db::DIRECT_API_PRICING_UNAVAILABLE,
+                message,
+            } => Self::new(af_desk_db::DIRECT_API_PRICING_UNAVAILABLE, 503, message),
             af_desk_db::DbError::InvalidInput { code, message } => Self::new(code, 400, message),
             af_desk_db::DbError::Forbidden { code, message } => Self::new(code, 403, message),
             af_desk_db::DbError::ForbiddenForBot { code, message, .. } => {
@@ -284,16 +287,16 @@ impl DirectApiError {
     }
 
     pub(crate) fn provider_http_status(status: u16) -> Self {
-        let code = match status {
-            401 | 403 => "direct_api_auth_failed",
-            429 => "direct_api_rate_limited",
-            300..=399 => "direct_api_redirect_forbidden",
-            _ => "direct_api_provider_error",
+        let (code, desk_status) = match status {
+            401 | 403 => ("direct_api_auth_failed", 502),
+            429 => ("direct_api_rate_limited", 429),
+            300..=399 => ("direct_api_redirect_forbidden", 502),
+            _ => ("direct_api_provider_error", 502),
         };
         Self::new(
             code,
-            status,
-            format!("Direct API request failed with HTTP status {status}"),
+            desk_status,
+            format!("Direct API upstream request failed with status {status}"),
         )
     }
 

@@ -45,21 +45,25 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
             DirectApiMessage::Assistant {
                 text,
                 tool_calls,
-                provider_payload: _,
+                provider_payload,
             } => {
-                let mut blocks = Vec::new();
-                if !text.is_empty() {
-                    blocks.push(json!({"type": "text", "text": text}));
+                if let Some(Value::Array(raw_blocks)) = provider_payload {
+                    messages.push(json!({"role": "assistant", "content": raw_blocks}));
+                } else {
+                    let mut blocks = Vec::new();
+                    if !text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                    for tc in tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments,
+                        }));
+                    }
+                    messages.push(json!({"role": "assistant", "content": blocks}));
                 }
-                for tc in tool_calls {
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": tc.id,
-                        "name": tc.name,
-                        "input": tc.arguments,
-                    }));
-                }
-                messages.push(json!({"role": "assistant", "content": blocks}));
             }
             DirectApiMessage::ToolResults(results) => {
                 let blocks: Vec<Value> = results
@@ -195,6 +199,7 @@ pub(crate) fn parse_response(
                     .ok_or_else(|| DirectApiError::invalid_response("tool_use missing input"))?;
                 tool_calls.push(DirectApiToolCall {
                     id: id.to_string(),
+                    wire_id: Some(id.to_string()),
                     name: name.to_string(),
                     arguments: input,
                 });
@@ -202,7 +207,8 @@ pub(crate) fn parse_response(
             _ => {}
         }
     }
-    let stop_reason = match root.get("stop_reason").and_then(Value::as_str) {
+    let raw_stop = root.get("stop_reason").and_then(Value::as_str);
+    let stop_reason = match raw_stop {
         Some("end_turn") => DirectApiStopReason::EndTurn,
         Some("tool_use") => DirectApiStopReason::ToolUse,
         Some("max_tokens") => DirectApiStopReason::MaxTokens,
@@ -213,7 +219,8 @@ pub(crate) fn parse_response(
         text: text_parts.join(""),
         tool_calls,
         stop_reason,
+        stop_reason_detail: raw_stop.map(ToString::to_string),
         usage,
-        provider_payload: None,
+        provider_payload: Some(Value::Array(content.clone())),
     })
 }

@@ -7,6 +7,8 @@ use af_desk_db::{
 
 use super::types::{DirectApiError, DirectApiRuntime};
 
+const IMPLICIT_TOOL_OVERHEAD_TOKENS: i64 = 256;
+
 pub trait DirectApiPricingCatalog: Send + Sync {
     fn lookup_rates(&self, runtime: DirectApiRuntime, model: &str) -> Option<DirectApiTokenRates>;
 }
@@ -46,11 +48,15 @@ pub(crate) fn validate_rates(rates: &DirectApiTokenRates) -> Result<(), DirectAp
     if rates.rate_revision <= 0 {
         return Err(pricing_unavailable("rate_revision must be positive"));
     }
+    if rates.input_micro_usd_per_m <= 0 {
+        return Err(pricing_unavailable("input rate must be positive"));
+    }
+    if rates.output_micro_usd_per_m <= 0 {
+        return Err(pricing_unavailable("output rate must be positive"));
+    }
     for (rate, label) in [
-        (rates.input_micro_usd_per_m, "input"),
         (rates.cache_read_micro_usd_per_m, "cache_read"),
         (rates.cache_write_micro_usd_per_m, "cache_write"),
-        (rates.output_micro_usd_per_m, "output"),
         (rates.reasoning_micro_usd_per_m, "reasoning"),
     ] {
         if rate < 0 {
@@ -89,7 +95,10 @@ pub(crate) fn compute_max_reservation_micro_usd(
         None => {
             let body_len = i64::try_from(request_body_bytes)
                 .map_err(|_| pricing_unavailable("request body size overflowed i64"))?;
-            body_len.max(1)
+            body_len
+                .max(1)
+                .checked_add(IMPLICIT_TOOL_OVERHEAD_TOKENS)
+                .ok_or_else(|| pricing_unavailable("implicit input token bound overflowed i64"))?
         }
     };
     let worst_input_rate = rates

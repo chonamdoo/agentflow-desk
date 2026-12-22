@@ -55,8 +55,8 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
                             "name": tc.name,
                             "args": tc.arguments,
                         });
-                        if !tc.id.is_empty() {
-                            fc["id"] = Value::String(tc.id.clone());
+                        if let Some(wire_id) = tc.wire_id.as_deref().filter(|s| !s.is_empty()) {
+                            fc["id"] = Value::String(wire_id.to_string());
                         }
                         parts.push(json!({"functionCall": fc}));
                     }
@@ -71,8 +71,8 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
                             "name": res.name,
                             "response": {"result": res.content},
                         });
-                        if !res.call_id.is_empty() {
-                            fr["id"] = Value::String(res.call_id.clone());
+                        if let Some(wire_id) = res.wire_id.as_deref().filter(|s| !s.is_empty()) {
+                            fr["id"] = Value::String(wire_id.to_string());
                         }
                         json!({"functionResponse": fr})
                     })
@@ -145,6 +145,49 @@ fn optional_non_negative_i64(
     }
 }
 
+fn is_refusal_or_limit_finish_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some("SAFETY" | "MAX_TOKENS" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII")
+    )
+}
+
+fn resolve_candidates_tokens(
+    usage_obj: &serde_json::Map<String, Value>,
+    raw_prompt: i64,
+    tool_use_prompt_tokens: i64,
+    thoughts_tokens: i64,
+    allow_contentless_zero: bool,
+) -> Result<i64, DirectApiError> {
+    if let Some(val) = usage_obj.get("candidatesTokenCount")
+        && !val.is_null()
+    {
+        let parsed = val.as_i64().ok_or_else(|| {
+            DirectApiError::invalid_response("Invalid usage field 'candidatesTokenCount'")
+        })?;
+        if parsed < 0 {
+            return Err(DirectApiError::invalid_response(
+                "Usage field 'candidatesTokenCount' must be non-negative",
+            ));
+        }
+        return Ok(parsed);
+    }
+    if let Some(total) = usage_obj.get("totalTokenCount").and_then(Value::as_i64) {
+        let accounted = raw_prompt
+            .checked_add(tool_use_prompt_tokens)
+            .and_then(|v| v.checked_add(thoughts_tokens))
+            .ok_or_else(|| DirectApiError::invalid_response("Google token sum overflowed"))?;
+        if accounted == total {
+            return Ok(0);
+        }
+    } else if allow_contentless_zero {
+        return Ok(0);
+    }
+    Err(DirectApiError::invalid_response(
+        "Missing usage field 'candidatesTokenCount'",
+    ))
+}
+
 pub(crate) fn parse_response(
     response: &DirectApiHttpResponse,
 ) -> Result<DirectApiResponse, DirectApiError> {
@@ -173,12 +216,58 @@ pub(crate) fn parse_response(
             "cachedContentTokenCount exceeded promptTokenCount",
         ));
     }
-    let candidates_tokens = required_non_negative_i64(usage_obj, "candidatesTokenCount")?;
     let thoughts_tokens = optional_non_negative_i64(usage_obj, "thoughtsTokenCount")?;
     let tool_use_prompt_tokens = optional_non_negative_i64(usage_obj, "toolUsePromptTokenCount")?;
     let input_tokens = (raw_prompt - cached)
         .checked_add(tool_use_prompt_tokens)
         .ok_or_else(|| DirectApiError::invalid_response("Google input token sum overflowed"))?;
+    let block_reason = root
+        .get("promptFeedback")
+        .and_then(|pf| pf.get("blockReason"))
+        .and_then(Value::as_str);
+    let candidate = root
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first());
+    if candidate.is_none() {
+        if let Some(reason) = block_reason {
+            let candidates_tokens = resolve_candidates_tokens(
+                usage_obj,
+                raw_prompt,
+                tool_use_prompt_tokens,
+                thoughts_tokens,
+                true,
+            )?;
+            let usage = DirectApiTokenUsage {
+                input_tokens,
+                cache_read_tokens: cached,
+                cache_write_tokens: 0,
+                output_tokens: candidates_tokens,
+                reasoning_tokens: thoughts_tokens,
+            };
+            return Ok(DirectApiResponse {
+                text: String::new(),
+                tool_calls: Vec::new(),
+                stop_reason: DirectApiStopReason::Safety,
+                stop_reason_detail: Some(reason.to_string()),
+                usage,
+                provider_payload: None,
+            });
+        }
+        return Err(DirectApiError::invalid_response(
+            "Missing candidate in Google response",
+        ));
+    }
+    let candidate = candidate.expect("checked above");
+    let finish_reason = candidate.get("finishReason").and_then(Value::as_str);
+    let allow_contentless = is_refusal_or_limit_finish_reason(finish_reason);
+    let candidates_tokens = resolve_candidates_tokens(
+        usage_obj,
+        raw_prompt,
+        tool_use_prompt_tokens,
+        thoughts_tokens,
+        allow_contentless,
+    )?;
     let usage = DirectApiTokenUsage {
         input_tokens,
         cache_read_tokens: cached,
@@ -186,23 +275,25 @@ pub(crate) fn parse_response(
         output_tokens: candidates_tokens,
         reasoning_tokens: thoughts_tokens,
     };
-    let candidate = root
-        .get("candidates")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .ok_or_else(|| DirectApiError::invalid_response("Missing candidate in Google response"))?;
     let raw_content = candidate.get("content").cloned();
     let parts = candidate
         .get("content")
         .and_then(|c| c.get("parts"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            DirectApiError::invalid_response("Missing content parts in Google response")
-        })?;
+        .and_then(Value::as_array);
+    let parts_slice = match parts {
+        Some(list) => list.as_slice(),
+        None if allow_contentless => &[],
+        None => {
+            return Err(DirectApiError::invalid_response(
+                "Missing content parts in Google response",
+            ));
+        }
+    };
     let mut text_parts = Vec::new();
     let mut tool_calls = Vec::new();
-    for (idx, part) in parts.iter().enumerate() {
-        if let Some(text) = part.get("text").and_then(Value::as_str) {
+    for (idx, part) in parts_slice.iter().enumerate() {
+        let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+        if !is_thought && let Some(text) = part.get("text").and_then(Value::as_str) {
             text_parts.push(text);
         }
         if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
@@ -215,29 +306,34 @@ pub(crate) fn parse_response(
                 .get("args")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-            let id = fc
+            let wire_id = fc
                 .get("id")
                 .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("fc-{idx}"));
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
+            let local_id = wire_id.clone().unwrap_or_else(|| format!("fc-{idx}"));
             tool_calls.push(DirectApiToolCall {
-                id,
+                id: local_id,
+                wire_id,
                 name: name.to_string(),
                 arguments: args,
             });
         }
     }
-    let stop_reason = match candidate.get("finishReason").and_then(Value::as_str) {
+    let stop_reason = match finish_reason {
         Some("STOP") if !tool_calls.is_empty() => DirectApiStopReason::ToolUse,
         Some("STOP") => DirectApiStopReason::EndTurn,
         Some("MAX_TOKENS") => DirectApiStopReason::MaxTokens,
-        Some("SAFETY") => DirectApiStopReason::Safety,
+        Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII") => {
+            DirectApiStopReason::Safety
+        }
         _ => DirectApiStopReason::Other,
     };
     Ok(DirectApiResponse {
         text: text_parts.join(""),
         tool_calls,
         stop_reason,
+        stop_reason_detail: finish_reason.map(ToString::to_string),
         usage,
         provider_payload: raw_content,
     })

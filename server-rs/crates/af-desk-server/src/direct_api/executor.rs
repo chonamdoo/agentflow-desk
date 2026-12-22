@@ -16,8 +16,8 @@ use af_vault::keystore::MasterKeyStore;
 use tokio::sync::{Mutex, watch};
 
 use super::policy::{
-    LivePolicyState, evaluate_binding_and_model, evaluate_stop_disabled_flag_host_owner,
-    verify_turn_pin,
+    LivePolicyState, evaluate_binding_and_pin, evaluate_model_via_effective_policy,
+    evaluate_pre_binding, verify_turn_pin,
 };
 use super::pricing::{
     DirectApiPricingCatalog, compute_max_reservation_micro_usd, pricing_unavailable,
@@ -32,21 +32,11 @@ use super::types::{
 };
 use super::{anthropic_messages, google_generate_content, openai_responses};
 
+pub type DirectApiKeyFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<DirectApiSecret, DirectApiError>> + Send + 'a>>;
+
 pub trait DirectApiKeyProvider: Send + Sync {
-    fn load_verified_key(&self, account_id: &str) -> Result<DirectApiSecret, DirectApiError>;
-}
-
-pub trait DirectApiExecutor: Send + Sync {
-    fn from_config(config: DirectApiExecutorConfig) -> Self
-    where
-        Self: Sized;
-
-    fn execute<'a>(
-        &'a self,
-        call: &'a DirectApiCallContext,
-        request: &'a DirectApiRequest,
-        cancel_rx: Option<&'a mut watch::Receiver<bool>>,
-    ) -> Pin<Box<dyn Future<Output = Result<DirectApiCallOutcome, DirectApiError>> + Send + 'a>>;
+    fn load_verified_key<'a>(&'a self, account_id: &'a str) -> DirectApiKeyFuture<'a>;
 }
 
 pub struct VaultDirectApiKeyProvider {
@@ -56,46 +46,61 @@ pub struct VaultDirectApiKeyProvider {
 }
 
 impl DirectApiKeyProvider for VaultDirectApiKeyProvider {
-    fn load_verified_key(&self, account_id: &str) -> Result<DirectApiSecret, DirectApiError> {
-        let registrations = self
-            .db
-            .provider_account_key_registrations()
-            .map_err(DirectApiError::from_db)?;
-        let expected_registration = registrations
-            .into_iter()
-            .find(|(id, _)| id == account_id)
-            .map(|(_, reg)| reg)
-            .ok_or_else(|| {
+    fn load_verified_key<'a>(&'a self, account_id: &'a str) -> DirectApiKeyFuture<'a> {
+        let db = Arc::clone(&self.db);
+        let data_dir = self.data_dir.clone();
+        let keystore = Arc::clone(&self.keystore);
+        let account_id = account_id.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let registrations = db
+                    .provider_account_key_registrations()
+                    .map_err(DirectApiError::from_db)?;
+                let expected_registration = registrations
+                    .into_iter()
+                    .find(|(id, _)| id == &account_id)
+                    .map(|(_, reg)| reg)
+                    .ok_or_else(|| {
+                        DirectApiError::new(
+                            "account_unavailable",
+                            409,
+                            "Direct API account has no registered key",
+                        )
+                    })?;
+                let key_name = format!("provider.{account_id}.apiKey");
+                let file = KeychainOnlyFile::new(&data_dir, keystore);
+                let entry = file.get(&key_name).map_err(|_| {
+                    DirectApiError::new(
+                        "capability_unavailable",
+                        503,
+                        "Direct API credential store is unavailable",
+                    )
+                })?;
+                let Some(entry) = entry else {
+                    return Err(DirectApiError::new(
+                        "account_unavailable",
+                        409,
+                        "Direct API credential is missing",
+                    ));
+                };
+                if entry.registration != expected_registration {
+                    return Err(DirectApiError::new(
+                        DIRECT_API_BINDING_CHANGED,
+                        409,
+                        "Direct API credential registration mismatch",
+                    ));
+                }
+                DirectApiSecret::from_zeroizing(entry.value)
+            })
+            .await
+            .map_err(|_| {
                 DirectApiError::new(
-                    "account_unavailable",
-                    409,
-                    "Direct API account has no registered key",
+                    "direct_api_ledger_error",
+                    500,
+                    "Direct API credential loader task failed",
                 )
-            })?;
-        let key_name = format!("provider.{account_id}.apiKey");
-        let file = KeychainOnlyFile::new(&self.data_dir, Arc::clone(&self.keystore));
-        let entry = file.get(&key_name).map_err(|_| {
-            DirectApiError::new(
-                "capability_unavailable",
-                503,
-                "Direct API credential store is unavailable",
-            )
-        })?;
-        let Some(entry) = entry else {
-            return Err(DirectApiError::new(
-                "account_unavailable",
-                409,
-                "Direct API credential is missing",
-            ));
-        };
-        if entry.registration != expected_registration {
-            return Err(DirectApiError::new(
-                DIRECT_API_BINDING_CHANGED,
-                409,
-                "Direct API credential registration mismatch",
-            ));
-        }
-        DirectApiSecret::from_zeroizing(entry.value)
+            })?
+        })
     }
 }
 
@@ -160,12 +165,40 @@ fn parse_response_for_runtime(
     }
 }
 
-fn load_live_state_and_binding(
+fn map_binding_load_error(err: af_desk_db::DbError, is_follow_up: bool) -> DirectApiError {
+    if is_follow_up {
+        let code = match &err {
+            af_desk_db::DbError::NotFound { code, .. }
+            | af_desk_db::DbError::Conflict { code, .. }
+            | af_desk_db::DbError::InvalidInput { code, .. }
+            | af_desk_db::DbError::Forbidden { code, .. }
+            | af_desk_db::DbError::ForbiddenForBot { code, .. } => *code,
+            _ => return DirectApiError::from_db(err),
+        };
+        if matches!(
+            code,
+            "provider_account_not_found"
+                | "provider_account_key_missing"
+                | "binding_not_found"
+                | "bot_binding_missing"
+                | "direct_api_binding_invalid"
+        ) {
+            return DirectApiError::new(
+                DIRECT_API_BINDING_CHANGED,
+                409,
+                "Direct API binding changed or became unavailable before follow-up call",
+            );
+        }
+    }
+    DirectApiError::from_db(err)
+}
+
+fn load_live_state_and_binding_sync(
     db: &DeskDb,
     data_dir: &Path,
     host_mode: HostMode,
     call: &DirectApiCallContext,
-    capability_gate: &dyn DirectApiCapabilityGate,
+    capability_available: bool,
 ) -> Result<(LivePolicyState, af_desk_db::DirectApiBindingSnapshot), DirectApiError> {
     let settings = try_read_settings_json(data_dir).map_err(|_| {
         DirectApiError::new(
@@ -174,35 +207,66 @@ fn load_live_state_and_binding(
             "Failed to read settings for direct API policy check",
         )
     })?;
-    let live = LivePolicyState::load(db, settings, host_mode)?;
-    evaluate_stop_disabled_flag_host_owner(
-        &live,
-        call,
-        capability_gate.is_runtime_available(call.runtime),
+    let live = LivePolicyState::load(
+        db,
+        settings,
+        host_mode,
+        &call.bot_id,
+        call.project_id.as_deref(),
     )?;
-    if call.turn_pin.is_none() {
-        let model = call.model.trim();
-        if model.is_empty() || model.eq_ignore_ascii_case("default") {
-            return Err(DirectApiError::invalid_model(
-                "Direct API calls require an explicit model",
-            ));
-        }
+    evaluate_pre_binding(&live, call, capability_available)?;
+    let is_follow_up = call.turn_pin.is_some();
+    if !is_follow_up {
+        evaluate_model_via_effective_policy(&live, call)?;
     }
     let binding = db
         .load_verified_direct_api_binding(&call.bot_id)
-        .map_err(|err| {
-            if call.turn_pin.is_some() {
-                DirectApiError::new(
-                    DIRECT_API_BINDING_CHANGED,
-                    409,
-                    "Direct API binding changed or became unavailable before follow-up call",
-                )
-            } else {
-                DirectApiError::from_db(err)
-            }
-        })?;
-    evaluate_binding_and_model(&live, call, &binding)?;
+        .map_err(|err| map_binding_load_error(err, is_follow_up))?;
+    evaluate_binding_and_pin(db, &live, call, &binding)?;
     Ok((live, binding))
+}
+
+async fn load_live_state_and_binding(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    host_mode: HostMode,
+    call: &DirectApiCallContext,
+    capability_gate: &dyn DirectApiCapabilityGate,
+) -> Result<(LivePolicyState, af_desk_db::DirectApiBindingSnapshot), DirectApiError> {
+    let db = Arc::clone(db);
+    let data_dir = data_dir.to_path_buf();
+    let call = call.clone();
+    let capability_available = capability_gate.is_runtime_available(call.runtime);
+    tokio::task::spawn_blocking(move || {
+        load_live_state_and_binding_sync(&db, &data_dir, host_mode, &call, capability_available)
+    })
+    .await
+    .map_err(|_| {
+        DirectApiError::new(
+            "direct_api_ledger_error",
+            500,
+            "Direct API policy evaluation task failed",
+        )
+    })?
+}
+
+fn release_never_attempted(db: &DeskDb, permit_id: &DirectApiCallId) {
+    if let Err(err) = db.release_direct_api_call(permit_id, DirectApiReleaseReason::NeverAttempted)
+    {
+        eprintln!("direct_api: failed to release reservation: {err}");
+    }
+}
+
+fn mark_unknown_outcome(db: &DeskDb, permit_id: &DirectApiCallId) {
+    if let Err(err) = db.mark_direct_api_call_unknown(permit_id) {
+        eprintln!("direct_api: failed to mark reservation unknown: {err}");
+    }
+}
+
+async fn wait_for_cancel_only(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 pub struct DirectApiExecutorConfig {
@@ -225,6 +289,19 @@ pub struct DirectApiCallExecutor {
     account_lock: Arc<Mutex<()>>,
     host_mode: HostMode,
     capability_gate: Arc<dyn DirectApiCapabilityGate>,
+}
+
+pub trait DirectApiExecutor: Send + Sync {
+    fn from_config(config: DirectApiExecutorConfig) -> Self
+    where
+        Self: Sized;
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a DirectApiCallContext,
+        request: &'a DirectApiRequest,
+        cancel_rx: Option<&'a mut watch::Receiver<bool>>,
+    ) -> Pin<Box<dyn Future<Output = Result<DirectApiCallOutcome, DirectApiError>> + Send + 'a>>;
 }
 
 impl DirectApiExecutor for DirectApiCallExecutor {
@@ -262,7 +339,8 @@ impl DirectApiExecutor for DirectApiCallExecutor {
                 self.host_mode,
                 call,
                 self.capability_gate.as_ref(),
-            )?;
+            )
+            .await?;
             let rates = self
                 .pricing
                 .lookup_rates(call.runtime, &call.model)
@@ -328,42 +406,56 @@ impl DirectApiExecutor for DirectApiCallExecutor {
                         "Direct API call cancelled before dispatch",
                     ))
                 } else {
-                    match load_live_state_and_binding(
-                        &self.db,
-                        &self.data_dir,
-                        self.host_mode,
-                        call,
-                        self.capability_gate.as_ref(),
-                    ) {
-                        Ok((final_live, final_binding)) => {
-                            let initial_pin = DirectApiTurnPin {
-                                binding_generation: binding.binding_generation,
-                                runtime: call.runtime,
-                                model: binding.model.clone(),
-                                account_id: binding.account_id.clone(),
-                                key_generation: binding.key_generation,
-                                estop_epoch: live.estop_epoch,
-                                rate_revision: rates.rate_revision,
-                            };
-                            match verify_turn_pin(
-                                &initial_pin,
-                                final_live.estop_epoch,
-                                &final_binding,
-                                call,
-                            ) {
-                                Ok(()) => self
-                                    .keys
-                                    .load_verified_key(&final_binding.account_id)
-                                    .map(|secret| {
-                                        let req = DirectApiHttpRequest {
-                                            target,
-                                            auth: build_auth_header(call.runtime, secret),
-                                            body: encoded_body,
-                                            extra_headers: extra_headers_for_runtime(call.runtime),
+                    match self.keys.load_verified_key(&binding.account_id).await {
+                        Ok(secret) => {
+                            if cancel_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+                                Err(DirectApiError::new(
+                                    "direct_api_cancelled",
+                                    409,
+                                    "Direct API call cancelled before dispatch",
+                                ))
+                            } else {
+                                match load_live_state_and_binding(
+                                    &self.db,
+                                    &self.data_dir,
+                                    self.host_mode,
+                                    call,
+                                    self.capability_gate.as_ref(),
+                                )
+                                .await
+                                {
+                                    Ok((final_live, final_binding)) => {
+                                        let initial_pin = DirectApiTurnPin {
+                                            binding_generation: binding.binding_generation,
+                                            runtime: call.runtime,
+                                            model: binding.model.clone(),
+                                            account_id: binding.account_id.clone(),
+                                            key_generation: binding.key_generation,
+                                            estop_epoch: live.estop_epoch,
+                                            rate_revision: rates.rate_revision,
                                         };
-                                        (req, initial_pin)
-                                    }),
-                                Err(err) => Err(err),
+                                        match verify_turn_pin(
+                                            &initial_pin,
+                                            final_live.estop_epoch,
+                                            &final_binding,
+                                            call,
+                                        ) {
+                                            Ok(()) => Ok((
+                                                DirectApiHttpRequest {
+                                                    target,
+                                                    auth: build_auth_header(call.runtime, secret),
+                                                    body: encoded_body,
+                                                    extra_headers: extra_headers_for_runtime(
+                                                        call.runtime,
+                                                    ),
+                                                },
+                                                initial_pin,
+                                            )),
+                                            Err(err) => Err(err),
+                                        }
+                                    }
+                                    Err(err) => Err(err),
+                                }
                             }
                         }
                         Err(err) => Err(err),
@@ -373,25 +465,31 @@ impl DirectApiExecutor for DirectApiCallExecutor {
             let (http_request, turn_pin) = match pre_dispatch {
                 Ok(ready) => ready,
                 Err(err) => {
-                    let _ = self.db.release_direct_api_call(
-                        &permit_id,
-                        DirectApiReleaseReason::NeverAttempted,
-                    );
+                    release_never_attempted(&self.db, &permit_id);
                     return Err(err);
                 }
             };
+            if cancel_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+                release_never_attempted(&self.db, &permit_id);
+                return Err(DirectApiError::new(
+                    "direct_api_cancelled",
+                    409,
+                    "Direct API call cancelled before dispatch",
+                ));
+            }
             let send_result = match cancel_rx {
                 Some(rx) => {
                     tokio::select! {
-                        res = self.transport.send(&http_request) => res,
-                        _ = rx.wait_for(|cancelled| *cancelled) => {
-                            let _ = self.db.mark_direct_api_call_unknown(&permit_id);
+                        biased;
+                        _ = wait_for_cancel_only(rx) => {
+                            mark_unknown_outcome(&self.db, &permit_id);
                             return Err(DirectApiError::new(
                                 "direct_api_cancelled",
                                 409,
                                 "Direct API call cancelled after dispatch started",
                             ));
                         }
+                        res = self.transport.send(&http_request) => res,
                     }
                 }
                 None => self.transport.send(&http_request).await,
@@ -399,21 +497,18 @@ impl DirectApiExecutor for DirectApiCallExecutor {
             let http_response = match send_result {
                 Ok(resp) => resp,
                 Err(DirectApiTransportError::PreDispatch(err)) => {
-                    let _ = self.db.release_direct_api_call(
-                        &permit_id,
-                        DirectApiReleaseReason::NeverAttempted,
-                    );
+                    release_never_attempted(&self.db, &permit_id);
                     return Err(err);
                 }
                 Err(DirectApiTransportError::PostDispatch(err)) => {
-                    let _ = self.db.mark_direct_api_call_unknown(&permit_id);
+                    mark_unknown_outcome(&self.db, &permit_id);
                     return Err(err);
                 }
             };
             let parsed = match parse_response_for_runtime(call.runtime, &http_response) {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    let _ = self.db.mark_direct_api_call_unknown(&permit_id);
+                    mark_unknown_outcome(&self.db, &permit_id);
                     return Err(err);
                 }
             };
@@ -433,7 +528,7 @@ impl DirectApiExecutor for DirectApiCallExecutor {
                     Ok(DirectApiCallOutcome::OverrunLocked(rec))
                 }
                 Err(err) => {
-                    let _ = self.db.mark_direct_api_call_unknown(&permit_id);
+                    mark_unknown_outcome(&self.db, &permit_id);
                     Err(DirectApiError::from_db(err))
                 }
             }

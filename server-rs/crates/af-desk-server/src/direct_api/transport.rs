@@ -1,11 +1,13 @@
 use std::fmt;
 use std::future::Future;
-#[cfg(any(test, feature = "test-support"))]
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED;
+use af_vault::Zeroizing;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use url::{Host, Url};
 
@@ -34,6 +36,65 @@ pub trait LoopbackTransportBuilder: Sized {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, DirectApiError>;
+}
+
+pub(crate) fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        }
+    }
+}
+
+struct PublicDnsResolver;
+
+impl Resolve for PublicDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await.map_err(
+                |_| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(DirectApiError::transport_failed("DNS lookup failed"))
+                },
+            )?;
+            let public_addrs: Vec<SocketAddr> = resolved
+                .filter(|addr| !is_disallowed_ip(addr.ip()))
+                .collect();
+            if public_addrs.is_empty() {
+                return Err(Box::new(DirectApiError::new(
+                    DIRECT_API_HOST_NOT_ALLOWED,
+                    409,
+                    "Direct API destination resolved to a disallowed IP address",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(public_addrs.into_iter());
+            Ok(iter)
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -287,7 +348,8 @@ fn build_headers(request: &DirectApiHttpRequest) -> Result<HeaderMap, DirectApiE
             headers.insert(HeaderName::from_static(ANTHROPIC_API_KEY_HEADER), val);
         }
         (DirectApiRuntime::OpenaiResponses, DirectApiAuthHeader::OpenaiBearer(secret)) => {
-            let mut val = HeaderValue::from_str(&format!("Bearer {}", secret.expose_for_header()))
+            let bearer = Zeroizing::new(format!("Bearer {}", secret.expose_for_header()));
+            let mut val = HeaderValue::from_str(bearer.as_str())
                 .map_err(|_| DirectApiError::invalid_request("Invalid credential header bytes"))?;
             val.set_sensitive(true);
             headers.insert(AUTHORIZATION, val);
@@ -374,6 +436,8 @@ impl DirectApiTransportBuilder for ReqwestDirectApiTransport {
         let client = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
+            .dns_resolver(Arc::new(PublicDnsResolver))
+            .pool_max_idle_per_host(0)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(connect_timeout)
@@ -434,6 +498,7 @@ impl LoopbackTransportBuilder for LoopbackDirectApiTransport {
         }
         let client = reqwest::Client::builder()
             .no_proxy()
+            .pool_max_idle_per_host(0)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(connect_timeout)

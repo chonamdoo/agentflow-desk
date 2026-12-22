@@ -41,7 +41,14 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
                 provider_payload,
             } => {
                 if let Some(Value::Array(raw_items)) = provider_payload {
-                    input_items.extend(raw_items.iter().cloned());
+                    for item in raw_items {
+                        if item.get("type").and_then(Value::as_str) == Some("reasoning")
+                            && item.get("encrypted_content").is_none()
+                        {
+                            continue;
+                        }
+                        input_items.push(item.clone());
+                    }
                 } else {
                     if !text.is_empty() {
                         input_items.push(json!({
@@ -79,6 +86,7 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         "store": false,
         "stream": false,
         "max_output_tokens": request.max_output_tokens,
+        "include": ["reasoning.encrypted_content"],
         "input": input_items,
     });
     if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
@@ -165,6 +173,12 @@ pub(crate) fn parse_response(
             "OpenAI Responses returned failed status",
         ));
     }
+    let is_incomplete = status == Some("incomplete");
+    let incomplete_reason = root
+        .get("incomplete_details")
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     let usage_obj = root
         .get("usage")
         .and_then(Value::as_object)
@@ -201,21 +215,33 @@ pub(crate) fn parse_response(
             DirectApiError::invalid_response("Missing output array in OpenAI response")
         })?;
     let mut text_parts = Vec::new();
+    let mut refusal_parts = Vec::new();
     let mut tool_calls = Vec::new();
     for item in output_items {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
                 if let Some(content) = item.get("content").and_then(Value::as_array) {
                     for part in content {
-                        if part.get("type").and_then(Value::as_str) == Some("output_text")
-                            && let Some(text) = part.get("text").and_then(Value::as_str)
-                        {
-                            text_parts.push(text);
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("output_text") => {
+                                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                    text_parts.push(text);
+                                }
+                            }
+                            Some("refusal") => {
+                                if let Some(text) = part.get("refusal").and_then(Value::as_str) {
+                                    refusal_parts.push(text);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
             }
             Some("function_call") => {
+                if is_incomplete {
+                    continue;
+                }
                 let call_id = item
                     .get("call_id")
                     .and_then(Value::as_str)
@@ -241,6 +267,7 @@ pub(crate) fn parse_response(
                 })?;
                 tool_calls.push(DirectApiToolCall {
                     id: call_id.to_string(),
+                    wire_id: Some(call_id.to_string()),
                     name: name.to_string(),
                     arguments: parsed_args,
                 });
@@ -248,16 +275,25 @@ pub(crate) fn parse_response(
             _ => {}
         }
     }
+    let has_refusal = !refusal_parts.is_empty();
     let stop_reason = match status {
+        Some("incomplete") => DirectApiStopReason::Incomplete,
+        Some("completed") if has_refusal => DirectApiStopReason::Refusal,
         Some("completed") if !tool_calls.is_empty() => DirectApiStopReason::ToolUse,
         Some("completed") => DirectApiStopReason::EndTurn,
-        Some("incomplete") => DirectApiStopReason::Incomplete,
+        _ if has_refusal => DirectApiStopReason::Refusal,
         _ => DirectApiStopReason::Other,
     };
+    let text = if has_refusal && text_parts.is_empty() {
+        refusal_parts.join("")
+    } else {
+        text_parts.join("")
+    };
     Ok(DirectApiResponse {
-        text: text_parts.join(""),
+        text,
         tool_calls,
         stop_reason,
+        stop_reason_detail: incomplete_reason.or_else(|| status.map(ToString::to_string)),
         usage,
         provider_payload: Some(Value::Array(output_items.clone())),
     })
