@@ -1,7 +1,7 @@
 # 중단 프로토콜 모델 (7판)
 
 - `src/bin/abort_model.rs`: 외부 의존성 없는 Rust 전수 탐색기다(`src/lib.rs`의 `explore`/`found`/`report`). 네트워크와 모델 호출이 없다.
-- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15 + #1747 개별 자식 멈춤)의 출력이다.
+- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15 + #1747 개별 자식 멈춤 + #2316 웹 봇 대화 중단 외부 저장소)의 출력이다.
 - `src/bin/qa_lease_model.rs`: 모바일 QA 임대·결과·취소 모델(모델 13, #135)이다.
 - `qa_output.txt`: `qa_lease_model`의 출력이다.
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
@@ -85,6 +85,7 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 ## 결과
 
+- `src/bin/abort_model/web_stop.rs`는 #2316 웹 봇 대화 중단 외부 저장소(인증 세대·호스트·계정·봇·대화·응답 턴)를 전수 탐색한다(480 상태·2,170 전이, 반례 0, 순환 0). 불변식 `W1`(응답당 중단 요청 최대 1회)·`W2`(종결 후 잠금 잔존 금지)·`W3`(다음 턴 누출 금지)·`W4`(인증 경계·봇·대화 격리)·`W5`(종결 이벤트 누락 뒤 재조회 및 실패 후 해제 활성)·`W6`(실패 시 봇 전체 정지 확대 금지)을 검사한다. 기존 화면 내부 잠금 음성 대조군(`W1`)과 변이 13종(지연 `200`·화면 이동·빈 화면·늦은 응답 ID 미결합·종결 이벤트·재조회·다음 턴·인증 경계·실패·키 격리·봇 전체 정지 확대·요청 토큰 미검사) 모두 기대 성질이 나온다(`13 / 13`).
 - `src/bin/abort_model/subagent.rs`는 #1747 개별 자식 멈춤 계약을 검사한다. 어댑터 네 종류(`ClaudeAgent`만 개방, `CodexSpawn`·`Agy`·`Other` 차단), 독립 제어·부모 일치·쓰기 권한의 여덟 조합, 첫 전달 전 상태 열한 종류(전송 전 `RunnerUnavailable`·`PersistFailed` 포함), 두 요청 사이의 상태 열두 종류(`ChildStopped`·`HandleLost`·`RunnerUnavailable` 포함), 제공자 결과 여섯 종류(`ControlError` 포함)를 조합해 25,344경로를 전수 검사한다. 각 경로에서 같은 멈춤을 두 번 요청하고, 재시작 시 `Requested→Unknown` 복원, 전송 뒤 단절 시 동일 연결 기존 접수 `202` 반환, 결과 불명·접수 직후 재시작·재연결·다른 연결·종료 뒤 중복 응답, 전송 전 실행기 단절·영속 실패 시 무호출·무영속 거절, 전송 전 선행 영속 순서, `ControlError` 뒤 무재시도·경로별 부모 `interrupt` 대체 금지, `child1` 멈춤 시 형제(`child2`)와 부모의 정상 완료 보존, 거부 시 상태 무오염을 확인하며 변이 30/30을 검출한다. 실제 제공자 지원은 `claude 2.1.353` `stop_task` 1회 실측(`#1747#issuecomment-7860673207`)으로 입증했고 `codex`·`agy`는 관찰 전용이다.
 
 - 설계(모든 장치 켬): 여섯 모델(1–4, 12, 15) 모두 반례 0, 순환 0.

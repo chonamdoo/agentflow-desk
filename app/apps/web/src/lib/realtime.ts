@@ -27,6 +27,7 @@ import {
   sessionWorkItemsHistoryKey,
   sessionWorkItemsKey,
 } from "@/components/workbench/work-items-api";
+import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
@@ -125,6 +126,13 @@ export function dispatchBotEvent(event: BotRealtimeEvent): void {
       parsed.data.payload.messageId,
       parsed.data.payload.conversationId ?? "",
     );
+    useBotConversationStopStore
+      .getState()
+      .recordTerminal(
+        parsed.data.payload.botId,
+        parsed.data.payload.conversationId ?? "",
+        parsed.data.payload.messageId,
+      );
   }
   for (const listener of botListeners) listener(parsed.data);
 }
@@ -144,6 +152,13 @@ export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
       parsed.data.payload.messageId,
       parsed.data.payload.conversationId,
     );
+    useBotConversationStopStore
+      .getState()
+      .recordTerminal(
+        parsed.data.payload.botId,
+        parsed.data.payload.conversationId,
+        parsed.data.payload.messageId,
+      );
   }
   for (const listener of botChatMessageListeners) listener(parsed.data);
 }
@@ -151,7 +166,15 @@ export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
 export function dispatchBotChatProgressEvent(event: BotChatProgressEvent): void {
   const parsed = BotChatProgressEventSchema.safeParse(event);
   if (!parsed.success) return;
-  recordBotChatProgress(parsed.data);
+  if (recordBotChatProgress(parsed.data)) {
+    useBotConversationStopStore
+      .getState()
+      .observeActiveTurn(
+        parsed.data.payload.botId,
+        parsed.data.payload.conversationId,
+        parsed.data.payload.messageId,
+      );
+  }
   for (const listener of botChatProgressListeners) listener(parsed.data);
 }
 
@@ -440,7 +463,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         payload: botChatProgress.data.payload,
         ts: botChatProgress.data.ts,
       };
-      recordBotChatProgress(event);
+      if (recordBotChatProgress(event)) {
+        useBotConversationStopStore
+          .getState()
+          .observeActiveTurn(
+            event.payload.botId,
+            event.payload.conversationId,
+            event.payload.messageId,
+          );
+      }
       for (const listener of botChatProgressListeners) listener(event);
       return;
     }
@@ -465,6 +496,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           event.payload.messageId,
           event.payload.conversationId,
         );
+        useBotConversationStopStore
+          .getState()
+          .recordTerminal(
+            event.payload.botId,
+            event.payload.conversationId,
+            event.payload.messageId,
+          );
       }
       for (const listener of botChatMessageListeners) listener(event);
       return;
@@ -493,6 +531,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         env.payload.messageId,
         env.payload.conversationId ?? "",
       );
+      useBotConversationStopStore
+        .getState()
+        .recordTerminal(env.payload.botId, env.payload.conversationId ?? "", env.payload.messageId);
     }
     if (isAgentEnvelope(env)) {
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);

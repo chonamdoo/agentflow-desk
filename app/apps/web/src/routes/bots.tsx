@@ -79,6 +79,7 @@ import {
   postControlHandoff,
   postCreateBot,
   postCreateBotRoom,
+  postStopBotConversation,
   postStopBotRoom,
   postToggleEstop,
   previewPackInstall,
@@ -96,6 +97,7 @@ import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
+import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import {
   getComposerDraftAuthEpoch,
   sameDraftScope,
@@ -714,6 +716,11 @@ function ScopedBotsPage({
       const result = applyLatestBotMessagesPage(latest, req, messagesRes);
       if (!result.applied) return;
       commitTranscript(botId, result.state);
+      if (result.state.conversationId) {
+        useBotConversationStopStore
+          .getState()
+          .reconcileTranscript(botId, result.state.conversationId, result.state.rows);
+      }
       setStreamingMessageByBotId((prev) => {
         const stream = prev[botId] ?? null;
         if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
@@ -781,6 +788,11 @@ function ScopedBotsPage({
         const result = applyLatestBotMessagesPage(latest, messagesReq, messagesRes);
         if (result.applied) {
           commitTranscript(botId, result.state);
+          if (result.state.conversationId) {
+            useBotConversationStopStore
+              .getState()
+              .reconcileTranscript(botId, result.state.conversationId, result.state.rows);
+          }
           setStreamingMessageByBotId((prev) => {
             const stream = prev[botId] ?? null;
             if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
@@ -1015,6 +1027,9 @@ function ScopedBotsPage({
           ) {
             return;
           }
+          useBotConversationStopStore
+            .getState()
+            .observeActiveTurn(botId, conversationId, messageId);
           setStreamingMessageByBotId((prev) => {
             const current = prev[botId];
             if (current && current.messageId === messageId) {
@@ -1075,6 +1090,9 @@ function ScopedBotsPage({
             nextMsg,
           ]);
           commitTranscript(p.botId, nextTranscript);
+          useBotConversationStopStore
+            .getState()
+            .recordTerminal(p.botId, p.conversationId, p.messageId);
           setStreamingMessageByBotId((prev) => {
             const stream = prev[p.botId] ?? null;
             if (
@@ -1362,6 +1380,48 @@ function ScopedBotsPage({
     [triggerRefresh],
   );
 
+  const pageAuthEpochRef = useRef(getComposerDraftAuthEpoch());
+  const handleStopBotConversation = useCallback(
+    async (botId: string, conversationId: string): Promise<boolean> => {
+      const authEpoch = pageAuthEpochRef.current;
+      if (authEpoch !== getComposerDraftAuthEpoch()) return false;
+      const trimmedBotId = botId.trim();
+      const trimmedConversationId = conversationId.trim();
+      if (!trimmedBotId || !trimmedConversationId) return false;
+      const isSameScope = () => {
+        if (
+          selectedRoomIdRef.current !== null ||
+          effectiveSelectedBotIdRef.current !== trimmedBotId
+        ) {
+          return false;
+        }
+        const currentConversationId =
+          botTranscriptsRef.current[trimmedBotId]?.conversationId?.trim() ?? null;
+        return !currentConversationId || currentConversationId === trimmedConversationId;
+      };
+      if (mountedRef.current && isSameScope()) {
+        setDispatchError(null);
+      }
+      const result = await postStopBotConversation(trimmedBotId, trimmedConversationId);
+      if (authEpoch !== getComposerDraftAuthEpoch()) return false;
+      if (!result.ok) {
+        if (result.statusCode === 401) {
+          useConnectionStore.getState().setAuth("unauthorized");
+          return false;
+        }
+        if (mountedRef.current && isSameScope()) {
+          setDispatchError(result.error);
+        }
+        return false;
+      }
+      if (mountedRef.current && isSameScope()) {
+        triggerRefresh();
+      }
+      return true;
+    },
+    [triggerRefresh],
+  );
+
   const handleStopRoom = useCallback(
     (roomId: string, turnSeq?: number) => {
       setDispatchError(null);
@@ -1493,6 +1553,11 @@ function ScopedBotsPage({
               [chatResult.userMessage, chatResult.assistantMessage],
             );
             commitTranscript(botId, nextTranscript);
+            if (nextTranscript.conversationId) {
+              useBotConversationStopStore
+                .getState()
+                .reconcileTranscript(botId, nextTranscript.conversationId, nextTranscript.rows);
+            }
             setStreamingMessageByBotId((prev) => {
               const stream = prev[botId] ?? null;
               if (!stream || !shouldReleaseBotStream(stream, nextTranscript.rows, null)) {
@@ -2121,6 +2186,7 @@ function ScopedBotsPage({
             liveComputerFrame={liveComputerFrame}
             liveComputerConnected={liveComputerConnected}
             onToggleBotState={handleToggleBotState}
+            onStopBotConversation={handleStopBotConversation}
             onDeleteBot={handleDeleteBot}
             focusBotTrigger={botFocusNonce}
             botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}

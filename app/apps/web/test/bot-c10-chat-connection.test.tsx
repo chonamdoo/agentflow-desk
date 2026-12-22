@@ -20,6 +20,7 @@ import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspac
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
+import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -82,7 +83,14 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   resetBotChatProgressStore();
-  useConnectionStore.setState({ socket: "connecting", auth: "unknown", seq: 0 });
+  useBotConversationStopStore.getState().purgeAll();
+  useConnectionStore.setState({
+    socket: "connecting",
+    auth: "unknown",
+    seq: 0,
+    hostInstanceId: null,
+    accountScope: null,
+  });
 });
 
 describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separation", () => {
@@ -332,6 +340,22 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const stopRealtime = startRealtime(client, queryClient);
+    const firstStop = Promise.withResolvers<boolean>();
+    const secondStop = Promise.withResolvers<boolean>();
+    const thirdStop = Promise.withResolvers<boolean>();
+    const onStopBotConversation = vi
+      .fn((_botId: string, _conversationId: string): Promise<boolean> => Promise.resolve(true))
+      .mockImplementationOnce(() => firstStop.promise)
+      .mockImplementationOnce(() => secondStop.promise)
+      .mockImplementationOnce(() => thirdStop.promise);
+    const onToggleBotState = vi.fn();
+    const stopBtn = () => screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
+    const settleStop = async (deferred: typeof firstStop, ok: boolean) => {
+      await act(async () => {
+        deferred.resolve(ok);
+        await deferred.promise;
+      });
+    };
 
     try {
       await waitFor(() => {
@@ -389,6 +413,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
           studios={[]}
           afProjects={[]}
           onDispatchTicket={() => {}}
+          onToggleBotState={onToggleBotState}
+          onStopBotConversation={onStopBotConversation}
           botMessages={[
             makeMessage({
               messageId: "user-a",
@@ -404,6 +430,40 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       expect(progressA.getAttribute("data-progress-phase")).toBe("waiting_workspace");
       expect(progressA.textContent).toContain("작업 폴더 대기 중…");
       expect(progressA.textContent).not.toContain("다른 대화 진행 중…");
+      expect(screen.queryByTestId("bot-chat-streaming")).toBeNull();
+      expect(screen.getAllByTestId("bot-run-stop-btn")).toHaveLength(1);
+      expect(convAView.container.querySelectorAll("[data-composer-stop]")).toHaveLength(1);
+      expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
+
+      const promptInput = screen.getByTestId("bot-run-prompt-input");
+      fireEvent.change(promptInput, { target: { value: "후속 질문" } });
+      expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+      expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
+
+      fireEvent.change(promptInput, { target: { value: "" } });
+      expect(screen.getAllByTestId("bot-run-stop-btn")).toHaveLength(1);
+      expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
+
+      expect(stopBtn().disabled).toBe(false);
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+      expect(onStopBotConversation).toHaveBeenCalledWith("bot-alpha", "conv-A");
+      expect(onToggleBotState).not.toHaveBeenCalled();
+
+      expect(stopBtn().disabled).toBe(true);
+      fireEvent.click(stopBtn());
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+
+      await settleStop(firstStop, true);
+
+      expect(screen.getByTestId("bot-chat-progress")).toBeTruthy();
+      expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
+      expect(stopBtn().disabled).toBe(true);
+      fireEvent.click(stopBtn());
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+      expect(onToggleBotState).not.toHaveBeenCalled();
 
       act(() => {
         wsListener?.({
@@ -469,6 +529,27 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         });
       });
       expect(screen.getByTestId("bot-chat-progress").textContent).toContain("isFinal 종결 테스트");
+      expect(stopBtn().disabled).toBe(false);
+
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(2);
+      expect(onStopBotConversation).toHaveBeenLastCalledWith("bot-alpha", "conv-A");
+      expect(stopBtn().disabled).toBe(true);
+
+      await settleStop(secondStop, false);
+
+      expect(stopBtn().disabled).toBe(false);
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(3);
+      expect(onStopBotConversation).toHaveBeenLastCalledWith("bot-alpha", "conv-A");
+      expect(onToggleBotState).not.toHaveBeenCalled();
+      expect(stopBtn().disabled).toBe(true);
+
+      await settleStop(thirdStop, true);
+
+      expect(stopBtn().disabled).toBe(true);
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(3);
 
       act(() => {
         wsListener?.({
@@ -736,5 +817,184 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     expect(merged.state.rows.map((row) => row.messageId)).toEqual(["m-alpha"]);
 
     recordBotChatTerminal("bot-alpha", "msg-first", "conv-1");
+  });
+
+  it.each([true, false])(
+    "keeps stop disabled after no-messageId stop until identified turn ends (idWhileInFlight=%s)",
+    async (idWhileInFlight) => {
+      const firstStop = Promise.withResolvers<boolean>();
+      const onStopBotConversation = vi
+        .fn((_botId: string, _conversationId: string): Promise<boolean> => Promise.resolve(true))
+        .mockImplementationOnce(() => firstStop.promise);
+      const onToggleBotState = vi.fn();
+      const stopBtn = () => screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
+      const baseProps = {
+        bots: [makeBot("bot-alpha", "Alpha Bot")],
+        selectedBotId: "bot-alpha",
+        activeConversationId: "conv-A",
+        rooms: [],
+        needsYouCards: [],
+        studios: [],
+        afProjects: [],
+        onDispatchTicket: () => {},
+        onToggleBotState,
+        onStopBotConversation,
+      };
+      const stream = (messageId: string) => ({
+        messageId,
+        conversationId: "conv-A",
+        content: "응답",
+      });
+      type TurnProps = {
+        runBusy: boolean;
+        streamingChatMessage: ReturnType<typeof stream> | null;
+      };
+      const view = render(
+        <BotWorkspace {...baseProps} runBusy={true} streamingChatMessage={null} />,
+      );
+      const updateTurn = (next: TurnProps) => {
+        view.rerender(<BotWorkspace {...baseProps} {...next} />);
+      };
+      expect(stopBtn().disabled).toBe(false);
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+      expect(onStopBotConversation).toHaveBeenCalledWith("bot-alpha", "conv-A");
+      expect(onToggleBotState).not.toHaveBeenCalled();
+
+      if (idWhileInFlight) {
+        updateTurn({ runBusy: false, streamingChatMessage: stream("m1") });
+        expect(stopBtn().disabled).toBe(true);
+        fireEvent.click(stopBtn());
+        expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+      }
+
+      await act(async () => {
+        firstStop.resolve(true);
+        await firstStop.promise;
+      });
+      expect(stopBtn().disabled).toBe(true);
+      fireEvent.click(stopBtn());
+      expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+
+      if (!idWhileInFlight) {
+        updateTurn({ runBusy: false, streamingChatMessage: stream("m1") });
+        expect(stopBtn().disabled).toBe(true);
+        fireEvent.click(stopBtn());
+        expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+      }
+
+      updateTurn({ runBusy: false, streamingChatMessage: null });
+      expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+      expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
+
+      updateTurn({ runBusy: false, streamingChatMessage: stream("m2") });
+      expect(stopBtn().disabled).toBe(false);
+      await act(async () => {
+        fireEvent.click(stopBtn());
+        await Promise.resolve();
+      });
+      expect(onStopBotConversation).toHaveBeenCalledTimes(2);
+      expect(onStopBotConversation).toHaveBeenLastCalledWith("bot-alpha", "conv-A");
+      expect(onToggleBotState).not.toHaveBeenCalled();
+      view.unmount();
+    },
+  );
+
+  it("keeps bot A stop disabled after unmount -> bot B -> late 200 -> remount bot A until termination", async () => {
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-1", accountScope: "user-1" });
+    const heldStop = Promise.withResolvers<boolean>();
+    const onStopBotConversation = vi.fn(
+      (_botId: string, _conversationId: string): Promise<boolean> => heldStop.promise,
+    );
+    const onToggleBotState = vi.fn();
+    const bots = [makeBot("bot-alpha", "Alpha Bot"), makeBot("bot-beta", "Beta Bot")];
+    const pendingA = makeMessage({
+      messageId: "m-a1",
+      botId: "bot-alpha",
+      conversationId: "conv-A",
+      phase: "pending",
+      isFinal: false,
+      content: "",
+    });
+    const baseProps = {
+      bots,
+      rooms: [],
+      needsYouCards: [],
+      studios: [],
+      afProjects: [],
+      onDispatchTicket: () => {},
+      onToggleBotState,
+      onStopBotConversation,
+    };
+
+    const viewA1 = render(
+      <BotWorkspace
+        {...baseProps}
+        selectedBotId="bot-alpha"
+        activeConversationId="conv-A"
+        botMessages={[pendingA]}
+      />,
+    );
+    const stopBtnA1 = screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
+    expect(stopBtnA1.disabled).toBe(false);
+    fireEvent.click(stopBtnA1);
+    expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+    expect(onStopBotConversation).toHaveBeenCalledWith("bot-alpha", "conv-A");
+    expect(stopBtnA1.disabled).toBe(true);
+    viewA1.unmount();
+
+    const viewB = render(
+      <BotWorkspace
+        {...baseProps}
+        selectedBotId="bot-beta"
+        activeConversationId="conv-B"
+        botMessages={[
+          makeMessage({
+            messageId: "m-b1",
+            botId: "bot-beta",
+            conversationId: "conv-B",
+            phase: "pending",
+            isFinal: false,
+            content: "",
+          }),
+        ]}
+      />,
+    );
+    expect((screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement).disabled).toBe(false);
+
+    await act(async () => {
+      heldStop.resolve(true);
+      await heldStop.promise;
+    });
+    expect(useBotConversationStopStore.getState().getEntry("bot-alpha", "conv-A")?.state).toBe(
+      "accepted",
+    );
+    viewB.unmount();
+
+    const viewA2 = render(
+      <BotWorkspace
+        {...baseProps}
+        selectedBotId="bot-alpha"
+        activeConversationId="conv-A"
+        botMessages={[pendingA]}
+      />,
+    );
+    const stopBtnA2 = screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
+    expect(stopBtnA2.disabled).toBe(true);
+    fireEvent.click(stopBtnA2);
+    expect(onStopBotConversation).toHaveBeenCalledTimes(1);
+    expect(onToggleBotState).not.toHaveBeenCalled();
+
+    viewA2.rerender(
+      <BotWorkspace
+        {...baseProps}
+        selectedBotId="bot-alpha"
+        activeConversationId="conv-A"
+        botMessages={[{ ...pendingA, phase: "failed", isFinal: true }]}
+      />,
+    );
+    expect(useBotConversationStopStore.getState().getEntry("bot-alpha", "conv-A")).toBeNull();
+    expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+    viewA2.unmount();
   });
 });
