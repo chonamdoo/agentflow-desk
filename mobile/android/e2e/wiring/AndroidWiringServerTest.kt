@@ -773,6 +773,24 @@ class AndroidWiringServerTest {
     }
 
     @Test
+    fun aRealConversationWaitingForAnAnswerIsListedFirstAndOpens() {
+        val project = newProject("reading-club")
+        val quiet = newConversation(project, "모임 준비")
+        val asking = newConversation(project, "회귀 점검")
+        call("POST", "/api/sessions/$asking/messages", """{"text":"배포해 줘"}""")
+        await { call("GET", "/api/snapshot")["inbox"].toString().contains(asking) }
+        onPhone(LastChat(project, quiet)) { _, _ ->
+            awaitText("모임 준비")
+            compose.onNode(isSelectable() and hasText("프로젝트")).performClick()
+            val row = hasTestTag("conversation-row-$asking") and hasAnyAncestor(hasTestTag("conversation-group-needs_you"))
+            await { compose.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
+            compose.onAllNodesWithTag("conversation-row-$quiet").assertCountEquals(0)
+            compose.onNode(row).performClick()
+            awaitText("어디에 배포할까요?")
+        }
+    }
+
+    @Test
     fun aRealNotificationOpensItsSessionFromTheScreen() {
         val sessionId = createSession("배포")
         call("POST", "/api/sessions/$sessionId/messages", """{"text":"배포해 줘"}""")
