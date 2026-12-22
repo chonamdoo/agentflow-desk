@@ -14,6 +14,7 @@ path = "src/main.rs"
 [features]
 default = ["sep2640-beta"]
 sep2640-beta = []
+test-support = []
 
 [dependencies]
 af-skill-bundle = { path = "../af-skill-bundle" }

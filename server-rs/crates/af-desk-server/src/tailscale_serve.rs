@@ -496,10 +496,6 @@ impl TailscaleServeManager {
             .and_then(|g| g.active.as_ref().map(|a| a.magic_dns_host.clone()))
     }
 
-    pub fn active_magic_dns_host(&self) -> Option<String> {
-        self.active_dns_name()
-    }
-
     pub fn last_error_code(&self) -> Option<String> {
         self.runtime
             .lock()

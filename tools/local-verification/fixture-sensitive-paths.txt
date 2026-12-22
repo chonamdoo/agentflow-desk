@@ -1,4 +1,5 @@
 app/apps/web/src/lib/api/index.tsx
+app/apps/web/src/lib/bot-profiles.ts
 experiments/desk-gpui/crates/desk-gpui/src/automations_pane.rs
 experiments/desk-gpui/crates/desk-gpui/src/backend.rs
 experiments/desk-gpui/crates/desk-gpui/src/cli.rs
@@ -9,6 +10,7 @@ experiments/desk-gpui/crates/desk-gpui/src/gallery/registry.rs
 experiments/desk-gpui/crates/desk-gpui/src/gallery/selftest.rs
 experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs
 experiments/desk-gpui/crates/desk-gpui/src/mobile_pairing_view.rs
+experiments/desk-gpui/crates/desk-gpui/src/setup_recovery.rs
 experiments/desk-gpui/crates/desk-gpui/src/studios_think_pane.rs
 experiments/desk-gpui/crates/desk-gpui/src/thread_pane.rs
 experiments/desk-gpui/crates/desk-gpui/src/workbench_git_pane.rs

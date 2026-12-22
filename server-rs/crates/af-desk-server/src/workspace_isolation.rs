@@ -519,6 +519,7 @@ pub fn try_acquire_workspace_write_lease(cwd: &Path) -> Option<WorkspaceWriteLea
         .map(|guard| WorkspaceWriteLease { _guard: guard })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn acquire_workspace_write_lease(cwd: &Path) -> WorkspaceWriteLease {
     let lock = get_or_insert_workspace_lock(cwd);
     let guard = lock.lock_owned().await;

@@ -108,6 +108,7 @@ impl WorktreeDirtyPaths {
     ///
     /// Baseline entries outside the harness runtime directory are never exempt, so tampering with a pre-existing
     /// ignored protected file (for example `.claude/settings.local.json`) stays visible.
+    #[cfg(test)]
     pub fn without_baseline_ignored(&self, baseline_ignored: &[String]) -> Self {
         let baseline_folded: BTreeSet<String> = baseline_ignored
             .iter()
@@ -1105,6 +1106,7 @@ pub fn detect_worktree_dirty_paths_with_timeout(
 }
 
 /// Measures committed and uncommitted (including gitignored protected-dir) paths via sterile git.
+#[cfg(test)]
 pub fn detect_worktree_dirty_paths(
     worktree: &Path,
     base_oid: &str,
