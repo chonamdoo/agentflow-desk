@@ -164,6 +164,7 @@ class AppShellWiringTest {
 
     @Test
     fun switchingTheComputerLeavesARoomOfTheOldComputer() {
+        await { composeRule.onAllNodesWithText("내 봇과 그룹").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onAllNodesWithText("내 봇과 그룹").onFirst().performClick()
         await { composeRule.onAllNodesWithText("첫 컴퓨터 방").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithText("첫 컴퓨터 방").performClick()
