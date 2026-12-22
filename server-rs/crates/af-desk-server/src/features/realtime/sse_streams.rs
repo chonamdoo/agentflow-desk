@@ -406,9 +406,33 @@ async fn drain_computer_global_events(
 /// Streams AG-UI bot events with separated per-run/global cursors, subscribe-before-replay,
 /// bounded pagination, and explicit `Lagged` DB re-sync.
 pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> Batch4HttpOutcome {
+    let scope = match &ctx.recall_scope {
+        Ok(scope) => scope.clone(),
+        Err(err) => {
+            return Batch4HttpOutcome::Buffered(
+                err.clone().into_response(ctx.csp_host, ctx.skip_csp),
+            );
+        }
+    };
     let bid = bot_id.to_string();
     let bot_res = run_db(ctx.db, move |db| {
-        crate::bot_write_scope::with_effective_write_scope(db, db.get_bot(&bid)?)
+        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+        let bot = db.get_bot(&bid)?;
+        if scope.is_restricted()
+            && !scope.allows(
+                bot.get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                &aliases,
+            )
+        {
+            return Err(af_desk_db::DbError::NotFound {
+                code: "bot_not_found",
+                message: format!("Bot '{bid}' not found"),
+            });
+        }
+        crate::bot_write_scope::with_effective_write_scope(db, bot)
     })
     .await;
     let bot = match bot_res {
@@ -690,8 +714,36 @@ pub async fn handle_computer_stream(
     bot_id: &str,
     ctx: &Batch4HttpContext<'_>,
 ) -> Batch4HttpOutcome {
+    let scope = match &ctx.recall_scope {
+        Ok(scope) => scope.clone(),
+        Err(err) => {
+            return Batch4HttpOutcome::Buffered(
+                err.clone().into_response(ctx.csp_host, ctx.skip_csp),
+            );
+        }
+    };
     let bid = bot_id.to_string();
-    let bot = match run_db(ctx.db, move |db| db.get_bot(&bid)).await {
+    let bot = match run_db(ctx.db, move |db| {
+        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+        let bot = db.get_bot(&bid)?;
+        if scope.is_restricted()
+            && !scope.allows(
+                bot.get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                &aliases,
+            )
+        {
+            return Err(af_desk_db::DbError::NotFound {
+                code: "bot_not_found",
+                message: format!("Bot {bid} not found"),
+            });
+        }
+        Ok(bot)
+    })
+    .await
+    {
         Ok(bot) => bot,
         Err(_) => {
             return Batch4HttpOutcome::Buffered(json_error_opts(
@@ -1057,6 +1109,7 @@ mod tests {
             raw_query: None,
             headers: &headers,
             body: &[],
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
         };
         let Batch4HttpOutcome::Streaming(resp) = handle_ag_ui_stream("bot-sse-a", &ctx).await
         else {

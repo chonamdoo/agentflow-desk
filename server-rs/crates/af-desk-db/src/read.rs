@@ -1398,21 +1398,46 @@ impl DeskDb {
     }
 
     pub fn activity_summary(&self) -> Result<ActivitySummary, DbError> {
+        self.activity_summary_scoped(|_| true)
+    }
+
+    pub fn activity_summary_scoped(
+        &self,
+        mut project_visible: impl FnMut(Option<&str>) -> bool,
+    ) -> Result<ActivitySummary, DbError> {
         self.with_conn(|conn| {
-            let (starting, running, waiting): (i64, i64, i64) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'starting' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-                 FROM sessions WHERE archived_at IS NULL",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            let mut starting = 0i64;
+            let mut running = 0i64;
+            let mut waiting = 0i64;
+            let mut stmt = conn.prepare(
+                "SELECT status, project_id FROM sessions \
+                 WHERE archived_at IS NULL AND status IN ('starting', 'running', 'waiting')",
             )?;
-            let inbox: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM inbox_items WHERE status = 'open'",
-                [],
-                |r| r.get(0),
-            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (status, project_id) = row?;
+                if !project_visible(project_id.as_deref()) {
+                    continue;
+                }
+                match status.as_str() {
+                    "starting" => starting += 1,
+                    "running" => running += 1,
+                    "waiting" => waiting += 1,
+                    _ => {}
+                }
+            }
+            let mut inbox = 0i64;
+            let mut inbox_stmt =
+                conn.prepare("SELECT project_id FROM inbox_items WHERE status = 'open'")?;
+            let inbox_rows = inbox_stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+            for row in inbox_rows {
+                let project_id = row?;
+                if project_visible(project_id.as_deref()) {
+                    inbox += 1;
+                }
+            }
             Ok(ActivitySummary {
                 active: starting + running + waiting,
                 running: starting + running,
@@ -1428,6 +1453,17 @@ impl DeskDb {
         scope: crate::models::TranscriptSearchScope<'_>,
         limit: usize,
         cursor: Option<i64>,
+    ) -> Result<TranscriptSearchResponse, DbError> {
+        self.search_transcripts_scoped(query, scope, limit, cursor, |_| true)
+    }
+
+    pub fn search_transcripts_scoped(
+        &self,
+        query: &str,
+        scope: crate::models::TranscriptSearchScope<'_>,
+        limit: usize,
+        cursor: Option<i64>,
+        mut project_visible: impl FnMut(Option<&str>) -> bool,
     ) -> Result<TranscriptSearchResponse, DbError> {
         let q = query.trim().to_string();
         let clamped = crate::validation::clamp_page_limit(limit);
@@ -1469,7 +1505,7 @@ impl DeskDb {
 
             let sql = format!(
                 "SELECT i.rowid, i.session_id, i.id, isrc.text, i.data, i.thread_id, i.kind,
-                        json_extract(i.data, '$.toolKind'), i.created_at, s.root_thread_id
+                        json_extract(i.data, '$.toolKind'), i.created_at, s.root_thread_id, s.project_id
                  FROM items i
                  JOIN sessions s ON s.id = i.session_id
                  LEFT JOIN item_search isrc
@@ -1494,6 +1530,7 @@ impl DeskDb {
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, String>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })?;
             for row in rows {
@@ -1508,7 +1545,11 @@ impl DeskDb {
                     tool_kind,
                     created_at,
                     root,
+                    project_id,
                 ) = row?;
+                if !project_visible(project_id.as_deref()) {
+                    continue;
+                }
                 let text = match indexed_text {
                     Some(t) => t,
                     None => extract_item_search_text_from_raw(&kind, &raw_data),

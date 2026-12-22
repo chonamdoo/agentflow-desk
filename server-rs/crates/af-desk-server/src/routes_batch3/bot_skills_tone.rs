@@ -838,6 +838,30 @@ pub async fn handle(
     }
 
     let bot_id = try_decode_uri_component(raw_bot_id);
+    if *method == Method::GET {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        if scope.is_restricted() {
+            let b1 = ctx.as_batch1();
+            let bid_check = bot_id.clone();
+            let check = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                if !crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, &bid_check)? {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot '{bid_check}' not found"),
+                    });
+                }
+                Ok(())
+            })
+            .await;
+            if let Err(err) = check {
+                return Some(db_error_response(err, &b1));
+            }
+        }
+    }
 
     if tail == "skills/import" && *method == Method::POST {
         return Some(handle_import_skill_zip(bot_id, ctx).await);

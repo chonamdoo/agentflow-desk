@@ -1,4 +1,3 @@
-use af_desk_db::DeskDb;
 use bytes::Bytes;
 use http::{Method, Response, StatusCode};
 use http_body_util::Full;
@@ -41,8 +40,26 @@ pub async fn handle(
         ));
     }
     let b1 = ctx.as_batch1();
+    let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
     let sid_check = session_id.to_string();
-    if let Err(err) = run_db(ctx.db, move |db| ensure_session_exists(db, &sid_check)).await {
+    if let Err(err) = run_db(ctx.db, move |db| {
+        let session = db.get_session(&sid_check)?;
+        if scope.is_restricted() {
+            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+            if !scope.allows(session.project_id.as_deref(), &aliases) {
+                return Err(af_desk_db::DbError::NotFound {
+                    code: "session_not_found",
+                    message: format!("No session {sid_check}"),
+                });
+            }
+        }
+        Ok(())
+    })
+    .await
+    {
         return Some(db_error_response(err, &b1));
     }
 
@@ -51,11 +68,6 @@ pub async fn handle(
         Ok(value) => json_response_opts(StatusCode::OK, &value, ctx.csp_host, ctx.skip_csp),
         Err(err) => live_error_response(err, ctx.csp_host, ctx.skip_csp),
     })
-}
-
-fn ensure_session_exists(db: &DeskDb, session_id: &str) -> Result<(), af_desk_db::DbError> {
-    let _ = db.get_session(session_id)?;
-    Ok(())
 }
 
 async fn handle_dev_servers(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {

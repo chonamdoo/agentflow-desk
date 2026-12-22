@@ -535,6 +535,17 @@ impl DeskDb {
         limit: usize,
         cursor: Option<i64>,
     ) -> Result<OwnerTranscriptSearchResponse, DbError> {
+        self.search_owner_transcripts_scoped(query, scope, limit, cursor, |_| true)
+    }
+
+    pub fn search_owner_transcripts_scoped(
+        &self,
+        query: &str,
+        scope: OwnerTranscriptSearchScope<'_>,
+        limit: usize,
+        cursor: Option<i64>,
+        mut project_visible: impl FnMut(Option<&str>) -> bool,
+    ) -> Result<OwnerTranscriptSearchResponse, DbError> {
         let q = query.trim().to_string();
         let clamped = clamp_page_limit(limit);
         let matcher = SearchQueryMatcher::new(&q);
@@ -609,6 +620,9 @@ impl DeskDb {
             })?;
             for row in rows {
                 let (rowid, sid, iid, tid, kind, project_id, text, created_at) = row?;
+                if !project_visible(project_id.as_deref()) {
+                    continue;
+                }
                 if !matcher.matches(&text) {
                     continue;
                 }

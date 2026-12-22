@@ -1035,7 +1035,28 @@ pub async fn handle_project_route(
     }
     let sub = tail.strip_prefix("self-improvement").unwrap_or("");
     let b1 = ctx.as_batch1();
+    let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
     let pid = project_id.to_string();
+    if scope.is_restricted() {
+        let pid_check = pid.clone();
+        let check = run_db(ctx.db, move |db| {
+            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+            if !scope.allows(Some(&pid_check), &aliases) {
+                return Err(DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No project {pid_check}"),
+                });
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(err) = check {
+            return Some(db_error_response(err, &b1));
+        }
+    }
 
     if sub.is_empty() && matches!(*method, Method::GET | Method::HEAD) {
         let pid_check = pid.clone();

@@ -129,7 +129,29 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/af/retro/incidents" {
-        let tracking = read_incident_tracking(ctx.data_dir);
+        let scope = match &ctx.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        let mut tracking = read_incident_tracking(ctx.data_dir);
+        if scope.is_restricted() {
+            let res = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                if let Some(map) = tracking.as_object_mut() {
+                    map.retain(|_, val| {
+                        val.get("projectId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|pid| scope.allows(Some(pid), &aliases))
+                    });
+                }
+                Ok(tracking)
+            })
+            .await;
+            tracking = match res {
+                Ok(v) => v,
+                Err(err) => return Some(db_error_response(err, ctx)),
+            };
+        }
         let count = tracking.as_object().map(|m| m.len()).unwrap_or(0);
         return Some(json_response_opts(
             StatusCode::OK,
@@ -144,11 +166,44 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/artifacts" {
+        let scope = match &ctx.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let q = parse_query_map(ctx.raw_query);
         let session_id = q.get("sessionId").cloned();
         let project_id = q.get("projectId").cloned();
         let res = run_db(ctx.db, move |db| {
-            db.list_artifacts(session_id.as_deref(), project_id.as_deref())
+            if !scope.is_restricted() {
+                return db.list_artifacts(session_id.as_deref(), project_id.as_deref());
+            }
+            let aliases = Registry::aliases(db)?;
+            if let Some(req_pid) = project_id.as_deref()
+                && !scope.allows(Some(req_pid), &aliases)
+            {
+                return Ok(Vec::new());
+            }
+            let mut list = db.list_artifacts(session_id.as_deref(), None)?;
+            list.retain(|art| {
+                let art_pid = art.project_id.as_deref();
+                let allowed = if art_pid.is_some() {
+                    scope.allows(art_pid, &aliases)
+                } else {
+                    art.session_id.as_deref().is_some_and(|sid| {
+                        crate::mobile_project_scope::session_in_scope(db, &aliases, &scope, sid)
+                            .unwrap_or(false)
+                    })
+                };
+                let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
+                    art_pid.is_some_and(|pid| {
+                        crate::approved_recall::RecallProjectScope::same_project_id(
+                            req_pid, pid, &aliases,
+                        )
+                    })
+                });
+                allowed && matches_requested
+            });
+            Ok(list)
         })
         .await;
         return Some(match res {
@@ -158,12 +213,37 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if let Some(rest) = path.strip_prefix("/artifacts/") {
+        let scope = match &ctx.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         if let Some(id) = rest.strip_suffix("/meta") {
             if id.is_empty() || id.contains('/') {
                 return None;
             }
             let aid = id.to_string();
-            let res = run_db(ctx.db, move |db| db.get_artifact(&aid)).await;
+            let res = run_db(ctx.db, move |db| {
+                let art = db.get_artifact(&aid)?;
+                if scope.is_restricted() {
+                    let aliases = Registry::aliases(db)?;
+                    let allowed = if art.project_id.is_some() {
+                        scope.allows(art.project_id.as_deref(), &aliases)
+                    } else {
+                        art.session_id.as_deref().is_some_and(|sid| {
+                            crate::mobile_project_scope::session_in_scope(db, &aliases, &scope, sid)
+                                .unwrap_or(false)
+                        })
+                    };
+                    if !allowed {
+                        return Err(DbError::NotFound {
+                            code: "artifact_not_found",
+                            message: format!("No artifact {aid}"),
+                        });
+                    }
+                }
+                Ok(art)
+            })
+            .await;
             return Some(match res {
                 Ok(art) => json_response_opts(StatusCode::OK, &art, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, ctx),
@@ -171,7 +251,28 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         if !rest.is_empty() && !rest.contains('/') {
             let aid = rest.to_string();
-            let res = run_db(ctx.db, move |db| db.get_artifact(&aid)).await;
+            let res = run_db(ctx.db, move |db| {
+                let art = db.get_artifact(&aid)?;
+                if scope.is_restricted() {
+                    let aliases = Registry::aliases(db)?;
+                    let allowed = if art.project_id.is_some() {
+                        scope.allows(art.project_id.as_deref(), &aliases)
+                    } else {
+                        art.session_id.as_deref().is_some_and(|sid| {
+                            crate::mobile_project_scope::session_in_scope(db, &aliases, &scope, sid)
+                                .unwrap_or(false)
+                        })
+                    };
+                    if !allowed {
+                        return Err(DbError::NotFound {
+                            code: "artifact_not_found",
+                            message: format!("No artifact {aid}"),
+                        });
+                    }
+                }
+                Ok(art)
+            })
+            .await;
             let artifact = match res {
                 Ok(a) => a,
                 Err(err) => return Some(db_error_response(err, ctx)),

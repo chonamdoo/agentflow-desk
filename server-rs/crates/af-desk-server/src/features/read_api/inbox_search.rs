@@ -12,6 +12,10 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     if path == "/inbox" {
+        let scope = match &ctx.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let q = parse_query_map(ctx.raw_query);
         let status = q.get("status").cloned();
         let session_id = q.get("sessionId").cloned();
@@ -26,54 +30,118 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         };
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            let mut project_id = project_id;
-            if let Some(id) = &mut project_id {
-                registry.storage_id(id);
+            let mut computed = computed;
+            if scope.is_restricted() {
+                computed.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
             }
+            if let Some(req_pid) = project_id.as_deref()
+                && scope.is_restricted()
+                && !scope.allows(Some(req_pid), &registry)
+            {
+                return Ok(Vec::new());
+            }
+            let db_project_filter = if scope.is_restricted() {
+                None
+            } else {
+                project_id.clone().map(|mut id| {
+                    registry.storage_id(&mut id);
+                    id
+                })
+            };
+            let fetch_limit = if scope.is_restricted() {
+                usize::MAX
+            } else {
+                limit
+            };
             let mut items = db.list_inbox_for_session(
                 status.as_deref(),
-                project_id.as_deref(),
+                db_project_filter.as_deref(),
                 session_id.as_deref(),
-                limit,
+                fetch_limit,
             )?;
+            if scope.is_restricted() {
+                items.retain(|item| {
+                    let in_scope = scope.allows(item.project_id.as_deref(), &registry);
+                    let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
+                        item.project_id.as_deref().is_some_and(|item_pid| {
+                            crate::approved_recall::RecallProjectScope::same_project_id(
+                                req_pid, item_pid, &registry,
+                            )
+                        })
+                    });
+                    in_scope && matches_requested
+                });
+                items.truncate(limit);
+            }
             for item in &mut items {
                 if let Some(id) = &mut item.project_id {
                     registry.public_id(id);
                 }
             }
+            items.extend(computed);
             Ok(items)
         })
         .await;
         return Some(match res {
-            Ok(mut list) => {
-                list.extend(computed);
-                json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp)
-            }
+            Ok(list) => json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
         });
     }
 
     if path == "/inbox/counts" {
+        let scope = match &ctx.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let computed = ctx
             .af_attach
             .as_ref()
             .map(|view| view.computed_inbox(None))
             .unwrap_or_default();
-        let res = run_db(ctx.db, |db| db.inbox_counts()).await;
+        let res = run_db(ctx.db, move |db| {
+            let mut computed = computed;
+            let mut counts = if scope.is_restricted() {
+                let registry = Registry::aliases(db)?;
+                computed.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
+                let all = db.list_inbox_for_session(None, None, None, usize::MAX)?;
+                let mut open = 0i64;
+                let mut needs_you = 0i64;
+                let mut total = 0i64;
+                for item in all {
+                    if !scope.allows(item.project_id.as_deref(), &registry) {
+                        continue;
+                    }
+                    total = total.saturating_add(1);
+                    if item.status == "open" {
+                        open = open.saturating_add(1);
+                        if item.notify == "needs_you" {
+                            needs_you = needs_you.saturating_add(1);
+                        }
+                    }
+                }
+                af_desk_db::InboxCounts {
+                    open,
+                    needs_you,
+                    total,
+                }
+            } else {
+                db.inbox_counts()?
+            };
+            let added = i64::try_from(computed.len()).unwrap_or(i64::MAX);
+            let needs_you = computed
+                .iter()
+                .filter(|item| item.notify == "needs_you")
+                .count();
+            counts.open = counts.open.saturating_add(added);
+            counts.total = counts.total.saturating_add(added);
+            counts.needs_you = counts
+                .needs_you
+                .saturating_add(i64::try_from(needs_you).unwrap_or(i64::MAX));
+            Ok(counts)
+        })
+        .await;
         return Some(match res {
-            Ok(mut counts) => {
-                let added = i64::try_from(computed.len()).unwrap_or(i64::MAX);
-                let needs_you = computed
-                    .iter()
-                    .filter(|item| item.notify == "needs_you")
-                    .count();
-                counts.open = counts.open.saturating_add(added);
-                counts.total = counts.total.saturating_add(added);
-                counts.needs_you = counts
-                    .needs_you
-                    .saturating_add(i64::try_from(needs_you).unwrap_or(i64::MAX));
-                json_response_opts(StatusCode::OK, &counts, ctx.csp_host, ctx.skip_csp)
-            }
+            Ok(counts) => json_response_opts(StatusCode::OK, &counts, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
         });
     }
@@ -82,6 +150,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         if id.is_empty() || id.contains('/') {
             return None;
         }
+        let scope = match &ctx.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let id = try_decode_uri_component(id);
         let id = id.as_str();
         if id.starts_with(AF_INBOX_ID_PREFIX) {
@@ -90,6 +162,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     .into_iter()
                     .find(|item| item.id == id)
             });
+            let found = match found {
+                Some(item) if scope.is_restricted() => {
+                    let item_pid = item.project_id.clone();
+                    let allowed = run_db(ctx.db, move |db| {
+                        let aliases = Registry::aliases(db)?;
+                        Ok(scope.allows(item_pid.as_deref(), &aliases))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    allowed.then_some(item)
+                }
+                other => other,
+            };
             return Some(match found {
                 Some(item) => json_response_opts(StatusCode::OK, &item, ctx.csp_host, ctx.skip_csp),
                 None => json_error_opts(
@@ -103,9 +188,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         let item_id = id.to_string();
         let res = run_db(ctx.db, move |db| {
+            let aliases = Registry::aliases(db)?;
             let mut item = db.get_inbox_item(&item_id)?;
+            if scope.is_restricted() && !scope.allows(item.project_id.as_deref(), &aliases) {
+                return Err(af_desk_db::DbError::NotFound {
+                    code: "inbox_item_not_found",
+                    message: format!("Inbox item {item_id} not found"),
+                });
+            }
             if let Some(id) = &mut item.project_id {
-                Registry::aliases(db)?.public_id(id);
+                aliases.public_id(id);
             }
             Ok(item)
         })
@@ -206,17 +298,46 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .await,
             );
         }
+        let recall_scope = match &ctx.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        let requested_project = q.remove("projectId");
         let res = run_db(ctx.db, move |db| {
-            if let Some(id) = q.get_mut("projectId") {
-                Registry::aliases(db)?.storage_id(id);
+            let aliases = Registry::aliases(db)?;
+            if let Some(req_pid) = requested_project.as_deref()
+                && recall_scope.is_restricted()
+                && !recall_scope.allows(Some(req_pid), &aliases)
+            {
+                return Ok(af_desk_db::TranscriptSearchResponse {
+                    query: query_text.trim().to_string(),
+                    hits: Vec::new(),
+                    next_cursor: None,
+                });
             }
             let scope = af_desk_db::TranscriptSearchScope {
-                project_id: q.get("projectId").map(String::as_str),
+                project_id: None,
                 session_id: q.get("sessionId").map(String::as_str),
                 role: q.get("role").map(String::as_str),
                 exclude_archived,
             };
-            db.search_transcripts(query_text.trim(), scope, limit, cursor)
+            db.search_transcripts_scoped(
+                query_text.trim(),
+                scope,
+                limit,
+                cursor,
+                |row_project_id| {
+                    let allowed = recall_scope.allows(row_project_id, &aliases);
+                    let matches_requested = requested_project.as_deref().is_none_or(|req_pid| {
+                        row_project_id.is_some_and(|row_pid| {
+                            crate::approved_recall::RecallProjectScope::same_project_id(
+                                req_pid, row_pid, &aliases,
+                            )
+                        })
+                    });
+                    allowed && matches_requested
+                },
+            )
         })
         .await;
         return Some(match res {

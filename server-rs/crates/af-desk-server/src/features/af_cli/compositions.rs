@@ -459,8 +459,30 @@ pub async fn handle(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/compositions" && *method == Method::GET {
+        let b1 = ctx.as_batch1();
+        let scope = match &b1.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let q = parse_query_map(ctx.raw_query);
         let project_id = q.get("project").map(String::as_str).unwrap_or("");
+        if scope.is_restricted() {
+            let pid_check = project_id.to_string();
+            let allowed = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                Ok(scope.allows(Some(&pid_check), &aliases))
+            })
+            .await
+            .unwrap_or(false);
+            if !allowed {
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "compositions": [] }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        }
         return Some(handle_list(project_id, ctx).await);
     }
 
@@ -492,8 +514,30 @@ pub async fn handle(
         }
         return match *method {
             Method::GET => {
+                let b1 = ctx.as_batch1();
+                let scope = match &b1.recall_scope {
+                    Ok(scope) => scope.clone(),
+                    Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+                };
                 let q = parse_query_map(ctx.raw_query);
                 let project_id = q.get("project").map(String::as_str).unwrap_or("");
+                if scope.is_restricted() {
+                    let pid_check = project_id.to_string();
+                    let allowed = run_db(ctx.db, move |db| {
+                        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                        Ok(scope.allows(Some(&pid_check), &aliases))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !allowed {
+                        return Some(comp_error(
+                            StatusCode::NOT_FOUND,
+                            "composition_not_found",
+                            &format!("Composition not found: {id}"),
+                            ctx,
+                        ));
+                    }
+                }
                 Some(handle_get(project_id, id, ctx).await)
             }
             Method::PUT => {

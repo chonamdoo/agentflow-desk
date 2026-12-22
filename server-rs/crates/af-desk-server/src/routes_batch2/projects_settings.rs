@@ -245,6 +245,21 @@ pub async fn handle(
             registry.storage_id(&mut id);
             match (method, parts.next()) {
                 (&Method::GET | &Method::HEAD, Some("config-diagnostics")) => {
+                    let scope = match &b1.recall_scope {
+                        Ok(scope) => scope.clone(),
+                        Err(err) => {
+                            return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp));
+                        }
+                    };
+                    if scope.is_restricted() && !scope.allows(Some(&id), &registry) {
+                        return Some(db_error_response(
+                            af_desk_db::DbError::NotFound {
+                                code: "project_not_found",
+                                message: format!("No project {id}"),
+                            },
+                            &b1,
+                        ));
+                    }
                     let project = match run_db(ctx.db, move |db| db.get_project(&id)).await {
                         Ok(proj) => proj,
                         Err(err) => return Some(db_error_response(err, &b1)),

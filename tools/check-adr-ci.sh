@@ -214,6 +214,7 @@ SERVER_TEST_TARGETS=(
   "dc4_session_turn_origin"
   "dc4_decision_metrics_e2e"
   "conversation_recall_cr1_e2e"
+  "mobile_project_scope_e2e"
   "policy_shadow_e2e"
   "policy_stop_enforce_e2e"
   "policy_provider_model_enforce_e2e"

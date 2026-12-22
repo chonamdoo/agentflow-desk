@@ -1917,6 +1917,27 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches"] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        if scope.is_restricted() {
+            let check_pid = (*project).to_string();
+            let check = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                if !scope.allows(Some(&check_pid), &aliases) {
+                    return Err(DbError::NotFound {
+                        code: "project_not_found",
+                        message: format!("No project {check_pid}"),
+                    });
+                }
+                Ok(())
+            })
+            .await;
+            if let Err(err) = check {
+                return Some(db_error_response(err, &b1));
+            }
+        }
         let q = parse_query_map(ctx.raw_query);
         let state_param = q
             .get("state")
@@ -2111,6 +2132,27 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches", batch] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        if scope.is_restricted() {
+            let check_pid = (*project).to_string();
+            let check = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                if !scope.allows(Some(&check_pid), &aliases) {
+                    return Err(DbError::NotFound {
+                        code: "project_not_found",
+                        message: format!("No project {check_pid}"),
+                    });
+                }
+                Ok(())
+            })
+            .await;
+            if let Err(err) = check {
+                return Some(db_error_response(err, &b1));
+            }
+        }
         let mut id = project.to_string();
         match run_db(ctx.db, Registry::aliases).await {
             Ok(registry) => registry.storage_id(&mut id),
@@ -3006,8 +3048,22 @@ pub async fn handle(
         let sub = parts.next();
 
         if sub == Some("chat-models") && *method == Method::GET {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let accounts = run_db(ctx.db, move |db| {
-                db.get_session(&sid)?.validate_wire_role()?;
+                let session = db.get_session(&sid)?;
+                if scope.is_restricted() {
+                    let aliases = Registry::aliases(db)?;
+                    if !scope.allows(session.project_id.as_deref(), &aliases) {
+                        return Err(DbError::NotFound {
+                            code: "session_not_found",
+                            message: format!("No session {sid}"),
+                        });
+                    }
+                }
+                session.validate_wire_role()?;
                 db.list_provider_accounts()
             })
             .await;
@@ -5006,6 +5062,17 @@ async fn handle_orchestration(
         (&Method::GET, "/orchestrator") | (&Method::POST, "/orchestrator")
     ) || (*method == Method::POST && sub == "/orchestrator/start-fresh")
     {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        if scope.is_restricted() {
+            return Some(ctx.err(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Global orchestrator is not accessible from a project-scoped mobile session.",
+            ));
+        }
         let body = if *method == Method::POST {
             match ctx.parse_json_or_empty() {
                 Ok(v) => v,
@@ -5111,10 +5178,23 @@ async fn handle_orchestration(
     if let Some(rest) = sub.strip_prefix("/projects/")
         && let Some((pid, tail)) = rest.split_once('/')
     {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let registry = match run_db(ctx.db, Registry::aliases).await {
             Ok(registry) => registry,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
+        if scope.is_restricted() && !scope.allows(Some(pid), &registry) {
+            return Some(db_error_response(
+                DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No project {pid}"),
+                },
+                &b1,
+            ));
+        }
         let mut project_id = pid.to_string();
         registry.storage_id(&mut project_id);
         if tail == "status" && *method == Method::GET {
@@ -5238,9 +5318,13 @@ async fn handle_orchestration(
         }
     }
     if sub == "/overview" && *method == Method::GET {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let actor = ctx.actor.to_owned();
         let res = run_db(ctx.db, move |db| {
-            let (orch, mut pms) = db.role_session_refs()?;
+            let (mut orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
             let mut notices = db.list_notices(None)?;
@@ -5252,6 +5336,15 @@ async fn handle_orchestration(
             registry.public_rows(&mut notices);
             for row in &mut conflicts {
                 conflicts::public_record(&registry, row);
+            }
+            if scope.is_restricted() {
+                orch = None;
+                pms.retain(|pid, _| scope.allows(Some(pid), &registry));
+                notices.retain(|row| {
+                    row.get("projectId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|pid| scope.allows(Some(pid), &registry))
+                });
             }
             Ok(json!({
                 "orchestrator": orch,
@@ -5267,9 +5360,18 @@ async fn handle_orchestration(
         });
     }
     if sub == "/roles" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| {
-            let (orch, mut pms) = db.role_session_refs()?;
-            Registry::aliases(db)?.public_keys(&mut pms);
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        let res = run_db(ctx.db, move |db| {
+            let (mut orch, mut pms) = db.role_session_refs()?;
+            let registry = Registry::aliases(db)?;
+            registry.public_keys(&mut pms);
+            if scope.is_restricted() {
+                orch = None;
+                pms.retain(|pid, _| scope.allows(Some(pid), &registry));
+            }
             Ok(json!({ "orchestrator": orch, "pms": pms }))
         })
         .await;
@@ -5279,14 +5381,32 @@ async fn handle_orchestration(
         });
     }
     if sub == "/notices" && *method == Method::GET {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let q = parse_query_map(ctx.raw_query);
-        let mut pid = q.get("projectId").cloned();
+        let pid = q.get("projectId").cloned();
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            if let Some(id) = &mut pid {
-                registry.storage_id(id);
+            if let Some(req_pid) = pid.as_deref()
+                && scope.is_restricted()
+                && !scope.allows(Some(req_pid), &registry)
+            {
+                return Ok(Vec::new());
             }
-            let mut notices = db.list_notices(pid.as_deref())?;
+            let db_pid = pid.clone().map(|mut id| {
+                registry.storage_id(&mut id);
+                id
+            });
+            let mut notices = db.list_notices(db_pid.as_deref())?;
+            if scope.is_restricted() {
+                notices.retain(|row| {
+                    row.get("projectId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| scope.allows(Some(p), &registry))
+                });
+            }
             registry.public_rows(&mut notices);
             Ok(notices)
         })

@@ -2896,12 +2896,31 @@ async fn handle_rooms_route(
     if sub == "/rooms" {
         return match *method {
             Method::GET => {
+                let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                    Ok(scope) => scope,
+                    Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+                };
                 let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
                 let include_archived = q
                     .get("includeArchived")
                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                 let res = run_db(ctx.db, move |db| {
-                    db.list_p4_rooms_filtered(bot_filter.as_deref(), include_archived)
+                    let mut rooms =
+                        db.list_p4_rooms_filtered(bot_filter.as_deref(), include_archived)?;
+                    if scope.is_restricted() {
+                        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                        rooms.retain(|room| {
+                            room.get("roomId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|rid| {
+                                    crate::mobile_project_scope::room_in_scope(
+                                        db, &aliases, &scope, rid,
+                                    )
+                                    .unwrap_or(false)
+                                })
+                        });
+                    }
+                    Ok(rooms)
                 })
                 .await;
                 Some(match res {
@@ -3014,6 +3033,29 @@ async fn handle_rooms_route(
     }
 
     let rest = sub.strip_prefix("/rooms/")?;
+    if *method == Method::GET {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
+        if scope.is_restricted() {
+            let room_id = rest.split('/').next().unwrap_or_default().to_string();
+            let check = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                if !crate::mobile_project_scope::room_in_scope(db, &aliases, &scope, &room_id)? {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "room_not_found",
+                        message: format!("Room '{room_id}' not found"),
+                    });
+                }
+                Ok(())
+            })
+            .await;
+            if let Err(err) = check {
+                return Some(db_error_response(err, &b1));
+            }
+        }
+    }
     if *method == Method::GET
         && let Some((room, chain)) = rest
             .strip_suffix("/reply-progress")
@@ -4609,15 +4651,32 @@ pub async fn handle(
 
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let include_archived = q
                 .get("includeArchived")
                 .or_else(|| q.get("include_archived"))
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let res = run_db(ctx.db, move |db| {
-                crate::bot_write_scope::with_effective_write_scopes(
+                let mut bots = crate::bot_write_scope::with_effective_write_scopes(
                     db,
                     db.list_bots_with_archived(include_archived)?,
-                )
+                )?;
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    bots.retain(|bot| {
+                        scope.allows(
+                            bot.get("projectId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            &aliases,
+                        )
+                    });
+                }
+                Ok(bots)
             })
             .await;
             return Some(match res {
@@ -4794,10 +4853,34 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/board") => {
-            let res = run_db(ctx.db, |db| {
-                let bots =
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
+            let res = run_db(ctx.db, move |db| {
+                let mut bots =
                     crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)?;
-                let approvals = db.list_bot_approvals(None)?;
+                let mut approvals = db.list_bot_approvals(None)?;
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    bots.retain(|bot| {
+                        scope.allows(
+                            bot.get("projectId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            &aliases,
+                        )
+                    });
+                    approvals.retain(|card| {
+                        card.get("botId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|bid| {
+                                crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, bid)
+                                    .unwrap_or(false)
+                            })
+                    });
+                }
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
             .await;
@@ -4807,10 +4890,26 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/library") => {
-            let res = run_db(ctx.db, |db| {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
+            let res = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
                 let bots = db.list_bots()?;
                 let mut entries = Vec::new();
                 for bot in bots {
+                    if scope.is_restricted()
+                        && !scope.allows(
+                            bot.get("projectId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            &aliases,
+                        )
+                    {
+                        continue;
+                    }
                     let Some(bid) = bot
                         .get("botId")
                         .and_then(Value::as_str)
@@ -4838,10 +4937,26 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/approvals") => {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
             let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
             let res = run_db(ctx.db, move |db| {
-                db.list_bot_approvals(bot_filter.as_deref())
+                let mut list = db.list_bot_approvals(bot_filter.as_deref())?;
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    list.retain(|card| {
+                        card.get("botId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|bid| {
+                                crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, bid)
+                                    .unwrap_or(false)
+                            })
+                    });
+                }
+                Ok(list)
             })
             .await;
             return Some(match res {
@@ -4876,10 +4991,24 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/workflows") => {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
             let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
             let res = run_db(ctx.db, move |db| {
-                db.list_workflow_runs(bot_filter.as_deref())
+                let mut list = db.list_workflow_runs(bot_filter.as_deref())?;
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    list.retain(|wf| {
+                        wf.get("botId").and_then(Value::as_str).is_some_and(|bid| {
+                            crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, bid)
+                                .unwrap_or(false)
+                        })
+                    });
+                }
+                Ok(list)
             })
             .await;
             return Some(match res {
@@ -4904,9 +5033,23 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/watches") => {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
             let res = run_db(ctx.db, move |db| {
-                db.list_bot_watch_cursors(bot_filter.as_deref())
+                let mut watches = db.list_bot_watch_cursors(bot_filter.as_deref())?;
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    watches.retain(|w| {
+                        w.get("botId").and_then(Value::as_str).is_some_and(|bid| {
+                            crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, bid)
+                                .unwrap_or(false)
+                        })
+                    });
+                }
+                Ok(watches)
             })
             .await;
             return Some(match res {
@@ -5181,8 +5324,28 @@ pub async fn handle(
             && !run_id.contains('/')
             && *method == Method::GET
         {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let rid = run_id.to_string();
-            let res = run_db(ctx.db, move |db| db.list_workflow_steps(&rid)).await;
+            let res = run_db(ctx.db, move |db| {
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    let allowed = db.get_workflow_run_bot_id(&rid)?.is_some_and(|bid| {
+                        crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, &bid)
+                            .unwrap_or(false)
+                    });
+                    if !allowed {
+                        return Err(af_desk_db::DbError::NotFound {
+                            code: "workflow_run_not_found",
+                            message: format!("Workflow run '{rid}' not found"),
+                        });
+                    }
+                }
+                db.list_workflow_steps(&rid)
+            })
+            .await;
             return Some(match res {
                 Ok(mut v) => {
                     crate::routes_batch3::bot_workflows::strip_delegation_fields(
@@ -5237,8 +5400,32 @@ pub async fn handle(
         && !blob_id.contains('/')
         && *method == Method::GET
     {
+        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let bid = blob_id.to_string();
-        let res = run_db(ctx.db, move |db| db.get_tool_output_blob(&bid)).await;
+        let res = run_db(ctx.db, move |db| {
+            let blob = db.get_tool_output_blob(&bid)?;
+            if scope.is_restricted() {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                let allowed = blob
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|bot_id| {
+                        crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, bot_id)
+                            .unwrap_or(false)
+                    });
+                if !allowed {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "tool_output_not_found",
+                        message: format!("Tool output '{bid}' not found"),
+                    });
+                }
+            }
+            Ok(blob)
+        })
+        .await;
         return Some(match res {
             Ok(blob) => json_response_opts(StatusCode::OK, &blob, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -5249,6 +5436,31 @@ pub async fn handle(
         let mut parts = rest.splitn(2, '/');
         let bot_id = parts.next()?.to_string();
         let tail = parts.next();
+
+        if *method == Method::GET {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
+            if scope.is_restricted() {
+                let bid_check = bot_id.clone();
+                let check = run_db(ctx.db, move |db| {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    if !crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, &bid_check)?
+                    {
+                        return Err(af_desk_db::DbError::NotFound {
+                            code: "bot_not_found",
+                            message: format!("Bot '{bid_check}' not found"),
+                        });
+                    }
+                    Ok(())
+                })
+                .await;
+                if let Err(err) = check {
+                    return Some(db_error_response(err, &b1));
+                }
+            }
+        }
 
         if let Some(t) = tail {
             return handle_bot_subroute(method, bot_id, t, ctx).await;

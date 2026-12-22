@@ -28,6 +28,10 @@ pub(crate) fn insert_attach_state(af: &mut Value, view: Option<&dyn AfAttachRead
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     match path {
         "/snapshot" => {
+            let scope = match &ctx.recall_scope {
+                Ok(scope) => scope.clone(),
+                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let data_dir = ctx.data_dir.to_path_buf();
             let version = ctx.version.to_string();
             let host_mode = ctx.host_mode;
@@ -123,7 +127,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     None
                 };
 
-                let registry = super::registry::Registry::snapshot(db, af_state.as_ref())?;
+                let mut registry = super::registry::Registry::snapshot(db, af_state.as_ref())?;
                 for session in &mut sessions {
                     registry.session(session);
                 }
@@ -141,6 +145,35 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 }
                 if let Some(rows) = scheduled.as_array_mut() {
                     registry.public_rows(rows);
+                }
+                let mut af_state = af_state;
+                let mut orchestrator = orchestrator;
+                if scope.is_restricted() {
+                    let mut filtered_projects = std::mem::take(&mut registry.projects);
+                    filtered_projects.retain(|project| scope.allows(Some(&project.id), &registry));
+                    registry.projects = filtered_projects;
+                    sessions
+                        .retain(|session| scope.allows(session.project_id.as_deref(), &registry));
+                    inbox.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
+                    archived_counts.retain(|pid, _| scope.allows(Some(pid), &registry));
+                    pms.retain(|pid, _| scope.allows(Some(pid), &registry));
+                    orchestrator = None;
+                    automations.retain(|automation| {
+                        automation
+                            .pointer("/target/projectId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|pid| scope.allows(Some(pid), &registry))
+                    });
+                    if let Some(rows) = scheduled.as_array_mut() {
+                        rows.retain(|row| {
+                            row.get("projectId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|pid| scope.allows(Some(pid), &registry))
+                        });
+                    }
+                    if let Some(af) = af_state.as_mut() {
+                        crate::mobile_project_scope::filter_af_state_value(&registry, &scope, af);
+                    }
                 }
 
                 let disabled = disabled_providers_from_settings(&settings);
@@ -195,7 +228,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         "/activity" => {
-            let res = run_db(ctx.db, |db| db.activity_summary()).await;
+            let scope = match &ctx.recall_scope {
+                Ok(scope) => scope.clone(),
+                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+            };
+            let res = run_db(ctx.db, move |db| {
+                if scope.is_restricted() {
+                    let aliases = super::registry::Registry::aliases(db)?;
+                    db.activity_summary_scoped(|pid| scope.allows(pid, &aliases))
+                } else {
+                    db.activity_summary()
+                }
+            })
+            .await;
             Some(match res {
                 Ok(payload) => {
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
@@ -204,6 +249,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         "/af/state" => {
+            let scope = match &ctx.recall_scope {
+                Ok(scope) => scope.clone(),
+                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let projection = ProjectionReader::for_data_dir(ctx.data_dir);
             let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
                 .ok()
@@ -211,6 +260,24 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .filter(|s| !s.is_empty());
             let mut payload = projection.build_af_state_json(machine_state_root.as_deref());
             insert_attach_state(&mut payload, ctx.af_attach.as_deref());
+            if scope.is_restricted() {
+                let res = run_db(ctx.db, move |db| {
+                    let aliases = super::registry::Registry::aliases(db)?;
+                    crate::mobile_project_scope::filter_af_state_value(
+                        &aliases,
+                        &scope,
+                        &mut payload,
+                    );
+                    Ok(payload)
+                })
+                .await;
+                return Some(match res {
+                    Ok(filtered) => {
+                        json_response_opts(StatusCode::OK, &filtered, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, ctx),
+                });
+            }
             Some(json_response_opts(
                 StatusCode::OK,
                 &payload,

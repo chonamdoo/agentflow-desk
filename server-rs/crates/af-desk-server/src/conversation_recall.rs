@@ -177,11 +177,8 @@ pub async fn handle_owner_transcript_search(
     }
     let res = run_db(ctx.db, move |db| {
         let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-        let mut project_id = req.project_id;
-        if let Some(id) = project_id.as_mut() {
-            aliases.storage_id(id);
-        }
-        if let Some(pid) = project_id.as_deref()
+        let requested_project = req.project_id;
+        if let Some(pid) = requested_project.as_deref()
             && !scope.allows(Some(pid), &aliases)
         {
             return Err(DbError::Forbidden {
@@ -202,19 +199,26 @@ pub async fn handle_owner_transcript_search(
             });
         }
         let search_scope = OwnerTranscriptSearchScope {
-            project_id: project_id.as_deref(),
+            project_id: None,
             session_id: req.session_id.as_deref(),
             role: req.role.as_deref(),
             exclude_archived: req.exclude_archived,
         };
-        let mut resp = db.search_owner_transcripts(
+        let mut resp = db.search_owner_transcripts_scoped(
             req.query_text.trim(),
             search_scope,
             req.limit,
             req.cursor,
+            |row_project_id| {
+                let allowed = scope.allows(row_project_id, &aliases);
+                let matches_requested = requested_project.as_deref().is_none_or(|req_pid| {
+                    row_project_id.is_some_and(|row_pid| {
+                        RecallProjectScope::same_project_id(req_pid, row_pid, &aliases)
+                    })
+                });
+                allowed && matches_requested
+            },
         )?;
-        resp.hits
-            .retain(|hit| scope.allows(hit.project_id.as_deref(), &aliases));
         for hit in &mut resp.hits {
             if let Some(id) = hit.project_id.as_mut() {
                 aliases.public_id(id);

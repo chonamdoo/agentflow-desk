@@ -1,0 +1,2055 @@
+use af_desk_db::{DbError, DeskDb, EventRecord};
+use serde_json::Value;
+
+use crate::approved_recall::RecallProjectScope;
+use crate::event_hub::EphemeralEvent;
+use crate::features::read_api::registry::Registry;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileReadScopePolicy {
+    DeniedForMobile,
+    OwnerOnlyInHandler,
+    ProjectScopedFilter,
+    ProjectScopedResource,
+    GlobalSafeNoProjectData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobileReadRoutePolicy {
+    pub pattern: &'static str,
+    pub sample_path: &'static str,
+    pub policy: MobileReadScopePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeEventScopePolicy {
+    GlobalSafe,
+    PayloadProjectId(&'static [&'static str]),
+    FilterProjectIdList(&'static str),
+    SessionBound,
+    InboxBound,
+    AutomationBound,
+    QaBound,
+    BotOrRoomBound,
+    DropWhenProjectScoped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealtimeEventPolicyEntry {
+    pub event_type: &'static str,
+    pub policy: RealtimeEventScopePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeFrameScopePolicy {
+    GlobalSafe,
+    PayloadProjectId(&'static str),
+    FilterItemsByProjectId(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealtimeFramePolicyEntry {
+    pub frame_type: &'static str,
+    pub policy: RealtimeFrameScopePolicy,
+}
+
+const fn route_policy(
+    pattern: &'static str,
+    sample_path: &'static str,
+    policy: MobileReadScopePolicy,
+) -> MobileReadRoutePolicy {
+    MobileReadRoutePolicy {
+        pattern,
+        sample_path,
+        policy,
+    }
+}
+
+const fn event_policy(
+    event_type: &'static str,
+    policy: RealtimeEventScopePolicy,
+) -> RealtimeEventPolicyEntry {
+    RealtimeEventPolicyEntry { event_type, policy }
+}
+
+pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
+    route_policy(
+        "/api/qa/browser",
+        "/api/qa/browser",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/qa/browser/**",
+        "/api/qa/browser/sessions",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/qa/mobile",
+        "/api/qa/mobile",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/qa/mobile/**",
+        "/api/qa/mobile/devices",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/qa-node/**",
+        "/api/qa-node/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/network",
+        "/api/network",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/network/**",
+        "/api/network/devices",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/secrets",
+        "/api/secrets",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/secrets/**",
+        "/api/secrets/key-1",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/files",
+        "/api/files",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/files/**",
+        "/api/files/walkthrough",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/directories",
+        "/api/directories",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/directories/**",
+        "/api/directories/list",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy("/api/fs", "/api/fs", MobileReadScopePolicy::DeniedForMobile),
+    route_policy(
+        "/api/fs/**",
+        "/api/fs/list",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/agent-config",
+        "/api/agent-config",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/agent-config/**",
+        "/api/agent-config/files",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/sessions/*/agent-config/loaded",
+        "/api/sessions/s1/agent-config/loaded",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/skills/sync/trust-key",
+        "/api/skills/sync/trust-key",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/skills/sync/trust-key/**",
+        "/api/skills/sync/trust-key/1",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/bots/backups",
+        "/api/bots/backups",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/bots/backups/**",
+        "/api/bots/backups/latest",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/studios/backup",
+        "/api/studios/backup",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/studios/backup/**",
+        "/api/studios/backup/manifest",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/lsp",
+        "/api/lsp",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/lsp/**",
+        "/api/lsp/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/providers/*/update",
+        "/api/providers/codex/update",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/providers/*/update/**",
+        "/api/providers/codex/update/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/providers/*/history",
+        "/api/providers/codex/history",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/providers/*/history/**",
+        "/api/providers/codex/history/hide",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/provider-accounts/active-env",
+        "/api/provider-accounts/active-env",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/provider-accounts/*/impact",
+        "/api/provider-accounts/acc-1/impact",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/webhooks",
+        "/api/webhooks",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/webhooks/**",
+        "/api/webhooks/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/shutdown",
+        "/api/shutdown",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/runner/**",
+        "/runner/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy("/mcp", "/mcp", MobileReadScopePolicy::DeniedForMobile),
+    route_policy(
+        "/api/settings/feature-status",
+        "/api/settings/feature-status",
+        MobileReadScopePolicy::OwnerOnlyInHandler,
+    ),
+    route_policy(
+        "/api/conflicts",
+        "/api/conflicts",
+        MobileReadScopePolicy::OwnerOnlyInHandler,
+    ),
+    route_policy(
+        "/api/conflicts/**",
+        "/api/conflicts/c1",
+        MobileReadScopePolicy::OwnerOnlyInHandler,
+    ),
+    route_policy(
+        "/api/bots/*/direct-api-budget",
+        "/api/bots/b1/direct-api-budget",
+        MobileReadScopePolicy::OwnerOnlyInHandler,
+    ),
+    route_policy(
+        "/api/health",
+        "/api/health",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/host/status",
+        "/api/host/status",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/readyz",
+        "/readyz",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/.well-known/afdesk/environment",
+        "/.well-known/afdesk/environment",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/auth/status",
+        "/api/auth/status",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/settings",
+        "/api/settings",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/execution/backends",
+        "/api/execution/backends",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/images/engines",
+        "/api/images/engines",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/projects/config-schema",
+        "/api/projects/config-schema",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/providers",
+        "/api/providers",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/providers/contracts",
+        "/api/providers/contracts",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/provider-accounts",
+        "/api/provider-accounts",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/provider-accounts/*",
+        "/api/provider-accounts/acc-1",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/setup/status",
+        "/api/setup/status",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/setup/claude-sdk",
+        "/api/setup/claude-sdk",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/updates",
+        "/api/updates",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/updates/notes",
+        "/api/updates/notes",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/github/connection",
+        "/api/github/connection",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/automations/templates",
+        "/api/automations/templates",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/automations/power-gate",
+        "/api/automations/power-gate",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/create-options",
+        "/api/bots/create-options",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/hosts",
+        "/api/bots/hosts",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/templates",
+        "/api/bots/templates",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/role-packs",
+        "/api/bots/role-packs",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/packs",
+        "/api/bots/packs",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/packs/**",
+        "/api/bots/packs/p1",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/provider-bindings",
+        "/api/bots/provider-bindings",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/estop",
+        "/api/bots/estop",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/mobile/devices",
+        "/api/mobile/devices",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/mcp-marketplace/catalog",
+        "/api/mcp-marketplace/catalog",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/mcp-marketplace/installs",
+        "/api/mcp-marketplace/installs",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/mcp-marketplace/installs/*",
+        "/api/mcp-marketplace/installs/inst-1",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/voice/voices",
+        "/api/voice/voices",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/voice/local",
+        "/api/voice/local",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/voice/local/**",
+        "/api/voice/local/models",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/voice/readAloud/engine",
+        "/api/voice/readAloud/engine",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/af/review/status",
+        "/api/af/review/status",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/af/diagnostics",
+        "/api/af/diagnostics",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/computer/status",
+        "/api/computer/status",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/browser/dev-servers",
+        "/api/browser/dev-servers",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/decision-metrics/summary",
+        "/api/decision-metrics/summary",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/usage/limits",
+        "/api/usage/limits",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/usage/budgets",
+        "/api/usage/budgets",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/usage/settings",
+        "/api/usage/settings",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/personal-assist/**",
+        "/api/personal-assist/drafts",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/personal-connections/**",
+        "/api/personal-connections/management",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/channels/ingress",
+        "/api/channels/ingress",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/channels/status",
+        "/api/channels/status",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/channels/connectors",
+        "/api/channels/connectors",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/studios/recipes",
+        "/api/studios/recipes",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/studios/recipes/*",
+        "/api/studios/recipes/r1",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/remote-image/*",
+        "/api/remote-image/grant-1",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/skills/sync/**",
+        "/api/skills/sync/status",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/search/transcripts",
+        "/api/search/transcripts",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/snapshot",
+        "/api/snapshot",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/activity",
+        "/api/activity",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/af/state",
+        "/api/af/state",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/commands",
+        "/api/commands",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/mcp/preview",
+        "/api/mcp/preview",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/projects",
+        "/api/projects",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/sessions",
+        "/api/sessions",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/sessions/resumable",
+        "/api/sessions/resumable",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/inbox",
+        "/api/inbox",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/inbox/counts",
+        "/api/inbox/counts",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/artifacts",
+        "/api/artifacts",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/qa-evidence",
+        "/api/qa-evidence",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/qa/requests",
+        "/api/qa/requests",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/qa/nodes",
+        "/api/qa/nodes",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/harness-progress",
+        "/api/harness-progress",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/automations",
+        "/api/automations",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/automations/upcoming",
+        "/api/automations/upcoming",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/automations/runs",
+        "/api/automations/runs",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/automations/export",
+        "/api/automations/export",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/tool-approvals",
+        "/api/tool-approvals",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/orchestration/orchestrator",
+        "/api/orchestration/orchestrator",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/orchestration/overview",
+        "/api/orchestration/overview",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/orchestration/roles",
+        "/api/orchestration/roles",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/orchestration/notices",
+        "/api/orchestration/notices",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots",
+        "/api/bots",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/board",
+        "/api/bots/board",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/status",
+        "/api/bots/status",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/library",
+        "/api/bots/library",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/approvals",
+        "/api/bots/approvals",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/workflows",
+        "/api/bots/workflows",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/watches",
+        "/api/bots/watches",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/health-summary",
+        "/api/bots/health-summary",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/hill-climb-runs",
+        "/api/bots/hill-climb-runs",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/rooms",
+        "/api/rooms",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/schedules/calendar",
+        "/api/schedules/calendar",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/studios",
+        "/api/studios",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/studios/vault",
+        "/api/studios/vault",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/af/compositions",
+        "/api/af/compositions",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/af/incidents",
+        "/api/af/incidents",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/af/retro/incidents",
+        "/api/af/retro/incidents",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/af/retro/proposals",
+        "/api/af/retro/proposals",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/af/retro/incident-cohort",
+        "/api/af/retro/incident-cohort",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/usage/report",
+        "/api/usage/report",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/usage/breakdown",
+        "/api/usage/breakdown",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/usage/export.csv",
+        "/api/usage/export.csv",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/recall/audit",
+        "/api/recall/audit",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/recall/memories",
+        "/api/recall/memories",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/oncall/repro-runs",
+        "/api/oncall/repro-runs",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/channels/pairings",
+        "/api/channels/pairings",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/channels/tickets",
+        "/api/channels/tickets",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/connectors",
+        "/api/connectors",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/factory",
+        "/api/factory",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/factory/**",
+        "/api/factory/status",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/prs/**",
+        "/api/prs/proj-a:7",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/projects/*",
+        "/api/projects/proj-a",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/projects/*/**",
+        "/api/projects/proj-a/files",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/sessions/*",
+        "/api/sessions/sess-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/sessions/*/**",
+        "/api/sessions/sess-1/snapshot",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/inbox/*",
+        "/api/inbox/inb-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/artifacts/*",
+        "/api/artifacts/art-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/artifacts/*/meta",
+        "/api/artifacts/art-1/meta",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/qa-evidence/*",
+        "/api/qa-evidence/qa-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/qa-evidence/*/image",
+        "/api/qa-evidence/qa-1/image",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/qa/requests/*",
+        "/api/qa/requests/req-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/qa/requests/*/**",
+        "/api/qa/requests/req-1/jobs/android/1/artifacts/log.json",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/harness-progress/*",
+        "/api/harness-progress/run-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/automations/*",
+        "/api/automations/auto-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/automations/*/export",
+        "/api/automations/auto-1/export",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/automations/runs/*",
+        "/api/automations/runs/run-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/usage/projects/*",
+        "/api/usage/projects/proj-a",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/usage/sessions/*",
+        "/api/usage/sessions/sess-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/bots/*",
+        "/api/bots/bot-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/bots/*/**",
+        "/api/bots/bot-1/messages",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/rooms/*",
+        "/api/rooms/room-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/rooms/*/**",
+        "/api/rooms/room-1/messages",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/connectors/bots/*/bindings",
+        "/api/connectors/bots/bot-1/bindings",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/studios/*",
+        "/api/studios/st-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/studios/*/**",
+        "/api/studios/st-1/sessions",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/recall/memories/**",
+        "/api/recall/memories/mem-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/af/compositions/*",
+        "/api/af/compositions/comp-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/af/incidents/drafts/*",
+        "/api/af/incidents/drafts/draft-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/orchestration/projects/*/**",
+        "/api/orchestration/projects/proj-a/status",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/ag-ui/bots/*/stream",
+        "/api/ag-ui/bots/bot-1/stream",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+];
+
+pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
+    event_policy("bots.estop.updated", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy("providers.updated", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy(
+        "personal_assist.capability_changed",
+        RealtimeEventScopePolicy::GlobalSafe,
+    ),
+    event_policy(
+        "project.created",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/project/id", "/projectId"]),
+    ),
+    event_policy(
+        "project.updated",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/project/id", "/projectId"]),
+    ),
+    event_policy(
+        "project.archived",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/project/id"]),
+    ),
+    event_policy(
+        "project.removed",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId", "/project/id"]),
+    ),
+    event_policy(
+        "project.github_disconnected",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "projects.reordered",
+        RealtimeEventScopePolicy::FilterProjectIdList("/projectIds"),
+    ),
+    event_policy(
+        "factory.digest.created",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "factory.item.updated",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "factory.lesson.updated",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "factory.loop.updated",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.harness_issue",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.impossible.duplicate_reported",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.impossible.recorded",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.lesson.created",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.lesson.forgotten",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.proposal.reviewed",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.proposal.updated",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.proposals.refreshed",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.replay.prepared",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "self_improvement.rollback.recorded",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "af.delegation.created",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
+        "af.delegation.updated",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy("session.archived", RealtimeEventScopePolicy::SessionBound),
+    event_policy("session.created", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "session.queue.added",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.queue.sent_now",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.queue.updated",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.request.responded",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.resume_recovery",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.tool_approval.requested",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.tool_approval.resolved",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy("session.updated", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "session.work_items.updated",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "agent.item.completed",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy("agent.item.started", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "agent.turn.cancelled",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "agent.turn.completed",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy("agent.turn.failed", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "agent.turn.progress",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy("agent.turn.started", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "agent.usage.updated",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy("message.dequeued", RealtimeEventScopePolicy::SessionBound),
+    event_policy("message.edited", RealtimeEventScopePolicy::SessionBound),
+    event_policy("message.queued", RealtimeEventScopePolicy::SessionBound),
+    event_policy("checkpoint.created", RealtimeEventScopePolicy::SessionBound),
+    event_policy("conflict.resolved", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "triage.already_running",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "provider.limit_reached",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy("provider.failover", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "provider.model_telemetry",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy("inbox.created", RealtimeEventScopePolicy::InboxBound),
+    event_policy("inbox.retried", RealtimeEventScopePolicy::InboxBound),
+    event_policy("inbox.updated", RealtimeEventScopePolicy::InboxBound),
+    event_policy(
+        "automation.created",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.deleted",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.guard.decision",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.guard.denied",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.reservation.released",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.run.admitted",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.run.cancelled",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.run.completed",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.run.failed",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.run.started",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.run.updated",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.run.waiting",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy(
+        "automation.updated",
+        RealtimeEventScopePolicy::AutomationBound,
+    ),
+    event_policy("qa.attempt.queued", RealtimeEventScopePolicy::QaBound),
+    event_policy("qa.attempt.rerun", RealtimeEventScopePolicy::QaBound),
+    event_policy("qa.evidence.submitted", RealtimeEventScopePolicy::QaBound),
+    event_policy("qa.result", RealtimeEventScopePolicy::QaBound),
+    event_policy(
+        "bot.approval.approved",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.approval.consumed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.approval.created",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.approval.denied",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.binding.changed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.binding.switched",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.browser.screenshot",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.browser.step", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("bot.browser.wall", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.browser.wall_resolved",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.capability.deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.capability.updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.channel_binding.deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.chat.conversation_deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.chat.message", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.chat.progress",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.created", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.dashboard.confirmed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.dashboard.deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.dashboard.previewed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.dashboard.restored",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.dashboard.revoked",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.genui_block", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.mcp_connector.registered",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.memory.changed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.memory.expired",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.memory.forgotten",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.page_updated", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.route_steps.updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.routine.created",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.routine.deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.routine.updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.routine.wake_claimed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.run.cancelled",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.run.completed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.run.created", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("bot.run.failed", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("bot.run.started", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("bot.run.updated", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.skill.activated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.skill.installed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.skill.pinned", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.skill.unpinned",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.tone.removed", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("bot.tone.updated", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.tool.recorded",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("bot.updated", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.watch.upserted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.worktree.force_deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot_run.needs_you.cancelled",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot_run.needs_you.resumed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot_ticket.dispatched",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot_ticket.issued",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "room.card_created",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "room.card_settled",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "room.card_updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "room.chain_cancelled",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "room.chain_completed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("room.completed", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("room.halted", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "room.halted_budget",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy("room.halted_loop", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("room.message", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("room.progress", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("room.updated", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("schedule.updated", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "workflow.definition.created",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.definition.deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.definition.updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.delegation.verified",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.handoff.completed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.model_handoff.claimed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.model_handoff.needs_you",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.model_handoff.succeeded",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.run.cancelled",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.run.completed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.run.created",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.run.failed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.run.needs_you",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.step.completed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.step.failed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.step.timed_out",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "workflow.trigger.self_loop_rejected",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "af.compositions.updated",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "automation.imported",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "channel_ticket.consumed",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "channel_ticket.created",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "channel_ticket.delivery_claimed",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "channel_ticket.delivery_completed",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "channel_ticket.delivery_failed",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "channel_ticket.revoked",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.created",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.deleted",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.disabled",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.enabled",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.send_executed",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.send_failed",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.send_requested",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.updated",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "connector.upserted",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "policy.shadow.mismatch",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "runner.connected",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "webhook.bot_wake.enqueued",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "webhook.bot_wake.failed",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+    event_policy(
+        "webhook.verified",
+        RealtimeEventScopePolicy::DropWhenProjectScoped,
+    ),
+];
+
+pub const REALTIME_EVENT_PREFIX_POLICIES: &[RealtimeEventPolicyEntry] = &[event_policy(
+    "personal_action.",
+    RealtimeEventScopePolicy::DropWhenProjectScoped,
+)];
+
+pub const REALTIME_FRAME_POLICIES: &[RealtimeFramePolicyEntry] = &[
+    RealtimeFramePolicyEntry {
+        frame_type: "resync",
+        policy: RealtimeFrameScopePolicy::GlobalSafe,
+    },
+    RealtimeFramePolicyEntry {
+        frame_type: "swarm_batch",
+        policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
+    },
+    RealtimeFramePolicyEntry {
+        frame_type: "inbox",
+        policy: RealtimeFrameScopePolicy::FilterItemsByProjectId("/items"),
+    },
+];
+
+pub fn classify_mobile_read_route(path: &str) -> Option<&'static MobileReadRoutePolicy> {
+    MOBILE_READ_ROUTE_POLICIES
+        .iter()
+        .find(|entry| crate::capability::path_matches(entry.pattern, path))
+}
+
+pub fn realtime_event_policy(event_type: &str) -> Option<RealtimeEventScopePolicy> {
+    if let Some(entry) = REALTIME_EVENT_POLICIES
+        .iter()
+        .find(|entry| entry.event_type == event_type)
+    {
+        return Some(entry.policy);
+    }
+    REALTIME_EVENT_PREFIX_POLICIES
+        .iter()
+        .find(|entry| event_type.starts_with(entry.event_type))
+        .map(|entry| entry.policy)
+}
+
+pub fn realtime_frame_policy(frame_type: &str) -> Option<RealtimeFrameScopePolicy> {
+    REALTIME_FRAME_POLICIES
+        .iter()
+        .find(|entry| entry.frame_type == frame_type)
+        .map(|entry| entry.policy)
+}
+
+pub(crate) fn session_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    if !scope.is_restricted() {
+        return Ok(true);
+    }
+    match db.get_session(session_id) {
+        Ok(session) => Ok(scope.allows(session.project_id.as_deref(), aliases)),
+        Err(DbError::NotFound { .. }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn bot_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    bot_id: &str,
+) -> Result<bool, DbError> {
+    if !scope.is_restricted() {
+        return Ok(true);
+    }
+    match db.get_bot(bot_id) {
+        Ok(bot) => Ok(scope.allows(
+            bot.get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            aliases,
+        )),
+        Err(DbError::NotFound { .. }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn room_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    room_id: &str,
+) -> Result<bool, DbError> {
+    if !scope.is_restricted() {
+        return Ok(true);
+    }
+    let detail = match db.room_detail(room_id, false) {
+        Ok(detail) => detail,
+        Err(DbError::NotFound { .. }) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut member_ids = Vec::new();
+    if let Some(members) = detail.get("members").and_then(Value::as_array) {
+        for member in members {
+            if let Some(bid) = member
+                .get("botId")
+                .or_else(|| member.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| member.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                member_ids.push(bid.to_string());
+            }
+        }
+    }
+    if member_ids.is_empty() {
+        return Ok(false);
+    }
+    for bid in member_ids {
+        if !bot_in_scope(db, aliases, scope, &bid)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn non_empty_pointer<'a>(payload: &'a Value, pointer: &str) -> Option<&'a str> {
+    payload
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn payload_first_project_id<'a>(payload: &'a Value, pointers: &[&str]) -> Option<&'a str> {
+    pointers
+        .iter()
+        .find_map(|ptr| non_empty_pointer(payload, ptr))
+}
+
+fn check_session_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    session_id: Option<&str>,
+    payload: &Value,
+) -> bool {
+    if let Some(pid) = payload_first_project_id(
+        payload,
+        &[
+            "/session/projectId",
+            "/projectId",
+            "/session/scope/projectId",
+        ],
+    ) {
+        return scope.allows(Some(pid), aliases);
+    }
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty_pointer(payload, "/sessionId"))
+        .or_else(|| non_empty_pointer(payload, "/session/id"));
+    let Some(sid) = sid else {
+        return false;
+    };
+    session_in_scope(db, aliases, scope, sid).unwrap_or(false)
+}
+
+fn check_inbox_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    session_id: Option<&str>,
+    payload: &Value,
+) -> bool {
+    if let Some(pid) = payload_first_project_id(payload, &["/item/projectId", "/projectId"]) {
+        return scope.allows(Some(pid), aliases);
+    }
+    if let Some(sid) = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty_pointer(payload, "/item/sessionId"))
+        .or_else(|| non_empty_pointer(payload, "/sessionId"))
+    {
+        return session_in_scope(db, aliases, scope, sid).unwrap_or(false);
+    }
+    if let Some(item_id) = non_empty_pointer(payload, "/item/id")
+        .or_else(|| non_empty_pointer(payload, "/inboxId"))
+        .or_else(|| non_empty_pointer(payload, "/id"))
+        && let Ok(item) = db.get_inbox_item(item_id)
+    {
+        return scope.allows(item.project_id.as_deref(), aliases);
+    }
+    false
+}
+
+fn check_automation_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    session_id: Option<&str>,
+    payload: &Value,
+) -> bool {
+    if let Some(pid) = payload_first_project_id(
+        payload,
+        &[
+            "/projectId",
+            "/automation/target/projectId",
+            "/target/projectId",
+        ],
+    ) {
+        return scope.allows(Some(pid), aliases);
+    }
+    if let Some(auto_id) = non_empty_pointer(payload, "/automationId")
+        .or_else(|| non_empty_pointer(payload, "/automation/id"))
+        && let Ok(auto) = db.get_automation(auto_id)
+    {
+        return scope.allows(
+            auto.target
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            aliases,
+        );
+    }
+    if let Some(run_id) = non_empty_pointer(payload, "/runId")
+        && let Ok(run) = db.get_automation_run(run_id)
+    {
+        if let Ok(auto) = db.get_automation(&run.automation_id) {
+            return scope.allows(
+                auto.target
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                aliases,
+            );
+        }
+        if let Some(sid) = run.session_id.as_deref() {
+            return session_in_scope(db, aliases, scope, sid).unwrap_or(false);
+        }
+    }
+    if let Some(sid) = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty_pointer(payload, "/sessionId"))
+    {
+        return session_in_scope(db, aliases, scope, sid).unwrap_or(false);
+    }
+    false
+}
+
+fn check_qa_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    payload: &Value,
+) -> bool {
+    if let Some(pid) = payload_first_project_id(payload, &["/projectId", "/request/projectId"]) {
+        return scope.allows(Some(pid), aliases);
+    }
+    if let Some(req_id) = non_empty_pointer(payload, "/requestId")
+        && let Ok(req) = db.get_qa_request(req_id)
+    {
+        return scope.allows(req.get("projectId").and_then(Value::as_str), aliases);
+    }
+    if let Some(ev_id) = non_empty_pointer(payload, "/evidenceId")
+        && let Ok(Some(rec)) = db.get_qa_evidence(ev_id)
+    {
+        return scope.allows(rec.get("projectId").and_then(Value::as_str), aliases);
+    }
+    false
+}
+
+fn check_bot_or_room_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    bot_id: Option<&str>,
+    session_id: Option<&str>,
+    payload: &Value,
+) -> bool {
+    if let Some(pid) = payload_first_project_id(payload, &["/projectId", "/bot/projectId"]) {
+        return scope.allows(Some(pid), aliases);
+    }
+    if let Some(bid) = bot_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty_pointer(payload, "/botId"))
+        .or_else(|| non_empty_pointer(payload, "/bot/botId"))
+        .or_else(|| non_empty_pointer(payload, "/bot/id"))
+    {
+        return bot_in_scope(db, aliases, scope, bid).unwrap_or(false);
+    }
+    if let Some(wf_run_id) = non_empty_pointer(payload, "/workflowRunId")
+        && let Ok(Some(bid)) = db.get_workflow_run_bot_id(wf_run_id)
+    {
+        return bot_in_scope(db, aliases, scope, &bid).unwrap_or(false);
+    }
+    if let Some(rid) =
+        non_empty_pointer(payload, "/roomId").or_else(|| non_empty_pointer(payload, "/room/roomId"))
+    {
+        return room_in_scope(db, aliases, scope, rid).unwrap_or(false);
+    }
+    if let Some(sid) = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty_pointer(payload, "/sessionId"))
+    {
+        return session_in_scope(db, aliases, scope, sid).unwrap_or(false);
+    }
+    false
+}
+
+pub(crate) fn filter_persisted_ws_event(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    event: &mut EventRecord,
+) -> bool {
+    if !scope.is_restricted() {
+        return true;
+    }
+    let Some(policy) = realtime_event_policy(&event.event_type) else {
+        return false;
+    };
+    match policy {
+        RealtimeEventScopePolicy::GlobalSafe => true,
+        RealtimeEventScopePolicy::DropWhenProjectScoped => false,
+        RealtimeEventScopePolicy::PayloadProjectId(pointers) => {
+            payload_first_project_id(&event.payload, pointers)
+                .is_some_and(|pid| scope.allows(Some(pid), aliases))
+        }
+        RealtimeEventScopePolicy::FilterProjectIdList(pointer) => {
+            let Some(arr) = event
+                .payload
+                .pointer_mut(pointer)
+                .and_then(Value::as_array_mut)
+            else {
+                return false;
+            };
+            arr.retain(|item| {
+                item.as_str()
+                    .is_some_and(|pid| scope.allows(Some(pid), aliases))
+            });
+            !arr.is_empty()
+        }
+        RealtimeEventScopePolicy::SessionBound => check_session_bound(
+            db,
+            aliases,
+            scope,
+            event.session_id.as_deref(),
+            &event.payload,
+        ),
+        RealtimeEventScopePolicy::InboxBound => check_inbox_bound(
+            db,
+            aliases,
+            scope,
+            event.session_id.as_deref(),
+            &event.payload,
+        ),
+        RealtimeEventScopePolicy::AutomationBound => check_automation_bound(
+            db,
+            aliases,
+            scope,
+            event.session_id.as_deref(),
+            &event.payload,
+        ),
+        RealtimeEventScopePolicy::QaBound => check_qa_bound(db, aliases, scope, &event.payload),
+        RealtimeEventScopePolicy::BotOrRoomBound => check_bot_or_room_bound(
+            db,
+            aliases,
+            scope,
+            None,
+            event.session_id.as_deref(),
+            &event.payload,
+        ),
+    }
+}
+
+pub(crate) fn filter_ephemeral_ws_event(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    event: &EphemeralEvent,
+) -> bool {
+    if !scope.is_restricted() {
+        return true;
+    }
+    let Some(policy) = realtime_event_policy(&event.event_type) else {
+        return false;
+    };
+    match policy {
+        RealtimeEventScopePolicy::GlobalSafe => true,
+        RealtimeEventScopePolicy::DropWhenProjectScoped => false,
+        RealtimeEventScopePolicy::PayloadProjectId(pointers) => {
+            payload_first_project_id(&event.payload, pointers)
+                .is_some_and(|pid| scope.allows(Some(pid), aliases))
+        }
+        RealtimeEventScopePolicy::FilterProjectIdList(_) => false,
+        RealtimeEventScopePolicy::SessionBound => check_session_bound(
+            db,
+            aliases,
+            scope,
+            event.session_id.as_deref(),
+            &event.payload,
+        ),
+        RealtimeEventScopePolicy::InboxBound => check_inbox_bound(
+            db,
+            aliases,
+            scope,
+            event.session_id.as_deref(),
+            &event.payload,
+        ),
+        RealtimeEventScopePolicy::AutomationBound => check_automation_bound(
+            db,
+            aliases,
+            scope,
+            event.session_id.as_deref(),
+            &event.payload,
+        ),
+        RealtimeEventScopePolicy::QaBound => check_qa_bound(db, aliases, scope, &event.payload),
+        RealtimeEventScopePolicy::BotOrRoomBound => check_bot_or_room_bound(
+            db,
+            aliases,
+            scope,
+            event.bot_id.as_deref(),
+            event.session_id.as_deref(),
+            &event.payload,
+        ),
+    }
+}
+
+pub(crate) fn filter_raw_ws_frame(
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    raw_text: &str,
+) -> Option<String> {
+    if !scope.is_restricted() {
+        return Some(raw_text.to_string());
+    }
+    let mut parsed: Value = serde_json::from_str(raw_text).ok()?;
+    let frame_type = parsed.get("type").and_then(Value::as_str)?;
+    let policy = realtime_frame_policy(frame_type)?;
+    match policy {
+        RealtimeFrameScopePolicy::GlobalSafe => Some(raw_text.to_string()),
+        RealtimeFrameScopePolicy::PayloadProjectId(pointer) => {
+            let pid = non_empty_pointer(&parsed, pointer)?;
+            scope
+                .allows(Some(pid), aliases)
+                .then(|| raw_text.to_string())
+        }
+        RealtimeFrameScopePolicy::FilterItemsByProjectId(pointer) => {
+            let items = parsed.pointer_mut(pointer)?.as_array_mut()?;
+            items.retain(|item| {
+                item.get("projectId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pid| scope.allows(Some(pid), aliases))
+            });
+            (!items.is_empty()).then(|| parsed.to_string())
+        }
+    }
+}
+
+pub(crate) fn filter_af_state_value(
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    af: &mut Value,
+) {
+    if !scope.is_restricted() {
+        return;
+    }
+    let Some(obj) = af.as_object_mut() else {
+        return;
+    };
+    if let Some(projects) = obj.get_mut("projects").and_then(Value::as_array_mut) {
+        projects.retain(|entry| {
+            entry
+                .get("id")
+                .or_else(|| entry.get("projectId"))
+                .and_then(Value::as_str)
+                .is_some_and(|pid| scope.allows(Some(pid), aliases))
+        });
+    }
+    for key in ["runs", "cards"] {
+        if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            arr.retain(|entry| {
+                entry
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pid| scope.allows(Some(pid), aliases))
+            });
+        }
+    }
+    if let Some(blocked) = obj
+        .get_mut("attach")
+        .and_then(Value::as_object_mut)
+        .and_then(|a| a.get_mut("blocked"))
+        .and_then(Value::as_array_mut)
+    {
+        blocked.retain(|entry| {
+            entry
+                .get("projectId")
+                .and_then(Value::as_str)
+                .is_some_and(|pid| scope.allows(Some(pid), aliases))
+        });
+    }
+}

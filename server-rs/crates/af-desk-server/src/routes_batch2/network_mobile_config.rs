@@ -394,6 +394,10 @@ pub async fn handle(
     }
 
     if path == "/mcp/preview" && *method == Method::GET {
+        let scope = match &b1.recall_scope {
+            Ok(scope) => scope.clone(),
+            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let q = parse_query_map(ctx.raw_query);
         let project_id = q
             .get("projectId")
@@ -405,7 +409,30 @@ pub async fn handle(
             .filter(|s| !s.is_empty());
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.preview_mcp_servers(&data_dir, project_id.as_deref(), bot_id.as_deref())
+            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+            if scope.is_restricted() {
+                if let Some(pid) = project_id.as_deref()
+                    && !scope.allows(Some(pid), &aliases)
+                {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "project_not_found",
+                        message: format!("No project {pid}"),
+                    });
+                }
+                if let Some(bid) = bot_id.as_deref()
+                    && !crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, bid)?
+                {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot '{bid}' not found"),
+                    });
+                }
+            }
+            let effective_pid = project_id.map(|mut id| {
+                aliases.storage_id(&mut id);
+                id
+            });
+            db.preview_mcp_servers(&data_dir, effective_pid.as_deref(), bot_id.as_deref())
         })
         .await;
         return Some(match res {

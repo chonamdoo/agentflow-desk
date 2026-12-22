@@ -181,7 +181,19 @@ pub async fn handle_channel_tickets(
     let b1 = ctx.as_batch1();
     if sub == "/tickets" || sub == "/tickets/" {
         if *method == Method::GET {
-            let res = run_db(ctx.db, |db| db.list_channel_tickets()).await;
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
+            let res = run_db(ctx.db, move |db| {
+                let mut tickets = db.list_channel_tickets()?;
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    tickets.retain(|ticket| scope.allows(Some(&ticket.project), &aliases));
+                }
+                Ok(tickets)
+            })
+            .await;
             return Some(match res {
                 Ok(tickets) => json_response_opts(
                     StatusCode::OK,

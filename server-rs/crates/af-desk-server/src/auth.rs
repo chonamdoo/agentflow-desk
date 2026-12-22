@@ -1030,7 +1030,7 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
         || matches_path_prefix(path, "/api/network/devices")
 }
 
-fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
+pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     let is_read = *method == Method::GET || *method == Method::HEAD;
     if scope == "qa:node" {
         let allowed =
@@ -1038,6 +1038,8 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return !allowed;
     }
     if matches_path_prefix(path, "/api/qa-node")
+        || matches_path_prefix(path, "/api/qa/browser")
+        || matches_path_prefix(path, "/api/qa/mobile")
         || matches_path_prefix(path, "/mcp")
         || matches_path_prefix(path, "/runner")
         || matches_path_prefix(path, "/ws/browser-host")
@@ -1054,6 +1056,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
         || is_provider_update_path(path)
+        || is_provider_history_path(path)
     {
         return true;
     }
@@ -1131,6 +1134,14 @@ fn is_provider_update_path(path: &str) -> bool {
     };
     let mut parts = rest.split('/');
     matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("update"))
+}
+
+fn is_provider_history_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/providers/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("history"))
 }
 
 fn is_bot_result_checklist_mutation_path(method: &Method, path: &str) -> bool {

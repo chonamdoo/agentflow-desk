@@ -1309,9 +1309,25 @@ async fn handle_connectors(
     if let Some(rest) = sub.strip_prefix("/bots/") {
         let segs: Vec<&str> = rest.split('/').collect();
         if segs.len() == 2 && segs[1] == "bindings" && *method == Method::GET {
+            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            };
             let bid = segs[0].to_string();
             let bid_resp = bid.clone();
-            let res = run_db(ctx.db, move |db| db.list_bot_channel_bindings(&bid)).await;
+            let res = run_db(ctx.db, move |db| {
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    if !crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, &bid)? {
+                        return Err(af_desk_db::DbError::NotFound {
+                            code: "bot_not_found",
+                            message: format!("Bot '{bid}' not found"),
+                        });
+                    }
+                }
+                db.list_bot_channel_bindings(&bid)
+            })
+            .await;
             return Some(match res {
                 Ok(bindings) => json_response_opts(
                     StatusCode::OK,

@@ -1539,8 +1539,38 @@ pub async fn handle_calendar_route(
         upcoming_limit,
         now_ms,
     };
+    let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
     let b1 = ctx.as_batch1();
-    let res = run_db(ctx.db, move |db| build_schedule_calendar(db, query)).await;
+    let res = run_db(ctx.db, move |db| {
+        let mut payload = build_schedule_calendar(db, query)?;
+        if scope.is_restricted() {
+            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+            let keep = |item: &Value| {
+                if let Some(pid) = item
+                    .get("projectId")
+                    .or_else(|| item.pointer("/target/projectId"))
+                    .and_then(Value::as_str)
+                {
+                    return scope.allows(Some(pid), &aliases);
+                }
+                if let Some(bid) = item.get("botId").and_then(Value::as_str) {
+                    return crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, bid)
+                        .unwrap_or(false);
+                }
+                false
+            };
+            for key in ["items", "upcoming", "events", "entries", "schedules"] {
+                if let Some(arr) = payload.get_mut(key).and_then(Value::as_array_mut) {
+                    arr.retain(&keep);
+                }
+            }
+        }
+        Ok(payload)
+    })
+    .await;
     Some(match res {
         Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
         Err(err) => db_error_response(err, &b1),
