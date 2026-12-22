@@ -324,12 +324,18 @@ fn count_active_overlapping_slots(
     exclude_run_id: Option<&str>,
 ) -> Result<i64, DbError> {
     let count: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM automation_runs
-         WHERE status IN ('queued', 'running')
-           AND admission_state = 'reserved'
-           AND (automation_id = ?1 OR work_key = ?2)
-           AND (?3 IS NULL OR project_id IS NULL OR project_id = ?3)
-           AND (?4 IS NULL OR id != ?4)",
+        "SELECT COUNT(*)
+         FROM automation_runs r
+         JOIN automations a ON a.id = r.automation_id
+         WHERE r.status IN ('queued', 'running')
+           AND r.admission_state = 'reserved'
+           AND (
+             r.automation_id = ?1
+             OR r.work_key = ?2
+             OR COALESCE(a.work_key, 'automation:' || a.id) = ?2
+           )
+           AND (?3 IS NULL OR r.project_id IS NULL OR r.project_id = ?3)
+           AND (?4 IS NULL OR r.id != ?4)",
         params![automation_id, work_key, project_id, exclude_run_id],
         |row| row.get(0),
     )?;
@@ -348,7 +354,7 @@ fn count_utc_day_runs(
          FROM automation_runs
          WHERE automation_id = ?1
            AND status != 'skipped'
-           AND admission_state != 'waiting'
+           AND admission_state = 'reserved'
            AND (?2 IS NULL OR id != ?2)",
     )?;
     let rows = stmt.query_map(params![automation_id, exclude_run_id], |row| {
@@ -363,23 +369,22 @@ fn count_utc_day_runs(
     let mut count = 0_i64;
     for row in rows {
         let (status, admission_state, slot_started_at_ms, started_at, session_id) = row?;
-        if admission_state == AUTOMATION_ADMISSION_WAITING {
+        if admission_state == AUTOMATION_ADMISSION_WAITING
+            || admission_state == AUTOMATION_ADMISSION_RELEASED
+        {
+            continue;
+        }
+        if status == "cancelled" && session_id.is_none() {
             continue;
         }
         let in_day = match slot_started_at_ms {
             Some(ms) => ms >= day_start_ms && ms < next_day_start_ms,
-            None => {
-                if status == "cancelled" && session_id.is_none() {
-                    false
-                } else {
-                    DateTime::parse_from_rfc3339(&started_at)
-                        .map(|dt| {
-                            let ms = dt.timestamp_millis();
-                            ms >= day_start_ms && ms < next_day_start_ms
-                        })
-                        .unwrap_or(false)
-                }
-            }
+            None => DateTime::parse_from_rfc3339(&started_at)
+                .map(|dt| {
+                    let ms = dt.timestamp_millis();
+                    ms >= day_start_ms && ms < next_day_start_ms
+                })
+                .unwrap_or(false),
         };
         if in_day {
             count += 1;
@@ -1142,16 +1147,25 @@ impl SessionPrFeedbackStore for DeskDb {
         self.with_conn(|conn| {
             let mut stmt = match sid {
                 Some(_) => conn.prepare(
-                    "SELECT session_id, repository, pr_number, created_at, closed_at
-                     FROM session_pr_links
-                     WHERE closed_at IS NULL AND session_id = ?1
-                     ORDER BY created_at ASC, repository ASC, pr_number ASC",
+                    "SELECT l.session_id, l.repository, l.pr_number, l.created_at, l.closed_at
+                     FROM session_pr_links l
+                     INNER JOIN sessions s ON s.id = l.session_id
+                     WHERE l.closed_at IS NULL
+                       AND s.archived_at IS NULL
+                       AND s.ended_at IS NULL
+                       AND s.status NOT IN ('archived', 'closed', 'ended', 'cancelled')
+                       AND l.session_id = ?1
+                     ORDER BY l.created_at ASC, l.repository ASC, l.pr_number ASC",
                 )?,
                 None => conn.prepare(
-                    "SELECT session_id, repository, pr_number, created_at, closed_at
-                     FROM session_pr_links
-                     WHERE closed_at IS NULL
-                     ORDER BY created_at ASC, repository ASC, pr_number ASC",
+                    "SELECT l.session_id, l.repository, l.pr_number, l.created_at, l.closed_at
+                     FROM session_pr_links l
+                     INNER JOIN sessions s ON s.id = l.session_id
+                     WHERE l.closed_at IS NULL
+                       AND s.archived_at IS NULL
+                       AND s.ended_at IS NULL
+                       AND s.status NOT IN ('archived', 'closed', 'ended', 'cancelled')
+                     ORDER BY l.created_at ASC, l.repository ASC, l.pr_number ASC",
                 )?,
             };
             let mapper = |row: &rusqlite::Row<'_>| {
@@ -1218,19 +1232,26 @@ impl SessionPrFeedbackStore for DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let link_closed: Option<Option<String>> = tx
+                let link_active: Option<i64> = tx
                     .query_row(
-                        "SELECT closed_at
-                         FROM session_pr_links
-                         WHERE session_id = ?1 AND repository = ?2 AND pr_number = ?3
+                        "SELECT 1
+                         FROM session_pr_links l
+                         INNER JOIN sessions s ON s.id = l.session_id
+                         WHERE l.session_id = ?1
+                           AND l.repository = ?2
+                           AND l.pr_number = ?3
+                           AND l.closed_at IS NULL
+                           AND s.archived_at IS NULL
+                           AND s.ended_at IS NULL
+                           AND s.status NOT IN ('archived', 'closed', 'ended', 'cancelled')
                          LIMIT 1",
                         params![session_id, repository, pr_number],
                         |row| row.get(0),
                     )
                     .optional()?;
-                let Some(None) = link_closed else {
+                if link_active.is_none() {
                     return Ok(SessionPrFeedbackOutcome::LinkNotActive);
-                };
+                }
 
                 let notification_count: i64 = tx.query_row(
                     "SELECT COUNT(*)
@@ -1243,23 +1264,7 @@ impl SessionPrFeedbackStore for DeskDb {
                 if let Some(existing) =
                     read_delivery_row(tx, session_id, repository, pr_number, head_sha)?
                 {
-                    tx.execute(
-                        "UPDATE session_pr_feedback_deliveries
-                         SET category = ?1,
-                             summary_json = ?2,
-                             updated_at = ?3
-                         WHERE session_id = ?4 AND repository = ?5 AND pr_number = ?6 AND head_sha = ?7",
-                        params![
-                            input.category.as_str(),
-                            summary_json,
-                            now,
-                            session_id,
-                            repository,
-                            pr_number,
-                            head_sha,
-                        ],
-                    )?;
-                    tx.execute(
+                    let updated_inbox = tx.execute(
                         "UPDATE inbox_items
                          SET title = ?1,
                              body = ?2,
@@ -1269,21 +1274,61 @@ impl SessionPrFeedbackStore for DeskDb {
                          WHERE id = ?5",
                         params![title, input.body, pr_json, now, existing.inbox_item_id],
                     )?;
-                    let item = get_inbox_item_on_conn(tx, &existing.inbox_item_id)?;
+                    let (inbox_item_id, event_type) = if updated_inbox == 0 {
+                        let replacement_id = new_uuid();
+                        tx.execute(
+                            "INSERT INTO inbox_items (
+                                id, kind, status, priority, notify, title, body,
+                                project_id, session_id, pr, attempts, created_at, updated_at
+                             ) VALUES (?1, 'pr_feedback', 'open', 'normal', 'needs_you', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                            params![
+                                replacement_id,
+                                title,
+                                input.body,
+                                project_id,
+                                session_id,
+                                pr_json,
+                                now,
+                            ],
+                        )?;
+                        (replacement_id, "inbox.created")
+                    } else {
+                        (existing.inbox_item_id.clone(), "inbox.updated")
+                    };
+                    tx.execute(
+                        "UPDATE session_pr_feedback_deliveries
+                         SET inbox_item_id = ?1,
+                             category = ?2,
+                             summary_json = ?3,
+                             updated_at = ?4
+                         WHERE session_id = ?5 AND repository = ?6 AND pr_number = ?7 AND head_sha = ?8",
+                        params![
+                            inbox_item_id,
+                            input.category.as_str(),
+                            summary_json,
+                            now,
+                            session_id,
+                            repository,
+                            pr_number,
+                            head_sha,
+                        ],
+                    )?;
+                    let item = get_inbox_item_on_conn(tx, &inbox_item_id)?;
                     append_event_on_conn(
                         tx,
                         Some(session_id),
-                        "inbox.updated",
+                        event_type,
                         &json!({ "item": item, "category": input.category.as_str(), "headSha": head_sha }),
                     )?;
                     let updated = SessionPrFeedbackDeliveryRecord {
+                        inbox_item_id: inbox_item_id.clone(),
                         category: input.category.as_str().to_string(),
                         summary_json,
                         updated_at: now,
                         ..existing
                     };
                     return Ok(SessionPrFeedbackOutcome::UpdatedExistingHead {
-                        inbox_item_id: updated.inbox_item_id.clone(),
+                        inbox_item_id,
                         delivery: updated,
                         notification_count,
                     });
@@ -1591,9 +1636,29 @@ mod automation_guards_pr_feedback_tests {
         db.update_automation_run_state(&run1_id, "failed", None, None, true)
             .expect("fail run1");
 
+        let mut pre_start_reserved_req = base_admission_req("a1", day1_morning + 5_000);
+        pre_start_reserved_req.max_concurrent = 2;
+        pre_start_reserved_req.max_per_day = Some(2);
+        pre_start_reserved_req.session_id = None;
+        let pre_start_reserved_id = match db
+            .try_admit_automation_run(&pre_start_reserved_req)
+            .expect("admit pre-start reserved")
+        {
+            AutomationAdmissionOutcome::Admitted {
+                run_id, used_today, ..
+            } => {
+                assert_eq!(used_today, 2);
+                run_id
+            }
+            other => panic!("expected admitted, got {other:?}"),
+        };
+        db.update_automation_run_state(&pre_start_reserved_id, "cancelled", None, None, true)
+            .expect("cancel pre-start reserved without session");
+
         let mut promote_req = base_admission_req("a1", day1_morning + 10_000);
         promote_req.max_concurrent = 2;
         promote_req.max_per_day = Some(2);
+        promote_req.session_id = Some("s-started");
         promote_req.promote_run_id = Some(&wait_id);
         let promoted = db.try_admit_automation_run(&promote_req).expect("promote");
         match promoted {
@@ -1636,6 +1701,7 @@ mod automation_guards_pr_feedback_tests {
         let mut day2_req = base_admission_req("a1", day2_midnight);
         day2_req.max_concurrent = 1;
         day2_req.max_per_day = Some(2);
+        day2_req.slot_key = Some("cron:a1:p1:2026-12-23T00:00");
         let day2_run = match db.try_admit_automation_run(&day2_req).expect("day2 admit") {
             AutomationAdmissionOutcome::Admitted {
                 run_id, used_today, ..
@@ -1908,6 +1974,46 @@ mod automation_guards_pr_feedback_tests {
         assert_eq!(item.attempts, 2);
         assert_eq!(item.title, "CI and review update on #42");
 
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM inbox_items WHERE id = ?1", [&first_inbox_id])?;
+            Ok(())
+        })
+        .expect("delete inbox item");
+
+        let recreated_inbox_id = match db
+            .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: "s-pr",
+                repository: "owner/repo",
+                pr_number: 42,
+                head_sha: "sha-1",
+                category: SessionPrFeedbackCategory::ChangesRequested,
+                project_id: Some("p1"),
+                title: "Recreated after delete",
+                body: Some("re-delivered"),
+                pr_json: &pr_json,
+                summary_json: &json!({ "recreated": true }),
+                max_notifications_per_pr: Some(3),
+            })
+            .expect("recreate deleted inbox item")
+        {
+            SessionPrFeedbackOutcome::UpdatedExistingHead {
+                inbox_item_id,
+                notification_count,
+                delivery,
+            } => {
+                assert_ne!(inbox_item_id, first_inbox_id);
+                assert_eq!(delivery.inbox_item_id, inbox_item_id);
+                assert_eq!(notification_count, 1);
+                inbox_item_id
+            }
+            other => panic!("expected recreated updated existing head, got {other:?}"),
+        };
+        let recreated_item = db
+            .get_inbox_item(&recreated_inbox_id)
+            .expect("read recreated inbox item");
+        assert_eq!(recreated_item.title, "Recreated after delete");
+        assert_eq!(recreated_item.attempts, 1);
+
         for (sha, cat, expected_count) in [
             ("sha-2", SessionPrFeedbackCategory::MergeConflict, 2),
             ("sha-3", SessionPrFeedbackCategory::CiFailure, 3),
@@ -1996,5 +2102,49 @@ mod automation_guards_pr_feedback_tests {
             })
             .expect("closed feedback");
         assert_eq!(closed_outcome, SessionPrFeedbackOutcome::LinkNotActive);
+
+        seed_session(&db, "s-archived", "p1");
+        db.bind_session_verified_pr(&BindSessionPrLinkInput {
+            session_id: "s-archived",
+            repository: "owner/repo",
+            pr_number: 99,
+            server_verified: true,
+        })
+        .expect("bind archived session pr");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET archived_at = '2026-12-22T01:00:00Z', status = 'archived' WHERE id = 's-archived'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive session");
+        assert!(
+            db.list_active_session_pr_links(Some("s-archived"))
+                .expect("archived session excluded")
+                .is_empty()
+        );
+        assert!(
+            db.list_active_session_pr_links(None)
+                .expect("all active links exclude archived")
+                .is_empty()
+        );
+        assert_eq!(
+            db.record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: "s-archived",
+                repository: "owner/repo",
+                pr_number: 99,
+                head_sha: "sha-arch",
+                category: SessionPrFeedbackCategory::CiFailure,
+                project_id: Some("p1"),
+                title: "Archived session PR",
+                body: None,
+                pr_json: &pr_json,
+                summary_json: &json!({}),
+                max_notifications_per_pr: Some(3),
+            })
+            .expect("archived feedback"),
+            SessionPrFeedbackOutcome::LinkNotActive
+        );
     }
 }
