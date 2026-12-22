@@ -2302,6 +2302,66 @@ async fn scoped_phone_writes_and_encoded_ids_cannot_reach_foreign_resources() {
             assert_eq!(status, StatusCode::NOT_FOUND, "{scope} {encoded}: {raw}");
         }
     }
+    let decision =
+        |tag: &str| json!({"decision": "deny", "actionHash": sha256_lower_hex(tag.as_bytes())});
+    for (token, scope, projects) in [restricted_phones()[0], restricted_phones()[4]] {
+        let path = format!("/api/sessions/{bravo}/tool-approvals/approval-bravosecret/decision");
+        let (status, body, raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            &path,
+            Some(&decision("bravosecret")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{scope} {projects:?}: {raw}");
+        assert_eq!(body["error"]["code"], "session_not_found", "{raw}");
+    }
+    let approval = db
+        .get_session_tool_approval("approval-bravosecret")
+        .expect("read approval")
+        .expect("approval row");
+    assert_eq!(approval.status, "pending");
+    let (status, _, raw) = send_json(
+        fx.port,
+        restricted_phones()[0].0,
+        "POST",
+        &format!(
+            "/api/sessions/{}/tool-approvals/approval-alpha/decision",
+            fx.alpha_session
+        ),
+        Some(&decision("alpha")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "allowed approval: {raw}");
+    for tag in ["alpha", "bravosecret"] {
+        fx.owner(
+            "POST",
+            "/api/bots/rooms",
+            json!({
+                "roomId": format!("room:{tag}"),
+                "name": format!("Colon room {tag}"),
+                "mode": "coordinator",
+                "members": [format!("bot-{tag}")],
+                "autoRun": false
+            }),
+        )
+        .await;
+    }
+    for (token, scope, projects) in [restricted_phones()[0], restricted_phones()[4]] {
+        let (status, _, raw) = fx.get(token, "/api/bots/rooms/room%3Aalpha/summary").await;
+        assert_eq!(status, StatusCode::OK, "{scope} {projects:?}: {raw}");
+        let (status, body, raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/bots/rooms/room%3Abravosecret/chains",
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{scope} {projects:?}: {raw}");
+        assert_eq!(body["error"]["code"], "room_not_found", "{raw}");
+    }
     let untouched = db.get_session(&bravo).expect("bravo session");
     assert_eq!(untouched.title.as_deref(), Some("Bravo Secret Session"));
     let (_, bot, _) = fx.get(TEST_TOKEN, "/api/bots/bot-bravosecret").await;
@@ -2575,5 +2635,299 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "owner cross project: {raw}");
+    fx.stop().await;
+}
+
+const ORCHESTRATOR_TITLE: &str = "Desk Orchestrator";
+
+fn seed_scoped_rows(fx: &ScopeFixture) -> String {
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let orchestrator = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "projectId": "proj-charlie",
+                "cwd": fx.root.join("work-charlie").to_string_lossy(),
+                "title": ORCHESTRATOR_TITLE
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create orchestrator session")
+        .0
+        .id;
+    let now = "2026-12-22T00:00:00Z";
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET role = 'orchestrator', project_id = NULL WHERE id = ?1",
+            [orchestrator.as_str()],
+        )?;
+        conn.execute(
+            "INSERT INTO external_connectors (id, kind, label, transport_mode, state, created_at, updated_at) \
+             VALUES ('connector-shared', 'telegram', 'Shared', 'polling', 'connected', 1, 1)",
+            [],
+        )?;
+        for (tag, project, session, dir) in [
+            ("alpha", "proj-alpha", &fx.alpha_session, "work-alpha"),
+            ("bravosecret", "proj-bravosecret", &fx.bravo_session, "work-bravo"),
+        ] {
+            let bot = format!("bot-{tag}");
+            let sha = sha256_lower_hex(tag.as_bytes());
+            conn.execute(
+                "UPDATE sessions SET status = 'running' WHERE id = ?1",
+                [session.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO notices (id, type, target, project_id, session_id, notice, created_at) \
+                 VALUES (?1, 'info', 'pm', ?2, ?3, '{}', ?4)",
+                [format!("notice-{tag}").as_str(), project, session.as_str(), now],
+            )?;
+            conn.execute(
+                "INSERT INTO automation_runs (id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, session_id, started_at) \
+                 VALUES (?1, ?1, ?2, 'completed', 'manual', 'owner', ?1, ?1, '{}', ?3, ?4)",
+                [format!("autorun-{tag}").as_str(), project, session.as_str(), now],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_playbooks (playbook_id, bot_id, name, status, parameters_json, steps_json, playbook_sha256, created_at, updated_at) \
+                 VALUES (?1, ?2, ?1, 'draft', '{}', '[]', ?3, 1, 1)",
+                [format!("playbook-{tag}").as_str(), bot.as_str(), sha.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_sha256, bot_id, status, step_count, state_json, state_sha256, created_at, updated_at) \
+                 VALUES (?1, ?1, ?3, ?2, 'PENDING', 1, '{}', ?3, 1, 1)",
+                [format!("workflow-{tag}").as_str(), bot.as_str(), sha.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_connections (bot_id, connector_id, tool_manifest_sha256) VALUES (?1, ?2, ?3)",
+                [bot.as_str(), format!("mcp-{tag}").as_str(), sha.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_channel_bindings (bot_id, connector_id, created_at, updated_at) VALUES (?1, 'connector-shared', 1, 1)",
+                [bot.as_str()],
+            )?;
+            let work = fx.root.join(dir);
+            let compositions = work.join(".agent-flow/compositions");
+            fs::create_dir_all(&compositions).expect("mkdir compositions");
+            fs::write(
+                compositions.join(format!("flow-{tag}.yaml")),
+                format!("name: flow-{tag}\n"),
+            )
+            .expect("write composition");
+            fs::write(
+                work.join(".mcp.json"),
+                json!({"mcpServers": {format!("server-{tag}"): {"command": "true"}}}).to_string(),
+            )
+            .expect("write mcp config");
+        }
+        Ok(())
+    })
+    .expect("seed scoped rows");
+    for (tag, project) in [("alpha", "proj-alpha"), ("bravosecret", "proj-bravosecret")] {
+        db.create_bot_approval(
+            &format!("bot-{tag}"),
+            &format!("run-{tag}"),
+            &format!("action-{tag}"),
+            "send",
+            None,
+        )
+        .expect("seed bot approval");
+        db.register_qa_node(&json!({
+            "nodeId": format!("node-{tag}"),
+            "label": format!("Node {tag}"),
+            "projectIds": [project]
+        }))
+        .expect("seed qa node");
+        db.create_automation(&json!({
+            "name": format!("Cron {tag}"),
+            "enabled": true,
+            "trigger": {"type": "cron", "expression": "17 11 * * *"},
+            "action": {"type": "start_session", "prompt": format!("cron {tag}")},
+            "target": {"type": "project", "projectId": project}
+        }))
+        .expect("seed cron automation");
+    }
+    orchestrator
+}
+
+#[tokio::test]
+async fn scoped_phone_lists_keep_allowed_rows_and_drop_foreign_rows() {
+    let fx = start_scope_fixture("rows").await;
+    let orchestrator = seed_scoped_rows(&fx);
+    let lists = [
+        ("/api/automations/upcoming?limit=100", "Cron "),
+        ("/api/automations/runs", "autorun-"),
+        ("/api/qa/nodes", "node-"),
+        ("/api/bots/board", "action-"),
+        ("/api/bots/library", "playbook-"),
+        ("/api/bots/workflows", "workflow-"),
+        ("/api/connectors", "mcp-"),
+        ("/api/orchestration/notices", "notice-"),
+    ];
+    let orchestrator_paths = [
+        "/api/orchestration/overview",
+        "/api/orchestration/roles",
+        "/api/snapshot",
+    ];
+    let range = "from=2026-12-01&to=2026-12-31";
+    let counts = |export: &Value, status: &Value, activity: &Value, connectors: &Value| {
+        [
+            export["count"].as_i64(),
+            status["botCount"].as_i64(),
+            activity["running"].as_i64(),
+            activity["active"].as_i64(),
+            connectors["connectors"][0]["boundBotCount"].as_i64(),
+        ]
+    };
+    let mut seen = Vec::new();
+    for (token, projects) in [(TEST_TOKEN, 0), (UNRESTRICTED_PHONE, 0)]
+        .into_iter()
+        .chain(
+            restricted_phones()
+                .into_iter()
+                .map(|(token, _, projects)| (token, projects.len())),
+        )
+    {
+        let restricted = projects > 0;
+        for (path, prefix) in lists {
+            let (status, _, raw) = fx.get(token, path).await;
+            assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
+            assert!(
+                raw.contains(&format!("{prefix}alpha")),
+                "{token} {path}: {raw}"
+            );
+            assert_eq!(
+                raw.contains(&format!("{prefix}bravosecret")),
+                !restricted,
+                "{token} {path}: {raw}"
+            );
+            if restricted {
+                fx.assert_no_foreign_data(&format!("{token} {path}"), &raw);
+            }
+        }
+        for path in orchestrator_paths {
+            let (status, _, raw) = fx.get(token, path).await;
+            assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
+            assert_eq!(
+                raw.contains(&orchestrator),
+                !restricted,
+                "{token} {path}: {raw}"
+            );
+        }
+        let (_, export, raw) = fx.get(token, "/api/automations/export").await;
+        let (_, status, _) = fx.get(token, "/api/bots/status").await;
+        let (_, activity, _) = fx.get(token, "/api/activity").await;
+        let (_, connectors, _) = fx.get(token, "/api/connectors").await;
+        if restricted {
+            fx.assert_no_foreign_data(&format!("{token} automations export"), &raw);
+        }
+        seen.push((restricted, counts(&export, &status, &activity, &connectors)));
+        let (_, usage, raw) = fx
+            .get(token, &format!("/api/usage/breakdown?{range}"))
+            .await;
+        let expected = match projects {
+            0 => 5123,
+            1 => 120,
+            _ => 123,
+        };
+        assert_eq!(usage["totals"]["inputTokens"], expected, "{token}: {raw}");
+        let (_, devices, raw) = fx.get(token, "/api/mobile/devices").await;
+        let ids: Vec<&str> = devices["devices"]
+            .as_array()
+            .expect("devices")
+            .iter()
+            .filter_map(|device| device["id"].as_str())
+            .collect();
+        if restricted {
+            assert_eq!(ids, [format!("dev-{token}")], "{token}: {raw}");
+        } else {
+            assert_eq!(ids.len(), PHONES.len() + 1, "{token}: {raw}");
+        }
+    }
+    assert_eq!(seen[0], seen[1], "an unlimited phone must match the owner");
+    for (restricted, row) in &seen {
+        let bots = if *restricted { 1 } else { 2 };
+        assert_eq!(row[1..], [Some(bots); 4], "{seen:?}");
+        assert_eq!(row[0], Some(2 * bots), "{seen:?}");
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_project_filters_answer_foreign_like_missing() {
+    let fx = start_scope_fixture("filters").await;
+    seed_scoped_rows(&fx);
+    let range = "from=2026-12-01&to=2026-12-31";
+    let templates = [
+        ("/api/commands?projectId={project}".to_string(), None),
+        (
+            "/api/mcp/preview?projectId={project}".to_string(),
+            Some("server-alpha"),
+        ),
+        (
+            "/api/af/compositions?project={project}".to_string(),
+            Some("flow-alpha"),
+        ),
+        (
+            "/api/af/compositions/flow-{tag}?project={project}".to_string(),
+            Some("flow-alpha"),
+        ),
+        (
+            "/api/orchestration/notices?projectId={project}".to_string(),
+            Some("notice-alpha"),
+        ),
+        (
+            "/api/automations/upcoming?projectId={project}".to_string(),
+            Some("Cron alpha"),
+        ),
+        (
+            "/api/automations/runs?projectId={project}".to_string(),
+            Some("autorun-alpha"),
+        ),
+        (
+            format!("/api/usage/breakdown?{range}&projectId={{project}}"),
+            Some("\"inputTokens\":120"),
+        ),
+        (
+            "/api/bots/workflows/workflow-{tag}/steps".to_string(),
+            Some("workflow-alpha"),
+        ),
+    ];
+    let fill = |template: &str, project: &str, tag: &str| {
+        template.replace("{project}", project).replace("{tag}", tag)
+    };
+    for (token, scope, projects) in restricted_phones() {
+        for (template, marker) in &templates {
+            for foreign in ["proj-bravosecret", "pub-bravosecret"] {
+                let path = fill(template, foreign, "bravosecret");
+                let context = format!("{scope} {projects:?} {path}");
+                let (status, _, raw) = fx.get(token, &path).await;
+                let (missing_status, _, missing) = fx
+                    .get(token, &fill(template, "missing-2616", "missing"))
+                    .await;
+                let plain = raw.replace(foreign, "").replace("-bravosecret", "");
+                assert_eq!(status, missing_status, "{context}: {raw} / {missing}");
+                assert_eq!(
+                    plain,
+                    missing.replace("missing-2616", "").replace("-missing", ""),
+                    "{context}"
+                );
+                fx.assert_no_foreign_data(&context, &plain);
+            }
+            for allowed in ["proj-alpha", "pub-alpha"] {
+                let path = fill(template, allowed, "alpha");
+                let (status, _, raw) = fx.get(token, &path).await;
+                assert_eq!(status, StatusCode::OK, "{scope} {projects:?} {path}: {raw}");
+                if let Some(marker) = marker {
+                    assert!(raw.contains(marker), "{scope} {projects:?} {path}: {raw}");
+                }
+            }
+        }
+    }
+    for (template, _) in &templates {
+        let path = fill(template, "proj-bravosecret", "bravosecret");
+        let (owner_status, _, owner_raw) = fx.get(TEST_TOKEN, &path).await;
+        let (status, _, raw) = fx.get(UNRESTRICTED_PHONE, &path).await;
+        assert_eq!(owner_status, StatusCode::OK, "{path}: {owner_raw}");
+        assert_eq!(status, owner_status, "{path}: {raw}");
+    }
     fx.stop().await;
 }
