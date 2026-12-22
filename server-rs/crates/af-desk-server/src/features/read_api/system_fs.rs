@@ -153,11 +153,6 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 return db.list_artifacts(session_id.as_deref(), project_id.as_deref());
             }
             let aliases = Registry::aliases(db)?;
-            if let Some(req_pid) = project_id.as_deref()
-                && !scope.allows(Some(req_pid), &aliases)
-            {
-                return Ok(Vec::new());
-            }
             let mut list = db.list_artifacts(session_id.as_deref(), None)?;
             list.retain(|art| {
                 let art_pid = art.project_id.as_deref();
