@@ -186,6 +186,12 @@ object PersonalActionReasons {
         "db_error" to "컴퓨터에서 작업 상태를 저장하지 못했습니다.",
         "connection_revoked" to "외부 계정 연결이 해제되었습니다.",
         "operator_denied" to "사용자가 거절했습니다.",
+        "owner_rejected" to "사용자가 거절했습니다.",
+        "approval_expired" to "승인 시간이 지났습니다.",
+        "approval_invalidated_by_edit" to "작업 내용이 바뀌어 기존 승인이 무효가 되었습니다.",
+        "approval_invalidated_by_account_switch" to "연결 계정이 바뀌어 기존 승인이 무효가 되었습니다.",
+        "restore_voided" to "컴퓨터 복원 과정에서 승인이 무효가 되었습니다.",
+        "restore_uncertain" to "컴퓨터 복원 과정에서 실행 결과를 확인하지 못했습니다.",
         "estop_active" to "전체 봇 멈춤이 켜져 취소되었습니다.",
     )
     private val WITHOUT_REASON = setOf("ok", "reconciled_from_provider", "expired")

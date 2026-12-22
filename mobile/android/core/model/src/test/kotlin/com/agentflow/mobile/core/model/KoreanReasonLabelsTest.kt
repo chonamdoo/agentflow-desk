@@ -52,6 +52,12 @@ class KoreanReasonLabelsTest {
     fun outcomeCodesBecomeReasonsAndUnknownOnesKeepOnlyTheCode() {
         assertEquals("외부 서비스에 보냈지만 응답을 받지 못했습니다.", PersonalActionReasons.outcomeKo("response_lost"))
         assertEquals("외부 서비스가 오류로 답했습니다 (HTTP 503).", PersonalActionReasons.outcomeKo("provider_http_503"))
+        assertEquals("사용자가 거절했습니다.", PersonalActionReasons.outcomeKo("owner_rejected"))
+        assertEquals("승인 시간이 지났습니다.", PersonalActionReasons.outcomeKo("approval_expired"))
+        assertEquals("작업 내용이 바뀌어 기존 승인이 무효가 되었습니다.", PersonalActionReasons.outcomeKo("approval_invalidated_by_edit"))
+        assertEquals("연결 계정이 바뀌어 기존 승인이 무효가 되었습니다.", PersonalActionReasons.outcomeKo("approval_invalidated_by_account_switch"))
+        assertEquals("컴퓨터 복원 과정에서 승인이 무효가 되었습니다.", PersonalActionReasons.outcomeKo("restore_voided"))
+        assertEquals("컴퓨터 복원 과정에서 실행 결과를 확인하지 못했습니다.", PersonalActionReasons.outcomeKo("restore_uncertain"))
         assertEquals("처리하지 못했습니다 (brand_new_outcome)", PersonalActionReasons.outcomeKo("brand_new_outcome"))
         assertNull(PersonalActionReasons.outcomeKo("ok"))
         assertNull(PersonalActionReasons.outcomeKo(null))
