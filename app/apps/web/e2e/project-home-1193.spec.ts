@@ -599,6 +599,35 @@ test("#1042 short project screen keeps file and slash suggestions reachable", as
   }
 });
 
+test("#2377 short home screen tightens the suggestion menu above the target row", async ({
+  page,
+}, info) => {
+  const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
+  try {
+    await api(server, page, "POST", "/setup/complete", {});
+    await page.goto(server.launchUrl);
+    await page.setViewportSize({ width: 320, height: 541 });
+    await page.goto(`${server.url}/`);
+    const composer = page.locator(".voice-composer");
+    await expect(composer.locator(".message-above")).toBeVisible();
+    await composer.locator(".message-body").fill("/");
+    const menu = composer.locator(".candidate-menu");
+    const title = menu.locator(".candidate-title");
+    await expect(menu).toBeVisible();
+    for (const [height, margin, padding] of [
+      [541, "8px", "6px"],
+      [410, "2px", "2px"],
+    ] as const) {
+      await page.setViewportSize({ width: 320, height });
+      await expect(menu).toHaveCSS("margin-bottom", margin);
+      await expect(title).toHaveCSS("padding-top", padding);
+      await page.screenshot({ path: info.outputPath(`home-menu-${height}.png`) });
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
 for (const theme of ["dark", "light"] as const) {
   test(`#1215 ${theme}: project context, drafts, recipients and server receipts`, async ({
     page,
