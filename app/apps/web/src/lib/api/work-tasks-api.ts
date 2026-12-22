@@ -20,7 +20,7 @@ export interface WorkTasksApi {
 export function openWorkTasks(error: unknown): WorkTask[] | null {
   if (!(error instanceof ApiRequestError) || error.code !== WORK_TASKS_ACTIVE_CODE) return null;
   const body = WorkTasksActiveBody.safeParse(error.conflictBody);
-  return body.success ? body.data.tasks : [];
+  return body.success && body.data.tasks.length > 0 ? body.data.tasks : null;
 }
 
 export function isWorkTaskDoneError(error: unknown): boolean {

@@ -100,7 +100,11 @@ describe("work tasks outside the panel", () => {
       const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm") as Session;
       const startFresh = vi
         .spyOn(client.orchestration, "startFresh")
-        .mockRejectedValueOnce(new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "open tasks"))
+        .mockRejectedValueOnce(
+          new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "open tasks", {
+            conflictBody: { tasks: serverSample.list.tasks },
+          }),
+        )
         .mockResolvedValue({ session: { ...pm, id: "s-pm-next" }, archivedSessionId: pm.id });
       const idle = { ...pm, status: "idle" as const };
       renderWithClient(<StartFreshProbe session={idle} />, client, { withRouter: true });
@@ -119,6 +123,7 @@ describe("work tasks outside the panel", () => {
       new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "open tasks", { conflictBody: { tasks } });
     const [first, second] = serverSample.list.tasks as { id: string; title: string }[];
     if (!first || !second) throw new Error("expected two tasks");
+    const started = vi.spyOn(toast, "success");
     const startFresh = vi
       .spyOn(client.orchestration, "startFresh")
       .mockRejectedValueOnce(refused([first, second]))
@@ -130,18 +135,52 @@ describe("work tasks outside the panel", () => {
     const listed = () =>
       within(screen.getByTestId("open-work-tasks"))
         .getAllByRole("listitem")
-        .map((row) => row.textContent);
+        .map((row) => row.querySelector(".font-medium")?.textContent);
     fireEvent.click(await screen.findByRole("button", { name: "open" }));
     fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
-    await screen.findByText(t("work.archiveTitle"));
+    await screen.findByText(t("work.archiveTitle", { count: 2 }));
     expect(listed()).toEqual([first.title, second.title]);
     fireEvent.click(screen.getByRole("button", { name: t("work.archiveStop") }));
-    await screen.findByText(t("work.archiveLeftTitle"));
+    await screen.findByText(t("work.archiveLeftTitle", { count: 1 }));
+    expect(screen.getByText(t("work.archiveLeftStop"))).toBeTruthy();
     expect(listed()).toEqual([second.title]);
     expect(screen.queryByRole("button", { name: t("work.archiveStop") })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: t("work.archiveLeftKeep") }));
     await waitFor(() => expect(startFresh).toHaveBeenCalledTimes(3));
     expect(startFresh.mock.calls.map((call) => call[3])).toEqual([undefined, "stop", "keep"]);
+    await waitFor(() =>
+      expect(started).toHaveBeenCalledWith(
+        t("work.freshStarted"),
+        expect.objectContaining({ description: t("work.freshLeft", { count: 1 }) }),
+      ),
+    );
+  });
+
+  it("says it could not confirm the start only when that is true of every task left", async () => {
+    const client = createMockClient();
+    const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm") as Session;
+    const [first, second] = serverSample.list.tasks;
+    const unknown = { ...first, status: "needs_review", reason: "start_unknown" };
+    const refused = (tasks: unknown[]) =>
+      new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "open tasks", { conflictBody: { tasks } });
+    const startFresh = vi.spyOn(client.orchestration, "startFresh");
+    renderWithClient(<StartFreshProbe session={{ ...pm, status: "idle" }} />, client, {
+      withRouter: true,
+    });
+    for (const [left, body, keep] of [
+      [[unknown], "work.archiveLeftStart", "work.archiveLeftKeep"],
+      [[unknown, second], "work.archiveLeftStop", "work.archiveLeftKeepMany"],
+    ] as const) {
+      startFresh
+        .mockRejectedValueOnce(refused([unknown, second]))
+        .mockRejectedValueOnce(refused([...left]));
+      fireEvent.click(await screen.findByRole("button", { name: "open", hidden: true }));
+      fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
+      fireEvent.click(await screen.findByRole("button", { name: t("work.archiveStop") }));
+      await screen.findByText(t(body));
+      expect(screen.getByRole("button", { name: t(keep) })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: t("work.cancel") }));
+    }
   });
 
   it("reloads the list instead of raising an error when the task is already done", async () => {

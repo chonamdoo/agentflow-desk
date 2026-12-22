@@ -118,10 +118,11 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
     await page.getByRole("button", { name: "더보기", exact: true }).click();
     await page.getByRole("menuitem", { name: /새로 시작/ }).click();
     await page.getByRole("button", { name: "Start fresh", exact: true }).click();
-    const leftover = page.getByRole("alertdialog", { name: "끝나지 않은 작업이 있어요" });
-    await expect(leftover.getByRole("listitem")).toHaveText([
+    const leftover = page.getByRole("alertdialog", { name: "끝나지 않은 작업이 1개 있어요" });
+    await expect(leftover.getByRole("listitem")).toContainText([
       all.find((task) => task.ref === "notice")?.title ?? "",
     ]);
+    await expect(leftover.getByRole("listitem")).toContainText("확인 필요");
     await leftover.getByRole("button", { name: "취소", exact: true }).click();
     await expect.poll(() => state("notice")).toEqual(["needs_review", "send"]);
 

@@ -14,16 +14,19 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { WorkStatusBadge } from "@/components/work/work-status";
 import { useClient } from "@/lib/api";
 import { openWorkTasks, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { workTasksKey } from "@/lib/work-task-events";
+import { elapsedLabel, taskLine } from "@/lib/work-tasks";
 
 interface OpenWork {
   tasks: WorkTask[];
   stopped: boolean;
+  at: number;
 }
 
 const isRole = ({ role }: Pick<Session, "role">) => role === "orchestrator" || role === "pm";
@@ -67,6 +70,7 @@ export function useStartFresh(session: Session, running: boolean) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const openRoleChat = useOpenRoleChat();
+  const { t } = useI18n();
   const [confirming, setConfirming] = useState(false);
   const [openWork, setOpenWork] = useState<OpenWork | null>(null);
   const openRequests = useSnapshotData(
@@ -87,7 +91,7 @@ export function useStartFresh(session: Session, running: boolean) {
         session.id,
         workTasks,
       ),
-    onSuccess: ({ session: freshSession, archivedSessionId }) => {
+    onSuccess: ({ session: freshSession, archivedSessionId }, workTasks) => {
       const archivedId = archivedSessionId ?? session.id;
       const archivedAt = new Date().toISOString();
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
@@ -116,7 +120,28 @@ export function useStartFresh(session: Session, running: boolean) {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       setConfirming(false);
       void openRoleChat(session);
-      toast.success(`Started a fresh ${roleName(session)} conversation`, {
+      const { projectId } = session;
+      if (session.role === "pm" && projectId) {
+        const note = openWork?.stopped
+          ? "work.freshLeft"
+          : workTasks === "stop"
+            ? "work.freshStopped"
+            : "work.freshKept";
+        toast.success(t("work.freshStarted"), {
+          description: openWork ? t(note, { count: openWork.tasks.length }) : undefined,
+          action: {
+            label: t("work.openArchive"),
+            onClick: () =>
+              void navigate({
+                to: "/projects/$projectId",
+                params: { projectId },
+                search: { tab: "work", archived: true },
+              }),
+          },
+        });
+        return;
+      }
+      toast.success("Started a fresh orchestrator conversation", {
         description: "The earlier one is archived and read-only.",
         action: {
           label: "Open earlier",
@@ -130,7 +155,7 @@ export function useStartFresh(session: Session, running: boolean) {
       if (tasks) {
         const stopped = workTasks === "stop";
         if (stopped) void queryClient.invalidateQueries({ queryKey: workTasksKey(session.id) });
-        setOpenWork({ tasks, stopped });
+        setOpenWork({ tasks, stopped, at: Date.now() });
         return;
       }
       toast.error("Couldn't start fresh", {
@@ -186,49 +211,60 @@ function StartFreshDialog({
   const { t } = useI18n();
   const name = roleName(session);
   if (openWork) {
-    const { tasks, stopped } = openWork;
+    const { tasks, stopped, at } = openWork;
+    const count = tasks.length;
+    const unstarted = tasks.every((task) => task.reason === "start_unknown");
+    const body = !stopped
+      ? "work.archiveBody"
+      : unstarted
+        ? "work.archiveLeftStart"
+        : "work.archiveLeftStop";
+    const keep = !stopped
+      ? "work.archiveKeep"
+      : count > 1
+        ? "work.archiveLeftKeepMany"
+        : "work.archiveLeftKeep";
     return (
       <AlertDialog open={open} onOpenChange={onOpenChange}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {t(stopped ? "work.archiveLeftTitle" : "work.archiveTitle")}
+              {t(stopped ? "work.archiveLeftTitle" : "work.archiveTitle", { count })}
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t(stopped ? "work.archiveLeftBody" : "work.archiveBody")}
-            </AlertDialogDescription>
+            <AlertDialogDescription>{t(body)}</AlertDialogDescription>
           </AlertDialogHeader>
-          {tasks.length > 0 ? (
-            <ul
-              data-testid="open-work-tasks"
-              className="grid max-h-[40vh] gap-[var(--s1u)] overflow-y-auto text-[length:var(--t-ui)] text-fg"
-            >
-              {tasks.map((task) => (
-                <li key={task.id} className="truncate rounded-[var(--r-md)] bg-s2 px-3 py-2">
-                  {task.title}
-                </li>
-              ))}
-            </ul>
-          ) : null}
+          <ul
+            data-testid="open-work-tasks"
+            className="grid max-h-[40vh] gap-[var(--s1u)] overflow-y-auto text-[length:var(--t-ui)] text-fg"
+          >
+            {tasks.map((task) => (
+              <li
+                key={task.id}
+                className="flex min-w-0 items-center gap-2.5 rounded-[var(--r-md)] bg-s2 px-3 py-2"
+              >
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate font-medium">{task.title}</span>
+                  <span className="truncate text-2xs text-fg3">
+                    {[taskLine(task, t), elapsedLabel(task, at, t)].filter(Boolean).join(" · ")}
+                  </span>
+                </span>
+                <WorkStatusBadge status={task.status} />
+              </li>
+            ))}
+          </ul>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={pending}>{t("work.cancel")}</AlertDialogCancel>
             {(stopped ? (["keep"] as const) : (["stop", "keep"] as const)).map((action) => (
               <AlertDialogAction
                 key={action}
-                variant={action === "stop" ? "outline" : "default"}
+                variant={action === "stop" ? "destructive" : "default"}
                 disabled={pending}
                 onClick={(event) => {
                   event.preventDefault();
                   onConfirm(action);
                 }}
               >
-                {t(
-                  action === "stop"
-                    ? "work.archiveStop"
-                    : stopped
-                      ? "work.archiveLeftKeep"
-                      : "work.archiveKeep",
-                )}
+                {t(action === "stop" ? "work.archiveStop" : keep)}
               </AlertDialogAction>
             ))}
           </AlertDialogFooter>
