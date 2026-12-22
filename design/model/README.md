@@ -35,6 +35,8 @@
 - `completion_check_output.txt`: `completion_check_model`의 출력이다.
 - `src/bin/post_merge_watch_model.rs`: 병합 뒤 감시와 되돌리기 PR 상태 기계다(#2566, `SPEC/CONTRACTS.md` §52).
 - `post_merge_watch_output.txt`: `post_merge_watch_model`의 출력이다.
+- `src/bin/server_release_model.rs`: Desk 서버의 판 전환과 자동 복귀 상태 기계다(#2575, `SPEC/CONTRACTS.md` §23.1).
+- `server_release_output.txt`: `server_release_model`의 출력이다.
 - `coverage.tsv`: 등록된 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
@@ -63,6 +65,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin personal_acces
 cargo run --release --manifest-path design/model/Cargo.toml --bin workflow_predicate_model | diff -u - design/model/workflow_predicate_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin completion_check_model | diff -u - design/model/completion_check_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin post_merge_watch_model | diff -u - design/model/post_merge_watch_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin server_release_model | diff -u - design/model/server_release_output.txt && echo SAME
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
@@ -520,6 +523,40 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 - **검증 결과 (`post_merge_watch_output.txt`)**: 615,624상태·4,020,264전이, 반례 0, 순환 0, 도달 27/27, 변이 44/44. `--trace`를 붙이면 변이마다 반례 경로가 나온다.
 - `coverage.tsv`의 `sync_commit`은 구현 전 기준점이다. #2565, #2567–#2570 병합 뒤 갱신한다.
 
+## Desk 서버의 판 전환과 자동 복귀 모델 (`server_release_model`, #2575)
+
+`CONTRACTS.md` §23.1의 배포, `rollback`, 복원을 이어서 검사한다. 판은 넷이고 v1에서 시작한다. 사람은 더 새 판을 올리거나, 되돌리거나, 멈춤에서 복원한다. 판마다 DB 변경은 셋 중 하나다: 없음, 마이그레이션 있음, 마이그레이션 없이 구조만 바뀜. 단계마다 `hostctl` 종료(1회), 서버 재시작(1회), 멈추지 않는 서버(1회), 확인과 멈춤 사이에 시작된 run, 포트를 잡은 다른 프로세스, 백업 뒤 앞 판의 쓰기, 재부팅 뒤 읽을 수 없는 기록과 바뀐 데이터 볼륨을 탐색한다. 범위는 둘이다: 사람의 조작 3번과 재부팅 1번, 조작 2번과 재부팅 2번.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin server_release_model
+cargo run --release --manifest-path design/model/Cargo.toml --bin server_release_model -- --trace
+```
+
+| 성질 | 뜻 | 변이 |
+|---|---|---|
+| `D1` | 옛 판은 더 새 판이 바꾼 DB를 열지 않는다 | `MutRollbackSkipsDbCheck`, `MutRollbackChecksDbBeforeStop`, `MutFallbackKeepsOldRelease`, `MutFixRefreshesChangedDb`, `MutDeployOlderRelease`, `MutReturningBeforeRestore` |
+| `M1` | 마이그레이션이 있거나 구조가 바뀌면 자동 복귀하지 않는다 | `MutIgnoreSchemaDiff`, `MutIgnoreMigrationList` |
+| `P1` | 서버 프로세스는 하나다 | `MutSkipStopWait`, `MutTrustUnprovedStop` |
+| `S1` | 끝난 배포는 판 하나를 고르거나, 멈춤이면 새로 뜨는 서버가 없다 | `MutStartBeforeIntent`, `MutRecoverTreatsStartingAsCancel`, `MutCancelFromHaltedStarts`, `MutNoHold`, `MutHaltWithoutHold` |
+| `R1` | 자동 복귀는 배포당 한 번이다 | `MutReturnTwice` |
+| `R2` | 자동 복귀는 배포 직전에 고른 판으로 간다 | `MutFallbackNotUpdated` |
+| `K1` | DB 복원은 사람만 한다 | `MutAutoRestoreDb` |
+| `C1` | `verified`는 고른 판의 같은 프로세스가 답했다는 뜻이다 | `MutCountAcrossRestarts`, `MutAcceptForeignAnswer`, `MutCancelAlwaysVerified` |
+| `H1` | `boot-hold`에서는 확정하지 않는다 | `MutConfirmInBootHold` |
+| `H2` | 복원한 DB를 돌아갈 판은 `boot-hold`에서만 처음 열고, 고친 판은 사람이 `resume`한 뒤에만 연다 | `MutBootHoldAfterRestore`, `MutHaltedReturnKeepsMode`, `MutResumeDuringDeploy` |
+| `W1` | 멈춘 뒤 다시 센 run이 있으면 판을 바꾸지 않는다 | `MutSkipRunRecheck` |
+| `B1` | 백업 뒤에만 새 판을 띄운다 | `MutSkipBackup` |
+| `B2` | 복원해도 앞 판이 쓴 데이터를 잃지 않는다 | `MutBackupBeforeStop`, `MutReturnKeepsBackup`, `MutUnusableRecordKeepsFallback` |
+| `B3` | 확정한 뒤에는 복원하지 않는다 | `MutConfirmKeepsBackup` |
+| `L1` | 배포는 언젠가 끝난다 | `MutNoRecover` |
+| `L2` | 끝나면 고른 판이 돈다 | `MutForgetStart` |
+
+모두 막는 장치도 걸러 낸다. `MutNeverReturn`, `MutNeverConfirm`, `MutRefuseEveryRollback`은 각각 자동 복귀, 확정, 사람의 `rollback`에 도달하지 못해 검출된다.
+
+- **검증 결과 (`server_release_output.txt`)**: 조작 3번 3,577,970상태·9,104,080전이, 재부팅 2번 803,569상태·2,050,206전이. 반례 0, 순환 0, 도달 가능성 23/23, 변이 검출 36/36.
+- **모델이 말하지 않는 것**: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 구조 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 지문 재비교, 120초라는 값. 백업 뒤 새 판이 쓴 데이터는 복원하면 사라지며 모델은 이를 허용한다. `#2576`의 시험이 나머지를 검증한다.
+- **구현 동기화 상태**: `sync_commit`은 구현 전 기준점이다. `#2576` 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
 `design/model/coverage.tsv`가 등록된 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
@@ -560,6 +597,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `worktree_retirement_model` | `T1` 열린 PR 제외 | 없음 | `has_open_pull_request`는 `sessions.pr`을 읽지만 이 열을 쓰는 제품 코드가 없다(시험만 쓴다). 열린 PR이 있는 작업 폴더도 보관하고 기한이 지나면 자동 정리 대상이 된다. 변이 `ttl_drop_pr`과 같다(#2596). |
 | `direct_api_call_model` | 호출 전체 | 꺼짐 | `#2421` 미병합이라 `DirectApiCallExecutor`의 제품 호출처가 없다. |
 | `completion_check_model` | 전체 | 없음 | `#2526` 미병합이라 구현 전이다. |
+| `server_release_model` | 전체 | 없음 | `#2576` 미병합이라 구현 전이다. |
 
 | 모델 | `sync_commit` | 상태 |
 |---|---|---|
@@ -585,6 +623,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `direct_api_call_model` | `0fd53b98f` | `#2419`(`1bd0f5817`) `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)와 `#2420`(`e16c4bbe7`) `direct_api/{executor,policy,transport,pricing,anthropic_messages,openai_responses,google_generate_content,types}.rs` 및 마이그레이션 3종(`20261215090000_direct_api_harness_ids`, `20261218090000_provider_account_key_registrations`, `20261222030000_direct_api_call_ledger`)을 대조해 `coverage.tsv`에 추가했다. **`#2421` 실전 배선은 아직 미병합이다.** 정지·정책 판정을 정의한 `af-policy/src/lib.rs`(`stop_decision`, `effective_policy`)를 추가했다. |
 | `completion_check_model` | `0fd53b98f` | 구현 전 기준점(`#2526` 미병합). `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
 | `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
+| `server_release_model` | `b4035f3b2` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
