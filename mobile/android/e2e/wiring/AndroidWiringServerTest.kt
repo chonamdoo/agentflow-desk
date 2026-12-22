@@ -1,6 +1,7 @@
 package com.agentflow.mobile.e2e
 
 import android.net.Uri
+import android.speech.tts.TextToSpeech
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -22,6 +23,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.InMemoryHostRepository
@@ -96,6 +98,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -103,7 +106,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowTextToSpeech
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
@@ -272,6 +277,17 @@ class AndroidWiringServerTest {
         """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${File(desk.root, "work").absolutePath}","title":"$title"}""",
         desk = desk,
     ).text("sessionId")
+
+    private fun answerWith(text: String) = File(root, "bin/claude").writeText(
+        listOf(
+            "#!/bin/sh",
+            "IFS= read -r first || first=",
+            "case \"\$* \$first\" in *--no-session-persistence*) exit 0 ;; esac",
+            "/bin/sleep 2",
+            "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"msg-1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}'",
+            "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$text\",\"session_id\":\"cl-1\"}'",
+        ).joinToString("\n", postfix = "\n"),
+    )
 
     private fun newProject(name: String): String {
         val path = File(root, "work/$name").apply { mkdirs() }
@@ -591,6 +607,28 @@ class AndroidWiringServerTest {
         assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, stored().effectiveState)
         val attempts = call("GET", "/api/personal-connections/actions/$actionId/audit").toString()
         assertEquals(attempts, 1, Regex("\"dispatch_attempted\"").findAll(attempts).count())
+    }
+
+    @Test
+    fun aRealAnswerIsReadAloudOnceItFinishes() {
+        answerWith("회의를 정리했어요.")
+        val project = newProject("reading-club")
+        val prefs = DevicePrefs(RuntimeEnvironment.getApplication())
+        prefs.setReadAloud(true)
+        fun spoken(): String? {
+            val engine = shadowOf(ShadowTextToSpeech.getLastTextToSpeechInstance())
+            engine.onInitListener.onInit(TextToSpeech.SUCCESS)
+            return engine.lastSpokenText
+        }
+        onPhone(LastChat(project, newConversation(project, "모임 준비"))) { _, _ ->
+            awaitText("모임 준비")
+            await { compose.onAllNodesWithTag("composer-input").fetchSemanticsNodes().isNotEmpty() }
+            assertNull(spoken())
+            compose.onNodeWithTag("composer-input").performTextInput("정리해 줘")
+            compose.onNodeWithTag("composer-primary-action").performClick()
+            await { spoken() == "회의를 정리했어요." }
+        }
+        prefs.setReadAloud(false)
     }
 
     @Test
