@@ -1,3 +1,4 @@
+pub mod activation;
 pub mod anthropic_messages;
 pub mod executor;
 pub mod google_generate_content;
@@ -8,6 +9,8 @@ pub mod pricing;
 mod tests;
 pub mod transport;
 pub mod types;
+
+pub use activation::DirectApiRuntimeState;
 
 pub use executor::{
     DirectApiCallExecutor, DirectApiCapabilityGate, DirectApiExecutor, DirectApiExecutorConfig,

@@ -8,7 +8,7 @@ pub mod vision;
 #[cfg(test)]
 mod vision_http_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -2285,6 +2285,26 @@ async fn resolve_merge_commit_timestamp(
     ))
 }
 
+async fn default_branch_landed_commits(
+    repo_path: &Path,
+    verified_sha: &str,
+    timeout: Duration,
+) -> Result<HashSet<String>, &'static str> {
+    let out = run_scorecard_git_ro(
+        repo_path,
+        &["rev-list", "--first-parent", verified_sha, "--"],
+        timeout,
+    )
+    .await?;
+    if !out.status.success() {
+        return Err("git_log_failed");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_ascii_lowercase)
+        .collect())
+}
+
 async fn scan_git_log_reverts_from_head(
     repo_path: &Path,
     verified_sha: &str,
@@ -2340,6 +2360,14 @@ pub(crate) async fn scan_local_git_reverts_for_merges(
             return scan;
         }
     };
+    let landed_commits = if merge_targets.is_empty() {
+        HashSet::new()
+    } else {
+        match default_branch_landed_commits(repo_path, &verified_sha, timeout).await {
+            Ok(commits) => commits,
+            Err(reason) => return FactoryRevertScan::unavailable(reason),
+        }
+    };
     let mut merge_commit_timestamps: BTreeMap<String, i64> = BTreeMap::new();
     let mut earliest_merge_ts: Option<i64> = None;
     for raw_sha in merge_targets {
@@ -2348,6 +2376,9 @@ pub(crate) async fn scan_local_git_reverts_for_merges(
         else {
             return FactoryRevertScan::unavailable("merge_timestamp_unknown");
         };
+        if !landed_commits.contains(&full_norm) {
+            return FactoryRevertScan::unavailable("merge_timestamp_unknown");
+        }
         merge_commit_timestamps.insert(short_norm, ts);
         merge_commit_timestamps.insert(full_norm, ts);
         earliest_merge_ts = Some(earliest_merge_ts.map_or(ts, |cur| cur.min(ts)));
@@ -2429,7 +2460,10 @@ mod tests {
 
     use af_desk_db::factory::FactoryRevertScan;
 
-    use super::{SCORECARD_GIT_LOG_LIMIT, parse_git_log_reverts, scan_local_git_reverts_since};
+    use super::{
+        SCORECARD_GIT_LOG_LIMIT, parse_git_log_reverts, scan_local_git_reverts_for_merges,
+        scan_local_git_reverts_since,
+    };
 
     async fn scan_local_git_reverts(
         repo_path: &Path,
@@ -2601,6 +2635,79 @@ mod tests {
         assert!(!truncated.available);
         assert_eq!(truncated.reason, "git_log_truncated");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn merge_scan_accepts_landed_commit_and_rejects_stored_pr_head_for_every_merge_method() {
+        let root = unique_temp_dir("merge-methods");
+        let committer = [("GIT_COMMITTER_NAME", "Merge Button")];
+        let methods: [(&str, &[&[&str]], &[&str]); 3] = [
+            (
+                "squash",
+                &[
+                    &["merge", "--squash", "feat/pr"],
+                    &["commit", "-m", "feat: squashed"],
+                ],
+                &["revert", "--no-edit"],
+            ),
+            (
+                "merge",
+                &[&["merge", "--no-ff", "feat/pr", "-m", "Merge pull request #1"]],
+                &["revert", "-m", "1", "--no-edit"],
+            ),
+            (
+                "rebase",
+                &[&["cherry-pick", "feat/pr"]],
+                &["revert", "--no-edit"],
+            ),
+        ];
+        for (method, land, revert) in methods {
+            let repo = root.join(method);
+            fs::create_dir_all(&repo).expect("mkdir repo");
+            run_git(&repo, &["init", "-b", "main"]);
+            run_git(&repo, &["config", "user.name", "Fixture Author"]);
+            run_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+            run_git(&repo, &["commit", "--allow-empty", "-m", "chore: base"]);
+            run_git(&repo, &["checkout", "-b", "feat/pr"]);
+            fs::write(repo.join("pr.txt"), "pr change\n").expect("write pr");
+            run_git(&repo, &["add", "pr.txt"]);
+            run_git(&repo, &["commit", "-m", "feat: pr work"]);
+            let head = run_git(&repo, &["rev-parse", "HEAD"]);
+            run_git(&repo, &["checkout", "main"]);
+            for args in land {
+                run_git_with_env(&repo, args, &committer);
+            }
+            let landed = run_git(&repo, &["rev-parse", "HEAD"]);
+            assert_ne!(landed, head, "{method}");
+            run_git(&repo, &[revert, &[landed.as_str()]].concat());
+
+            let scan = |sha: &str| {
+                let targets = [sha.to_string()];
+                let repo = repo.clone();
+                async move {
+                    scan_local_git_reverts_for_merges(
+                        &repo,
+                        Some("main"),
+                        30,
+                        &targets,
+                        SCORECARD_GIT_LOG_LIMIT,
+                        Duration::from_secs(20),
+                    )
+                    .await
+                }
+            };
+            let accepted = scan(&landed).await;
+            assert!(accepted.available, "{method}: {}", accepted.reason);
+            assert_eq!(accepted.reverts.len(), 1, "{method}");
+            assert_eq!(accepted.reverts[0].reverted_sha, landed, "{method}");
+            assert!(accepted.merge_commit_timestamp(&landed).is_some());
+
+            let rejected = scan(&head).await;
+            assert!(!rejected.available, "{method}");
+            assert_eq!(rejected.reason, "merge_timestamp_unknown", "{method}");
+            assert_eq!(rejected.merge_commit_timestamp(&head), None, "{method}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
