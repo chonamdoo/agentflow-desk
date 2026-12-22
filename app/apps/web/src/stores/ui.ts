@@ -27,8 +27,6 @@ interface UiState {
   shortcutsOpen: boolean;
   /** The sidebar drawer on phones and tablets. */
   navOpen: boolean;
-  /** A native browser view is on screen (toasts move away from it). */
-  nativeBrowserShown: boolean;
   /** Where the composer on screen is (toasts are lifted clear of it), or null without one. */
   composerBounds: ComposerBounds | null;
   setPaletteOpen: (open: boolean, returnFocusTarget?: HTMLElement | null) => void;
@@ -40,7 +38,6 @@ interface UiState {
   setAddProjectOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setNavOpen: (open: boolean) => void;
-  setNativeBrowserShown: (shown: boolean) => void;
   setComposerBounds: (bounds: ComposerBounds | null) => void;
 }
 
@@ -80,7 +77,6 @@ export const useUiStore = create<UiState>()((set, get) => ({
   addProjectOpen: false,
   shortcutsOpen: false,
   navOpen: false,
-  nativeBrowserShown: false,
   composerBounds: null,
   setPaletteOpen: (paletteOpen, returnFocusTarget) => {
     if (paletteOpen && !get().paletteOpen) {
@@ -103,7 +99,6 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setNavOpen: (navOpen) => set({ navOpen }),
-  setNativeBrowserShown: (nativeBrowserShown) => set({ nativeBrowserShown }),
   setComposerBounds: (composerBounds) => {
     if (!sameBounds(get().composerBounds, composerBounds)) set({ composerBounds });
   },

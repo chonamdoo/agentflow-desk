@@ -2,13 +2,11 @@ import type {
   AfAttachRetryRequest,
   AfAttachRetryResponse,
   AfOperationResult,
-  AfState,
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
-  BotResultChecklistResponse,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
@@ -45,7 +43,6 @@ import type {
   MaterialRef,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
-  PatchBotResultChecklistItemRequest,
   Project,
   ProjectCheck,
   ProjectMaterialPreviewResponse,
@@ -310,15 +307,6 @@ export interface CodeDenClient extends AfCompositionsApi {
     approveMemory(body: ApproveRecallMemoryRequest): Promise<ApproveRecallMemoryResponse>;
     revokeMemory(memoryId: string): Promise<RevokeRecallMemoryResponse>;
   };
-  botResultChecklists?: {
-    get(botId: string, blockId: string): Promise<BotResultChecklistResponse>;
-    patchItem(
-      botId: string,
-      blockId: string,
-      itemId: string,
-      body: PatchBotResultChecklistItemRequest,
-    ): Promise<BotResultChecklistResponse>;
-  };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**
    * A new session that continues this one's conversation (the provider's fork) in a new
@@ -432,7 +420,6 @@ export interface CodeDenClient extends AfCompositionsApi {
   getHealth(): Promise<HealthResponse>;
   getHostStatus(): Promise<HostStatusResponse>;
   resumeHost(): Promise<HostResumeResponse>;
-  getAfState(): Promise<AfState>;
   readonly incidents: IncidentsApi;
   readonly qa: QaApi;
   readonly studios: StudiosApi;

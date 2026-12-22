@@ -41,7 +41,6 @@ export interface NetworkApi {
 
 export interface AuthApi {
   status(): Promise<AuthStatus>;
-  signOut(): Promise<void>;
 }
 
 function revokeCurrentSession(epoch: number) {
@@ -165,11 +164,6 @@ export function httpAuthApi(origin: string): AuthApi {
       const status = AuthStatus.parse(await res.json());
       if (!status.signedIn) revokeCurrentSession(epoch);
       return status;
-    },
-    async signOut() {
-      const epoch = getComposerDraftAuthEpoch();
-      const res = await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
-      if (res.ok || res.status === 401) revokeCurrentSession(epoch);
     },
   };
 }
@@ -373,6 +367,5 @@ export function mockNetworkApi(): NetworkApi {
 export function mockAuthApi(): AuthApi {
   return {
     status: async () => ({ remote: false, signedIn: true, networkEnabled: false }),
-    signOut: async () => useConnectionStore.getState().setAuth("unauthorized"),
   };
 }

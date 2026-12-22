@@ -1,6 +1,5 @@
 import {
   AfCheckCompositionResponse,
-  AfCompositionDetailResponse,
   AfCompositionListResponse,
   AfDeleteCompositionResponse,
   AfReviewMutationResponse,
@@ -16,7 +15,6 @@ import {
   BrowserNavigateResponse,
   BrowserOpenResponse,
   BrowserTabResponse,
-  BrowserTabsResponse,
   DevServersResponse,
   HookListResponse,
   ImageEnginesResponse,
@@ -76,7 +74,6 @@ export function httpBrowserApi(http: Fetcher, wsBase: string): BrowserApi {
     async close(id) {
       await post(`${base(id)}/close`);
     },
-    tabs: (id) => get(`${base(id)}/tabs`, (v) => BrowserTabsResponse.parse(v)),
     newTab: (id, url) => post(`${base(id)}/tabs`, { url }, (v) => BrowserTabResponse.parse(v)),
     async closeTab(id, tabId) {
       await call("DELETE", `${base(id)}/tabs/${enc(tabId)}`);
@@ -87,9 +84,6 @@ export function httpBrowserApi(http: Fetcher, wsBase: string): BrowserApi {
     navigate: (id, url, tabId) =>
       post(`${base(id)}/navigate`, { url, tabId }, (v) => BrowserNavigateResponse.parse(v)),
     history: (id, action, tabId) => post(`${base(id)}/history`, { action, tabId }),
-    async viewport(id, width, height) {
-      await post(`${base(id)}/viewport`, { width, height });
-    },
     openDevServer: (id, port, path) =>
       post(`${base(id)}/dev-server`, { port, path }, (v) => BrowserTabResponse.parse(v)),
     devServers: (probe) =>
@@ -258,10 +252,6 @@ export function httpAfCompositionsApi(http: Fetcher): AfCompositionsApi {
     listAfCompositions: (projectId) =>
       http.get(`/af/compositions${qs({ project: projectId })}`, (v) =>
         AfCompositionListResponse.parse(v),
-      ),
-    getAfComposition: (projectId, id) =>
-      http.get(`/af/compositions/${enc(id)}${qs({ project: projectId })}`, (v) =>
-        AfCompositionDetailResponse.parse(v),
       ),
     checkAfComposition: (projectId, yaml) =>
       http.post("/af/compositions/check", { project: projectId, yaml }, (v) =>

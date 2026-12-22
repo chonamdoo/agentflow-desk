@@ -2,7 +2,6 @@ import type { enSettings } from "./en-settings";
 
 export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.title": "설정",
-  "settings.sectionPicker": "설정 섹션",
   "settings.sectionNav": "설정 섹션",
   "settings.exitToWork": "작업으로 돌아가기",
   "settings.searchPlaceholder": "설정 검색",
@@ -25,7 +24,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.desc.notifications": "알림음, 조용한 시간과 음성 입력",
   "settings.desc.network": "연결된 기기, 모바일 페어링과 원격 접속",
   "settings.desc.updates": "연결된 기기, 네트워크와 업데이트",
-  "settings.desc.desktop": "데스크톱 앱 동작과 시스템 통합",
   "settings.desc.shortcuts": "작업 공간과 대화에서 쓰는 키",
   "settings.desc.about": "연결된 기기, 버전 정보와 업데이트",
   "settings.heading.about": "기기 · 업데이트",
@@ -57,7 +55,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.nav.notifications": "알림 · 음성",
   "settings.nav.network": "네트워크 접근",
   "settings.nav.updates": "기기 · 업데이트",
-  "settings.nav.desktop": "앱",
   "settings.nav.shortcuts": "단축키",
   "settings.nav.about": "정보",
   "settings.nav.backup": "백업",
@@ -353,10 +350,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.notifications.soundHelp":
     "백그라운드에 있을 때도 승인이나 질문이 도착하면 짧은 알림음을 재생합니다.",
   "settings.notifications.test": "테스트",
-  "settings.notifications.system": "시스템 알림",
   "settings.notifications.browser": "브라우저 알림",
   "settings.notifications.blocked": "브라우저 설정에서 차단되어 있습니다.",
-  "settings.notifications.windowUnfocused": "AgentFlow 창이 포커스되지 않았을 때 표시됩니다.",
   "settings.notifications.tabUnfocused": "AgentFlow 탭이 포커스되지 않았을 때 표시됩니다.",
   "settings.notifications.allow": "허용",
   "settings.notifications.sendTest": "테스트 알림 보내기",
@@ -478,21 +473,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.elevenKey": "ElevenLabs API 키",
   "settings.voice.elevenKeyHelp":
     "ElevenLabs 음성 및 음성 입력용 선택 항목입니다. OS 키체인에 저장됩니다.",
-  "settings.desktop.title": "앱",
-  "settings.desktop.desc": "이 컴퓨터에서 AgentFlow 데스크톱 앱이 동작하는 방식입니다.",
-  "settings.desktop.openAtLogin": "로그인 시 자동 실행",
-  "settings.desktop.openAtLoginHelp":
-    "로그인할 때 트레이에서 AgentFlow를 시작하여 에이전트와 자동화를 바로 준비합니다.",
-  "settings.desktop.openAtLoginUnsupported": "현재 설치 방식에서는 지원되지 않습니다.",
-  "settings.desktop.keepInTray": "트레이에서 계속 실행",
-  "settings.desktop.keepInTrayHelp":
-    "창을 닫아도 트레이(macOS 메뉴 막대)에서 AgentFlow가 유지됩니다. 완전 종료는 메뉴에서 선택하세요.",
-  "settings.desktop.keepAwake": "컴퓨터 절전 방지",
-  "settings.desktop.keepAwakeHelp":
-    "에이전트가 실행되는 동안 시스템 절전을 방지합니다. 화면은 꺼질 수 있습니다.",
-  "settings.desktop.nativeBrowser": "네이티브 브라우저",
-  "settings.desktop.nativeBrowserHelp":
-    "세션 브라우저를 패널의 네이티브 뷰로 표시합니다(네이티브 스크롤, 텍스트 선택, DevTools). 끄면 스트리밍 뷰를 사용하며 새로 여는 브라우저부터 적용됩니다.",
   "settings.network.title": "네트워크 접근",
   "settings.network.desc":
     "같은 Wi-Fi의 스마트폰·태블릿이나 Tailscale 같은 개인 VPN으로 어디서나 AgentFlow를 열 수 있습니다. 기본값은 꺼짐입니다.",
@@ -724,7 +704,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.features.effectiveAvailable": "사용 가능",
   "settings.features.effectiveActive": "실효 활성",
   "settings.features.effectiveInactive": "실효 비활성",
-  "settings.features.effectiveUnavailable": "사용 불가",
   "settings.features.effectiveUnavailableWithReason": "사용 불가 ({reason})",
   "settings.features.sourceSettings": "출처: 설정",
   "settings.features.sourceEnvironment": "출처: 환경 변수",
@@ -756,5 +735,4 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.features.reasonMissingRuntime": "필수 런타임 또는 시스템 샌드박스가 없음",
   "settings.features.reasonUnsupportedPlatform": "이 운영체제에서 지원하지 않음",
   "settings.features.reasonReleasePrerequisiteUnmet": "출시 선행 조건 미충족",
-  "settings.features.reasonUnknown": "이 서버에서 사용할 수 없음",
 };

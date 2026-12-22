@@ -23,13 +23,6 @@ const UTILITY_MODEL_JOB_KEYS: &[&str] = &[
 const FAILOVER_SCOPE_KEYS: &[&str] = &["bots", "sessions"];
 const OBSOLETE_FAILOVER_SCOPE_KEYS: &[&str] = &["roles", "afPreStart"];
 const NOTIFICATION_CATEGORY_KEYS: &[&str] = &["needs_you", "failure", "factory", "automation"];
-const AF_PROGRESS_KEYS: &[&str] = &[
-    "providerBackoffDeadlineMs",
-    "ciDeadlineMs",
-    "workerTurnDeadlineMs",
-    "maxRetries",
-];
-const DESKTOP_BOOL_KEYS: &[&str] = &["launchAtLogin", "closeToTray", "keepAwake", "nativeBrowser"];
 
 fn invalid_patch(message: impl Into<String>) -> DbError {
     DbError::InvalidInput {
@@ -714,7 +707,7 @@ fn validate_notifications_contract(val: &Value) -> Result<(), DbError> {
 
 fn validate_factory_contract(val: &Value) -> Result<(), DbError> {
     let obj = require_object(val, "factory")?;
-    for key in ["enabled", "lessonsAutoInject", "killSwitch"] {
+    for key in ["enabled", "killSwitch"] {
         if obj.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(invalid_patch(format!("factory.{key} must be a boolean")));
         }
@@ -735,16 +728,6 @@ fn validate_updates_contract(val: &Value) -> Result<(), DbError> {
         && !mode.as_str().is_some_and(is_valid_update_mode)
     {
         return Err(invalid_patch("updates.mode must be off, notify, or auto"));
-    }
-    Ok(())
-}
-
-fn validate_desktop_contract(val: &Value) -> Result<(), DbError> {
-    let obj = require_object(val, "desktop")?;
-    for key in DESKTOP_BOOL_KEYS {
-        if obj.get(*key).is_some_and(|v| !v.is_boolean()) {
-            return Err(invalid_patch(format!("desktop.{key} must be a boolean")));
-        }
     }
     Ok(())
 }
@@ -784,18 +767,6 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
             return Err(invalid_patch(
                 "af.attach.maxStalledTurns must be an integer between 0 and 100",
             ));
-        }
-    }
-    if let Some(progress) = obj.get("progress") {
-        let p = require_object(progress, "af.progress")?;
-        for key in AF_PROGRESS_KEYS {
-            if let Some(v) = p.get(*key)
-                && !is_valid_js_nonneg_int(v)
-            {
-                return Err(invalid_patch(format!(
-                    "af.progress.{key} must be a non-negative integer"
-                )));
-            }
         }
     }
     if let Some(workflows) = obj.get("workflowDefaults") {
@@ -1051,9 +1022,6 @@ fn validate_settings_contract_inner(
     }
     if let Some(updates) = root.get("updates") {
         validate_updates_contract(updates)?;
-    }
-    if let Some(desktop) = root.get("desktop") {
-        validate_desktop_contract(desktop)?;
     }
     if let Some(setup_completed) = root.get("setupCompleted")
         && !setup_completed.is_boolean()
@@ -1623,19 +1591,6 @@ fn sanitize_af_sections(root: &mut Map<String, Value>) {
     let Some(obj) = af.as_object_mut() else {
         return;
     };
-    if let Some(progress) = obj.get_mut("progress") {
-        if let Some(p_obj) = progress.as_object_mut() {
-            for key in AF_PROGRESS_KEYS {
-                if let Some(v) = p_obj.get(*key)
-                    && !is_valid_js_nonneg_int(v)
-                {
-                    p_obj.remove(*key);
-                }
-            }
-        } else {
-            obj.remove("progress");
-        }
-    }
     if let Some(workflows) = obj.get_mut("workflowDefaults") {
         if let Some(wf_map) = workflows.as_object_mut() {
             wf_map.retain(|_, entry| {
@@ -1750,10 +1705,8 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
     if let Some(factory) = root.get_mut("factory")
         && let Some(obj) = factory.as_object_mut()
     {
-        for key in ["enabled", "lessonsAutoInject"] {
-            if obj.get(key).is_some_and(|v| !v.is_boolean()) {
-                obj.remove(key);
-            }
+        if obj.get("enabled").is_some_and(|v| !v.is_boolean()) {
+            obj.remove("enabled");
         }
     }
     if let Some(wt) = root.get_mut("worktrees") {
@@ -1822,17 +1775,6 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
             }
         } else {
             root.remove("updates");
-        }
-    }
-    if let Some(desktop) = root.get_mut("desktop") {
-        if let Some(obj) = desktop.as_object_mut() {
-            for key in DESKTOP_BOOL_KEYS {
-                if obj.get(*key).is_some_and(|v| !v.is_boolean()) {
-                    obj.remove(*key);
-                }
-            }
-        } else {
-            root.remove("desktop");
         }
     }
     if let Some(setup) = root.get_mut("setup")

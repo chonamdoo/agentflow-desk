@@ -196,11 +196,7 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
       };
     },
     orchestration: {
-      proposedBatches: async () => ({ batches: [] }),
       listBatches: async () => ({ batches: [] }),
-      inspectBatch: async () => {
-        throw new Error("Batch not found");
-      },
       decideBatch: async () => {
         throw new Error("Batch not found");
       },
@@ -312,14 +308,6 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
         return delay({ session: ensure(role, projectId), archivedSessionId: current.id });
       },
       projectStatus: (id) => delay(projectStatus(id)),
-      overview: () =>
-        delay({
-          generatedAt: new Date().toISOString(),
-          projects: world.snapshot.projects.map((p) => projectStatus(p.id)),
-          sharedWork: [],
-          pmMessages: [],
-        }),
-      notices: () => delay([]),
     },
     github: {
       connection: () => delay(connection),

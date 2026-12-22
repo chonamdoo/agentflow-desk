@@ -170,10 +170,6 @@ const ROUTE_KEY_LABELS: Readonly<Record<string, string>> = {
 export const AF_OUTCOME_KEY_OPTIONS: readonly { readonly key: string; readonly label: string }[] =
   Object.entries(ROUTE_KEY_LABELS).map(([key, label]) => ({ key, label }));
 
-const BUILTIN_LABEL_MAP: ReadonlyMap<string, string> = new Map(
-  AF_BUILTIN_COMPOSITION_SEEDS.map((seed) => [seed.id, seed.label]),
-);
-
 const STAGE_KIND_OPTION_MAP: ReadonlyMap<string, AfStageKindOption> = new Map(
   AF_STAGE_KIND_OPTIONS.map((opt) => [opt.kind, opt]),
 );
@@ -184,10 +180,6 @@ export function formatStageKindLabel(kind: string): string {
 
 export function formatRouteKeyLabel(key: string): string {
   return ROUTE_KEY_LABELS[key] ?? key;
-}
-
-export function formatBuiltinCompositionLabel(id: string): string {
-  return BUILTIN_LABEL_MAP.get(id) ?? id;
 }
 
 export function formatDispositionLabel(

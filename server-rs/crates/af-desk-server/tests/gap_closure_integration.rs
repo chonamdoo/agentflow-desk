@@ -620,15 +620,9 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
                  VALUES (?1, 'skill-1', ?2, ?3, 'Skill One', 'Desc', '{}', 10, 'owner', 'owner', ?4)",
                 params![bot_id, commit40, sha64, now_ms],
             )?;
-            conn.execute(
-                "INSERT INTO bot_playbooks \
-                 (playbook_id, bot_id, name, revision, status, parameters_json, steps_json, playbook_sha256, created_at, updated_at) \
-                 VALUES ('pb-1', ?1, 'Playbook One', 1, 'draft', '{}', '[]', ?2, ?3, ?3)",
-                params![bot_id, sha64, now_ms],
-            )?;
             Ok(())
         })
-        .expect("seed worktree/skill/playbook");
+        .expect("seed worktree/skill");
 
     let (st, wt_list) = http_req(
         port,
@@ -671,7 +665,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sk_list["skills"][0]["skillId"], "skill-1");
-    let (st, pb_list) = http_req(
+    let (st, _) = http_req(
         port,
         token,
         Method::GET,
@@ -679,8 +673,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(pb_list["playbooks"][0]["playbookId"], "pb-1");
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     db_reopen
         .create_bot_workflow_definition(

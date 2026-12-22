@@ -1,6 +1,5 @@
 export const enSettings = {
   "settings.title": "Settings",
-  "settings.sectionPicker": "Settings section",
   "settings.sectionNav": "Settings sections",
   "settings.exitToWork": "Back to work",
   "settings.searchPlaceholder": "Search settings",
@@ -23,7 +22,6 @@ export const enSettings = {
   "settings.desc.notifications": "Notification sounds, quiet hours and voice input",
   "settings.desc.network": "Connected devices, mobile pairing, and remote access",
   "settings.desc.updates": "Connected devices, network, and updates",
-  "settings.desc.desktop": "Desktop application behavior and OS integration",
   "settings.desc.shortcuts": "Keyboard shortcuts used across workspaces and chats",
   "settings.desc.about": "Connected device info, version, and updates",
   "settings.heading.about": "Device & updates",
@@ -55,7 +53,6 @@ export const enSettings = {
   "settings.nav.notifications": "Notifications · Voice",
   "settings.nav.network": "Network access",
   "settings.nav.updates": "Device & updates",
-  "settings.nav.desktop": "App",
   "settings.nav.shortcuts": "Keyboard shortcuts",
   "settings.nav.about": "About",
   "settings.nav.backup": "Backup",
@@ -356,10 +353,8 @@ export const enSettings = {
   "settings.notifications.soundHelp":
     "A short chime when an approval or a question arrives, even in the background.",
   "settings.notifications.test": "Test",
-  "settings.notifications.system": "System notifications",
   "settings.notifications.browser": "Browser notifications",
   "settings.notifications.blocked": "Blocked in your browser settings.",
-  "settings.notifications.windowUnfocused": "Shown when the AgentFlow window isn't focused.",
   "settings.notifications.tabUnfocused": "Shown when the AgentFlow tab isn't focused.",
   "settings.notifications.allow": "Allow",
   "settings.notifications.sendTest": "Send a test notification",
@@ -483,21 +478,6 @@ export const enSettings = {
   "settings.voice.elevenKey": "ElevenLabs API key",
   "settings.voice.elevenKeyHelp":
     "Optional, for ElevenLabs voices and dictation. Stored in the OS keychain.",
-  "settings.desktop.title": "App",
-  "settings.desktop.desc": "How AgentFlow behaves as an app on this computer.",
-  "settings.desktop.openAtLogin": "Open at login",
-  "settings.desktop.openAtLoginHelp":
-    "Start AgentFlow in the tray when you log in, so agents and automations are ready.",
-  "settings.desktop.openAtLoginUnsupported": "Not available for this kind of install.",
-  "settings.desktop.keepInTray": "Keep running in the tray",
-  "settings.desktop.keepInTrayHelp":
-    "Closing the window leaves AgentFlow in the tray (menu bar on macOS). Quit from its menu.",
-  "settings.desktop.keepAwake": "Keep the computer awake",
-  "settings.desktop.keepAwakeHelp":
-    "Prevent sleep while an agent is running. The display can still turn off.",
-  "settings.desktop.nativeBrowser": "Native browser",
-  "settings.desktop.nativeBrowserHelp":
-    "Show session browsers as real browser views in the panel: native scrolling, text selection and DevTools. Off uses the streamed view. Applies to browsers opened from now on.",
   "settings.network.title": "Network access",
   "settings.network.desc":
     "Open AgentFlow from your phone or tablet on the same Wi-Fi, or from anywhere over your own VPN such as Tailscale. Off by default.",
@@ -727,7 +707,6 @@ export const enSettings = {
   "settings.features.effectiveAvailable": "Available",
   "settings.features.effectiveActive": "Active",
   "settings.features.effectiveInactive": "Inactive",
-  "settings.features.effectiveUnavailable": "Unavailable",
   "settings.features.effectiveUnavailableWithReason": "Unavailable ({reason})",
   "settings.features.sourceSettings": "Source: settings",
   "settings.features.sourceEnvironment": "Source: environment",
@@ -759,5 +738,4 @@ export const enSettings = {
   "settings.features.reasonMissingRuntime": "required runtime or system sandbox is missing",
   "settings.features.reasonUnsupportedPlatform": "unsupported on this operating system",
   "settings.features.reasonReleasePrerequisiteUnmet": "release prerequisites are not met",
-  "settings.features.reasonUnknown": "unavailable on this server",
 } as const;

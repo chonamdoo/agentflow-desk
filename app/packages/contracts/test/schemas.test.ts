@@ -19,6 +19,7 @@ import {
   InboxItem,
   InboxItemKind,
   InboxSettlement,
+  InstallSource,
   Item,
   inboxAttempts,
   isAgentEnvelope,
@@ -60,6 +61,12 @@ it("round-trips standalone project cloning without a project ID", () => {
   const response = { path: "/work/repo" };
   expect(roundTrip(CloneProjectRequest, request)).toEqual(request);
   expect(roundTrip(CloneProjectResponse, response)).toEqual(response);
+});
+
+describe("InstallSource", () => {
+  it("knows the desktop install source", () => {
+    expect(InstallSource.parse("desktop")).toBe("desktop");
+  });
 });
 
 describe("agent events", () => {
@@ -517,6 +524,18 @@ describe("settings", () => {
     expect(s.voice.readAloud.enabled).toBe(true);
     expect(s.voice.readAloud.engine).toBe("browser");
     expect(s.voice.dictation.engine).toBe("browser");
+  });
+
+  it("loads settings files that still carry removed settings", () => {
+    const parsed = Settings.parse({
+      desktop: { launchAtLogin: true, nativeBrowser: "broken" },
+      factory: { enabled: true, lessonsAutoInject: true },
+      af: { progress: { maxRetries: -1 }, attach: { maxFastExits: 7 } },
+    });
+    expect(parsed).not.toHaveProperty("desktop");
+    expect(parsed.factory).toEqual({ enabled: true, killSwitch: false });
+    expect(parsed.af).not.toHaveProperty("progress");
+    expect(parsed.af.attach.maxFastExits).toBe(7);
   });
 });
 

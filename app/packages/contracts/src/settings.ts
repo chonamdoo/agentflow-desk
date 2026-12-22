@@ -88,23 +88,6 @@ export const AfAttachBackoffSettings = z.object({
 });
 export type AfAttachBackoffSettings = z.infer<typeof AfAttachBackoffSettings>;
 
-export const AfProgressSettings = z.object({
-  providerBackoffDeadlineMs: z
-    .int()
-    .nonnegative()
-    .default(30 * 60_000),
-  ciDeadlineMs: z
-    .int()
-    .nonnegative()
-    .default(60 * 60_000),
-  workerTurnDeadlineMs: z
-    .int()
-    .nonnegative()
-    .default(30 * 60_000),
-  maxRetries: z.int().nonnegative().default(3),
-});
-export type AfProgressSettings = z.infer<typeof AfProgressSettings>;
-
 export function normalizeAfModelValue(model: string | null | undefined): string | null {
   if (typeof model !== "string") return null;
   const trimmed = model.trim();
@@ -419,7 +402,6 @@ const SettingsObject = z.object({
   factory: z
     .object({
       enabled: z.boolean().default(false),
-      lessonsAutoInject: z.boolean().default(false),
       killSwitch: z.boolean().default(false),
       killSwitchRevision: z.int().nonnegative().optional(),
     })
@@ -488,22 +470,6 @@ const SettingsObject = z.object({
       })
       .prefault({}),
   ),
-  /** The desktop app (§17). Read by the desktop app only; `npx codeden` ignores it. */
-  desktop: z
-    .object({
-      /** Start CodeDen (in the tray, window hidden) when you log in. */
-      launchAtLogin: z.boolean().default(false),
-      /** Closing the window keeps CodeDen running in the tray / menu bar; Quit really quits. */
-      closeToTray: z.boolean().default(true),
-      /** Keep the computer from sleeping while an agent is running. */
-      keepAwake: z.boolean().default(true),
-      /**
-       * Show session browsers as native browser views in the app (§17 Phase 2) instead of the
-       * screencast. Applies to browsers opened from then on; off falls back to the screencast.
-       */
-      nativeBrowser: z.boolean().default(true),
-    })
-    .prefault({}),
   /** First-run setup (§14): set once the user finishes the detection checklist. */
   setup: z
     .object({
@@ -514,7 +480,6 @@ const SettingsObject = z.object({
   af: z
     .object({
       attach: AfAttachBackoffSettings.prefault({}),
-      progress: AfProgressSettings.prefault({}),
       workflowDefaults: z.record(z.string(), AfWorkflowModelDefault).default({}),
     })
     .prefault({}),

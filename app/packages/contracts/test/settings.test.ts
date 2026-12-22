@@ -216,68 +216,6 @@ describe("Settings.af.attach", () => {
   });
 });
 
-describe("Settings.af.progress", () => {
-  it("provides progress loop defaults so older settings files still parse", () => {
-    expect(defaultSettings().af.progress).toEqual({
-      providerBackoffDeadlineMs: 1_800_000,
-      ciDeadlineMs: 3_600_000,
-      workerTurnDeadlineMs: 1_800_000,
-      maxRetries: 3,
-    });
-    expect(Settings.parse({ worktrees: { cleanup: false } }).af.progress).toEqual({
-      providerBackoffDeadlineMs: 1_800_000,
-      ciDeadlineMs: 3_600_000,
-      workerTurnDeadlineMs: 1_800_000,
-      maxRetries: 3,
-    });
-    expect(Settings.parse({ af: { progress: { maxRetries: 5 } } }).af.progress).toEqual({
-      providerBackoffDeadlineMs: 1_800_000,
-      ciDeadlineMs: 3_600_000,
-      workerTurnDeadlineMs: 1_800_000,
-      maxRetries: 5,
-    });
-  });
-
-  it("round-trips custom and zero values and rejects negative or non-integer values", () => {
-    const custom = {
-      providerBackoffDeadlineMs: 600_000,
-      ciDeadlineMs: 1_200_000,
-      workerTurnDeadlineMs: 900_000,
-      maxRetries: 2,
-    };
-    const parsed = Settings.parse({ af: { progress: custom } });
-    expect(parsed.af.progress).toEqual(custom);
-    expect(Settings.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
-
-    const disabled = Settings.parse({
-      af: {
-        progress: {
-          providerBackoffDeadlineMs: 0,
-          ciDeadlineMs: 0,
-          workerTurnDeadlineMs: 0,
-          maxRetries: 0,
-        },
-      },
-    });
-    expect(disabled.af.progress).toEqual({
-      providerBackoffDeadlineMs: 0,
-      ciDeadlineMs: 0,
-      workerTurnDeadlineMs: 0,
-      maxRetries: 0,
-    });
-
-    expect(
-      Settings.safeParse({ af: { progress: { providerBackoffDeadlineMs: -1 } } }).success,
-    ).toBe(false);
-    expect(Settings.safeParse({ af: { progress: { ciDeadlineMs: -1 } } }).success).toBe(false);
-    expect(Settings.safeParse({ af: { progress: { workerTurnDeadlineMs: -1 } } }).success).toBe(
-      false,
-    );
-    expect(Settings.safeParse({ af: { progress: { maxRetries: -1 } } }).success).toBe(false);
-    expect(Settings.safeParse({ af: { progress: { maxRetries: 2.5 } } }).success).toBe(false);
-  });
-});
-
 describe("Settings.af.workflowDefaults", () => {
   it("defaults to an empty map and normalizes composition keys consistently", () => {
     expect(defaultSettings().af.workflowDefaults).toEqual({});

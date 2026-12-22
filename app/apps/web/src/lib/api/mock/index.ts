@@ -2,7 +2,6 @@ import {
   AF_INBOX_READ_ONLY_CODE,
   AfAttachRetryRequest,
   type AfAttachRetryResponse,
-  type AfState,
   DeviceDiscoveryRequestSchema,
   DeviceDiscoveryResponseSchema,
   FeatureStatusResponseSchema,
@@ -841,20 +840,6 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         mode: "normal" as const,
         restarting: true as const,
       };
-    },
-    async getAfState(): Promise<AfState> {
-      return (
-        world.snapshot.af ?? {
-          state_root: null,
-          host_state_root: null,
-          state_root_mismatch: false,
-          state_root_warning: null,
-          hold: null,
-          projects: [],
-          cards: [],
-          runs: [],
-        }
-      );
     },
     incidents: mockIncidentsApi(),
     qa: mockQaApi(),

@@ -83,7 +83,6 @@ export interface QaApi {
     readonly signal?: AbortSignal;
   }): Promise<QaLocalMobileDevicesResponse>;
   listRequests(query?: { projectId?: string; afRun?: string }): Promise<QaRequestListResponse>;
-  getRequest(requestId: string): Promise<QaRequest>;
   createRequest(body: CreateQaRequestBody): Promise<QaRequest>;
   approveRequest(requestId: string, body: ApproveQaRequestBody): Promise<QaRequest>;
   cancelAttempt(requestId: string, platform: QaPlatform, attempt: number): Promise<QaAttempt>;
@@ -152,7 +151,6 @@ export function httpQaApi(http: Fetcher, origin: string): QaApi {
       const qs = params.size ? `?${params.toString()}` : "";
       return http.get(`/qa/requests${qs}`, QaRequestListResponse.parse);
     },
-    getRequest: (requestId) => http.get(`/qa/requests/${enc(requestId)}`, QaRequest.parse),
     createRequest: (body) => http.post("/qa/requests", body, QaRequest.parse),
     approveRequest: (requestId, body) =>
       http.post(`/qa/requests/${enc(requestId)}/approve`, body, QaRequest.parse),
@@ -206,11 +204,6 @@ export function mockQaApi(): QaApi {
         return true;
       });
       return { requests: structuredClone(list) };
-    },
-    getRequest: async (requestId) => {
-      const found = requests.get(requestId);
-      if (!found) throw new Error(`QA request not found: ${requestId}`);
-      return structuredClone(found);
     },
     createRequest: async (body) => {
       const existing = requests.get(body.requestId);

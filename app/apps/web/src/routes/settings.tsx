@@ -1,7 +1,6 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import {
-  AppWindow,
   ArrowLeft,
   Bell,
   BookmarkCheck,
@@ -47,7 +46,6 @@ import {
   ProviderSettings,
   UtilitySettings,
 } from "@/components/settings/sections-core";
-import { DesktopSettings } from "@/components/settings/sections-desktop";
 import { GithubSettings } from "@/components/settings/sections-github";
 import { ImageSettings } from "@/components/settings/sections-images";
 import { NotificationSettings } from "@/components/settings/sections-media";
@@ -64,7 +62,6 @@ import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { platform } from "@/lib/platform";
 import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { useVisibleSelection } from "@/lib/use-visible-selection";
@@ -358,19 +355,6 @@ const SECTIONS: SettingsSectionDef[] = [
       </>
     ),
   },
-  ...(platform.capabilities.osIntegration
-    ? [
-        {
-          id: "desktop",
-          group: "system" as const,
-          labelKey: "settings.nav.desktop" as const,
-          descKey: "settings.desc.desktop" as const,
-          keywords: "앱 데스크톱 시스템 desktop app os",
-          icon: AppWindow,
-          render: () => <DesktopSettings />,
-        },
-      ]
-    : []),
   {
     id: "backup",
     group: "system",

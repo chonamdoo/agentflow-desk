@@ -9,10 +9,7 @@ import {
   GithubPrsResponse,
   GithubSyncStatus,
   MergePrResponse,
-  Notice,
-  Overview,
   ProjectStatus,
-  ProposedSwarmBatches,
   RemoveSessionWorktreeRequest,
   RemoveSessionWorktreeResponse,
   ResolveConflictResponse,
@@ -307,16 +304,10 @@ export function confirmHomeProjectRequest(
 export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
   const { get, post } = http;
   return {
-    proposedBatches: (projectId) =>
-      get(`/projects/${enc(projectId)}/swarm/batches`, (v) => ProposedSwarmBatches.parse(v)),
     listBatches: (projectId, opts = {}) =>
       get(
         `/projects/${enc(projectId)}/swarm/batches${qs({ state: opts.state ?? "all", limit: opts.limit })}`,
         (v) => SwarmBatchListResponseSchema.parse(v),
-      ),
-    inspectBatch: (projectId, batchId) =>
-      get(`/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}`, (v) =>
-        SwarmBatchDetailSchema.parse(v),
       ),
     decideBatch: (projectId, batchId, planSha, decision) =>
       post(
@@ -349,8 +340,6 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
       ),
     projectStatus: (id) =>
       get(`/orchestration/projects/${enc(id)}/status`, (v) => ProjectStatus.parse(v)),
-    overview: () => get("/orchestration/overview", (v) => Overview.parse(v)),
-    notices: (q = {}) => get(`/orchestration/notices${qs(q)}`, (v) => Notice.array().parse(v)),
   };
 }
 
