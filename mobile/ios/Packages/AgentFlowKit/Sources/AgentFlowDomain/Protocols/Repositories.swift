@@ -37,35 +37,7 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     case unauthorized
     case invalidInput(String)
 
-    public var errorDescription: String? {
-        switch self {
-        case .noActiveProfile:
-            return "연결된 Desk 호스트가 없습니다."
-        case .keychainLocked:
-            return "기기 잠금 해제가 필요합니다. 잠금을 해제한 뒤 다시 시도하세요."
-        case .biometricRequired:
-            return "이 작업은 생체 인증이 필요합니다."
-        case .biometricFailed(let reason):
-            return reason
-        case .actionForbiddenOnMobile(let action):
-            return "\(action.rawValue)은(는) 모바일에서 할 수 없습니다."
-        case .approvalExpired(let id):
-            return "승인 \(id)의 TTL이 지났습니다."
-        case .serverRefused(let code, let message):
-            if code == "invalid_datetime" {
-                return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
-            }
-            return "[\(code)] \(message)"
-        case .networkFailure(let message):
-            return message
-        case .transportFailure(_, let message):
-            return message
-        case .unauthorized:
-            return "인증이 필요합니다."
-        case .invalidInput(let message):
-            return message
-        }
-    }
+    public var errorDescription: String? { userFacingMessageKo }
 
     public var userFacingMessageKo: String {
         switch self {

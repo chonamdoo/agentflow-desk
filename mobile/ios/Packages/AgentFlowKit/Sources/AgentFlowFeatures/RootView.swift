@@ -391,6 +391,7 @@ public struct RootView: View {
             #endif
         }
         .onChange(of: stores.connection.state.hasCheckedDevices) { _, _ in openPendingAppLink() }
+        .onChange(of: stores.connection.state.hasLoadedProfiles) { _, _ in openPendingAppLink() }
         .alert(
             "링크를 열 수 없습니다",
             isPresented: Binding(get: { router.linkNotice != nil }, set: { if !$0 { router.linkNotice = nil } })
@@ -512,7 +513,7 @@ public struct RootView: View {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text("세션 인증이 만료되었습니다")
                                 .font(AgentFlowFont.xxs.weight(.semibold))
-                            Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
+                            Text("자동 새로고침을 멈췄습니다. 기기를 다시 연결해 주세요.")
                                 .font(AgentFlowFont.xxxs)
                                 .opacity(0.85)
                         }
@@ -654,7 +655,7 @@ public struct RootView: View {
             let canToggleMcp = sessionScope == .standard
             BotLiveRunView(
                 botId: botId,
-                botName: botName,
+                botName: bot?.displayName ?? botName,
                 runId: currentRunId,
                 modelRepository: stores.composerModelRepository,
                 currentModel: stores.bots.state.botModels[botId],

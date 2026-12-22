@@ -149,7 +149,7 @@ extension LiveAgentFlowRepository {
         do {
             list = try decoder.decode(PendingToolApprovals.self, from: data)
         } catch {
-            throw DomainError.networkFailure("응답을 읽지 못했습니다: \(error.localizedDescription)")
+            throw DomainError.networkFailure(UserFacingCopy.errorMessageKo(error))
         }
         guard Set(list.approvals.map(\.approvalId)).count == list.approvals.count else {
             throw DomainError.invalidInput("도구 요청이 중복되었습니다. 목록을 다시 확인하세요.")

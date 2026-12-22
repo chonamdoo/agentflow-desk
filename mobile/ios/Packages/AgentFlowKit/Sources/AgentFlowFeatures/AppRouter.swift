@@ -238,12 +238,19 @@ public final class AppRouter {
     }
 
     func openPendingAppLink(connection: ConnectionState, bots: [BotSummary], projects: [ProjectSummary]) {
-        guard let link = pendingAppLink, let profile = connection.activeProfile else { return }
+        guard let link = pendingAppLink else { return }
+        guard let profile = connection.activeProfile else {
+            if connection.hasLoadedProfiles {
+                linkNotice = "연결된 컴퓨터가 없습니다. 컴퓨터를 연결하면 이 링크를 엽니다."
+            }
+            return
+        }
         let currentDeviceId = connection.devices.first(where: \.isCurrent)?.id
         let needsDevice = link.deviceId != nil && currentDeviceId == nil
             && link.isAddressed(to: profile, deviceId: link.deviceId)
         if needsDevice, !connection.hasCheckedDevices { return }
         pendingAppLink = nil
+        linkNotice = nil
         if needsDevice {
             linkNotice = "이 휴대폰에서 열 링크인지 확인하지 못했습니다. 연결 상태를 확인한 뒤 다시 열어 주세요."
             return

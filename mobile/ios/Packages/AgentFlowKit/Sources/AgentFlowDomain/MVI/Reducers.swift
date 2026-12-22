@@ -3273,6 +3273,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.questionDrafts = [:]
                 next.questionPhases = [:]
                 next.isRealtimeConnected = true
+                next.isOffline = false
                 next.composerText = restored.text
                 next.attachments = restored.attachments
                 next.attachedMaterial = restored.attachedMaterial
@@ -3410,9 +3411,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isFetching = false
             next.isLoading = false
             next.errorMessage = message
-            if Self.looksOfflineError(message) {
-                next.isOffline = true
-            }
+            next.isOffline = UserFacingCopy.isConnectionErrorMessage(message)
             if next.hasPendingResync, !next.sessionId.isEmpty {
                 next.hasPendingResync = false
                 next.loadGeneration += 1
@@ -4116,16 +4115,6 @@ public struct ProjectSessionReducer: MviReducer {
         }
         let sanitized = SessionObservedSubagent.sanitizedControls(incoming, sessionId: sessionId)
         state.observedSubagents = sanitized.map { applyControlEligibility(to: $0, in: state) }
-    }
-
-    private static func looksOfflineError(_ message: String) -> Bool {
-        let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let markers = [
-            "timed out", "offline", "could not connect", "cannot connect",
-            "network connection was lost", "not connected to the internet",
-            "연결할 수 없", "연결이 끊어", "응답 시간이 초과", "네트워크 오류", "서버 주소를 찾을 수 없", "오프라인"
-        ]
-        return markers.contains { lower.contains($0) }
     }
 
     private static func scheduleSubagentResync(

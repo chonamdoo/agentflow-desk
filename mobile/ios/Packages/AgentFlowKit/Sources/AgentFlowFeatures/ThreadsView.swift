@@ -2835,7 +2835,7 @@ public struct BotThreadQaCardView: View {
                     Image(systemName: "checkmark")
                         .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .semibold))
                         .foregroundStyle(palette.fg3)
-                    Text("\(approvedBy) 승인함 · \(request.shortPayloadSha)")
+                    Text("\(UserFacingCopy.actorLabelKo(approvedBy)) 승인함 · \(request.shortPayloadSha)")
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg3)
                     Spacer(minLength: 0)

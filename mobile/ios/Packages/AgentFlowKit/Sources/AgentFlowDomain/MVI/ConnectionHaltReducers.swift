@@ -57,6 +57,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var pairingRetry: PairingRetry?
     public var pairingAttemptId: UInt64
     public private(set) var pairedGeneration: UInt64 = 0
+    public var hasLoadedProfiles = false
 
     mutating func didPair() {
         pairedGeneration &+= 1
@@ -246,6 +247,7 @@ public struct ConnectionReducer: MviReducer {
 
         case .loaded(let profiles, let activeId, let vpn):
             next.profiles = profiles
+            next.hasLoadedProfiles = true
             next.activeProfileId = activeId
             next.vpnStatus = vpn
             if let active = next.activeProfile {

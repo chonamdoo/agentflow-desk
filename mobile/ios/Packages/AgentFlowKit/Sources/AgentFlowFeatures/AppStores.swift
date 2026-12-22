@@ -423,7 +423,7 @@ public final class AppStores {
                         access.revoke(token, error)
                     } catch {
                         guard access.isCurrent(token) else { return }
-                        dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
+                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation, unauthorized: false))
                     }
                 case .observeApprovals(let approvals):
                     guard access.isCurrent(token) else { return }
@@ -450,7 +450,7 @@ public final class AppStores {
                         guard access.isCurrent(token) else { return }
                         let interrupted = error is CancellationError || Task.isCancelled
                         if approval.source == .sessionTool || interrupted { dispatch(.load) }
-                        let message = interrupted ? Self.approvalUnconfirmedMessage : error.localizedDescription
+                        let message = interrupted ? Self.approvalUnconfirmedMessage : Self.errorMessage(error)
                         dispatch(.decisionFailed(key: key, message: message, connection: connection, attempt: attempt))
                     }
                 }
@@ -476,7 +476,7 @@ public final class AppStores {
                         dispatch(.loadDiscarded(generation: generation))
                     } catch {
                         guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
-                        dispatch(.loadFailed(error.localizedDescription, generation: generation))
+                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
                 }
             }
@@ -592,7 +592,7 @@ public final class AppStores {
                         dispatch(.genUiSubmitted(try await botRepo.submitGenUi(botId: botId, blockId: blockId, values: values)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
+                        dispatch(.genUiFailed(blockId: blockId, message: Self.errorMessage(error)))
                     }
                 case .submitGenUiOnHost(let host, let botId, let blockId, let values):
                     let key = GenUiSubmission.storageKey(hostId: host.id, botId: botId, blockId: blockId)
@@ -605,7 +605,7 @@ public final class AppStores {
                     } catch {
                         guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription, key: key))
+                        dispatch(.genUiFailed(blockId: blockId, message: Self.errorMessage(error), key: key))
                     }
                 case .fetchResultChecklist(let botId, let blockId):
                     guard botConnectionIsCurrent() else { return }
@@ -640,7 +640,7 @@ public final class AppStores {
                         dispatch(.mcpInstallsLoaded(try await botRepo.fetchMcpInstalls()))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.mcpLoadFailed("MCP 연결 목록을 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.mcpLoadFailed("MCP 연결 목록을 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .patchMcpInstall(let installId, let botId, let enabled):
                     do {
@@ -648,7 +648,7 @@ public final class AppStores {
                         dispatch(.mcpToggled(updated))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.mcpToggleFailed(error.localizedDescription))
+                        dispatch(.mcpToggleFailed(Self.errorMessage(error)))
                     }
                 case .patchBotState(let botId, let active):
                     guard botConnectionIsCurrent() else { return }
@@ -659,28 +659,28 @@ public final class AppStores {
                     } catch {
                         guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.botToggleFailed(error.localizedDescription))
+                        dispatch(.botToggleFailed(Self.errorMessage(error)))
                     }
                 case .patchBotRoutine(let botId, let routineId, let paused):
                     do {
                         dispatch(.routineToggled(botId: botId, routine: try await botRepo.toggleBotRoutine(botId: botId, routineId: routineId, paused: paused)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.routineFailed(error.localizedDescription))
+                        dispatch(.routineFailed(Self.errorMessage(error)))
                     }
                 case .fetchWorkflowRuns(let botId):
                     do {
                         dispatch(.workflowsLoaded(try await botRepo.fetchWorkflowRuns(botId: botId)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.workflowFailed("워크플로우 목록을 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.workflowFailed("워크플로우 목록을 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .fetchWorkflowHandoffs(let runId):
                     do {
                         dispatch(.handoffsLoaded(runId: runId, handoffs: try await botRepo.fetchWorkflowHandoffs(runId: runId)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.workflowFailed("확인 단계 정보를 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.workflowFailed("확인 단계 정보를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .submitWorkflowHandoff(let runId, let handoffId, let decision, let reason):
                     do {
@@ -693,14 +693,14 @@ public final class AppStores {
                         dispatch(.workflowHandoffCompleted(updated))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.workflowFailed(error.localizedDescription))
+                        dispatch(.workflowFailed(Self.errorMessage(error)))
                     }
                 case .fetchTemplates(let botId):
                     do {
                         dispatch(.templatesLoaded(try await botRepo.fetchBotTemplates(botId: botId)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.templatesFailed(error.localizedDescription))
+                        dispatch(.templatesFailed(Self.errorMessage(error)))
                     }
                 case .fetchConnectors:
                     do {
@@ -709,7 +709,7 @@ public final class AppStores {
                         dispatch(.connectorsFailed(UserFacingCopy.refusalMessageKo(code: code, fallback: message)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.connectorsFailed("연결 상태를 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.connectorsFailed("연결 상태를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .postBrowserWallResolve(let botId, let action, let runId):
                     do {
@@ -717,7 +717,7 @@ public final class AppStores {
                         dispatch(.browserWallResolved(botId: botId))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("브라우저 확인 종료를 처리하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.detailFailed("브라우저 확인 종료를 처리하지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .fetchResumableSessions:
                     do {
@@ -858,7 +858,10 @@ public final class AppStores {
                             dispatch(.deliveryConfirmed(context, confirmed.room, confirmed.record))
                             updateRoomList(confirmed.room)
                         } else if let rejected = error as? RoomRetryRejected, let retry {
-                            dispatch(.retryRejected(context, retry, rejected.draft, message: Self.roomErrorMessage(rejected.cause)))
+                            dispatch(.retryRejected(
+                                context, retry, rejected.draft,
+                                message: Self.roomErrorMessage(rejected.cause), hadMaterial: rejected.hadMaterial
+                            ))
                         } else if let deferred = error as? RoomDeliveryDeferred {
                             notifyIfUnauthorized(deferred.cause)
                             dispatch(.deliveryDeferred(context, deferred.record, message: Self.roomErrorMessage(deferred.cause)))
@@ -1303,11 +1306,11 @@ public final class AppStores {
                     } catch let error as DomainError where error.revokesApprovalAccess {
                         guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                         access.revoke(token, error)
-                        dispatch(.loadFailed(error.localizedDescription))
+                        dispatch(.loadFailed(Self.errorMessage(error)))
                     } catch {
                         guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                         notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(error.localizedDescription))
+                        dispatch(.loadFailed(Self.errorMessage(error)))
                     }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
@@ -1320,7 +1323,7 @@ public final class AppStores {
             Task {
                 switch effect {
                 case .fetchUsage:
-                    do { dispatch(.loaded(try await usageRepo.fetchUsage(now: Date()))) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                    do { dispatch(.loaded(try await usageRepo.fetchUsage(now: Date()))) } catch { dispatch(.loadFailed(Self.errorMessage(error))) }
                 }
             }
         }
@@ -1330,7 +1333,7 @@ public final class AppStores {
             Task {
                 switch effect {
                 case .fetchIncidents:
-                    do { dispatch(.loaded(try await incidentRepo.fetchIncidents())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                    do { dispatch(.loaded(try await incidentRepo.fetchIncidents())) } catch { dispatch(.loadFailed(Self.errorMessage(error))) }
                 }
             }
         }
@@ -1344,10 +1347,10 @@ public final class AppStores {
                     do {
                         dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
                     } catch {
-                        dispatch(.loadFailed(error.localizedDescription))
+                        dispatch(.loadFailed(Self.errorMessage(error)))
                     }
                 case .runAction(let project, let run, let action):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(error.localizedDescription)) }
+                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(Self.errorMessage(error))) }
                 }
             }
         }
@@ -1453,7 +1456,7 @@ public final class AppStores {
                 }
                 return (nil, message)
             }
-            return (nil, error.localizedDescription)
+            return (nil, UserFacingCopy.errorMessageKo(error))
         }
 
         self.healthStudio = HealthStudioStore(
@@ -1615,7 +1618,7 @@ public final class AppStores {
         guard inboxBoundary.observe(state) else { return }
         approvalAccess.invalidate()
         if state.requiresRepair {
-            let message = DomainError.unauthorized.localizedDescription
+            let message = DomainError.unauthorized.userFacingMessageKo
             inbox.send(.accessLost(message))
             board.send(.approvalAccessLost(message))
             return
@@ -1715,7 +1718,7 @@ public final class AppStores {
                 return "해당 카드를 찾을 수 없습니다."
             case "bot_not_turn_owner":
                 return "현재 응답 중인 봇이 아니어서 멈출 수 없습니다."
-            case "mobile_readonly", "mobile_forbidden", "mobile_scope_denied":
+            case "mobile_forbidden":
                 return "보기 전용 기기에서는 실행할 수 없습니다."
             default:
                 break

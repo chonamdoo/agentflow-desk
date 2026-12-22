@@ -404,7 +404,7 @@ public final class AgentFlowAPIClient: Sendable {
         do {
             return try decoder.decode(Response.self, from: data)
         } catch {
-            throw DomainError.networkFailure("응답을 읽지 못했습니다: \(error.localizedDescription)")
+            throw DomainError.networkFailure(UserFacingCopy.errorMessageKo(error))
         }
     }
 

@@ -439,7 +439,7 @@ public final class NewProjectSessionViewModel {
                     generation: generation,
                     hostId: hostId,
                     projectId: projectId,
-                    reason: .transportOrDecodeFailure(error.localizedDescription)
+                    reason: .transportOrDecodeFailure(UserFacingCopy.errorMessageKo(error))
                 )
             }
         }
@@ -615,7 +615,7 @@ public final class NewProjectSessionViewModel {
             return nil
         } catch {
             guard contextGeneration == startContextGeneration else { return nil }
-            sendError = error.localizedDescription
+            sendError = UserFacingCopy.errorMessageKo(error)
             return nil
         }
     }

@@ -19,7 +19,7 @@ private final class LockedBox<Value>: @unchecked Sendable {
     }
 }
 
-private final class InMemoryRoomConfirmationStore: RoomConfirmationStore, @unchecked Sendable {
+final class InMemoryRoomConfirmationStore: RoomConfirmationStore, @unchecked Sendable {
     private let keys = LockedBox<Set<String>>([])
 
     func isConfirmed(_ key: RoomConfirmationKey) -> Bool {

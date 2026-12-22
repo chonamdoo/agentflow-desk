@@ -764,7 +764,7 @@ public struct RoutineEditorSheetView: View {
                             do {
                                 try await onSave(selectedBotId, spec)
                             } catch {
-                                saveError = error.localizedDescription
+                                saveError = UserFacingCopy.errorMessageKo(error)
                             }
                         }
                     }

@@ -387,8 +387,7 @@ public struct ApprovalDetailView: View {
         if let tool = approval.sessionTool {
             return [
                 AuthorityFact(label: "도구", value: approval.authorityTool),
-                AuthorityFact(label: "위험도", value: tool.risk),
-                AuthorityFact(label: "세션", value: approval.runId)
+                AuthorityFact(label: "위험도", value: UserFacingCopy.toolRiskLevelLabelKo(tool.risk))
             ]
         }
         var facts: [AuthorityFact] = []

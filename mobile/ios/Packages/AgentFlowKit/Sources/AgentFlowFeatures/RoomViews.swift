@@ -1616,25 +1616,7 @@ public struct RoomDetailView: View {
     }
 
     public nonisolated static func isOfflineConnectionError(_ errorMessage: String?) -> Bool {
-        guard let raw = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return false
-        }
-        let lower = raw.lowercased()
-        let markers = [
-            "could not connect",
-            "cannot connect",
-            "network connection was lost",
-            "not connected to the internet",
-            "timed out",
-            "offline",
-            "connection refused",
-            "오프라인",
-            "연결할 수 없",
-            "서버에 연결",
-            "네트워크 연결"
-        ]
-        return markers.contains { lower.contains($0) }
+        UserFacingCopy.isConnectionErrorMessage(errorMessage)
     }
 
     public nonisolated static func resolvedFooterLabel(for room: RoomSummary?) -> String? {

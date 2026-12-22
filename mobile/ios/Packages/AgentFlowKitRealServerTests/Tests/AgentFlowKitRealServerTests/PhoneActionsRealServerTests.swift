@@ -582,7 +582,33 @@ final class PhoneActionsRealServerTests: XCTestCase {
                 return true
             }
             XCTAssertNil(router.linkNotice)
+
+            let botName = try XCTUnwrap(stores.bots.state.bots.first { $0.id == "linked" }?.displayName)
+            let (coldStores, coldRouter, coldWindow) = openApp(phone)
+            defer { closeApp(coldWindow) }
+            coldRouter.homePath = [.botThread(botId: "linked", botName: "봇 대화", runId: nil)]
+            try await wait("봇 목록보다 먼저 연 봇 화면의 이름") {
+                coldStores.bots.state.bots.contains { $0.id == "linked" }
+                    && self.labels(in: coldWindow).contains("\(botName)에게 말하기")
+            }
+            XCTAssertFalse(labels(in: coldWindow).contains("봇 대화에게 말하기"))
         }
+    }
+
+    private func labels(in window: NSWindow) -> [String] {
+        NSApplication.shared.perform(
+            NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+            with: NSNumber(value: true), with: "AXEnhancedUserInterface" as NSString
+        )
+        window.contentView?.layoutSubtreeIfNeeded()
+        var found: [String] = []
+        var queue: [Any] = [window]
+        while !queue.isEmpty {
+            let next = queue.removeFirst() as AnyObject
+            if let label = next.accessibilityLabel?() { found.append(label) }
+            queue += next.accessibilityChildren?() ?? []
+        }
+        return found
     }
 
     private static func editingCLI(replyLog: String) -> String {

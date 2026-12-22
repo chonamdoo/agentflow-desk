@@ -53,6 +53,11 @@ struct RegisteredHostsSection: View {
         return state.canChangeProfiles && state.profiles.contains { $0.id == profile.id }
     }
 
+    static func address(_ url: URL) -> String {
+        guard let host = url.host else { return url.absoluteString }
+        return url.port.map { "\(host):\($0)" } ?? host
+    }
+
     private func row(_ profile: RemoteHostProfile, state: ConnectionState, palette: AgentFlowPalette) -> some View {
         let isActive = state.activeProfile?.id == profile.id
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -60,7 +65,7 @@ struct RegisteredHostsSection: View {
                 .font(AgentFlowFont.ui.weight(.semibold))
                 .foregroundStyle(palette.fg)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(profile.baseURL.host ?? profile.baseURL.absoluteString)
+            Text(Self.address(profile.baseURL))
                 .font(AgentFlowFont.monoXxs)
                 .foregroundStyle(palette.fg3)
                 .fixedSize(horizontal: false, vertical: true)

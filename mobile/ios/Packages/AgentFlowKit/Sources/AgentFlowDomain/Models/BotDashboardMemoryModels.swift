@@ -1867,10 +1867,10 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
 }
 
 public enum BotDashboardMemoryPolicy {
-    public static let codingCompletionBoundaryNoticeKo = "봇 대시보드 단계 완료는 코딩 완료(run.done) 판정이 아니며 별도로 추적됩니다."
+    public static let codingCompletionBoundaryNoticeKo = "봇 대시보드 단계 완료는 코딩 작업의 완료 판정이 아니며 별도로 추적됩니다."
     public static let previewNotApprovalNoticeKo = "미리보기 표시 상태는 실행 승인이 아닙니다. 소유자가 확정해야 저장됩니다."
     public static let toneNextTurnNoticeKo = "저장한 말투는 다음 새 턴의 실제 입력부터 적용됩니다."
-    public static let toneMobileRestrictionKo = "말투 파일은 데스크톱 소유자 또는 SSH 연결에서만 바꿀 수 있습니다 (owner_approval_required)."
+    public static let toneMobileRestrictionKo = "말투 파일은 데스크톱 소유자 또는 SSH 연결에서만 바꿀 수 있습니다."
     public static let backupRestoreBoundaryNoticeKo = "전체 백업 복원은 보안상 데스크톱 로컬 소유자 세션에서만 실행할 수 있습니다. 철회된 기억은 복원이나 캐시 재구성 뒤에도 소유자 승인 없이 다시 주입되지 않습니다."
 
     public static func canMutate(

@@ -1803,7 +1803,7 @@ public struct BotDashboardSectionView: View {
     private func confirmationMessage(for action: BotDashboardLifecycleConfirmation) -> String {
         switch action {
         case .confirmPreview(let preview):
-            return "목표 '\(preview.goal)'과 마일스톤을 소유자 권한으로 확정 저장합니다. 코딩 완료(run.done)로 승격되지 않습니다."
+            return "목표 '\(preview.goal)'과 마일스톤을 소유자 권한으로 확정 저장합니다. 코딩 작업이 완료로 바뀌지는 않습니다."
         case .deleteDashboard:
             return "삭제한 대시보드는 나중에 복원할 수 있습니다."
         case .revokeDashboard:
@@ -2031,7 +2031,7 @@ public struct BotDetailWorkspaceSheet: View {
                 .accessibilityIdentifier("bot-memory-search-field")
 
             HStack(spacing: AgentFlowSpace.u2) {
-                TextField("범위 필터 (scopeRef)", text: $viewModel.memoryScopeFilter)
+                TextField("범위 필터", text: $viewModel.memoryScopeFilter)
                     .font(AgentFlowFont.xxs)
                     .padding(.horizontal, AgentFlowSpace.u2_5)
                     .frame(minHeight: 44)
@@ -2071,6 +2071,7 @@ public struct BotDetailWorkspaceSheet: View {
                     showingAddMemorySheet = true
                 }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(!canMutate || viewModel.isMutating)
                 .accessibilityIdentifier("bot-memory-add-button")
             }
@@ -2116,6 +2117,7 @@ public struct BotDetailWorkspaceSheet: View {
                         onOpenSettings()
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
             if let notice = viewModel.globalRecallNotice {
@@ -2439,8 +2441,8 @@ public struct BotDetailWorkspaceSheet: View {
                         .lineLimit(3...8)
                         .accessibilityIdentifier("bot-memory-create-body")
                     TextField("출처 참조 (선택, 예: session:s-1)", text: $newMemorySourceRef)
-                    TextField("범위 제한 (선택, scopeRef)", text: $newMemoryScopeRef)
-                    Toggle("상단 고정 (pinned)", isOn: $newMemoryPinned)
+                    TextField("범위 제한 (선택)", text: $newMemoryScopeRef)
+                    Toggle("상단 고정", isOn: $newMemoryPinned)
                 }
             }
             .navigationTitle("봇 기억 추가")

@@ -123,7 +123,7 @@ public struct GenUiFrameView: View {
                     Image(systemName: "square.3.layers.3d")
                         .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .medium))
                         .foregroundStyle(palette.fg4)
-                    Text("\(block.agentName) 봇이 그린 화면")
+                    Text("\(UserFacingCopy.botSubjectKo(block.agentName))이 그린 화면")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg4)
                 }
@@ -206,7 +206,7 @@ public struct GenUiFrameView: View {
                         Image(systemName: "square.3.layers.3d")
                             .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .medium))
                             .foregroundStyle(palette.fg3)
-                        Text("\(block.agentName) 봇이 그린 화면")
+                        Text("\(UserFacingCopy.botSubjectKo(block.agentName))이 그린 화면")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
@@ -516,7 +516,7 @@ public struct GenUiFrameView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("bot-checklist-error-\(block.id)")
                     }
-                    Text("실행 완료(run.done)나 승인 요청이 아닌 대화 체크리스트예요.")
+                    Text("실행 완료나 승인 요청이 아닌 대화 체크리스트예요.")
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg4)
                         .fixedSize(horizontal: false, vertical: true)

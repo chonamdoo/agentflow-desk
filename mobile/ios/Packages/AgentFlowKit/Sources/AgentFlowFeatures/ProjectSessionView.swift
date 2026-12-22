@@ -695,7 +695,7 @@ public struct SessionProgressObservationCard: View {
                             .accessibilityIdentifier("session-reported-todo-progress")
                         }
                     }
-                    Text("에이전트가 보고한 계획 목록이며 실제 하위 작업 수명·run.done 판정과 별개입니다.")
+                    Text("에이전트가 보고한 계획 목록이며 실제 하위 작업 진행이나 서버의 완료 판정과는 별개입니다.")
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg3)
                         .fixedSize(horizontal: false, vertical: true)

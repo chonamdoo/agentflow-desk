@@ -255,7 +255,7 @@ private struct PersonalDeviceHeaderSectionView: View, Equatable {
                     tone: .needs,
                     icon: "lock.shield",
                     title: "보기 전용 기기 (조작 차단)",
-                    detail: "이 기기는 mobile:readonly 범위로 연결되어 있어 자료 공유와 외부 작업 승인이 모두 차단됩니다."
+                    detail: "이 기기는 보기 전용으로 연결되어 있어 자료 공유와 외부 작업 승인이 모두 차단됩니다."
                 )
             } else if !slice.isStandardVerified {
                 InlineNotice(
@@ -852,7 +852,7 @@ private struct PersonalActionReviewSheet: View {
                                         Text("\(entry.eventKind) · \(entry.outcome)")
                                             .font(AgentFlowFont.xxs.weight(.semibold))
                                             .foregroundStyle(palette.fg)
-                                        Text("\(entry.actor) · \(entry.outcomeCode)")
+                                        Text("\(UserFacingCopy.actorLabelKo(entry.actor)) · \(entry.outcomeCode)")
                                             .font(AgentFlowFont.monoSmall)
                                             .foregroundStyle(palette.fg3)
                                     }

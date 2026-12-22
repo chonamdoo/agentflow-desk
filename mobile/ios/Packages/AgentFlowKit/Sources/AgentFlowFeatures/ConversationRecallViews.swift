@@ -1893,7 +1893,7 @@ public struct ApprovedMemoriesSettingsView: View {
                                 )
                                 Spacer(minLength: 0)
                             }
-                            Text("\(entry.at) · \(entry.actor)")
+                            Text("\(UserFacingCopy.formatIsoDateTimeKo(entry.at)) · \(UserFacingCopy.actorLabelKo(entry.actor))")
                                 .font(AgentFlowFont.xxxs)
                                 .foregroundStyle(palette.fg3)
                                 .fixedSize(horizontal: false, vertical: true)

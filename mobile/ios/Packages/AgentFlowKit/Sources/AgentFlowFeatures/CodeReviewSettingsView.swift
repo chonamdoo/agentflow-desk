@@ -169,7 +169,7 @@ public final class CodeReviewSettingsViewModel {
         } catch {
             guard seq == contextSeq else { return }
             isLoadingContext = false
-            loadError = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
+            loadError = UserFacingCopy.errorMessageKo(error)
             if status != nil {
                 policyError = ReviewPolicyLogic.formatError(error)
             }
@@ -224,7 +224,7 @@ public final class CodeReviewSettingsViewModel {
             guard selectedProjectId == projectId, seq == statusSeq else { return }
             isLoadingStatus = false
             if status == nil {
-                loadError = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
+                loadError = UserFacingCopy.errorMessageKo(error)
             } else {
                 policyError = ReviewPolicyLogic.formatError(error)
             }

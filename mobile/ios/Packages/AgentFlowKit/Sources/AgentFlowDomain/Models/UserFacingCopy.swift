@@ -152,7 +152,7 @@ public enum UserFacingCopy {
         case "biometric_verification_required":
             return "모바일에서 승인하려면 Face ID 확인이 필요합니다."
         case "mobile_readonly", "mobile_scope_denied":
-            return "보기 전용으로 연결된 기기에서는 승인하거나 거절할 수 없습니다."
+            return koreanFallback(fallback) ?? "보기 전용으로 연결된 기기에서는 실행할 수 없습니다."
         case "policy_epoch_stale":
             return "안전 정책이 바뀌어 이전 요청은 처리할 수 없습니다. 최신 목록을 확인해 주세요."
         case "approval_expired":
@@ -220,14 +220,17 @@ public enum UserFacingCopy {
              "recall_budget_exceeded", "recall_permission_denied", "recall_memory_not_found":
             return ConversationRecallPolicy.classifyCode(code, fallbackMessage: fallback).userFacingMessageKo
         case "capability_unavailable":
-            let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (!trimmed.isEmpty && containsHangul(trimmed)) ? trimmed : "현재 서버에서 이 기능을 지원하지 않습니다."
+            return koreanFallback(fallback) ?? "현재 서버에서 이 기능을 지원하지 않습니다."
         default:
-            let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && containsHangul(trimmed) { return trimmed }
+            if let message = koreanFallback(fallback) { return message }
             let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
             return cleanCode.isEmpty ? "처리하지 못했습니다." : "처리하지 못했습니다 (\(cleanCode))."
         }
+    }
+
+    private static func koreanFallback(_ fallback: String) -> String? {
+        let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return containsHangul(trimmed) ? trimmed : nil
     }
 
     public static func containsHangul(_ text: String) -> Bool {
@@ -252,6 +255,30 @@ public enum UserFacingCopy {
             return "서버와의 연결이 끊어졌습니다. 잠시 후 다시 시도해 주세요."
         case .other:
             return "네트워크 오류로 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
+        }
+    }
+
+    private static let connectionErrorMarkers = [
+        TransportFailureKind.hostNotFound, .hostUnreachable, .timedOut, .connectionLost, .other
+    ].map(transportErrorMessageKo) + [
+        "timed out", "offline", "could not connect", "cannot connect", "connection refused",
+        "network connection was lost", "not connected to the internet",
+        "오프라인", "연결할 수 없", "연결이 끊어", "서버에 연결", "네트워크 연결", "응답 시간이 초과"
+    ]
+
+    public static func isConnectionErrorMessage(_ message: String?) -> Bool {
+        guard let lower = message?.lowercased() else { return false }
+        return connectionErrorMarkers.contains { lower.contains($0) }
+    }
+
+    public static func actorLabelKo(_ rawActor: String) -> String {
+        let actor = rawActor.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch actor.prefix(while: { $0 != ":" }).lowercased() {
+        case "mobile": return "휴대폰"
+        case "owner": return "데스크톱"
+        case "ssh_attach": return "SSH 연결"
+        case "bot": return "봇"
+        default: return actor
         }
     }
 
@@ -427,8 +454,13 @@ public enum UserFacingCopy {
         if name.isEmpty {
             return "이 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다."
         }
-        let subject = name.hasSuffix("봇") ? name : "\(name) 봇"
-        return "\(subject)을 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+        return "\(botSubjectKo(name))을 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+    }
+
+    public static func botSubjectKo(_ botName: String) -> String {
+        let name = botName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return "봇" }
+        return name.hasSuffix("봇") ? name : "\(name) 봇"
     }
     public static let conversationsTitle = "대화"
     public static let createRoomTitle = "새 그룹 대화"
