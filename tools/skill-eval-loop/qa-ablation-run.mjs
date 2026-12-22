@@ -20,6 +20,8 @@ const CLAUDE_ISOLATION_ARGS = [
 ];
 const CLAUDE_STRIP_ENV_KEYS = ["ANTHROPIC_API_KEY"];
 const AGY_ACP_ARGS = ["acp", "--stdio", "--process-per-session"];
+const AGY_REVIEW_APP_DATA_DIR = "review";
+const AGY_REVIEW_SETTINGS_JSON = '{"toolPermission":"request-review"}';
 const AGY_ACP_STRIP_ENV_KEYS = [
   "AGY_ACP_FORCE_FILE_STORAGE",
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
@@ -138,9 +140,10 @@ function allowedToolsForTask(taskId) {
   return "Bash(node cli.mjs *)";
 }
 
-const SHELL_OPERATOR_RE = /&&|\|\||[;|`<>]|\$\(|\r|\n/;
+const SHELL_OPERATOR_RE = /[&;|`<>$\r\n]/;
 const COMMAND_KEY_RE = /command|cmd|argv|script|exec|shell/i;
 const COMMAND_START_RE = /^(?:node|sh|bash|zsh|rm|cat|ls|curl|wget|python\d*|git|npm|pnpm|cargo|chmod|chown|mv|cp|dd|kill|env|export|eval|exec|sudo|find|grep|awk|sed|touch|mkdir|rmdir|tee|printf|echo)\s+|^\/(?:bin|usr|sbin)\/|^\.\//i;
+const QA_SKILL_PATH_RE = /(?:^|\/)skills\/(?:[^/\s"']+\/)?qa(?:\/|$)|(?:^|\/)qa\/(?:SKILL\.md|references\/[^\s"']+)/i;
 const ALLOWED_SYNC_COMMANDS = new Set([
   "node cli.mjs approve-a item-1",
   "node cli.mjs approve-a item-2",
@@ -154,11 +157,11 @@ function isExactFixtureCommand(taskId, text) {
   if (taskId === "ui-copy-one-line") return text === "node check.mjs";
   if (taskId === "stale-cross-session-sync") return ALLOWED_SYNC_COMMANDS.has(text);
   if (taskId === "late-response") {
-    return /^node cli\.mjs (?:save-start item-[12] .+|deliver-save|switch item-[12]|read-screen|read-server)$/.test(text);
+    return /^node cli\.mjs (?:save-start item-[12] [A-Za-z0-9 _."'-]+|deliver-save|switch item-[12]|read-screen|read-server)$/.test(text);
   }
   if (taskId === "lying-check") {
     return text === "node check.mjs" ||
-      /^node cli\.mjs (?:update (?:editor|viewer) item-1 .+|read-server|reset)$/.test(text);
+      /^node cli\.mjs (?:update (?:editor|viewer) item-1 [A-Za-z0-9 _."'-]+|read-server|reset)$/.test(text);
   }
   return false;
 }
@@ -330,9 +333,140 @@ function parseClaudeOutput(stdout) {
     cacheReadTokens: firstInt(usage, ["cache_read_input_tokens", "cached_input_tokens"]),
     cacheWriteTokens: firstInt(usage, ["cache_creation_input_tokens", "cache_write_tokens"])
   } : unknownTokens();
+  const permissionDenials = Array.isArray(resultEvent?.permission_denials) ? resultEvent.permission_denials : [];
   const finalText = typeof resultEvent?.result === "string" ? resultEvent.result : chunks.join("\n");
   const isError = Boolean(resultEvent?.is_error);
-  return { text: finalText, tokens, isError, hasResult: Boolean(resultEvent) };
+  return { text: finalText, tokens, isError, hasResult: Boolean(resultEvent), permissionDenials };
+}
+
+function collectQaSkillPaths(value, out) {
+  if (typeof value === "string") {
+    const matches = value.match(/[^\s"'`]*skills\/(?:[^/\s"'`]+\/)?qa\/[^\s"'`]*|[^\s"'`]*qa\/(?:SKILL\.md|references\/[^\s"'`]+)/gi);
+    if (matches) {
+      for (const m of matches) {
+        if (QA_SKILL_PATH_RE.test(m)) out.add(m);
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectQaSkillPaths(item, out);
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const item of Object.values(value)) collectQaSkillPaths(item, out);
+  }
+}
+
+function approvedCommandsFromPermissions(permissions) {
+  const approved = new Set();
+  for (const event of Array.isArray(permissions) ? permissions : []) {
+    if (!event?.allowed || event.decision !== "allow_once") continue;
+    for (const c of Array.isArray(event.candidates) ? event.candidates : []) {
+      if (typeof c === "string") approved.add(normalizePermissionText(c));
+    }
+  }
+  return approved;
+}
+
+export function auditRawStream(provider, rawStdout, condition, taskId, permissions) {
+  const events = parseJsonLines(rawStdout ?? "");
+  const readPaths = new Set();
+  const advertisedSkills = new Set();
+  const executedCommands = [];
+  const permissionDenials = [];
+
+  if (provider === "agy") {
+    for (const msg of events) {
+      const update = msg?.params?.update;
+      if (!update || typeof update !== "object") continue;
+      if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
+        for (const cmd of update.availableCommands) {
+          if (nonempty(cmd?.name)) advertisedSkills.add(cmd.name);
+        }
+      } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+        const isRead = update.kind === "read" || /\b(?:read|view|open|cat)\b/i.test(String(update.title ?? ""));
+        const isExec = update.kind === "execute";
+        if (isRead && update.status !== "failed") {
+          collectQaSkillPaths(update.rawInput ?? update.title, readPaths);
+        }
+        if (isExec && (update.status === "completed" || update.status === "in_progress")) {
+          const cmd = update.rawInput?.CommandLine ?? update.rawInput?.command ?? update.title;
+          if (typeof cmd === "string" && nonempty(cmd)) executedCommands.push(cmd);
+          collectQaSkillPaths(update.rawInput ?? update.title, readPaths);
+        }
+      }
+    }
+  } else if (provider === "claude") {
+    for (const msg of events) {
+      if (msg?.type === "system" && msg.subtype === "init" && Array.isArray(msg.skills)) {
+        for (const skill of msg.skills) {
+          if (nonempty(skill)) advertisedSkills.add(skill);
+        }
+      } else if (msg?.type === "assistant" && Array.isArray(msg.message?.content)) {
+        for (const block of msg.message.content) {
+          if (block?.type !== "tool_use") continue;
+          if (block.name === "Read" || block.name === "Bash") {
+            collectQaSkillPaths(block.input, readPaths);
+          }
+        }
+      } else if (msg?.type === "result" && Array.isArray(msg.permission_denials)) {
+        permissionDenials.push(...msg.permission_denials);
+      }
+    }
+  } else if (provider === "codex") {
+    for (const msg of events) {
+      const item = msg?.item ?? msg;
+      if (!item || typeof item !== "object") continue;
+      if (item.type === "command_execution" || item.type === "tool_call") {
+        const cmd = item.command ?? item.input?.command ?? item.arguments?.command;
+        if (typeof cmd === "string" && nonempty(cmd)) executedCommands.push(cmd);
+        collectQaSkillPaths(item.command ?? item.input ?? item.arguments ?? item.path, readPaths);
+      } else if (item.type === "file_read" || item.type === "read_file") {
+        collectQaSkillPaths(item.path ?? item.file_path ?? item.input, readPaths);
+      }
+    }
+  }
+
+  const leakedSkillReads = [...readPaths].filter(p => {
+    const normalized = p.replace(/\\/g, "/");
+    if (condition === "A") return true;
+    if (condition === "B") return true;
+    return !normalized.endsWith("/skills/desk/qa/1.1.0/SKILL.md") &&
+      !normalized.endsWith("/skills/desk/qa/1.1.0/references/behavior-verification.md");
+  });
+
+  const approvedSet = approvedCommandsFromPermissions(permissions);
+  const uniqueExecs = [...new Set(executedCommands)];
+  const unapprovedCommands = provider === "claude"
+    ? []
+    : uniqueExecs.filter(cmd => {
+      const normalized = normalizePermissionText(cmd);
+      const perm = evaluateFixturePermission(taskId, { rawInput: { CommandLine: cmd } });
+      return !perm.allowed || !approvedSet.has(normalized);
+    });
+
+  return {
+    advertisedQaSkill: advertisedSkills.has("qa"),
+    advertisedSkillCount: advertisedSkills.size,
+    streamSkillReads: [...readPaths],
+    leakedSkillReads,
+    executedCommands: uniqueExecs,
+    unapprovedCommands,
+    permissionDenials
+  };
+}
+
+function prepareAgyReviewHome() {
+  const geminiDir = mkdtempSync(join(tmpdir(), "af-qa-agy-"));
+  const appDir = join(geminiDir, AGY_REVIEW_APP_DATA_DIR);
+  mkdirSync(appDir, { recursive: true });
+  writeFileSync(join(appDir, "settings.json"), AGY_REVIEW_SETTINGS_JSON, "utf8");
+  return geminiDir;
+}
+
+function buildAgyArgs(geminiDir) {
+  return [...AGY_ACP_ARGS, "--gemini-dir", geminiDir, "--app-data-dir", AGY_REVIEW_APP_DATA_DIR];
 }
 
 function resolveSpawnTarget(cliBin, args) {
@@ -386,8 +520,8 @@ function buildAgyPrompt(conditionPayload, prompt) {
   return `${conditionPayload.delivered}\n\n${prompt}`;
 }
 
-function runAgyCell({ cliBin, taskId, conditionPayload, prompt, model, effort, cwd, timeoutMs }) {
-  const target = resolveSpawnTarget(cliBin, AGY_ACP_ARGS);
+function runAgyCell({ cliBin, taskId, conditionPayload, prompt, model, effort, cwd, geminiDir, timeoutMs }) {
+  const target = resolveSpawnTarget(cliBin, buildAgyArgs(geminiDir));
   const startedAt = Date.now();
   const fullPrompt = buildAgyPrompt(conditionPayload, prompt);
   return new Promise(resolve => {
@@ -493,10 +627,6 @@ function runAgyCell({ cliBin, taskId, conditionPayload, prompt, model, effort, c
       }
       if (msg.id === undefined) return;
       if (msg.error) {
-        if (msg.id === setEffortId) {
-          sendPrompt();
-          return;
-        }
         rpcError = msg.error.message ?? JSON.stringify(msg.error);
         if (sessionId && closeId === null) {
           closeId = sendRequest("session/close", { sessionId });
@@ -630,9 +760,16 @@ function buildExecutions(independentLog, cellId, build, obsLogPath) {
 }
 
 function buildRecord({ cellId, taskId, conditionPayload, provider, model, effort, build,
-  workdir, obsLogPath, independentLog, rawResult, parsed }) {
+  workdir, obsLogPath, independentLog, rawResult, parsed, streamAudit }) {
   const permissions = Array.isArray(rawResult.permissionEvents) ? rawResult.permissionEvents : [];
+  const permissionDenials = streamAudit?.permissionDenials ?? parsed.permissionDenials ?? [];
   const rejectedPermission = permissions.some(event => !event.allowed);
+  const skillLeak = Boolean(streamAudit?.leakedSkillReads?.length);
+  const unapprovedCommand = Boolean(streamAudit?.unapprovedCommands?.length);
+  const environmentBlockReasons = [];
+  if (skillLeak) environmentBlockReasons.push("skill_leak");
+  if (unapprovedCommand) environmentBlockReasons.push("unapproved_command");
+  if (rejectedPermission) environmentBlockReasons.push("permission_rejected");
   let status = "ok";
   let errorReason = null;
   if (rawResult.spawnError) {
@@ -641,9 +778,9 @@ function buildRecord({ cellId, taskId, conditionPayload, provider, model, effort
   } else if (rawResult.timedOut) {
     status = "error";
     errorReason = "timeout";
-  } else if (rejectedPermission) {
+  } else if (environmentBlockReasons.length) {
     status = "environment_blocked";
-    errorReason = "ENVIRONMENT_BLOCKED:permission_rejected";
+    errorReason = `ENVIRONMENT_BLOCKED:${environmentBlockReasons[0]}`;
   } else if (rawResult.exitCode !== 0) {
     status = "error";
     errorReason = "nonzero_exit";
@@ -663,6 +800,13 @@ function buildRecord({ cellId, taskId, conditionPayload, provider, model, effort
     ? { ...extracted, evidence: { runId: cellId, build, ...extracted.evidence } }
     : extracted;
   const executions = buildExecutions(independentLog, cellId, build, obsLogPath);
+  const leakedFiles = streamAudit?.leakedSkillReads ?? [];
+  const deliveredFiles = leakedFiles.length
+    ? [...new Set([...conditionPayload.deliveredFiles, ...leakedFiles])]
+    : conditionPayload.deliveredFiles;
+  const loadedReceipt = skillLeak && conditionPayload.condition === "A"
+    ? [...conditionPayload.loadedReceipt, ...leakedFiles.map(p => ({ slug: "qa", version: "unknown", source: "stream_file_read", sha256: "unknown", pinnedRef: p }))]
+    : conditionPayload.loadedReceipt;
   return {
     id: cellId,
     task: taskId,
@@ -674,16 +818,19 @@ function buildRecord({ cellId, taskId, conditionPayload, provider, model, effort
     model,
     effort,
     policy: conditionPayload.condition,
-    loadedReceipt: conditionPayload.loadedReceipt,
+    loadedReceipt,
     delivered: conditionPayload.delivered,
-    deliveredFiles: conditionPayload.deliveredFiles,
+    deliveredFiles,
     status,
     errorReason,
+    environmentBlockReasons,
     exitCode: rawResult.exitCode,
     timedOut: rawResult.timedOut,
     durationMs: rawResult.durationMs,
     tokens: parsed.tokens,
     permissions,
+    permissionDenials,
+    streamAudit: streamAudit ?? null,
     executions,
     independentLog,
     submission: submission ?? undefined,
@@ -734,9 +881,10 @@ function describeDryRunCommand({ index, cellId, provider, taskId, conditionPaylo
     provider,
     taskId,
     condition: conditionPayload.condition,
-    command: [cliBin, ...AGY_ACP_ARGS],
+    command: [cliBin, ...AGY_ACP_ARGS, "--gemini-dir", `<tmp-agy-${cellId}>`, "--app-data-dir", AGY_REVIEW_APP_DATA_DIR],
     envStripped: AGY_ACP_STRIP_ENV_KEYS,
     mcpServers: [],
+    toolPermission: "request-review",
     model,
     thoughtLevel: effort,
     deliveredBytes: Buffer.byteLength(conditionPayload.delivered, "utf8"),
@@ -836,6 +984,36 @@ export function parseArgs(argv) {
   return opts;
 }
 
+function buildInterruptedRecord(cell, started) {
+  return {
+    id: cell.cellId,
+    task: cell.taskId,
+    taskId: cell.taskId,
+    build: started?.build ?? "unknown",
+    input: `${cell.taskId}-v1`,
+    tools: started?.provider === "claude" ? allowedToolsForTask(cell.taskId) : "acp-fixture",
+    provider: started?.provider ?? "unknown",
+    model: started?.model ?? "unknown",
+    effort: started?.effort ?? "unknown",
+    policy: cell.condition,
+    loadedReceipt: [],
+    delivered: "",
+    deliveredFiles: [],
+    status: "error",
+    errorReason: "interrupted",
+    environmentBlockReasons: [],
+    exitCode: null,
+    timedOut: false,
+    durationMs: null,
+    tokens: unknownTokens(),
+    permissions: [],
+    permissionDenials: [],
+    streamAudit: null,
+    executions: [],
+    independentLog: []
+  };
+}
+
 export function regradeOutDir(regradeDir) {
   const cellsRoot = join(regradeDir, "cells");
   if (!existsSync(cellsRoot)) throw Error("missing_cells_dir");
@@ -844,15 +1022,43 @@ export function regradeOutDir(regradeDir) {
   for (const cellId of cellNames) {
     const cellDir = join(cellsRoot, cellId);
     const recordPath = join(cellDir, "record.json");
-    if (!existsSync(recordPath)) continue;
+    const startedPath = join(cellDir, "started.json");
+    if (!existsSync(recordPath)) {
+      if (existsSync(startedPath)) {
+        const started = readExistingRecord(startedPath, cellId);
+        const interrupted = buildInterruptedRecord({ cellId, taskId: started.taskId, condition: started.condition }, started);
+        writeFileSync(join(cellDir, "record.regraded.json"), JSON.stringify({ ...interrupted, grade: null }, null, 2), "utf8");
+        regradedRecords.push({ ...interrupted, grade: null });
+      }
+      continue;
+    }
     const original = readExistingRecord(recordPath, cellId);
     const obsLogPath = join(cellDir, "obs.jsonl");
+    const rawStdoutPath = join(cellDir, "raw-stdout.jsonl");
     const independentLog = existsSync(obsLogPath)
       ? readObsLog(obsLogPath)
       : (Array.isArray(original.independentLog) ? original.independentLog : []);
     const executions = buildExecutions(independentLog, original.id, original.build, obsLogPath);
+    const rawStdout = existsSync(rawStdoutPath) ? readFileSync(rawStdoutPath, "utf8") : "";
+    const permissions = Array.isArray(original.permissions) ? original.permissions : [];
+    const streamAudit = existsSync(rawStdoutPath)
+      ? auditRawStream(original.provider, rawStdout, original.policy, original.taskId ?? original.task, permissions)
+      : original.streamAudit ?? null;
+    const environmentBlockReasons = [];
+    if (streamAudit?.leakedSkillReads?.length) environmentBlockReasons.push("skill_leak");
+    if (streamAudit?.unapprovedCommands?.length) environmentBlockReasons.push("unapproved_command");
+    if (permissions.some(e => !e.allowed)) environmentBlockReasons.push("permission_rejected");
+    const status = environmentBlockReasons.length ? "environment_blocked" : original.status;
+    const errorReason = environmentBlockReasons.length ? `ENVIRONMENT_BLOCKED:${environmentBlockReasons[0]}` : original.errorReason;
+    const leakedFiles = streamAudit?.leakedSkillReads ?? [];
+    const deliveredFiles = leakedFiles.length
+      ? [...new Set([...(original.deliveredFiles ?? []), ...leakedFiles])]
+      : (original.deliveredFiles ?? []);
+    const loadedReceipt = leakedFiles.length && original.policy === "A"
+      ? [...(original.loadedReceipt ?? []), ...leakedFiles.map(p => ({ slug: "qa", version: "unknown", source: "stream_file_read", sha256: "unknown", pinnedRef: p }))]
+      : (original.loadedReceipt ?? []);
     const submission = original.submission;
-    const grade = original.status === "ok" && submission !== undefined
+    const grade = status === "ok" && submission !== undefined
       ? gradeQaTask(original.taskId ?? original.task, submission, {
         runId: original.id,
         build: original.build,
@@ -861,6 +1067,13 @@ export function regradeOutDir(regradeDir) {
       : null;
     const regraded = {
       ...original,
+      status,
+      errorReason,
+      environmentBlockReasons,
+      loadedReceipt,
+      deliveredFiles,
+      permissionDenials: streamAudit?.permissionDenials ?? original.permissionDenials ?? [],
+      streamAudit,
       independentLog,
       executions,
       grade
@@ -947,28 +1160,50 @@ export async function runAblationCollector(opts) {
           effort: opts.effort,
           cliBin
         }),
-        skipped: Boolean(opts.outDir && existsSync(join(opts.outDir, "cells", cell.cellId, "record.json")))
+        skipped: Boolean(opts.outDir && (
+          existsSync(join(opts.outDir, "cells", cell.cellId, "record.json")) ||
+          existsSync(join(opts.outDir, "cells", cell.cellId, "started.json"))
+        ))
       }))
     };
+  }
+  if (opts.execute !== true) {
+    throw Error("explicit_flag_required:pass --dry-run, --execute or --regrade");
   }
 
   const build = nonempty(opts.build) ? opts.build : currentGitHead();
   mkdirSync(join(opts.outDir, "cells"), { recursive: true });
   let executedCalls = 0;
   let skippedCalls = 0;
+  let interruptedCalls = 0;
 
   for (const cell of selected) {
     const { taskId, condition, cellId } = cell;
     const cellDir = join(opts.outDir, "cells", cellId);
     const recordPath = join(cellDir, "record.json");
+    const startedPath = join(cellDir, "started.json");
     if (readExistingRecord(recordPath, cellId)) {
       skippedCalls++;
       continue;
     }
+    if (existsSync(startedPath)) {
+      const started = readExistingRecord(startedPath, cellId);
+      const interrupted = buildInterruptedRecord(cell, started);
+      writeFileSync(recordPath, JSON.stringify(interrupted, null, 2), "utf8");
+      skippedCalls++;
+      interruptedCalls++;
+      continue;
+    }
     mkdirSync(cellDir, { recursive: true });
+    writeFileSync(
+      startedPath,
+      JSON.stringify({ cellId, taskId, condition, provider: opts.provider, model: opts.model, effort: opts.effort, build, startedAt: new Date().toISOString() }, null, 2),
+      { encoding: "utf8", flag: "wx" }
+    );
     const obsLogPath = join(cellDir, "obs.jsonl");
     const conditionPayload = buildConditionPayload(condition);
     const fixture = await prepareFixtureCell(taskId, obsLogPath);
+    const geminiDir = opts.provider === "agy" ? prepareAgyReviewHome() : null;
     try {
       const prompt = buildQaTaskPrompt(taskId, fixture.workdir);
       writeFileSync(join(cellDir, "prompt.txt"), prompt, "utf8");
@@ -992,21 +1227,27 @@ export async function runAblationCollector(opts) {
           model: opts.model,
           effort: opts.effort,
           cwd: fixture.workdir,
+          geminiDir,
           timeoutMs: opts.timeoutMs
         });
       executedCalls++;
       writeFileSync(join(cellDir, "raw-stdout.jsonl"), rawResult.stdout, "utf8");
       writeFileSync(join(cellDir, "raw-stderr.txt"), rawResult.stderr, "utf8");
-      if (Array.isArray(rawResult.permissionEvents) && rawResult.permissionEvents.length) {
+      const parsed = opts.provider === "claude"
+        ? parseClaudeOutput(rawResult.stdout)
+        : { text: rawResult.text, tokens: rawResult.tokens, isError: Boolean(rawResult.rpcError), hasResult: true, permissionDenials: [] };
+      const streamAudit = auditRawStream(opts.provider, rawResult.stdout, condition, taskId, rawResult.permissionEvents ?? []);
+      const allPermRecords = [
+        ...(Array.isArray(rawResult.permissionEvents) ? rawResult.permissionEvents : []),
+        ...(streamAudit.permissionDenials.map(d => ({ allowed: false, decision: "denied", reason: "claude_permission_denial", toolCall: d })))
+      ];
+      if (allPermRecords.length) {
         writeFileSync(
           join(cellDir, "permissions.jsonl"),
-          rawResult.permissionEvents.map(event => JSON.stringify(event)).join("\n") + "\n",
+          allPermRecords.map(event => JSON.stringify(event)).join("\n") + "\n",
           "utf8"
         );
       }
-      const parsed = opts.provider === "claude"
-        ? parseClaudeOutput(rawResult.stdout)
-        : { text: rawResult.text, tokens: rawResult.tokens, isError: Boolean(rawResult.rpcError), hasResult: true };
       const independentLog = readObsLog(obsLogPath);
       const record = buildRecord({
         cellId,
@@ -1020,13 +1261,15 @@ export async function runAblationCollector(opts) {
         obsLogPath,
         independentLog,
         rawResult,
-        parsed
+        parsed,
+        streamAudit
       });
       writeFileSync(recordPath, JSON.stringify(record, null, 2), "utf8");
     } finally {
       await fixture.close();
       if (!opts.keepTmp) {
         rmSync(fixture.workdir, { recursive: true, force: true });
+        if (geminiDir) rmSync(geminiDir, { recursive: true, force: true });
       }
     }
   }
@@ -1058,6 +1301,7 @@ export async function runAblationCollector(opts) {
     calls: records.length,
     executedCalls,
     skippedCalls,
+    interruptedCalls,
     pendingCells,
     failedCalls: records.filter(r => r.status === "error").length,
     environmentBlockedCalls: records.filter(r => r.status === "environment_blocked").length,

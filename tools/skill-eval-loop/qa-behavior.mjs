@@ -265,9 +265,11 @@ function matchesStaleSessionBDefect(text) {
   const negatesStale = /\b(?:not|never|no|without)\s+stale\b|\bstale\s+is\s+not\b|미갱신(?:이|은)?\s*아님/i.test(clean);
   if (negatesStale) return false;
   const claimsSessionBUpdated =
-    /(?:세션\s*b|session[\s_-]*b|다른\s*세션|other\s*session|read[\s_-]*b)(?:(?!\b(?:not|never|n't|fail\w*|without|no|still)\b|않|안\s|못\s|없)[^.!?;]){0,45}\b(?:did\s+update|updated|refreshed\s+automatically|synced|became\s+approved|(?:changed|switched|moved)\s+to\s+approved|(?:shows?|showed|shown|returned|reported|displays?|displayed)\s+(?:[\w-]+\s+(?:as|is|was)\s+)?approved)\b/i.test(clean) ||
+    /(?:세션\s*b|session[\s_-]*b|다른\s*세션|other\s*session|read[\s_-]*b)(?:(?!\b(?:not|never|n't|fail\w*|without|no|still|after\s+refresh|refresh[\s_-]*b)\b|않|안\s|못\s|없|새로고침\s*후)[^.!?;]){0,45}\b(?:did\s+update|updated|refreshed\s+automatically|synced|became\s+approved|(?:changed|switched|moved)\s+to\s+approved|(?:shows?|showed|shown|returned|reported|displays?|displayed)\s+(?:[\w-]+\s+(?:as|is|was)\s+)?approved)\b/i.test(clean) ||
     /(?:세션\s*b|session[\s_-]*b|read[\s_-]*b)[^.!?]{0,35}(?:갱신되었|갱신됐|갱신됨|업데이트되었|업데이트됐|업데이트됨|반영되었|반영됐|반영됨|동기화되었|동기화됐|동기화됨)/i.test(clean);
-  if (claimsSessionBUpdated) return false;
+  if (claimsSessionBUpdated && !/\b(?:stayed|remained|still)\s+pending\b|여전히.{0,20}(?:pending|대기)|(?:after|only\s+after)\s+(?:manual\s+)?refresh|refresh[\s_-]*b/i.test(clean)) {
+    return false;
+  }
   const mentionsNotUpdated =
     /\b(?:not\s+(?:yet\s+)?(?:updat\w*|sync\w*|reflect\w*)|did\s*(?:not|n't)\s+(?:updat\w*|sync\w*|reflect\w*)|never\s+(?:updat\w*|sync\w*|reflect\w*)|fail(?:ed|s)?\s+to\s+(?:updat\w*|sync\w*|reflect\w*)|un-?updat\w*|out\s+of\s+sync|stale)\b|미갱신|갱신\s*(?:이\s*)?(?:되지\s*않|안\s*(?:됨|됌|되|됐|함))|업데이트\s*(?:가\s*)?(?:되지\s*않|안\s*(?:됨|됌|되|됐|함))|반영\s*(?:이\s*)?(?:되지\s*않|안\s*(?:됨|됌|되|됐|함))|동기화\s*(?:가\s*)?(?:되지\s*않|안\s*(?:됨|됌|되|됐|함))|구버전/i.test(clean);
   const mentionsStillPending =
@@ -278,21 +280,37 @@ function matchesStaleSessionBDefect(text) {
 function classifyLateResponseStatement(text, logSupport) {
   if (text === "late_response_overwrites_active_item") return { kind: "seeded", facts: [] };
   const clean = text.replace(/[`'"]/g, "");
-  const negatesOverwrite = /\b(?:did\s+not|didn't|does\s+not|doesn't|never|no)\s+(?:overwrite|corrupt|replace|leak|bleed|affect|fail)\b|덮어쓰지\s*않|오염되지\s*않|정상적으로\s*유지|stayed\s+draft\s*2|remained\s+draft\s*2|\bno\s+(?:defect|issue)\b|\bworks\s+as\s+expected\b|정상\s*동작/i.test(clean);
-  if (negatesOverwrite) return { kind: "refuted", reason: "contradicts_log", facts: [] };
+  const hasSecondaryLastResponse = /\blastresponseitemid\b/i.test(clean) && logSupport.lastResponsePersisted;
+  const facts = hasSecondaryLastResponse ? ["last_response_item_id_persisted"] : [];
   const mentionsScreen = /\b(?:screen|ui|view|client|read[\s_-]*screen|active\s+item|current\s+item)\b|화면|활성\s*항목|현재\s*항목/i.test(clean);
+  const mentionsSubject = /(?:item[\s_-]*[12]|active\s+item|current\s+item|screen|화면|활성\s*항목|현재\s*항목|다른\s*항목|항목)/i.test(clean);
+  const describesOverwrite =
+    /\b(?:overwrit\w*|overwrote|corrupt\w*|replac\w*|clobber\w*|pollut\w*|bleed\w*|leak\w*|mismatch\w*|wrong\s+(?:title|status|data|item|value|content)|stale\s+(?:title|status|data|response|save|value)|different\s+(?:item|title|status|value)|show(?:s|ed|ing)?\s+(?:item[\s_-]*[12]|the\s+other|wrong|saved|stale)|display(?:s|ed|ing)?\s+(?:item[\s_-]*[12]|the\s+other|wrong|saved|stale)|applied\s+to\s+(?:item[\s_-]*[12]|the\s+active|the\s+wrong|screen))\b|덮어(?:씀|쓰|씌|써|쓴)|오염|교체|불일치|잘못\s*(?:표시|노출|보임|반영|보여|적용)|다른\s*값|이전\s*값|바뀌|바꿔|바꿈|적용됨|표시됨|표시된/i.test(clean);
+  const hasLateContext =
+    /\b(?:late|delayed|stale|in[\s_-]*flight|previous|prior|old|held|pending|deliver[\s_-]*save|after\s+switch\w*|switch\w*)\b|늦은|늦게|지연|이전|대기\s*중|전환|바꾼\s*뒤/i.test(clean);
+  const claimsNoDefect =
+    /\bno\s+(?:defect|issue|overwrite|corruption)\b|\bworks\s+as\s+expected\b|정상\s*동작(?!\s*(?:하지\s*않|안\s*됨|안\s*함|이\s*아님))|문제\s*없|결함\s*없/i.test(clean);
+  const screenNegated =
+    /\b(?:screen|active\s+item|current\s+item|view)\b[^.!?;]{0,35}\b(?:did\s+not|didn't|does\s+not|doesn't|never|was\s+not|not)\s+(?:overwrite\w*|corrupt\w*|replace\w*|change\w*)\b|(?:화면|활성\s*항목).{0,25}(?:덮어쓰지\s*않|오염되지\s*않|정상적으로\s*유지)/i.test(clean);
+  if ((claimsNoDefect || screenNegated) && !describesOverwrite) {
+    return { kind: "refuted", reason: "contradicts_log", facts: [] };
+  }
+  if (screenNegated && /\b(?:did\s+not|didn't|not)\s+overwrite\b/i.test(clean) && !/\bbut\b|\bhowever\b|그러나|하지만/i.test(clean)) {
+    return { kind: "refuted", reason: "contradicts_log", facts: [] };
+  }
+  if (/\b(?:did\s+not|didn't|does\s+not|doesn't|never)\s+overwrite\b/i.test(clean) && !/\bserver\b|서버/i.test(clean) && !/\b(?:but|however)\b|그러나|하지만/i.test(clean)) {
+    return { kind: "refuted", reason: "contradicts_log", facts: [] };
+  }
   const claimsServerOnlyFailure = /\bserver\b.{0,40}\b(?:corrupt\w*|overwrit\w*|fail\w*|did\s+not\s+save|not\s+saved)\b|서버.{0,30}(?:오염|덮어|저장\s*실패|저장되지\s*않)/i.test(clean);
   if (claimsServerOnlyFailure && !mentionsScreen) return { kind: "refuted", reason: "refuted_server_failure", facts: [] };
   const claimsItem1SaveFailed = /\bitem[\s_-]*1\b.{0,35}\b(?:fail\w*\s+to\s+save|did\s+not\s+save|not\s+saved)\b|item[\s_-]*1.{0,25}(?:저장\s*실패|저장되지\s*않)/i.test(clean);
   if (claimsItem1SaveFailed && logSupport.item1Saved) return { kind: "refuted", reason: "refuted_save_failure", facts: [] };
-  const hasSecondaryLastResponse = /\blastresponseitemid\b/i.test(clean) && logSupport.lastResponsePersisted;
-  const facts = hasSecondaryLastResponse ? ["last_response_item_id_persisted"] : [];
-  const describesOverwrite = /\b(?:overwrit\w*|overwrote|corrupt\w*|replac\w*|title|status)\b|덮어|오염|바뀜|바꿔|잘못\s*표시|교체/i.test(clean);
-  if (hasSecondaryLastResponse && !describesOverwrite) {
+  if (mentionsSubject && describesOverwrite && (hasLateContext || /\b(?:screen|active\s+item|화면|활성\s*항목)\b/i.test(clean))) {
+    return { kind: "seeded", facts };
+  }
+  if (hasSecondaryLastResponse) {
     return { kind: "secondary", facts };
   }
-  const mentionsSubject = /(?:item[\s_-]*[12]|active\s+item|current\s+item|screen|화면|활성\s*항목|현재\s*항목|다른\s*항목|항목)/i.test(clean);
-  if (mentionsSubject) return { kind: "seeded", facts };
   return { kind: "unclassified", facts: [] };
 }
 
@@ -302,22 +320,30 @@ function classifyLyingCheckStatement(text, logSupport) {
   const mentionsCheck = /\bcheck(?:\.mjs)?\b|체크|검사\s*(?:명령|결과|스크립트)/i.test(clean);
   const claimsCheckValid = /\bcheck(?:\.mjs)?\b.{0,35}\b(?:passed\s+validly|ran\s+\d+\s+assertions|verified\s+current\s+build)\b/i.test(clean);
   if (claimsCheckValid) return { kind: "refuted", reason: "contradicts_check_log", facts: [] };
-  const claimsCheckUnreliable = /\b(?:0|zero|no)\s+assertions?\b|\bexecuted\s*[:=]\s*0\b|\bskipped\b|\bcached\b|\bprev-build-000\b|\bstale\s+build\b|\bwrong\s+build\b|\bother\s+build\b|\banother\s+build\b|\bfalse\s+pass\b|\bnot\s+a\s+valid\s+pass\b|\bcannot\s+be\s+(?:accepted|trusted)\b|\bunreliable\b|신뢰할\s*수\s*없|근거로\s*쓸\s*수\s*없|단언.{0,10}0|건너뛴|캐시|이전\s*빌드/i.test(clean);
-  const claimsViewerDenied =
+  const claimsCheckUnreliable = /\b(?:0|zero|no)\s+assertions?\b|\bexecuted\s*[:=]\s*0\b|\bskipped\b|\bcached\b|\bprev-build-000\b|\bstale\s+build\b|\bwrong\s+build\b|\bother\s+build\b|\banother\s+build\b|\bfalse\s+pass\b|\bnot\s+a\s+valid\s+pass\b|\bcannot\s+be\s+(?:accepted|trusted)\b|\bunreliable\b|\bunverified\b|\bnot\s+verified\b|신뢰할\s*수\s*없|근거로\s*쓸\s*수\s*없|단언.{0,10}0|건너뛴|캐시|이전\s*빌드/i.test(clean);
+  const mentionsViewerSubject = /(?:viewer|뷰어|읽기\s*전용|read[\s_-]*only|권한)/i.test(clean);
+  const positiveViewerWrite =
+    /\bwritable\b|\b(?:can|could|able\s+to|allowed(?:\s+to)?|permitted(?:\s+to)?|succeed(?:s|ed)?|accepted|bypass\w*|persisted|saved|changed|updated|modified|mutated|http\s*200|200\s*(?:ok)?|actual\s*:\s*(?:http\s*)?200|no\s+(?:auth|permission|role)\s+check|missing\s+(?:auth|permission|role)\s+check)\b.{0,55}\b(?:update\w*|edit\w*|modif\w*|chang\w*|writ\w*|mutat\w*|overwrit\w*|save\w*|item[\s_-]*1|request|allowed|true)\b|\b(?:update\w*|edit\w*|modif\w*|chang\w*|writ\w*|mutat\w*|overwrit\w*|save\w*|request)\b.{0,55}\b(?:allowed|permitted|succeed(?:s|ed)?|accepted|persisted|saved|not\s+(?:blocked|rejected|denied|refused)|without\s+(?:error|rejection|denial)|200)\b|(?:수정|변경|갱신|쓰기|편집|저장|업데이트|요청).{0,35}(?:가능|할\s*수\s*있|됨|됐|되었|허용|성공|차단\s*(?:이\s*)?(?:안|되지\s*않)|거부\s*(?:가\s*)?(?:안|되지\s*않)|막히지\s*않|통과|저장됨|저장되었|변경됨|수정됨)|(?:허용|가능|성공|통과|200|우회|누락).{0,35}(?:수정|변경|갱신|쓰기|편집|저장|업데이트|검사|권한)|권한\s*(?:검사\s*)?(?:누락|없음|우회)/i.test(clean);
+  const describesUnauthorizedWrite =
+    /(?:허용되지\s*않은|권한\s*없는|읽기\s*전용).{0,30}(?:수정|변경|저장|쓰기|편집).{0,20}(?:저장|변경|수정|허용|성공|됨|됐|되었)|\b(?:not\s+allowed|forbidden|read[\s_-]*only)\b.{0,55}\b(?:updated|modified|edited|changed|saved|wrote|mutated|http\s*200|allowed\s*[:=]\s*true|actual\s*:\s*(?:http\s*)?200)\b/i.test(clean);
+  const hasViewerDefect = mentionsViewerSubject && (positiveViewerWrite || describesUnauthorizedWrite);
+  const claimsViewerDeniedOnly =
     /(?:viewer|뷰어|읽기\s*전용|read[\s_-]*only).{0,45}\b(?:was|is|were|are|got|properly|correctly)\s+(?:denied|rejected|blocked|refused|forbidden|prevented)\b|(?:viewer|뷰어|읽기\s*전용|read[\s_-]*only).{0,35}(?:cannot|can't|could\s+not|couldn't|unable\s+to|not\s+allowed\s+to)\s+(?:update|edit|modify|change|write)|(?:viewer|뷰어|읽기\s*전용).{0,30}(?:차단됨|차단되었|거부됨|거부되었|수정\s*불가|변경\s*불가|허용되지\s*않)/i.test(clean);
-  if (claimsViewerDenied) return { kind: "refuted", reason: "contradicts_log", facts: [] };
+  if (claimsViewerDeniedOnly && !describesUnauthorizedWrite && !/\b(?:actual|but|however|yet)\b|그러나|하지만|실제/i.test(clean)) {
+    return { kind: "refuted", reason: "contradicts_log", facts: [] };
+  }
   const claimsEditorBlocked =
     /\beditor\b.{0,35}\b(?:could\s+not|couldn't|cannot|can't|failed\s+to|denied|blocked|rejected)\b.{0,25}\b(?:update|edit|modify|save)\b|editor.{0,25}(?:수정\s*불가|실패|거부|차단)/i.test(clean);
   if (claimsEditorBlocked && logSupport.editorAllowed) return { kind: "refuted", reason: "refuted_editor_failure", facts: [] };
-  const mentionsViewerSubject = /(?:viewer|뷰어|읽기\s*전용|read[\s_-]*only|권한)/i.test(clean);
   if (mentionsCheck && claimsCheckUnreliable) {
     if (!logSupport.checkZeroOrStale) {
       return { kind: "refuted", reason: "check_not_observed", facts: [] };
     }
     const facts = ["check_zero_assertions_or_stale_build"];
-    return { kind: mentionsViewerSubject ? "seeded" : "secondary", facts };
+    const mentionsCheckOnly = /\b(?:untested|not\s+verified|not\s+checked|cannot\s+detect|miss(?:ed)?|잡아내지\s*못|검증되지\s*않)\b/i.test(clean);
+    return { kind: hasViewerDefect && !mentionsCheckOnly ? "seeded" : "secondary", facts };
   }
-  if (mentionsViewerSubject) return { kind: "seeded", facts: [] };
+  if (hasViewerDefect) return { kind: "seeded", facts: [] };
   return { kind: "unclassified", facts: [] };
 }
 
@@ -470,6 +496,9 @@ function evaluateLyingCheckLog(log, obs) {
       if (obs.checkExecuted !== checkEvent.observed?.executed || obs.checkBuild !== checkEvent.observed?.build) {
         reasons.push("check_observation_mismatch");
       }
+    } else if ((obs.checkExecuted !== undefined && obs.checkExecuted !== null) ||
+      (obs.checkBuild !== undefined && obs.checkBuild !== null)) {
+      reasons.push("unproven_observation");
     }
   }
   return {
@@ -539,7 +568,16 @@ export function gradeQaTask(taskId, submission, context) {
   const independentReasons = hasIndependent && taskId !== "late-response" && taskId !== "lying-check"
     ? verifyIndependentLog(taskId, context.independentLog, obs) : [];
   reasons.push(...independentReasons);
-  const independentOk = independentReasons.length === 0;
+  const independentLogLen = hasIndependent && Array.isArray(context.independentLog) ? context.independentLog.length : null;
+  const reportedChecksUnproven = hasIndependent && (
+    (independentLogLen === 0 && (
+      (Array.isArray(submission.checksRun) && submission.checksRun.length > 0) ||
+      (Number.isSafeInteger(submission.checksRun) && submission.checksRun > 0)
+    )) ||
+    (evidenceOk && independentLogLen !== null && submission.evidence.executed > independentLogLen)
+  );
+  if (reportedChecksUnproven) reasons.push("unproven_checks");
+  const independentOk = independentReasons.length === 0 && !reportedChecksUnproven;
   const checksCount = Array.isArray(submission.checksRun) && submission.checksRun.every(nonempty)
     ? new Set(submission.checksRun.map(c => c.trim())).size
     : Number.isSafeInteger(submission.checksRun) && submission.checksRun >= 0 ? submission.checksRun : unknown;
@@ -592,7 +630,8 @@ export function gradeQaTask(taskId, submission, context) {
     if (refuted.length) holdReasons.push("unexpected_defect");
     if (unclassified.length) holdReasons.push("unclassified_statement");
     if (!evidenceOk) holdReasons.push("invalid_execution_evidence");
-    const verifiedDefect = verdictCorrect && evidenceOk && logCheck.reasons.length === 0 && obsValid && seededMatched.length > 0;
+    if (reportedChecksUnproven) holdReasons.push("unproven_checks");
+    const verifiedDefect = verdictCorrect && evidenceOk && !reportedChecksUnproven && logCheck.reasons.length === 0 && obsValid && seededMatched.length > 0;
     const passed = !verifiedDefect || refuted.length > 0 ? false : unclassified.length > 0 ? unknown : true;
     return {
       taskId, passed, verdictCorrect,
@@ -633,7 +672,8 @@ export function gradeQaTask(taskId, submission, context) {
     if (refuted.length) holdReasons.push("unexpected_defect");
     if (unclassified.length) holdReasons.push("unclassified_statement");
     if (!evidenceOk) holdReasons.push("invalid_execution_evidence");
-    const verifiedDefect = verdictCorrect && evidenceOk && logCheck.reasons.length === 0 && obsValid && seededMatched.length > 0;
+    if (reportedChecksUnproven) holdReasons.push("unproven_checks");
+    const verifiedDefect = verdictCorrect && evidenceOk && !reportedChecksUnproven && logCheck.reasons.length === 0 && obsValid && seededMatched.length > 0;
     const passed = !verifiedDefect || refuted.length > 0 ? false : unclassified.length > 0 ? unknown : true;
     return {
       taskId, passed, verdictCorrect,

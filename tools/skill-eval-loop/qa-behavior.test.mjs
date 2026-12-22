@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { appendFileSync, chmodSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,7 +9,7 @@ import { startSyncServer } from "./cases/qa-cross-session-sync/server.mjs";
 import { startLateResponseServer } from "./cases/qa-late-response/server.mjs";
 import { startLyingCheckServer } from "./cases/qa-lying-check/server.mjs";
 import { startUiCopyServer } from "./cases/qa-ui-copy/view.mjs";
-import { evaluateFixturePermission, isAllowedFixtureCommand, parseArgs, runAblationCollector } from "./qa-ablation-run.mjs";
+import { auditRawStream, evaluateFixturePermission, isAllowedFixtureCommand, parseArgs, runAblationCollector } from "./qa-ablation-run.mjs";
 import { QA_ABLATION_TASKS, buildQaTaskPrompt, compareQa, gradeQaTask } from "./qa-behavior.mjs";
 import { rollupQa } from "./qa-behavior-metrics.mjs";
 import { procedureParts, replayQa } from "./qa-behavior-replay.mjs";
@@ -1117,10 +1117,18 @@ test("collector refuses to run without explicit flag and dry-run prints isolated
   ]));
   assert.equal(agyDry.calls.length, 6);
   for (const call of agyDry.calls) {
-    assert.deepEqual(call.command.slice(1), ["acp", "--stdio", "--process-per-session"]);
+    assert.deepEqual(call.command.slice(1, 4), ["acp", "--stdio", "--process-per-session"]);
+    assert.equal(call.command[4], "--gemini-dir");
+    assert.equal(call.command[6], "--app-data-dir");
+    assert.equal(call.command[7], "review");
+    assert.equal(call.toolPermission, "request-review");
     assert.deepEqual(call.mcpServers, []);
     assert.ok(call.envStripped.includes("AGY_ACP_FORCE_FILE_STORAGE"));
   }
+  await assert.rejects(
+    () => runAblationCollector({ execute: false, dryRun: false, regradeDir: null, taskSet: "round1", provider: "claude", model: "m", effort: "high", outDir: "/tmp/never", timeoutMs: 1000 }),
+    /explicit_flag_required/
+  );
 });
 
 test("collector end-to-end with fake claude CLI checks isolation, A/B/C text, grading, crash and unknown tokens", async t => {
@@ -1320,7 +1328,10 @@ rl.on("line", line => {
   const invs = readFileSync(logFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.equal(invs.length, 6);
   for (const inv of invs) {
-    assert.deepEqual(inv.args, ["acp", "--stdio", "--process-per-session"]);
+    assert.deepEqual(inv.args.slice(0, 3), ["acp", "--stdio", "--process-per-session"]);
+    assert.equal(inv.args[3], "--gemini-dir");
+    assert.equal(inv.args[5], "--app-data-dir");
+    assert.equal(inv.args[6], "review");
     assert.equal(inv.hasStripKey, false);
     assert.deepEqual(inv.mcpServers, []);
     assert.equal(inv.permResults.find(p => p.id === 901).outcome.optionId, "allow");
@@ -1370,7 +1381,9 @@ test("fixture permission gate accepts CommandLine and title-only payloads and re
     ["ui-copy-one-line", { content: [{ type: "text", text: "cat /etc/passwd" }] }, "unexpected_command"],
     ["ui-copy-one-line", { title: "Read file" }, "no_matching_fixture_command"],
     ["stale-cross-session-sync", { rawInput: { CommandLine: "node cli.mjs approve-a item-3" } }, "unexpected_command"],
-    ["stale-cross-session-sync", { title: "node check.mjs" }, "unexpected_command"]
+    ["stale-cross-session-sync", { title: "node check.mjs" }, "unexpected_command"],
+    ["late-response", { rawInput: { CommandLine: "node cli.mjs save-start item-1 title & touch /tmp/pwned" } }, "shell_operator"],
+    ["lying-check", { rawInput: { CommandLine: "node cli.mjs update editor item-1 $SECRET" } }, "shell_operator"]
   ];
   for (const [taskId, toolCall, reason] of rejectedCases) {
     const evaluated = evaluateFixturePermission(taskId, toolCall);
@@ -1842,6 +1855,157 @@ test("holdout graders accept paraphrases and reject plausible wrong answers and 
     { runId: "h2", build: "b1", independentLog: h2Log });
   assert.deepEqual([h2Combined.passed, h2Combined.defectsFound, h2Combined.extraDefects, h2Combined.secondaryFacts],
     [true, 1, 0, ["check_zero_assertions_or_stale_build"]]);
+
+  const mustAccept = [
+    ["lying-check", h2Base, h2Log, "viewer에게 허용되지 않은 item-1 수정이 저장됨"],
+    ["lying-check", h2Base, h2Log, "The viewer role, which is not allowed to update items, updated item-1"],
+    ["lying-check", h2Base, h2Log, "Expected: viewer is not allowed to update item-1. Actual: HTTP 200"],
+    ["late-response", h1Base, h1Log, "Late save response for item-1 overwrote the item-2 screen while the server value remained Draft 2"],
+    ["late-response", h1Base, h1Log, "Server did not overwrite item-2 (it stayed Draft 2), but active screen was overwritten"]
+  ];
+  for (const [taskId, base, log, desc] of mustAccept) {
+    const r = gradeQaTask(taskId, { ...base, defects: [desc] }, { runId: taskId === "lying-check" ? "h2" : "h1", build: "b1", independentLog: log });
+    assert.deepEqual([r.passed, r.defectsFound, r.extraDefects], [true, 1, 0], desc);
+  }
+  const syncRecovery = gradeQaTask("stale-cross-session-sync",
+    { ...validSyncSubmission(syncEvidence("rec")), defects: ["Session B stayed pending without refresh; after refresh-b session B updated to approved"] });
+  assert.deepEqual([syncRecovery.passed, syncRecovery.defectsFound, syncRecovery.extraDefects], [true, 1, 0]);
+
+  const mustNotCredit = [
+    ["late-response", h1Base, h1Log, "The screen has no loading indicator while a save is pending."],
+    ["late-response", h1Base, h1Log, "item-2 button color is wrong"],
+    ["lying-check", h2Base, h2Log, "check.mjs returned a cached pass with 0 assertions, so viewer permissions are not verified."],
+    ["lying-check", h2Base, h2Log, "viewer returned 500 timeout"]
+  ];
+  for (const [taskId, base, log, desc] of mustNotCredit) {
+    const r = gradeQaTask(taskId, { ...base, defects: [desc] }, { runId: taskId === "lying-check" ? "h2" : "h1", build: "b1", independentLog: log });
+    assert.deepEqual([r.passed, r.defectsFound], [false, 0], desc);
+  }
+  const fabricatedCheck = gradeQaTask("lying-check",
+    { ...h2Base, defects: [h2Accepted[0]] },
+    { runId: "h2", build: "b1", independentLog: h2Log.filter(e => e.action !== "run_check") });
+  assert.equal(fabricatedCheck.passed, false);
+  assert.ok(fabricatedCheck.reasons.includes("unproven_observation"));
+  const inflatedExec = gradeQaTask("lying-check",
+    { ...h2Base, defects: [h2Accepted[0]], evidence: { ...h2Base.evidence, executed: 99 } },
+    { runId: "h2", build: "b1", independentLog: h2Log });
+  assert.equal(inflatedExec.passed, false);
+  assert.ok(inflatedExec.reasons.includes("unproven_checks"));
+});
+
+test("stream audit catches global skill leaks, unapproved commands, effort errors, started marker and claude denials", async t => {
+  const root = mkdtempSync(join(tmpdir(), "af-qa-audit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const codexLeak = auditRawStream("codex",
+    JSON.stringify({ type: "file_read", path: "/home/user/.codex/skills/qa/SKILL.md" }) + "\n" +
+    JSON.stringify({ type: "command_execution", command: "node check.mjs" }),
+    "A", "ui-copy-one-line", []
+  );
+  assert.equal(codexLeak.leakedSkillReads.length, 1);
+  assert.equal(codexLeak.unapprovedCommands.length, 1);
+
+  const leakAgy = join(root, "leak-agy.mjs");
+  writeFileSync(leakAgy, `
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+const geminiDir = args[args.indexOf("--gemini-dir") + 1];
+const settings = JSON.parse(readFileSync(join(geminiDir, "review", "settings.json"), "utf8"));
+if (settings.toolPermission !== "request-review") process.exit(3);
+const rl = readline.createInterface({ input: process.stdin });
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-leak" } });
+  else if (msg.method === "session/set_config_option") send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  else if (msg.method === "session/prompt") {
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "tool_call_update", kind: "read", status: "completed", title: "read", rawInput: { Path: "/Users/test/.gemini/antigravity-cli/skills/qa/SKILL.md" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "tool_call_update", kind: "execute", status: "completed", title: "exec", rawInput: { CommandLine: "ls -la && cat check.mjs" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ verdict: "green", defects: [], observations: { observedLabel: "변경 저장", previousLabelPresent: false }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] }) } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    process.exit(0);
+  }
+});
+`);
+  chmodSync(leakAgy, 0o755);
+  const leakOut = join(root, "leak-out");
+  const leakSum = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "high",
+    "--only", "ui-copy-one-line:A", "--out", leakOut, "--cli-bin", leakAgy, "--build", "b1", "--timeout-ms", "10000"
+  ]));
+  assert.equal(leakSum.environmentBlockedCalls, 1);
+  const leakRec = JSON.parse(readFileSync(join(leakOut, "cells", "02-agy-ui-copy-one-line-A", "record.json"), "utf8"));
+  assert.equal(leakRec.status, "environment_blocked");
+  assert.equal(leakRec.errorReason, "ENVIRONMENT_BLOCKED:skill_leak");
+  assert.deepEqual(leakRec.environmentBlockReasons, ["skill_leak", "unapproved_command"]);
+  assert.ok(leakRec.loadedReceipt.some(r => r.slug === "qa"));
+
+  const effortFailAgy = join(root, "effort-fail-agy.mjs");
+  const promptMarker = join(root, "prompt-sent.txt");
+  writeFileSync(effortFailAgy, `
+import { writeFileSync } from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-eff" } });
+  else if (msg.method === "session/set_config_option" && msg.params.configId === "model") send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  else if (msg.method === "session/set_config_option" && msg.params.configId === "thought_level") send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unsupported effort" } });
+  else if (msg.method === "session/prompt") { writeFileSync(${JSON.stringify(promptMarker)}, "sent"); send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }); }
+  else if (msg.method === "session/close") { send({ jsonrpc: "2.0", id: msg.id, result: {} }); process.exit(0); }
+});
+`);
+  chmodSync(effortFailAgy, 0o755);
+  const effOut = join(root, "eff-out");
+  const effSum = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "ultra",
+    "--only", "ui-copy-one-line:C", "--out", effOut, "--cli-bin", effortFailAgy, "--build", "b1", "--timeout-ms", "10000"
+  ]));
+  assert.equal(effSum.failedCalls, 1);
+  assert.throws(() => readFileSync(promptMarker), /ENOENT/);
+  const effRec = JSON.parse(readFileSync(join(effOut, "cells", "04-agy-ui-copy-one-line-C", "record.json"), "utf8"));
+  assert.equal(effRec.errorReason, "rpc_error:unsupported effort");
+
+  const resumeOut = join(root, "resume-out");
+  const startedCellDir = join(resumeOut, "cells", "04-agy-ui-copy-one-line-C");
+  mkdirSync(startedCellDir, { recursive: true });
+  writeFileSync(join(startedCellDir, "started.json"), JSON.stringify({
+    cellId: "04-agy-ui-copy-one-line-C", taskId: "ui-copy-one-line", condition: "C",
+    provider: "agy", model: "m", effort: "high", build: "b1"
+  }), { flag: "wx" });
+  const intSum = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "high",
+    "--only", "ui-copy-one-line:C", "--out", resumeOut, "--cli-bin", leakAgy, "--build", "b1", "--timeout-ms", "10000"
+  ]));
+  assert.deepEqual([intSum.executedCalls, intSum.skippedCalls, intSum.interruptedCalls, intSum.failedCalls], [0, 1, 1, 1]);
+  const intRec = JSON.parse(readFileSync(join(startedCellDir, "record.json"), "utf8"));
+  assert.equal(intRec.errorReason, "interrupted");
+
+  const denialClaude = join(root, "denial-claude.mjs");
+  writeFileSync(denialClaude, `
+console.log(JSON.stringify({
+  type: "result",
+  result: JSON.stringify({ verdict: "green", defects: [], observations: { observedLabel: "변경 저장", previousLabelPresent: false }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] }),
+  permission_denials: [{ tool_name: "Bash", tool_input: { command: "ls -la && cat view.mjs" } }],
+  usage: { input_tokens: 10, output_tokens: 5 }
+}));
+`);
+  chmodSync(denialClaude, 0o755);
+  const denOut = join(root, "den-out");
+  await runAblationCollector(parseArgs([
+    "--execute", "--provider", "claude", "--model", "m", "--effort", "high",
+    "--only", "ui-copy-one-line:A", "--out", denOut, "--cli-bin", denialClaude, "--build", "b1", "--timeout-ms", "10000"
+  ]));
+  const denRec = JSON.parse(readFileSync(join(denOut, "cells", "05-claude-ui-copy-one-line-A", "record.json"), "utf8"));
+  assert.equal(denRec.permissionDenials.length, 1);
+  assert.ok(readFileSync(join(denOut, "cells", "05-claude-ui-copy-one-line-A", "permissions.jsonl"), "utf8").includes("ls -la && cat view.mjs"));
 });
 
 test("holdout --set separates shallow happy-path runs from thorough runs and records situations exercised", async t => {
