@@ -109,6 +109,11 @@ export function TimelineRowView({
           timestamp={showTimestamps ? row.timestamp : undefined}
           sessionId={sessionId}
           current={currentAssistant}
+          menuTurnId={
+            !transcript?.rootThreadId || transcript.rootThreadId === threadId
+              ? row.turnId
+              : undefined
+          }
         />
       );
     case "work":

@@ -151,6 +151,7 @@ describe("PM & Orchestrator transcript row timestamps (#653)", () => {
           row={{
             key: "a-1",
             type: "assistant",
+            turnId: "turn-1",
             item: assistantItem,
             streaming: false,
             timestamp: ts,
@@ -176,6 +177,7 @@ describe("PM & Orchestrator transcript row timestamps (#653)", () => {
           row={{
             key: "a-1",
             type: "assistant",
+            turnId: "turn-1",
             item: assistantItem,
             streaming: false,
             timestamp: ts,

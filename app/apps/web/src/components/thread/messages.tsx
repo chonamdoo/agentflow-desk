@@ -12,6 +12,7 @@ import {
 import { copyWithFeedback } from "@/lib/copy";
 import { messageTimestamp } from "@/lib/format";
 import { foldDigest } from "@/lib/orchestration";
+import { AnswerMenu } from "./answer-menu";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
@@ -281,12 +282,14 @@ export function AssistantMessage({
   timestamp,
   sessionId,
   current = false,
+  menuTurnId,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
   timestamp?: string;
   sessionId?: string;
   current?: boolean;
+  menuTurnId?: string;
 }) {
   const formatted = timestamp ? messageTimestamp(timestamp) : "";
   const rendered = useMemo(
@@ -323,6 +326,9 @@ export function AssistantMessage({
             >
               <Copy className="size-3" /> Copy
             </button>
+          )}
+          {item.text && sessionId && menuTurnId && (
+            <AnswerMenu sessionId={sessionId} turnId={menuTurnId} text={item.text} />
           )}
         </div>
       )}
